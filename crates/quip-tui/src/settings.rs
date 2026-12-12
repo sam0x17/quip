@@ -133,11 +133,43 @@ pub struct ModelSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelCatalog {
     /// Quip manages the inference engine, or none is set up yet: every
-    /// curated model offered on this platform, in catalog order.
-    Managed(Vec<CatalogModel>),
+    /// curated model offered on this platform.
+    Managed(CuratedModels),
     /// The saved settings name an inference server Quip does not manage,
     /// which serves its own models.
     ExternalEndpoint,
+}
+
+/// The curated models for this platform, in catalog order, and how one
+/// becomes the model every chat uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CuratedModels {
+    pub models: Vec<CatalogModel>,
+    pub switch: ModelSwitch,
+}
+
+/// How a curated model becomes the model every chat uses, which depends on
+/// the engine the saved settings choose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelSwitch {
+    /// Choosing a downloaded model in `/settings` on the Model row switches
+    /// to it, as llama.cpp on Linux does; `/settings` refuses files that are
+    /// not verified.
+    Settings,
+    /// `/settings` on the Model row also downloads or verifies the model
+    /// before it switches, as managed oMLX on Apple Silicon does.
+    SettingsDownloads,
+    /// No managed engine is set up, or an inference server Quip does not
+    /// manage is: each model's [`CatalogModel::setup`] command sets up the
+    /// managed engine with it.
+    Setup,
+    /// The settings could not be read, so no model's state is known.
+    UnreadableSettings {
+        /// Short and terminal-safe, such as `settings.toml is invalid`.
+        reason: String,
+        /// The command that says what to fix, such as `quip doctor`.
+        doctor: String,
+    },
 }
 
 /// One curated model for this platform and whether its files are on this
@@ -151,6 +183,13 @@ pub struct CatalogModel {
     /// The platform download's size, such as `62.1 GB`.
     pub size: String,
     pub state: CatalogModelState,
+    /// The command that downloads and verifies it, such as
+    /// `quip model download qwen4-standard`, with `--config-dir` when the
+    /// chat's config directory is not the default one.
+    pub download: String,
+    /// The command that sets up the managed engine with it, such as
+    /// `quip setup --model qwen4-standard`.
+    pub setup: String,
 }
 
 /// Where a curated model's files stand, as `quip model download` and the
@@ -162,9 +201,15 @@ pub enum CatalogModelState {
     Installed,
     /// No file of the model is in its directory yet.
     NotDownloaded,
-    /// A download stopped part way, or its files are not verified yet: the
-    /// bytes present, such as `12.3 GB`.
+    /// A download stopped part way: the bytes present, such as `12.3 GB`.
     Partial(String),
+    /// Every file is present at its pinned size, but no receipt matches
+    /// them, as after a restore from a backup: verifying them needs no
+    /// download.
+    Unverified,
+    /// Its directory has nothing yet, but the earlier install has its files,
+    /// which `/settings` and `quip setup` verify and reuse.
+    EarlierInstall,
     /// Its directory or the settings could not be read: a short reason,
     /// such as `permission denied`.
     Unknown(String),

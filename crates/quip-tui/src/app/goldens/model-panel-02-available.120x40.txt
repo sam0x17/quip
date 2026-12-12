@@ -14,7 +14,6 @@
 
 
 
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
  Select Model
@@ -31,8 +30,9 @@
   Effort   off · low · ●high · xhigh
   Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)
 
-  Qwen4 35B A3B Standard (8-bit) is partly downloaded (12.3 GB of 62.1 GB). Run `quip model download qwen4-standard`
-  in a terminal to finish and verify it. Then switch to it in /settings under Model for all Quip agents.
+  Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Choose it in /settings on the Model row to
+  finish the download and switch to it, or run `quip model download qwen4-standard` in a terminal to finish the
+  download only.
 
  ↑↓ navigate · enter copy command · escape cancel
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

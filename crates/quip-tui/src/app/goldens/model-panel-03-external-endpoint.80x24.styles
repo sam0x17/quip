@@ -3,9 +3,9 @@ cursor hidden
 2 0..13 fg=#8b563e
 3 0..34 fg=#ff14be
 4 2..3 reversed
-6 0..11 fg=#ff14be bold
-7 0..21 fg=#8b563e
-7 21..63 fg=#ff14be
+6 0..18 fg=#ff14be bold
+7 0..15 fg=#8b563e
+7 15..36 fg=#ff14be
 8 0..8 fg=#ff14be bold
 9 2..4 fg=#8b563e
 9 4..19 fg=#ef0f31
@@ -20,8 +20,8 @@ cursor hidden
 13 2..11 fg=#ef0f31
 13 11..50 fg=#ff14be
 13 50..61 fg=#8b563e bold
-15 0..72 fg=#ff14be
-16 0..30 fg=#ff14be
+15 0..70 fg=#ff14be
+16 0..11 fg=#ff14be
 17 0..75 fg=#ff14be
 18 0..59 fg=#ff14be
 20 0..42 fg=#ff14be

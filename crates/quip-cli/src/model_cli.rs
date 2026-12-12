@@ -21,7 +21,7 @@ use std::{
 mod inventory;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod settings_transfer;
-pub(crate) use inventory::{Platform, inventory};
+pub(crate) use inventory::{Host, Platform, inventory};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use settings_transfer::{Stage, stage_settings_model};
 
@@ -82,7 +82,7 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
     let args = match action {
         ModelAction::Download(args) => args,
         ModelAction::List(listing) | ModelAction::Available(listing) => {
-            let inventory = inventory(config, Platform::current());
+            let inventory = inventory(config, &Host::current());
             let output = io::stdout().lock();
             let written = if matches!(action, ModelAction::List(_)) {
                 inventory.write_list(listing.json, output)
@@ -103,6 +103,9 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
         .unwrap_or(DEFAULT_MODEL_ID);
     let model = catalog_entry(id).ok_or("unknown model variant")?;
     let manifest = platform_manifest(model)?;
+    if let Some(notice) = inventory::download_notice(Platform::current()) {
+        eprintln!("{notice}");
+    }
     let config = absolute(config)?;
     let store = SettingsStore::open(&config)?;
     let _download_lock = match store.lock_model_download(model.id) {

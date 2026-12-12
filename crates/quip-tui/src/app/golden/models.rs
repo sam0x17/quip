@@ -1,8 +1,9 @@
 //! `/model` with the host's curated catalog, on a fullscreen chat: the
 //! daemon's model under Installed, a Claude model under its provider, and
 //! the standard model, half downloaded, under Available. Highlighting it
-//! dims the effort and context rows and names the command that installs it.
-//! With an external endpoint a note replaces the Available section.
+//! dims the effort and context rows and names what installs it. With an
+//! external endpoint its model is under Inference server, and a note
+//! replaces the Available section.
 
 use super::{super::*, Goldens};
 use crate::{
@@ -18,9 +19,9 @@ use crate::{
 const SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
 const PROJECT: &str = "/work/fixture/project";
 
-/// A fullscreen app attached to an empty chat on the managed model, with
-/// the host's catalog `catalog`.
-fn attached(catalog: ModelCatalog) -> App {
+/// A fullscreen app attached to an empty chat on the managed model, or with
+/// `external` on an inference server's, with the host's catalog `catalog`.
+fn attached(catalog: ModelCatalog, external: bool) -> App {
     let session_id = SessionId::new();
     let branch_id = BranchId::new();
     let mut app = App {
@@ -61,7 +62,14 @@ fn attached(catalog: ModelCatalog) -> App {
         names: Default::default(),
     });
     app.git_branch = Some("main".into());
-    let state = managed_state(&app);
+    let mut state = managed_state(&app);
+    if external {
+        let local = &mut state.models[0];
+        local.id = "qwen3.6-35b".into();
+        local.name = "qwen3.6-35b".into();
+        local.provider = "OpenAI-compatible".into();
+        state.display.model = "qwen3.6-35b".into();
+    }
     chat_model_update(&mut app, &state, None);
     app.set_model_catalog(Some(catalog));
     app.status.clear();
@@ -74,7 +82,7 @@ fn model_panel_screens_match_their_goldens() {
     let mut goldens = Goldens::new();
     for (width, height) in SIZES {
         let (actions, _messages) = mpsc::channel(4);
-        let mut app = attached(curated(CatalogModelState::Partial("12.3 GB".into())));
+        let mut app = attached(curated(CatalogModelState::Partial("12.3 GB".into())), false);
         app.command("/model", &actions);
         goldens.check("model-panel-01-sections", &mut app, width, height);
         app.key(
@@ -87,7 +95,7 @@ fn model_panel_screens_match_their_goldens() {
         );
         goldens.check("model-panel-02-available", &mut app, width, height);
 
-        let mut app = attached(ModelCatalog::ExternalEndpoint);
+        let mut app = attached(ModelCatalog::ExternalEndpoint, true);
         app.command("/model", &actions);
         goldens.check("model-panel-03-external-endpoint", &mut app, width, height);
     }

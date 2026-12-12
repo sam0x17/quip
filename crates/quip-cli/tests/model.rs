@@ -2,67 +2,127 @@
 //! a fresh install has, as text and JSON, without a daemon or a download.
 
 use serde_json::Value;
-use std::{os::unix::fs::PermissionsExt, process::Command};
+use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
 
-fn quip(config: &std::path::Path, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_quip"))
-        .arg("--config-dir")
-        .arg(config)
+const SUPPORTED: bool = cfg!(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+));
+
+/// `quip ARGS` with `home` as HOME and no directory or earlier install
+/// named by the environment.
+fn quip(home: &Path, args: &[&str]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_quip"));
+    command
         .args(args)
-        .env_remove("STRAPON_HOME")
-        .env_remove("STRAPON_CONFIG_HOME")
-        .output()
-        .unwrap();
+        .env("HOME", home)
+        .env_remove(quip_runtime::migration::CONFIG_VAR);
+    for name in [
+        "QUIP_HOME",
+        "QUIP_CONFIG_HOME",
+        "STRAPON_HOME",
+        "STRAPON_CONFIG_HOME",
+    ]
+    .into_iter()
+    .chain(quip_runtime::migration::RUNTIME_VARS)
+    {
+        command.env_remove(name);
+    }
+    let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
 }
 
-#[test]
-fn a_fresh_home_lists_no_installed_models_and_the_downloads_it_offers() {
+fn private_home() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let config = root.path().join("config");
-    let supported = cfg!(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    ));
+    root
+}
 
-    let listed: Value = serde_json::from_str(&quip(&config, &["model", "list", "--json"])).unwrap();
+#[test]
+fn a_fresh_home_lists_no_installed_models_and_the_downloads_it_offers() {
+    let root = private_home();
+    let home = root.path();
+
+    let listed: Value = serde_json::from_str(&quip(home, &["model", "list", "--json"])).unwrap();
     assert_eq!(listed["models"], serde_json::json!([]));
     let available: Value =
-        serde_json::from_str(&quip(&config, &["model", "available", "--json"])).unwrap();
-    let ids: Vec<_> = available["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|model| model["id"].as_str().unwrap().to_owned())
-        .collect();
-    let commands: Vec<_> = available["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|model| model["command"].as_str().unwrap().to_owned())
-        .collect();
-    if supported {
-        assert_eq!(ids, ["qwen4-abliterated", "qwen4-standard"]);
+        serde_json::from_str(&quip(home, &["model", "available", "--json"])).unwrap();
+    let field = |name: &str| -> Vec<String> {
+        available["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model[name].as_str().unwrap().to_owned())
+            .collect()
+    };
+    if SUPPORTED {
+        assert_eq!(field("id"), ["qwen4-abliterated", "qwen4-standard"]);
+        assert_eq!(field("state"), ["not_downloaded", "not_downloaded"]);
+        // The default config directory needs no `--config-dir`.
         assert_eq!(
-            commands,
+            field("command"),
             [
                 "quip model download qwen4-abliterated",
                 "quip model download qwen4-standard"
             ]
         );
-        assert!(quip(&config, &["model", "list"]).starts_with("No curated models are installed."));
-        let shown = quip(&config, &["model", "available"]);
+        assert!(quip(home, &["model", "list"]).starts_with("No curated models are installed."));
+        let shown = quip(home, &["model", "available"]);
         assert!(shown.starts_with("id "), "{shown}");
         assert!(
-            shown.contains("quip model download qwen4-standard"),
+            shown.contains("quip model download qwen4-standard\n"),
             "{shown}"
         );
     } else {
-        assert!(ids.is_empty());
+        assert!(field("id").is_empty());
     }
     // Listing writes nothing, not even the config directory.
-    assert!(!config.exists());
+    assert!(!home.join(".quip").exists());
+}
+
+/// Another config directory is named in the commands, and one Quip cannot
+/// use leaves every model's state unknown, which `list` shows rather than
+/// saying none is installed.
+#[test]
+fn another_config_directory_is_named_and_an_unusable_one_is_a_state() {
+    let root = private_home();
+    let home = root.path();
+    let config = home.join("other config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config_dir = config.to_str().unwrap();
+    let shown = quip(home, &["--config-dir", config_dir, "model", "list"]);
+    let available: Value = serde_json::from_str(&quip(
+        home,
+        &["--config-dir", config_dir, "model", "available", "--json"],
+    ))
+    .unwrap();
+    if !SUPPORTED {
+        return;
+    }
+    assert!(!shown.contains("No curated models"), "{shown}");
+    assert!(
+        shown.contains("could not check: the config directory is not private"),
+        "{shown}"
+    );
+    assert!(shown.contains("`quip doctor --config-dir '"), "{shown}");
+    let listed: Value = serde_json::from_str(&quip(
+        home,
+        &["--config-dir", config_dir, "model", "list", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(listed["models"][0]["verification"], "unknown");
+    assert_eq!(
+        listed["models"][0]["reason"],
+        "the config directory is not private"
+    );
+    let command = available["models"][1]["command"].as_str().unwrap();
+    assert!(
+        command.starts_with("quip model download qwen4-standard --config-dir '")
+            && command.ends_with("other config'"),
+        "{command}"
+    );
+    assert_eq!(available["models"][1]["present_bytes"], Value::Null);
 }

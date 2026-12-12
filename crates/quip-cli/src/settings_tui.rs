@@ -53,7 +53,7 @@ static PREFERENCE_QUEUE: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<
 
 impl Source for SettingsSource {
     fn model_catalog(&self, paths: &RuntimePaths) -> Option<quip_tui::settings::ModelCatalog> {
-        crate::model_cli::inventory(&paths.config, crate::model_cli::Platform::current()).catalog()
+        crate::model_cli::inventory(&paths.config, &crate::model_cli::Host::current()).catalog()
     }
 
     fn instances_only(&self, paths: &RuntimePaths) -> Option<Result<InstancesCheck, String>> {

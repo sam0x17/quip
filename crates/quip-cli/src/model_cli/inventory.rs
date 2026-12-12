@@ -2,8 +2,9 @@
 //! curated model this platform offers and where its files stand. "Installed"
 //! means what `quip model download` and the daemon mean by it: the files in
 //! the model's storage directory match their verification receipt. Only
-//! receipts and file metadata are read, never the weights, so a check takes
-//! milliseconds, and what cannot be read is a model's state, not an error.
+//! receipts, small download records and file metadata are read, never the
+//! weights, so a check takes milliseconds, and what cannot be read is a
+//! model's state, not an error.
 
 use quip_models::{
     catalog::{
@@ -13,13 +14,19 @@ use quip_models::{
     mirror::fetch::human_bytes,
 };
 use quip_runtime::{
+    RuntimePaths,
     engine::{llama_weights, omlx},
+    migration::LegacySource,
     settings::{ExecutionSettings, Settings, SettingsError, SettingsStore},
 };
-use quip_tui::settings::{CatalogModel, CatalogModelState, ModelCatalog};
+use quip_tui::settings::{
+    CatalogModel, CatalogModelState, CuratedModels, ModelCatalog, ModelSwitch,
+};
 use serde_json::{Value, json};
 use std::{
+    fs,
     io::{self, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -60,12 +67,20 @@ impl Platform {
         }
     }
 
-    /// Whether `location` holds `model`'s files as its receipt under
-    /// `config` records them, without rereading the weights.
-    fn verified(self, config: &Path, model: &str, location: &Path) -> bool {
+    /// The canonical directory of `model`'s files at `location` when they
+    /// match the receipt under `config`, without rereading the weights.
+    fn verified(self, config: &Path, model: &str, location: &Path) -> Option<PathBuf> {
         match self {
-            Self::MacMlx => omlx::verified_model_path(config, model, location).is_ok(),
-            Self::LinuxGguf => llama_weights::verified_model_path(config, model, location).is_ok(),
+            Self::MacMlx => omlx::verified_model_path(config, model, location).ok(),
+            Self::LinuxGguf => llama_weights::verified_model_path(config, model, location).ok(),
+        }
+    }
+
+    /// The setup command's flags before `--model`.
+    fn setup(self) -> &'static str {
+        match self {
+            Self::MacMlx => "quip setup",
+            Self::LinuxGguf => "quip setup --linux-candidate",
         }
     }
 
@@ -78,6 +93,32 @@ impl Platform {
     }
 }
 
+/// What the inventory needs to know about the machine besides the config
+/// directory.
+#[derive(Clone, Debug)]
+pub(crate) struct Host {
+    /// `None` where Quip manages no engine, which lists no models.
+    pub(crate) platform: Option<Platform>,
+    /// The earlier install, whose models `/settings` and `quip setup` verify
+    /// and reuse on a Mac.
+    pub(crate) legacy: Option<LegacySource>,
+    /// The config directory a `quip` command without `--config-dir` uses,
+    /// or `None` when it cannot tell.
+    pub(crate) default_config: Option<PathBuf>,
+}
+
+impl Host {
+    pub(crate) fn current() -> Self {
+        Self {
+            platform: Platform::current(),
+            legacy: LegacySource::from_environment(None, None).ok(),
+            default_config: RuntimePaths::from_environment()
+                .ok()
+                .map(|paths| paths.config),
+        }
+    }
+}
+
 /// The engine the saved settings choose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
@@ -85,8 +126,10 @@ pub(crate) enum Backend {
     Managed(String),
     /// An inference server Quip does not manage.
     ExternalEndpoint,
-    /// No engine yet: journal-only, no settings, or settings Quip cannot read.
+    /// No engine yet: journal-only or no settings.
     NotSetUp,
+    /// The settings could not be read: a short reason.
+    Unreadable(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,8 +137,12 @@ pub(crate) enum ModelState {
     /// The files match their verification receipt.
     Installed,
     NotDownloaded,
-    /// Bytes are present, from a stopped download or files not verified yet.
+    /// Bytes are present from a stopped download.
     Partial(u64),
+    /// Every file is present at its pinned size without a matching receipt.
+    Unverified,
+    /// Nothing at the location, but the earlier install has the model.
+    EarlierInstall,
     /// A short reason, such as `permission denied`.
     Unknown(String),
 }
@@ -105,8 +152,9 @@ pub(crate) struct ModelRecord {
     pub(crate) entry: &'static CatalogEntry,
     pub(crate) name: &'static str,
     pub(crate) size_bytes: u64,
-    /// Where `quip model download` puts it; `None` when the settings that
-    /// say so cannot be read.
+    /// Where the model is: the verified directory when it is installed,
+    /// else where `quip model download` puts it; `None` when the settings
+    /// that say so cannot be read.
     pub(crate) location: Option<PathBuf>,
     pub(crate) state: ModelState,
 }
@@ -118,17 +166,24 @@ pub(crate) struct Inventory {
     pub(crate) platform: Option<Platform>,
     pub(crate) backend: Backend,
     pub(crate) models: Vec<ModelRecord>,
+    /// ` --config-dir PATH` when the commands Quip prints must name the
+    /// config directory, which is not the one a bare `quip` uses.
+    config_flag: String,
 }
 
-/// Every curated model `platform` offers, in catalog order, with its state
+/// Every curated model `host` offers, in catalog order, with its state
 /// under the config directory `config`.
-pub(crate) fn inventory(config: &Path, platform: Option<Platform>) -> Inventory {
+pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
     let config = absolute(config);
-    let settings = match SettingsStore::open(&config).and_then(|store| store.load()) {
-        Ok(snapshot) => Ok(snapshot.settings),
-        Err(SettingsError::Missing) => Ok(Settings::default()),
-        Err(_) => Err("settings.toml could not be read"),
+    let config_flag = if host.default_config.as_deref().map(absolute).as_ref() == Some(&config) {
+        String::new()
+    } else {
+        format!(
+            " --config-dir {}",
+            shell_words::quote(&config.to_string_lossy())
+        )
     };
+    let settings = read_settings(&config);
     let backend = match &settings {
         Ok(settings) => match &settings.execution {
             ExecutionSettings::ManagedOmlx(managed) => Backend::Managed(managed.model.clone()),
@@ -136,27 +191,43 @@ pub(crate) fn inventory(config: &Path, platform: Option<Platform>) -> Inventory 
             ExecutionSettings::ExternalQwen(_) => Backend::ExternalEndpoint,
             ExecutionSettings::JournalOnly => Backend::NotSetUp,
         },
-        Err(_) => Backend::NotSetUp,
+        Err(reason) => Backend::Unreadable(reason.clone()),
     };
-    let Some(platform) = platform else {
+    let Some(platform) = host.platform else {
         return Inventory {
-            platform,
+            platform: None,
             backend,
             models: Vec::new(),
+            config_flag,
         };
+    };
+    // Setup and `/settings` reuse the earlier install's copy only on a Mac.
+    let legacy = match (platform, &host.legacy) {
+        (Platform::MacMlx, Some(source)) => source.model_candidates().unwrap_or_default(),
+        _ => Vec::new(),
     };
     let models = MODEL_CATALOG
         .iter()
         .filter_map(|entry| {
             let manifest = platform.manifest(entry)?;
-            let location = settings
+            let mut location = settings
                 .as_ref()
                 .ok()
                 .and_then(|settings| settings.model_storage.destination(&config, entry.id).ok());
             let state = match (&settings, &location) {
-                (Err(reason), _) => ModelState::Unknown((*reason).into()),
+                (Err(reason), _) => ModelState::Unknown(reason.clone()),
                 (Ok(_), None) => ModelState::Unknown("its saved location is invalid".into()),
-                (Ok(_), Some(location)) => state(platform, &config, entry, &manifest, location),
+                (Ok(settings), Some(path)) => {
+                    if let Some(verified) = platform.verified(&config, entry.id, path) {
+                        location = Some(verified);
+                        ModelState::Installed
+                    } else {
+                        let explicit = settings.model_storage.directory.is_some()
+                            || settings.model_storage.locations.contains_key(entry.id);
+                        let earlier = !explicit && legacy.iter().any(|model| model.id == entry.id);
+                        state(&manifest, path, earlier)
+                    }
+                }
             };
             Some(ModelRecord {
                 entry,
@@ -171,21 +242,66 @@ pub(crate) fn inventory(config: &Path, platform: Option<Platform>) -> Inventory 
         platform: Some(platform),
         backend,
         models,
+        config_flag,
     }
 }
 
-fn state(
-    platform: Platform,
-    config: &Path,
-    entry: &CatalogEntry,
-    manifest: &ArtifactManifest,
-    location: &Path,
-) -> ModelState {
-    if platform.verified(config, entry.id, location) {
-        return ModelState::Installed;
+/// The saved settings, the defaults when there are none, or why they
+/// cannot be read, in a few words that name what to fix.
+fn read_settings(config: &Path) -> Result<Settings, String> {
+    let private = |error: &SettingsError| {
+        // "storage must be private and owned by the current user", for the
+        // directory from `open` and for the file from `load`.
+        matches!(error, SettingsError::Invalid(message) if message.contains("must be private"))
+    };
+    let store = SettingsStore::open(config).map_err(|error| match &error {
+        error if private(error) => "the config directory is not private".to_owned(),
+        SettingsError::Io(error) => {
+            format!("the config directory could not be read ({})", error.kind())
+        }
+        _ => "the config directory cannot be used".to_owned(),
+    })?;
+    match store.load() {
+        Ok(snapshot) => Ok(snapshot.settings),
+        Err(SettingsError::Missing) => Ok(Settings::default()),
+        Err(error) if private(&error) => Err("settings.toml is not private".into()),
+        Err(SettingsError::Io(error)) => Err(format!(
+            "settings.toml could not be read ({})",
+            error.kind()
+        )),
+        Err(SettingsError::UnsupportedVersion(_)) => {
+            Err("settings.toml is from a newer Quip".into())
+        }
+        Err(_) => Err("settings.toml is invalid".into()),
+    }
+}
+
+/// Where the files of a model that is not installed stand at `location`.
+/// `earlier` says whether the earlier install has the model and no saved
+/// location overrides it, so setup and `/settings` would reuse that copy
+/// while nothing is at `location`.
+fn state(manifest: &ArtifactManifest, location: &Path, earlier: bool) -> ModelState {
+    // `quip model download` refuses a destination that is not a private
+    // directory of this user, a link to one included.
+    match fs::symlink_metadata(location) {
+        Ok(metadata)
+            if !metadata.is_dir()
+                || metadata.uid() != rustix::process::geteuid().as_raw()
+                || metadata.mode() & 0o077 != 0 =>
+        {
+            return ModelState::Unknown("not a private directory".into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if earlier {
+                return ModelState::EarlierInstall;
+            }
+        }
+        Err(error) => return ModelState::Unknown(error.kind().to_string()),
     }
     match manifest.present_bytes(location) {
         Ok(0) => ModelState::NotDownloaded,
+        Ok(bytes) if bytes >= manifest.total_bytes() => ModelState::Unverified,
         Ok(bytes) => ModelState::Partial(bytes),
         Err(error) => ModelState::Unknown(error.kind().to_string()),
     }
@@ -203,51 +319,107 @@ impl Inventory {
         matches!(&self.backend, Backend::Managed(model) if model == id)
     }
 
+    /// The command that downloads and verifies `entry`.
+    pub(crate) fn download_command(&self, entry: &CatalogEntry) -> String {
+        format!("quip model download {}{}", entry.id, self.config_flag)
+    }
+
+    /// The command that sets up the managed engine with `entry`.
+    fn setup_command(&self, platform: Platform, entry: &CatalogEntry) -> String {
+        format!(
+            "{} --model {}{}",
+            platform.setup(),
+            entry.id,
+            self.config_flag
+        )
+    }
+
+    fn doctor_command(&self) -> String {
+        format!("quip doctor{}", self.config_flag)
+    }
+
+    /// How a curated model becomes the model every chat uses.
+    fn switch(&self, platform: Platform) -> ModelSwitch {
+        match (&self.backend, platform) {
+            (Backend::Unreadable(reason), _) => ModelSwitch::UnreadableSettings {
+                reason: reason.clone(),
+                doctor: self.doctor_command(),
+            },
+            (Backend::Managed(_), Platform::MacMlx) => ModelSwitch::SettingsDownloads,
+            (Backend::Managed(_), Platform::LinuxGguf) => ModelSwitch::Settings,
+            (Backend::NotSetUp | Backend::ExternalEndpoint, _) => ModelSwitch::Setup,
+        }
+    }
+
     /// What `/model` lists: `None` where Quip manages no engine.
     pub(crate) fn catalog(&self) -> Option<ModelCatalog> {
-        self.platform?;
+        let platform = self.platform?;
         if self.backend == Backend::ExternalEndpoint {
             return Some(ModelCatalog::ExternalEndpoint);
         }
-        Some(ModelCatalog::Managed(
-            self.models
-                .iter()
-                .map(|model| CatalogModel {
-                    id: model.entry.id.into(),
-                    name: model.name.into(),
-                    size: human_bytes(model.size_bytes),
-                    state: match &model.state {
-                        ModelState::Installed => CatalogModelState::Installed,
-                        ModelState::NotDownloaded => CatalogModelState::NotDownloaded,
-                        ModelState::Partial(bytes) => {
-                            CatalogModelState::Partial(human_bytes(*bytes))
-                        }
-                        ModelState::Unknown(reason) => CatalogModelState::Unknown(reason.clone()),
-                    },
-                })
-                .collect(),
-        ))
-    }
-
-    /// `quip model list`: the installed curated models.
-    pub(crate) fn write_list(&self, json: bool, mut output: impl Write) -> io::Result<()> {
-        let installed: Vec<_> = self
+        let models = self
             .models
             .iter()
-            .filter(|model| model.state == ModelState::Installed)
+            .map(|model| CatalogModel {
+                id: model.entry.id.into(),
+                name: model.name.into(),
+                size: human_bytes(model.size_bytes),
+                state: match &model.state {
+                    ModelState::Installed => CatalogModelState::Installed,
+                    ModelState::NotDownloaded => CatalogModelState::NotDownloaded,
+                    ModelState::Partial(bytes) => CatalogModelState::Partial(human_bytes(*bytes)),
+                    ModelState::Unverified => CatalogModelState::Unverified,
+                    ModelState::EarlierInstall => CatalogModelState::EarlierInstall,
+                    ModelState::Unknown(reason) => CatalogModelState::Unknown(reason.clone()),
+                },
+                download: self.download_command(model.entry),
+                setup: self.setup_command(platform, model.entry),
+            })
+            .collect();
+        Some(ModelCatalog::Managed(CuratedModels {
+            models,
+            switch: self.switch(platform),
+        }))
+    }
+
+    /// The line that says the settings could not be read, if they could
+    /// not.
+    fn unreadable_line(&self) -> Option<String> {
+        match &self.backend {
+            Backend::Unreadable(reason) => Some(format!(
+                "Quip could not read its settings: {}. `{}` shows what to fix.",
+                crate::terminal_safe(reason),
+                crate::terminal_safe(&self.doctor_command())
+            )),
+            _ => None,
+        }
+    }
+
+    /// `quip model list`: the installed curated models, and those whose
+    /// files could not be checked, which may be installed.
+    pub(crate) fn write_list(&self, json: bool, mut output: impl Write) -> io::Result<()> {
+        let listed: Vec<_> = self
+            .models
+            .iter()
+            .filter(|model| matches!(model.state, ModelState::Installed | ModelState::Unknown(_)))
             .collect();
         if json {
-            let models: Vec<Value> = installed
+            let models: Vec<Value> = listed
                 .iter()
                 .map(|model| {
-                    json!({
+                    let mut record = json!({
                         "id": model.entry.id,
                         "name": model.name,
                         "size_bytes": model.size_bytes,
                         "location": model.location,
                         "verification": "verified",
                         "in_use": self.in_use(model.entry.id),
-                    })
+                    });
+                    if let ModelState::Unknown(reason) = &model.state {
+                        record["verification"] = json!("unknown");
+                        record["reason"] = json!(reason);
+                    }
+                    record
                 })
                 .collect();
             return write_json(
@@ -258,25 +430,27 @@ impl Inventory {
         if self.platform.is_none() {
             return writeln!(output, "{UNSUPPORTED}");
         }
-        if installed.is_empty() {
+        if listed.is_empty() {
             return writeln!(
                 output,
                 "No curated models are installed. `quip model available` lists the models to download."
             );
         }
-        let rows = installed
+        let rows = listed
             .iter()
             .map(|model| {
-                let state = if self.in_use(model.entry.id) {
-                    "verified, in use"
-                } else {
-                    "verified"
+                let state = match (&model.state, self.in_use(model.entry.id)) {
+                    (ModelState::Unknown(reason), _) => {
+                        format!("could not check: {}", crate::terminal_safe(reason))
+                    }
+                    (_, true) => "verified, in use".to_owned(),
+                    (_, false) => "verified".to_owned(),
                 };
                 [
                     model.entry.id.to_owned(),
                     model.name.to_owned(),
                     human_bytes(model.size_bytes),
-                    state.to_owned(),
+                    state,
                     model
                         .location
                         .as_ref()
@@ -289,7 +463,11 @@ impl Inventory {
             ["id", "name", "size", "state", "location"],
             rows,
             &mut output,
-        )
+        )?;
+        if let Some(line) = self.unreadable_line() {
+            writeln!(output, "\n{line}")?;
+        }
+        Ok(())
     }
 
     /// `quip model available`: the curated models not installed, with the
@@ -305,11 +483,13 @@ impl Inventory {
             let models: Vec<Value> = available
                 .iter()
                 .map(|model| {
-                    let (state, present, reason) = match &model.state {
+                    let (state, present) = match &model.state {
                         ModelState::Installed => unreachable!("installed models are left out"),
-                        ModelState::NotDownloaded => ("not_downloaded", 0, None),
-                        ModelState::Partial(bytes) => ("partial", *bytes, None),
-                        ModelState::Unknown(reason) => ("unknown", 0, Some(reason)),
+                        ModelState::NotDownloaded => ("not_downloaded", json!(0)),
+                        ModelState::Partial(bytes) => ("partial", json!(bytes)),
+                        ModelState::Unverified => ("unverified", json!(model.size_bytes)),
+                        ModelState::EarlierInstall => ("earlier_install", json!(0)),
+                        ModelState::Unknown(_) => ("unknown", Value::Null),
                     };
                     let mut record = json!({
                         "id": model.entry.id,
@@ -318,9 +498,10 @@ impl Inventory {
                         "state": state,
                         "present_bytes": present,
                         "location": model.location,
-                        "command": download_command(model.entry),
+                        "in_use": self.in_use(model.entry.id),
+                        "command": self.download_command(model.entry),
                     });
-                    if let Some(reason) = reason {
+                    if let ModelState::Unknown(reason) = &model.state {
                         record["reason"] = json!(reason);
                     }
                     record
@@ -335,15 +516,18 @@ impl Inventory {
                 output,
             );
         }
-        if self.platform.is_none() {
+        let Some(platform) = self.platform else {
             return writeln!(output, "{UNSUPPORTED}");
-        }
+        };
         if external {
             writeln!(
                 output,
                 "Models are managed by your inference server. These downloads are for Quip's \
                  managed engine."
             )?;
+        }
+        if let Some(line) = self.unreadable_line() {
+            writeln!(output, "{line}")?;
         }
         if available.is_empty() {
             return writeln!(
@@ -360,6 +544,8 @@ impl Inventory {
                     ModelState::Partial(bytes) => {
                         format!("partial, {} present", human_bytes(*bytes))
                     }
+                    ModelState::Unverified => "downloaded, not verified".to_owned(),
+                    ModelState::EarlierInstall => "in the earlier install".to_owned(),
                     ModelState::Unknown(reason) => {
                         format!("could not check: {}", crate::terminal_safe(reason))
                     }
@@ -369,7 +555,7 @@ impl Inventory {
                     model.name.to_owned(),
                     human_bytes(model.size_bytes),
                     state,
-                    download_command(model.entry),
+                    crate::terminal_safe(&self.download_command(model.entry)),
                 ]
             })
             .collect();
@@ -378,20 +564,65 @@ impl Inventory {
             rows,
             &mut output,
         )?;
+        let switch = self.switch(platform);
+        if matches!(switch, ModelSwitch::UnreadableSettings { .. }) {
+            return Ok(());
+        }
+        let setup = crate::terminal_safe(&format!(
+            "{} --model ID{}",
+            platform.setup(),
+            self.config_flag
+        ));
         writeln!(
             output,
-            "\nA download stages and verifies the files, and resumes a partial one. To switch \
-             every chat to a downloaded model, choose it in /settings under Model for all Quip \
-             agents."
-        )
+            "\nA download stages and verifies the files, resumes a partial one, and only \
+             verifies files already in place."
+        )?;
+        writeln!(
+            output,
+            "{}",
+            match switch {
+                ModelSwitch::Settings => "To switch every chat to a downloaded model, choose it \
+                                          in /settings on the Model row."
+                    .to_owned(),
+                ModelSwitch::SettingsDownloads => "/settings downloads a model too: choose it \
+                                                   there on the Model row to download it and \
+                                                   switch every chat to it."
+                    .to_owned(),
+                _ => format!(
+                    "To run a model on Quip's managed engine, `{setup}` sets the engine up with \
+                     it, downloading it if needed."
+                ),
+            }
+        )?;
+        if available
+            .iter()
+            .any(|model| model.state == ModelState::EarlierInstall)
+        {
+            let reuse = match switch {
+                ModelSwitch::Setup => format!("`{setup}` verifies"),
+                _ => "choosing the model in /settings on the Model row verifies".to_owned(),
+            };
+            writeln!(
+                output,
+                "A model in the earlier install needs no download: {reuse} and reuses its files."
+            )?;
+        }
+        Ok(())
     }
 }
 
 const UNSUPPORTED: &str = "Quip offers no curated models on this platform: its managed engines \
                            need an Apple Silicon Mac or x86_64 Linux.";
 
-pub(crate) fn download_command(entry: &CatalogEntry) -> String {
-    format!("quip model download {}", entry.id)
+/// What `quip model download` says first on a platform where Quip manages
+/// no engine, where it still downloads the files `target_os` picks.
+pub(crate) fn download_notice(platform: Option<Platform>) -> Option<&'static str> {
+    platform.is_none().then_some(
+        "Notice: Quip manages no inference engine on this platform, which needs an Apple Silicon \
+         Mac or x86_64 Linux, so `quip model list` and /model will not list these files. \
+         Downloading them anyway.",
+    )
 }
 
 fn write_json(value: &Value, mut output: impl Write) -> io::Result<()> {
@@ -425,323 +656,4 @@ fn write_table<const N: usize>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use quip_models::catalog::catalog_entry;
-    use quip_runtime::settings::{ExternalQwenSettings, ManagedLlamaSettings};
-    use std::{
-        fs,
-        os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    };
-
-    /// A throwaway home with a private `.quip`, canonical so receipts name
-    /// the paths the checks see.
-    fn home() -> (tempfile::TempDir, PathBuf) {
-        let root = tempfile::tempdir().unwrap();
-        let config = root.path().canonicalize().unwrap().join(".quip");
-        fs::DirBuilder::new().mode(0o700).create(&config).unwrap();
-        (root, config)
-    }
-
-    /// Sparse files of the pinned sizes with a receipt that records them,
-    /// as a finished `quip model download` leaves them.
-    fn install(platform: Platform, config: &Path, model: &str) {
-        let weights = config.join("models").join(model);
-        match platform {
-            Platform::MacMlx => omlx::sparse_verified_fixture(config, model, &weights),
-            Platform::LinuxGguf => {
-                llama_weights::sparse_verified_fixture(config, model, &weights);
-            }
-        }
-    }
-
-    /// The first pinned file of `model` in place at its full size, and no
-    /// receipt: a download that stopped after one file. Returns its size.
-    fn start_download(platform: Platform, config: &Path, model: &str) -> u64 {
-        let manifest = platform.manifest(catalog_entry(model).unwrap()).unwrap();
-        let artifact = &manifest.artifacts()[0];
-        let path = config.join("models").join(model).join(artifact.path());
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path.parent().unwrap())
-            .unwrap();
-        fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap()
-            .set_len(artifact.size())
-            .unwrap();
-        artifact.size()
-    }
-
-    fn text(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> String {
-        let mut output = Vec::new();
-        write(&mut output).unwrap();
-        String::from_utf8(output).unwrap()
-    }
-
-    /// A table row's cells, which are two or more spaces apart.
-    fn cells(row: &str) -> Vec<&str> {
-        row.split("  ")
-            .map(str::trim)
-            .filter(|cell| !cell.is_empty())
-            .collect()
-    }
-
-    fn json(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Value {
-        serde_json::from_str(&text(write)).unwrap()
-    }
-
-    /// A fresh home has nothing installed and offers both curated models,
-    /// each with its size and the command that downloads it, and writes no
-    /// file to find that out.
-    #[test]
-    fn a_fresh_home_lists_both_curated_models_as_available() {
-        for platform in [Platform::MacMlx, Platform::LinuxGguf] {
-            let (_root, config) = home();
-            let inventory = inventory(&config, Some(platform));
-            assert_eq!(inventory.backend, Backend::NotSetUp);
-            assert_eq!(
-                text(|output| inventory.write_list(false, output)),
-                "No curated models are installed. `quip model available` lists the models to \
-                 download.\n"
-            );
-            assert_eq!(
-                json(|output| inventory.write_list(true, output)),
-                json!({ "platform": platform.label(), "models": [] })
-            );
-            let shown = text(|output| inventory.write_available(false, output));
-            let lines: Vec<&str> = shown.lines().collect();
-            assert_eq!(
-                lines[0].split_whitespace().collect::<Vec<_>>(),
-                ["id", "name", "size", "state", "install", "with"]
-            );
-            let standard = catalog_entry("qwen4-standard").unwrap();
-            let size = platform.manifest(standard).unwrap().total_bytes();
-            assert_eq!(
-                cells(lines[2]),
-                [
-                    "qwen4-standard",
-                    platform.model_name(standard),
-                    &human_bytes(size),
-                    "not downloaded",
-                    "quip model download qwen4-standard",
-                ],
-                "{shown}"
-            );
-            assert!(lines[1].starts_with("qwen4-abliterated  "), "{shown}");
-            assert!(
-                shown.ends_with(
-                    "\nA download stages and verifies the files, and resumes a partial one. To \
-                     switch every chat to a downloaded model, choose it in /settings under Model \
-                     for all Quip agents.\n"
-                ),
-                "{shown}"
-            );
-            let listed = json(|output| inventory.write_available(true, output));
-            assert_eq!(listed["platform"], platform.label());
-            assert_eq!(listed["external_endpoint"], false);
-            assert_eq!(
-                listed["models"][1],
-                json!({
-                    "id": "qwen4-standard",
-                    "name": platform.model_name(standard),
-                    "size_bytes": size,
-                    "state": "not_downloaded",
-                    "present_bytes": 0,
-                    "location": config.join("models/qwen4-standard"),
-                    "command": "quip model download qwen4-standard",
-                })
-            );
-            assert_eq!(fs::read_dir(&config).unwrap().count(), 0, "nothing written");
-        }
-    }
-
-    /// A model whose files match their receipt is installed, and one whose
-    /// download stopped is available with the bytes it has, on each
-    /// platform's own artifacts; `/model` gets the same states.
-    #[test]
-    fn receipts_make_a_model_installed_and_present_files_partial() {
-        for platform in [Platform::MacMlx, Platform::LinuxGguf] {
-            let (_root, config) = home();
-            install(platform, &config, "qwen4-abliterated");
-            let present = start_download(platform, &config, "qwen4-standard");
-            let inventory = inventory(&config, Some(platform));
-            let states: Vec<_> = inventory
-                .models
-                .iter()
-                .map(|model| (model.entry.id, model.state.clone()))
-                .collect();
-            assert_eq!(
-                states,
-                [
-                    ("qwen4-abliterated", ModelState::Installed),
-                    ("qwen4-standard", ModelState::Partial(present)),
-                ]
-            );
-
-            let abliterated = catalog_entry("qwen4-abliterated").unwrap();
-            let location = config.join("models/qwen4-abliterated");
-            let shown = text(|output| inventory.write_list(false, output));
-            let lines: Vec<&str> = shown.lines().collect();
-            assert_eq!(lines.len(), 2, "{shown}");
-            assert_eq!(
-                cells(lines[1]),
-                [
-                    "qwen4-abliterated",
-                    platform.model_name(abliterated),
-                    &human_bytes(platform.manifest(abliterated).unwrap().total_bytes()),
-                    "verified",
-                    &location.display().to_string(),
-                ]
-            );
-            let listed = json(|output| inventory.write_list(true, output));
-            assert_eq!(listed["models"][0]["id"], "qwen4-abliterated");
-            assert_eq!(listed["models"][0]["verification"], "verified");
-            assert_eq!(listed["models"][0]["in_use"], false);
-            assert_eq!(listed["models"][0]["location"], json!(location));
-            assert_eq!(listed["models"].as_array().unwrap().len(), 1);
-
-            let shown = text(|output| inventory.write_available(false, output));
-            assert!(!shown.contains("qwen4-abliterated"), "{shown}");
-            assert!(
-                shown.contains(&format!(
-                    "partial, {} present  quip model download qwen4-standard",
-                    human_bytes(present)
-                )),
-                "{shown}"
-            );
-            let available = json(|output| inventory.write_available(true, output));
-            assert_eq!(available["models"].as_array().unwrap().len(), 1);
-            assert_eq!(available["models"][0]["state"], "partial");
-            assert_eq!(available["models"][0]["present_bytes"], present);
-
-            let Some(ModelCatalog::Managed(catalog)) = inventory.catalog() else {
-                panic!("a managed catalog");
-            };
-            assert_eq!(catalog[0].state, CatalogModelState::Installed);
-            assert_eq!(
-                catalog[1].state,
-                CatalogModelState::Partial(human_bytes(present))
-            );
-            assert_eq!(catalog[1].id, "qwen4-standard");
-
-            // A file changed after verification no longer matches the
-            // receipt, so the model is not installed.
-            let manifest = platform.manifest(abliterated).unwrap();
-            let file = location.join(manifest.artifacts()[0].path());
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-            let inventory = super::inventory(&config, Some(platform));
-            assert_eq!(
-                inventory.models[0].state,
-                ModelState::Partial(manifest.total_bytes())
-            );
-        }
-    }
-
-    /// The engine the settings choose decides "in use" and whether `/model`
-    /// offers downloads at all; settings Quip cannot read make every state
-    /// unknown rather than an error.
-    #[test]
-    fn the_saved_engine_marks_the_model_in_use_or_hands_models_to_the_server() {
-        let (_root, config) = home();
-        let store = SettingsStore::open(&config).unwrap();
-        let saved = store
-            .initialize(Settings {
-                execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
-                ..Settings::default()
-            })
-            .unwrap();
-        install(Platform::LinuxGguf, &config, "qwen4-abliterated");
-        let inventory = inventory(&config, Some(Platform::LinuxGguf));
-        assert_eq!(
-            inventory.backend,
-            Backend::Managed("qwen4-abliterated".into())
-        );
-        let shown = text(|output| inventory.write_list(false, output));
-        assert!(shown.contains("  verified, in use  "), "{shown}");
-        assert_eq!(
-            json(|output| inventory.write_list(true, output))["models"][0]["in_use"],
-            true
-        );
-
-        store
-            .update(
-                &saved.stamp,
-                Settings {
-                    execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings::default()),
-                    ..Settings::default()
-                },
-            )
-            .unwrap();
-        let inventory = super::inventory(&config, Some(Platform::LinuxGguf));
-        assert_eq!(inventory.catalog(), Some(ModelCatalog::ExternalEndpoint));
-        let shown = text(|output| inventory.write_available(false, output));
-        assert!(
-            shown.starts_with(
-                "Models are managed by your inference server. These downloads are for Quip's \
-                 managed engine.\n"
-            ),
-            "{shown}"
-        );
-        assert_eq!(
-            json(|output| inventory.write_available(true, output))["external_endpoint"],
-            true
-        );
-
-        fs::write(config.join("settings.toml"), "schema_version = [").unwrap();
-        let inventory = super::inventory(&config, Some(Platform::LinuxGguf));
-        assert!(
-            inventory.models.iter().all(|model| model.state
-                == ModelState::Unknown("settings.toml could not be read".into()))
-        );
-        let shown = text(|output| inventory.write_available(false, output));
-        assert!(
-            shown.contains("could not check: settings.toml could not be read"),
-            "{shown}"
-        );
-    }
-
-    /// A storage directory Quip cannot read is a short state.
-    #[test]
-    fn an_unreadable_model_directory_is_a_state_not_an_error() {
-        let (_root, config) = home();
-        let models = config.join("models");
-        fs::DirBuilder::new().mode(0o700).create(&models).unwrap();
-        start_download(Platform::MacMlx, &config, "qwen4-standard");
-        fs::set_permissions(&models, fs::Permissions::from_mode(0o000)).unwrap();
-        let inventory = inventory(&config, Some(Platform::MacMlx));
-        fs::set_permissions(&models, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(
-            inventory.models[1].state,
-            ModelState::Unknown("permission denied".into())
-        );
-        let Some(ModelCatalog::Managed(catalog)) = inventory.catalog() else {
-            panic!("a managed catalog");
-        };
-        assert_eq!(
-            catalog[1].state,
-            CatalogModelState::Unknown("permission denied".into())
-        );
-    }
-
-    /// Where Quip manages no engine there are no curated models to list.
-    #[test]
-    fn an_unsupported_platform_lists_nothing() {
-        let (_root, config) = home();
-        let inventory = inventory(&config, None);
-        assert!(inventory.models.is_empty());
-        assert_eq!(inventory.catalog(), None);
-        assert_eq!(
-            text(|output| inventory.write_available(false, output)),
-            format!("{UNSUPPORTED}\n")
-        );
-        assert_eq!(
-            json(|output| inventory.write_list(true, output)),
-            json!({ "platform": null, "models": [] })
-        );
-    }
-}
+mod tests;

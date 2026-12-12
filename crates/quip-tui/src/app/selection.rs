@@ -111,6 +111,14 @@ pub(super) struct Flash {
     until: Instant,
 }
 
+#[cfg(test)]
+impl Flash {
+    /// What it says, for other modules' tests.
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 /// The document rows of the last frame, which selections read their text from.
 pub(super) struct Rows<'a> {
     lines: &'a [Line<'static>],

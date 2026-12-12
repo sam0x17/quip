@@ -4,8 +4,8 @@
  Models available from this daemon
 >
 
-  Installed
-→ ✓ qwen4-abliterated  Qwen4 35B A3B Uncensored (8-bit)  [oMLX]
+  Inference server
+→ ✓ qwen3.6-35b  [OpenAI-compatible]
   Claude
     claude-opus-5-5  Claude Opus 5.5  [Claude]
   Models are managed by your inference server.
@@ -13,12 +13,12 @@
   Effort   off · low · ●high · xhigh
   Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)
 
-  Model Name: Qwen4 35B A3B Uncensored (8-bit). Enter applies the model,
-  effort and context together.
+  Model Name: qwen3.6-35b. Enter applies the model, effort and context
+  together.
   Effective ceiling 1,048,576 tokens (configured backend limit). Raising it
   requires a larger context_tokens in the backend settings.
 
  ↑↓ navigate · enter apply · escape cancel
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-0.0%/1.0M (auto)                                 (oMLX) qwen4-abliterated • high
+0.0%/1.0M (auto)                          (OpenAI-compatible) qwen3.6-35b • high
