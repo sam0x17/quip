@@ -210,6 +210,8 @@ fn help_is_safe_and_names_the_contract() {
             assert!(help.contains(expected), "{expected:?} in:\n{help}");
         }
         assert!(!help.contains("--attach"), "{help}");
+        assert!(!help.contains("--tui-mode"), "{help}");
+        assert!(help.contains("\"retryable\""), "{help}");
     }
     let mut short = fixture.bare();
     let output = short.args(["deliver", "-h"]).output().unwrap();
@@ -220,6 +222,34 @@ fn help_is_safe_and_names_the_contract() {
         entries(&fixture.root.path().join("home")),
         Vec::<String>::new()
     );
+}
+
+/// A host probes for the command by its help, which names `quip deliver`
+/// and `--message-id` whatever the executable is called.
+#[test]
+fn the_help_probe_does_not_depend_on_the_executable_name() {
+    let fixture = Fixture::new();
+    let bin = fixture.root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let renamed = bin.join("quip-nightly");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_quip"), &renamed).unwrap();
+    let output = Process::new(&renamed)
+        .current_dir(fixture.work())
+        .env("HOME", fixture.root.path().join("home"))
+        .env_remove("QUIP_HOME")
+        .env_remove("QUIP_CONFIG_HOME")
+        .args(["deliver", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        help.contains("Usage: quip deliver --session <UUID>"),
+        "{help}"
+    );
+    assert!(help.contains("--message-id <UUID>"), "{help}");
+    assert!(!help.contains("quip-nightly"), "{help}");
 }
 
 /// Bad arguments and bodies exit 2 with a stable code before any daemon is
@@ -347,6 +377,127 @@ fn no_daemon_exits_8_after_a_bounded_wait() {
     );
 }
 
+/// A socket a killed daemon left behind was a daemon: delivery waits for
+/// its successor past the short wait for a socket that never was, through
+/// the moment the socket is gone, and delivers once the new one answers.
+#[test]
+fn a_restarting_daemon_is_waited_for_past_the_socket_wait() {
+    let fixture = Fixture::new();
+    let chat = fixture.chat("Restarting");
+    let socket = fixture.state().join("daemon.sock");
+    assert!(socket.exists(), "a killed daemon leaves its socket");
+    let mut command = fixture.command();
+    let mut child = command
+        .arg("deliver")
+        .args(arguments(&chat.to_string(), "gent:alice", MESSAGE))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"Deployed.").unwrap();
+    let started = Instant::now();
+    thread::sleep(Duration::from_millis(3500));
+    std::fs::remove_file(&socket).unwrap();
+    thread::sleep(Duration::from_millis(600));
+    let _daemon = fixture.journal_daemon();
+    let output = child.wait_with_output().unwrap();
+    let (receipt, status) = answer(&output);
+    assert_eq!(status, 0, "{output:?}");
+    assert_eq!(receipt["disposition"], "held", "{receipt}");
+    assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+/// A daemon that accepts the connection and never answers ends the wait:
+/// delivery exits 8 with a code a host may retry, after the answer wait.
+#[test]
+fn a_daemon_that_never_answers_exits_8() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.state()).unwrap();
+    let listener =
+        std::os::unix::net::UnixListener::bind(fixture.state().join("daemon.sock")).unwrap();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => held.push(stream),
+                Err(_) => return,
+            }
+        }
+    });
+    let session = SessionId::new().to_string();
+    let started = Instant::now();
+    let output = deliver(
+        fixture.command(),
+        &arguments(&session, "gent:alice", MESSAGE),
+        b"Hello.",
+    );
+    let waited = started.elapsed();
+    let (value, status) = answer(&output);
+    assert_eq!(status, 8, "{output:?}");
+    assert_eq!(value["error"]["code"], "daemon_unreachable", "{value}");
+    assert_eq!(value["error"]["retryable"], true, "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not answer within 20 seconds"),
+        "{value}"
+    );
+    assert!(waited >= Duration::from_secs(19), "{waited:?}");
+    assert!(waited < Duration::from_secs(30), "{waited:?}");
+}
+
+/// A user service that is stopped, as `quip stop` leaves it, starts no
+/// daemon: delivery waits its few seconds and says to run `quip start`.
+#[test]
+fn a_stopped_service_is_named_in_the_refusal() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.state()).unwrap();
+    let service = fixture.config().join("service");
+    std::fs::create_dir_all(&service).unwrap();
+    std::fs::write(
+        service.join("owner.json"),
+        json!({
+            "application": "quip",
+            "version": 1,
+            "generation": 1,
+            "current": {
+                "executable": "/nonexistent/quip",
+                "contents": "<plist/>",
+                "digest": "d",
+                "installed": true,
+                "enabled": false,
+                "inhibited": true,
+            },
+            "previous": null,
+            "pending": null,
+            "shutdown_ticket": null,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let session = SessionId::new().to_string();
+    let started = Instant::now();
+    let output = deliver(
+        fixture.command(),
+        &arguments(&session, "gent:alice", MESSAGE),
+        b"Hello.",
+    );
+    let waited = started.elapsed();
+    assert_eq!(error_code(&output), ("daemon_unreachable".to_owned(), 8));
+    let (value, _) = answer(&output);
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("quip start"),
+        "{value}"
+    );
+    assert!(waited >= Duration::from_secs(4), "{waited:?}");
+    assert!(waited < Duration::from_secs(15), "{waited:?}");
+}
+
 /// A daemon that keeps only the journal holds the mail until an engine
 /// runs. An identical resend returns the original receipt, before and after
 /// a restart, other content under the same message ID conflicts, and the
@@ -382,16 +533,13 @@ fn held_mail_is_delivered_once_and_resends_return_the_receipt() {
             "run_id": null,
             "deferred_until": null,
             "accepted_at": accepted_at,
+            "state": {"kind": "held", "reason": {"kind": "engine_stopped"}},
             "text": receipt["text"],
         })
     );
-    assert!(
-        receipt["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("Delivered to "),
-        "{receipt}"
-    );
+    let text = receipt["text"].as_str().unwrap();
+    assert!(text.starts_with("Delivered and held because "), "{receipt}");
+    assert!(!text.contains("Gent host"), "receipts never name the chat");
     let original = receipt.clone();
     let duplicate = |receipt: &Value| {
         let mut expected = original.clone();
@@ -676,6 +824,10 @@ fn busy_mail_survives_a_killed_daemon_and_is_read_once() {
     let mut expected = receipt.clone();
     expected["duplicate"] = json!(true);
     expected["run_id"] = Value::Null;
+    // The receipt is the original; its state is where the mail stands now.
+    assert_eq!(receipt["state"]["kind"], "pending", "{receipt}");
+    assert_eq!(resent["state"]["kind"], "held", "{resent}");
+    expected["state"] = resent["state"].clone();
     assert_eq!(resent, expected);
     let unread = fixture.json(&["agents", &session, "inbox", "--unread"]);
     assert_eq!(unread.as_array().map(Vec::len), Some(1), "{unread}");
