@@ -595,7 +595,10 @@ journal format or the library APIs.
   again when the daemon is back. Print mode waits too, also when it starts
   during the update, and follows an accepted turn on the new daemon. A
   launch with `--model` or `--models`, which lists the daemon's models
-  first, waits the same way. A terminal whose daemon came back newer says to
+  first, waits the same way, and so does the chat that `--session` or
+  `--fork` opens, whose import or copy goes again to the next daemon when
+  the old one refused it while draining. Ctrl-C ends a terminal launch's
+  wait with exit 130. A terminal whose daemon came back newer says to
   reopen the chat with `quip resume <id>` instead of a version mismatch, and
   errors that remain name the daemon socket and what failed.
 - A turn whose model does not fit in the memory free now, as oMLX answers

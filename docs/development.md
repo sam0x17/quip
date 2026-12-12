@@ -6960,8 +6960,14 @@ come first. Opening it then waits for a daemon as the terminal and print
 mode wait for theirs: through an update, restart or start of the user
 service, saying `quip: Updating Quip to 1e0240e8…` or the other state on
 stderr, or in print mode's lines and `status` records, and exiting 8 with
-what to do once the state's wait runs out. The model catalog that `--model`
-or `--models` reads waits the same way. A terminal launch waits at most two
+what to do once the state's wait runs out. Ctrl-C ends a terminal launch's
+wait with exit 130, even after the update prompt has taken Ctrl-C over. An
+import or a fork that a daemon refuses because it drains to stop made
+nothing, so it is sent again to the next daemon; a fork whose connection
+dropped is not, since the copy may exist. A step that waited and then fails
+on the next daemon, such as for a chat it does not have, says first that the
+daemon is back. The model catalog that `--model` or `--models` reads waits
+the same way. A terminal launch waits at most two
 seconds for a daemon that is running to take the lookup's first connection
 and to answer each of its requests, as the terminal waits for each of its
 own replies, and otherwise prints `Error: daemon connection timed out; run
