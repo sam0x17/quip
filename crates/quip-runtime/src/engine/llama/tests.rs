@@ -762,6 +762,39 @@ fn a_staged_split_carries_each_gpus_share_to_its_placement_check() {
     }
 }
 
+/// A staged split hands the production router each GPU's part of the
+/// model, which sizes the free memory a load needs on that GPU, and the
+/// pinned host memory of the split's graph inputs at the launch's context,
+/// which a load needs beside the 16 GiB floor; partial offload keeps both,
+/// since llama.cpp's fit may still put every layer on the GPUs. A launch on
+/// one GPU or none has no split, so its load needs today's figures.
+#[test]
+fn a_staged_split_carries_each_gpus_part_to_its_admission() {
+    let staged = |device: Option<GpuSet>, allow_partial_offload| {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.context_tokens = 262_144;
+        config.allow_partial_offload = allow_partial_offload;
+        fs::write(&config.executable, []).unwrap();
+        let Prepared { split, .. } = config.prepare_blocking(device.as_ref()).unwrap();
+        split
+    };
+    let split = load::SplitLoad {
+        layout: *fake_router::q3_layout(),
+        devices: fake_router::split_loads(&[20, 22]),
+        host_bytes: PIPELINE_MODE.host_bytes(262_144),
+    };
+    for partial in [false, true] {
+        assert_eq!(
+            staged(Some(two_gpus(unreadable_gpu())), partial).as_ref(),
+            Some(&split),
+            "partial offload {partial}"
+        );
+        assert_eq!(staged(Some(device(unreadable_gpu())), partial), None);
+        assert_eq!(staged(None, partial), None);
+    }
+}
+
 #[test]
 fn the_cpu_fixture_profile_keeps_every_layer_off_the_gpu() {
     let root = private_temp();
@@ -908,7 +941,7 @@ fn model_state_reads_a_failed_load_and_its_exit_code() {
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
     use super::*;
-    use crate::engine::llama::fake_router::memory;
+    use crate::engine::llama::fake_router::{memory, split_memory};
     use quip_types::EngineActivity;
     use std::{
         io::{BufRead, BufReader},
@@ -1494,6 +1527,120 @@ pub(crate) mod linux {
         assert!(!generation.join("model-state").exists());
         drop(lease);
         engine.stop(false).await.unwrap();
+    }
+
+    /// Drive `dispatch` until the engine's GPU wait reads `expected`; the
+    /// dispatch must not end before it does.
+    async fn until_gpu_wait<F>(engine: &LlamaEngine, dispatch: &mut F, expected: &str)
+    where
+        F: std::future::Future<Output = Result<(), String>> + Unpin,
+    {
+        let waited = timeout(Duration::from_secs(15), async {
+            loop {
+                tokio::select! {
+                    result = &mut *dispatch => panic!("the dispatch must wait, not end with {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                if engine.gpu_wait().as_deref() == Some(expected) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "the dispatch never waited with {expected:?}; it waits with {:?}",
+            engine.gpu_wait()
+        );
+    }
+
+    /// A launch on two GPUs admits its loads on each: the dispatch waits
+    /// while another compute job uses GPU 1, then while GPU 1 has less free
+    /// memory than its share of the model needs, and each wait names GPU 1
+    /// in the engine's `gpu_wait` with how to run without it. Once GPU 1 is
+    /// free the split loads. Only the split's own need holds the second
+    /// wait: the whole model's estimate at this context, 19,413 MiB, fits
+    /// GPU 0's free memory.
+    #[tokio::test]
+    async fn a_split_waits_for_gpu_1_by_name_and_loads_once_it_is_free() {
+        let root = private_temp();
+        let config = fixture(root.path());
+        let generation = config.working_directory.clone();
+        let gpu_at = |index: usize, free_mib, foreign| gpu::DeviceState {
+            uuid: FIXTURE_GPUS[index].into(),
+            index: Some(index as u32),
+            free_mib,
+            total_mib: Some(24_564),
+            foreign,
+            ..gpu::DeviceState::default()
+        };
+        let python = vec![gpu::ComputeApp {
+            pid: 48_213,
+            name: Some("python3".into()),
+            used_mib: Some(600),
+        }];
+        let reading = Arc::new(std::sync::Mutex::new(gpu::GpuState {
+            available_ram_kib: 64 * 1024 * 1024,
+            devices: vec![gpu_at(0, 24_066, Vec::new()), gpu_at(1, 23_416, python)],
+        }));
+        let read = reading.clone();
+        let set = two_gpus(Arc::new(move |_| Ok(read.lock().unwrap().clone())));
+        let mut engine = launch_router_on(config, Some(set)).await;
+        let gate = engine.gate();
+        // A full split load reports each GPU's share of the weights.
+        fs::write(
+            generation.join("memory"),
+            split_memory(&[20, 22], 4_096, 4).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            generation.join("metrics"),
+            "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
+        )
+        .unwrap();
+
+        let lease = gate.acquire().unwrap();
+        let mut dispatch = gate.check_dispatch();
+        until_gpu_wait(
+            &engine,
+            &mut dispatch,
+            "Another compute job is using GPU 1 (GPU-00000002…). Process 48213 (python3) uses 600 \
+             MiB on GPU 1. To run without GPU 1, run quip settings set capacity.gpus 0, then quip \
+             engine restart --force, which ends this turn.",
+        )
+        .await;
+        // The job ends, but GPU 1 has less free memory than the estimate of
+        // its share at 4,096 tokens.
+        reading.lock().unwrap().devices[1] = gpu_at(1, 10_000, Vec::new());
+        until_gpu_wait(
+            &engine,
+            &mut dispatch,
+            "GPU 1 (GPU-00000002…) has 10,000 MiB free; its share of the 4,096-token context \
+             needs an estimated 10,460 MiB. No compute process uses GPU 1. Unless a display or \
+             other non-compute use releases memory, its share of the context does not fit GPU \
+             1; lower context_tokens. To run without GPU 1, run quip settings set capacity.gpus \
+             0, then quip engine restart --force, which ends this turn.",
+        )
+        .await;
+        // The router never saw a load.
+        assert!(!generation.join("model-state").exists());
+
+        // Once GPU 1 has the memory, the next reading admits the dispatch
+        // and the split loads.
+        reading.lock().unwrap().devices[1] = gpu_at(1, 24_016, Vec::new());
+        timeout(Duration::from_secs(15), dispatch)
+            .await
+            .expect("the dispatch kept waiting")
+            .unwrap();
+        assert_eq!(engine.gpu_wait(), None);
+        assert_eq!(
+            fs::read_to_string(generation.join("model-state")).unwrap(),
+            "loaded"
+        );
+        let worker = model_pid(&generation);
+        drop(lease);
+        engine.stop(false).await.unwrap();
+        kill_process(worker, Signal::KILL).unwrap();
     }
 
     #[tokio::test]
