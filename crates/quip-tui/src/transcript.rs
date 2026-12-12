@@ -317,13 +317,44 @@ struct ToolPreview {
     /// What the call acts on, named as every view names it (`tool_target`).
     target: Option<String>,
     /// The file or directory a read, write, edit or ls call names, which its title links to.
-    path: Option<String>,
+    path: Option<CallPath>,
     /// What an agent tool's arguments say.
     agent: Option<Box<agent::AgentCall>>,
     /// A high-risk action for this call and its rendered notice, shown only
     /// in a turn that has already read data and whose request did not name
     /// every target itself.
     risk: Option<(String, quip_types::untrusted::RiskFinding)>,
+}
+
+impl ToolPreview {
+    /// The file or directory a read, write, edit or ls call names, which its title links to.
+    fn path(&self) -> Option<&str> {
+        match self.path.as_ref()? {
+            CallPath::Detail => Some(&self.detail),
+            CallPath::Own(path) => Some(path),
+        }
+    }
+}
+
+/// Where a call's [`ToolPreview::path`] is held.
+#[derive(Debug)]
+enum CallPath {
+    /// The call's `detail` shows all of the path.
+    Detail,
+    /// The path, which `detail` shows cut, cleaned or not at all.
+    Own(String),
+}
+
+impl CallPath {
+    /// How a call whose `detail` is shown holds `path`: in the detail when it shows all of it,
+    /// otherwise on its own while it fits in `budget`, which it then takes from.
+    fn of(path: String, detail: &str, budget: &mut usize) -> Option<Self> {
+        if path == detail {
+            return Some(Self::Detail);
+        }
+        *budget = budget.checked_sub(path.len())?;
+        Some(Self::Own(path))
+    }
 }
 
 /// `Failed` holds a failed model attempt's sanitized diagnostic and the
@@ -1090,7 +1121,12 @@ impl Transcript {
             .as_ref()
             .and_then(|json| agent::AgentCall::parse(&name, json))
             .map(Box::new);
-        let path = parsed.as_ref().and_then(|json| call_path(&name, json));
+        // One call's path needs no budget beyond its own limit.
+        let mut budget = usize::MAX;
+        let path = parsed
+            .as_ref()
+            .and_then(|json| call_path(&name, json))
+            .and_then(|path| CallPath::of(path, &detail, &mut budget));
         let preview = ToolPreview {
             id: None,
             detail,
@@ -2292,6 +2328,8 @@ fn clip_columns(text: &str, width: usize) -> String {
 struct Builder {
     sections: Vec<Section>,
     bytes: usize,
+    /// What is left for the paths of file tools' calls that their details do not show whole.
+    path_bytes: usize,
     scan_remaining: usize,
     reasoning_remaining: usize,
     reasoning_scan_remaining: usize,
@@ -2305,6 +2343,7 @@ impl Builder {
         Self {
             sections: Vec::new(),
             bytes: 0,
+            path_bytes: MAX_NODE_BYTES,
             scan_remaining: MAX_SCAN_BYTES,
             reasoning_remaining: 4 * 1024,
             reasoning_scan_remaining: 16 * 1024,
@@ -2482,15 +2521,14 @@ impl Builder {
                         .filter(|_| !interrupted);
                     let agent = agent::AgentCall::parse(&name, arguments)
                         .filter(|agent| agent.bytes() + 256 <= self.remaining());
-                    let path = call_path(&name, arguments).filter(|path| {
-                        path.len() + detail.len() + range.len() + name.len() + 64
-                            <= self.remaining()
-                    });
+                    // A path the detail does not show whole takes from its own budget, which
+                    // leaves what the call shows as it was without links.
+                    let path = call_path(&name, arguments)
+                        .and_then(|path| CallPath::of(path, &detail, &mut self.path_bytes));
                     self.bytes += id.as_ref().map_or(0, String::len)
                         + detail.len()
                         + range.len()
                         + target.as_ref().map_or(0, String::len)
-                        + path.as_ref().map_or(0, String::len)
                         + agent.as_ref().map_or(0, agent::AgentCall::bytes);
                     let risk = (!interrupted)
                         .then(|| quip_types::untrusted::classify(&name, arguments))
@@ -3759,6 +3797,69 @@ mod tests {
         assert!(expanded.contains("private reasoning body"));
         assert!(expanded.contains("requested-file"));
         assert!(expanded.contains("tool output body"));
+    }
+
+    /// The previews of the calls in an assistant message that makes `calls`.
+    fn call_previews(calls: impl IntoIterator<Item = (String, String)>) -> Vec<ToolPreview> {
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.content = calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, path))| ContentBlock::ToolCall {
+                call_id: format!("call-{index}"),
+                name,
+                arguments: serde_json::json!({ "path": path }),
+                item: None,
+            })
+            .collect();
+        entry(&node(NodePayload::Message(assistant)))
+            .sections
+            .into_iter()
+            .filter_map(|section| match section.kind {
+                Kind::Tool(preview) => Some(preview),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_tool_path_its_detail_shows_takes_no_more_of_the_preview() {
+        // 39 reads of 150-byte paths keep their targets and details in a message's preview, as
+        // before their paths linked, since each detail is its path.
+        let path = |index: usize| format!("src/{index:02}/{}", "p".repeat(143));
+        let previews = call_previews((0..45).map(|index| ("read".to_owned(), path(index))));
+        let kept = previews
+            .iter()
+            .take_while(|preview| !preview.detail.is_empty())
+            .count();
+        assert_eq!(kept, 39);
+        for (index, preview) in previews[..kept].iter().enumerate() {
+            assert_eq!(preview.detail, path(index), "call {index}");
+            assert!(preview.target.is_some(), "call {index}");
+            assert_eq!(preview.path(), Some(path(index).as_str()));
+            assert!(matches!(preview.path, Some(CallPath::Detail)));
+        }
+
+        // A path that the detail cuts is held on its own, outside the preview's budget, up to a
+        // budget of its own: four of 4,000 bytes fit and the fifth links nowhere, while every call
+        // keeps its detail.
+        let long = |index: usize| format!("{index}{}", "q".repeat(3999));
+        let previews = call_previews(
+            (0..5)
+                .map(|index| ("edit".to_owned(), long(index)))
+                .chain([("ls".to_owned(), "src".to_owned())]),
+        );
+        let cut = |index: usize, detail: &str| {
+            !detail.is_empty() && detail.len() < 4000 && long(index).starts_with(detail)
+        };
+        for (index, preview) in previews[..4].iter().enumerate() {
+            assert_eq!(preview.path(), Some(long(index).as_str()), "call {index}");
+            assert!(cut(index, &preview.detail), "call {index}");
+        }
+        assert_eq!(previews[4].path(), None);
+        assert!(cut(4, &previews[4].detail));
+        assert_eq!(previews[5].path(), Some("src"));
+        assert_eq!(previews[5].detail, "src");
     }
 
     #[test]

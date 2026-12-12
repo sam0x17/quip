@@ -468,8 +468,8 @@ impl Row {
 
     /// The row with its target linked to the path `call` names, if it names one.
     fn with_path(mut self, call: &CallView<'_>) -> Self {
-        if let (Some(path), Some(target)) = (&call.preview.path, &self.target) {
-            self.path = Some((path.clone(), call.path_columns(target)));
+        if let (Some(path), Some(target)) = (call.preview.path(), &self.target) {
+            self.path = Some((path.to_owned(), call.path_columns(target)));
         }
         self
     }

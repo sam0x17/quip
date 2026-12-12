@@ -73,7 +73,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     // The path a file tool names links to the file.
     let mut links = Vec::new();
     if !detail.is_empty() {
-        let link = call.path.as_deref().and_then(|path| rows.file_link(path));
+        let link = call.path().and_then(|path| rows.file_link(path));
         links.extend([None, None, link]);
         title.push(Span::raw(" "));
         title.push(Span::styled(

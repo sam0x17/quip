@@ -2261,6 +2261,29 @@ fn file_tool_paths_link_to_their_files_where_the_terminal_shows_links() {
 }
 
 #[test]
+fn a_path_longer_than_its_detail_links_whole() {
+    let path = format!("src/{}.rs", "long".repeat(60));
+    let mut chat = Chat::default();
+    chat.user("Read it.")
+        .assistant(vec![read("r1", &path)])
+        .result("r1", "fn main() {}", false);
+    let mut transcript = chat.transcript(Appearance {
+        expand_tool_output: true,
+        ..Appearance::default()
+    });
+    transcript.set_links(true, Some("/work"), None);
+    let rows = linked_rows(&mut transcript, 400);
+    let target = format!("file:///work/{path}");
+    // The title shows the path cut, and links to all of it.
+    let (row, links) = &rows[0];
+    assert!(row.starts_with(" read src/longlong"), "{row}");
+    assert!(row.len() < path.len(), "{row}");
+    assert_eq!(links.len(), 1);
+    assert!(path.starts_with(&links[0].0));
+    assert_eq!(links[0].1, target);
+}
+
+#[test]
 fn a_running_call_links_its_path() {
     let mut chat = Chat::default();
     chat.user("Read it.").assistant(vec![call(
