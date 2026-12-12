@@ -113,6 +113,7 @@
 //! | `digest_drift` | edits the first user message's text in the request |
 //! | `system_drift` | adds a system block after Quip's prompt |
 //! | `missing_records` | appends no request records |
+//! | `untooled_shape` | records a request without tools with a shape that has no `tools` key, as Claude Code may when it lists none |
 //! | `deferred_records` | keeps its request records until it ends by itself, as a buffered writer would, so a kill loses them |
 //!
 //! `FAKE_CLAUDE_GRANDCHILD=1` starts a long `sleep` in its process group
@@ -891,6 +892,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
         first_id: String::new(),
         enabled: scenario != "missing_records",
         deferred: (scenario == "deferred_records").then(Vec::new),
+        untooled_shape: scenario == "untooled_shape",
     };
     records.request(&built, 0, false);
     let body = built.body.clone();
@@ -1621,9 +1623,25 @@ struct Records {
     enabled: bool,
     /// `deferred_records`: the lines kept until [`Records::flush`].
     deferred: Option<Vec<Value>>,
+    /// `untooled_shape`: a request without tools has a shape without the
+    /// `tools` key.
+    untooled_shape: bool,
 }
 
 impl Records {
+    /// The request's shape: the system blocks after the billing block, and
+    /// the tools, `[]` for none unless `untooled_shape`.
+    fn shape(&self, body: &Value) -> Value {
+        let mut shape =
+            json!({"system": body["system"].as_array().map(|blocks| blocks[1..].to_vec())});
+        match body.get("tools") {
+            Some(tools) => shape["tools"] = tools.clone(),
+            None if !self.untooled_shape => shape["tools"] = json!([]),
+            None => {}
+        }
+        shape
+    }
+
     fn append(&mut self, lines: &[Value]) {
         if let Some(deferred) = &mut self.deferred {
             deferred.extend(lines.iter().cloned());
@@ -1673,8 +1691,7 @@ impl Records {
             self.first_id = id.clone();
             lines.push(json!({"type": "api-request-route", "provider": "unrecorded", "credential": "unrecorded"}));
             lines.extend(built.own_lines.iter().cloned());
-            let shape = json!({"system": body["system"].as_array().map(|blocks| blocks[1..].to_vec()),
-                "tools": body.get("tools").cloned().unwrap_or(json!([]))});
+            let shape = self.shape(body);
             lines.push(json!({"type": "api-request-shape", "shape": shape,
                 "shapeHash": sha256_hex(&canonical(&shape)), "version": version()}));
         }
@@ -1692,8 +1709,7 @@ impl Records {
                 tail.push(digest(message));
             }
         }
-        let shape = json!({"system": body["system"].as_array().map(|blocks| blocks[1..].to_vec()),
-            "tools": body.get("tools").cloned().unwrap_or(json!([]))});
+        let shape = self.shape(body);
         let mut record = json!({"type": "api-request", "id": id, "version": version(),
             "querySource": "sdk", "shapeHash": sha256_hex(&canonical(&shape)),
             "params": {"model": body["model"], "betas": built.betas, "max_tokens": body["max_tokens"],
