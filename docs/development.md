@@ -11322,12 +11322,18 @@ Each frame reaches the terminal as one synchronized update (`ESC[?2026h`
 ... `ESC[?2026l`), so a terminal that supports synchronized output shows a
 frame whole or not at all, and one that does not ignores the two sequences.
 A fullscreen frame begins the update before ratatui writes the changed cells
-and ends it after the cursor, also when the write fails, so the terminal does
-not hold the screen waiting for it. In the regular layout every update that
-writes is bracketed (see [Terminal screen tests](#terminal-screen-tests)),
-and an unchanged document still writes nothing. Byte tests check a fullscreen
-frame, an unchanged one and a failed one, and every kind of regular-mode
-update.
+and ends it after the cursor, also when the write fails or the drawing
+panics, so the terminal does not hold the screen waiting for it. In the
+regular layout every update that writes is bracketed (see [Terminal screen
+tests](#terminal-screen-tests)), and an unchanged document still writes
+nothing. Restoring the terminal, on exit, on a suspend or while a panic
+unwinds, ends any update first, before it pops the keyboard flags or leaves
+the alternate screen, so a regular-mode write that failed partway leaves no
+update open either. Byte tests check a fullscreen frame, an unchanged one, a
+failed one and one whose drawing panics, and every kind of regular-mode
+update. Another test runs a helper in a process of its own that leaves an
+update open on standard output and drops the terminal guard in each layout,
+and checks that the end comes before the rest of the restore.
 
 ### Fault injection
 

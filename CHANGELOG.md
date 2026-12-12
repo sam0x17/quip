@@ -816,7 +816,10 @@ journal format or the library APIs.
   … `ESC[?2026l`), in fullscreen and in the regular layout, so a terminal
   that supports synchronized output never shows a frame half drawn; other
   terminals ignore the two sequences. Before, only a full reprint of the
-  regular layout was synchronized.
+  regular layout was synchronized. A frame cut short by a crash or a failed
+  write still ends its update, and restoring the terminal on exit or
+  suspend ends any update first, so such a terminal never keeps waiting
+  for a frame's end with the restored screen hidden.
 - A chat open while Quip updates or restarts the daemon no longer shows a
   bare `No such file or directory (os error 2)`. It shows `Updating Quip to
   1e0240e8… (12s)`, `Restarting the daemon…` or `Starting the daemon…` while

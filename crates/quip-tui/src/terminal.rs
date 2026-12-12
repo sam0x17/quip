@@ -588,6 +588,10 @@ fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
 fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
     let raw = disable_raw_mode();
     let mut output = io::stdout();
+    // A frame cut short by a panic or a failed write can leave a synchronized
+    // update open. End it first, as the upstream exit restore does, so the
+    // terminal shows the restored screen.
+    let synchronized = execute!(output, EndSynchronizedUpdate);
     let restored_keyboard = if *keyboard {
         execute!(output, PopKeyboardEnhancementFlags).map(|()| *keyboard = false)
     } else {
@@ -609,7 +613,10 @@ fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
         SetAttribute(Attribute::Reset),
         Show
     );
-    raw.and(restored_keyboard).and(alternate).and(screen)
+    raw.and(synchronized)
+        .and(restored_keyboard)
+        .and(alternate)
+        .and(screen)
 }
 
 impl Drop for TerminalGuard {
