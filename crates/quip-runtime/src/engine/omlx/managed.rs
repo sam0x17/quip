@@ -898,8 +898,13 @@ impl ManagedInference {
     }
 
     /// The route of an engine that serves one model through `provider`,
-    /// which it never unloads.
-    pub(crate) fn single(provider: OpenAiProvider, gate: Arc<dyn InferenceGate>) -> Self {
+    /// which Quip never unloads to load another. With `idle`, the engine
+    /// unloads the model by itself once it has been idle that long.
+    pub(crate) fn single(
+        provider: OpenAiProvider,
+        gate: Arc<dyn InferenceGate>,
+        idle: Option<Duration>,
+    ) -> Self {
         Self {
             slots: Arc::from([Slot {
                 model_id: provider.profile().model.clone(),
@@ -908,13 +913,20 @@ impl ManagedInference {
                 gate,
                 assigned: Arc::new(AtomicUsize::new(0)),
             }]),
-            residency: Residency::new(Arc::new(NoUnload), None),
+            residency: Residency::new(Arc::new(NoUnload), idle),
         }
     }
 
     /// The model the engine has loaded, as far as Quip knows.
     pub(crate) fn resident(&self) -> Option<String> {
         self.residency.resident()
+    }
+
+    /// How long the engine keeps an idle model loaded, as the residency
+    /// follows it.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> Option<Duration> {
+        self.residency.idle()
     }
 
     /// The routes of an engine with one slot for each of `slots`' models,

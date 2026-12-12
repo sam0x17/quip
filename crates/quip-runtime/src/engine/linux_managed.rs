@@ -479,9 +479,14 @@ impl ManagedLlamaPlan {
         let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
         config.capacity = capacity;
         config.launched = launched;
+        // The router's idle release unloads the model once no request has
+        // run for the idle timeout, and the route's residency follows it.
+        let idle = (self.managed.idle_timeout_seconds > 0)
+            .then(|| std::time::Duration::from_secs(u64::from(self.managed.idle_timeout_seconds)));
         config.managed_inference = Some(ManagedInference::single(
             config.provider.clone(),
             engine.gate(),
+            idle,
         ));
         Ok((config, engine))
     }
@@ -1156,8 +1161,16 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             let capacity = std::sync::Arc::new(GenerationCapacity::new(&config));
-            let routes =
-                EngineRoutes::launched(config.managed_inference.take().unwrap(), capacity.clone());
+            // The route's residency reads the model as unloaded once the
+            // router's idle release has unloaded it.
+            let inference = config.managed_inference.take().unwrap();
+            assert_eq!(
+                inference.idle(),
+                Some(std::time::Duration::from_secs(u64::from(
+                    plan.managed.idle_timeout_seconds
+                )))
+            );
+            let routes = EngineRoutes::launched(inference, capacity.clone());
             let route = routes
                 .route_model(
                     quip_types::SessionId::new(),

@@ -3075,7 +3075,8 @@ mod tests {
             });
             let mut config = config();
             config.capacity = target.resolve_lookup(lookup);
-            let inference = ManagedInference::single(config.provider.clone(), Arc::new(OpenGate));
+            let inference =
+                ManagedInference::single(config.provider.clone(), Arc::new(OpenGate), None);
             (inference, Arc::new(GenerationCapacity::new(&config)))
         }
 
@@ -3399,6 +3400,28 @@ mod tests {
             assert_eq!(resident, [false, true]);
             drop((lease, route));
             worker.abort();
+        }
+
+        /// An engine that serves one model and unloads it once idle, as
+        /// managed llama.cpp's idle release does, reads as not loaded once
+        /// that long has passed since its last request ended.
+        #[tokio::test]
+        async fn a_single_model_engine_reads_as_unloaded_after_its_idle_timeout() {
+            let config = config();
+            let idle = std::time::Duration::from_millis(100);
+            let inference =
+                ManagedInference::single(config.provider.clone(), Arc::new(OpenGate), Some(idle));
+            assert_eq!(inference.idle(), Some(idle));
+            let model = config.provider.profile().model.clone();
+            let route = inference.route_model(SessionId::new(), &model).unwrap();
+            let lease = route.gate.acquire().unwrap();
+            route.gate.check_dispatch().await.unwrap();
+            tokio::time::sleep(idle * 2).await;
+            assert_eq!(inference.resident(), Some(model.clone()));
+            drop((lease, route));
+            assert_eq!(inference.resident(), Some(model));
+            tokio::time::sleep(idle + idle / 2).await;
+            assert_eq!(inference.resident(), None);
         }
 
         /// The health record measures the configured model against its own

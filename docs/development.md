@@ -3696,7 +3696,9 @@ Each local row of `ListChatModels` and `GetChatModels` carries `local`:
 ceiling and `fallback` otherwise, and `resident` says whether the engine has
 the model loaded or is loading it, as far as Quip knows: the model it last
 admitted a request for and has not unloaded since, until the engine's idle
-timeout has passed since that model's last request. The field is additive
+timeout has passed since that model's last request: managed oMLX's
+`idle_timeout_seconds`, or on Linux managed llama.cpp's, whose idle release
+unloads the one model it serves. The field is additive
 and left out for other models and by older daemons, which a client reads as
 before; a later receipt source reads as `unknown`. `PROTOCOL_VERSION` stays
 at 11.

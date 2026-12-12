@@ -183,6 +183,13 @@ impl Residency {
         state.resident.clone().filter(|_| !idled)
     }
 
+    /// How long the engine keeps an idle model loaded, when it unloads
+    /// models by itself.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> Option<Duration> {
+        self.idle
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("residency mutex")
     }
