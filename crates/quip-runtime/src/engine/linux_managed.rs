@@ -391,7 +391,7 @@ impl ManagedLlamaPlan {
 
     /// The router configuration of a generation in `work` that runs
     /// `weights` from the environment's `(executable, library directory)`
-    /// with `capacity` on the first used GPU of `gpu_reading`.
+    /// with `capacity` on the used GPUs of `gpu_reading`.
     fn launch_config(
         &self,
         (executable, library_directory): (&Path, &Path),
@@ -421,6 +421,8 @@ impl ManagedLlamaPlan {
             gpu_reading,
             allow_partial_offload: self.settings.capacity.allow_partial_offload,
             health: self.health.clone(),
+            layer_layout: files.weights_bytes.layer_layout,
+            model_limit: u64::from(self.catalog.mac_profile.context_tokens),
         }
     }
 
@@ -972,6 +974,59 @@ mod tests {
         );
     }
 
+    /// Every GPU of two RTX 4090s splits the model 20 and 22 layer slots
+    /// across both, in CUDA order, and the capacity profile names the
+    /// preset the launch stages, so a receipt measured with it applies to
+    /// it. One chosen GPU stages today's preset.
+    #[tokio::test]
+    async fn every_gpu_of_two_stages_the_split_the_capacity_profile_names() {
+        use crate::capacity::host::gpu::tests::{FIRST, SECOND};
+        let root = tempfile::tempdir().unwrap();
+        let runtime = private(root.path().join("runtime"));
+        let executable = runtime.join("llama-server");
+        std::fs::write(&executable, []).unwrap();
+        let (plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
+        let staged = |name: &str| {
+            let gpus = plan.read_gpus_now();
+            let target = plan
+                .capacity_target_on(plan.tier, &gpus.host, &gpus.facts())
+                .unwrap();
+            // Each staging takes its own lease directory.
+            let lease = private(root.path().join(name));
+            let config = plan.launch_config(
+                (&executable, &runtime),
+                &plan.verified_weights().unwrap(),
+                &plan.resolve(&plan.state_dir),
+                private(lease.join("generation-1")),
+                gpus.reading,
+            );
+            let (preset, visible, digest) = config.staged_on_gpus().unwrap();
+            let (_, named) = target
+                .profile
+                .backend_revision
+                .split_once(" preset:")
+                .unwrap();
+            assert_eq!(&named[..8], &digest.strip_prefix("sha256:").unwrap()[..8]);
+            (preset, visible)
+        };
+        let (preset, visible) = staged("both");
+        assert_eq!(visible, format!("{FIRST},{SECOND}"));
+        assert!(
+            preset.ends_with(
+                "device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\n\
+                 n-gpu-layers = all\nfit = off\n"
+            ),
+            "{preset}"
+        );
+        choose(&store, Some(&format!("[\"{SECOND}\"]")));
+        let (preset, visible) = staged("second");
+        assert_eq!(visible, SECOND);
+        assert!(
+            preset.ends_with("device = CUDA0\nn-gpu-layers = all\nfit = off\n"),
+            "{preset}"
+        );
+    }
+
     /// A two-GPU host whose legacy GPU is `FIRST`, with the settings in
     /// `store` and the GPU inventory `inventory`.
     fn two_gpu_plan(
@@ -1030,15 +1085,16 @@ mod tests {
     /// The daemon keys a receipt by the GPUs it reads with `nvidia-smi` at
     /// that moment, never by the inventory cache: before any launch has
     /// written the cache, a probe of a GPU other than the legacy one
-    /// measures and keys the GPU its routers load on, so choosing every GPU
-    /// again, which launches on the legacy one, finds no receipt. The
-    /// legacy GPU alone adds no set token, so receipts measured before the
-    /// setting stay current.
+    /// measures and keys the GPU its routers load on, so choosing the
+    /// legacy GPU, or every GPU, which splits the model across both, finds
+    /// no receipt. The legacy GPU alone adds no set token, so receipts
+    /// measured before the setting stay current.
     #[tokio::test]
     async fn the_daemon_keys_receipts_by_the_gpus_it_reads_not_the_cache() {
-        use crate::capacity::host::gpu::tests::SECOND;
+        use crate::capacity::host::gpu::tests::{FIRST, SECOND};
         let root = tempfile::tempdir().unwrap();
         let (plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
+        choose(&store, Some(&format!("[\"{FIRST}\"]")));
         let legacy = plan.capacity_target(plan.tier).unwrap().profile;
         assert!(!legacy.backend_revision.contains("gpus:"));
         // The read wrote the cache; remove it, as on a fresh state or one
@@ -1063,10 +1119,20 @@ mod tests {
         .unwrap();
         assert_eq!(plan.next_capacity(&plan.state_dir).await.limit, 184_320);
 
-        // Every GPU again launches on the legacy one, whose measurement
-        // this is not.
+        // Every GPU splits the model across both, whose measurement this
+        // is not, with a preset of its own.
         std::fs::remove_file(&cache).unwrap();
         choose(&store, None);
+        let (target, gpus) = plan.probe_target().await.unwrap();
+        assert_eq!(gpus.reading.unwrap().selection.launched().len(), 2);
+        let (prefix, _) = legacy.backend_revision.rsplit_once(" preset:").unwrap();
+        let split = target.profile.backend_revision;
+        assert!(split.starts_with(&format!("{prefix} preset:")), "{split}");
+        assert!(split.ends_with(" gpus:2-01d2998b"), "{split}");
+        assert!(!split.contains(&legacy.backend_revision), "{split}");
+        assert_eq!(plan.next_capacity(&plan.state_dir).await.limit, 32_768);
+        // Nor is it the legacy GPU's.
+        choose(&store, Some(&format!("[\"{FIRST}\"]")));
         let (target, _) = plan.probe_target().await.unwrap();
         assert_eq!(target.profile, legacy);
         assert_eq!(plan.next_capacity(&plan.state_dir).await.limit, 32_768);

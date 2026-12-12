@@ -21,8 +21,8 @@
 //! router's memory figures, and sends recall prompts with `ignore_eos`.
 
 use super::{
-    Control, GpuDevice, GpuRead, Launch, ListenerCheck, LlamaConfig, LlamaError, ModelState,
-    Prepared, Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
+    Control, GpuRead, GpuSet, Launch, ListenerCheck, LlamaConfig, LlamaError, ModelState, Prepared,
+    Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
     gpu::{GpuState, MINIMUM_AVAILABLE_RAM_KIB},
     load::{FALLBACK_OVERHEAD_MIB, RESERVE_MIB},
     placement::{
@@ -126,7 +126,8 @@ pub struct ProbeRouter {
     owned: ListenerCheck,
     endpoint: EndpointConfig,
     model_id: String,
-    placement: WeightPlacement,
+    /// What each load must put where.
+    expected: placement::Expectation,
     preset_digest: String,
     /// Reads the GPU before each load; `None` for the CPU fixture profile.
     gpu: Option<GpuRead>,
@@ -149,14 +150,14 @@ impl ProbeRouter {
     /// the model needs before any context refuses the start with
     /// [`LlamaError::GpuRefused`] before anything is staged.
     pub async fn start(config: LlamaConfig, preset: ProbePreset) -> Result<Self, LlamaError> {
-        let device = GpuDevice::launched_on(config.gpu_reading.as_deref())?;
+        let device = GpuSet::launched_on(config.gpu_reading.as_deref())?;
         Self::launch(config, preset, Some(device)).await
     }
 
     pub(super) async fn launch(
         config: LlamaConfig,
         preset: ProbePreset,
-        device: Option<GpuDevice>,
+        device: Option<GpuSet>,
     ) -> Result<Self, LlamaError> {
         let gpu = device.as_ref().map(|device| device.read.clone());
         if let Some(read) = &gpu {
@@ -173,8 +174,18 @@ impl ProbeRouter {
             api_key,
             preset_digest,
             probe_claim,
+            layout,
             ..
         } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
+        let expected = match &device {
+            Some(device) => layout.expectation(
+                device,
+                config.placement,
+                config.compute(true),
+                config.context_tokens,
+            ),
+            None => placement::Expectation::one(config.placement),
+        };
         let Spawned {
             child,
             pid,
@@ -189,7 +200,7 @@ impl ProbeRouter {
             owned,
             endpoint,
             model_id: config.model_id.clone(),
-            placement: config.placement,
+            expected,
             preset_digest,
             gpu,
             partial_offload: config.allow_partial_offload,
@@ -237,12 +248,12 @@ impl ProbeRouter {
             model_id: self.model_id.clone(),
             owned: self.owned.clone(),
         };
-        let reports = MemoryReports::new();
+        let reports = MemoryReports::for_gpus(self.expected.gpus());
         let oracle = LlamaOracle::new(
             router(),
             router(),
             self.pid,
-            PlacementCheck::new(self.placement, reports.clone()),
+            PlacementCheck::expecting(self.expected.clone(), reports.clone()),
             reports,
             self.endpoint.clone(),
             PROBE_TIMING,

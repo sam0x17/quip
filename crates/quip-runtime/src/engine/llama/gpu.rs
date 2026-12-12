@@ -21,7 +21,8 @@ pub(super) struct NvidiaGpu {
     total_mib: Option<u64>,
     /// A qualified model, rather than one the
     /// [`EligibilityOptions::allow_unqualified_gpu`](crate::capacity::host::EligibilityOptions::allow_unqualified_gpu)
-    /// setting accepts.
+    /// setting accepts. A launch reads it from the selection.
+    #[cfg(test)]
     qualified: bool,
     inventory: Arc<dyn GpuInventory>,
 }
@@ -114,15 +115,18 @@ impl NvidiaGpu {
             uuid: device.uuid.clone(),
             driver: device.driver.clone().ok_or(LlamaError::GpuUnavailable)?,
             total_mib: device.memory_total_mib,
+            #[cfg(test)]
             qualified: !first.unqualified,
             inventory,
         })
     }
 
+    #[cfg(test)]
     pub(super) fn qualified(&self) -> bool {
         self.qualified
     }
 
+    #[cfg(test)]
     pub(super) fn uuid(&self) -> &str {
         &self.uuid
     }

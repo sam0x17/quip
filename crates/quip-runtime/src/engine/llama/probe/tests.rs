@@ -115,7 +115,7 @@ fn the_probe_router_runs_the_production_preset_with_the_memory_margin_under_the_
     assert!(command.as_std().get_envs().any(|variable| variable
         == (
             std::ffi::OsStr::new("CUDA_VISIBLE_DEVICES"),
-            Some(std::ffi::OsStr::new(gpu.uuid.as_str()))
+            Some(std::ffi::OsStr::new(gpu.gpus[0].uuid.as_str()))
         )));
     assert_eq!(preset_digest, production_digest);
     assert_eq!(lease_directory, state.canonicalize().unwrap());

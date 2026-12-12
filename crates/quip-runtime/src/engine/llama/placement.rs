@@ -40,7 +40,9 @@
 //! parallelism expected, the `Host` row's compute bytes also show whether
 //! llama.cpp kept it: they hold four copies of the 1,024-byte-per-token KQ
 //! mask with it and one without, and below [`PIPELINE_DETECT_RATIO`] copies
-//! the load reads as [`Verdict::FellBack`].
+//! the load reads as [`Verdict::FellBack`]. These rules have their own
+//! identity, [`rules_identity_multi`], so a one-GPU receipt keeps its
+//! digest.
 
 #[cfg(test)]
 mod tests;
@@ -84,6 +86,8 @@ const FILE_RESIDENT_DIVISOR: u64 = 4;
 /// (0.5%) and the minimum below.
 const VRAM_TOLERANCE_DIVISOR: u64 = 200;
 const VRAM_TOLERANCE_MINIMUM_MIB: u64 = 128;
+/// The version of the rules for a launch split across several GPUs.
+const MULTI_RULES_VERSION: u32 = 1;
 /// A split's `Host` compute bytes below this many copies of the KQ mask,
 /// [`MASK_BYTES_PER_TOKEN`] per context token, mean llama.cpp dropped
 /// pipeline parallelism: midway between the one copy it keeps without it
@@ -106,6 +110,19 @@ pub(super) fn rules_identity() -> String {
         "placement-rules-v{RULES_VERSION} memory_report:cuda0>={MINIMUM_GPU_PERCENT}%,\
          host<={MAXIMUM_HOST_PERCENT}% rss_file:<gpu/{FILE_RESIDENT_DIVISOR} \
          worker_vram:max(expected/{VRAM_TOLERANCE_DIVISOR},{VRAM_TOLERANCE_MINIMUM_MIB}MiB) \
+         full:all-agree-and-two-or-rss-only"
+    )
+}
+
+/// [`rules_identity`] for a launch split across several GPUs, which the
+/// capacity profile's preset digest of such a launch includes instead.
+pub(super) fn rules_identity_multi() -> String {
+    format!(
+        "quip-placement-multi-v{MULTI_RULES_VERSION} memory_report:sum>={MINIMUM_GPU_PERCENT}%,\
+         each>={MINIMUM_GPU_PERCENT}%-of-share,host<={MAXIMUM_HOST_PERCENT}% \
+         rss_file:<gpu/{FILE_RESIDENT_DIVISOR} \
+         worker_vram:max(expected/{VRAM_TOLERANCE_DIVISOR},{VRAM_TOLERANCE_MINIMUM_MIB}MiB) \
+         pipeline:host_compute>={PIPELINE_DETECT_RATIO}x{MASK_BYTES_PER_TOKEN}B/token \
          full:all-agree-and-two-or-rss-only"
     )
 }
@@ -566,6 +583,7 @@ pub(super) struct PlacementCheck {
 
 impl PlacementCheck {
     /// Check loads on one GPU.
+    #[cfg(test)]
     pub fn new(expected: WeightPlacement, reports: Arc<MemoryReports>) -> Self {
         Self::expecting(Expectation::one(expected), reports)
     }
@@ -708,6 +726,7 @@ pub(super) struct MemoryReports {
 
 impl MemoryReports {
     /// The reports of a launch on one GPU.
+    #[cfg(test)]
     pub fn new() -> Arc<Self> {
         Self::for_gpus(1)
     }

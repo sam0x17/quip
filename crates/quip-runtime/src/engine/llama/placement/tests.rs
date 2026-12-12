@@ -791,6 +791,19 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
     );
 }
 
+#[test]
+fn the_split_rules_have_their_own_identity() {
+    // A launch on several GPUs folds this text into its capacity preset
+    // digest; one GPU keeps rules_identity.
+    assert_eq!(
+        rules_identity_multi(),
+        "quip-placement-multi-v1 memory_report:sum>=99%,each>=99%-of-share,host<=105% \
+         rss_file:<gpu/4 worker_vram:max(expected/200,128MiB) \
+         pipeline:host_compute>=2.5x1024B/token full:all-agree-and-two-or-rss-only"
+    );
+    assert_ne!(rules_identity_multi(), rules_identity());
+}
+
 fn frames(parser: &mut EventParser, bytes: &[u8]) -> Vec<Option<Vec<u8>>> {
     let mut frames = Vec::new();
     parser.feed(bytes, &mut frames);

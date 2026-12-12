@@ -905,8 +905,47 @@ fn only_a_set_other_than_the_legacy_gpu_adds_the_set_token() {
         plain
     );
     let pair = [rtx_4090(SECOND), rtx_4090(FIRST)];
-    assert_eq!(revision(&pair, &GpuChoice::All), plain);
     assert_eq!(revision(&pair, &GpuChoice::listed([FIRST])), plain);
+    // Both GPUs: the set token, and the preset of the split across them.
+    let entry =
+        quip_models::catalog::catalog_entry(&ManagedLlamaSettings::default().model).unwrap();
+    let devices: Vec<_> = [FIRST, SECOND]
+        .into_iter()
+        .map(|uuid| plan::split::SplitDevice {
+            uuid: uuid.into(),
+            memory_total_mib: 24_564,
+        })
+        .collect();
+    let layout =
+        crate::engine::llama::GpuLayout::for_tier(entry, setup_tier().files, &devices).unwrap();
+    let split = crate::engine::llama::capacity_preset_digest(entry.id, setup_tier().files, &layout);
+    let (prefix, _) = plain.rsplit_once(" preset:").unwrap();
+    assert_eq!(
+        revision(&pair, &GpuChoice::All),
+        format!("{prefix} preset:{} gpus:2-01d2998b", short_digest(&split))
+    );
+    assert_ne!(
+        revision(&pair, &GpuChoice::All),
+        format!("{plain} gpus:2-01d2998b")
+    );
+    // A split cannot be planned without each GPU's total memory, and
+    // neither launches. (Eligibility never uses such a GPU.)
+    let unknown_total = GpuSetFacts {
+        listed: 2,
+        legacy: Some(FIRST.into()),
+        used: vec![FIRST.into(), SECOND.into()],
+        memory_total_mib: vec![Some(24_564), None],
+    };
+    assert!(
+        CapacityTarget::llama(
+            &ManagedLlamaSettings::default(),
+            setup_tier(),
+            &HostFacts::detect(),
+            false,
+            &GpuFacts::Known(unknown_total),
+        )
+        .is_none()
+    );
     assert_eq!(
         revision(&pair, &GpuChoice::listed([SECOND])),
         format!("{plain} gpus:1-152447ce")

@@ -21,7 +21,10 @@ use super::{
     gpu::{ComputeMode, GpuDetails, GpuDevice, valid_uuid},
 };
 use crate::{
-    capacity::records::{read_record, write_record},
+    capacity::{
+        plan::split::SplitDevice,
+        records::{read_record, write_record},
+    },
     settings::{ExecutionSettings, Settings},
 };
 use serde::{Deserialize, Serialize};
@@ -48,8 +51,12 @@ pub struct GpuSetFacts {
     ///
     /// [`GpuRequirements::legacy_pick`]: super::GpuRequirements::legacy_pick
     pub legacy: Option<String>,
-    /// The GPUs the launch uses, in CUDA order. This build launches on one.
+    /// The GPUs the launch uses, in CUDA order.
     pub used: Vec<String>,
+    /// `memory.total` of each used GPU, in the same order, which a split
+    /// across them is planned from; `None` where `nvidia-smi` does not
+    /// report it.
+    pub memory_total_mib: Vec<Option<u64>>,
 }
 
 impl GpuSetFacts {
@@ -63,7 +70,27 @@ impl GpuSetFacts {
                 .iter()
                 .map(|gpu| gpu.device.uuid.clone())
                 .collect(),
+            memory_total_mib: selection
+                .launched()
+                .iter()
+                .map(|gpu| gpu.device.memory_total_mib)
+                .collect(),
         }
+    }
+
+    /// The used GPUs as the split planner reads them, or `None` when
+    /// `nvidia-smi` does not report a total.
+    pub fn split_devices(&self) -> Option<Vec<SplitDevice>> {
+        self.used
+            .iter()
+            .zip(&self.memory_total_mib)
+            .map(|(uuid, total)| {
+                Some(SplitDevice {
+                    uuid: uuid.clone(),
+                    memory_total_mib: (*total)?,
+                })
+            })
+            .collect()
     }
 
     /// The backend revision word for this set, such as `gpus:1-3f9a1c0e`:

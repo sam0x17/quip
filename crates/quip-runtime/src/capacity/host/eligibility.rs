@@ -270,11 +270,11 @@ pub struct GpuSelection {
 }
 
 impl GpuSelection {
-    /// The GPUs the engine launches on: the first used GPU, because this
-    /// build runs the model on one GPU. It is the legacy pick whenever that
-    /// GPU is used.
+    /// The GPUs the engine launches on: every used GPU, in CUDA order,
+    /// across which it splits the model. The first is the legacy pick
+    /// whenever that GPU is used.
     pub fn launched(&self) -> &[SelectedGpu] {
-        &self.used[..self.used.len().min(1)]
+        &self.used
     }
 
     /// Why `choice` leaves managed llama.cpp no GPU while the driver lists

@@ -405,7 +405,11 @@ impl CapacityTarget {
     /// leaves the profile alone: every probe measures the ceiling entirely
     /// on the GPU, so a receipt applies under either setting. `gpus` adds
     /// its set token to the backend revision when the launch does not use
-    /// the legacy GPU alone, so measurements of different GPUs never mix.
+    /// the legacy GPU alone, so measurements of different GPUs never mix,
+    /// and the preset digest of a launch on several GPUs covers their
+    /// split. `None` for a model outside the catalog, or for a set whose
+    /// split cannot be planned, which cannot launch either: a GPU's total
+    /// memory is unknown, or the tier pins no layer layout.
     pub(crate) fn llama(
         managed: &ManagedLlamaSettings,
         tier: GgufTier,
@@ -417,13 +421,21 @@ impl CapacityTarget {
         let candidate = entry.linux_candidate;
         let model_limit = u64::from(entry.mac_profile.context_tokens);
         let configured = managed.context_tokens.map_or(model_limit, u64::from);
+        // The preset of a launch on several GPUs carries their split.
+        let layout = match gpus.known().filter(|set| set.used.len() > 1) {
+            Some(set) => {
+                crate::engine::llama::GpuLayout::for_tier(entry, tier.files, &set.split_devices()?)
+                    .ok()?
+            }
+            None => crate::engine::llama::GpuLayout::one(),
+        };
         let mut backend_revision = format!(
             "{} bin:{} cuda:{} preset:{}",
             candidate.backend_source_revision,
             short_digest(&crate::engine::linux_provision::binary_identity()),
             short_digest(&crate::engine::linux_provision::runtime_identity()),
             short_digest(&crate::engine::llama::capacity_preset_digest(
-                entry.id, tier.files,
+                entry.id, tier.files, &layout,
             )),
         );
         if let Some(token) = gpus.token() {

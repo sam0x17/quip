@@ -570,6 +570,7 @@ mod tests {
             listed: 2,
             legacy: Some(E97.into()),
             used: vec![F3A.into()],
+            memory_total_mib: vec![Some(24_564)],
         });
         let token = second.token().unwrap();
         // The other GPU has another preset in a later build; only the set
@@ -602,6 +603,7 @@ mod tests {
                 listed: 2,
                 legacy: Some(E97.into()),
                 used: vec![E97.into()],
+                memory_total_mib: vec![Some(24_564)],
             }),
         );
         assert_eq!(
