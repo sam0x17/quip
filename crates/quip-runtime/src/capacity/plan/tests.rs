@@ -1892,6 +1892,41 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
     );
 }
 
+/// Under partial offload a start leaves the split to llama.cpp's fit, so
+/// the plan says its per-GPU layers are the full-offload split a probe
+/// measures; one GPU has no split to qualify.
+#[test]
+fn a_split_plan_under_partial_offload_says_its_layers_are_what_a_probe_measures() {
+    let directory = tempfile::tempdir().unwrap();
+    let note = "Note: With allow_partial_offload, an engine start leaves each GPU's layers to \
+                llama.cpp's fit, which can put part of the model on the CPU; the layers and \
+                tensor split above are the full-offload split a probe measures.";
+    let mut settings = llama_settings();
+    let plan = build(
+        &settings,
+        &linux_facts(),
+        &listed_4090s(false),
+        directory.path(),
+    );
+    assert!(!plan.render().contains(note));
+    settings.capacity.allow_partial_offload = true;
+    let plan = build(
+        &settings,
+        &linux_facts(),
+        &listed_4090s(false),
+        directory.path(),
+    );
+    assert_eq!(plan.prediction.tensor_split, [20, 22]);
+    assert_lines(&plan.render(), &[note]);
+    let plan = build(
+        &settings,
+        &linux_facts_with_gpu(),
+        &qualified_gpu(24_066),
+        directory.path(),
+    );
+    assert!(!plan.render().contains(note));
+}
+
 /// A third GPU that cannot run the model is listed with its reason; one
 /// left out of `capacity.gpus` is listed as not chosen, and the GPU the
 /// model uses alone holds every layer in the one-GPU prediction.

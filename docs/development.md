@@ -936,7 +936,10 @@ the output layer), `prediction.devices` (each GPU's CUDA index, label, free,
 available and predicted bytes), `prediction.tensor_split` and
 `prediction.pipeline`, all left out on a host that lists one GPU. The
 probe's duration is then the split's: about 5 minutes, 80 seconds more if
-the weights are read from disk, and at most 40.
+the weights are read from disk, and at most 40. With `[capacity]
+allow_partial_offload = true` a note says that an engine start leaves each
+GPU's layers to llama.cpp's fit, and that the layers and tensor split shown
+are the full-offload split a probe measures.
 
 `quip probe` without `--plan` measures through the running daemon, which runs
 the probe as an engine transition (below). It shows the start, follows the

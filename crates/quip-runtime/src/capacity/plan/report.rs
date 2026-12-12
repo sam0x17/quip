@@ -1435,6 +1435,16 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     prediction.parallel = instances.parallel;
     prediction.instance_options = instances.alternatives;
     prediction.reasons = instances.reasons;
+    // A partial-offload preset carries no split, so the per-GPU layers are
+    // the full-offload split a probe measures, not what a start loads.
+    if !prediction.tensor_split.is_empty() && context.settings.capacity.allow_partial_offload {
+        notes.push(
+            "With allow_partial_offload, an engine start leaves each GPU's layers to \
+             llama.cpp's fit, which can put part of the model on the CPU; the layers and \
+             tensor split above are the full-offload split a probe measures."
+                .into(),
+        );
+    }
 
     let mut eligibility_view = eligibility_section(&eligibility, free_mib);
     if let Some(selection) = eligibility
