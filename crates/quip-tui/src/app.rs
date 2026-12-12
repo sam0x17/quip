@@ -661,6 +661,9 @@ struct App {
     printed: focus::Printed,
     /// The fullscreen mouse selection over the transcript.
     selection: selection::Selection,
+    /// The target of the link under the left press in progress, which opens if the press
+    /// ends as a click.
+    pressed_link: Option<std::sync::Arc<str>>,
     /// Fullscreen flashes at the top right, oldest first.
     flashes: Vec<selection::Flash>,
     /// A fullscreen press in the prompt editor and the clicks before it.
@@ -812,6 +815,7 @@ impl Default for App {
             focus: None,
             printed: Default::default(),
             selection: selection::Selection::default(),
+            pressed_link: None,
             flashes: Vec::new(),
             composer_pointer: Default::default(),
             copying: Default::default(),
@@ -1936,6 +1940,7 @@ impl App {
             }
             Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
             Update::Copied(result) => self.copied(result),
+            Update::LinkFailed(error) => self.link_failed(error),
             Update::DirectoryMissing(question) => self.ask_directory(question),
             Update::DirectoryFailed { message, startup } => {
                 self.directory_failed(message, startup);
@@ -4949,6 +4954,8 @@ mod tests {
                 assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
                 // A click on the startup listing toggles it, as Ctrl+O does.
                 assert!(table.contains("listing, expand or collapse it as Ctrl+O does"));
+                // A click opens a link before anything else.
+                assert!(table.contains("Open the link under it, or show more of one item"));
                 assert!(table.contains("copy it on release, unless copy on select is off"));
             }
             assert!(lines.iter().all(|line| line.width() <= usize::from(width)));

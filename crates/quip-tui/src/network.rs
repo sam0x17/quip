@@ -11,6 +11,7 @@ mod goals;
 mod images;
 mod interrupt;
 mod launch_prompt;
+mod links;
 mod mcp;
 mod models;
 mod names;
@@ -238,6 +239,10 @@ pub(crate) enum Action {
     /// Copy text the client already holds, such as a fullscreen mouse
     /// selection. It needs no daemon, so it runs beside a pending command.
     CopyText(String),
+    /// Open the target of the link a fullscreen click chose with the
+    /// system's opener. It needs no daemon, so it runs beside a pending
+    /// command.
+    OpenLink(String),
     /// The user's choice for a chat whose directory is missing. Cancel is
     /// handled by the UI alone.
     AnswerDirectory {
@@ -490,6 +495,8 @@ pub(crate) enum Update {
     ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
     /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
     Copied(Result<crate::terminal::Delivery, String>),
+    /// An [`Action::OpenLink`] failed, saying why.
+    LinkFailed(String),
     /// A chat about to be shown has no directory to run in. It is shown
     /// only after the user's choice.
     DirectoryMissing(Box<DirectoryQuestion>),
@@ -1402,6 +1409,10 @@ impl Worker {
             self.copy_selection(text).await;
             return Ok(());
         }
+        if let Action::OpenLink(target) = action {
+            self.open_link(target);
+            return Ok(());
+        }
         // Extension commands use their own connections and never wait for a
         // chat command receipt.
         if let Action::RunExtensionCommand(request) = action {
@@ -1664,7 +1675,8 @@ impl Worker {
             Action::CancelImport
             | Action::ToolPatches { .. }
             | Action::ImageDimensions(_)
-            | Action::CopyText(_) => {
+            | Action::CopyText(_)
+            | Action::OpenLink(_) => {
                 unreachable!("handled before action admission")
             }
             Action::Picker => self.picker().await?,

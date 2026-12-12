@@ -1,16 +1,18 @@
 //! Links in the chat: drawn as OSC 8 links where the terminal shows them, and as their text with
 //! the target after it where it does not.
 
-use super::tests::{attached, screen};
+use super::tests::{attached, screen, wheel};
 use super::*;
 use crate::{
     network::Update,
     terminal::Inline,
     terminal_caps::{Detector, Environment},
 };
+use crossterm::event::{MouseButton, MouseEventKind};
 use quip_types::{ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role};
 use ratatui::{Terminal, backend::TestBackend, buffer::CellDiffOption};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::mpsc;
 
 const REPLY: &str = "Read [the docs](https://e.example/docs) now.";
 const TARGET: &str = "https://e.example/docs";
@@ -197,8 +199,8 @@ fn inside_tmux_links_ask_it_once_the_chat_shows_something() {
     assert_eq!(linked_cells(&terminal, row as u16, TARGET).len(), 8);
 }
 
-#[test]
-fn a_file_tool_links_its_path_from_the_chat_directory() {
+/// A fullscreen chat whose only call reads `src/lib.rs`, drawn where the terminal shows links.
+fn read_call() -> (App, Terminal<TestBackend>) {
     let mut app = attached();
     app.fullscreen = true;
     app.capabilities.hyperlinks = true;
@@ -222,16 +224,153 @@ fn a_file_tool_links_its_path_from_the_chat_directory() {
         names: Default::default(),
     });
     let terminal = drawn(&mut app);
+    (app, terminal)
+}
+
+const LIB: &str = "file:///project%20with%20spaces/src/lib.rs";
+
+#[test]
+fn a_file_tool_links_its_path_from_the_chat_directory() {
+    let (_app, terminal) = read_call();
     let rows = screen(&terminal);
     let row = rows
         .iter()
         .position(|row| row.contains("Read "))
         .unwrap_or_else(|| panic!("{rows:#?}"));
-    let cells = linked_cells(
-        &terminal,
-        row as u16,
-        "file:///project%20with%20spaces/src/lib.rs",
-    );
+    let cells = linked_cells(&terminal, row as u16, LIB);
     let text: String = cells.iter().map(|(text, _)| text.as_str()).collect();
     assert_eq!(text, "src/lib.rs");
+}
+
+/// The screen row that shows `text` and the column of the first cell that links to `target`.
+fn link_cell(terminal: &Terminal<TestBackend>, text: &str, target: &str) -> (u16, u16) {
+    let rows = screen(terminal);
+    let row = rows
+        .iter()
+        .position(|row| row.contains(text))
+        .unwrap_or_else(|| panic!("{rows:#?}")) as u16;
+    let buffer = terminal.backend().buffer();
+    let open = format!("\x1b]8;;{target}\x1b\\");
+    let column = (0..buffer.area.width)
+        .find(|&x| buffer[(x, row)].symbol().starts_with(&open))
+        .unwrap();
+    (column, row)
+}
+
+fn press(app: &mut App, actions: &mpsc::Sender<Action>, column: u16, row: u16) {
+    app.event(
+        wheel(MouseEventKind::Down(MouseButton::Left), column, row),
+        actions,
+    );
+}
+
+fn release(app: &mut App, actions: &mpsc::Sender<Action>, column: u16, row: u16) {
+    app.event(
+        wheel(MouseEventKind::Up(MouseButton::Left), column, row),
+        actions,
+    );
+}
+
+fn click(app: &mut App, actions: &mpsc::Sender<Action>, column: u16, row: u16) {
+    press(app, actions, column, row);
+    release(app, actions, column, row);
+}
+
+/// The targets the client asked the worker to open since the last call.
+fn opened(actions: &mut mpsc::Receiver<Action>) -> Vec<String> {
+    let mut targets = Vec::new();
+    while let Ok(action) = actions.try_recv() {
+        if let Action::OpenLink(target) = action {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+#[test]
+fn a_click_on_a_link_opens_its_target() {
+    let mut app = chat(true, true);
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut terminal = drawn(&mut app);
+    let (column, row) = link_cell(&terminal, "Read ", TARGET);
+    // A click on the link's last cell opens it, and leaves no selection.
+    click(&mut app, &tx, column + 7, row);
+    assert_eq!(opened(&mut rx), [TARGET]);
+    assert_eq!(app.selection.bounds(), None);
+    // The second click of a double click selects a word and opens nothing.
+    click(&mut app, &tx, column + 7, row);
+    assert_eq!(opened(&mut rx), Vec::<String>::new());
+    assert!(app.selection.bounds().is_some());
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+
+    // A drag from the link selects, and opens nothing.
+    app.selection.reset();
+    press(&mut app, &tx, column, row);
+    app.event(
+        wheel(MouseEventKind::Drag(MouseButton::Left), column + 3, row),
+        &tx,
+    );
+    release(&mut app, &tx, column + 3, row);
+    assert_eq!(opened(&mut rx), Vec::<String>::new());
+    assert!(app.selection.bounds().is_some());
+
+    // A click beside the link opens nothing, nor a press on it that ends elsewhere.
+    app.selection.reset();
+    click(&mut app, &tx, column - 2, row);
+    press(&mut app, &tx, column, row);
+    release(&mut app, &tx, column - 2, row);
+    assert_eq!(opened(&mut rx), Vec::<String>::new());
+
+    // Where the terminal shows no links, a click opens nothing.
+    let mut app = chat(false, true);
+    let terminal = drawn(&mut app);
+    let rows = screen(&terminal);
+    let row = rows.iter().position(|row| row.contains("Read ")).unwrap() as u16;
+    let column = rows[usize::from(row)].find("the docs").unwrap() as u16;
+    click(&mut app, &tx, column, row);
+    assert_eq!(opened(&mut rx), Vec::<String>::new());
+}
+
+#[test]
+fn a_link_opens_before_the_row_it_is_on_toggles() {
+    let (mut app, mut terminal) = read_call();
+    let (tx, mut rx) = mpsc::channel(16);
+    let (column, row) = link_cell(&terminal, "Read ", LIB);
+    let expanded = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        // The row's box has the tool's name for a title.
+        screen(terminal).iter().any(|row| row.starts_with(" read "))
+    };
+    click(&mut app, &tx, column, row);
+    assert_eq!(opened(&mut rx), [LIB]);
+    assert!(!expanded(&mut app, &mut terminal));
+    // The row's other words still open its box.
+    click(&mut app, &tx, 2, row);
+    assert_eq!(opened(&mut rx), Vec::<String>::new());
+    assert!(expanded(&mut app, &mut terminal));
+}
+
+#[test]
+fn a_link_that_does_not_open_flashes_why() {
+    let mut app = chat(true, true);
+    app.update(Update::LinkFailed("xdg-open was not found".into()));
+    let terminal = drawn(&mut app);
+    assert!(
+        screen(&terminal)
+            .iter()
+            .any(|row| row.contains("Open failed · xdg-open was not found"))
+    );
+    // So does one the worker could not take.
+    let mut app = chat(true, true);
+    let terminal = drawn(&mut app);
+    let (column, row) = link_cell(&terminal, "Read ", TARGET);
+    let (tx, _rx) = mpsc::channel(1);
+    tx.try_send(Action::Picker).unwrap();
+    click(&mut app, &tx, column, row);
+    let terminal = drawn(&mut app);
+    assert!(
+        screen(&terminal)
+            .iter()
+            .any(|row| row.contains("Open failed · the worker's queue is full"))
+    );
 }

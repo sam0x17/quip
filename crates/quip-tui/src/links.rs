@@ -17,6 +17,13 @@ use unicode_width::UnicodeWidthStr;
 /// one would be repeated on every wrapped row and every cell.
 pub(crate) const MAX_TARGET: usize = 8192;
 
+/// The program that opens a link a click chose, as the reference agent's `openBrowser` picks it.
+pub(crate) const OPENER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
 /// What starts a link's escape, before its target.
 const OPEN: &str = "\x1b]8;;";
 
@@ -44,6 +51,42 @@ impl LinkSpan {
 
 /// The links drawn on one row, in column order, or `None` for a row without any.
 pub(crate) type RowLinks = Option<Arc<[LinkSpan]>>;
+
+/// The link whose text takes display `column` of a row with `links`.
+pub(crate) fn at(links: &[LinkSpan], column: usize) -> Option<&LinkSpan> {
+    links
+        .iter()
+        .find(|link| (usize::from(link.start)..usize::from(link.end)).contains(&column))
+}
+
+/// Open `target` with `program`, which takes it as its only argument, as the reference agent's
+/// `openBrowser` runs its opener: without a shell, with no standard streams, from `/`, and in a
+/// process group of its own, so a signal to the terminal's job leaves it alone. Waits for the
+/// program, and says why when it could not start or did not succeed.
+pub(crate) async fn open_target(program: &str, target: &str) -> Result<(), String> {
+    use std::process::Stdio;
+    let status = tokio::process::Command::new(program)
+        .arg(target)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .status()
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!("{program} was not found"),
+            _ => format!("{program} could not start: {error}"),
+        })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(match status.code() {
+            Some(code) => format!("{program} exited with status {code}"),
+            None => format!("{program} was stopped by a signal"),
+        })
+    }
+}
 
 /// The links on a row whose text is laid out as `pieces`: each piece's display width and the
 /// target its text links to. Adjacent pieces with the same target make one link.

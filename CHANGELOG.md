@@ -178,6 +178,9 @@ journal format or the library APIs.
 - Where the terminal shows links, the path a read, write, edit or ls call
   names links to the file, from the chat's directory, in the call's row and
   its box's title.
+- In fullscreen, a click on a link opens it with `open` on macOS or
+  `xdg-open` elsewhere, before the click toggles the row it is on. A failure
+  flashes why for five seconds.
 - `[ui] skill_commands = false` leaves skills out of the slash menu; a typed
   `/skill:name` still sends the skill. A terminal reads it when it starts and
   at `/reload`. Earlier builds refuse a settings file with the key, even set

@@ -20,6 +20,7 @@
 use super::App;
 use crate::{
     app::render::truncate,
+    links,
     network::Action,
     row_source::{RowSource, TableCell},
     terminal::Delivery,
@@ -32,7 +33,10 @@ use ratatui::{
     style::{Modifier, Style},
     text::Line,
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -393,6 +397,12 @@ impl Selection {
         self.anchor = Some(range.map_or(point, |range| range.0));
         self.head = Some(range.map_or(point, |range| range.1));
         self.dragged = false;
+    }
+
+    /// Whether the last press selects by character: neither a double click's word nor a triple
+    /// click's line.
+    pub fn by_char(&self) -> bool {
+        self.unit == Unit::Char
     }
 
     /// The upstream `getClickCount`: presses on the same word within the interval count one to
@@ -1022,6 +1032,7 @@ impl App {
                     &self.view.sources,
                     usize::from(self.view.area.width),
                 );
+                self.pressed_link = None;
                 // Shift+click extends a selection from its anchor, as Codex's does.
                 if mouse.modifiers.contains(KeyModifiers::SHIFT)
                     && self.selection.shift_press(point, &rows)
@@ -1029,6 +1040,11 @@ impl App {
                     return Some(true);
                 }
                 self.selection.press(point, &rows, now);
+                // As upstream, the link a click opens is the one under its press, and only a
+                // press that selects no word or line can be such a click.
+                if self.selection.by_char() {
+                    self.pressed_link = self.link_at(mouse.column, point);
+                }
                 Some(true)
             }
             MouseEventKind::Down(MouseButton::Right)
@@ -1074,12 +1090,18 @@ impl App {
                     usize::from(self.view.area.width),
                 );
                 let released = self.selection.release(point, &rows);
+                let link = self.pressed_link.take();
                 // The upstream order for a click, a left press and release on one cell with no drag
-                // between them: the OSC 8 link under it opens (PX13), then the item it hit
-                // toggles, and a click nothing takes drops the selection. A click's selection is
-                // a single cell, which shows nothing, so it is dropped either way.
+                // between them: the OSC 8 link under it opens, then the item it hit toggles, and a
+                // click nothing takes drops the selection. A click's selection is a single cell,
+                // which shows nothing, so it is dropped either way.
                 if released? {
-                    self.click(mouse.column, mouse.row);
+                    match link {
+                        Some(target) => self.open_link(&target, actions),
+                        None => {
+                            self.click(mouse.column, mouse.row);
+                        }
+                    }
                     self.selection.clear();
                 } else if self.preferences.ui.copy_on_select
                     && let Some(text) = self.selection.text(&rows)
@@ -1092,6 +1114,34 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// The target of the link drawn at screen `column` of `point`'s row, which the scrollbar's
+    /// column never holds.
+    fn link_at(&self, column: u16, point: DocPoint) -> Option<Arc<str>> {
+        let area = self.view.area;
+        let text = area.width.saturating_sub(u16::from(self.view.scrollbar));
+        if column < area.x || column - area.x >= text {
+            return None;
+        }
+        let links = self.view.sources.get(point.row)?.links.as_deref()?;
+        links::at(links, point.col).map(|link| link.target.clone())
+    }
+
+    /// Ask the worker to open `target` with the system's opener. A full queue, or a failure the
+    /// worker reports, flashes why.
+    fn open_link(&mut self, target: &str, actions: &mpsc::Sender<Action>) {
+        if actions
+            .try_send(Action::OpenLink(target.to_owned()))
+            .is_err()
+        {
+            self.link_failed("the worker's queue is full".into());
+        }
+    }
+
+    /// Flash why a link did not open, for as long as a failed copy's flash.
+    pub(super) fn link_failed(&mut self, error: String) {
+        self.screen_flash(&format!("Open failed · {error}"), ERROR_FLASH_DURATION);
     }
 
     /// The upstream focus-out: a drag in progress ends, and a transcript search label loses its hover

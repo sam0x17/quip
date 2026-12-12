@@ -411,3 +411,59 @@ fn tool_paths_link_to_file_urls_as_upstream_makes_them() {
     let long = format!("/{}", "x".repeat(MAX_TARGET));
     assert_eq!(file_target(&long, None, None), None);
 }
+
+#[test]
+fn a_column_finds_the_link_whose_text_takes_it() {
+    let links = [
+        link(2, 5, "https://a.example"),
+        link(5, 6, "https://b.example"),
+    ];
+    assert_eq!(at(&links, 1), None);
+    assert_eq!(
+        at(&links, 2).map(|link| &*link.target),
+        Some("https://a.example")
+    );
+    assert_eq!(
+        at(&links, 4).map(|link| &*link.target),
+        Some("https://a.example")
+    );
+    assert_eq!(
+        at(&links, 5).map(|link| &*link.target),
+        Some("https://b.example")
+    );
+    assert_eq!(at(&links, 6), None);
+}
+
+#[tokio::test]
+async fn a_link_opens_as_the_only_argument_of_its_opener() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("record");
+    let opener = dir.path().join("opener");
+    std::fs::write(
+        &opener,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s|%s' \"$#\" \"$1\" \"$(pwd)\" > '{}'\n",
+            record.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let target = "https://e.example/a b;$(touch x)&c'd";
+    open_target(opener.to_str().unwrap(), target).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("1|{target}|/")
+    );
+
+    // A failure says why, for the flash.
+    assert_eq!(
+        open_target("false", target).await,
+        Err("false exited with status 1".to_owned())
+    );
+    let missing = dir.path().join("missing");
+    assert_eq!(
+        open_target(missing.to_str().unwrap(), target).await,
+        Err(format!("{} was not found", missing.display()))
+    );
+}
