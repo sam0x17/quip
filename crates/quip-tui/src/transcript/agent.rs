@@ -17,6 +17,7 @@ use super::{
     group::{CallView, ToolKind},
     sanitize,
 };
+use crate::row_source::RowSource;
 use quip_types::{
     AgentFileAccess, AgentMailOrigin, AgentPermissions, AgentState, ContentBlock, ConversationNode,
     MailEnvelope, MailId, MailKind, NodePayload, Role, SessionId,
@@ -877,7 +878,7 @@ impl Fit {
         if pad {
             spans.insert(0, Span::raw(" "));
         }
-        rows.push(Line::from(spans));
+        rows.push_with(Line::from(spans), RowSource::from(u16::from(pad)));
     }
 }
 
@@ -1633,12 +1634,13 @@ pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &Age
             Style::default(),
         );
     }
-    for mut line in wrapped.rows {
-        if width >= 4 {
+    let indent = if width >= 4 { 2 } else { 0 };
+    for line in &mut wrapped.rows {
+        if indent > 0 {
             line.spans.insert(0, Span::raw("  "));
         }
-        rows.push(line);
     }
+    rows.take_rows(wrapped, 0, indent);
 }
 
 /// One message as agent-comms' transcript item shows it, inside a custom

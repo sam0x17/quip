@@ -63,6 +63,8 @@ time = { workspace = true, features = ["local-offset"] }
 [dev-dependencies]
 # The mirror's loopback fixtures, for the model download tests.
 quip-models = { workspace = true, features = ["mirror", "test-fixtures"] }
+# Sparse verified weights with their receipts, for the `quip model list` tests.
+quip-runtime = { workspace = true, features = ["client", "server", "test-fixtures"] }
 quip-external-session.workspace = true
 quip-store.workspace = true
 # Bounded child processes for the fault plan tests, which the package leaves out.

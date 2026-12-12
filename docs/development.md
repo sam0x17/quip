@@ -3219,10 +3219,57 @@ saves an override for the selected model under `[model_storage.locations]`.
 
 The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
-saved directory. Downloading stages the files for future activation. When
-Hugging Face is unreachable or refuses the download, it can continue from the
-Pirate Face BitTorrent swarm after a privacy notice; see
+saved directory. Downloading stages the files for future activation: to switch
+every chat to a downloaded model, choose it in `/settings` on the Model row. On
+Apple Silicon with managed oMLX, `/settings` also downloads a model that is not
+downloaded yet before it switches; on Linux it refuses files that are not
+verified. Without a managed engine, `quip setup --model ID` (on Linux
+`quip setup --linux-candidate --model ID`) sets one up with the model and
+downloads it if needed. `quip model download` picks its files by operating
+system alone, so on an Intel Mac or ARM64 Linux, where Quip manages no engine,
+it first says that `quip model list` and `/model` will not list them and then
+downloads them anyway. When Hugging Face is unreachable or refuses the
+download, it can continue from the Pirate Face BitTorrent swarm after a privacy
+notice; see
 [Model downloads and the Pirate Face fallback](#model-downloads-and-the-pirate-face-fallback).
+
+`quip model list` prints the curated models installed on this host: ID, name,
+download size, `verified` (`verified, in use` for the model the saved managed
+engine runs) and the directory the receipt verified, with links resolved. A
+model is installed when its files in its storage directory match the
+verification receipt a download or setup recorded, as the daemon checks before
+it starts the engine. The check reads the receipt, the small records of a
+partial download and the files' metadata, never their contents, so a 62 GB
+model is not hashed again. A model whose files Quip cannot check, because the
+settings or its directory cannot be read, is listed too, as `could not check:
+REASON`, since it may be installed; when the settings are the reason, a last
+line names `quip doctor`. `quip model available` prints the curated models this
+platform offers that are not installed, with their size, a state and the
+command that downloads each, `quip model download ID`. The states are `not
+downloaded`; `partial, 12.3 GB present` for a stopped download; `downloaded,
+not verified` when every file is present at its pinned size but no receipt
+matches, as after a restore from a backup, which the same command verifies
+without downloading; `in the earlier install` on a Mac when nothing is at the
+model's location, no location is saved for it and the earlier install has it,
+which `/settings` and `quip setup` verify and reuse; and `could not check:
+REASON`, such as `permission denied`, `not a private directory` (a link or a
+directory others can read, which a download refuses), `settings.toml is
+invalid` or `the config directory is not private`. With an external endpoint it
+first says that the inference server manages its models. The last lines say
+how a model becomes every chat's for the saved engine, as above. When the
+config directory is not the one a bare `quip` uses, every printed command adds
+`--config-dir PATH`.
+
+`--json` prints one object instead: `platform` (`macos-mlx`, `linux-gguf`, or
+`null` where Quip manages no engine) and `models`, each with `id`, `name`,
+`size_bytes`, `location` (`null` when the settings that place it cannot be
+read) and `in_use`. `list` adds `verification` (`verified` or `unknown`, with a
+`reason`); `available` adds `state` (`not_downloaded`, `partial`,
+`unverified`, `earlier_install` or `unknown`, with a `reason`),
+`present_bytes` (`null` for `unknown`), `command` and a top-level
+`external_endpoint`. Neither command writes anything or needs a daemon, and
+both exit 0. `/model` shows the same models in its **Available** section
+([Terminal controls](#terminal-controls)).
 
 ### Download retries and transport failures
 
@@ -6605,8 +6652,11 @@ reports.
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Click | Fullscreen only: show one more level of one item. A row of several calls opens into collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A click toggles a settled tool box, thinking block, or skill, compaction or branch-summary card between its collapsed and expanded forms. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. A click on a row of the startup listing expands or collapses it as Ctrl-O does. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
 | Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
-| Mouse drag | Fullscreen only: select transcript text and copy it when the button comes up |
-| Double / triple click | Fullscreen only: select a word or a line and copy it. Keep the button down and drag to extend by words or lines |
+| Mouse drag | Fullscreen only: select transcript or editor text and copy it, joined into its logical lines, when the button comes up |
+| Double / triple click | Fullscreen only: select a word or a whole wrapped line, in the transcript or the editor, and copy it. Keep the button down and drag to extend by words or lines |
+| Click in the editor | Fullscreen only: move the editor's cursor to the clicked character, or past a row's text to the end of that row, and close the completion menu |
+| Shift-click | Fullscreen only: extend the transcript selection from its anchor, in terminals that pass Shift-click on, such as iTerm2 and Terminal.app |
+| Right-click, Cmd-C, Ctrl-Shift-C, Ctrl-Insert | Fullscreen only: copy the selection again. Plain Ctrl-C does too while a selection shows, and Esc clears it, while the editor takes keys |
 | Esc | Interrupt an active turn, bringing its queued messages back to the editor in a chat where Enter can start the turn over, or return from the picker to an attached chat |
 | Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
@@ -6928,25 +6978,101 @@ history window or that are off screen once the window's diffs no longer fit
 the cache, are not waited for. Fullscreen has no scrollback to reprint and
 changes at once.
 
-Fullscreen mode captures the mouse, so Quip selects text itself. Drag over the transcript to select it cell by cell; wide characters are
-selected whole. A double click selects a word and a triple click a line, and a
-fourth click starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and
-`.`, iTerm2's word characters, so a path or a hyphenated name is one word.
-Words follow Unicode's default word bounds, so in Japanese or Chinese text a
-double click selects one ideograph rather than a dictionary word.
+Fullscreen mode captures the mouse, so Quip selects text itself, as Codex
+does in its fullscreen view. Drag over the transcript to select it cell by
+cell; wide characters are selected whole. A double click selects a word and a
+triple click the whole line, all of its wrapped rows, and a fourth click
+starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and `.`, iTerm2's
+word characters, so a path or a hyphenated name is one word, also when a wrap
+split it over several rows. Words follow Unicode's default word bounds, so in
+Japanese or Chinese text a double click selects one ideograph rather than a
+dictionary word. A drag after a double or triple click extends by words or
+lines. Shift+click extends a selection from its anchor in terminals that pass
+Shift+click on, such as iTerm2 and Terminal.app; Kitty, WezTerm, Alacritty,
+Ghostty, GNOME Terminal and Windows Terminal keep it for their own selection.
 Dragging onto the first or last transcript row scrolls one row every 50 ms.
 The selection stays on its text while the view scrolls or output arrives, and
-the wheel still scrolls. When the button comes up, Quip copies the selected
-text with the clipboard tools `/copy` uses: one line per screen row, so wrapped
-lines stay separate, without trailing spaces. ` Copied! ` then shows for a second at the
-top right of the screen; a failed copy shows the clipboard's error, or `Copy
-failed`, for five seconds. A plain click, a press below the transcript,
-switching chats or branches, and suspending the client clear the selection. A
-resize keeps it on the same rows and columns, even when the
-transcript wraps again under it. Fullscreen also asks the terminal to report
-focus changes: losing focus ends a drag in progress and drops what it
-selected, while a finished selection stays. Regular mode leaves the mouse to
-the terminal, whose own selection works as usual.
+the wheel still scrolls. When a frame moves the selected text to other rows,
+as rows added above it do, the selection moves with it; when the text is gone,
+or a new terminal width wrapped the transcript again, the selection is
+dropped, so a later copy cannot take text nobody selected. A drag in progress
+keeps its place.
+
+When the button comes up, Quip copies the selection with the clipboard tools
+`/copy` uses, or OSC 52 where there are none, and keeps it highlighted. The copy
+is built from logical lines, as Codex builds it: the rows a soft wrap split are
+joined again with the spaces the wrap dropped, hard line breaks stay, and each
+line loses its trailing spaces. Code blocks and tool output keep their
+indentation without the fences, also when a code line's first word did not fit
+beside its indent and the screen dropped the indent, and a diff keeps its `+`,
+`-` or space column without the line numbers. A tab is copied as the spaces
+drawn for it: four, or three in a diff, where Codex keeps the tab outside
+diffs. Padding, box and quote borders, a list item's continuation indent, code
+fences, a tool row's `⎿` elbow, spacer rows, and labels such as a collapsed
+box's `ctrl+o to expand` hint, a closed thinking block's `Thinking...`, a
+diff's ` ... ` row and a running command's spinner line are left out, so
+messages and boxes are one newline apart. List markers, and the `#` marks the
+transcript draws before a heading of level three or more, are part of their
+lines. A copy over several lines spells each Markdown quote as `> ` and indents
+a nested list item as its source nests it, both less what every selected line
+shares, so a selection inside one quote has no `>`. A table row copies as its
+cells, a tab apart, with a wrapped cell's rows joined. Rows without a recorded
+source, such as the startup header, the startup listing and notices, are
+copied as drawn.
+
+A right click, Cmd-C (where the terminal sends it), Ctrl-Shift-C, Ctrl-Insert,
+or plain Ctrl-C while a selection shows copy it again, and once the clipboard
+confirms that copy the selection is cleared. Esc clears it. These keys reach a
+selection only while the editor takes keys: a dialog, the picker, transcript
+search or Alt-O's focus keeps them, and a transcript selection must be on
+screen. An OSC 52 copy is never confirmed, so after one the selection stays
+until Esc or a click drops it. One copy runs at a time. A
+selection released while one runs is copied after it, the newest replacing any
+other that waits, so a triple click leaves its line on the clipboard; a copy
+key then says ` Copy already in progress `. The top right of the screen shows
+` Copying… ` while a copy runs, then ` Copied N chars ` for a second, ` Copy
+sent to terminal · paste to verify ` after an OSC 52 copy, or ` Copy failed ·
+try again ` for five seconds, whose error `/debug` records. A plain click, a
+press below the transcript, switching chats or branches, and suspending the
+client clear the selection. Fullscreen also asks the terminal to report focus
+changes: losing focus ends a drag in progress without copying and keeps what
+it selected, as Codex does.
+
+The prompt editor takes the mouse too. A click moves its cursor before the
+character drawn there, across wrapped rows and lines, with wide characters and
+emoji taken whole. A wide character or a tab that did not fit at the end of a
+row is drawn on the next one, and a click on any of its cells goes before it.
+A click past a row's text, or in the padding, goes to the end of that row:
+before the space a word wrap broke at, or before the row's last character when
+a long word was broken inside it, since the cursor after that character is
+drawn at the start of the next row. The editor's rows stay where they are
+while the cursor stays among them, and scroll one row at a time when it moves
+past them. A click or a drag closes the completion menu, which was for the
+text typed before the cursor's old place. A drag selects from the press and
+scrolls the editor a row at a time past its top or bottom row, and a double or
+triple click selects a word or the logical line with its line break. The
+selection is drawn reversed, with the cursor beside it underlined, and is
+copied on release and kept: typing, a paste or Ctrl-Y replaces it, Backspace
+and Delete delete it, a kill key kills it to the kill ring, and any other key
+drops it. A dialog or the picker that takes the editor's place drops it too. A
+press in the editor clears the transcript's selection, and a press in the
+transcript clears the editor's. Shift+click in the editor does nothing, as in
+Codex.
+
+Regular mode leaves the mouse to the terminal, whose own selection works as
+usual but copies wrapped rows as separate lines, as Codex's inline mode does.
+Inside tmux with its `mouse` option off, fullscreen does not capture the mouse
+either; the wheel then does not scroll the transcript, and PageUp and PageDown
+do. The terminal may instead turn the wheel into arrow keys there, which move
+the editor's cursor or walk its history. Quip leaves alternate scroll mode
+(`?1007`) as the terminal has it rather than setting it as Codex does: no
+terminal reports the user's setting to restore on exit, tmux does not pass the
+mode on, and while Quip captures the mouse the terminal reports the wheel
+itself. Elsewhere, the terminal's own selection still works in fullscreen
+while a modifier is held: Shift in most terminals (Kitty, WezTerm, Alacritty,
+Ghostty, GNOME Terminal, Windows Terminal), Option in iTerm2, and Fn in
+Terminal.app, whose View ▸ Allow Mouse Reporting also turns reporting off. A
+terminal without mouse reporting keeps its own selection.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
@@ -7219,6 +7345,53 @@ print on stderr before the terminal starts or as `Warning:` lines once the
 chat is shown, as the paragraphs below say.
 `.local/verification/quip-cli-flags-pty.py` drives them in a real terminal
 (see [Terminal screen tests](#terminal-screen-tests)).
+
+Where Quip manages an engine (Apple Silicon macOS and x86_64 Linux), the panel
+also lists the curated models, in sections with plain headers: the daemon's own
+model under **Installed**, each external provider's models under the provider's
+name, then **Available**, the curated models for this platform that are not
+installed, with the size of the platform's download: the 8-bit MLX snapshots on
+the Mac, the Q3_K_M GGUF files on Linux. A row says `not installed`, `partial
+12.3 GB` after a stopped download, `not verified` when every file is present
+without a matching receipt, `in earlier install` when a Mac's earlier install
+has the model, or `could not check` when its directory or the settings cannot
+be read, as `quip model available` reports them. A curated model that is
+installed but that the daemon does not serve is listed under **Installed** as
+`downloaded`. Highlighting a curated row dims the **Effort** and **Context**
+rows, which do not apply to it and cannot take focus, and the line under them
+says what to do for the saved engine. On a Mac with managed oMLX, `/settings`
+downloads too: "Choose Qwen4 35B A3B Standard (8-bit) in /settings on the Model
+row to download it, 62.1 GB, and switch to it, or run `quip model download
+qwen4-standard` in a terminal to download it only." On Linux the terminal
+downloads first: "Run `quip model download qwen4-standard` in a terminal to
+download Qwen4 35B A3B Standard (Q3_K_M), 30.6 GB, then choose it in /settings
+on the Model row." Without a managed engine, or with an external endpoint, the
+line names `quip setup --model ID` (on Linux with `--linux-candidate`) besides
+the download, and when the settings cannot be read it names `quip doctor`. A
+partial download is finished, files without a receipt are verified with no
+download, and an earlier install's files are verified and reused, each as the
+line says. Commands for a chat started with `--config-dir` name that directory.
+Enter installs and switches nothing: it closes the panel, copies the command
+the line names first to the clipboard as a fullscreen selection is copied, with
+the same `Copied!` or `Copy failed` flash, and leaves the line as a notice;
+where the next step is in `/settings` it copies nothing. The search filters
+every section and keeps their order. The selection goes to the best match among
+the models the chat can use, and to a curated download only when that row alone
+holds every search word as typed (words split at spaces and `/`): `/model qwen4`
+stays on the served model, `/model standard` finds the download. `/model ID`
+with the ID of an Available model opens the panel on its row. A refresh of the chat's models keeps a highlighted curated row. On
+a terminal too short for the headers, as at 24 rows, the rows go without them.
+When the settings name an external endpoint, or the daemon serves an inference
+server's models, as `quip daemon run --endpoint` does, the server's models are
+under **Inference server** and "Models are managed by your inference server."
+replaces the Available section. The terminal asks the CLI for the catalog on a
+detached thread each time the panel opens, so a stalled network volume holds
+neither the panel nor the exit. It shows "Checking downloaded models…" until
+the first answer, "Could not check downloaded models yet." after four seconds
+without one, and the previous answer after that. A host that offers no
+catalog, as on a platform without a managed engine, is asked once. The answer
+comes from the same receipts as `quip model list`, so it costs file metadata
+only, and the protocol does not change.
 
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of the seven levels, else
@@ -9547,6 +9720,11 @@ must stay usable without either implementation. The example extension builds by
 itself with only `quip-tools/sdk`, and its normal dependency tree must exclude
 the runtime, the Codex pipe, Tokio, the MCP client, and native search/process
 libraries.
+
+`quip-runtime`'s `test-fixtures` feature exposes sparse stand-ins for
+verified weights with their receipts, for `quip-cli`'s `quip model list`
+tests. Only `quip-cli`'s dev-dependency enables it, and the dependency check
+fails if the `quip` command's normal tree does.
 
 `quip-cli` enables the `mirror` feature of `quip-models`, and the daemon
 (`quip daemon run`) is the same binary, so no feature boundary keeps the

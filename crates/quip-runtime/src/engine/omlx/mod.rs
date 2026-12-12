@@ -19,6 +19,9 @@ pub(crate) use config::{capacity_preset_digest, output_tokens};
 pub(crate) use managed::ManagedInference;
 pub use managed::{ManagedOmlxPlan, maximum_instances};
 pub use probe::{OmlxLoad, OmlxOracle};
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use verified_model::sparse_verified_fixture;
 pub use verified_model::{record_verified_model, verified_model_path, verify_model_for_setup};
 
 pub(crate) use http::Control as LocalOmlxControl;

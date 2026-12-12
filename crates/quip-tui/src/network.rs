@@ -472,7 +472,7 @@ pub(crate) enum Update {
     /// worker reaches the daemon again.
     ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
     /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
-    Copied(Result<(), String>),
+    Copied(Result<crate::terminal::Delivery, String>),
     /// A chat about to be shown has no directory to run in. It is shown
     /// only after the user's choice.
     DirectoryMissing(Box<DirectoryQuestion>),

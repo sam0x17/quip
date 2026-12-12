@@ -5,10 +5,26 @@
 //! onto the transcript's first or last row scrolls it. Releasing the button copies the
 //! selection, and a flash at the top right of the screen reports the copy. Points are document
 //! rows and display columns, so a selection stays on its text while the view scrolls or output
-//! arrives below it.
+//! arrives below it. When a frame moves the selected text to other rows, as rows added above it
+//! do, the selection finds it there; when the text is gone, or the width changed, the selection
+//! is dropped, so a later copy cannot take text nobody selected.
+//!
+//! A copy is built from logical lines, as Codex builds it: the rows of a line that soft wrap
+//! split are joined again with the spaces the wrap dropped, padding, borders, gutters and
+//! spacer rows are left out, and each line loses its trailing spaces. A copy over several lines
+//! of Markdown spells quotes as `> ` and indents list items as their source nests them, and a
+//! table row copies as its cells with a tab between them. Rows whose renderer records no
+//! [`RowSource`] are copied as they are drawn.
 
 use super::App;
-use crate::{app::render::truncate, network::Action, transcript::safe_text};
+use crate::{
+    app::render::truncate,
+    network::Action,
+    row_source::{RowSource, TableCell},
+    terminal::Delivery,
+    transcript::safe_text,
+};
+pub(super) use composer::{ComposerArea, ComposerPointer};
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
@@ -28,6 +44,8 @@ const AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
 /// failed.
 pub(super) const FLASH_DURATION: Duration = Duration::from_millis(1000);
 pub(super) const ERROR_FLASH_DURATION: Duration = Duration::from_millis(5000);
+/// Codex's flash for a copy that failed; the clipboard's error goes to `/debug`.
+const COPY_FAILED: &str = "Copy failed · try again";
 /// iTerm2's default word characters, which the upstream fullscreen word selection joins words across.
 const JOINERS: [&str; 7] = ["/", "-", "+", "\\", "~", "_", "."];
 
@@ -72,9 +90,8 @@ enum Unit {
 struct ClickHistory {
     at: Instant,
     count: u8,
-    row: usize,
-    /// The columns of the word under the press.
-    word: (usize, usize),
+    /// The word under the press, from its first cell to the column after it.
+    word: (DocPoint, DocPoint),
 }
 
 /// A drag held on the transcript's first or last row.
@@ -101,6 +118,43 @@ pub(super) struct Selection {
     dragged: bool,
     clicks: Option<ClickHistory>,
     auto_scroll: Option<AutoScroll>,
+    /// The selected text as the document showed it, which the next frame finds again.
+    held: Option<Held>,
+}
+
+/// A selection's text on the document it was made on: the selected cells' text of each
+/// selected row, at the width the document was drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Held {
+    bounds: (DocPoint, DocPoint),
+    width: usize,
+    rows: Vec<String>,
+}
+
+/// Which selection an explicit copy came from, which a confirmed copy clears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopySource {
+    Transcript,
+    Composer,
+}
+
+/// A selection's copy that the worker has not reported yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCopy {
+    chars: usize,
+    /// An explicit copy clears its selection once the clipboard confirms it.
+    clears: Option<CopySource>,
+}
+
+/// The state of selection copies, as Codex reports them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Copying {
+    pending: Option<PendingCopy>,
+    /// The latest selection released while a copy ran, which the worker copies next. A newer
+    /// one replaces it, so the clipboard ends with the last selection.
+    next: Option<String>,
+    /// Why the last copy failed, which `/debug` records.
+    pub(super) last_error: Option<String>,
 }
 
 /// A transient message at the top right of the fullscreen view, an entry of the upstream
@@ -111,21 +165,62 @@ pub(super) struct Flash {
     until: Instant,
 }
 
+#[cfg(test)]
+impl Flash {
+    /// What it says, for other modules' tests.
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 /// The document rows of the last frame, which selections read their text from.
 pub(super) struct Rows<'a> {
     lines: &'a [Line<'static>],
+    /// Where each row's text comes from. A row past its end has no recorded source.
+    sources: &'a [RowSource],
     width: usize,
 }
 
 impl<'a> Rows<'a> {
     pub fn new(lines: &'a [Line<'static>], width: usize) -> Self {
-        Self { lines, width }
+        Self::sourced(lines, &[], width)
+    }
+
+    pub fn sourced(lines: &'a [Line<'static>], sources: &'a [RowSource], width: usize) -> Self {
+        Self {
+            lines,
+            sources,
+            width,
+        }
+    }
+
+    fn source(&self, row: usize) -> &RowSource {
+        static NO_SOURCE: RowSource = RowSource::from(0);
+        self.sources.get(row).unwrap_or(&NO_SOURCE)
+    }
+
+    /// Whether `row` continues the line of the row above it after a soft wrap.
+    fn continues(&self, row: usize) -> bool {
+        row > 0
+            && !self.source(row).synthetic
+            && !self.source(row - 1).synthetic
+            && self.source(row - 1).wraps.is_some()
     }
 
     /// A row's text as the frame laid it out, cut at the frame's width. Upstream pads text and
     /// Markdown lines to the full width with spaces, so a row with any text is padded the same
     /// way, while an empty row stays empty, as the upstream spacers do.
     pub fn text(&self, row: usize) -> String {
+        let mut text = self.content(row);
+        if !text.is_empty() {
+            let remaining = self.width.saturating_sub(columns(&text));
+            text.extend(std::iter::repeat_n(' ', remaining));
+        }
+        text
+    }
+
+    /// A row's text cut at the frame's width, without the padding.
+    fn content(&self, row: usize) -> String {
         let Some(line) = self.lines.get(row) else {
             return String::new();
         };
@@ -141,10 +236,106 @@ impl<'a> Rows<'a> {
                 text.push_str(grapheme);
             }
         }
-        if !text.is_empty() {
-            text.extend(std::iter::repeat_n(' ', remaining));
-        }
         text
+    }
+
+    /// The rows of the logical line through `row`: back over the rows a soft wrap continues
+    /// and forward while the row wraps on.
+    fn logical_line(&self, row: usize) -> (usize, usize) {
+        let mut first = row;
+        while self.continues(first) {
+            first -= 1;
+        }
+        let mut last = row;
+        while last + 1 < self.lines.len() && self.continues(last + 1) {
+            last += 1;
+        }
+        (first, last)
+    }
+
+    /// The word at `point` and the selectable segments joined to it, looked up in the whole
+    /// logical line, so a word that a soft wrap split, such as a long path, is one word. A
+    /// point on a row's decoration or past the end of a row that wraps on is looked up in its
+    /// row alone. `None` past the end of the text.
+    fn word_span(&self, point: DocPoint) -> Option<(DocPoint, DocPoint)> {
+        let alone = || {
+            word_at(&self.text(point.row), point.col)
+                .map(|(start, end)| span(point.row, start, end))
+        };
+        let (first, last) = self.logical_line(point.row);
+        if first == last {
+            return alone();
+        }
+        // The line's text: its first row whole, each later row from its first source column,
+        // the spaces each wrap dropped between them, and the last row padded as `text` pads.
+        let mut joined = String::new();
+        let mut pieces = Vec::new();
+        for row in first..=last {
+            let content = if row == last {
+                self.text(row)
+            } else {
+                self.content(row)
+            };
+            let from = if row == first {
+                0
+            } else {
+                usize::from(self.source(row).start)
+            };
+            let piece = super::search::slice_columns(&content, from, usize::MAX - from);
+            let at = columns(&joined);
+            pieces.push(LinePiece {
+                at,
+                end: at + columns(piece),
+                row,
+                from,
+            });
+            joined.push_str(piece);
+            if row < last {
+                let gap = usize::from(self.source(row).wraps.unwrap_or(0));
+                joined.extend(std::iter::repeat_n(' ', gap));
+            }
+        }
+        let Some(clicked) = pieces.iter().find(|piece| {
+            piece.row == point.row
+                && point.col >= piece.from
+                && point.col - piece.from < piece.end - piece.at
+        }) else {
+            return alone();
+        };
+        let column = clicked.at + point.col - clicked.from;
+        let (start, end) = word_segments(&joined, |segment| {
+            (segment.start..segment.end).contains(&column)
+        })
+        .map(|(first, last)| (first.start, last.end))?;
+        // A start in a gap starts the next row; an end in one ends the row before it.
+        let start = pieces
+            .iter()
+            .find(|piece| start < piece.end)
+            .map(|piece| DocPoint::at(piece.row, piece.from + start.saturating_sub(piece.at)))?;
+        let end = pieces
+            .iter()
+            .rev()
+            .find(|piece| end > piece.at)
+            .map(|piece| DocPoint {
+                row: piece.row,
+                col: piece.from + end.min(piece.end) - piece.at,
+                boundary: true,
+            })?;
+        Some((start, end))
+    }
+
+    /// The whole logical line through `row`, from its first row's start to its last row's end.
+    fn line_span(&self, row: usize) -> (DocPoint, DocPoint) {
+        let (first, last) = self.logical_line(row);
+        let end = columns(&self.text(last));
+        (
+            DocPoint::at(first, 0),
+            DocPoint {
+                row: last,
+                col: end,
+                boundary: true,
+            },
+        )
     }
 
     /// A row as the screen shows it, which the highlight reads. With the scrollbar, that is the upstream
@@ -162,18 +353,26 @@ impl<'a> Rows<'a> {
     }
 }
 
+/// One row's part of a logical line that [`Rows::word_span`] joins: the line's columns it
+/// takes, and its row and the row's column there.
+struct LinePiece {
+    at: usize,
+    end: usize,
+    row: usize,
+    from: usize,
+}
+
 impl Selection {
     /// The upstream left press: count the click, then anchor a cell, or select the word or the line
     /// under it for a second or third click on the same word.
     pub fn press(&mut self, point: DocPoint, rows: &Rows<'_>, now: Instant) {
         self.auto_scroll = None;
         self.pressed = true;
-        let text = rows.text(point.row);
-        let word = word_at(&text, point.col).map(|(start, end)| span(point.row, start, end));
-        let count = self.count_click(point.row, word, now);
+        let word = rows.word_span(point);
+        let count = self.count_click(word, now);
         let range = match count {
             2 => word,
-            3 => Some(span(point.row, 0, columns(&text))),
+            3 => Some(rows.line_span(point.row)),
             _ => None,
         };
         self.unit = match (range, count) {
@@ -189,12 +388,10 @@ impl Selection {
 
     /// The upstream `getClickCount`: presses on the same word within the interval count one to
     /// three, then start over. A press with no word under it counts one and is forgotten.
-    fn count_click(&mut self, row: usize, word: Option<(DocPoint, DocPoint)>, now: Instant) -> u8 {
-        let word = word.map(|(start, end)| (start.col, end.col));
+    fn count_click(&mut self, word: Option<(DocPoint, DocPoint)>, now: Instant) -> u8 {
         let count = match (word, self.clicks) {
             (Some(word), Some(previous))
                 if now.saturating_duration_since(previous.at) <= CLICK_INTERVAL
-                    && previous.row == row
                     && previous.word == word =>
             {
                 previous.count % 3 + 1
@@ -204,10 +401,23 @@ impl Selection {
         self.clicks = word.map(|word| ClickHistory {
             at: now,
             count,
-            row,
             word,
         });
         count
+    }
+
+    /// A Shift+left press at `point` with a selection: extend it from its anchor, in its unit,
+    /// and keep dragging while the button is held. Returns false without a selection.
+    pub fn shift_press(&mut self, point: DocPoint, rows: &Rows<'_>) -> bool {
+        if self.bounds().is_none() {
+            return false;
+        }
+        self.auto_scroll = None;
+        self.pressed = true;
+        self.dragged = true;
+        self.clicks = None;
+        self.extend(point, rows);
+        true
     }
 
     /// A left drag to `point`. Returns false when no press in the transcript started one.
@@ -242,10 +452,9 @@ impl Selection {
             self.head = Some(point);
             return;
         };
-        let text = rows.text(point.row);
         let range = match self.unit {
-            Unit::Word => word_at(&text, point.col).map(|(start, end)| span(point.row, start, end)),
-            _ => Some(span(point.row, 0, columns(&text))),
+            Unit::Word => rows.word_span(point),
+            _ => Some(rows.line_span(point.row)),
         };
         let Some(range) = range else {
             return;
@@ -271,21 +480,171 @@ impl Selection {
         }
     }
 
-    /// The upstream `getActiveSelectionText`: each row's selected cells without trailing whitespace,
-    /// joined with newlines. Wrapped rows stay separate lines. `None` when that is empty.
+    /// The selected text by logical lines: each row's selected source text, the rows of a
+    /// line joined with the spaces their soft wrap dropped, and lines joined with newlines
+    /// without their trailing whitespace. Rows without source text add nothing, so items are
+    /// one newline apart. Over several lines, a line selected from its start gets its quotes
+    /// as `> ` and its list nesting, both less what every selected line shares. `None` when
+    /// that is empty.
     pub fn text(&self, rows: &Rows<'_>) -> Option<String> {
-        let (start, end) = self.bounds()?;
+        let bounds = self.bounds()?;
+        let mut lines: Vec<CopiedLine> = Vec::new();
+        // The open table row, whose cells later rows continue.
+        let mut table: Option<TableLine> = None;
+        // The spaces a soft wrap dropped after the previous row, which this row continues.
+        let mut joins: Option<u16> = None;
+        for row in bounds.0.row..=bounds.1.row {
+            let source = rows.source(row);
+            if source.synthetic {
+                lines.extend(table.take().map(TableLine::finish));
+                joins = None;
+                continue;
+            }
+            let content = rows.content(row);
+            let (from, to) = selected_columns(&content, row, bounds, 0, usize::MAX);
+            if let Some(cells) = &source.cells {
+                if joins.is_none() || table.is_none() {
+                    lines.extend(table.take().map(TableLine::finish));
+                }
+                table
+                    .get_or_insert_with(|| TableLine::new(cells.len(), source.quote))
+                    .add(&content, (from, to), cells);
+                joins = source.wraps;
+                if joins.is_none() {
+                    lines.extend(table.take().map(TableLine::finish));
+                }
+                continue;
+            }
+            lines.extend(table.take().map(TableLine::finish));
+            let start = usize::from(source.start);
+            let (hole_start, hole_end) = (usize::from(source.hole.0), usize::from(source.hole.1));
+            let mut piece = String::new();
+            let mut take = |from: usize, to: usize| {
+                if from < to {
+                    piece.push_str(super::search::slice_columns(&content, from, to - from));
+                }
+            };
+            let first = from.max(start);
+            if hole_start < hole_end {
+                take(first, to.min(hole_start));
+                take(first.max(hole_end), to);
+            } else {
+                take(first, to);
+            }
+            match (joins, lines.last_mut()) {
+                (Some(gap), Some(line)) => {
+                    // A row that a drag started right of adds no gap before the next.
+                    if !line.text.is_empty() {
+                        line.text.extend(std::iter::repeat_n(' ', usize::from(gap)));
+                    }
+                    line.text.push_str(&piece);
+                }
+                _ => {
+                    // The selection holds the line's start, and the spaces its wrap left off
+                    // the screen.
+                    let whole = !rows.continues(row) && from <= start;
+                    let mut text = String::new();
+                    if whole {
+                        text.extend(std::iter::repeat_n(' ', usize::from(source.lead)));
+                    }
+                    text.push_str(&piece);
+                    lines.push(CopiedLine {
+                        text,
+                        quote: source.quote,
+                        nest: source.nest,
+                        whole,
+                    });
+                }
+            }
+            joins = source.wraps;
+        }
+        lines.extend(table.take().map(TableLine::finish));
+        let several = lines.len() > 1;
+        let quoted = lines.iter().map(|line| line.quote).min().unwrap_or(0);
+        let nested = lines.iter().filter_map(|line| line.nest).min();
         let mut text = String::new();
-        for row in start.row..=end.row {
-            if row > start.row {
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
                 text.push('\n');
             }
-            let line = rows.text(row);
-            let (from, to) = selected_columns(&line, row, (start, end), 0, usize::MAX);
-            let selected = super::search::slice_columns(&line, from, to.saturating_sub(from));
-            text.push_str(js_trim_end(selected));
+            let mut copied = String::new();
+            if several && line.whole {
+                for _ in quoted..line.quote {
+                    copied.push_str("> ");
+                }
+                if let (Some(nest), Some(nested)) = (line.nest, nested) {
+                    copied.extend(std::iter::repeat_n(' ', usize::from(nest - nested)));
+                }
+            }
+            copied.push_str(&line.text);
+            text.push_str(js_trim_end(&copied));
         }
+        let text: String = text
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+            .collect();
         (!text.is_empty()).then_some(text)
+    }
+
+    /// Before a frame replaces the document: remember the selected text of `rows`, the
+    /// document the selection was made on, unless that is remembered already.
+    pub fn hold(&mut self, rows: &Rows<'_>) {
+        let Some(bounds) = self.bounds() else {
+            self.held = None;
+            return;
+        };
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.bounds == bounds && held.width == rows.width)
+        {
+            return;
+        }
+        self.held = Some(Held {
+            bounds,
+            width: rows.width,
+            rows: selected_rows(rows, bounds),
+        });
+    }
+
+    /// After a frame replaced the document with `rows`: find the remembered text where it
+    /// was, or the fewest rows away, and move the selection there. A row whose text changed
+    /// in place, such as a spinner's, is tolerated while the first and last selected rows
+    /// still match. A selection whose text the frame no longer shows, or shows at another
+    /// width, is dropped, while a drag in progress keeps its place.
+    pub fn follow(&mut self, rows: &Rows<'_>) {
+        let Some(held) = self
+            .held
+            .as_ref()
+            .filter(|held| self.bounds() == Some(held.bounds))
+        else {
+            return;
+        };
+        match held.find(rows) {
+            Some((0, true)) => {}
+            Some((shift, _)) => {
+                self.shift(shift);
+                self.held = None;
+                self.hold(rows);
+            }
+            None if self.pressed => {
+                self.held = None;
+                self.hold(rows);
+            }
+            None => self.clear(),
+        }
+    }
+
+    /// Move every point of the selection `by` rows.
+    fn shift(&mut self, by: isize) {
+        let moved = |point: DocPoint| DocPoint {
+            row: point.row.saturating_add_signed(by),
+            ..point
+        };
+        self.anchor = self.anchor.map(moved);
+        self.head = self.head.map(moved);
+        self.initial = self.initial.map(|(start, end)| (moved(start), moved(end)));
+        self.clicks = None;
     }
 
     /// The upstream `clearTextSelection`: drop the selection and any press or drag, but keep the click
@@ -302,22 +661,22 @@ impl Selection {
         *self = Self::default();
     }
 
-    /// The upstream focus-out handling: a drag in progress ends and its selection goes, while a
-    /// selection already released stays. Returns whether the screen must redraw.
+    /// Codex's focus-out handling: a drag in progress ends without copying, and what it
+    /// selected stays, as a selection already released does. A press that selected nothing
+    /// is dropped. Returns whether the screen must redraw.
     pub fn focus_lost(&mut self) -> bool {
         let pressed = self.pressed;
-        let visible = pressed && self.bounds().is_some();
         self.pressed = false;
         self.dragged = false;
         self.auto_scroll = None;
         self.clicks = None;
-        if pressed {
+        if pressed && self.bounds().is_none() {
             self.anchor = None;
             self.head = None;
             self.unit = Unit::Char;
             self.initial = None;
         }
-        visible
+        false
     }
 
     /// The upstream `updateSelectionAutoScroll`: a drag on the first transcript row scrolls up and one
@@ -335,6 +694,143 @@ impl Selection {
                 next: now + AUTO_SCROLL_INTERVAL,
             });
         }
+    }
+}
+
+impl Held {
+    /// How many rows `rows` moved the held text, and whether every selected row still
+    /// matches: 0 where it was, or the fewest rows away, first where every row matches and
+    /// then where the first and last do, as when a spinner inside it moved on. `None` when
+    /// the text is gone or the width changed.
+    fn find(&self, rows: &Rows<'_>) -> Option<(isize, bool)> {
+        if self.width != rows.width {
+            return None;
+        }
+        let (start, end) = self.bounds;
+        let last = self.rows.len() - 1;
+        let matches = |shift: isize, all: bool| {
+            let (Some(first), Some(final_row)) = (
+                start.row.checked_add_signed(shift),
+                end.row.checked_add_signed(shift),
+            ) else {
+                return false;
+            };
+            if final_row >= rows.lines.len() {
+                return false;
+            }
+            let moved = (
+                DocPoint {
+                    row: first,
+                    ..start
+                },
+                DocPoint {
+                    row: final_row,
+                    ..end
+                },
+            );
+            let same = |index: usize| selected_row(rows, first + index, moved) == self.rows[index];
+            same(0) && same(last) && (!all || (1..last).all(same))
+        };
+        if matches(0, true) {
+            return Some((0, true));
+        }
+        if matches(0, false) {
+            return Some((0, false));
+        }
+        let limit = rows.lines.len() as isize;
+        [true, false].into_iter().find_map(|all| {
+            (1..=limit)
+                .flat_map(|distance| [-distance, distance])
+                .find(|&shift| matches(shift, all))
+                .map(|shift| (shift, all))
+        })
+    }
+}
+
+/// One logical line of a copy before its prefixes.
+struct CopiedLine {
+    text: String,
+    quote: u8,
+    nest: Option<u16>,
+    /// The selection holds the line's first column.
+    whole: bool,
+}
+
+/// A table row being copied: each cell's text over the rows of the table row.
+struct TableLine {
+    cells: Vec<String>,
+    /// The selection reached the cell.
+    touched: Vec<bool>,
+    /// The spaces the cell's wrap dropped after the previous row.
+    gaps: Vec<Option<u16>>,
+    quote: u8,
+}
+
+impl TableLine {
+    fn new(cells: usize, quote: u8) -> Self {
+        Self {
+            cells: vec![String::new(); cells],
+            touched: vec![false; cells],
+            gaps: vec![None; cells],
+            quote,
+        }
+    }
+
+    /// Add the selected columns `(from, to)` of a row drawn as `content`.
+    fn add(&mut self, content: &str, (from, to): (usize, usize), cells: &[TableCell]) {
+        for (index, cell) in cells.iter().enumerate().take(self.cells.len()) {
+            let (start, end) = (
+                from.max(usize::from(cell.columns.0)),
+                to.min(usize::from(cell.columns.1)),
+            );
+            if start < end {
+                self.touched[index] = true;
+                let piece = super::search::slice_columns(content, start, end - start).trim();
+                if !piece.is_empty() {
+                    let text = &mut self.cells[index];
+                    if !text.is_empty() {
+                        let gap = self.gaps[index].unwrap_or(1);
+                        text.extend(std::iter::repeat_n(' ', usize::from(gap)));
+                    }
+                    text.push_str(piece);
+                }
+            }
+            self.gaps[index] = cell.wraps;
+        }
+    }
+
+    /// The table row as a line: the cells the selection reached, a tab apart.
+    fn finish(self) -> CopiedLine {
+        let cells: Vec<String> = self
+            .cells
+            .into_iter()
+            .zip(self.touched)
+            .filter_map(|(text, touched)| touched.then_some(text))
+            .collect();
+        CopiedLine {
+            text: cells.join("\t"),
+            quote: self.quote,
+            nest: None,
+            whole: false,
+        }
+    }
+}
+
+/// The text of the selected cells of each row `bounds` covers.
+fn selected_rows(rows: &Rows<'_>, bounds: (DocPoint, DocPoint)) -> Vec<String> {
+    (bounds.0.row..=bounds.1.row)
+        .map(|row| selected_row(rows, row, bounds))
+        .collect()
+}
+
+/// The text of the cells of `row` that `bounds` covers.
+fn selected_row(rows: &Rows<'_>, row: usize, bounds: (DocPoint, DocPoint)) -> String {
+    let content = rows.content(row);
+    let (from, to) = selected_columns(&content, row, bounds, 0, usize::MAX);
+    if from < to {
+        super::search::slice_columns(&content, from, to - from).to_owned()
+    } else {
+        String::new()
     }
 }
 
@@ -372,28 +868,44 @@ fn grapheme_cells(text: &str, column: usize) -> Option<(usize, usize)> {
 /// A segment is selectable when it holds a letter or digit or is a joiner, and two selectable
 /// neighbors join when either is a joiner.
 fn word_at(text: &str, column: usize) -> Option<(usize, usize)> {
-    struct Segment {
-        start: usize,
-        end: usize,
-        selectable: bool,
-        joiner: bool,
-    }
+    word_segments(text, |segment| {
+        (segment.start..segment.end).contains(&column)
+    })
+    .map(|(first, last)| (first.start, last.end))
+}
+
+/// [`word_at`] by byte offsets: the word at the grapheme starting at byte `byte` of `text`.
+pub(super) fn word_bytes(text: &str, byte: usize) -> Option<std::ops::Range<usize>> {
+    word_segments(text, |segment| segment.bytes.contains(&byte))
+        .map(|(first, last)| first.bytes.start..last.bytes.end)
+}
+
+#[derive(Clone)]
+struct Segment {
+    start: usize,
+    end: usize,
+    bytes: std::ops::Range<usize>,
+    selectable: bool,
+    joiner: bool,
+}
+
+/// The first and last segments of the word whose segment `clicked` picks.
+fn word_segments(text: &str, clicked: impl Fn(&Segment) -> bool) -> Option<(Segment, Segment)> {
     let mut segments = Vec::new();
     let mut start = 0;
-    for segment in text.split_word_bounds() {
+    for (byte, segment) in text.split_word_bound_indices() {
         let end = start + columns(segment);
         let joiner = JOINERS.contains(&segment);
         segments.push(Segment {
             start,
             end,
+            bytes: byte..byte + segment.len(),
             selectable: joiner || segment.chars().any(char::is_alphanumeric),
             joiner,
         });
         start = end;
     }
-    let clicked = segments
-        .iter()
-        .position(|segment| (segment.start..segment.end).contains(&column))?;
+    let clicked = segments.iter().position(clicked)?;
     let joins = |left: &Segment, right: &Segment| {
         left.selectable && right.selectable && (left.joiner || right.joiner)
     };
@@ -405,7 +917,7 @@ fn word_at(text: &str, column: usize) -> Option<(usize, usize)> {
     while last + 1 < segments.len() && joins(&segments[last], &segments[last + 1]) {
         last += 1;
     }
-    Some((segments[first].start, segments[last].end))
+    Some((segments[first].clone(), segments[last].clone()))
 }
 
 /// The upstream `getSelectionColumns`: the cells of `line`, document row `row`, that `bounds` covers
@@ -443,7 +955,11 @@ fn js_trim_end(text: &str) -> &str {
 impl App {
     /// The last frame's document, which selections read.
     pub(super) fn selection_rows(&self) -> Rows<'_> {
-        Rows::new(&self.view.document, usize::from(self.view.area.width))
+        Rows::sourced(
+            &self.view.document,
+            &self.view.sources,
+            usize::from(self.view.area.width),
+        )
     }
 
     /// The upstream `getScrollSelectionPoint`: the document cell under a screen cell, with the row held
@@ -469,13 +985,16 @@ impl App {
         mouse: crossterm::event::MouseEvent,
         actions: &mpsc::Sender<Action>,
     ) -> Option<bool> {
-        use crossterm::event::{MouseButton, MouseEventKind};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
         if !self.fullscreen {
             return None;
         }
         let now = Instant::now();
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                // A press outside the editor ends its drag, and one in the transcript drops its
+                // selection.
+                self.composer_pointer.release();
                 if !self
                     .view
                     .area
@@ -487,15 +1006,43 @@ impl App {
                     self.selection.reset();
                     return Some(visible);
                 }
+                self.editor.clear_selection();
                 let point = self.document_point(mouse.column, mouse.row)?;
-                let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
+                let rows = Rows::sourced(
+                    &self.view.document,
+                    &self.view.sources,
+                    usize::from(self.view.area.width),
+                );
+                // Shift+click extends a selection from its anchor, as Codex's does.
+                if mouse.modifiers.contains(KeyModifiers::SHIFT)
+                    && self.selection.shift_press(point, &rows)
+                {
+                    return Some(true);
+                }
                 self.selection.press(point, &rows, now);
+                Some(true)
+            }
+            MouseEventKind::Down(MouseButton::Right)
+                if self
+                    .view
+                    .area
+                    .contains(Position::new(mouse.column, mouse.row)) =>
+            {
+                // A right click copies the selection, as Codex's does; without one it does
+                // nothing.
+                let rows = self.selection_rows();
+                let text = self.selection.text(&rows)?;
+                self.copy_text(text, Some(CopySource::Transcript), actions);
                 Some(true)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let point = self.document_point(mouse.column, mouse.row)?;
                 let area = self.view.area;
-                let rows = Rows::new(&self.view.document, usize::from(area.width));
+                let rows = Rows::sourced(
+                    &self.view.document,
+                    &self.view.sources,
+                    usize::from(self.view.area.width),
+                );
                 if !self.selection.drag(point, &rows) {
                     return Some(false);
                 }
@@ -512,7 +1059,11 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let point = self.document_point(mouse.column, mouse.row)?;
-                let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
+                let rows = Rows::sourced(
+                    &self.view.document,
+                    &self.view.sources,
+                    usize::from(self.view.area.width),
+                );
                 let released = self.selection.release(point, &rows);
                 // The upstream order for a click, a left press and release on one cell with no drag
                 // between them: the OSC 8 link under it opens (PX13), then the item it hit
@@ -522,11 +1073,9 @@ impl App {
                     self.click(mouse.column, mouse.row);
                     self.selection.clear();
                 } else if let Some(text) = self.selection.text(&rows) {
-                    // Upstream copies on release while `fullscreenCopyOnSelect` is on, its default.
-                    // The worker copies, so a slow clipboard tool never holds the screen.
-                    if actions.try_send(Action::CopyText(text)).is_err() {
-                        self.screen_flash("Copy failed", ERROR_FLASH_DURATION);
-                    }
+                    // Copy on release, as Codex and upstream do by default. The worker copies, so
+                    // a slow clipboard tool never holds the screen.
+                    self.copy_text(text, None, actions);
                 }
                 Some(true)
             }
@@ -537,6 +1086,7 @@ impl App {
     /// The upstream focus-out: a drag in progress ends, and a transcript search label loses its hover
     /// underline. Returns whether the screen must redraw.
     pub(super) fn focus_lost(&mut self) -> bool {
+        self.composer_pointer.release();
         let selection = self.selection.focus_lost();
         let hover = self
             .search
@@ -554,16 +1104,148 @@ impl App {
         });
     }
 
-    /// Report a copy the worker finished: upstream flashes `Copied!`, or the error, or `Copy failed`
-    /// when the error has no message.
-    pub(super) fn copied(&mut self, result: Result<(), String>) {
-        match result {
-            Ok(()) => self.screen_flash("Copied!", FLASH_DURATION),
-            Err(error) if error.trim().is_empty() => {
-                self.screen_flash("Copy failed", ERROR_FLASH_DURATION);
+    /// Ask the worker to copy a selection's `text`. `explicit` names the selection a copy key
+    /// or a right click copied, which a confirmed copy clears. One copy runs at a time, as in
+    /// Codex. A selection released while one runs is copied after it, the latest replacing
+    /// any other waiting, so a triple click's line follows its word; an explicit copy then
+    /// only says a copy is running. Returns whether the copy was asked for.
+    pub(super) fn copy_text(
+        &mut self,
+        text: String,
+        explicit: Option<CopySource>,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
+        if self.copying.pending.is_some() {
+            if explicit.is_none() {
+                self.copying.next = Some(text);
+                return true;
             }
-            Err(error) => self.screen_flash(&error, ERROR_FLASH_DURATION),
+            self.screen_flash("Copy already in progress", FLASH_DURATION);
+            return false;
         }
+        let chars = text.chars().count();
+        if actions.try_send(Action::CopyText(text)).is_err() {
+            self.copying.last_error = Some("the worker's queue is full".into());
+            self.screen_flash(COPY_FAILED, ERROR_FLASH_DURATION);
+            return false;
+        }
+        self.copying.pending = Some(PendingCopy {
+            chars,
+            clears: explicit,
+        });
+        true
+    }
+
+    /// Report a copy the worker finished with Codex's states: copied with its size, sent to a
+    /// terminal that may not have taken it, or failed, whose error `/debug` keeps. A confirmed
+    /// explicit copy clears its selection. A copy that a newer selection waits to replace
+    /// reports nothing but a failure's error, which `/debug` keeps.
+    pub(super) fn copied(&mut self, result: Result<Delivery, String>) {
+        let pending = self.copying.pending.take();
+        if self.copying.next.is_some() {
+            if let Err(error) = result {
+                self.copying.last_error = Some(error);
+            }
+            return;
+        }
+        match result {
+            Ok(Delivery::Clipboard) => {
+                let chars = pending.as_ref().map(|pending| pending.chars);
+                let text = match chars {
+                    Some(1) => "Copied 1 char".to_owned(),
+                    Some(chars) => format!("Copied {chars} chars"),
+                    None => "Copied".to_owned(),
+                };
+                self.screen_flash(&text, FLASH_DURATION);
+                match pending.and_then(|pending| pending.clears) {
+                    Some(CopySource::Transcript) => self.selection.clear(),
+                    Some(CopySource::Composer) => self.editor.clear_selection(),
+                    None => {}
+                }
+            }
+            Ok(Delivery::Terminal) => {
+                self.screen_flash(
+                    "Copy sent to terminal · paste to verify",
+                    ERROR_FLASH_DURATION,
+                );
+            }
+            Err(error) => {
+                self.copying.last_error = Some(error);
+                self.screen_flash(COPY_FAILED, ERROR_FLASH_DURATION);
+            }
+        }
+    }
+
+    /// Send the selection copy that waited for the last one, once that one is reported.
+    pub(super) fn send_next_copy(&mut self, actions: &mpsc::Sender<Action>) {
+        if self.copying.pending.is_none()
+            && let Some(text) = self.copying.next.take()
+        {
+            self.copy_text(text, None, actions);
+        }
+    }
+
+    /// The keys a visible mouse selection takes before the editor's: Cmd+C, Ctrl+Shift+C,
+    /// Ctrl+Insert, and plain Ctrl+C copy it, and Esc drops it. Only while the editor is on
+    /// screen taking keys: a dialog, the picker, search or Alt+O's focus keeps its own keys,
+    /// and a transcript selection must show on screen too. Returns whether the key was taken.
+    pub(super) fn selection_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if !self.fullscreen || !self.view.editor_keys || self.search.is_some() {
+            return false;
+        }
+        let shown = &self.view.shown;
+        let transcript = self
+            .selection
+            .bounds()
+            .is_some_and(|(start, end)| start.row < shown.end && end.row >= shown.start)
+            && !self.selection.pressed;
+        let composer = self.editor.selection().is_some();
+        if !transcript && !composer {
+            return false;
+        }
+        let modifiers = key.modifiers;
+        let plain = |expected: KeyModifiers| modifiers == expected;
+        let copy = match key.code {
+            KeyCode::Char('c') => {
+                plain(KeyModifiers::SUPER)
+                    || plain(KeyModifiers::CONTROL)
+                    || plain(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+            }
+            KeyCode::Char('C') => {
+                plain(KeyModifiers::CONTROL | KeyModifiers::SHIFT) || plain(KeyModifiers::CONTROL)
+            }
+            KeyCode::Insert => plain(KeyModifiers::CONTROL),
+            _ => false,
+        };
+        if copy {
+            let (text, source) = if transcript {
+                let rows = self.selection_rows();
+                (self.selection.text(&rows), CopySource::Transcript)
+            } else {
+                (
+                    self.editor.selected_text().map(str::to_owned),
+                    CopySource::Composer,
+                )
+            };
+            if let Some(text) = text {
+                self.copy_text(text, Some(source), actions);
+            }
+            return true;
+        }
+        if key.code == KeyCode::Esc && modifiers.is_empty() {
+            if transcript {
+                self.selection.clear();
+            } else {
+                self.editor.clear_selection();
+            }
+            return true;
+        }
+        false
     }
 
     /// When the pointer's timers next need the event loop: a flash ends or a drag held on the
@@ -599,7 +1281,11 @@ impl App {
                 next.next += AUTO_SCROLL_INTERVAL;
             }
             if let Some(point) = self.document_point(auto.pointer.0, auto.pointer.1) {
-                let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
+                let rows = Rows::sourced(
+                    &self.view.document,
+                    &self.view.sources,
+                    usize::from(self.view.area.width),
+                );
                 self.selection.extend(point, &rows);
             }
         }
@@ -646,9 +1332,17 @@ impl App {
     /// right-aligned, as ` {text} ` in reverse video, cut to the width. Only the newest flashes
     /// that fit are shown.
     pub(super) fn draw_flashes(&self, buffer: &mut Buffer, area: Rect) {
-        let shown = self.flashes.len().saturating_sub(usize::from(area.height));
-        for (y, flash) in (area.y..).zip(&self.flashes[shown..]) {
-            let text = truncate(&format!(" {} ", flash.text), usize::from(area.width), "");
+        // A copy still running shows last, until the worker reports it.
+        let copying = self.copying.pending.as_ref().map(|_| "Copying…");
+        let texts: Vec<&str> = self
+            .flashes
+            .iter()
+            .map(|flash| flash.text.as_str())
+            .chain(copying)
+            .collect();
+        let shown = texts.len().saturating_sub(usize::from(area.height));
+        for (y, flash) in (area.y..).zip(&texts[shown..]) {
+            let text = truncate(&format!(" {flash} "), usize::from(area.width), "");
             let width = text.width() as u16;
             if width == 0 {
                 continue;
@@ -675,9 +1369,14 @@ impl App {
     /// Upstream drops the selection and its flashes before the terminal leaves fullscreen.
     pub(super) fn reset_pointer(&mut self) {
         self.selection.reset();
+        self.composer_pointer = ComposerPointer::default();
+        self.editor.clear_selection();
         self.flashes.clear();
     }
 }
 
+mod composer;
+#[cfg(test)]
+mod copy_tests;
 #[cfg(test)]
 mod tests;
