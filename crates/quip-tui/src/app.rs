@@ -4714,6 +4714,8 @@ mod tests {
                 assert!(table.contains("Inspect items"));
                 assert!(table.contains("Fullscreen") && table.contains("Search transcript"));
                 assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
+                // A click on the startup listing toggles it, as Ctrl+O does.
+                assert!(table.contains("listing, expand or collapse it as Ctrl+O does"));
             }
             assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
         }

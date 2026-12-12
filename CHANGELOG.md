@@ -352,8 +352,10 @@ journal format or the library APIs.
 - In fullscreen, a click on any row of the collapsed startup listing expands
   it as Ctrl+O does, and a click on the expanded listing collapses it again. A
   drag across the rows still selects their text. The last collapsed row there
-  ends with `· ctrl+o or click for details`; regular mode, which leaves the
-  mouse to the terminal, keeps `· ctrl+o for details`.
+  ends with `· ctrl+o or click for details`, and the collapsed rows stop a
+  column short of the edge, which the scrollbar takes; regular mode, which
+  leaves the mouse to the terminal, keeps `· ctrl+o for details`. `/hotkeys`
+  in fullscreen and the `quip-tui` README name the click.
 - `[Skill warnings]` says plainly why a skill did not load. A link in a skill
   root whose target is gone shows `broken link: <target> does not exist;
   remove the link or restore its target`, in place of `skill filesystem
@@ -362,8 +364,9 @@ journal format or the library APIs.
   Frontmatter that is not valid YAML names the line of `SKILL.md` and the
   reason, with the usual fix, such as `invalid YAML frontmatter at line 3: a
   value contains ': '; quote the value`, in place of `invalid skill YAML
-  frontmatter`, and never shows the text on that line. Such a skill still does
-  not load.
+  frontmatter`, and never shows the text on that line. A `[` or `{` that never
+  closes is reported on the line that opens it. Such a skill still does not
+  load.
 - `quip-tools`: frontmatter the YAML parser refuses is
   `SkillError::Frontmatter { line, reason }`, where it was
   `SkillError::Invalid`, and `SkillError::Io` reads `could not read the skill
