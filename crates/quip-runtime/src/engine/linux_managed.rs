@@ -18,6 +18,7 @@ use crate::{
             GpuSetFacts, HostFacts, NvidiaSmi, ReadHostFacts, choice::lowercase_uuid,
         },
         plan::OverheadEstimate,
+        probe::GpuRefusal,
         validations,
     },
     execution::BackendModels,
@@ -34,6 +35,19 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
+
+/// Why a probe router did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeStartError {
+    /// The GPUs or the system memory refused the start before anything ran
+    /// on them: another compute process, a GPU without its share of the
+    /// model free, too little available system memory, or a reading that
+    /// could not be read.
+    #[error("the capacity probe did not start llama.cpp: {0}")]
+    Refused(GpuRefusal),
+    #[error(transparent)]
+    Runtime(#[from] crate::RuntimeError),
+}
 
 /// The provisioned CUDA environments, under the state directory.
 const ENVIRONMENTS: &str = "llama-environments";
@@ -543,15 +557,16 @@ impl ManagedLlamaPlan {
     /// full-offload ceiling with part of the model on the CPU. It loads on
     /// every used GPU of `gpus`, the inventory the probe read at its start,
     /// in CUDA order, so every router of one probe measures the GPUs its
-    /// receipt is keyed by, whatever is saved meanwhile; the first is the
-    /// one the GPU reader watches.
+    /// receipt is keyed by, whatever is saved meanwhile. A start the GPUs
+    /// or the system memory refuse keeps its refusal, which the probe
+    /// defers on.
     pub async fn start_probe(
         &self,
         probe: &ProbeGenerations,
         context_tokens: u32,
         partial_offload: bool,
         gpus: Option<Arc<DetectedGpus>>,
-    ) -> RuntimeResult<ProbeRouter> {
+    ) -> Result<ProbeRouter, ProbeStartError> {
         self.start_probe_with(
             probe,
             context_tokens,
@@ -570,7 +585,7 @@ impl ManagedLlamaPlan {
         partial_offload: bool,
         gpus: Option<Arc<DetectedGpus>>,
         launch: impl FnOnce(LlamaConfig, ProbePreset) -> Started,
-    ) -> RuntimeResult<ProbeRouter>
+    ) -> Result<ProbeRouter, ProbeStartError>
     where
         Started: Future<Output = Result<ProbeRouter, LlamaError>>,
     {
@@ -591,7 +606,10 @@ impl ManagedLlamaPlan {
         // The probe judges its own loads; production's health is not its.
         config.allow_partial_offload = partial_offload;
         config.health = None;
-        launch(config, preset).await.map_err(super::state_error)
+        launch(config, preset).await.map_err(|error| match error {
+            LlamaError::GpuRefused(refusal) => ProbeStartError::Refused(refusal),
+            error => super::state_error(error).into(),
+        })
     }
 
     /// The execution profile without a generation. Its compaction policy is
@@ -1688,6 +1706,47 @@ mod tests {
         assert!(!controller.has_process());
         let routes = config.unwrap().engine_routes.unwrap();
         assert!(!routes.is_available());
+    }
+
+    /// A probe router start that the GPUs or the system memory refused
+    /// keeps the refusal, which the probe defers on, while any other
+    /// failure to start stays an error of the runtime.
+    #[tokio::test]
+    async fn a_refused_probe_router_start_keeps_its_refusal() {
+        use crate::capacity::probe::GpuRefusal;
+        let root = tempfile::tempdir().unwrap();
+        let (plan, _) = fixture_plan(
+            &private(root.path().join("plan")),
+            ManagedLlamaSettings::default(),
+        );
+        linux_provision::sparse_installed_fixture(&plan.state_dir.join(ENVIRONMENTS));
+        let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
+        let probe = plan.begin_probe(&paths, "run-refused").await.unwrap();
+        let refusal = GpuRefusal::HostMemory {
+            available_mib: 17_920,
+            need_kib: 19 * 1024 * 1024,
+        };
+        let refused = plan
+            .start_probe_with(&probe, 765_952, false, None, |_, _| {
+                let refusal = refusal.clone();
+                async move { Err(LlamaError::GpuRefused(refusal)) }
+            })
+            .await;
+        match refused {
+            Err(ProbeStartError::Refused(kept)) => assert_eq!(kept, refusal),
+            other => panic!("{:?}", other.err()),
+        }
+        let failed = plan
+            .start_probe_with(&probe, 765_952, false, None, |_, _| async {
+                Err(LlamaError::StartupTimeout)
+            })
+            .await;
+        assert!(
+            matches!(failed, Err(ProbeStartError::Runtime(_))),
+            "{:?}",
+            failed.err()
+        );
+        probe.finish().unwrap();
     }
 
     /// A probe router starts in the probe's directory under the engine

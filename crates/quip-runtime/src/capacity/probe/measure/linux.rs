@@ -287,7 +287,7 @@ where
                 partial_offload: partial,
             })
             .await
-            .map_err(|error| End::Failed(format!("the probe router did not start: {error}")))?;
+            .map_err(|error| refused_start(error, self.gpus()))?;
         let recorded = cx.recorder.engine(started.identity.clone());
         stepper.watch(started.processes);
         self.state.processes = started.processes;
@@ -954,6 +954,33 @@ fn foreign(cause: &dyn std::fmt::Display, gpus: usize) -> End {
              previous limits stay in place. Run `quip probe` again when {idle}."
         ),
     )
+}
+
+/// Why a probe router on `gpus` GPUs did not start. A start the GPUs or
+/// the system memory refused is the start gate's to defer on, as the same
+/// refusal before a load is: another compute process and a GPU without its
+/// share's lower bound free are another job's (`gpu busy`), and too little
+/// available system memory, which on a split includes the pinned graph
+/// inputs at the load's context, is memory pressure. No router of the
+/// probe runs while the next one starts, so none of it is the probe's own.
+/// A reading that cannot be read, and anything else, fails the run.
+fn refused_start(error: OracleError, gpus: usize) -> End {
+    let refused = |reason, refusal: &GpuRefusal| {
+        End::Deferred(reason, format!("the probe router did not start: {refusal}"))
+    };
+    match &error {
+        OracleError::Gpu(refusal @ GpuRefusal::ForeignCompute { .. }) => foreign(refusal, gpus),
+        OracleError::Gpu(refusal @ GpuRefusal::InsufficientVram { .. }) => {
+            refused(DeferReason::GpuBusy, refusal)
+        }
+        OracleError::Gpu(refusal @ GpuRefusal::HostMemory { .. }) => {
+            refused(DeferReason::MemoryPressure, refusal)
+        }
+        OracleError::Gpu(refusal @ GpuRefusal::Unreadable) => {
+            End::Failed(format!("the probe router did not start: {refusal}"))
+        }
+        error => End::Failed(format!("the probe router did not start: {error}")),
+    }
 }
 
 /// A contract abort that is not the probe's own doing, on `gpus` GPUs.

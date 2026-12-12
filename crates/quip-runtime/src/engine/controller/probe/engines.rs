@@ -26,7 +26,7 @@ use crate::{
         read_report,
     },
     engine::{
-        EnginePlan, ProbeGenerations,
+        EnginePlan, ProbeGenerations, ProbeStartError,
         llama::{self, LlamaOracle, ProbeRouter},
         omlx::{OmlxEngine, OmlxOracle},
     },
@@ -396,7 +396,10 @@ impl ProbeEngines for LlamaProbeEngines {
                 self.gpus.clone(),
             )
             .await
-            .map_err(backend)?;
+            .map_err(|error| match error {
+                ProbeStartError::Refused(refusal) => OracleError::Gpu(refusal),
+                error => backend(error),
+            })?;
         let oracle = router.oracle().map_err(backend)?;
         let pid = router.pid();
         let identity = engine_identity(pid, probe.directory());

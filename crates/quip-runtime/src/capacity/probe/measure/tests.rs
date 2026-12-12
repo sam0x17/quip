@@ -15,8 +15,8 @@ use crate::capacity::{
         GIB, MIB, ProjectorPlacement, QWEN4_B13085_OVERHEAD, QWEN4_MAC_INSTANCE_ESTIMATE, VramModel,
     },
     probe::{
-        Clock, GuardRejection, LoadPrediction, MacSample, ManualClock, ProbeController, ProbeHost,
-        ProbeMode, ProbeOutcome, ProbeProgress, ProbeRequest, ProductionError,
+        Clock, GpuRefusal, GuardRejection, LoadPrediction, MacSample, ManualClock, ProbeController,
+        ProbeHost, ProbeMode, ProbeOutcome, ProbeProgress, ProbeRequest, ProductionError,
         decision::{MAX_DETAIL_BYTES, MAX_METHOD_BYTES, MAX_RUN_DETAIL_BYTES, receipt_method},
         mac_probe_budget,
         recovery::{recover, recovery_plan},
@@ -395,6 +395,8 @@ struct LinuxScript {
     spilled_decode_percent: u64,
     /// One copy split by layers across two GPUs instead of one GPU.
     split: Option<TwoGpus>,
+    /// The router's own admission refuses its start, by start.
+    start_refusals: Vec<(usize, GpuRefusal)>,
 }
 
 /// Two RTX 4090s that hold one copy of the Q3_K_M weights split by layers,
@@ -508,6 +510,7 @@ impl Default for LinuxScript {
             partial_offload: false,
             spilled_decode_percent: 60,
             split: None,
+            start_refusals: Vec::new(),
         }
     }
 }
@@ -646,6 +649,15 @@ impl ProbeEngines for Routers {
     async fn start(&mut self, spec: EngineSpec) -> Result<StartedEngine<Router>, OracleError> {
         let mut world = lock(&self.0);
         world.starts += 1;
+        let start = world.starts - 1;
+        if let Some((_, refusal)) = world
+            .script
+            .start_refusals
+            .iter()
+            .find(|(at, _)| *at == start)
+        {
+            return Err(OracleError::Gpu(refusal.clone()));
+        }
         world.running = Some(spec.context_tokens);
         world.partial = spec.partial_offload;
         world.spilled = false;
@@ -2429,6 +2441,108 @@ async fn another_job_on_either_gpu_of_a_split_stops_the_probe() {
         )
     );
     assert_eq!(lock(&probe.world).running, None);
+}
+
+/// The router's admission refuses a split's start on the GPUs or the
+/// system memory the start gate did not check: 16 GiB plus the pinned
+/// graph inputs at the load's context, and each GPU's lower bound. Those
+/// refusals, at the first start or a later one, defer the probe as the
+/// start gate would and restore production with the previous receipt; a
+/// reading that cannot be read fails it.
+#[tokio::test]
+async fn a_split_router_start_refused_by_its_admission_defers_the_probe() {
+    let host = GpuRefusal::HostMemory {
+        available_mib: 17_920,
+        need_kib: 19 * 1024 * 1024,
+    };
+    let vram = GpuRefusal::InsufficientVram {
+        free_mib: 9_000,
+        need_mib: 9_777,
+        gpu: Some(SPLIT_LABELS[1].into()),
+    };
+    let foreign = GpuRefusal::ForeignCompute {
+        pid: 791_733,
+        used_mib: Some(386),
+        processes: 1,
+        gpu: Some(SPLIT_LABELS[1].into()),
+    };
+    let cases = [
+        (
+            0,
+            host.clone(),
+            ProbePhase::Deferred,
+            Some(DeferReason::MemoryPressure),
+            "the probe router did not start: 17,920 MiB of system memory is available; \
+             llama.cpp needs 19 GiB",
+        ),
+        (
+            0,
+            vram,
+            ProbePhase::Deferred,
+            Some(DeferReason::GpuBusy),
+            "the probe router did not start: GPU 1 (GPU-f3a81c52…) has 9,000 MiB free; its \
+             share of the model needs at least 9,777 MiB before its context",
+        ),
+        (
+            0,
+            foreign,
+            ProbePhase::Deferred,
+            Some(DeferReason::GpuBusy),
+            "Stopped the capacity probe: process 791733 is using GPU 1 (GPU-f3a81c52…) (386 \
+             MiB). Quip does not compete with other GPU jobs. The previous limits stay in \
+             place. Run `quip probe` again when the GPUs are idle.",
+        ),
+        // The refit's second router, after a load that measured.
+        (
+            1,
+            host,
+            ProbePhase::Deferred,
+            Some(DeferReason::MemoryPressure),
+            "the probe router did not start: 17,920 MiB of system memory is available; \
+             llama.cpp needs 19 GiB",
+        ),
+        (
+            0,
+            GpuRefusal::Unreadable,
+            ProbePhase::Failed,
+            None,
+            "the probe router did not start: Quip could not read the GPU's memory and compute \
+             processes",
+        ),
+    ];
+    for (start, refusal, phase, deferred, detail) in cases {
+        let (_root, state) = state();
+        let target = linux_target();
+        let previous = previous_receipt(&state, &target);
+        let mut probe = linux_probe(LinuxScript {
+            start_refusals: vec![(start, refusal.clone())],
+            ..two_gpus([1_000, 1_060])
+        });
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-split-refused", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(
+            (run.outcome.phase, run.outcome.deferred),
+            (phase, deferred),
+            "{refusal:?}: {:?}",
+            run.outcome
+        );
+        assert_eq!(run.outcome.detail.as_deref(), Some(detail), "{refusal:?}");
+        let world = lock(&probe.world);
+        assert_eq!((world.starts, world.loads.len()), (start + 1, start));
+        assert_eq!(world.running, None);
+        drop(world);
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+    }
 }
 
 /// A split's first load at 25 minutes would spend one GPU's hard budget,
