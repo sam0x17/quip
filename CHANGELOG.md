@@ -574,12 +574,15 @@ journal format or the library APIs.
 - Managed oMLX lets a curated model run the tokenizer code its repository
   ships only while each file the catalog reviewed for it is a regular file
   whose length and SHA-256 match the model's pinned snapshot, checked again
-  at every engine start and probe; before, every model was trusted. A file
-  changed on disk keeps the engine from starting, and `quip doctor`, the
-  daemon and `quip engine start` say `qwen4-standard's reviewed tokenizer
-  code changed on disk; run quip model download qwen4-standard to repair
-  it`. That command now downloads the changed file again even though the
-  model's verification receipt still matches.
+  at every engine start and probe; before, every model was trusted. A
+  reviewed file written, replaced or removed after the model was verified
+  keeps the engine from starting, and `quip doctor`, the daemon, `quip
+  engine start` and a capacity probe say `qwen4-standard's reviewed
+  tokenizer code changed on disk; run quip model download qwen4-standard
+  to repair it` instead of the stale verification receipt's message. That
+  command downloads the file again, also when the change left the file's
+  recorded inode, length and times as they were, so the receipt still
+  matches.
 - Settings that lack a required field, such as a stdio MCP server without
   `cwd`, now name it: ``invalid settings: `cwd` is required but missing``.
 - A saved GPU choice none of whose GPUs can run the model, after a GPU was

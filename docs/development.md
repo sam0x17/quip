@@ -3376,18 +3376,24 @@ of an oMLX generation, for production or a probe, hashes them again. Each
 instance's entry in the staged `model_settings.json` gets `trust_remote_code:
 true` only while every listed file is a regular file directly in the model
 directory, not a link, whose length and digest match its pin; a model the
-catalog reviewed no code for stages `false`. The verification receipt records
-file identities, not contents, so a file changed in place still matches it,
-and this check is what finds the change. The engine then does not start: `quip
-doctor`'s `backend` line, a daemon start and `quip engine start` say
-`qwen4-standard's reviewed tokenizer code changed on disk; run quip model
-download qwen4-standard to repair it`, and nothing is staged. That command
-checks the same files before it skips a downloaded model, so it downloads the
-changed file again and verifies the model. oMLX runs as `python -I` with
-`--no-hf-cache` and an emptied environment that holds only a private `HOME`
-(the generation directory), `PATH`, `HF_HUB_OFFLINE=1` and
-`TOKENIZERS_PARALLELISM=false`, so model code cannot fetch more code from the
-Hub.
+catalog reviewed no code for stages `false`. The verification receipt binds
+each file's identity: its device and inode, length, mode, and modification and
+change times. Writing, replacing or removing a reviewed file therefore already
+makes the receipt stale, and the rehash at staging is defence in depth against
+a change that keeps the identity, such as silent corruption. Either way the
+engine does not start, and nothing is staged. When the model has a receipt for
+its directory and a reviewed file there no longer matches its pin, `quip
+doctor`'s `backend` line, a daemon start, `quip engine start` and a capacity
+probe say `qwen4-standard's reviewed tokenizer code changed on disk; run quip
+model download qwen4-standard to repair it` rather than the stale receipt's
+message (`ready_model_path`). A model never verified in its directory, such as
+one still downloading, keeps the receipt's own message. That command
+downloads a model whose receipt is stale, and checks the reviewed files before
+it skips one whose receipt matches, so it fetches the changed file again and
+verifies the model. oMLX runs as `python -I` with `--no-hf-cache` and an
+emptied environment that holds only a private `HOME` (the generation
+directory), `PATH`, `HF_HUB_OFFLINE=1` and `TOKENIZERS_PARALLELISM=false`, so
+model code cannot fetch more code from the Hub.
 
 ### Model install jobs
 

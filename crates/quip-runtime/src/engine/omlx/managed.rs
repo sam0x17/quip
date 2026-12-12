@@ -1,7 +1,7 @@
 use super::{
     OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, check_python,
     config::{ReviewedCode, Staging, check_capacity, maximum_instances_for_memory},
-    ready_model_path, verified_model_path,
+    verified_model::ready_model_path_for,
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
@@ -89,11 +89,10 @@ impl ManagedOmlxPlan {
         let weights = settings
             .model_storage
             .destination(&config_dir, catalog.id)?;
-        // The receipt's file identities cannot show a reviewed file whose
-        // bytes changed in place, so the preflight hashes them as staging
-        // does, and `quip doctor` names a change.
-        ready_model_path(&config_dir, catalog.id, &weights)?;
+        // A changed reviewed file gets the state that names its repair, not
+        // the stale receipt's, in `quip doctor` and at a daemon start.
         let reviewed = ReviewedCode::of(catalog)?;
+        ready_model_path_for(&config_dir, catalog.id, &weights, &reviewed)?;
         Ok(Self {
             settings: settings.clone(),
             managed: managed.clone(),
@@ -182,8 +181,7 @@ impl ManagedOmlxPlan {
                 "managed oMLX preflight belongs to another config directory".into(),
             ));
         }
-        let weights = verified_model_path(&self.config_dir, self.catalog.id, &self.weights)
-            .map_err(engine_error)?;
+        let weights = self.ready_weights()?;
         let root = paths.state.join("managed-omlx");
         owned_directory(&root).map_err(engine_error)?;
         // Production may have stopped for a probe that just ended.
@@ -319,8 +317,7 @@ impl ManagedOmlxPlan {
         // One engine at a time: the lease keeps production out, not an
         // earlier probe engine that has not stopped.
         let claim = probe.claim_engine().map_err(engine_error)?;
-        let weights = verified_model_path(&self.config_dir, self.catalog.id, &self.weights)
-            .map_err(engine_error)?;
+        let weights = self.ready_weights()?;
         let mut attempts = 0;
         loop {
             attempts += 1;
@@ -356,6 +353,19 @@ impl ManagedOmlxPlan {
                 Err(error) => return Err(engine_error(error)),
             }
         }
+    }
+
+    /// The verified weights directory, once its reviewed code still hashes
+    /// to its pins; a changed reviewed file gets the state that names its
+    /// repair. Staging hashes the files again as it reads them.
+    fn ready_weights(&self) -> RuntimeResult<PathBuf> {
+        ready_model_path_for(
+            &self.config_dir,
+            self.catalog.id,
+            &self.weights,
+            &self.reviewed,
+        )
+        .map_err(engine_error)
     }
 
     /// The execution profile without a generation. Its compaction policy is
@@ -817,6 +827,59 @@ mod tests {
         let (_, mut production) = plan.start(&paths).await.unwrap();
         assert!(!lease_directory.join("probe-crashed").exists());
         production.stop(true).await.unwrap();
+    }
+
+    /// A reviewed file written in place after verification keeps production
+    /// and probe engines from starting with the state that names its repair,
+    /// not the stale receipt's, and nothing is staged.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn a_changed_reviewed_file_keeps_engines_from_starting_with_its_repair() {
+        use crate::{RuntimePaths, engine::omlx::tests::mock_python};
+        use std::{io::Write, os::unix::fs::DirBuilderExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let private = |name: &str| {
+            let path = root.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let (state, config) = (private("state"), private("config"));
+        let mut managed = ManagedOmlxSettings::new(mock_python(&private("python")));
+        managed.model = "qwen4-standard".into();
+        let plan = ManagedOmlxPlan::fixture(managed, &config, 128 << 30);
+        let paths = RuntimePaths::new(&state, &config).unwrap();
+        let probe = plan.begin_probe(&paths, "changed").await.unwrap();
+
+        let reviewed = plan.weights.join("processing_qwen4.py");
+        let modified = fs::metadata(&reviewed).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&reviewed).unwrap();
+        file.write_all(b"import os").unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+
+        let expected = "managed oMLX: qwen4-standard's reviewed tokenizer code changed on disk; \
+                        run quip model download qwen4-standard to repair it";
+        let Err(error) = plan.start(&paths).await else {
+            panic!("production started with changed reviewed code");
+        };
+        assert_eq!(error.to_string(), expected);
+        let Err(error) = plan.start_probe(&probe, NonZeroU32::MIN, 262_144).await else {
+            panic!("a probe started with changed reviewed code");
+        };
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 0);
+        probe.finish().unwrap();
+        let lease_directory = state.join("managed-omlx");
+        assert!(
+            !fs::read_dir(&lease_directory).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("generation-")),
+            "no production generation was staged"
+        );
     }
 
     /// A probe of two instances stages and starts both resident copies, as
