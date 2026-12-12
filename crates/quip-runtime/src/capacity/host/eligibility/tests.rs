@@ -185,7 +185,10 @@ fn mig_and_a_prohibited_compute_mode_are_unmet_and_an_exclusive_or_display_gpu_i
     assert_eq!(mig.gpu.unwrap().device.uuid, SECOND);
     assert_eq!(
         mig.notices,
-        ["Quip uses one GPU, GPU-00000002…; multi-GPU instances are not supported yet."]
+        [
+            "Quip uses one GPU, GPU-00000002….",
+            "GPU-00000001… is not used: MIG enabled."
+        ]
     );
     // Alone, such a GPU leaves the requirement it misses unmet.
     let alone = |details: GpuDetails| {
@@ -222,7 +225,8 @@ fn mig_and_a_prohibited_compute_mode_are_unmet_and_an_exclusive_or_display_gpu_i
          (compute 8.9, 24,564 MiB, driver 595.91.07, MIG enabled); NVIDIA GeForce RTX 4090 \
          (compute 8.9, 24,564 MiB, driver 595.91.07, compute mode Prohibited)"
     );
-    // The second GPU's details do not matter.
+    // An unused GPU's display and compute mode are not noted; why it is
+    // not used is.
     let second = check(inventory(
         details(FIRST, ComputeMode::Default, None, false),
         details(SECOND, ComputeMode::Prohibited, Some(true), true),
@@ -231,7 +235,10 @@ fn mig_and_a_prohibited_compute_mode_are_unmet_and_an_exclusive_or_display_gpu_i
     assert_eq!(second.gpu.unwrap().device.uuid, FIRST);
     assert_eq!(
         second.notices,
-        ["Quip uses one GPU, GPU-00000001…; multi-GPU instances are not supported yet."]
+        [
+            "Quip uses one GPU, GPU-00000001….",
+            "GPU-00000002… is not used: MIG enabled."
+        ]
     );
 
     // Exclusive-process mode and an attached display leave the GPU
@@ -432,8 +439,8 @@ fn an_unqualified_gpu_is_refused_by_default_and_marked_when_allowed() {
     assert!(!refused.is_eligible());
     assert!(!refused.unmet[0].line().contains("qualified model"));
 
-    // A qualified GPU wins over an unqualified one even with a lower UUID,
-    // and several eligible GPUs are noted.
+    // A qualified GPU comes first even with a higher UUID, and the model
+    // is split across both, which are different models.
     let qualified = device(SECOND, RTX_4090, "8.9", 24_564, "595.91.07");
     let chosen = Eligibility::llama(
         &qualification_host(),
@@ -447,7 +454,13 @@ fn an_unqualified_gpu_is_refused_by_default_and_marked_when_allowed() {
     assert_eq!((&gpu.device, gpu.unqualified), (&qualified, false));
     assert_eq!(
         chosen.notices,
-        ["Quip uses one GPU, GPU-00000002…; multi-GPU instances are not supported yet."]
+        [
+            "Quip splits the model across 2 GPUs: GPU-00000002… and GPU-00000001….",
+            "Quip splits the model across different GPU models (NVIDIA GeForce RTX 4090 and \
+             NVIDIA RTX 6000 Ada Generation); it sizes each GPU's share from its own memory.",
+            "The NVIDIA RTX 6000 Ada Generation is not a qualified GPU. Quip uses it because \
+             unqualified GPUs are allowed, and marks its measurements as unqualified.",
+        ]
     );
 }
 
@@ -653,6 +666,89 @@ const MIG: &str = "MIG enabled";
 const PROHIBITED: &str = "compute mode Prohibited, which allows no CUDA context";
 const OLD_COMPUTE: &str = "compute 6.1, needs 8.9";
 const NOT_CHOSEN: &str = "it is not chosen in capacity.gpus";
+
+/// A host that lists several GPUs names the GPUs the model is split
+/// across, says when they are different models, notes each used GPU's
+/// display and compute mode by name, and says why each other GPU is not
+/// used, including a chosen GPU the driver does not list.
+#[test]
+fn several_gpus_are_each_named_in_the_notices() {
+    let (devices, mut details) = mixed_host();
+    details[0].display_active = Some(true);
+    details[1].compute_mode = Some(ComputeMode::ExclusiveProcess);
+    let check = |choice: &GpuChoice| {
+        Eligibility::llama(
+            &qualification_host(),
+            &FakeGpus {
+                devices: devices.clone(),
+                details: Some(details.clone()),
+                ..FakeGpus::default()
+            },
+            ALLOWED,
+            choice,
+        )
+    };
+    let all = check(&GpuChoice::All);
+    assert!(all.is_eligible());
+    assert_eq!(
+        all.notices,
+        [
+            "Quip splits the model across 2 GPUs: GPU 1 (GPU-00000001…) and GPU 0 \
+             (GPU-00000002…).",
+            "Quip splits the model across different GPU models (NVIDIA GeForce RTX 4090 and \
+             NVIDIA RTX 6000 Ada Generation); it sizes each GPU's share from its own memory.",
+            "The NVIDIA RTX 6000 Ada Generation is not a qualified GPU. Quip uses it because \
+             unqualified GPUs are allowed, and marks its measurements as unqualified.",
+            "GPU 1 (GPU-00000001…) drives a display, whose memory use varies and lowers the \
+             context Quip can hold.",
+            "GPU 0 (GPU-00000002…) is in Exclusive_Process compute mode, so Quip's llama.cpp \
+             worker must be its only compute process.",
+            "GPU 2 (GPU-00000003…) is not used: MIG enabled.",
+            "GPU 3 (GPU-00000004…) is not used: compute mode Prohibited, which allows no CUDA \
+             context.",
+            "GPU 4 (GPU-00000005…) is not used: compute 6.1, needs 8.9.",
+        ]
+    );
+    // One chosen GPU of several, and a chosen GPU the driver does not list.
+    let missing = "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192";
+    let one = check(&GpuChoice::listed([FIRST, missing]));
+    assert_eq!(
+        one.notices,
+        [
+            "Quip uses one GPU, GPU 1 (GPU-00000001…).",
+            "GPU 1 (GPU-00000001…) drives a display, whose memory use varies and lowers the \
+             context Quip can hold.",
+            "GPU 0 (GPU-00000002…) is not used: it is not chosen in capacity.gpus.",
+            "GPU 2 (GPU-00000003…) is not used: MIG enabled.",
+            "GPU 3 (GPU-00000004…) is not used: compute mode Prohibited, which allows no CUDA \
+             context.",
+            "GPU 4 (GPU-00000005…) is not used: compute 6.1, needs 8.9.",
+            "GPU-0b3c56a1… is chosen in capacity.gpus but the NVIDIA driver does not list it.",
+        ]
+    );
+    // Three GPUs of one model.
+    let three = Eligibility::llama(
+        &qualification_host(),
+        &FakeGpus {
+            devices: vec![rtx_4090(FIRST), rtx_4090(SECOND), rtx_4090(THIRD)],
+            details: Some(vec![
+                indexed(FIRST, 0),
+                indexed(SECOND, 1),
+                indexed(THIRD, 2),
+            ]),
+            ..FakeGpus::default()
+        },
+        EligibilityOptions::default(),
+        &GpuChoice::All,
+    );
+    assert_eq!(
+        three.notices,
+        [
+            "Quip splits the model across 3 GPUs: GPU 0 (GPU-00000001…), GPU 1 (GPU-00000002…) \
+          and GPU 2 (GPU-00000003…)."
+        ]
+    );
+}
 
 #[test]
 fn select_all_sorts_every_gpu_into_used_and_excluded_with_its_reason() {
@@ -925,10 +1021,10 @@ fn every_gpu_is_labelled_by_its_index_and_the_start_of_its_uuid() {
 }
 
 #[test]
-fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
+fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check() {
     // Two eligible RTX 4090s: the check covers the first used GPU, the
-    // legacy pick, as the engine still launches on it alone, and the
-    // notice is today's.
+    // legacy pick, and the notice names both, which the model is split
+    // across.
     let inventory = FakeGpus {
         devices: vec![rtx_4090(SECOND), rtx_4090(FIRST)],
         details: Some(vec![indexed(SECOND, 0), indexed(FIRST, 1)]),
@@ -944,7 +1040,7 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
     assert_eq!(eligibility.gpu.as_ref().unwrap().device.uuid, FIRST);
     assert_eq!(
         eligibility.notices,
-        ["Quip uses one GPU, GPU-00000001…; multi-GPU instances are not supported yet."]
+        ["Quip splits the model across 2 GPUs: GPU 1 (GPU-00000001…) and GPU 0 (GPU-00000002…)."]
     );
     let gpus = eligibility.gpus.as_ref().unwrap();
     assert_eq!(used(gpus), [FIRST, SECOND]);
@@ -971,7 +1067,10 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
     assert_eq!(mig.gpu.as_ref().unwrap().device.uuid, SECOND);
     assert_eq!(
         mig.notices,
-        ["Quip uses one GPU, GPU-00000002…; multi-GPU instances are not supported yet."]
+        [
+            "Quip uses one GPU, GPU-00000002….",
+            "GPU-00000001… is not used: MIG enabled."
+        ]
     );
     let gpus = mig.gpus.as_ref().unwrap();
     assert_eq!(used(gpus), [SECOND]);

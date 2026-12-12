@@ -766,35 +766,11 @@ impl Eligibility {
             });
             return;
         };
-        let device = &selected.device;
-        if selected.unqualified {
-            self.notices.push(format!(
-                "The {} is not a qualified GPU. Quip uses it because unqualified GPUs are \
-                 allowed, and marks its measurements as unqualified.",
-                device.name
-            ));
-        }
-        if let Some(details) = &selected.details {
-            if details.compute_mode == Some(ComputeMode::ExclusiveProcess) {
-                self.notices.push(
-                    "The GPU is in Exclusive_Process compute mode, so Quip's llama.cpp worker \
-                     must be its only compute process."
-                        .into(),
-                );
-            }
-            if details.display_active == Some(true) {
-                self.notices.push(
-                    "The GPU drives a display, whose memory use varies and lowers the context \
-                     Quip can hold."
-                        .into(),
-                );
-            }
-        }
         if devices.len() > 1 {
-            self.notices.push(format!(
-                "Quip uses one GPU, {}; multi-GPU instances are not supported yet.",
-                crate::capacity::HostFact::display_value("gpu.0.uuid", &device.uuid)
-            ));
+            let selection = self.gpus.as_ref().expect("the selection was just kept");
+            self.notices.extend(several_gpu_notices(selection));
+        } else {
+            self.notices.extend(one_gpu_notices(&selected));
         }
         self.gpu = Some(selected);
     }
@@ -832,6 +808,114 @@ impl Eligibility {
                 unmet: self.unmet,
             })
         }
+    }
+}
+
+/// The notices of a host that lists one GPU, `gpu`, which needs no name.
+fn one_gpu_notices(gpu: &SelectedGpu) -> Vec<String> {
+    let mut notices = Vec::new();
+    if gpu.unqualified {
+        notices.push(unqualified_notice(&gpu.device.name));
+    }
+    let details = gpu.details.as_ref();
+    if details.is_some_and(|details| details.compute_mode == Some(ComputeMode::ExclusiveProcess)) {
+        notices.push(
+            "The GPU is in Exclusive_Process compute mode, so Quip's llama.cpp worker must be its \
+             only compute process."
+                .into(),
+        );
+    }
+    if details.is_some_and(|details| details.display_active == Some(true)) {
+        notices.push(
+            "The GPU drives a display, whose memory use varies and lowers the context Quip can \
+             hold."
+                .into(),
+        );
+    }
+    notices
+}
+
+/// The notices of a host that lists several GPUs (design section 3.3):
+/// which GPUs the model uses, whether they are different models, what
+/// each used GPU's state means, and why each other GPU is not used.
+fn several_gpu_notices(selection: &GpuSelection) -> Vec<String> {
+    let used = &selection.used;
+    let labels: Vec<String> = used.iter().map(SelectedGpu::label).collect();
+    let mut notices = vec![match labels.as_slice() {
+        [only] => format!("Quip uses one GPU, {only}."),
+        _ => format!(
+            "Quip splits the model across {} GPUs: {}.",
+            labels.len(),
+            and_list(&labels)
+        ),
+    }];
+    let mut models: Vec<&str> = Vec::new();
+    for gpu in used {
+        if !models.contains(&gpu.device.name.as_str()) {
+            models.push(&gpu.device.name);
+        }
+    }
+    if models.len() > 1 {
+        let models: Vec<String> = models.into_iter().map(str::to_owned).collect();
+        notices.push(format!(
+            "Quip splits the model across different GPU models ({}); it sizes each GPU's share \
+             from its own memory.",
+            and_list(&models)
+        ));
+    }
+    let mut unqualified: Vec<&str> = Vec::new();
+    for gpu in used.iter().filter(|gpu| gpu.unqualified) {
+        if !unqualified.contains(&gpu.device.name.as_str()) {
+            unqualified.push(&gpu.device.name);
+            notices.push(unqualified_notice(&gpu.device.name));
+        }
+    }
+    for (gpu, label) in used.iter().zip(&labels) {
+        let Some(details) = &gpu.details else {
+            continue;
+        };
+        if details.display_active == Some(true) {
+            notices.push(format!(
+                "{label} drives a display, whose memory use varies and lowers the context Quip \
+                 can hold."
+            ));
+        }
+        if details.compute_mode == Some(ComputeMode::ExclusiveProcess) {
+            notices.push(format!(
+                "{label} is in Exclusive_Process compute mode, so Quip's llama.cpp worker must \
+                 be its only compute process."
+            ));
+        }
+    }
+    for gpu in &selection.excluded {
+        notices.push(format!(
+            "{} is not used: {}.",
+            gpu.label(),
+            gpu.reason.text()
+        ));
+    }
+    for uuid in &selection.missing {
+        notices.push(format!(
+            "{} is chosen in capacity.gpus but the NVIDIA driver does not list it.",
+            HostFact::short_gpu_uuid(uuid)
+        ));
+    }
+    notices
+}
+
+fn unqualified_notice(name: &str) -> String {
+    format!(
+        "The {name} is not a qualified GPU. Quip uses it because unqualified GPUs are allowed, \
+         and marks its measurements as unqualified."
+    )
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 

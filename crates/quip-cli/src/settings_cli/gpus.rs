@@ -56,8 +56,9 @@ pub(crate) struct Prepared {
     pub(crate) value: Option<String>,
     /// Notes the receipt adds as they are.
     pub(crate) notes: Vec<String>,
-    /// The GPU the engine launches on with the saved choice, for the note
-    /// that also gives the context the choice runs at.
+    /// The GPUs the engine launches on with the saved choice, such as
+    /// `GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…)`, for the note that
+    /// also gives the context the choice runs at.
     pub(crate) engine: Option<String>,
 }
 
@@ -186,16 +187,9 @@ pub(crate) fn prepare(
             HostFact::short_gpu_uuid(uuid)
         ));
     }
-    let first = selection.launched()[0].label();
-    let engine = if selection.used.len() > 1 {
-        format!(
-            "{first}, the first of the {} chosen GPUs, because this build runs the model on one \
-             GPU,",
-            selection.used.len()
-        )
-    } else {
-        first
-    };
+    // The engine splits the model across every GPU it uses.
+    let labels: Vec<String> = selection.launched().iter().map(|gpu| gpu.label()).collect();
+    let engine = join(&labels, "and");
     Ok(Prepared {
         value: Some(toml_list(&choice)),
         notes,

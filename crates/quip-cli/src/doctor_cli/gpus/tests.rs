@@ -71,10 +71,11 @@ fn one_gpu_carries_the_whole_model() {
     );
 }
 
-/// Two GPUs in this build: the model uses one, nothing says split, and a
-/// GPU the choice leaves out says so.
+/// Two GPUs: the model is split across both, the first holding the vision
+/// projector and the last the output layer, and a GPU the choice leaves
+/// out says so.
 #[test]
-fn two_gpus_say_the_model_uses_one() {
+fn two_gpus_split_the_model_or_use_the_chosen_one() {
     let all = GpuChoice::All;
     let two = |choice: &GpuChoice| {
         read(
@@ -87,10 +88,10 @@ fn two_gpus_say_the_model_uses_one() {
         describe(two(&all), &all),
         (
             Status::Ok,
-            "2 GPUs listed; the model uses GPU 0 (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), \
-             NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, every layer, the vision projector \
-             and the output layer; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce \
-             RTX 4090, 24,564 MiB: not used, this build runs the model on one GPU."
+            "2 GPUs listed; the model is split across both (capacity.gpus = all). GPU 0 \
+             (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0 and the vision \
+             projector; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, \
+             24,564 MiB: CUDA1 and the output layer."
                 .into()
         )
     );
@@ -127,7 +128,7 @@ fn an_unusable_or_missing_gpu_is_a_notice() {
     let (status, detail) = describe(three(&all), &all);
     assert_eq!(status, Status::Notice);
     assert!(
-        detail.starts_with("3 GPUs listed; the model uses GPU 0 (capacity.gpus = all)."),
+        detail.starts_with("3 GPUs listed; the model is split across 2 (capacity.gpus = all)."),
         "{detail}"
     );
     assert!(
@@ -179,5 +180,29 @@ fn an_unusable_or_missing_gpu_is_a_notice() {
             Status::Notice,
             "The NVIDIA driver lists no GPU (capacity.gpus = all).".into()
         )
+    );
+}
+
+/// Three GPUs, every one used: the middle one holds layers only.
+#[test]
+fn every_gpu_of_three_holds_its_part() {
+    let all = GpuChoice::All;
+    const D4E: &str = "GPU-d4e5f6a7-0000-4000-8000-000000000002";
+    let (status, detail) = describe(
+        read(
+            vec![rtx_4090(E97), rtx_4090(F3A), rtx_4090(D4E)],
+            vec![row(E97, 0, false), row(F3A, 2, true), row(D4E, 1, false)],
+            &all,
+        ),
+        &all,
+    );
+    assert_eq!(status, Status::Ok);
+    assert_eq!(
+        detail,
+        "3 GPUs listed; the model is split across all 3 (capacity.gpus = all). GPU 0 \
+         (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA1. GPU 2 (GPU-f3a81c52…), \
+         NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA2 and the output layer; drives a display. \
+         GPU 1 (GPU-d4e5f6a7…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0 and the vision \
+         projector."
     );
 }

@@ -1,6 +1,7 @@
 //! The doctor's `gpus` check: for managed llama.cpp on x86_64 Linux, every
-//! GPU the NVIDIA driver lists, which one the model uses and why each other
-//! one is not used, so the `capacity.gpus` choice is always visible. It
+//! GPU the NVIDIA driver lists, which ones the model uses, what each of them
+//! holds of it and why each other one is not used, so the `capacity.gpus`
+//! choice is always visible. It
 //! reads the GPUs with `nvidia-smi`, which also refreshes the inventory
 //! cache the terminal's receipt lookups read.
 
@@ -51,8 +52,9 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
 }
 
 /// The check for the inventory `read` and the saved `choice`: a header that
-/// says how many GPUs are listed and which the model uses, then each listed
-/// GPU in the driver's order and each chosen GPU it does not list. It is a
+/// says how many GPUs are listed and which the model uses, or how many it
+/// is split across, then each listed GPU in the driver's order with its
+/// CUDA index and part of the model, and each chosen GPU it does not list. It is a
 /// notice when a listed GPU cannot run the model, a chosen GPU is missing,
 /// no GPU can be used, or the GPUs cannot be listed.
 pub(super) fn describe(read: Result<DetectedGpus, String>, choice: &GpuChoice) -> (Status, String) {
@@ -78,7 +80,16 @@ pub(super) fn describe(read: Result<DetectedGpus, String>, choice: &GpuChoice) -
         1 => "1 GPU listed".to_owned(),
         count => format!("{count} GPUs listed"),
     };
-    let mut detail = match selection.launched().first() {
+    let used = selection.launched();
+    let mut detail = match used.first() {
+        Some(_) if used.len() > 1 => {
+            let across = match (used.len(), selection.listed) {
+                (2, 2) => "both".to_owned(),
+                (count, listed) if count == listed => format!("all {count}"),
+                (count, _) => count.to_string(),
+            };
+            format!("{listed}; the model is split across {across} ({chosen}).")
+        }
         Some(gpu) => format!(
             "{listed}; the model uses {}{} ({chosen}).",
             HostFact::gpu_short_label(index_of(&gpu.device.uuid), &gpu.device.uuid),
@@ -98,22 +109,24 @@ pub(super) fn describe(read: Result<DetectedGpus, String>, choice: &GpuChoice) -
             || "memory unknown".to_owned(),
             |mib| format!("{} MiB", grouped(mib)),
         );
-        let role = match selection
-            .used
-            .iter()
-            .position(|gpu| gpu.device.uuid == device.uuid)
-        {
-            Some(0) => {
-                let display = selection.used[0]
+        let role = match used.iter().position(|gpu| gpu.device.uuid == device.uuid) {
+            Some(index) => {
+                let display = used[index]
                     .details
                     .as_ref()
                     .is_some_and(|details| details.display_active == Some(true));
-                format!(
-                    "CUDA0, every layer, the vision projector and the output layer{}",
-                    if display { "; drives a display" } else { "" }
-                )
+                let holds = match (index, used.len()) {
+                    (_, 1) => {
+                        "CUDA0, every layer, the vision projector and the output layer".to_owned()
+                    }
+                    (0, _) => "CUDA0 and the vision projector".to_owned(),
+                    (last, count) if last + 1 == count => {
+                        format!("CUDA{last} and the output layer")
+                    }
+                    (middle, _) => format!("CUDA{middle}"),
+                };
+                format!("{holds}{}", if display { "; drives a display" } else { "" })
             }
-            Some(_) => "not used, this build runs the model on one GPU".to_owned(),
             None => match selection
                 .excluded
                 .iter()
