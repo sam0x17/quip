@@ -73,6 +73,17 @@ async fn append(client: &mut Client, id: SessionId, payload: NodePayload) -> Nod
 
 /// A question and its answer, which used `usage`. Returns the answer.
 async fn turn(client: &mut Client, id: SessionId, answer: &str, usage: TokenUsage) -> NodeId {
+    turn_from(client, id, None, answer, usage).await
+}
+
+/// [`turn`] with an answer from `model`.
+async fn turn_from(
+    client: &mut Client,
+    id: SessionId,
+    model: Option<&str>,
+    answer: &str,
+    usage: TokenUsage,
+) -> NodeId {
     append(
         client,
         id,
@@ -80,6 +91,7 @@ async fn turn(client: &mut Client, id: SessionId, answer: &str, usage: TokenUsag
     )
     .await;
     let reply = Message {
+        model: model.map(str::to_owned),
         usage: Some(usage),
         ..Message::text(Role::Assistant, answer)
     };
@@ -264,6 +276,85 @@ fn the_footer_counts_the_whole_chat_as_its_statistics_do() {
             shown(&mut chat, "The fifth answer.").await,
             Some("↑720 ↓175 R2.9k W100".into())
         );
+        drop(chat);
+    });
+    drop(daemon);
+}
+
+/// Claude and Codex replies keep the cached part of the prompt apart from
+/// their input, so the footer's `↑` is their input as recorded, as the
+/// reference agent shows it, on the first frame and after a local reply,
+/// whose input holds the cache.
+#[test]
+fn claude_and_codex_replies_show_their_recorded_input() {
+    let dirs = RuntimeDirs::new("totals-external");
+    let paths = RuntimePaths::new(&dirs.state, &dirs.config).unwrap();
+    let daemon = JournalDaemon::start(paths.clone()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = Client::connect(&paths).await.unwrap();
+        let id = SessionId::new();
+        execute(
+            &mut client,
+            Command::CreateSession {
+                id,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: dirs.cwd.to_string_lossy().into_owned(),
+                name: "External totals".into(),
+                environment: None,
+                tools: None,
+            },
+        )
+        .await;
+        turn_from(
+            &mut client,
+            id,
+            Some("claude/claude-opus-5-5"),
+            "The Claude answer.",
+            usage(14, 41, 4_096, 322),
+        )
+        .await;
+        turn_from(
+            &mut client,
+            id,
+            Some("codex/gpt-5.5"),
+            "The Codex answer.",
+            usage(1_104, 58, 4_096, 0),
+        )
+        .await;
+        let whole = statistics(&mut client, id).await;
+        assert_eq!(whole, usage(9_632, 99, 8_192, 322));
+
+        let mut hooks = Shows {
+            text: "The Codex answer.",
+            footer: None,
+        };
+        let (mut chat, _) = attach_headless(paths.clone(), id, 120, 40, &mut hooks, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(hooks.footer.as_deref(), Some("↑1.1k ↓99 R8.2k W322"));
+        assert_eq!(hooks.footer, Some(expected(&whole)));
+
+        // A local model's reply, whose input holds its cache, adds what is
+        // left once the cache is taken out.
+        turn_from(
+            &mut client,
+            id,
+            Some("local-qwen4"),
+            "The local answer.",
+            usage(2_000, 10, 1_500, 0),
+        )
+        .await;
+        let whole = statistics(&mut client, id).await;
+        assert_eq!(
+            shown(&mut chat, "The local answer.").await.as_deref(),
+            Some("↑1.6k ↓109 R9.7k W322")
+        );
+        assert_eq!(expected(&whole), "↑1.6k ↓109 R9.7k W322");
         drop(chat);
     });
     drop(daemon);

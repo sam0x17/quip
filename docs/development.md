@@ -11363,15 +11363,23 @@ miss what one reply adds while it is answered. Each later page of the same
 branch adds what its nodes after the last one counted add, by the
 statistics' rules: an assistant reply, a tool result, an interrupted reply
 that does not only record an uncertain tool call, and an imported usage
-entry, whose cache counts beside its prompt where a native prompt already
-holds it. A page that no longer holds the last node counted, because more
+entry. Each counts its whole prompt (`TokenUsage::prompt`): a local model's
+input already holds the cached part, as an OpenAI-compatible prompt count
+does, while a Claude or Codex reply, whose model id begins with its
+provider's reserved prefix (`ExternalProviderId::of_model`), and an imported
+entry keep it apart, so their cache is added to their input. A page that no longer holds the last node counted, because more
 arrived between two polls than a page holds, reads the statistics again. A
 daemon that refuses them leaves the footer counting the messages the client
 has read on the active branch, as it did before, and is not asked again
 until the chat or branch changes; a daemon that is stopping, or a lost
 connection, fails the refresh as the worker's other reads do, and the next
 one reads them again. `↑` leaves out the cached part of the prompt
-(`input − cache_read − cache_write`), which `R` and `W` show.
+(`input − cache_read − cache_write` of the totals), which `R` and `W` show,
+so it is a Claude or Codex reply's input as recorded, as the reference agent
+shows it. The rule goes by the reply's model id, so a local model whose id
+begins with `claude/` or `codex/`, which a chat can use while that provider
+is off or when every local id has the prefix, is counted as that
+provider's.
 
 The statistics read every node of the chat on the daemon's journal worker,
 so each attach and branch switch now costs one more request and a read of

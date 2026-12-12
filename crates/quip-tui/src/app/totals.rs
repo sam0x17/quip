@@ -89,7 +89,7 @@ mod tests {
         let screen = drawn_screen(app, 120, 24);
         let line = screen
             .lines()
-            .find(|line| line.contains("no-model"))
+            .find(|line| line.contains("?/0"))
             .unwrap_or_else(|| panic!("{screen}"));
         line.split_whitespace().collect::<Vec<_>>().join(" ")
     }
@@ -176,5 +176,36 @@ mod tests {
             usage: Some(usage(9_000, 900, 0, 0)),
         });
         assert!(footer(&mut app).starts_with("↑9.0k ↓900 "));
+    }
+
+    /// Claude and Codex replies keep the cached part of the prompt apart
+    /// from their input, so `↑` is their input as recorded, on the counted
+    /// replies as on the whole chat's totals, which hold the whole prompt.
+    #[test]
+    fn claude_and_codex_replies_show_their_recorded_input() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let from = |model: &str, usage: TokenUsage| {
+            NodePayload::Message(Message {
+                model: Some(model.into()),
+                usage: Some(usage),
+                ..Message::text(Role::Assistant, "reply")
+            })
+        };
+        read(
+            &mut app,
+            vec![
+                from("claude/claude-opus-5-5", usage(14, 41, 4_096, 322)),
+                from("codex/gpt-5.5", usage(1_104, 58, 4_096, 0)),
+            ],
+        );
+        let shown = "↑1.1k ↓99 R8.2k W322 ";
+        assert!(footer(&mut app).starts_with(shown), "{}", footer(&mut app));
+        // The daemon's statistics for the same replies.
+        app.update(Update::Totals {
+            session_id: id,
+            usage: Some(usage(9_632, 99, 8_192, 322)),
+        });
+        assert!(footer(&mut app).starts_with(shown), "{}", footer(&mut app));
     }
 }

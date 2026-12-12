@@ -213,32 +213,30 @@ fn extend(
 /// What `node` adds to the chat's token totals, as the daemon's session
 /// statistics count it: the usage of an assistant reply, of an interrupted
 /// one unless it only records an uncertain tool call, of a tool result, and
-/// a usage entry an import kept. Input counts the whole prompt: native
-/// usage holds the cached part inside its input, and an imported entry
+/// a usage entry an import kept. Input counts the whole prompt
+/// ([`TokenUsage::prompt`]): a local model's usage holds the cached part
+/// inside its input, and a Claude or Codex reply's and an imported entry's
 /// beside it.
 pub(crate) fn counted(node: &ConversationNode) -> Option<TokenUsage> {
-    let (usage, imported) = match &node.payload {
-        NodePayload::Message(message) if matches!(message.role, Role::Assistant | Role::Tool) => {
-            (message.usage.as_ref()?, false)
-        }
+    let (usage, cache_apart) = match &node.payload {
+        NodePayload::Message(message) if matches!(message.role, Role::Assistant | Role::Tool) => (
+            message.usage.as_ref()?,
+            TokenUsage::cache_apart_for(message.model.as_deref()),
+        ),
         NodePayload::InterruptedAssistant {
             usage,
+            model,
             partial_response,
             ..
-        } if partial_response.get("kind").and_then(Value::as_str) != Some("tool_uncertainty") => {
-            (usage.as_ref()?, false)
-        }
+        } if partial_response.get("kind").and_then(Value::as_str) != Some("tool_uncertainty") => (
+            usage.as_ref()?,
+            TokenUsage::cache_apart_for(model.as_deref()),
+        ),
         NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage)) => (usage, true),
         _ => return None,
     };
-    let cache = usage.cache_read.saturating_add(usage.cache_write);
     Some(TokenUsage {
-        input: if imported {
-            usage.input.saturating_add(cache)
-        } else {
-            // An interrupted stream can report its cache before its prompt.
-            usage.input.max(cache)
-        },
+        input: usage.prompt(cache_apart),
         ..usage.clone()
     })
 }

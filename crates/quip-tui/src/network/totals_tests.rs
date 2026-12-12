@@ -169,6 +169,34 @@ fn each_node_adds_what_the_session_statistics_count_for_it() {
         NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage(39, 6, 8, 3))),
     );
     assert_eq!(totals::counted(&imported), Some(usage(50, 6, 8, 3)));
+    // So do Claude and Codex replies, whole or interrupted.
+    let external = usage(14, 41, 4_096, 322);
+    let from = |model: &str| {
+        node(
+            &branch,
+            None,
+            NodePayload::Message(Message {
+                model: Some(model.into()),
+                usage: Some(external.clone()),
+                ..Message::text(Role::Assistant, "text")
+            }),
+        )
+    };
+    let whole = usage(4_432, 41, 4_096, 322);
+    assert_eq!(
+        totals::counted(&from("claude/claude-opus-5-5")),
+        Some(whole.clone())
+    );
+    assert_eq!(totals::counted(&from("codex/gpt-5.5")), Some(whole.clone()));
+    assert_eq!(
+        totals::counted(&from("local-qwen4")),
+        Some(usage(4_418, 41, 4_096, 322))
+    );
+    let mut cut = interrupted("stream", &external);
+    if let NodePayload::InterruptedAssistant { model, .. } = &mut cut.payload {
+        *model = Some("claude/claude-opus-5-5".into());
+    }
+    assert_eq!(totals::counted(&cut), Some(whole));
     let mut sum = usage(1, 1, 1, 1);
     totals::add(&mut sum, &usage(u64::MAX, 2, 3, 4));
     assert_eq!(sum, usage(u64::MAX, 3, 4, 5));

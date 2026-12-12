@@ -408,6 +408,30 @@ pub struct TokenUsage {
     pub cache_write: u64,
 }
 
+impl TokenUsage {
+    /// The whole prompt, its cached part included. An OpenAI-compatible
+    /// backend's prompt count, which a local model's reply records as
+    /// `input`, already holds the cached part, and a stream cut short there
+    /// can report the cache before the prompt. Claude and Codex replies
+    /// ([`ExternalProviderId::of_model`](crate::ExternalProviderId::of_model))
+    /// and session files keep it apart from `input` (`cache_apart`).
+    pub fn prompt(&self, cache_apart: bool) -> u64 {
+        let cache = self.cache_read.saturating_add(self.cache_write);
+        if cache_apart {
+            self.input.saturating_add(cache)
+        } else {
+            self.input.max(cache)
+        }
+    }
+
+    /// Whether the usage of a reply from `model`, the model id the reply
+    /// records, keeps the cached part of the prompt apart from `input`: a
+    /// Claude or Codex reply's does ([`TokenUsage::prompt`]).
+    pub fn cache_apart_for(model: Option<&str>) -> bool {
+        model.is_some_and(|model| crate::ExternalProviderId::of_model(model).is_some())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,

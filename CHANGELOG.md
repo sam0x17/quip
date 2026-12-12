@@ -806,7 +806,10 @@ journal format or the library APIs.
   since the chat opened, so a long chat started from its newest page, another
   branch started again from that branch's page, and abandoned branches never
   counted. `↑` now leaves out the cached part of the prompt, which `R` and `W`
-  show, where it counted the whole prompt for Quip's own replies. Replies
+  show, where it counted the whole prompt for replies from local models.
+  `/session` and `quip rpc`'s session statistics count the whole prompt of
+  Claude and Codex replies, their cache included, where they counted only the
+  larger of their input and their cache. Replies
   that arrive afterwards are added as they are read; when more arrive at once
   than one page holds, the chat is counted again. When the daemon cannot
   count a chat, the footer counts the messages read, as before.
