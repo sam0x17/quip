@@ -20,6 +20,7 @@ fn create(store: &mut Store) -> Session {
             cwd: "/project".into(),
             name: "query test".into(),
             environment: None,
+            tools: None,
         },
     ) {
         CommandResult::Session(session) => session,

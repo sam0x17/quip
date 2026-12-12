@@ -12,7 +12,7 @@ use quip_store::{AgentActor, AgentPolicy, BlobStore, Store};
 use quip_types::{
     AgentCommand, AgentCommandResult, AgentPermissions, AgentRequest, AgentWorkspace, BranchId,
     Command, CommandId, CommandRequest, CommandResult, NodeId, NodePayload, Revision, RunLease,
-    RunState, SessionId, SpawnAgent, TimestampMs,
+    RunState, SessionId, SpawnAgent, TimestampMs, ToolFlags,
 };
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 
@@ -111,7 +111,9 @@ impl<'a> StoreSink<'a> {
     /// the journal through the foreign import ledger and the agent
     /// communication steps; only an environment refresh or a directory
     /// override takes the environment binding step, and clearing an override
-    /// the chat never had binds it to the directory it already records.
+    /// the chat never had binds it to the directory it already records. The
+    /// chat is created with a tool selection, `--no-mcp`, since only the
+    /// first non-default tool flags take the chat tools step.
     /// Archiving the chat cancels the child before any turn, so nothing is
     /// left to run. The fixture builder checks that the journal reached
     /// `SCHEMA_VERSION`. The chat is a minute older than every generated one,
@@ -132,6 +134,10 @@ impl<'a> StoreSink<'a> {
             cwd,
             name: "Synthetic schema chat".into(),
             environment: None,
+            tools: Some(ToolFlags {
+                no_mcp: true,
+                ..ToolFlags::default()
+            }),
         };
         if !matches!(
             self.execute(command, clock.now())?,
@@ -265,6 +271,7 @@ impl Sink for StoreSink<'_> {
             cwd,
             name: session.name.clone(),
             environment,
+            tools: None,
         };
         let CommandResult::Session(created) = self.execute(command, session.at)? else {
             return Err(mismatch("CreateSession returned another result".into()));

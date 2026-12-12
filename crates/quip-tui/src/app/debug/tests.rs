@@ -46,6 +46,7 @@ fn client(session: SessionId, branch: BranchId, run: RunId) -> Client {
         branch: Some(branch),
         run: Some((run, RunState::Running)),
         scroll: 7,
+        copy_error: None,
     }
 }
 
@@ -272,6 +273,7 @@ fn a_detached_client_names_no_session_and_escapes_its_terminal_variables() {
             branch: None,
             run: None,
             scroll: 0,
+            copy_error: Some("pbcopy\u{1b}[31m failed".into()),
         },
     };
     assert_eq!(
@@ -288,7 +290,8 @@ fn a_detached_client_names_no_session_and_escapes_its_terminal_variables() {
              === Quip client state ===\n\
              version: {}  protocol: {PROTOCOL_VERSION}  mode: regular\n\
              term: TERM=xterm\\u{{1b}}[31m TERM_PROGRAM=iTerm.app  capabilities: images=none hyperlinks=false truecolor=false\n\
-             session: none  branch: none  run: none  scroll: 0  ephemeral: false\n",
+             session: none  branch: none  run: none  scroll: 0  ephemeral: false\n\
+             last copy error: \"pbcopy\\u001b[31m failed\"\n",
             env!("CARGO_PKG_VERSION"),
         )
     );

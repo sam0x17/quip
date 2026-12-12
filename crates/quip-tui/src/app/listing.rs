@@ -3,8 +3,9 @@
 //! prompts, extensions and context files that loaded, one per diagnostic
 //! section that counts its problems, and one that counts the project
 //! resources that do not start until trusted, so a long listing never pushes
-//! the header off the screen. Ctrl+O, which expands the header, draws the
-//! sections in full as the reference agent 1.8.0 draws them
+//! the header off the screen. Ctrl+O, which expands the header, or in
+//! fullscreen a click on a listing row, draws the sections in full as the
+//! reference agent 1.8.0 draws them
 //! (`interactive-mode.js` `showLoadedResources`, `formatScopeGroups` and
 //! `formatDiagnostics`), with the name of a skill or extension that its path
 //! does not give. The reference agent lists names when collapsed and always
@@ -44,6 +45,10 @@ mod tests;
 /// `app.tools.expand` does not reach it yet, so a keybinding file cannot
 /// move it and the rows name it as the header does.
 pub(super) const EXPAND_KEY: &str = "ctrl+o";
+
+/// What the collapsed rows name in fullscreen, where the mouse is captured
+/// and a click on a listing row expands it as Ctrl+O does.
+const EXPAND_KEY_OR_CLICK: &str = "ctrl+o or click";
 
 /// The roles the listing draws with.
 const ROLES: [&str; 7] = [
@@ -148,6 +153,7 @@ impl App {
             home: home.as_deref(),
             agent: agent.as_deref(),
             quiet: self.preferences.quiet_startup != quip_types::QuietStartup::Off,
+            fullscreen: self.fullscreen,
         };
         self.listing.rows(listing, width, self.startup_expanded)
     }
@@ -179,6 +185,7 @@ struct Drawn {
     home: Option<PathBuf>,
     agent: Option<PathBuf>,
     quiet: bool,
+    fullscreen: bool,
     extension_issues: Vec<String>,
     trust: TrustListing,
     client: ClientResources,
@@ -196,6 +203,7 @@ impl ListingCache {
                 && drawn.home.as_deref() == listing.home
                 && drawn.agent.as_deref() == listing.agent
                 && drawn.quiet == listing.quiet
+                && drawn.fullscreen == listing.fullscreen
                 && drawn.extension_issues == listing.extension_issues
                 && drawn.trust == *listing.trust
                 && drawn.client == *listing.client
@@ -211,6 +219,7 @@ impl ListingCache {
                 home: listing.home.map(Path::to_path_buf),
                 agent: listing.agent.map(Path::to_path_buf),
                 quiet: listing.quiet,
+                fullscreen: listing.fullscreen,
                 extension_issues: listing.extension_issues.to_vec(),
                 trust: listing.trust.clone(),
                 client: listing.client.clone(),
@@ -252,6 +261,11 @@ struct Listing<'a> {
     /// terminal read when it started: only the diagnostics show, as count
     /// rows or, expanded, in full.
     quiet: bool,
+    /// Whether the listing is drawn in fullscreen. There the mouse is
+    /// captured, so a click on a row expands or collapses the listing and
+    /// the collapsed rows name the click beside Ctrl+O, and a scrollbar can
+    /// take the last column, which the collapsed rows leave free.
+    fullscreen: bool,
 }
 
 /// Where the terminal's own theme loads are shown from, for text drawn
@@ -309,6 +323,7 @@ impl ThemeText<'_> {
             agent: self.agent,
             // Only the diagnostic sections.
             quiet: true,
+            fullscreen: false,
         }
     }
 }
@@ -342,7 +357,9 @@ impl Listing<'_> {
     /// The collapsed listing: a row that counts what loaded, which a quiet
     /// startup leaves out, then a row for each diagnostic section with its
     /// counts and one for the project trust, the last row ending with the
-    /// key that expands them, and a blank row after them.
+    /// key that expands them, and in fullscreen the click, and a blank row
+    /// after them. In fullscreen they stop a column short of the edge, where
+    /// the scrollbar would cut them.
     fn summary(&self, out: &mut Rows) {
         let inventory = self.inventory;
         // Skills the daemon left out of a long inventory still loaded.
@@ -396,11 +413,16 @@ impl Listing<'_> {
             "to list"
         };
         if let Some(last) = rows.last_mut() {
-            let hint = format!("{EXPAND_KEY} {what}");
+            let key = if self.fullscreen {
+                EXPAND_KEY_OR_CLICK
+            } else {
+                EXPAND_KEY
+            };
+            let hint = format!("{key} {what}");
             last.push((" · ", Span::styled(hint, role("dim"))));
         }
         for units in rows {
-            out.summary(units);
+            out.summary(units, usize::from(self.fullscreen));
         }
         if !out.rows.is_empty() {
             out.blank();
@@ -1135,13 +1157,14 @@ impl Rows {
     }
 
     /// A collapsed listing row, a column in from the edge as the header's
-    /// intro is, unless the screen is one column wide. A unit that does not
+    /// intro is, unless the screen is one column wide, and `reserve` columns
+    /// short of the other edge while a column is left. A unit that does not
     /// fit after the others starts a new row without the text that would
     /// have joined it, and one wider than a row wraps at its spaces, its last
     /// row taking what follows.
-    fn summary(&mut self, units: Vec<Unit>) {
+    fn summary(&mut self, units: Vec<Unit>, reserve: usize) {
         let indent = usize::from(self.width > 1);
-        let width = self.width - indent;
+        let width = (self.width - indent).saturating_sub(reserve).max(1);
         let mut row: Spans = Vec::new();
         let mut used = 0;
         for (joint, unit) in units {

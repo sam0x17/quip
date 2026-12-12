@@ -8,7 +8,7 @@
 //! snapshot is gone. No snapshot is opened, and the output names snapshots
 //! and chats by ID only.
 
-use crate::exit::{CliExit, ExitCode};
+use crate::exit::{CliExit, ExitCode, refusal};
 use clap::{Args, Subcommand};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::*;
@@ -190,19 +190,6 @@ async fn connect(paths: &RuntimePaths, no_daemon: &'static str) -> Result<Client
             error
         }
     })
-}
-
-/// A daemon's refusal: 3 when the request cannot be used, as by a daemon
-/// that cannot read it, 1 when the daemon is busy or failed.
-fn refusal(error: ProtocolError) -> Box<dyn Error> {
-    let code = match error.code {
-        ErrorCode::NotFound => ExitCode::NotFound,
-        ErrorCode::InvalidRequest | ErrorCode::Conflict | ErrorCode::VersionMismatch => {
-            ExitCode::Blocked
-        }
-        ErrorCode::Busy | ErrorCode::Internal => ExitCode::Error,
-    };
-    CliExit::new(code, error.message).into()
 }
 
 /// An age such as `90s`, `5m`, `1h30m` or `2d`, in milliseconds, of at

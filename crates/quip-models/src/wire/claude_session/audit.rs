@@ -358,6 +358,17 @@ impl AuditReport {
     }
 }
 
+/// The tools a request's shape records, as JavaScript holds them. A step
+/// whose MCP server lists none, as for a chat saved with `--no-tools`,
+/// sends a request without tools, and a shape without the key, or with
+/// `null`, records that no tools were sent rather than changed ones.
+fn recorded_tools(shape: &Value) -> Value {
+    match shape.get("tools") {
+        None | Some(Value::Null) => Value::Array(Vec::new()),
+        Some(tools) => js_normalized(tools),
+    }
+}
+
 /// Audits `records` against `expected`, today.
 pub fn audit(records: &Records, expected: &Expectations) -> AuditReport {
     audit_on(
@@ -407,9 +418,7 @@ pub fn audit_on(records: &Records, expected: &Expectations, today: &str) -> Audi
             if !system_matches(&shape["system"], expected) {
                 findings.push(Finding::SystemChanged);
             }
-            if js_normalized(&shape["tools"])
-                != js_normalized(&Value::Array(expected.tools.clone()))
-            {
+            if recorded_tools(shape) != js_normalized(&Value::Array(expected.tools.clone())) {
                 findings.push(Finding::ToolsChanged);
             }
         }
@@ -875,6 +884,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report(&lines, &expected).findings, []);
+    }
+
+    /// A step without tools, as for a chat saved with `--no-tools`: a shape
+    /// that leaves the tools out, or records them as `null` or `[]`, sent
+    /// the tools expected, and one that names a tool did not.
+    #[test]
+    fn a_shape_without_tools_matches_a_step_without_tools() {
+        let mut expected = expectations();
+        expected.tools.clear();
+        for tools in [None, Some(Value::Null), Some(json!([]))] {
+            let mut lines = clean();
+            let shape = lines[2]["shape"].as_object_mut().unwrap();
+            shape.remove("tools");
+            if let Some(tools) = tools.clone() {
+                shape.insert("tools".into(), tools);
+            }
+            assert_eq!(report(&lines, &expected).findings, [], "{tools:?}");
+        }
+        assert_eq!(
+            report(&clean(), &expected).findings,
+            [Finding::ToolsChanged]
+        );
+        let mut lines = clean();
+        lines[2]["shape"].as_object_mut().unwrap().remove("tools");
+        assert_eq!(
+            report(&lines, &expectations()).findings,
+            [Finding::ToolsChanged]
+        );
     }
 
     #[test]

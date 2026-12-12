@@ -91,7 +91,17 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// client a preview that holds them, so it relies on the handshake: an older
 /// client would drop a notice that then never comes again. It also adds the
 /// provider's transport, login and plan usage (`ProviderStatus::transport`)
-/// and a Codex pipe item's replay record (`ItemTag::replay`).
+/// and a Codex pipe item's replay record (`ItemTag::replay`). Version 11
+/// adds per-chat tool flags: the `SetChatTools` command, its `ChatTools`
+/// result, the `ChatToolsChanged` journal event and `CreateSession.tools`,
+/// which an older daemon would drop and so create a restricted chat
+/// unrestricted (cli-flags CF2), and the `GetChatTools` and
+/// `ResolveSession` reads. It also adds the `Environment` pause cause
+/// of an agent whose chat could not run, which an earlier client would show
+/// as a pause by the user (env-robustness ER4), and accepts
+/// `BeginTurn.supersede`, which an earlier daemon refuses, so that a new
+/// turn starts in place of the chat's paused or interrupted one
+/// (env-robustness ER12).
 ///
 /// Capacity requests did not change it: an older daemon answers one with a
 /// decodable `invalid_request`, a newer client reads an older daemon's
@@ -101,7 +111,7 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// it for the same reason: an older daemon's `invalid_request` is shown as
 /// the state [`models::older_service_state`], and an older client never
 /// sends the request.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

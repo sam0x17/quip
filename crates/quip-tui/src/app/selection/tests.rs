@@ -1,6 +1,6 @@
 use super::super::tests::{fullscreen_chat, key, redraw, screen, wheel};
 use super::*;
-use crate::network::Update;
+use crate::{network::Update, terminal::Delivery};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use quip_types::*;
 use ratatui::{Terminal, backend::TestBackend, style::Color, text::Span};
@@ -236,7 +236,7 @@ fn only_a_single_press_released_in_place_is_a_click() {
 }
 
 #[test]
-fn losing_focus_ends_a_drag_but_keeps_a_released_selection() {
+fn losing_focus_ends_a_drag_and_keeps_every_selection() {
     let document = lines(&["some text"]);
     let rows = Rows::new(&document, 20);
     let mut selection = dragged(&rows, point(0, 0), point(0, 3));
@@ -247,8 +247,8 @@ fn losing_focus_ends_a_drag_but_keeps_a_released_selection() {
     assert_eq!(selection.bounds(), None);
     selection.press(point(0, 5), &rows, Instant::now());
     assert!(selection.drag(point(0, 8), &rows));
-    assert!(selection.focus_lost());
-    assert_eq!(selection.bounds(), None);
+    assert!(!selection.focus_lost());
+    assert_eq!(selection.text(&rows).as_deref(), Some("text"));
     assert!(!selection.drag(point(0, 2), &rows));
     assert_eq!(selection.release(point(0, 2), &rows), None);
 }
@@ -297,7 +297,8 @@ fn a_fullscreen_drag_reverses_its_cells_and_stays_on_its_text_while_scrolling() 
         start[usize::from(column) + 6..].trim_end()
     );
     let selected = app.selection.text(&app.selection_rows()).unwrap();
-    assert!(selected.starts_with("10 line two\n"), "{selected:?}");
+    // The blank rows after the reply are spacers, which hold no text.
+    assert_eq!(selected, "10 line two");
     // The wheel moves the view, and the highlight moves with the text.
     assert_eq!(
         app.event(wheel(MouseEventKind::ScrollUp, 5, 5), &tx),
@@ -436,7 +437,7 @@ fn dragging_onto_the_edge_rows_scrolls_one_row_per_interval() {
 }
 
 #[test]
-fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
+fn a_new_transcript_a_suspend_or_a_new_width_drops_the_selection() {
     let (mut app, mut terminal) = fullscreen_chat(6, 60, 20);
     let (tx, _rx) = mpsc::channel(4);
     let select = |app: &mut App| {
@@ -446,15 +447,16 @@ fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
         assert!(app.selection.bounds().is_some());
     };
     select(&mut app);
-    // Upstream keeps the selection's rows and columns through any resize, even one that wraps the
-    // transcript again and so moves its text out from under them.
+    // A shorter terminal draws the same rows, which keep the selection. A narrower one wraps
+    // the transcript again, which would move its text out from under the selected cells, so
+    // the selection goes rather than cover, and copy, text nobody selected.
     let selected = app.selection.bounds();
     let mut shorter = Terminal::new(TestBackend::new(60, 18)).unwrap();
     redraw(&mut app, &mut shorter);
     assert_eq!(app.selection.bounds(), selected);
     let mut narrow = Terminal::new(TestBackend::new(50, 18)).unwrap();
     redraw(&mut app, &mut narrow);
-    assert_eq!(app.selection.bounds(), selected);
+    assert_eq!(app.selection.bounds(), None);
 
     redraw(&mut app, &mut terminal);
     app.selection.reset();
@@ -503,22 +505,63 @@ fn a_release_copies_the_selection_through_the_worker() {
     assert!(rx.try_recv().is_err());
     app.event(mouse(UP, column + 1, row), &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "Reply"));
+    // One copy runs at a time: a third click's line waits for the word's copy, and then
+    // replaces it, while only the line's copy is reported.
+    app.event(mouse(DOWN, column + 1, row), &tx);
+    app.event(mouse(UP, column + 1, row), &tx);
+    assert!(rx.try_recv().is_err());
+    assert!(flash_texts(&app).is_empty());
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    app.send_next_copy(&tx);
+    assert!(flash_texts(&app).is_empty());
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "Reply 02 line one"));
+    // A copy key while it runs only says so.
+    app.key(
+        key(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(flash_texts(&app), ["Copy already in progress"]);
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    app.send_next_copy(&tx);
+    assert_eq!(
+        flash_texts(&app),
+        ["Copy already in progress", "Copied 17 chars"]
+    );
+    app.flashes.clear();
     app.event(mouse(DOWN, column + 6, row), &tx);
     app.event(mouse(DRAG, column + 3, row + 2), &tx);
     app.event(mouse(UP, column + 3, row + 2), &tx);
-    // Leading spaces stay; each row's trailing ones go.
-    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "02 line one\n\n Repl"));
+    // The message's padding is not copied, its blank line between paragraphs is.
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("02 line one\n\nRepl"));
     // The highlight stays after the copy.
     redraw(&mut app, &mut terminal);
     assert_eq!(reversed(&terminal, row).trim_end(), "02 line one");
     // When the worker's queue is full, the copy fails at once.
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    app.flashes.clear();
     tx.try_send(Action::Latest).unwrap();
     app.event(mouse(DOWN, column + 6, row), &tx);
     app.event(mouse(DRAG, column + 9, row), &tx);
     app.event(mouse(UP, column + 9, row), &tx);
-    assert_eq!(app.flashes.len(), 1);
+    assert_eq!(flash_texts(&app), [COPY_FAILED]);
     redraw(&mut app, &mut terminal);
-    assert!(screen(&terminal)[0].ends_with(" Copy failed "));
+    assert!(screen(&terminal)[0].ends_with(" Copy failed · try again "));
+    assert_eq!(
+        app.copying.last_error.as_deref(),
+        Some("the worker's queue is full")
+    );
+}
+
+/// The text of the copy the worker was asked for, if any.
+fn copied_text(rx: &mut mpsc::Receiver<Action>) -> Option<String> {
+    match rx.try_recv() {
+        Ok(Action::CopyText(text)) => Some(text),
+        _ => None,
+    }
 }
 
 fn flash_rows(terminal: &Terminal<TestBackend>, rows: u16) -> Vec<String> {
@@ -528,43 +571,53 @@ fn flash_rows(terminal: &Terminal<TestBackend>, rows: u16) -> Vec<String> {
 #[test]
 fn copy_results_flash_at_the_top_right_and_stack_downward() {
     let (mut app, mut terminal) = fullscreen_chat(3, 40, 12);
-    app.update(Update::Copied(Ok(())));
+    let (tx, _rx) = mpsc::channel(8);
+    // A copy in progress shows until the worker reports it.
+    assert!(app.copy_text("ab漢".into(), None, &tx));
+    redraw(&mut app, &mut terminal);
+    assert_eq!(flash_rows(&terminal, 1), [" Copying… "]);
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
     let deadline = app.pointer_deadline().unwrap();
     let shown = deadline - FLASH_DURATION;
+    app.copy_text("x".into(), None, &tx);
+    app.update(Update::Copied(Ok(Delivery::Terminal)));
+    app.copy_text("x".into(), None, &tx);
     app.update(Update::Copied(Err(
         "pbcopy exited with exit status: 1 after a long wait".into(),
     )));
-    app.update(Update::Copied(Err(" ".into())));
     redraw(&mut app, &mut terminal);
     let rows = screen(&terminal);
-    assert!(rows[0].ends_with(" Copied! "));
+    assert!(rows[0].ends_with(" Copied 3 chars "));
     assert_eq!(rows[0].chars().count(), 40);
-    // Upstream cuts a flash to the width without an ellipsis.
-    assert_eq!(rows[1], " pbcopy exited with exit status: 1 after");
-    assert!(rows[2].ends_with(" Copy failed "));
     assert_eq!(
         flash_rows(&terminal, 3),
         [
-            " Copied! ",
-            " pbcopy exited with exit status: 1 after",
-            " Copy failed "
+            " Copied 3 chars ",
+            // Upstream cuts a flash to the width without an ellipsis.
+            " Copy sent to terminal · paste to verify",
+            " Copy failed · try again "
         ]
+    );
+    // The clipboard's error is kept for `/debug` rather than shown.
+    assert_eq!(
+        app.copying.last_error.as_deref(),
+        Some("pbcopy exited with exit status: 1 after a long wait")
     );
     // Only the flash's own cells are reversed, with no other style.
     let buffer = terminal.backend().buffer();
-    let cell = &buffer[(31, 0)];
+    let cell = &buffer[(24, 0)];
     assert_eq!(cell.modifier, Modifier::REVERSED);
     assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
-    assert!(!buffer[(30, 0)].modifier.contains(Modifier::REVERSED));
-    // Copied! lasts one second, errors five.
+    assert!(!buffer[(23, 0)].modifier.contains(Modifier::REVERSED));
+    // A copy lasts one second, the others five.
     assert!(!app.poll_pointer(shown + Duration::from_millis(999)));
     assert!(app.poll_pointer(shown + FLASH_DURATION));
     redraw(&mut app, &mut terminal);
     assert_eq!(
         flash_rows(&terminal, 3),
         [
-            " pbcopy exited with exit status: 1 after",
-            " Copy failed ",
+            " Copy sent to terminal · paste to verify",
+            " Copy failed · try again ",
             ""
         ]
     );
@@ -574,6 +627,10 @@ fn copy_results_flash_at_the_top_right_and_stack_downward() {
     assert_eq!((app.flashes.len(), app.pointer_deadline()), (0, None));
     redraw(&mut app, &mut terminal);
     assert!(flash_rows(&terminal, 3).iter().all(String::is_empty));
+    // One character is a char.
+    app.copy_text("x".into(), None, &tx);
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    assert_eq!(flash_texts(&app), ["Copied 1 char"]);
 }
 
 #[test]
@@ -670,24 +727,108 @@ fn ctrl_x_flashes_copied_in_fullscreen_while_copy_and_regular_mode_add_a_notice(
 }
 
 #[test]
-fn focus_loss_cancels_a_fullscreen_drag_in_progress() {
+fn focus_loss_ends_a_drag_and_keeps_what_it_selected_without_copying() {
     use crossterm::event::Event;
     let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
-    let (tx, _rx) = mpsc::channel(4);
+    let (tx, mut rx) = mpsc::channel(4);
     app.event(mouse(DOWN, 2, 3), &tx);
     app.event(mouse(DRAG, 9, 4), &tx);
-    assert_eq!(app.event(Event::FocusLost, &tx), (false, true));
-    assert_eq!(app.selection, Selection::default());
-    // The release that follows refocusing selects nothing.
+    let selected = app.selection.bounds();
+    assert!(selected.is_some());
+    assert_eq!(app.event(Event::FocusLost, &tx), (false, false));
+    assert_eq!(app.selection.bounds(), selected);
+    assert!(rx.try_recv().is_err());
+    // The release that follows refocusing is not the drag's, so it copies nothing.
     assert_eq!(app.event(Event::FocusGained, &tx), (false, false));
     assert_eq!(app.event(mouse(UP, 9, 4), &tx), (false, false));
-    // A released selection stays through a focus change, and so does its highlight.
-    app.event(mouse(DOWN, 2, 3), &tx);
-    app.event(mouse(DRAG, 9, 4), &tx);
-    app.event(mouse(UP, 9, 4), &tx);
-    assert_eq!(app.event(Event::FocusLost, &tx), (false, false));
+    assert!(rx.try_recv().is_err());
     redraw(&mut app, &mut terminal);
     assert!(!reversed(&terminal, 3).is_empty());
+    // A press that selected nothing is dropped.
+    app.event(mouse(DOWN, 2, 3), &tx);
+    app.event(Event::FocusLost, &tx);
+    assert_eq!(app.selection.bounds(), None);
+    assert_eq!(app.event(mouse(UP, 2, 3), &tx), (false, false));
+}
+
+#[test]
+fn shift_click_extends_and_copy_keys_and_a_right_click_copy_the_selection() {
+    let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
+    let (tx, mut rx) = mpsc::channel(4);
+    let row = find_row(&terminal, "Reply 02 line one");
+    let column = screen(&terminal)[usize::from(row)]
+        .find("Reply 02")
+        .unwrap() as u16;
+    app.event(mouse(DOWN, column, row), &tx);
+    app.event(mouse(DRAG, column + 4, row), &tx);
+    app.event(mouse(UP, column + 4, row), &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply"));
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    // Shift+click extends it from its anchor, and holding the button keeps dragging.
+    let shift = |kind, column, row| {
+        let mut event = crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::SHIFT,
+        };
+        if kind != DOWN {
+            event.modifiers = KeyModifiers::NONE;
+        }
+        crossterm::event::Event::Mouse(event)
+    };
+    app.event(shift(DOWN, column + 10, row), &tx);
+    app.event(shift(DRAG, column + 13, row), &tx);
+    app.event(shift(UP, column + 13, row), &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02 line"));
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    // The selection stays after copy-on-release; plain Ctrl+C copies it again, and a
+    // confirmed explicit copy clears it.
+    redraw(&mut app, &mut terminal);
+    assert_eq!(reversed(&terminal, row).trim_end(), "Reply 02 line");
+    app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02 line"));
+    assert!(app.selection.bounds().is_some());
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    assert_eq!(app.selection.bounds(), None);
+    // Without a selection, Ctrl+C keeps its meaning and a right click does nothing.
+    app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+    assert!(copied_text(&mut rx).is_none());
+    let right = MouseEventKind::Down(MouseButton::Right);
+    assert_eq!(app.event(mouse(right, column, row), &tx), (false, false));
+    // Cmd+C, Ctrl+Shift+C, Ctrl+Insert and a right click copy; an unconfirmed copy keeps it.
+    for copy in [
+        key(KeyCode::Char('c'), KeyModifiers::SUPER),
+        key(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        key(KeyCode::Insert, KeyModifiers::CONTROL),
+    ]
+    .map(Some)
+    .into_iter()
+    .chain([None])
+    {
+        app.event(mouse(DOWN, column, row), &tx);
+        app.event(mouse(DRAG, column + 4, row), &tx);
+        app.event(mouse(UP, column + 4, row), &tx);
+        assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply"));
+        app.update(Update::Copied(Ok(Delivery::Clipboard)));
+        match copy {
+            Some(copy) => {
+                app.key(copy, &tx);
+            }
+            None => {
+                app.event(mouse(right, column + 20, row), &tx);
+            }
+        }
+        assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply"));
+        app.update(Update::Copied(Ok(Delivery::Terminal)));
+        assert!(app.selection.bounds().is_some());
+    }
+    // Esc drops the selection rather than reaching the chat.
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert_eq!(app.selection.bounds(), None);
 }
 
 #[test]
@@ -723,4 +864,85 @@ fn focus_loss_drops_the_hover_on_a_search_label() {
     redraw(&mut app, &mut terminal);
     assert!(!underlined(&terminal));
     assert_eq!(app.event(Event::FocusLost, &tx), (false, false));
+}
+
+#[test]
+fn a_selection_follows_its_text_to_other_rows_and_goes_when_the_text_does() {
+    let before = lines(&["alpha", "bravo charlie", "⠋ running", "delta echo"]);
+    let rows = Rows::new(&before, 20);
+    let mut selection = dragged(&rows, point(1, 6), point(3, 4));
+    assert_eq!(
+        selection.text(&rows).as_deref(),
+        Some("charlie\n⠋ running\ndelta")
+    );
+    selection.hold(&rows);
+    // Rows added above move it with its text, and a spinner inside it may move on.
+    let after = lines(&[
+        "new one",
+        "new two",
+        "alpha",
+        "bravo charlie",
+        "⠙ running",
+        "delta echo",
+    ]);
+    let rows = Rows::new(&after, 20);
+    selection.follow(&rows);
+    assert_eq!(
+        selection.text(&rows).as_deref(),
+        Some("charlie\n⠙ running\ndelta")
+    );
+    // The same rows keep it in place.
+    selection.hold(&rows);
+    selection.follow(&rows);
+    assert_eq!(selection.bounds().map(|bounds| bounds.0.row), Some(3));
+    // When its text is gone, it goes, so a later copy cannot take other text.
+    let gone = lines(&["new one", "something else"]);
+    selection.hold(&rows);
+    selection.follow(&Rows::new(&gone, 20));
+    assert_eq!(selection.bounds(), None);
+    // So it does at another width, while a drag in progress keeps its place.
+    let rows = Rows::new(&before, 20);
+    let mut selection = dragged(&rows, point(1, 6), point(3, 4));
+    selection.hold(&rows);
+    selection.follow(&Rows::new(&before, 30));
+    assert_eq!(selection.bounds(), None);
+    let mut selection = Selection::default();
+    selection.press(point(1, 6), &rows, Instant::now());
+    assert!(selection.drag(point(3, 4), &rows));
+    selection.hold(&rows);
+    selection.follow(&Rows::new(&gone, 20));
+    assert!(selection.bounds().is_some());
+}
+
+#[test]
+fn a_running_shell_card_on_screen_copies_without_its_borders_or_spinner() {
+    let (mut app, mut terminal) = fullscreen_chat(1, 60, 24);
+    let branch = app.branch.clone().unwrap();
+    app.update_shell(UserShellRecord {
+        request: UserShellRequest {
+            id: CommandId::new(),
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            command: "make check".into(),
+            exclude_from_context: false,
+        },
+        status: UserShellStatus::Running,
+        output: "first output\n  second output".into(),
+        truncated: false,
+        artifact: None,
+        output_offset: 0,
+        printed_bytes: None,
+        output_raw_end: None,
+    });
+    redraw(&mut app, &mut terminal);
+    let (tx, mut rx) = mpsc::channel(4);
+    let top = find_row(&terminal, "$ make check");
+    let bottom = find_row(&terminal, "Running...");
+    app.event(mouse(DOWN, 0, top - 1), &tx);
+    app.event(mouse(DRAG, 59, bottom + 1), &tx);
+    app.event(mouse(UP, 59, bottom + 1), &tx);
+    assert_eq!(
+        copied_text(&mut rx).as_deref(),
+        Some("$ make check\nfirst output\n  second output")
+    );
 }

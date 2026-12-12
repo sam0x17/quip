@@ -1556,7 +1556,8 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::SetTreeLabel { session_id, .. }
             | Command::QueueInput { session_id, .. }
             | Command::TakeQueuedInputs { session_id, .. }
-            | Command::NavigateTree { session_id, .. } => Some(*session_id),
+            | Command::NavigateTree { session_id, .. }
+            | Command::SetChatTools { session_id, .. } => Some(*session_id),
             _ => None,
         },
         ClientAction::GetChatModels { session_id }
@@ -1596,6 +1597,9 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. }
         | ClientAction::SessionEnvironment(_) => true,
+        // It names persistent chats only, so a connection bound to an
+        // ephemeral chat, whose journal holds just that chat, cannot ask.
+        ClientAction::ResolveSession { .. } => true,
         ClientAction::Execute(request) => matches!(
             request.command,
             Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
@@ -1908,6 +1912,12 @@ fn dispatch(
         }
         ClientAction::GetSession { session_id } => {
             ServerResult::Session(store.get_session(session_id)?)
+        }
+        ClientAction::GetChatTools { session_id } => {
+            ServerResult::ChatTools(store.chat_tools(session_id)?)
+        }
+        ClientAction::ResolveSession { reference, cwd } => {
+            ServerResult::SessionMatch(store.resolve_session(&reference, &cwd)?)
         }
         ClientAction::GetBranch { branch_id } => ServerResult::Branch(store.get_branch(branch_id)?),
         ClientAction::ReadBranch {

@@ -8,4 +8,10 @@
 | `Ctrl+Shift+F` | Search transcript |
 | `Enter/Ctrl+G` / `Shift+Enter/Ctrl+Shift+G` | Next / previous search match |
 | `Escape` | Close search |
-| `Click` | Show more of one item: open a row into its tool boxes, expand a tool box, open a mail row into its card, or toggle a thinking block or a skill, compaction or branch summary |
+| `Click` | Show more of one item: open a row into its tool boxes, expand a tool box, open a mail row into its card, or toggle a thinking block or a skill, compaction or branch summary. On the startup listing, expand or collapse it as Ctrl+O does |
+| `Drag` | Select text and copy it on release |
+| `Double/triple click` | Select a word / a whole line |
+| `Shift+Click` | Extend the selection, where the terminal passes Shift+Click on |
+| `Right click` / `Ctrl+Shift+C` | Copy the selection |
+| `Escape` with a selection | Clear the selection |
+| `Click` in the editor | Move the cursor there |

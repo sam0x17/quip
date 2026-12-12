@@ -19,6 +19,7 @@ fn chat(store: &mut Store) -> Run {
             cwd: "/project".into(),
             name: "patch test".into(),
             environment: None,
+            tools: None,
         },
     ) {
         CommandResult::Session(session) => session,

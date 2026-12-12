@@ -119,7 +119,7 @@ Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compar
 
 Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. `/delete` deletes the current chat after a confirmation that defaults to No: only `y` deletes. In the resume picker, Ctrl-D asks the same question for the selected chat. Deleting archives the chat with its delegated agent chats and cancels any paused work; it refuses while the chat is still working. The transcript stays in the journal. List deleted chats with `quip session list --archived` and restore one with `quip session unarchive ID`. An ephemeral chat exists only in memory, so deleting it discards it and it cannot be restored.
 
-While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Double Ctrl-C detaches the terminal.
+While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Escape stops the turn; outside a goal it also brings the queued text back, and Enter then sends it as a new turn in place of the stopped one. Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Double Ctrl-C detaches the terminal.
 
 ### Goals and agents
 
@@ -136,6 +136,40 @@ At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose th
 With `[providers.claude] enabled`, `/model`, `--model` and `--list-models` also offer the Claude models a chat in the current directory would list, as `claude/<id>`, by label, or through Claude Code's aliases with `--provider claude`. With `[providers.codex] enabled`, they offer the Codex models it would list, as `codex/<slug>` or by slug. Both providers are off by default. `/login` shows each provider's state and credential source and rechecks it. `quip provider list`, `quip provider show claude|codex` and `quip provider check [claude|codex]` report where a provider's endpoint, credential and models come from, by label only, and check the endpoint with one free models request. They exit 3 when the provider is unusable or off, 7 for a missing directory or chat, 8 for an unreachable endpoint and 9 for a rejected credential. A print-mode turn that an unusable provider blocks exits 3 with a typed `provider_unavailable` error. [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats), [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats) and [provider commands](https://github.com/sam0x17/quip/blob/main/docs/development.md#provider-commands)
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
+
+### Chat flags
+
+These flags open a chat or set it up, in the terminal and with `--print`. All but `-c`, `-r`, `--session`, `--fork` and `--ephemeral` also follow `quip resume` and `quip continue`. The last of a repeated flag wins.
+
+| Flag | Effect |
+| --- | --- |
+| `-c`, `--continue` | Continue the most recent chat in this directory |
+| `-r`, `--resume` | Open the cross-project picker (terminal only) |
+| `--session ID\|PREFIX\|FILE` | Open a chat by its ID, the start of one, or a session file, which is imported first |
+| `--fork ID\|PREFIX\|FILE` | Copy a chat's active path into a new chat in this directory |
+| `-n`, `--name NAME` | Name the chat the command opens |
+| `--ephemeral`, `--no-session` | Keep the chat in daemon memory only |
+| `--model PATTERN[:LEVEL]` | Start the chat on a model, optionally with a thinking level |
+| `--provider NAME` | Search for `--model` in one provider |
+| `--thinking LEVEL` | Set the thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
+| `--models PATTERNS` | Save the models Ctrl+P cycles in this chat, with an optional `:LEVEL` each |
+| `--list-models [SEARCH]` | Print the daemon's models and exit |
+| `-t`, `--tools LIST` | Enable only these tools, or with `+name` and `-name` entries add or remove built-in tools |
+| `-xt`, `--exclude-tools LIST` | Turn these tools off, MCP tools included |
+| `-nt`, `--no-tools` | Turn every tool off unless `--tools` names it |
+| `-nbt`, `--no-builtin-tools` | Turn the built-in tools off and keep agent, Git, MCP, browser and extension tools |
+| `--no-mcp` | Start no MCP servers and offer none of their tools |
+| `-a`, `--approve` | Start the folder's current project MCP servers and extensions in each chat the command opens, for that chat only |
+| `-na`, `--no-approve` | Start none of the folder's project MCP servers and extensions in each chat the command opens |
+| `--theme PATH` | Load a theme file or directory for this run (terminal only) |
+| `--use-theme NAME` | Use a theme for this run without saving it (terminal only) |
+| `--no-themes` | Load no themes from the saved theme paths or the theme directories; `--theme` paths still load (terminal only) |
+
+`load_skill` stays on while `read` or `bash` does, so `--tools read` offers it too, unless `--exclude-tools` names it. A sub-agent, and a chat that can start sub-agents, always keeps the agent tools that carry messages between them, whatever the tool flags or `tools.exclude` say.
+
+A prompt after `-c`, `-r`, `--session` or `--fork` is sent to that chat once it opens: `quip -c 'Run the tests again'`. An unknown option, a flag's invalid value, an unknown model or a chat that cannot be found is reported on stderr, and the command exits 1 before the terminal changes. Two of `-c`, `-r`, `--session` and `--ephemeral` (`--no-session`) given together keep the parser's own error and exit 2.
+
+The tool flags save a selection with the chat, so its later turns, goals and sub-agents keep it, and sub-agents cannot widen it. Opening a chat without tool flags keeps its saved selection and says so; `quip session tools ID` shows it, replaces it or, with `--reset`, clears it. `[tools]` in `settings.toml` narrows every chat: `tools.default` sets the built-in tools each root chat starts from and `tools.exclude` turns tools off everywhere. A change to either reaches running chats at their next tool call, without a restart. A tool selection never widens the agent permissions. [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 
 ### Export and import
 

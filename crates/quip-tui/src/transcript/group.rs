@@ -333,6 +333,7 @@ impl CallView<'_> {
 /// first row.
 pub(super) struct Rendered {
     rows: Vec<Line<'static>>,
+    sources: Vec<crate::row_source::RowSource>,
     marks: Vec<usize>,
     regions: Vec<Region>,
     /// Rows were dropped from its front to keep it within `MAX_ROWS`.
@@ -359,6 +360,7 @@ impl Rows {
                 })
                 .collect(),
             rows: self.rows.into_iter().collect(),
+            sources: self.sources.into_iter().collect(),
             omitted: self.omitted,
         }
     }
@@ -366,8 +368,8 @@ impl Rows {
     /// Append an item drawn on its own.
     fn extend_rendered(&mut self, rendered: &Rendered) {
         let base = self.pushed;
-        for row in &rendered.rows {
-            self.push(row.clone());
+        for (row, source) in rendered.rows.iter().zip(&rendered.sources) {
+            self.push_with(row.clone(), source.clone());
         }
         self.omitted |= rendered.omitted;
         self.marks
@@ -1397,6 +1399,7 @@ impl Transcript {
             regions: rendered.regions,
             ends_with_row,
             calls: starts,
+            sources: rendered.sources,
         };
         (rendered.rows, overlay)
     }

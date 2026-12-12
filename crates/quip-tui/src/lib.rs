@@ -19,6 +19,7 @@ mod markdown;
 mod network;
 mod palette;
 mod presentation;
+mod row_source;
 pub mod settings;
 mod terminal;
 mod theme;
@@ -33,6 +34,10 @@ use quip_runtime::{RuntimePaths, chat_setup::PreparedSetup};
 use quip_types::SessionId;
 use std::{path::PathBuf, sync::Arc};
 
+/// The chat a terminal client opens first. A launch's `initial_prompt` goes
+/// to that chat once it is shown and the chat flags have applied, as if it
+/// was typed there: the new chat, the chat `--session` names or
+/// `--continue` finds, or the chat chosen in the startup picker.
 #[derive(Clone, Debug)]
 pub enum LaunchMode {
     New {
@@ -40,11 +45,16 @@ pub enum LaunchMode {
         cwd: PathBuf,
         initial_prompt: Option<quip_runtime::prompt::UserPrompt>,
     },
+    /// The chat `session` names, or the startup picker without one.
     Resume {
         session: Option<SessionId>,
+        initial_prompt: Option<quip_runtime::prompt::UserPrompt>,
     },
+    /// The most recent root chat in `cwd`, or a new chat there when it has
+    /// none.
     Continue {
         cwd: PathBuf,
+        initial_prompt: Option<quip_runtime::prompt::UserPrompt>,
     },
 }
 
@@ -52,10 +62,16 @@ pub enum LaunchMode {
 #[derive(Clone, Debug)]
 pub struct Launch {
     pub mode: LaunchMode,
-    /// `--model` and `--thinking`, resolved before the terminal starts. The
-    /// first chat the client attaches to gets them: the new, resumed or
-    /// continued chat, or the one chosen in the picker.
+    /// The chat flags, resolved before the terminal starts. The first chat
+    /// the client shows gets them: the new, resumed or continued chat, or
+    /// the one chosen in the picker. Each root chat that `/new`, `/fork`,
+    /// `/clone`, `/resume`, the picker or `/import` opens later gets them
+    /// again, all but the name. Default flags still apply, so a chat that
+    /// keeps a saved tool selection says so.
     pub setup: PreparedSetup,
+    /// Warnings from resolving the flags, such as a model pattern's, shown
+    /// after the first chat with the warnings applying them gives.
+    pub warnings: Vec<String>,
 }
 
 impl From<LaunchMode> for Launch {
@@ -63,6 +79,7 @@ impl From<LaunchMode> for Launch {
         Self {
             mode,
             setup: PreparedSetup::default(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -148,6 +165,18 @@ pub async fn run_with_settings(
     presentation: Presentation,
 ) -> Result<(), TuiError> {
     app::run(paths, launch, terminal, Some(source), presentation).await
+}
+
+/// What a terminal launch says when it could not reach the daemon, or
+/// waited for it and gave up: the error, as the chat's own launch reports
+/// it, so a step the CLI runs before the chat opens exits as the chat
+/// would. A missing daemon, or one that does not accept within the
+/// attempt's limit, is `Unreachable` (exit 8).
+pub fn launch_unavailable(
+    paths: &RuntimePaths,
+    error: quip_runtime::daemon_state::DaemonUnavailableOr,
+) -> TuiError {
+    network::binding::launch_unavailable(paths, error)
 }
 
 /// Identify a slash command that a prompt template can provide: a

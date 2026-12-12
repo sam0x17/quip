@@ -18,6 +18,7 @@ impl App {
     /// layout is set.
     pub(super) fn worker_update(&mut self, update: Update, actions: &mpsc::Sender<Action>) {
         self.update(update);
+        self.follow_pause(actions);
         self.apply_requested_chat_model(actions);
         self.trust_after_update(actions);
         self.send_probe_requests(actions);
@@ -27,6 +28,7 @@ impl App {
         self.poll_prefetch();
         self.sync_patches(actions);
         self.read_image_dimensions(actions);
+        self.send_next_copy(actions);
     }
 
     /// A draw tick after its terminal events and palette reports: the checks

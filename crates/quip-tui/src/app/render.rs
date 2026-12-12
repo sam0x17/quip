@@ -9,6 +9,7 @@ use crate::{
     agents,
     goal::{card_status, status_label},
     palette::{editor_border, logo, role},
+    row_source::RowSource,
     transcript::{Live, safe_text, wrap_preview},
 };
 use quip_types::{QueuedInputKind, RunState, SessionShellActivity, TurnPhase};
@@ -31,6 +32,16 @@ use unicode_width::UnicodeWidthStr;
 /// a scrolled fullscreen view is not following new output.
 const JUMP_TO_LATEST: &str = " ↓ Jump to latest message · Ctrl+End ";
 
+/// The streaming reply's rows: its prompt mark, each call's ID with the first of its rows,
+/// and where each row's text comes from.
+#[derive(Default)]
+struct Preview {
+    lines: Vec<Line<'static>>,
+    mark: Option<usize>,
+    calls: Vec<(String, usize)>,
+    sources: Vec<RowSource>,
+}
+
 struct Surface {
     document: Vec<Line<'static>>,
     /// Document rows where a user prompt or tool-free reply starts.
@@ -48,6 +59,10 @@ pub(super) struct TranscriptView {
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
     /// The document rows that hold the transcript.
     pub transcript: std::ops::Range<usize>,
+    /// The document rows of the loaded-resources listing below the startup
+    /// header, collapsed or expanded, its blank rows included. A click on
+    /// one of them that holds text expands or collapses it, as Ctrl+O does.
+    pub listing: std::ops::Range<usize>,
     /// The document rows on screen.
     pub shown: std::ops::Range<usize>,
     /// The fullscreen frame's width, which the transcript was drawn at.
@@ -61,6 +76,15 @@ pub(super) struct TranscriptView {
     pub area: Rect,
     /// Every document row of the frame, which mouse selections read.
     pub document: Vec<Line<'static>>,
+    /// Where the text of each document row comes from, which mouse selections copy.
+    pub sources: Vec<RowSource>,
+    /// Where the frame drew the editor's text, which mouse clicks move the cursor in.
+    pub composer: Option<super::selection::ComposerArea>,
+    /// The editor's text rows in the dock the surface built, before the frame placed them:
+    /// the first dock row and how many follow.
+    composer_dock: Option<(u16, u16)>,
+    /// The frame drew the editor taking keys: no dialog, picker or focus replaced it.
+    pub editor_keys: bool,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -135,8 +159,23 @@ impl App {
         self.view.jump_button = None;
         self.view.shown = top.min(rows)..(top + height).min(rows);
         (self.view.width, self.view.scrollbar) = (area.width, scrollbar);
+        // The selection remembers its text on the document it was made on, then finds it in
+        // the new one.
+        self.selection.hold(&super::selection::Rows::new(
+            &self.view.document,
+            usize::from(self.view.area.width),
+        ));
         self.view.area = Rect::new(area.x, area.y, area.width, document_height);
         self.view.document = std::mem::take(&mut surface.document);
+        self.selection.follow(&super::selection::Rows::new(
+            &self.view.document,
+            usize::from(area.width),
+        ));
+        // A dialog, the picker or the focus that replaced the editor ends its selection.
+        if !self.view.editor_keys {
+            self.editor.clear_selection();
+            self.composer_pointer.release();
+        }
         render_rows(frame, area, 0, document);
         // Upstream highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
@@ -155,21 +194,66 @@ impl App {
         if dock_height > 0 {
             let dock_y = area.y + document_height;
             render_rows(frame, area, document_height, surface.dock.split_off(from));
+            // The cursor is a reversed cell, or an underlined one beside an editor selection,
+            // which is reversed itself.
+            let selecting = self
+                .view
+                .composer
+                .as_ref()
+                .is_some_and(|composer| !composer.selected.is_empty());
+            let cursor = if selecting {
+                Modifier::UNDERLINED
+            } else {
+                Modifier::REVERSED
+            };
             if let Some((column, row)) = surface.cursor
                 && usize::from(row) >= from
             {
                 let column = area.x + column.min(area.width - 1);
                 let row = dock_y + row - from as u16;
                 if let Some(cell) = frame.buffer_mut().cell_mut((column, row)) {
-                    cell.modifier.insert(Modifier::REVERSED);
+                    cell.modifier.insert(cursor);
                 }
             }
+            self.place_composer(frame.buffer_mut(), dock_y, from as u16);
+        } else {
+            self.view.composer = None;
         }
         if let Some(search) = &mut self.search {
             search.draw(frame);
         }
         self.draw_selection(frame.buffer_mut(), top);
         self.draw_flashes(frame.buffer_mut(), area);
+    }
+
+    /// Place the editor's text on screen, now that the dock starts at screen row `dock_y` with
+    /// its row `from`, and reverse the cells of its mouse selection. Rows cut off the top of
+    /// the dock take no clicks.
+    fn place_composer(&mut self, buffer: &mut ratatui::buffer::Buffer, dock_y: u16, from: u16) {
+        let (Some((row, rows)), Some(composer)) =
+            (self.view.composer_dock.take(), self.view.composer.as_mut())
+        else {
+            self.view.composer = None;
+            return;
+        };
+        let area = buffer.area;
+        let hidden = from.saturating_sub(row);
+        if hidden > 0 || rows == 0 {
+            // A partly hidden editor is too short for its rows to map to the view.
+            self.view.composer = None;
+            return;
+        }
+        let x = area.x + composer.text_x.min(area.width.saturating_sub(1));
+        composer.text_x = x;
+        composer.area = Rect::new(area.x, dock_y + row - from, area.width, rows);
+        for (line, cells) in &composer.selected {
+            let y = composer.area.y + line;
+            for column in cells.clone() {
+                if let Some(cell) = buffer.cell_mut((x + column, y)) {
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+            }
+        }
     }
 
     /// The `height` document rows from `top`, with a scrollbar in the last
@@ -214,6 +298,9 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
+        self.view.composer = None;
+        self.view.composer_dock = None;
+        self.view.editor_keys = false;
         // Before any chat is shown, the trust question is the whole screen.
         if self.trust_startup() {
             return Surface {
@@ -326,10 +413,7 @@ impl App {
         }
         let open_chat = self.session.as_ref().map(|session| super::probe::OpenChat {
             name: &session.name,
-            used: self
-                .usage
-                .as_ref()
-                .map_or(0, |usage| prompt_tokens(usage) + usage.output),
+            used: self.context_used(),
             ceiling: self
                 .models
                 .state()
@@ -440,7 +524,8 @@ impl App {
             .max(5)
             .min(height.saturating_sub(5).max(1));
         let columns = self.editor_columns(width);
-        let view = columns.view(&self.editor, max_visible_lines);
+        let mut view = columns.view(&self.editor, max_visible_lines);
+        let lines_count = view.lines.len() as u16;
         let working = self
             .run
             .as_ref()
@@ -523,7 +608,7 @@ impl App {
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
         dock.extend(
-            view.lines
+            std::mem::take(&mut view.lines)
                 .into_iter()
                 .map(|line| columns.indent(Line::raw(line))),
         );
@@ -534,11 +619,21 @@ impl App {
                 .map(|line| columns.indent(line)),
         );
 
-        // Keys go to the focused item, not the editor.
+        // Keys go to the focused item, not the editor, and so do clicks.
         let cursor = self.focus.is_none().then_some((
             view.cursor.0.saturating_add(columns.padding),
             view.cursor.1.saturating_add(editor_row),
         ));
+        if self.focus.is_none() {
+            self.view.editor_keys = true;
+            self.view.composer = Some(super::selection::ComposerArea {
+                area: Rect::new(0, 0, width, 0),
+                text_x: columns.padding,
+                size: (columns.layout, max_visible_lines, columns.cursor_column()),
+                selected: view.selected,
+            });
+            self.view.composer_dock = Some((editor_row, lines_count));
+        }
         // No dock modal is open, so the footer shows a running model job.
         dock.extend(self.footer_with_jobs(width, true));
         Surface {
@@ -556,8 +651,10 @@ impl App {
             self.logo_frame,
             self.preferences.quiet_startup,
         );
+        let listing = lines.len();
         lines.extend_from_slice(self.loaded_resources(width));
         let offset = lines.len();
+        self.view.listing = listing..offset;
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
         self.transcript.set_live(self.is_working() && !self.older);
@@ -599,6 +696,16 @@ impl App {
         let shift = overlay.len();
         lines.extend(overlay);
         lines.extend_from_slice(&rows[at..]);
+        // Rows without a source of their own, such as the header's, are copied as they are
+        // drawn.
+        let mut sources = std::mem::take(&mut self.view.sources);
+        sources.clear();
+        sources.resize(offset, RowSource::default());
+        let transcript = self.transcript.row_sources();
+        sources.extend_from_slice(&transcript[..at.min(transcript.len())]);
+        sources.extend_from_slice(self.transcript.live_row_sources());
+        sources.resize(offset + at + shift, RowSource::default());
+        sources.extend_from_slice(&transcript[at.min(transcript.len())..]);
         self.view.transcript = offset..lines.len();
         self.view.width = width;
         let mut drawn: HashMap<String, (usize, Duration)> = self
@@ -614,7 +721,14 @@ impl App {
             .map(|&row| row + offset + if row >= at { shift } else { 0 })
             .collect();
         if !self.older {
-            let (preview, mark, calls) = self.preview_rows(width, &live);
+            let Preview {
+                lines: preview,
+                mark,
+                calls,
+                sources: preview_sources,
+            } = self.preview_rows(width, &live);
+            sources.resize(lines.len(), RowSource::default());
+            sources.extend(preview_sources);
             prompts.extend(mark.map(|row| row + lines.len()));
             drawn.extend(
                 calls
@@ -623,10 +737,12 @@ impl App {
             );
             lines.extend(preview);
             for shell in &self.shells {
-                lines.extend(
+                let (rows, shell_sources) =
                     self.transcript
-                        .shell_preview_rows(shell, self.spinner(), width),
-                );
+                        .shell_preview_sourced(shell, self.spinner(), width);
+                sources.resize(lines.len(), RowSource::default());
+                sources.extend(shell_sources);
+                lines.extend(rows);
             }
         }
         // The picker draws the status under its list; the transcript behind
@@ -688,7 +804,17 @@ impl App {
         }
         self.live_drawn = drawn;
         self.draw_focus(&mut lines, offset);
+        sources.resize(lines.len(), RowSource::default());
+        self.view.sources = sources;
         (lines, prompts)
+    }
+
+    /// The context the chat's last saved request used, its prompt and
+    /// reply, or 0 before any.
+    pub(super) fn context_used(&self) -> u64 {
+        self.usage
+            .as_ref()
+            .map_or(0, |usage| prompt_tokens(usage) + usage.output)
     }
 
     /// Whether the logo is on screen when the first row shown is
@@ -998,20 +1124,16 @@ impl App {
     /// each call drawn, with the first of its rows. The notices that arrived
     /// while it streamed follow its text and the tool calls it showed then,
     /// also once it stopped until it is saved.
-    fn preview_rows(
-        &self,
-        width: u16,
-        live: &Live<'_>,
-    ) -> (Vec<Line<'static>>, Option<usize>, Vec<(String, usize)>) {
+    fn preview_rows(&self, width: u16, live: &Live<'_>) -> Preview {
         let Some(preview) = &self.preview else {
-            return (
-                self.transcript.streaming_notice_rows(width, ..),
-                None,
-                Vec::new(),
-            );
+            return Preview {
+                lines: self.transcript.streaming_notice_rows(width, ..),
+                ..Preview::default()
+            };
         };
         let mut lines = Vec::new();
         let mut calls = Vec::new();
+        let mut sources = Vec::new();
         // Every generation starts by clearing the preview, and only a
         // generating stream holds text no window row shows yet. In any other
         // phase the text, thinking and calls are left over from a generation
@@ -1027,7 +1149,7 @@ impl App {
                 .filter(|tool| !self.transcript.shows_call(&tool.call_id))
             {
                 let spaced = !self.transcript.ends_with_row();
-                let (rows, _) = self.transcript.tool_preview_rows(
+                let (rows, row_sources, _) = self.transcript.tool_preview_rows(
                     &tool.name,
                     &tool.arguments,
                     width,
@@ -1037,9 +1159,16 @@ impl App {
                 );
                 calls.push((tool.call_id.clone(), usize::from(spaced)));
                 lines.extend(rows);
+                sources = row_sources;
             }
             lines.extend(self.transcript.streaming_notice_rows(width, ..));
-            return (lines, None, calls);
+            sources.resize(lines.len(), RowSource::default());
+            return Preview {
+                lines,
+                calls,
+                sources,
+                ..Preview::default()
+            };
         }
         if preview.truncated {
             lines.push(Line::styled(
@@ -1048,12 +1177,15 @@ impl App {
             ));
         }
         let first = lines.len();
-        lines.extend(self.transcript.assistant_preview_rows(
+        let (reply, reply_sources) = self.transcript.assistant_preview_rows(
             &preview.text,
             &preview.thinking,
             self.thinking,
             width,
-        ));
+        );
+        sources.resize(first, RowSource::default());
+        sources.extend(reply_sources);
+        lines.extend(reply);
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
         let mut spaced = !lines.is_empty() || !self.transcript.ends_with_row();
         for (call, tool) in preview.tools.iter().enumerate() {
@@ -1062,7 +1194,7 @@ impl App {
                 lines.extend(notices);
                 spaced = true;
             }
-            let (rows, row) = self.transcript.tool_preview_rows(
+            let (rows, row_sources, row) = self.transcript.tool_preview_rows(
                 &tool.name,
                 &tool.arguments,
                 width,
@@ -1071,6 +1203,8 @@ impl App {
                 &tool.call_id,
             );
             calls.push((tool.call_id.clone(), lines.len() + usize::from(spaced)));
+            sources.resize(lines.len(), RowSource::default());
+            sources.extend(row_sources);
             lines.extend(rows);
             spaced = !row;
         }
@@ -1078,7 +1212,13 @@ impl App {
             self.transcript
                 .streaming_notice_rows(width, preview.tools.len()..),
         );
-        (lines, mark, calls)
+        sources.resize(lines.len(), RowSource::default());
+        Preview {
+            lines,
+            mark,
+            calls,
+            sources,
+        }
     }
 
     fn picker(&mut self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {

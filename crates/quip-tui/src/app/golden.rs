@@ -25,6 +25,7 @@ mod focus;
 mod model_install;
 mod models;
 mod startup;
+mod unmeasured;
 
 use super::App;
 use crate::{palette::TestPalette, transcript::TranscriptTheme};

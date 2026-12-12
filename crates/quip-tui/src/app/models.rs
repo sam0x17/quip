@@ -8,7 +8,7 @@
 //! in `/settings` on that level. Enter on a curated model that is not
 //! installed opens the install screens of [`install`].
 
-use super::{App, completion::match_score, input::dialog_key, keys, render::format_tokens};
+use super::{App, input::dialog_key, keys, probe::compaction_trigger, render::format_tokens};
 use crate::{
     editor::Editor,
     network::Action,
@@ -19,6 +19,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile,
     ExternalProviderId, ModelJob, ProviderState, ReasoningLevel, SessionId, ThinkingLevel,
+    fuzzy::{fuzzy_match, is_js_whitespace},
 };
 use ratatui::{
     style::Modifier,
@@ -50,6 +51,8 @@ pub(super) struct Controls {
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
+    /// The pending model change came from Ctrl+P, so report it as a switch.
+    cycled: bool,
     /// A hardware probe runs, so the context row is read-only.
     pub(super) probing: bool,
     /// The memory mode production runs, from the daemon's capacity status.
@@ -174,7 +177,7 @@ struct Item {
     search: String,
     section: Section,
     /// How well the search matches, lower being better; 0 without one.
-    score: i64,
+    score: f64,
 }
 
 enum Value {
@@ -418,6 +421,7 @@ impl App {
         };
         let scoped = !state.preferences.scoped_models.is_empty();
         let effort_request = matches!(request, Request::Effort(_));
+        let cycle_request = matches!(request, Request::CycleModel { .. });
         let change = match request {
             Request::Model(query) => {
                 let pool = model_pool(state, scoped);
@@ -512,7 +516,24 @@ impl App {
                     .into();
                     return;
                 };
-                ChatModelChange::Model(models[next].id.clone())
+                let next = models[next];
+                let switch = ChatModelChange::Model(next.id.clone());
+                // A level the chat's scope gives the model goes with it as
+                // one revision, clamped to the model's levels, as the
+                // reference CLI's scoped cycling applies it. Otherwise the
+                // daemon picks the level as for any model switch.
+                match state
+                    .preferences
+                    .scoped_thinking
+                    .get(&next.id)
+                    .copied()
+                    .and_then(|level| level.clamp(&next.thinking_levels))
+                {
+                    Some(level) => {
+                        ChatModelChange::Batch(vec![switch, ChatModelChange::Thinking(level)])
+                    }
+                    None => switch,
+                }
             }
             Request::CycleThinking
                 if current_model(state).is_some_and(|model| model.external.is_some()) =>
@@ -544,6 +565,7 @@ impl App {
         };
         self.set_chat_model(actions, change);
         self.models.effort_alias = effort_request && self.models.saving;
+        self.models.cycled = cycle_request && self.models.saving;
     }
 
     fn open_panel(&mut self, focus: Focus, query: &str) {
@@ -816,6 +838,8 @@ impl App {
             .state
             .as_ref()
             .map(|state| state.preferences.revision);
+        // The first state since the chat was attached, as at startup.
+        let attached = self.models.state.is_none();
         // The curated model the list highlights has no ID among the chat's
         // models, so the refresh keeps it by its own.
         let catalog_row = self
@@ -839,6 +863,7 @@ impl App {
         // Only an acknowledgment settles the pending wording; a refresh from
         // another client can arrive first.
         let effort_alias = change.is_some() && std::mem::take(&mut self.models.effort_alias);
+        let cycled = change.is_some() && std::mem::take(&mut self.models.cycled);
         let quiet = change.is_some() && std::mem::take(&mut self.models.quiet);
         let refused = change
             .as_ref()
@@ -863,11 +888,15 @@ impl App {
             }
             return;
         }
-        self.announce_conservative_context();
+        self.announce_conservative_context(attached);
         let Some(state) = &self.models.state else {
             return;
         };
         match change {
+            Some(ChatModelChange::Model(_) | ChatModelChange::Batch(_)) if cycled => {
+                self.models.modal = None;
+                self.status = switched(state);
+            }
             Some(ChatModelChange::Model(_)) => {
                 self.models.modal = None;
                 self.status = format!("Model: {}", safe_text(display_label(state)));
@@ -910,12 +939,19 @@ impl App {
         }
     }
 
-    /// Say once per ceiling and reason that the daemon runs an unmeasured
-    /// host's conservative automatic context, what it does to a longer chat
-    /// and how to measure. A daemon that an automatic update restarted with
-    /// a lower ceiling is announced at the next refresh, before the chat's
-    /// next turn compacts it.
-    fn announce_conservative_context(&mut self) {
+    /// Say once per ceiling that the daemon runs an unmeasured host's
+    /// conservative automatic context, what it does to a longer chat and
+    /// that `/probe` measures. A daemon that an automatic update restarted
+    /// with a lower ceiling is announced at the next refresh, before the
+    /// chat's next turn compacts it. A new reason for the same ceiling, which
+    /// the notice does not name, is not said again.
+    ///
+    /// The state a chat starts or is attached with is recorded as said
+    /// without a notice: the capacity banner, when it is offered, says the
+    /// host is unmeasured, and the footer and `/model` show the ceiling. Only
+    /// a chat already past its compaction point, which its next turn
+    /// compacts, is told then.
+    fn announce_conservative_context(&mut self, attached: bool) {
         let Some(state) = self.models.state.as_ref() else {
             return;
         };
@@ -924,21 +960,24 @@ impl App {
             self.conservative_context = None;
             return;
         }
-        let announced = (state.context_limit, state.context_reason.clone());
-        if self.conservative_context.as_ref() == Some(&announced) {
+        let limit = state.context_limit;
+        let changed = self.conservative_context != Some(limit);
+        self.conservative_context = Some(limit);
+        let say = if attached {
+            compacts_next_turn(state, self.context_used())
+        } else {
+            changed
+        };
+        if !say {
             return;
         }
-        let limit = grouped(state.context_limit);
-        let message = format!(
-            "Context ceiling: {limit} tokens, a conservative default until `quip probe` \
-             measures this hardware ({}). A chat longer than {limit} tokens compacts at its \
-             next turn, which replaces older messages with a summary. Run `quip probe` in a \
-             terminal to measure the largest context this hardware holds; the model stops \
-             while it measures.",
-            safe_text(&state.context_reason)
-        );
-        self.conservative_context = Some(announced);
-        self.notice(message);
+        // One row at 120 columns and two at 80. Why the daemon chose the
+        // ceiling stays in `/model`, `/session` and `/settings`.
+        self.notice(format!(
+            "Context ceiling: {} tokens, a conservative default until /probe measures it. A \
+             longer chat compacts next turn.",
+            grouped(limit)
+        ));
     }
 
     pub(super) fn apply_requested_chat_model(&mut self, actions: &mpsc::Sender<Action>) {
@@ -1318,7 +1357,7 @@ impl Modal {
                 })
                 .unwrap_or(0)
         } else {
-            best_match(&items, &self.search.text().trim().to_lowercase())
+            best_match(&items, &search_words(self.search.text()))
         };
     }
 
@@ -1327,7 +1366,7 @@ impl Modal {
         if self.search.is_empty() {
             self.selected = self.selected.min(items.len().saturating_sub(1));
         } else {
-            self.selected = best_match(&items, &self.search.text().trim().to_lowercase());
+            self.selected = best_match(&items, &search_words(self.search.text()));
         }
     }
 
@@ -1455,6 +1494,8 @@ impl Modal {
         }
     }
 
+    /// The rows the search keeps, ranked by the slash menu's fuzzy matcher:
+    /// the sections keep their order, best match first within each.
     fn items(&self, state: &ChatModelState) -> Vec<Item> {
         let mut items: Vec<_> = match &self.mode {
             Mode::Panel(panel) => match self.catalog.as_ref().filter(|_| !panel.scoped) {
@@ -1490,7 +1531,7 @@ impl Modal {
                         marked: effort.id == state.display.thinking,
                         search: format!("{} {}", effort.id, effort.description).to_lowercase(),
                         section: Section::Plain,
-                        score: 0,
+                        score: 0.0,
                     })
                     .collect()
             }
@@ -1509,23 +1550,24 @@ impl Modal {
                         description,
                         marked: level.as_str() == state.display.thinking,
                         section: Section::Plain,
-                        score: 0,
+                        score: 0.0,
                     }
                 })
                 .collect(),
         };
-        let query = self.search.text().trim().to_lowercase();
-        if !query.is_empty() {
+        let words = search_words(self.search.text());
+        if !words.is_empty() {
             items = items
                 .into_iter()
                 .filter_map(|mut item| {
-                    item.score = match_score(&query, &item.search)?;
+                    item.score = search_score(&words, &item.search)?;
                     Some(item)
                 })
                 .collect();
-            // Matches stay in their sections, best first within each; the
-            // selection starts on the best of all ([`best_match`]).
-            items.sort_by(|a, b| a.section.cmp(&b.section).then(a.score.cmp(&b.score)));
+            // Matches stay in their sections, best first within each and
+            // equals in their order; the selection starts on the best of all
+            // ([`best_match`]).
+            items.sort_by(|a, b| a.section.cmp(&b.section).then(a.score.total_cmp(&b.score)));
         }
         items
     }
@@ -2294,6 +2336,28 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Whether a chat whose last request used `used` tokens of context compacts
+/// at its next turn, as the `/probe` result reckons it: past the compaction
+/// point the daemon reports for the chat's window, its own ceiling within
+/// the host's, or, from a daemon that reports none, past that window less
+/// the agent's reserve. With automatic compaction off it does not.
+fn compacts_next_turn(state: &ChatModelState, used: u64) -> bool {
+    if !state.display.automatic_compaction {
+        return false;
+    }
+    let trigger = state.display.context_policy.map_or_else(
+        || {
+            let window = match state.display.context_tokens {
+                0 => state.context_limit,
+                tokens => tokens.min(state.context_limit),
+            };
+            compaction_trigger(window)
+        },
+        |policy| policy.trigger_tokens,
+    );
+    used > trigger
+}
+
 /// "66k" or "max (1.0M)" for status lines, in the footer's token format;
 /// "1M" or "default (400K)" for an external model.
 fn context_summary(state: &ChatModelState) -> String {
@@ -2468,6 +2532,33 @@ fn current_model(state: &ChatModelState) -> Option<&ChatModel> {
         .find(|model| model.id == state.display.model)
 }
 
+/// Ctrl+P's status after the daemon applied its switch, as the reference
+/// reports a cycled model: its name, else its ID, and the level when the
+/// model has levels and the level is not off.
+fn switched(state: &ChatModelState) -> String {
+    let model = current_model(state);
+    let name = model
+        .map(|model| model.name.as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&state.display.model);
+    let reasoning = model.is_some_and(|model| {
+        model
+            .thinking_levels
+            .iter()
+            .any(|level| *level != ReasoningLevel::Off)
+    });
+    let thinking = &state.display.thinking;
+    if reasoning && thinking != "off" {
+        format!(
+            "Switched to {} (thinking: {})",
+            safe_text(name),
+            safe_text(thinking)
+        )
+    } else {
+        format!("Switched to {}", safe_text(name))
+    }
+}
+
 /// The efforts of the chat's model when it is external; empty otherwise.
 fn current_efforts(state: &ChatModelState) -> Vec<String> {
     current_model(state)
@@ -2539,7 +2630,7 @@ fn model_item(model: &ChatModel, marked: bool, section: Section) -> Item {
         marked,
         // The search covers `provider/label` and the name (EP §6.1).
         search: format!("{}/{} {}", model.provider, label, model.name).to_lowercase(),
-        score: 0,
+        score: 0.0,
     }
 }
 
@@ -2619,22 +2710,18 @@ fn sectioned_items(
 /// shown: sections keep their order, so the best match need not come first.
 ///
 /// A model the chat can use wins over a curated model it would first have
-/// to download, unless only the curated row holds every word of `query` as
-/// written: `qwen4` stays on the served model, while `standard` or
+/// to download, unless only the curated row holds each of the search's
+/// `words` as written: `qwen4` stays on the served model, while `standard` or
 /// `qwen4-standard` finds the download.
-fn best_match(items: &[Item], query: &str) -> usize {
+fn best_match(items: &[Item], words: &[String]) -> usize {
     let best = |usable: bool| {
         items
             .iter()
             .enumerate()
             .filter(|(_, item)| item.catalog().is_none() == usable)
-            .min_by_key(|(_, item)| item.score)
+            .min_by(|(_, a), (_, b)| a.score.total_cmp(&b.score))
     };
-    let literal = |item: &Item| {
-        query
-            .split_whitespace()
-            .all(|word| item.search.contains(word))
-    };
+    let literal = |item: &Item| words.iter().all(|word| item.search.contains(word.as_str()));
     match (best(true), best(false)) {
         (Some((index, usable)), Some((other, catalog))) => {
             if literal(catalog) && !literal(usable) {
@@ -2670,6 +2757,31 @@ fn catalog_row(
     }
 }
 
+/// The search's words as the slash menu's fuzzy filter splits them, at
+/// whitespace and at `/`, in lowercase.
+fn search_words(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| is_js_whitespace(c) || c == '/')
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// How well `search` matches every word, lower being better, totalled as
+/// the slash menu's fuzzy filter totals it; `None` when a word does not
+/// match.
+fn search_score(words: &[String], search: &str) -> Option<f64> {
+    let mut total = 0.0;
+    for word in words {
+        let found = fuzzy_match(word, search);
+        if !found.matches {
+            return None;
+        }
+        total += found.score;
+    }
+    Some(total)
+}
+
 fn catalog_item(row: CatalogRow, section: Section) -> Item {
     // Short enough for an 80-column row: the highlighted row's detail line
     // says the rest.
@@ -2694,7 +2806,7 @@ fn catalog_item(row: CatalogRow, section: Section) -> Item {
         description,
         marked: false,
         section,
-        score: 0,
+        score: 0.0,
         value: Value::Catalog(Box::new(row)),
     }
 }

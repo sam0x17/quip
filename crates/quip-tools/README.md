@@ -342,7 +342,12 @@ reported. Directory entries are sorted, hidden directories are skipped except
 `.system`, and traversal has depth, entry, directory, path-byte, skill-count,
 and index-byte limits. A skill directory stops traversal below that directory.
 Limits and malformed metadata produce bounded diagnostics rather than an
-unbounded scan.
+unbounded scan. In the additional, Codex, Claude and plugin roots, a symlink
+whose target is gone, to a skill directory or in place of a `SKILL.md`, is
+reported as `broken link: <target> does not exist; remove the link or restore
+its target`, with the end of a chain of links and a relative target resolved
+from the link's folder. Other filesystem errors say what discovery could not
+do, such as `could not list this folder: permission denied`.
 
 Plugin discovery uses `plugins/installed_plugins.json` under the supplied Claude
 directory, with `settings.json` enable flags. Only `user` records qualify. An
@@ -354,7 +359,11 @@ other sources remain available. Loading rechecks the plugin registration.
 Discovery parses only bounded YAML frontmatter, including quoted and folded
 strings, BOM/CRLF, and nested informational metadata. The parser uses iterative
 events with depth/count limits. YAML aliases, anchors, custom tags, collection
-tags, and duplicate top-level keys are rejected explicitly. `allowed-tools` and
+tags, and duplicate top-level keys are rejected explicitly. Frontmatter the
+parser refuses is reported with the line of `SKILL.md` where the problem is
+and the reason in plain words, with the usual fix when there is one, such as
+`invalid YAML frontmatter at line 3: a value contains ': '; quote the value`.
+The reason never quotes the frontmatter. `allowed-tools` and
 other informational fields never grant tool permissions. A true
 `disable-model-invocation` hides the skill from `model_index` and rejects a model
 load; an explicit user invocation can still load it. `disabled_skills` removes

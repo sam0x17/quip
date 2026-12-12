@@ -1,0 +1,1395 @@
+{
+ "generator": "model-scope.mjs",
+ "source": {
+  "version": "1.8.0",
+  "file": "dist/core/model-resolver.js",
+  "sha256": "052b5b3dcfdcbb6c5de0c71e299b2494578ada2f45ddd2222891dcbebd2ac06d",
+  "minimatch": "11.0.9"
+ },
+ "node": "v26.14.0",
+ "models": [
+  {
+   "provider": "oMLX",
+   "id": "qwen4-abliterated",
+   "name": "Qwen4 35B A3B Uncensored (8-bit)",
+   "reasoning": true
+  },
+  {
+   "provider": "oMLX",
+   "id": "qwen4-standard",
+   "name": "Qwen4 35B A3B (8-bit)",
+   "reasoning": true
+  },
+  {
+   "provider": "llama.cpp",
+   "id": "qwen4-standard",
+   "name": "qwen4-standard",
+   "reasoning": true
+  },
+  {
+   "provider": "OpenAI-compatible",
+   "id": "primary",
+   "name": "primary",
+   "reasoning": true
+  },
+  {
+   "provider": "OpenAI-compatible",
+   "id": "alternate",
+   "name": "Alternate Endpoint Model",
+   "reasoning": false
+  },
+  {
+   "provider": "OpenAI-compatible",
+   "id": "zai/glm-5",
+   "name": "zai/glm-5",
+   "reasoning": true
+  },
+  {
+   "provider": "OpenAI-compatible",
+   "id": "bracketed-model[1m]",
+   "name": "bracketed-model[1m]",
+   "reasoning": true
+  },
+  {
+   "provider": "OpenAI-compatible",
+   "id": "model:with:colons",
+   "name": "model:with:colons",
+   "reasoning": true
+  },
+  {
+   "provider": "OpenAI-compatible",
+   "id": "deepseek-v4-pro:high",
+   "name": "deepseek-v4-pro:high",
+   "reasoning": true
+  },
+  {
+   "provider": "OpenAI-compatible",
+   "id": "Mixed_Case-Model",
+   "name": "Mixed_Case-Model",
+   "reasoning": true
+  },
+  {
+   "provider": "claude",
+   "id": "claude-opus-5-5",
+   "name": "Claude Opus 5.5",
+   "reasoning": true
+  },
+  {
+   "provider": "claude",
+   "id": "claude-sonnet-5-5",
+   "name": "Claude Sonnet 5.5",
+   "reasoning": true
+  },
+  {
+   "provider": "claude",
+   "id": "claude-sonnet-5-5-20261001",
+   "name": "Claude Sonnet 5.5 (2026-10-01)",
+   "reasoning": true
+  },
+  {
+   "provider": "claude",
+   "id": "claude-haiku-5-5-latest",
+   "name": "Claude Haiku 5.5",
+   "reasoning": true
+  },
+  {
+   "provider": "claude",
+   "id": "claude-haiku-5-5-20260901",
+   "name": "Claude Haiku 5.5 (2026-09-01)",
+   "reasoning": true
+  },
+  {
+   "provider": "codex",
+   "id": "gpt-6.2-sol",
+   "name": "GPT-6.2 Sol",
+   "reasoning": true
+  },
+  {
+   "provider": "codex",
+   "id": "gpt-6.2-sol-mini",
+   "name": "GPT-6.2 Sol Mini",
+   "reasoning": true
+  },
+  {
+   "provider": "codex",
+   "id": "gpt-6.2-sol-20261101",
+   "name": "gpt-6.2-sol-20261101",
+   "reasoning": true
+  },
+  {
+   "provider": "codex",
+   "id": "shared-id",
+   "name": "shared-id",
+   "reasoning": true
+  },
+  {
+   "provider": "claude",
+   "id": "shared-id",
+   "name": "shared-id",
+   "reasoning": true
+  },
+  {
+   "provider": "gateway",
+   "id": "model-x",
+   "name": "model-x",
+   "reasoning": true
+  },
+  {
+   "provider": "gateway/eu",
+   "id": "model-x",
+   "name": "model-x",
+   "reasoning": true
+  },
+  {
+   "provider": "gateway/eu",
+   "id": "model-y",
+   "name": "model-y",
+   "reasoning": true
+  },
+  {
+   "provider": "relay/eu",
+   "id": "model-z",
+   "name": "model-z",
+   "reasoning": true
+  },
+  {
+   "provider": "relay",
+   "id": "model-z",
+   "name": "model-z",
+   "reasoning": true
+  },
+  {
+   "provider": "OpenAI-compatible",
+   "id": "tagged{beta}",
+   "name": "tagged{beta}",
+   "reasoning": true
+  }
+ ],
+ "scopes": [
+  {
+   "patterns": [
+    "sonnet"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "sonnet:high",
+    "haiku:low"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": "high"
+    },
+    {
+     "model": "claude/claude-haiku-5-5-latest",
+     "thinking": "low"
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "sonnet:bogus"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    }
+   ],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "Invalid thinking level \"bogus\" in pattern \"sonnet:bogus\". Using default instead."
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "sonnet:bogus:high"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    }
+   ],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "Invalid thinking level \"bogus\" in pattern \"sonnet:bogus\". Using default instead."
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "shared-id"
+   ],
+   "scoped": [
+    {
+     "model": "codex/shared-id",
+     "thinking": null
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": null
+    }
+   ],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "Pattern \"shared-id\" matches several providers: claude, codex. Use provider/id to choose one."
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "shared-id:low"
+   ],
+   "scoped": [
+    {
+     "model": "codex/shared-id",
+     "thinking": "low"
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": "low"
+    }
+   ],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "Pattern \"shared-id:low\" matches several providers: claude, codex. Use provider/id to choose one."
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "qwen4-standard"
+   ],
+   "scoped": [
+    {
+     "model": "oMLX/qwen4-standard",
+     "thinking": null
+    },
+    {
+     "model": "llama.cpp/qwen4-standard",
+     "thinking": null
+    }
+   ],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "Pattern \"qwen4-standard\" matches several providers: llama.cpp, oMLX. Use provider/id to choose one."
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "omlx/qwen4-standard:medium"
+   ],
+   "scoped": [
+    {
+     "model": "oMLX/qwen4-standard",
+     "thinking": "medium"
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "model:with:colons:medium",
+    "deepseek-v4-pro:high"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/model:with:colons",
+     "thinking": "medium"
+    },
+    {
+     "model": "OpenAI-compatible/deepseek-v4-pro:high",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "alternate:high",
+    "primary:off"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/alternate",
+     "thinking": "high"
+    },
+    {
+     "model": "OpenAI-compatible/primary",
+     "thinking": "off"
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "nosuch",
+    "nosuch:high"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"nosuch\""
+    },
+    {
+     "type": "warning",
+     "message": "No models match pattern \"nosuch:high\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "Claude Opus"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-opus-5-5",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "sonnet",
+    "claude-sonnet-5-5:high",
+    "claude/*"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-opus-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-latest",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-20260901",
+     "thinking": null
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "claude/*"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-opus-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-latest",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-20260901",
+     "thinking": null
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "*sonnet*"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "*SONNET*:xhigh"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": "xhigh"
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": "xhigh"
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "claude-sonnet-5-?"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "gpt-6.2-sol-[m]ini"
+   ],
+   "scoped": [
+    {
+     "model": "codex/gpt-6.2-sol-mini",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "gpt-6.2-sol-[!m]*",
+    "gpt-6.2-sol-[^2]*"
+   ],
+   "scoped": [
+    {
+     "model": "codex/gpt-6.2-sol-20261101",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol-mini",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "{claude,codex}/*sonnet*",
+    "codex/{gpt,shared}*"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol-mini",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol-20261101",
+     "thinking": null
+    },
+    {
+     "model": "codex/shared-id",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "{,primary}*:low"
+   ],
+   "scoped": [
+    {
+     "model": "oMLX/qwen4-abliterated",
+     "thinking": "low"
+    },
+    {
+     "model": "oMLX/qwen4-standard",
+     "thinking": "low"
+    },
+    {
+     "model": "llama.cpp/qwen4-standard",
+     "thinking": "low"
+    },
+    {
+     "model": "OpenAI-compatible/primary",
+     "thinking": "low"
+    },
+    {
+     "model": "OpenAI-compatible/alternate",
+     "thinking": "low"
+    },
+    {
+     "model": "OpenAI-compatible/bracketed-model[1m]",
+     "thinking": "low"
+    },
+    {
+     "model": "OpenAI-compatible/model:with:colons",
+     "thinking": "low"
+    },
+    {
+     "model": "OpenAI-compatible/deepseek-v4-pro:high",
+     "thinking": "low"
+    },
+    {
+     "model": "OpenAI-compatible/Mixed_Case-Model",
+     "thinking": "low"
+    },
+    {
+     "model": "claude/claude-opus-5-5",
+     "thinking": "low"
+    },
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": "low"
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": "low"
+    },
+    {
+     "model": "claude/claude-haiku-5-5-latest",
+     "thinking": "low"
+    },
+    {
+     "model": "claude/claude-haiku-5-5-20260901",
+     "thinking": "low"
+    },
+    {
+     "model": "codex/gpt-6.2-sol",
+     "thinking": "low"
+    },
+    {
+     "model": "codex/gpt-6.2-sol-mini",
+     "thinking": "low"
+    },
+    {
+     "model": "codex/gpt-6.2-sol-20261101",
+     "thinking": "low"
+    },
+    {
+     "model": "codex/shared-id",
+     "thinking": "low"
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": "low"
+    },
+    {
+     "model": "gateway/model-x",
+     "thinking": "low"
+    },
+    {
+     "model": "gateway/eu/model-x",
+     "thinking": "low"
+    },
+    {
+     "model": "gateway/eu/model-y",
+     "thinking": "low"
+    },
+    {
+     "model": "relay/eu/model-z",
+     "thinking": "low"
+    },
+    {
+     "model": "relay/model-z",
+     "thinking": "low"
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": "low"
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "MIXED_case*",
+    "gateway/EU/*"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/Mixed_Case-Model",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-y",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "*:high"
+   ],
+   "scoped": [
+    {
+     "model": "oMLX/qwen4-abliterated",
+     "thinking": "high"
+    },
+    {
+     "model": "oMLX/qwen4-standard",
+     "thinking": "high"
+    },
+    {
+     "model": "llama.cpp/qwen4-standard",
+     "thinking": "high"
+    },
+    {
+     "model": "OpenAI-compatible/primary",
+     "thinking": "high"
+    },
+    {
+     "model": "OpenAI-compatible/alternate",
+     "thinking": "high"
+    },
+    {
+     "model": "OpenAI-compatible/bracketed-model[1m]",
+     "thinking": "high"
+    },
+    {
+     "model": "OpenAI-compatible/model:with:colons",
+     "thinking": "high"
+    },
+    {
+     "model": "OpenAI-compatible/deepseek-v4-pro:high",
+     "thinking": "high"
+    },
+    {
+     "model": "OpenAI-compatible/Mixed_Case-Model",
+     "thinking": "high"
+    },
+    {
+     "model": "claude/claude-opus-5-5",
+     "thinking": "high"
+    },
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": "high"
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": "high"
+    },
+    {
+     "model": "claude/claude-haiku-5-5-latest",
+     "thinking": "high"
+    },
+    {
+     "model": "claude/claude-haiku-5-5-20260901",
+     "thinking": "high"
+    },
+    {
+     "model": "codex/gpt-6.2-sol",
+     "thinking": "high"
+    },
+    {
+     "model": "codex/gpt-6.2-sol-mini",
+     "thinking": "high"
+    },
+    {
+     "model": "codex/gpt-6.2-sol-20261101",
+     "thinking": "high"
+    },
+    {
+     "model": "codex/shared-id",
+     "thinking": "high"
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": "high"
+    },
+    {
+     "model": "gateway/model-x",
+     "thinking": "high"
+    },
+    {
+     "model": "gateway/eu/model-x",
+     "thinking": "high"
+    },
+    {
+     "model": "gateway/eu/model-y",
+     "thinking": "high"
+    },
+    {
+     "model": "relay/eu/model-z",
+     "thinking": "high"
+    },
+    {
+     "model": "relay/model-z",
+     "thinking": "high"
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": "high"
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "*"
+   ],
+   "scoped": [
+    {
+     "model": "oMLX/qwen4-abliterated",
+     "thinking": null
+    },
+    {
+     "model": "oMLX/qwen4-standard",
+     "thinking": null
+    },
+    {
+     "model": "llama.cpp/qwen4-standard",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/primary",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/alternate",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/bracketed-model[1m]",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/model:with:colons",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/deepseek-v4-pro:high",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/Mixed_Case-Model",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-opus-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-latest",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-20260901",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol-mini",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol-20261101",
+     "thinking": null
+    },
+    {
+     "model": "codex/shared-id",
+     "thinking": null
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": null
+    },
+    {
+     "model": "gateway/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-y",
+     "thinking": null
+    },
+    {
+     "model": "relay/eu/model-z",
+     "thinking": null
+    },
+    {
+     "model": "relay/model-z",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "?"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"?\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "gateway/*"
+   ],
+   "scoped": [
+    {
+     "model": "gateway/model-x",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "gateway/*/*"
+   ],
+   "scoped": [
+    {
+     "model": "gateway/eu/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-y",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "gateway/**"
+   ],
+   "scoped": [
+    {
+     "model": "gateway/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-y",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "relay/*",
+    "relay/eu/*:max"
+   ],
+   "scoped": [
+    {
+     "model": "relay/model-z",
+     "thinking": null
+    },
+    {
+     "model": "relay/eu/model-z",
+     "thinking": "max"
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "zai/*",
+    "*/glm-5"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/zai/glm-5",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "claude-*-5-5-20*"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-20260901",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "*sonnet*:bogus"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"*sonnet*:bogus\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "bracketed-model[1m]",
+    "bracketed-model[1m]:high"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/bracketed-model[1m]",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "shared-id*"
+   ],
+   "scoped": [
+    {
+     "model": "codex/shared-id",
+     "thinking": null
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "bracketed-model[1m*",
+    "[a",
+    "[z-a]*"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/bracketed-model[1m]",
+     "thinking": null
+    }
+   ],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"[a\""
+    },
+    {
+     "type": "warning",
+     "message": "No models match pattern \"[z-a]*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "!*sonnet*"
+   ],
+   "scoped": [
+    {
+     "model": "oMLX/qwen4-abliterated",
+     "thinking": null
+    },
+    {
+     "model": "oMLX/qwen4-standard",
+     "thinking": null
+    },
+    {
+     "model": "llama.cpp/qwen4-standard",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/primary",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/alternate",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/zai/glm-5",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/bracketed-model[1m]",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/model:with:colons",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/deepseek-v4-pro:high",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/Mixed_Case-Model",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-opus-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-latest",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-20260901",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol-mini",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol-20261101",
+     "thinking": null
+    },
+    {
+     "model": "codex/shared-id",
+     "thinking": null
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": null
+    },
+    {
+     "model": "gateway/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-y",
+     "thinking": null
+    },
+    {
+     "model": "relay/eu/model-z",
+     "thinking": null
+    },
+    {
+     "model": "relay/model-z",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "!claude/*"
+   ],
+   "scoped": [
+    {
+     "model": "oMLX/qwen4-abliterated",
+     "thinking": null
+    },
+    {
+     "model": "oMLX/qwen4-standard",
+     "thinking": null
+    },
+    {
+     "model": "llama.cpp/qwen4-standard",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/primary",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/alternate",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/zai/glm-5",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/bracketed-model[1m]",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/model:with:colons",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/deepseek-v4-pro:high",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/Mixed_Case-Model",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-opus-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-latest",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-haiku-5-5-20260901",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol-mini",
+     "thinking": null
+    },
+    {
+     "model": "codex/gpt-6.2-sol-20261101",
+     "thinking": null
+    },
+    {
+     "model": "codex/shared-id",
+     "thinking": null
+    },
+    {
+     "model": "claude/shared-id",
+     "thinking": null
+    },
+    {
+     "model": "gateway/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-x",
+     "thinking": null
+    },
+    {
+     "model": "gateway/eu/model-y",
+     "thinking": null
+    },
+    {
+     "model": "relay/eu/model-z",
+     "thinking": null
+    },
+    {
+     "model": "relay/model-z",
+     "thinking": null
+    },
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "#claude*"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"#claude*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "{}*"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"{}*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "*{}*"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"*{}*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "{claude}/*"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"{claude}/*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "tagged{beta}*",
+    "*{beta}"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "tagged{beta*",
+    "*beta}"
+   ],
+   "scoped": [
+    {
+     "model": "OpenAI-compatible/tagged{beta}",
+     "thinking": null
+    }
+   ],
+   "diagnostics": []
+  },
+  {
+   "patterns": [
+    "{claude,{}}/*sonnet*",
+    "{relay{,/eu}}/*"
+   ],
+   "scoped": [
+    {
+     "model": "claude/claude-sonnet-5-5",
+     "thinking": null
+    },
+    {
+     "model": "claude/claude-sonnet-5-5-20261001",
+     "thinking": null
+    }
+   ],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"{relay{,/eu}}/*\""
+    }
+   ]
+  },
+  {
+   "patterns": [
+    "[{}]*",
+    "{gateway,relay}[/]*"
+   ],
+   "scoped": [],
+   "diagnostics": [
+    {
+     "type": "warning",
+     "message": "No models match pattern \"[{}]*\""
+    },
+    {
+     "type": "warning",
+     "message": "No models match pattern \"{gateway,relay}[/]*\""
+    }
+   ]
+  }
+ ]
+}

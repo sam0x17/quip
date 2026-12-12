@@ -70,6 +70,7 @@ impl Fixture {
             cwd: self.root.to_str().unwrap().into(),
             name: "baseline fixture".into(),
             environment: None,
+            tools: None,
         })
     }
 
@@ -631,6 +632,7 @@ fn create_chat(store: &mut Store, cwd: &Path, parent: Option<SessionId>) -> Sess
                 cwd: cwd.to_str().unwrap().into(),
                 name: "folder decision fixture".into(),
                 environment: None,
+                tools: None,
             }),
             1000,
         )

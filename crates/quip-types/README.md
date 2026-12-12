@@ -130,7 +130,10 @@ every request from a protocol 9 or later client. Protocol 10 added
 transports, which the daemon counts as shown once it has written an answer
 that hands a client the preview; `ClientAction::GetTurnPhase`, a run's phase
 for a client that shows no preview, which leaves the notices due; and
-`ProviderStatus::transport`.
+`ProviderStatus::transport`. Protocol 11 added saved tool selections
+(`SetChatTools`, `CreateSession.tools` and `GetChatTools`),
+`ResolveSession`, the `Environment` pause cause and `BeginTurn.supersede`, so
+a daemon from before them answers with a version mismatch.
 
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
 lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,
@@ -170,7 +173,12 @@ its ancestors. Each ancestor's selection is a ceiling for its descendants, and
 settings exclusions apply to every chat. A child always keeps the agent tools
 that reach its parent, and `load_skill` follows `read` and `bash`. Names match
 as follows: an entry is an exact name, or a pattern in which `*` matches any run
-of characters.
+of characters. `ClientAction::GetChatTools` answers with a `ChatToolsState`:
+the chat's own `ToolFlagRecord`, whose revision `SetChatTools` expects, and the
+saved flags of each ancestor, the parent first and `None` for one without a
+selection. `ClientAction::ResolveSession` names a persistent chat by its ID or
+the start of it, as a command line does, and answers with
+`ServerResult::SessionMatch`, `None` when no chat matches.
 
 `Session::binding` records the revision, time and source of a chat's
 environment snapshot. After "Continue in", it also holds a `cwd_override`

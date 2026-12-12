@@ -90,6 +90,8 @@ pub mod providers {
 }
 #[cfg(feature = "server")]
 pub mod service;
+#[cfg(feature = "client")]
+pub mod session_reference;
 #[cfg(feature = "server")]
 pub mod settings;
 #[cfg(feature = "server")]

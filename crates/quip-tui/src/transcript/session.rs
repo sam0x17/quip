@@ -1,7 +1,7 @@
 //! The /session report, and Quip's `/env` report drawn the same way. Their
 //! snapshots stay in this client's transcript.
 
-use super::{Line, Modifier, Rows, Span, Style, Transcript, safe_text};
+use super::{Modifier, Rows, Span, Style, Transcript, safe_text};
 use crate::network::SnapshotState;
 use quip_types::{
     ChatModelState, EnvironmentProblem, EnvironmentSource, Session, SessionId, SessionStats,
@@ -100,14 +100,14 @@ impl StatsReport {
         let heading = |rows: &mut Rows, name| heading(rows, width, name);
         let field = |rows: &mut Rows, label, value: &str| field(rows, width, label, value, false);
         heading(rows, "Session Info");
-        rows.push(Line::raw(""));
+        rows.spacer();
         if !self.name.is_empty() {
             field(rows, "Name: ", &self.name);
         }
         field(rows, "File: ", &self.file);
         field(rows, "ID: ", &self.id.to_string());
         field(rows, "Directory: ", &self.cwd);
-        rows.push(Line::raw(""));
+        rows.spacer();
         heading(rows, "Messages");
         field(rows, "Total: ", &self.stats.total_messages.to_string());
         field(rows, "User: ", &self.stats.user_messages.to_string());
@@ -124,7 +124,7 @@ impl StatsReport {
                 self.stats.tool_calls, self.stats.tool_results
             ),
         );
-        rows.push(Line::raw(""));
+        rows.spacer();
         heading(rows, "Tokens");
         let usage = &self.stats.usage;
         field(rows, "Input: ", &number(usage.input));
@@ -150,17 +150,17 @@ impl StatsReport {
             "Total: ",
             &number(usage.input.saturating_add(usage.output)),
         );
-        rows.push(Line::raw(""));
+        rows.spacer();
         heading(rows, "Cache Warming");
         field(rows, "Mode: ", "off");
         field(rows, "Status: ", "Inactive (cache warming unavailable)");
         if self.stats.cost_usd > 0.0 {
-            rows.push(Line::raw(""));
+            rows.spacer();
             heading(rows, "Cost");
             field(rows, "Total: ", &format!("${:.3}", self.stats.cost_usd));
         }
         if let Some(context) = &self.context {
-            rows.push(Line::raw(""));
+            rows.spacer();
             heading(rows, "Context");
             let chat = match context.requested {
                 None => format!(
@@ -217,7 +217,7 @@ impl Transcript {
 impl EnvironmentInfo {
     fn render(&self, rows: &mut Rows, width: u16) {
         heading(rows, width, "Environment");
-        rows.push(Line::raw(""));
+        rows.spacer();
         match self {
             Self::Ephemeral => field(rows, width, "", EPHEMERAL, true),
             Self::Persistent(lines) => {

@@ -104,6 +104,7 @@ fn create_goal(store: &mut Store, blobs: &BlobStore, cwd: &std::path::Path) -> (
                 cwd: cwd.to_str().unwrap().into(),
                 name: "Engine test".into(),
                 environment: None,
+                tools: None,
             }),
             1,
         )
@@ -562,6 +563,7 @@ async fn recovery_releases_the_engine_wait_of_a_goal_it_paused() {
                     cwd,
                     name: "Goal recovery test".into(),
                     environment: None,
+                    tools: None,
                 }),
                 crate::now_ms(),
             )
