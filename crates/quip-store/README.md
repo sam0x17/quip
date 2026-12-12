@@ -91,7 +91,8 @@ or files owned by another user are rejected. Existing parent directories remain
 the runtime's responsibility.
 
 Queries accept at most `MAX_QUERY_ITEMS` items. Serialized records are limited to
-1 MiB and returned pages to approximately 2 MiB of serialized payload. A byte
+1 MiB and returned pages to approximately 2 MiB of serialized payload
+(`MAX_PAGE_BYTES`, which `quip-types` defines for clients as well). A byte
 limit can shorten a page. Continue branch history from the last returned node
 (newest first, exclusive cursor), and events or mail from the last returned
 sequence. `list_sessions` currently returns a bounded recent window without a

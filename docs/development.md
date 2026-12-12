@@ -11425,7 +11425,8 @@ worker asks for the nodes after that page's newest one
 (`ClientAction::ReadBranchAfter`, protocol 12) instead of reading the whole
 page again (`ReadBranch`). The daemon walks back from the branch's head and
 stops before that node (`read_history_page`'s `stop_before`), within the
-bounds of a `ReadBranch` page: 100 nodes and 2 MiB of record JSON, the
+bounds of a `ReadBranch` page: 100 nodes and 2 MiB of record JSON
+(`quip_types::MAX_PAGE_BYTES`, which the journal and the worker share), the
 first node always included. The worker adds the reply to its page and
 drops the oldest nodes while the page holds more than 100 or its records
 more than 2 MiB, so the page it sends (`Update::History`) is the one a full

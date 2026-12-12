@@ -16,15 +16,12 @@
 use super::Worker;
 use crate::TuiError;
 use quip_runtime::RuntimeError;
-use quip_types::{BranchId, ClientAction, ConversationNode, ErrorCode, NodeId, ServerResult};
+use quip_types::{
+    BranchId, ClientAction, ConversationNode, ErrorCode, MAX_PAGE_BYTES, NodeId, ServerResult,
+};
 
 /// Nodes in one page, the limit of every read of a branch's history.
 pub(super) const PAGE: u32 = 100;
-
-/// The bytes of node records the daemon puts in one page, its journal's
-/// `MAX_PAGE_BYTES`: it stops at the first older node that would pass them,
-/// and always sends the newest.
-const PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// The page the client shows, if it shows the newest page of a branch.
 #[derive(Default)]
@@ -127,7 +124,8 @@ impl Window {
             let old = shown.sizes();
             let count = old.len() + newer.len();
             let mut bytes = old.iter().chain(&sizes).sum::<usize>();
-            while dropped < old.len() && (count - dropped > PAGE as usize || bytes > PAGE_BYTES) {
+            while dropped < old.len() && (count - dropped > PAGE as usize || bytes > MAX_PAGE_BYTES)
+            {
                 bytes -= old[dropped];
                 dropped += 1;
             }

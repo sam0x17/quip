@@ -11,6 +11,13 @@ pub use resources::*;
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_QUERY_ITEMS: u32 = 1000;
+/// The bytes of records one page of a query returns, the newest record always
+/// included. Queries may return fewer rows than the requested item count.
+/// Continue from the last returned cursor; no row is skipped when a byte
+/// boundary is reached. A client that keeps a branch's newest page in step
+/// with the daemon's, as the terminal does with `ReadBranchAfter`, bounds it
+/// with the same value.
+pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BLOB_CHUNK_BYTES: u32 = 64 * 1024;
 pub const MAX_STORED_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Per-image upload bound leaves room for base64 and the IPC envelope.

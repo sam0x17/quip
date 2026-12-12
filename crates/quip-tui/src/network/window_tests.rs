@@ -250,7 +250,7 @@ async fn the_page_keeps_the_newest_nodes_within_the_daemons_bounds() {
             .chain(&big)
             .map(|node| serde_json::to_vec(node).unwrap().len())
             .sum();
-        assert!(bytes <= 2 * 1024 * 1024, "{bytes}");
+        assert!(bytes <= quip_types::MAX_PAGE_BYTES, "{bytes}");
         assert_eq!(window, &[ids(&full[5..]), ids(&three), ids(&big)].concat());
         // A third does not fit with them: only the last two large ones stay.
         worker.refresh().await.unwrap();
