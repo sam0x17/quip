@@ -6597,6 +6597,12 @@ directory. An ignore file that cannot be read adds no rules and no warning. An
 ignore file over 64 KiB, or one past 4,096 patterns in a root, leaves its
 directory out with a warning. The additional, Codex, Claude and plugin roots
 find only `SKILL.md` files and also skip `target`, `venv` and `__pycache__`.
+They report a symbolic link whose target is gone, to a skill directory or in
+place of a `SKILL.md`, as `broken link: <target> does not exist; remove the
+link or restore its target`, following a chain of links to the path that is
+missing and resolving a relative target from the link's folder, and a
+directory or file they cannot read with what they could not do, such as
+`could not list this folder: permission denied`.
 Project roots may use at most a quarter of each discovery limit, 128 skills,
 4,096 directory entries, 256 directories and 2 MiB of paths, so a large
 repository cannot crowd out the global roots, also when a trusted folder's
@@ -7121,7 +7127,10 @@ skills have differing copies; first copies used` or `1 problem loading
 prompts`, and the chat folder's project trust adds one after them, as
 [Project trust](#project-trust) describes. The last row ends with the key that lists the details, `·
 ctrl+o for details`, or `· ctrl+o to list` when only the count row shows.
-Like the header's hints, it names Ctrl+O, which key handling binds itself. A
+Like the header's hints, it names Ctrl+O, which key handling binds itself. In
+fullscreen, which captures the mouse, it ends with `· ctrl+o or click for
+details` or `· ctrl+o or click to list` instead, and starts a row of its own
+when it does not fit after the counts. A
 count of
 problems is drawn in the warning color, or in the error color when one of
 them is an error, and names with later copies are dimmed. Since the daemon
@@ -7138,7 +7147,14 @@ header and logo off the screen.
 
 Ctrl+O, which expands the header, lists the sections in full; in fullscreen,
 before the chat has a message, the view then starts at the header rather
-than at the end of the listing. The header and listing start collapsed even
+than at the end of the listing. In fullscreen a left click on any row of the
+collapsed listing does the same as Ctrl+O, expanding the tool output too, and
+a click on a row of the expanded listing collapses both again. A click is a
+press and release on one cell, so a drag across the rows still selects their
+text. A blank row and the header above the listing do nothing, and once the
+transcript has scrolled the listing off the screen, a click where it was
+reaches the transcript instead. Regular mode leaves the mouse to the
+terminal, so there only Ctrl+O expands the listing. The header and listing start collapsed even
 when `expand_tool_output` is on, and the first Ctrl+O then expands them and
 leaves the tool output expanded. `[Context]` names the instruction files in
 the order they are read, one path per line, with `~` for the home directory.
@@ -7152,9 +7168,15 @@ directory or an extension whose command is an interpreter, is followed by its
 name, such as `/usr/bin/python3 (lint)`. A `prompt_paths` template is a `user`
 template even inside the project's prompt directories.
 
-`[Skill warnings]` lists skills that could not be read, and `[Prompt
-conflicts]` templates that could not be read or whose name an earlier
-template took, with the copy that loaded marked `✓` and each skipped copy
+`[Skill warnings]` lists skills that could not be read, each under its path
+with the reason. A skill whose frontmatter is not valid YAML names the line of
+its `SKILL.md` where the problem is and the reason in plain words, with the
+usual fix when there is one, such as `invalid YAML frontmatter at line 3: a
+value contains ': '; quote the value` or `text follows a closing quote; quote
+the whole value with the other kind of quote`. The text on that line is never
+shown, since frontmatter can hold secrets, and the skill does not load.
+`[Prompt conflicts]` lists templates that could not be read or whose name an
+earlier template took, with the copy that loaded marked `✓` and each skipped copy
 `✗`. A copy of the one that loaded is not listed. Unreadable context files
 appear under `[Resource diagnostics]`, and so does an invalid
 `settings.toml`, which the collapsed row counts as a problem loading context

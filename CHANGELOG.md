@@ -349,6 +349,25 @@ journal format or the library APIs.
   count of what loaded stays hidden and the diagnostic rows still show. The
   status line's note of further extension problems names the key that shows
   them.
+- In fullscreen, a click on any row of the collapsed startup listing expands
+  it as Ctrl+O does, and a click on the expanded listing collapses it again. A
+  drag across the rows still selects their text. The last collapsed row there
+  ends with `· ctrl+o or click for details`; regular mode, which leaves the
+  mouse to the terminal, keeps `· ctrl+o for details`.
+- `[Skill warnings]` says plainly why a skill did not load. A link in a skill
+  root whose target is gone shows `broken link: <target> does not exist;
+  remove the link or restore its target`, in place of `skill filesystem
+  operation failed (entity not found)`, and other filesystem errors say what
+  could not be done, such as `could not list this folder: permission denied`.
+  Frontmatter that is not valid YAML names the line of `SKILL.md` and the
+  reason, with the usual fix, such as `invalid YAML frontmatter at line 3: a
+  value contains ': '; quote the value`, in place of `invalid skill YAML
+  frontmatter`, and never shows the text on that line. Such a skill still does
+  not load.
+- `quip-tools`: frontmatter the YAML parser refuses is
+  `SkillError::Frontmatter { line, reason }`, where it was
+  `SkillError::Invalid`, and `SkillError::Io` reads `could not read the skill
+  files: <reason>`.
 - A skill or prompt template found again under a later root is no longer
   reported as a name collision when it is a copy of the one that loaded, such
   as a skill kept in both `~/.codex/skills` and `~/.claude/skills`: a template
