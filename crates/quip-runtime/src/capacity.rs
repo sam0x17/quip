@@ -31,9 +31,9 @@ pub use fingerprint::{
     HOST_FINGERPRINT_SCHEMA, HostFact, fingerprint, host_facts, host_fingerprint,
 };
 pub use records::{
-    AppliedCapacity, CANDIDATE_LIFETIME_MS, CAPACITY_HISTORY_ENTRIES,
-    CAPACITY_RECORD_SCHEMA_VERSION, CalibrationPoint, CapacityCandidate, CapacityEvent,
-    CapacityEventKind, CapacityHistory, CapacityLimits, CapacityProbeReport,
+    APPLIED_CAPACITY_SCHEMA_VERSION, AppliedCapacity, AppliedModel, CANDIDATE_LIFETIME_MS,
+    CAPACITY_HISTORY_ENTRIES, CAPACITY_RECORD_SCHEMA_VERSION, CalibrationPoint, CapacityCandidate,
+    CapacityEvent, CapacityEventKind, CapacityHistory, CapacityLimits, CapacityProbeReport,
     MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
     MAX_CAPACITY_REPORT_BYTES, MAX_PROBE_RUN_BYTES, MemoryModel, OverheadPoint,
     PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementSignal, PlacementVerdict, PredictedLoad,

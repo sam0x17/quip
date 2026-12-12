@@ -3077,6 +3077,7 @@ fn crash_recovery_of_an_applying_run_keeps_a_launched_candidate_or_restores() {
         instances: 1,
         automatic: true,
         reason: "measured".into(),
+        models: Vec::new(),
     };
 
     // Production launched with the candidate after the run's last record.

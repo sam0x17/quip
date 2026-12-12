@@ -1411,6 +1411,7 @@ fn measured_health(measured: Option<u64>) -> Arc<HealthMonitor> {
             instances: 1,
             automatic: false,
             reason: "fixture".into(),
+            models: Vec::new(),
         },
         measured,
     );
