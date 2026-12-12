@@ -53,12 +53,14 @@ impl SectionUnavailable {
 }
 
 /// What a blob store's `error` says about a section's blob: `missing`,
-/// `corrupt` or `unreadable`.
+/// `corrupt`, `unusable` with the store's reason, such as a file that is
+/// not private, or `unreadable` with the error.
 fn store_reason(error: &StoreError) -> Cow<'static, str> {
     match error {
         StoreError::NotFound { .. } => "missing".into(),
         StoreError::Corrupt(_) => "corrupt".into(),
-        _ => "unreadable".into(),
+        StoreError::Invalid(detail) => format!("unusable: {detail}").into(),
+        error => format!("unreadable: {error}").into(),
     }
 }
 
@@ -645,6 +647,78 @@ mod tests {
     }
 
     #[test]
+    fn each_unreadable_blob_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, directory, blobs) = disk_blobs();
+        let text = large("Keep this rule. ");
+        let mut state = stored(&blobs, CUSTOM_PROMPT_SECTION, &text);
+        let blob = state.sections[0].1.blob().unwrap().clone();
+        let file = directory.join(&blob.sha256);
+        let message = |reason: &str| {
+            format!(
+                "system section {CUSTOM_PROMPT_SECTION} is unavailable (blob {} {reason})",
+                blob.sha256
+            )
+        };
+        let resolved = |state: &mut SystemState| {
+            let result = state
+                .resolve(&blobs, None)
+                .map_err(|error| error.to_string());
+            assert_eq!(
+                state
+                    .render_prompt(&blobs)
+                    .map_err(|error| error.to_string()),
+                result.clone().map(|()| format!("base\n\n{text}"))
+            );
+            result
+        };
+
+        // One byte changed in place keeps the file's length and mode.
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[100] ^= 1;
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(resolved(&mut state), Err(message("corrupt")));
+
+        // A copy restored without its mode is not private.
+        std::fs::write(&file, text.as_bytes()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            resolved(&mut state),
+            Err(message(
+                "unusable: blob storage requires private files and directories owned by the current user"
+            ))
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(resolved(&mut state), Ok(()));
+
+        // References the store refuses to give text for.
+        let not_text = blobs
+            .put(&[0xff_u8; 70_000][..], SECTION_MEDIA_TYPE, 1 << 20)
+            .unwrap();
+        let other_type = blobs.put(text.as_bytes(), "text/plain", 1 << 20).unwrap();
+        let too_large = BlobRef {
+            byte_length: MAX_SECTION_BLOB_BYTES as u64 + 1,
+            ..blob.clone()
+        };
+        for (reference, reason) in [
+            (not_text, "is not UTF-8 text"),
+            (other_type, "is not a system section"),
+            (too_large, "is too large"),
+        ] {
+            let sha256 = reference.sha256.clone();
+            let mut state = SystemState::new(
+                "base",
+                vec![("rules".into(), SectionText::Blob { blob: reference })],
+                Vec::new(),
+            );
+            assert_eq!(
+                state.resolve(&blobs, None).unwrap_err().to_string(),
+                format!("system section rules is unavailable (blob {sha256} {reason})")
+            );
+        }
+    }
+
+    #[test]
     fn storing_a_section_writes_a_lost_blob_again_and_never_overwrites_a_bad_one() {
         use std::os::unix::fs::PermissionsExt;
         let (_root, directory, blobs) = disk_blobs();
@@ -679,6 +753,17 @@ mod tests {
         std::fs::write(&file, &bytes).unwrap();
         assert_eq!(store().unwrap_err().to_string(), unavailable("corrupt"));
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        std::fs::write(&file, text.as_bytes()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            store().unwrap_err().to_string(),
+            unavailable(
+                "unusable: blob storage requires private files and directories owned by the current user"
+            )
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(store().is_ok());
 
         // A blob that cannot be written names the section too. A process
         // that may write anywhere cannot see this.

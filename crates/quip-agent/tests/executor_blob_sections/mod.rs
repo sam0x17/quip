@@ -408,6 +408,36 @@ async fn a_corrupt_prompt_blob_blocks_each_chat_that_sends_it_until_it_is_remove
 }
 
 #[tokio::test]
+async fn a_restored_prompt_blob_that_is_not_private_blocks_with_the_reason() {
+    let server = FakeServer::start(vec![answer("Ready."), answer("Ready again.")]).await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    fixture.executor.custom_system_prompt = long_prompt();
+    assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    let sha256 = custom_sections(&fixture.history())[0]
+        .and_then(SectionText::blob)
+        .unwrap()
+        .sha256
+        .clone();
+    let file = fixture.root.path().join("blobs").join(&sha256);
+    // As a copy restored with `cp` from a backup would be.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    skill_execution::begin_followup(&mut fixture, "Continue.");
+    assert_eq!(
+        execute(&fixture).await,
+        TurnOutcome::Blocked {
+            reason: format!(
+                "system section custom_prompt is unavailable (blob {sha256} unusable: blob storage requires private files and directories owned by the current user)"
+            ),
+        }
+    );
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    resume(&mut fixture);
+    assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(server.finish().await.len(), 2);
+}
+
+#[tokio::test]
 async fn an_ephemeral_chat_keeps_a_long_prompt_in_memory() {
     let server = FakeServer::start(vec![answer("Ready.")]).await;
     // A temporary chat's journal and blobs are both in memory.
