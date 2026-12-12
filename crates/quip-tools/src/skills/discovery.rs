@@ -15,14 +15,29 @@ const PROJECT_LIMIT: &str = "project skill limit reached; later project skills w
 /// Directories, from the working directory up, whose `.agents/skills` can be
 /// project roots.
 const MAX_PROJECT_ANCESTORS: usize = 128;
+/// How many skill files' worth of bytes, at [`DiscoveryLimits::max_skill_bytes`],
+/// one discovery may read to compare a skill with a later copy of the same
+/// name: 16 MiB at the default limit. Past it, a copy counts as different and
+/// is reported.
+const COMPARED_SKILL_FILES: u64 = 8;
+/// The deepest a skill directory's files are listed to compare it with a
+/// copy's. A deeper directory counts as different.
+const MAX_COMPARED_DEPTH: usize = 16;
 
 /// Extra paths take precedence, then the user roots, then Codex, Claude,
 /// installed Claude plugins, then the chat's project roots, so a project
 /// cannot shadow a user's skill, and last the skills shipped with Quip. With
 /// [`SkillPaths::project_first`], for a folder a trust decision trusts, the
 /// project roots come first instead, and the rest keep their order.
-/// Duplicate names and aliases keep their first entry. Results are
-/// deterministic for a stable directory tree and settings snapshot.
+/// Duplicate names and aliases keep their first entry. A later file with the
+/// same name is reported as a collision unless it is a copy of the skill that
+/// loaded: the same bytes, from the same plugin, and for a `SKILL.md` a
+/// directory with the same files, by name and size. Unless the project roots
+/// come first, a project skill that a skill from outside them keeps out is
+/// reported even when it is a copy, since trusting the folder would let it
+/// replace that skill; one that another project root's copy keeps out is
+/// passed over, since trust never changes which of those two loads. Results
+/// are deterministic for a stable directory tree and settings snapshot.
 pub fn discover(
     paths: &SkillPaths,
     settings: &SkillSettings,
@@ -372,6 +387,12 @@ struct Walker<'a> {
     entries: usize,
     path_bytes: usize,
     index_bytes: usize,
+    /// Bytes read to compare copies of a name, up to
+    /// [`COMPARED_SKILL_FILES`] skill files.
+    compared: u64,
+    /// Directory entries listed to compare copies of a name, up to
+    /// [`DiscoveryLimits::max_entries`].
+    compared_entries: usize,
     exhausted: bool,
     /// Set while project roots are walked.
     project: Option<ProjectUse>,
@@ -397,6 +418,8 @@ impl<'a> Walker<'a> {
             entries: 0,
             path_bytes: 0,
             index_bytes: 2, // JSON array brackets, even for an empty catalog.
+            compared: 0,
+            compared_entries: 0,
             exhausted: false,
             project: None,
             reserved: Reserved::default(),
@@ -430,6 +453,77 @@ impl Walker<'_> {
             None => self.exhausted = true,
         }
         self.warn(path, message);
+    }
+
+    /// Whether the skill file at `path`, found in `source` under
+    /// `plugin_root`, is a copy of the loaded skill named `name`: from the
+    /// same plugin, if any, with the same bytes, and for a `SKILL.md`, whose
+    /// directory the skill's references resolve against, in a directory
+    /// whose entries match the loaded one's by name, kind and size, hidden
+    /// entries aside. The same file reached by another path never gets here,
+    /// since each file is read once. Only a copy of the same length is read,
+    /// within [`COMPARED_SKILL_FILES`] skill files and
+    /// [`DiscoveryLimits::max_entries`] listed entries for the whole
+    /// discovery; a copy past them, or one that cannot be read, counts as
+    /// different. In a folder no trust decision trusts, whose project roots
+    /// come after the others, a project skill that a skill from outside the
+    /// project roots keeps out counts as different, identical or not, so the
+    /// listing names each skill that trusting the folder would let the
+    /// project replace; a project skill that another project skill keeps
+    /// out is compared, since trust never changes which of the two loads.
+    /// Either way the skill that loaded is the first one found.
+    fn same_as_loaded(
+        &mut self,
+        name: &str,
+        path: &Path,
+        source: &SkillSource,
+        plugin_root: Option<&Path>,
+    ) -> bool {
+        let Some(loaded) = self.catalog.skills.iter().find(|skill| skill.name == name) else {
+            return false;
+        };
+        let project = |source: &SkillSource| matches!(source, SkillSource::Project { .. });
+        if !self.catalog.paths.project_first && project(source) && !project(&loaded.source) {
+            return false;
+        }
+        if loaded.plugin_root.as_deref() != plugin_root {
+            return false;
+        }
+        let loaded = loaded.path.clone();
+        let length = match (fs::metadata(&loaded), fs::metadata(path)) {
+            (Ok(loaded), Ok(copy)) if loaded.len() == copy.len() => loaded.len(),
+            _ => return false,
+        };
+        let budget = (self.limits.max_skill_bytes as u64).saturating_mul(COMPARED_SKILL_FILES);
+        let cost = length.saturating_mul(2);
+        if length > self.limits.max_skill_bytes as u64
+            || cost > budget.saturating_sub(self.compared)
+        {
+            return false;
+        }
+        self.compared += cost;
+        if !files::same_bytes(&loaded, path, self.limits.max_skill_bytes) {
+            return false;
+        }
+        // A Markdown file other than `SKILL.md` is a skill of its own, and
+        // one of each kind are not copies.
+        let skill_file = |path: &Path| path.file_name().is_some_and(|name| name == "SKILL.md");
+        match (skill_file(&loaded), skill_file(path)) {
+            (false, false) => return true,
+            (true, true) => {}
+            _ => return false,
+        }
+        let (Some(first), Some(second)) = (loaded.parent(), path.parent()) else {
+            return false;
+        };
+        let mut entries = self
+            .limits
+            .max_entries
+            .saturating_sub(self.compared_entries);
+        let available = entries;
+        let same = files::same_tree(first, second, MAX_COMPARED_DEPTH, &mut entries);
+        self.compared_entries += available - entries;
+        same
     }
 
     /// Whether traversal of the current root must stop.
@@ -829,11 +923,15 @@ impl Walker<'_> {
         if self.settings.disabled_skills.contains(&metadata.name) {
             return Ok(());
         }
-        if let Some(winner) = self.names.get(&metadata.name) {
-            // Shadowing a built-in skill is the intended way to replace it.
-            if *source != SkillSource::Builtin {
+        if let Some(winner) = self.names.get(&metadata.name).cloned() {
+            // Shadowing a built-in skill is the intended way to replace it,
+            // and a byte-for-byte copy of the skill that loaded, such as the
+            // same skill installed for two tools, changes nothing.
+            if *source != SkillSource::Builtin
+                && !self.same_as_loaded(&metadata.name, &path, source, plugin_root)
+            {
                 let collision = SkillCollision {
-                    winner: winner.clone(),
+                    winner,
                     name: metadata.name,
                 };
                 self.record(SkillDiagnostic {

@@ -2647,10 +2647,18 @@ new or changed resources, `Project resources changed since they were
 trusted. New or changed MCP servers and extensions are ignored. Use /trust
 to review them.` When a turn ends the client reads the folder again, and
 resources that changed during it add the second line, once for each set of
-resources. The startup listing's `[Resource diagnostics]` names each project
-resource that does not start, as `.quip/mcp.json notes: ignored until
-trusted (/trust)` or with the reason it can never start, then the folder's
-scan diagnostics and why saved decisions cannot be read.
+resources. The startup listing counts the project resources that do not
+start in a row of their own, by kind, and the folder's trust problems, such
+as `Project resources ignored until trusted: 2 MCP servers, 1 extension
+(/trust) · 1 project trust problem`. Ctrl+O names each resource under
+`[Resource diagnostics]`, after the context files' warnings, as
+`.quip/mcp.json notes: ignored until trusted (/trust)` or with the reason it
+can never start, then the folder's scan diagnostics and why saved decisions
+cannot be read, which the row counts as problems. A trust view holds at most
+64 resources, so for a folder with more, the row counts only those and, when
+it shows, adds how many more there are, such as `· 3 more project resources
+not listed`; Ctrl+O adds a line that says the same, and `quip trust status`
+lists them all.
 
 #### What project trust does not protect
 
@@ -2754,11 +2762,13 @@ as the startup listing's `[Extensions]` groups them. A command whose name
 matches a built-in, Quip's own such as `/permissions` included, is skipped
 with the warning `Extension command '/NAME' conflicts with built-in interactive
 command. Skipping in autocomplete.`
-The first extension diagnostic appears in the status line, and the startup listing shows
-them all under `[Extension issues]`. When names collide, an extension command
-runs instead of a prompt template. When two extensions declare the
-same command, Quip keeps the one whose extension name sorts first and reports
-the other. Output appears in the
+The first extension diagnostic appears in the status line, followed by how
+many more are under `[Extension issues]` and the key that shows them, such as
+`(2 more under [Extension issues]; ctrl+o shows them)`. The startup listing
+counts them, and Ctrl+O lists them all under `[Extension issues]`. When names
+collide, an extension command runs instead of a prompt template. When two
+extensions declare the same command, Quip keeps the one whose extension name
+sorts first and reports the other. Output appears in the
 transcript as a notice and failures as error lines. A panel appears as a card
 titled with the extension name. Commands and panels are shown only to you; they
 do not enter the model's context.
@@ -6275,7 +6285,7 @@ chat opens.
 | `tui_mode` | `fullscreen` (default), `regular` | The screen chat uses. `--tui-mode` overrides it for one launch |
 | `double_escape_action` | `tree` (default), `fork`, `none` | What two Esc presses less than 500 ms apart do on an idle chat with an empty draft. Esc during a turn still interrupts it, and Esc with a draft opens nothing |
 | `tree_filter_mode` | `default` (default), `no-tools`, `user-only`, `labeled-only`, `all` | The filter `/tree` opens with. The filter keys still change it, and `/fork` lists every user message |
-| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out its `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections, even with Ctrl+O, and shows only its diagnostic sections, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`. With `false` the listing shows every section, and Ctrl+O expands it. Problems show without Ctrl+O either way |
+| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out the row that counts the loaded skills, prompts, extensions and context files, and their `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections even with Ctrl+O. It still shows a row of counts for each diagnostic section with something to report, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`, and the project trust's row, and Ctrl+O shows those sections in full. With `false` the listing also counts what loaded, and Ctrl+O lists every section |
 | `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
 
@@ -6409,10 +6419,11 @@ built-in one. A name that none of these files claims is looked up as
 `<name>.json` in the two `themes` directories, as the reference agent looks in its own, and a
 name found nowhere fails with the reference agent's `Theme not found: <name>`.
 
-When two files claim one name, or a file cannot be read or loaded, a
-`[Theme conflicts]` section follows the header, whether or not the header is
-expanded. It uses the reference agent's layout and colors, with paths under the home directory
-shortened to `~`:
+When two files claim one name, or a file cannot be read or loaded, the
+listing below the header counts them in a row such as `1 problem loading
+themes · 1 theme is found more than once; first copy used`, and Ctrl+O shows
+them in a `[Theme conflicts]` section. It uses the reference agent's layout
+and colors, with paths under the home directory shortened to `~`:
 
 ```text
 [Theme conflicts]
@@ -6442,8 +6453,8 @@ a change has held for one look it reads the file again away from the screen's
 work and repaints with it. A file that is missing or does not load keeps the
 last theme that did, without a note. `system`, the built-in `dark` and `light`,
 a custom theme of either name and a theme with no file in either directory are
-not watched. `/reload` reads every theme file again and lists the problems it
-finds under `[Theme conflicts]`.
+not watched. `/reload` reads every theme file again and counts the problems
+it finds, which Ctrl+O lists under `[Theme conflicts]`.
 
 `quip theme check [PATH...]` loads theme files by the same rules, without a
 terminal or a daemon: the saved `theme_paths`, the two `themes` directories,
@@ -7005,27 +7016,47 @@ name wins:
    one without a warning.
 
 Project skills come after the user's, so a repository cannot replace a user's
-skill of the same name; the startup listing names each such collision under
-`[Skill warnings]`. When a trust decision trusts the chat's folder, its
-project roots come first instead, ahead of `additional_dirs`, and the other
-roots keep their order behind them, so a project skill replaces a skill of
-the same name from any other root, and the listing names the copy it
-replaced, unless that copy is a built-in skill. The decision is the
-one that governs the folder's MCP servers and extensions: the chat's own
-decision, the folder's saved decision or one saved for a folder above it,
-or else `default_project_trust = "always"`. A folder that nothing decides is
-not trusted for this, even when `/trust` says `Current session: trusted`
-because it has no servers or extensions to start. A child agent's chat
-follows its root chat's decision, and a folder that cannot be opened is not
-trusted. Discovery reads the decision when a turn starts and for each
-listing and `/skill:` command, so a choice saved with `/trust` or `quip
-trust` reaches the model at the chat's next turn and `/skill:` at once, and
-the slash menu when the chat is next opened or after `/reload`. Project roots
-hold text the model reads, so project trust does not gate them, and
-`project = false` in `[skills]` turns them off. A project root that is also a
-user root, such as `.agents/skills` or `.quip/skills` in a chat that runs in
-the home directory, counts as the user's, and `user = false` turns off the
-user roots.
+skill of the same name; the startup listing counts each such collision, and
+Ctrl+O names it under `[Skill warnings]`. When a trust decision trusts the
+chat's folder, its project roots come first instead, ahead of
+`additional_dirs`, and the other roots keep their order behind them, so a
+project skill replaces a skill of the same name from any other root, and the
+listing names the copy it replaced, unless that copy is a built-in skill or
+the same skill, as the next paragraph describes. The decision is the one that
+governs the folder's MCP servers and extensions: the chat's own decision, the
+folder's saved decision or one saved for a folder above it, or else
+`default_project_trust = "always"`. A folder that nothing decides is not
+trusted for this, even when `/trust` says `Current session: trusted` because
+it has no servers or extensions to start. A child agent's chat follows its
+root chat's decision, and a folder that cannot be opened is not trusted.
+Discovery reads the decision when a turn starts and for each listing and
+`/skill:` command, so a choice saved with `/trust` or `quip trust` reaches the
+model at the chat's next turn and `/skill:` at once, and the slash menu when
+the chat is next opened or after `/reload`. Project roots hold text the model
+reads, so project trust does not gate them, and `project = false` in
+`[skills]` turns them off. A project root that is also a user root, such as
+`.agents/skills` or `.quip/skills` in a chat that runs in the home directory,
+counts as the user's, and `user = false` turns off the user roots.
+
+A later copy of the skill that loaded is passed over without a warning, such
+as one skill kept in both `~/.codex/skills` and `~/.claude/skills`: a
+`SKILL.md` with the same bytes, in a directory whose files match the loaded
+one's by path, kind and size, hidden files such as `.git` and `.DS_Store`
+aside, and from the same Claude plugin or none. The skill's references resolve
+against its directory, so a copy with a script or template the other lacks, or
+of another size, is still reported. The same file reached through a symbolic
+link was never reported. Only a copy of the loaded file's length is read, and
+one discovery reads at most eight skill files' worth of bytes, 16 MiB at the
+default limit, and lists at most as many entries as discovery may to compare
+copies; a copy past those limits, or one that cannot be read, is reported as a
+collision. In a folder no trust decision trusts, whose project roots come
+after the others, a project skill that a skill from outside them keeps out is
+reported, the same skill or not, so the listing names every skill that
+trusting the folder would let the repository replace. A project skill that
+another project root's copy keeps out is passed over when it is the same
+skill, whether the folder is trusted or not, since trust never changes which
+of the two loads. Passing over a copy never changes which one loads: that is
+always the first found.
 
 The user and project roots follow their own rules. A directory with a
 `SKILL.md` is one skill, and nothing below it is searched. Markdown files
@@ -7082,9 +7113,9 @@ an already loaded body. The index gives a user or project skill's source as
 `[skills]` table using `enabled`, `codex`, `claude`, `claude_plugins`,
 `user`, `project`, `builtin`, `additional_dirs`, and `disabled_skills`; `user`
 and `project` are on unless set to `false`. Changes apply when the next turn
-starts, without a daemon restart. The terminal's startup listing shows the
-same skills under `[Skills]`, and a skill whose name an earlier source took
-under `[Skill warnings]`.
+starts, without a daemon restart. The terminal's startup listing counts the
+same skills, and Ctrl+O lists them under `[Skills]` and each skill whose name
+an earlier source took under `[Skill warnings]`.
 
 Quip ships two skills. `conversation-transfer` drives `quip session external
 list`, `quip session import --from` and `quip session export --to`
@@ -7545,45 +7576,81 @@ enters the conversation.
 
 Quip looks for `*.md` directly under the working directory's `.quip/prompts`
 and the `prompts` folder of the reference agent's project folder, then under
-`prompts` in the Quip config and compatible agent directories. The first matching
-name wins. Built-in commands keep their names, including Quip's own, such as
-`/permissions`, `/goal` and `/agents`: a template with one of those names
-needs another name.
+`prompts` in the Quip config and compatible agent directories. The first
+matching name wins. A later file of that name is reported as a collision
+unless it is the same file, reached through another path, or its bytes match
+the template that loaded; one load reads at most 16 MiB to compare them, and a
+file past that or one that cannot be read is reported. Built-in commands keep
+their names, including Quip's own, such as `/permissions`, `/goal` and
+`/agents`: a template with one of those names needs another name.
 For more templates, set `prompt_paths = ["~/more prompts", "review.md"]`
 at the top level of `~/.quip/settings.toml`. These additional files and
 directories are searched last. Relative paths start at the chat's working
 directory.
 
 Use `/reload` to refresh slash completion after adding or removing templates.
-Below the startup header, the terminal lists the chat's resources. `[Context]`
-names the instruction files in the order they are read, relative to the
-working directory when they are inside it. `[Skills]` names the skills the
-chat's next turn offers the model, `[Prompts]` the template commands, and
-`[Extensions]` the extensions its turns may start, the enabled global ones by
-their names in settings and the admitted project ones by their file names,
-each in sorted order. Extensions start only in root chats and only
-while the agent permissions are full, so a child chat, a chat under restricted
-permissions and a daemon without inference list none. Ctrl+O expands
-`[Context]` to one path per line, with `~` for the home directory, and groups
-the other sections under `project`, for the working directory's
-`.quip/prompts`, the legacy project directory's `prompts` and the project
-skill roots, and `user`, for everything else, with a Claude plugin's skills
-under `plugin:<name>` and each extension at its executable's path. A
-`prompt_paths` template is a `user` template even inside the project's prompt
-directories.
+Below the startup header, the terminal counts the chat's resources in one row,
+such as `Loaded 31 skills, 4 prompts, 2 extensions, 3 context files`, leaving
+out a kind with none: the skills the chat's next turn offers the model, the
+template commands, the extensions its turns may start, the enabled global ones
+and the admitted project ones, and the instruction files. Extensions start
+only in root chats and only while the agent permissions are full, so a child
+chat, a chat under restricted permissions and a daemon without inference count
+none. Each diagnostic section described below that has something to report
+adds one row of counts, such as `12 skills have differing copies; first copies
+used` or `1 problem loading prompts`, and the chat folder's project trust adds
+one after them, as [Project trust](#project-trust) describes. The last row
+ends with the key that lists the details, `· ctrl+o for details`, or `· ctrl+o
+to list` when only the count row shows. Like the header's hints, it names
+Ctrl+O, which key handling binds itself. A count of problems is drawn in the
+warning color, or in the error color when one of them is an error, and names
+with later copies are dimmed. Since the daemon reports a later skill or
+template only when it differs from the one that loaded, their rows say the
+copies differ; an older daemon, which reported identical copies too, may make
+that row overstate it, as may a project skill that a skill from outside the
+project roots keeps out in a folder no trust decision trusts, which is
+reported even when it is a copy. Theme and keybinding names, which the
+terminal finds itself, are `found more than once`. On a narrow screen a row
+breaks between its counts. The reference agent lists every name here and shows
+its diagnostics in full; Quip counts them so that a long listing, such as
+dozens of skills kept for two tools, never pushes the header and logo off the
+screen.
 
-Problems show without Ctrl+O. `[Skill warnings]` lists skills that could not
-be read, and `[Prompt conflicts]` templates that could not be read or whose
-name an earlier template took, with the copy that loaded marked `✓` and each
-skipped copy `✗`. Unreadable context files appear under `[Resource
-diagnostics]`, and so does an invalid `settings.toml`: the listing then
-leaves out the `prompt_paths` templates and the extensions, while a daemon
-with inference still lists the skills its turns use. Each list keeps at most
-64 prompt and context warnings together and 128 skill warnings, and ends with
-how many more it left out. If the listing would pass 6 MiB, which takes
-thousands of long or escaped paths, long messages are cut first, then
-warnings from the longest list, then the last skills' descriptions, then the
-last skills, and the warnings and skills left out are counted the same way.
+Ctrl+O, which expands the header, lists the sections in full; in fullscreen,
+before the chat has a message, the view then starts at the header rather
+than at the end of the listing. The header and listing start collapsed even
+when `expand_tool_output` is on, and the first Ctrl+O then expands them and
+leaves the tool output expanded. `[Context]` names the instruction files in
+the order they are read, one path per line, with `~` for the home directory.
+`[Skills]`, `[Prompts]` and `[Extensions]` are grouped under `project`, for
+the working directory's `.quip/prompts`, the legacy project directory's
+`prompts` and the project skill roots, and `user`, for everything else, each
+sorted by path, with a Claude plugin's skills under `plugin:<name>` and each
+extension at its executable's path. A skill or extension whose name its path
+does not give, a skill whose frontmatter names it otherwise than its
+directory or an extension whose command is an interpreter, is followed by its
+name, such as `/usr/bin/python3 (lint)`. A `prompt_paths` template is a `user`
+template even inside the project's prompt directories.
+
+`[Skill warnings]` lists skills that could not be read, and `[Prompt
+conflicts]` templates that could not be read or whose name an earlier
+template took, with the copy that loaded marked `✓` and each skipped copy
+`✗`. A copy of the one that loaded is not listed, except a project skill that
+a skill from outside the project roots keeps out in a folder no trust decision
+trusts, as [Skills](#skills-and-captured-environments) describes. Unreadable
+context files appear under `[Resource diagnostics]`, and so does an invalid
+`settings.toml`, which the collapsed row counts as a problem loading context
+files or settings: the listing then leaves out the `prompt_paths` templates
+and the extensions, while a daemon with inference still lists the skills its
+turns use. Each list keeps at most 64 prompt and context warnings together
+and 128 skill warnings, and ends with how many more it left out. If the
+listing would pass 6 MiB, which takes thousands of long or escaped paths,
+long messages are cut first, then warnings from the longest list, then the
+last skills' descriptions, then the last skills, and the warnings and skills
+left out are counted the same way. The collapsed rows read those notes: the
+count row includes the skills left out, which still loaded, and a section's
+row adds `70 more warnings not listed` rather than counting the note as a
+problem.
 Missing default directories are skipped. A submitted or queued template
 keeps its expanded text if the file changes. Edits to project instructions
 take effect on the next execution. Discovery reads text files and never runs

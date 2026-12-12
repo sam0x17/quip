@@ -1279,8 +1279,8 @@ fn a_terminal_read_that_stopped_changes_nothing_of_the_terminal_s() {
     assert!(!app.query_colors);
 }
 
-/// The listing's rows from `[Theme conflicts]` on, for theme files loaded
-/// from `root` with `--theme` paths `cli`.
+/// The expanded listing's rows from `[Theme conflicts]` on, for theme files
+/// loaded from `root` with `--theme` paths `cli`.
 fn theme_conflicts(root: &Path, cli: &[PathBuf]) -> Vec<String> {
     let options = Presentation {
         theme_paths: cli.to_vec(),
@@ -1289,6 +1289,7 @@ fn theme_conflicts(root: &Path, cli: &[PathBuf]) -> Vec<String> {
     let load = client_load_with(root, None, &options, &[]);
     let mut app = attached();
     app.client_resources = load.resources;
+    app.startup_expanded = true;
     let rows = text(app.loaded_resources(200));
     let start = rows
         .iter()
@@ -1388,6 +1389,10 @@ fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
     reload_with(&mut app, &tx, client);
     answer(&mut app);
     assert!(app.poll_reload(&tx));
+    let count = " 1 problem loading themes · ctrl+o for details";
+    let rows = text(app.loaded_resources(200));
+    assert!(rows.iter().any(|row| row == count), "{rows:#?}");
+    app.startup_expanded = true;
     let rows = text(app.loaded_resources(200));
     let section = rows
         .iter()
@@ -1395,15 +1400,18 @@ fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
         .unwrap_or_else(|| panic!("{rows:#?}"));
     assert!(rows[section + 1].ends_with("themes/broken.json"));
 
-    // Once the file is fixed, the section goes.
+    // Once the file is fixed, the section and its count go.
     std::fs::remove_file(config.path().join("themes/broken.json")).unwrap();
     let client = client_load(config.path(), None);
     reload_with(&mut app, &tx, client);
     answer(&mut app);
     assert!(app.poll_reload(&tx));
-    assert!(
-        !text(app.loaded_resources(200))
-            .iter()
-            .any(|row| row == "[Theme conflicts]")
-    );
+    for expanded in [true, false] {
+        app.startup_expanded = expanded;
+        assert!(
+            !text(app.loaded_resources(200))
+                .iter()
+                .any(|row| row == "[Theme conflicts]" || row == count)
+        );
+    }
 }

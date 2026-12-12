@@ -75,6 +75,18 @@ impl Roots {
         );
         path
     }
+
+    /// Writes `path` as another skill named `name`, whose text differs from
+    /// what [`skill`](Self::skill) writes, so it is a collision rather than
+    /// a copy.
+    fn rival(&self, path: impl AsRef<Path>, name: &str) -> PathBuf {
+        let path = path.as_ref().to_owned();
+        write(
+            &path,
+            &format!("---\nname: {name}\ndescription: Another {name} skill\n---\n# {name}\n"),
+        );
+        path
+    }
 }
 
 fn write(path: &Path, text: &str) {
@@ -126,8 +138,8 @@ fn user_roots_come_before_codex_and_claude_and_project_roots_come_last() {
     roots.skill(roots.repo.join(".agents/skills/e/SKILL.md"), "far");
     // Until a folder is trusted, a project cannot shadow a user's skill,
     // and a later user root cannot shadow an earlier one.
-    let shadowed = roots.skill(roots.repo.join(".agents/skills/codex/SKILL.md"), "codex");
-    let duplicate = roots.skill(roots.home.join(".agents/skills/dup/SKILL.md"), "quip-user");
+    let shadowed = roots.rival(roots.repo.join(".agents/skills/codex/SKILL.md"), "codex");
+    let duplicate = roots.rival(roots.home.join(".agents/skills/dup/SKILL.md"), "quip-user");
 
     let catalog = roots.catalog(&SkillSettings::default());
     assert_eq!(
@@ -235,7 +247,9 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
     roots.skill(additional.join("extra/SKILL.md"), "extra");
     let extra_far = roots.skill(additional.join("far/SKILL.md"), "far");
     let user_edit = roots.skill(roots.home.join(".agents/skills/edit/SKILL.md"), "edit");
-    let codex_review = roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    // The other copies of `edit` and `far` are the same skill; `review`'s
+    // differ.
+    let codex_review = roots.rival(roots.home.join(".codex/skills/review/SKILL.md"), "review");
     roots.skill(roots.home.join(".claude/skills/claude/SKILL.md"), "claude");
     let project_review = roots.skill(roots.cwd.join(".quip/skills/review/SKILL.md"), "review");
     let project_edit = roots.skill(roots.cwd.join(".agents/skills/edit/SKILL.md"), "edit");
@@ -256,7 +270,8 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
     };
 
     // Until the folder is trusted its project skills come after the user's,
-    // and each copy a project holds of a name taken earlier is skipped.
+    // and each copy a project holds of a name taken earlier is skipped and
+    // reported, even when it is the same skill.
     let untrusted = catalog(roots.paths(), &settings);
     assert_eq!(
         listed(&untrusted),
@@ -273,14 +288,16 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
         collisions(&untrusted),
         [
             (project_review.clone(), codex_review.clone()),
-            (project_edit.clone(), user_edit.clone()),
-            (project_far.clone(), extra_far.clone()),
+            (project_edit.clone(), user_edit),
+            (project_far.clone(), extra_far),
         ]
     );
 
     // A trusted folder's project roots come first, in their own order, and
-    // every other root keeps its place behind them. A built-in skill of a
-    // project skill's name is still replaced without a warning.
+    // every other root keeps its place behind them. A copy they replace is
+    // reported when it differs, and passed over when it is the same skill;
+    // a built-in skill of a project skill's name is still replaced without
+    // a warning.
     let trusted = catalog(roots.paths().with_project_first(true), &settings);
     assert_eq!(
         listed(&trusted),
@@ -293,14 +310,17 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
             ("shipped", "builtin"),
         ]
     );
-    assert_eq!(
-        collisions(&trusted),
-        [
-            (extra_far, project_far),
-            (user_edit, project_edit),
-            (codex_review, project_review),
-        ]
-    );
+    assert_eq!(collisions(&trusted), [(codex_review, project_review)]);
+    // Which copy loads never depends on the comparison: each name keeps the
+    // first copy found, the project's.
+    for (name, path) in [("edit", &project_edit), ("far", &project_far)] {
+        let skill = trusted.skills.iter().find(|skill| skill.name == name);
+        assert_eq!(
+            skill.map(|skill| skill.origin()),
+            Some(path.as_path()),
+            "{name}"
+        );
+    }
 
     // With the project roots off the order is the same either way.
     let no_project = SkillSettings {
@@ -314,6 +334,75 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
         )),
         names(&catalog(roots.paths(), &no_project)),
     );
+}
+
+/// Two project roots' copies of one skill, two that differ, and a user skill
+/// with a copy in the project. In a folder no trust decision trusts, the
+/// project's copy of the user skill is reported even though it is the same
+/// skill, since trusting the folder would let it replace the user's. The
+/// same copy in two project roots passes over either way, since trust never
+/// changes which of them loads, while the differing ones are reported either
+/// way. In a trusted folder the user's copy passes over too. Either way the
+/// first copy found loads, and the built-in skills keep their place.
+#[test]
+fn an_untrusted_folders_project_copy_of_another_roots_skill_is_reported() {
+    let roots = Roots::new();
+    let builtin = roots.base.join("builtin");
+    roots.skill(builtin.join("shipped/SKILL.md"), "shipped");
+    let near = roots.skill(roots.cwd.join(".agents/skills/fmt/SKILL.md"), "fmt");
+    roots.skill(roots.repo.join(".agents/skills/fmt/SKILL.md"), "fmt");
+    let lint = roots.skill(roots.cwd.join(".agents/skills/lint/SKILL.md"), "lint");
+    let rival = roots.rival(roots.repo.join(".agents/skills/lint/SKILL.md"), "lint");
+    let user = roots.skill(roots.home.join(".agents/skills/notes/SKILL.md"), "notes");
+    let project = roots.skill(roots.cwd.join(".quip/skills/notes/SKILL.md"), "notes");
+    let catalog = |paths: SkillPaths| {
+        discover(
+            &paths.with_builtin(&builtin),
+            &SkillSettings::default(),
+            &DiscoveryLimits::default(),
+        )
+        .unwrap()
+    };
+    let origin = |catalog: &SkillCatalog, name: &str| {
+        let skill = catalog.skills.iter().find(|skill| skill.name == name);
+        skill.map(|skill| skill.origin().to_owned())
+    };
+
+    let untrusted = catalog(roots.paths());
+    assert_eq!(
+        listed(&untrusted),
+        [
+            ("notes", "user"),
+            ("fmt", "project"),
+            ("lint", "project"),
+            ("shipped", "builtin")
+        ]
+    );
+    assert_eq!(
+        collisions(&untrusted),
+        [
+            (project.clone(), user.clone()),
+            (rival.clone(), lint.clone())
+        ]
+    );
+    assert_eq!(origin(&untrusted, "notes"), Some(user));
+
+    let trusted = catalog(roots.paths().with_project_first(true));
+    assert_eq!(
+        listed(&trusted),
+        [
+            ("notes", "project"),
+            ("fmt", "project"),
+            ("lint", "project"),
+            ("shipped", "builtin")
+        ]
+    );
+    assert_eq!(collisions(&trusted), [(rival, lint.clone())]);
+    assert_eq!(origin(&trusted, "notes"), Some(project));
+    for catalog in [&untrusted, &trusted] {
+        assert_eq!(origin(catalog, "fmt"), Some(near.clone()));
+        assert_eq!(origin(catalog, "lint"), Some(lint.clone()));
+    }
 }
 
 #[test]
@@ -1112,7 +1201,7 @@ fn only_a_skill_that_would_load_reaches_a_skill_limit() {
     // load nothing, so the project roots' share is not what stops them.
     write(&project.join("zz-notes/README.md"), "# Notes\n");
     roots.skill(project.join("zz-disabled/SKILL.md"), "off");
-    let duplicate = roots.skill(project.join("zz-dup/SKILL.md"), "p000");
+    let duplicate = roots.rival(project.join("zz-dup/SKILL.md"), "p000");
     let collision = Some(SkillCollision {
         name: "p000".into(),
         winner: project.join("s000/SKILL.md"),
@@ -1157,7 +1246,7 @@ fn only_a_skill_that_would_load_reaches_a_skill_limit() {
     let codex = roots.home.join(".codex/skills");
     roots.skill(codex.join("a/SKILL.md"), "a");
     roots.skill(codex.join("b/SKILL.md"), "b");
-    let duplicate = roots.skill(codex.join("c/SKILL.md"), "a");
+    let duplicate = roots.rival(codex.join("c/SKILL.md"), "a");
     let limits = DiscoveryLimits {
         max_skills: 2,
         ..DiscoveryLimits::default()

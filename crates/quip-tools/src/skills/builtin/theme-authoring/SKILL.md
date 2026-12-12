@@ -21,7 +21,7 @@ After every change to a theme file, run `quip theme check <file>` and fix each p
 reports before going on. It loads the file as the terminal does, prints the terminal's own
 `[Theme conflicts]` text and exits 1 on any problem. While a theme is shown, a broken edit
 shows nothing in the chat: the terminal keeps the last version that loaded until `/reload`,
-which lists the problem under `[Theme conflicts]`.
+which counts the problem below the header; Ctrl+O lists it under `[Theme conflicts]`.
 
 ## Where theme files go
 
