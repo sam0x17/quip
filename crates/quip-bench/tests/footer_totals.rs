@@ -2,10 +2,12 @@
 //! the headless client: before the chat is first drawn they count the whole
 //! chat as its session statistics do, an abandoned branch and an imported
 //! usage entry included, and they stay equal to the statistics as replies
-//! arrive and when another branch is selected.
+//! arrive and when another branch is selected. Claude and Codex replies and
+//! an imported session file show the totals the reference agent's footer
+//! shows for them.
 
 use quip_bench::daemon::JournalDaemon;
-use quip_runtime::{Client, RuntimePaths};
+use quip_runtime::{Client, RuntimePaths, import_session};
 use quip_test_support::dirs::RuntimeDirs;
 use quip_tui::bench::{HeadlessChat, Hooks, attach_headless};
 use quip_types::{
@@ -355,6 +357,193 @@ fn claude_and_codex_replies_show_their_recorded_input() {
             Some("↑1.6k ↓109 R9.7k W322")
         );
         assert_eq!(expected(&whole), "↑1.6k ↓109 R9.7k W322");
+        drop(chat);
+    });
+    drop(daemon);
+}
+
+/// One entry of a session file, the format the importer reads.
+fn entry(id: &str, parent: Option<&str>, kind: &str, fields: serde_json::Value) -> String {
+    let mut entry = serde_json::json!({
+        "type": kind,
+        "id": id,
+        "parentId": parent,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+    });
+    for (key, value) in fields.as_object().expect("fields") {
+        entry[key] = value.clone();
+    }
+    entry.to_string()
+}
+
+/// A session file's usage, which keeps the cache apart from the input.
+fn file_usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> serde_json::Value {
+    serde_json::json!({
+        "input": input,
+        "output": output,
+        "cacheRead": cache_read,
+        "cacheWrite": cache_write,
+        "totalTokens": input + output + cache_read + cache_write,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+    })
+}
+
+fn said(role: &str, text: &str, usage: Option<serde_json::Value>) -> serde_json::Value {
+    let mut message = serde_json::json!({
+        "role": role,
+        "content": [{"type": "text", "text": text}],
+        "timestamp": 1_767_225_600_000_u64,
+    });
+    if let Some(usage) = usage {
+        message["provider"] = "anthropic".into();
+        message["model"] = "claude-opus-5-5".into();
+        message["usage"] = usage;
+    }
+    serde_json::json!({ "message": message })
+}
+
+/// An imported session file is counted from the file, as the reference
+/// agent's footer counts it: the usage of every assistant reply, an
+/// abandoned branch's included, of a branch summary, of a compaction and of
+/// a usage entry, each with its cache apart from its input. The footer's
+/// `↑` is the sum of the inputs as the file records them.
+#[test]
+fn an_imported_session_shows_the_totals_its_file_records() {
+    let dirs = RuntimeDirs::new("totals-import");
+    let paths = RuntimePaths::new(&dirs.state, &dirs.config).unwrap();
+    let daemon = JournalDaemon::start(paths.clone()).unwrap();
+    let cwd = dirs.cwd.to_string_lossy().into_owned();
+    let file = dirs.root.path().join("imported.jsonl");
+    let lines = [
+        serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": "footer-import",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "cwd": cwd,
+        })
+        .to_string(),
+        entry(
+            "01",
+            None,
+            "message",
+            said("user", "An imported question.", None),
+        ),
+        entry(
+            "02",
+            Some("01"),
+            "message",
+            said(
+                "assistant",
+                "The first imported answer.",
+                Some(file_usage(14, 41, 4_096, 322)),
+            ),
+        ),
+        // A branch left behind, and the summary of it the next one starts
+        // with.
+        entry(
+            "03",
+            Some("02"),
+            "message",
+            said("user", "An abandoned question.", None),
+        ),
+        entry(
+            "04",
+            Some("03"),
+            "message",
+            said(
+                "assistant",
+                "The abandoned answer.",
+                Some(file_usage(30, 5, 4_000, 0)),
+            ),
+        ),
+        entry(
+            "05",
+            Some("02"),
+            "branch_summary",
+            serde_json::json!({
+                "fromId": "04",
+                "summary": "The abandoned path.",
+                "usage": file_usage(40, 6, 0, 0),
+            }),
+        ),
+        entry(
+            "06",
+            Some("05"),
+            "message",
+            said("user", "A kept question.", None),
+        ),
+        entry(
+            "07",
+            Some("06"),
+            "message",
+            said(
+                "assistant",
+                "The kept answer.",
+                Some(file_usage(20, 4, 4_300, 50)),
+            ),
+        ),
+        entry(
+            "08",
+            Some("07"),
+            "compaction",
+            serde_json::json!({
+                "summary": "The earlier work.",
+                "firstKeptEntryId": "06",
+                "tokensBefore": 9_000,
+                "usage": file_usage(200, 30, 0, 0),
+            }),
+        ),
+        entry(
+            "09",
+            Some("08"),
+            "usage",
+            serde_json::json!({
+                "provider": "anthropic",
+                "model": "claude-opus-5-5",
+                "usage": file_usage(5, 1, 9, 0),
+            }),
+        ),
+        entry(
+            "0a",
+            Some("09"),
+            "message",
+            said("user", "A last question.", None),
+        ),
+        entry(
+            "0b",
+            Some("0a"),
+            "message",
+            said(
+                "assistant",
+                "The last imported answer.",
+                Some(file_usage(7, 3, 4_400, 0)),
+            ),
+        ),
+    ];
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = Client::connect(&paths).await.unwrap();
+        let id = import_session(&mut client, &paths, &file, Some(&dirs.cwd))
+            .await
+            .unwrap()
+            .session
+            .id;
+        let whole = statistics(&mut client, id).await;
+        // Each prompt whole: its input, cache read and cache write.
+        assert_eq!(whole, usage(316 + 16_805 + 372, 90, 16_805, 372));
+        let mut hooks = Shows {
+            text: "The last imported answer.",
+            footer: None,
+        };
+        let (chat, _) = attach_headless(paths.clone(), id, 120, 40, &mut hooks, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(hooks.footer.as_deref(), Some("↑316 ↓90 R17k W372"));
         drop(chat);
     });
     drop(daemon);
