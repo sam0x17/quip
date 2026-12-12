@@ -141,6 +141,7 @@ impl Fixture {
                 args: vec!["-c".into(), recording_mcp_server(&root.join("mcp-starts"))],
                 cwd: root,
                 inherit_environment: None,
+                connection_scope: Default::default(),
             },
         );
         SettingsStore::open(&config)

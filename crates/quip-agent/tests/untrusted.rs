@@ -756,6 +756,7 @@ fn a_checkpoint_after_external_mail_carries_none_of_its_body_unwrapped() {
                 cwd: "/tmp".into(),
                 name: "Chat".into(),
                 environment: Some(EnvironmentId::new()),
+                tools: None,
             }),
             1,
         )

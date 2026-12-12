@@ -231,6 +231,7 @@ fn a_resend_repeats_the_receipt_and_other_content_conflicts() {
                 cwd: "/tmp".into(),
                 name: "Other chat".into(),
                 environment: None,
+                tools: None,
             }),
             50,
         )

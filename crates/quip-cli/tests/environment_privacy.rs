@@ -771,6 +771,7 @@ done
                     "QUIP_PRIVACY_MARKER".into(),
                     "QUIP_PRIVACY_EXPECTED".into(),
                 ]),
+                connection_scope: Default::default(),
             },
         );
         let mut probe = ExtensionSettings::new("/bin/sh");
