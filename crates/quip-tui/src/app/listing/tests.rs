@@ -2231,3 +2231,139 @@ fn a_click_on_a_listing_row_expands_or_collapses_it_in_fullscreen() {
     app.event(wheel(MouseEventKind::Up(left), 3, loaded), &tx);
     assert!(!app.startup_expanded);
 }
+
+/// A project folder no trust decision trusts, whose one project MCP server
+/// waits for a decision, and with more resources than its trust view holds.
+fn untrusted_with_more(session_id: quip_types::SessionId) -> quip_types::ProjectTrustView {
+    use quip_types::{
+        DecisionSource, DefaultProjectTrust, FolderDecision, ProjectResourceInfo,
+        ProjectResourceKind, ResourceTrustState, TrustPromptReason,
+    };
+    quip_types::ProjectTrustView {
+        session_id,
+        root: "/work/foo".into(),
+        parent: Some("/work".into()),
+        saved: None,
+        session_grant: None,
+        folder: FolderDecision {
+            trusted: false,
+            source: DecisionSource::Undecided,
+        },
+        effective_trusted: false,
+        child_of: None,
+        policy: DefaultProjectTrust::Ask,
+        prompt: Some(TrustPromptReason::FirstSeen),
+        manifest_digest: "sha256:one".into(),
+        resources: vec![ProjectResourceInfo {
+            id: "mcp/notes".into(),
+            kind: ProjectResourceKind::McpStdio,
+            name: "notes".into(),
+            source: ".quip/mcp.json".into(),
+            summary: "./server.sh --stdio".into(),
+            state: ResourceTrustState::New,
+            admitted: false,
+        }],
+        omitted_resources: 3,
+        diagnostics: Vec::new(),
+        store_problem: None,
+    }
+}
+
+/// The project trust's row is one of the collapsed rows. As the last one in
+/// fullscreen it ends with the hint, after the count of resources the trust
+/// view left out, and a click on it expands the listing as Ctrl+O does,
+/// while a click on the expanded listing collapses it again. The progress
+/// row of a daemon restart, drawn above the editor, and the trust notice
+/// after the listing do not move the rows a click reaches, and a click on
+/// the progress row changes nothing.
+#[test]
+fn a_click_on_the_trust_row_toggles_the_listing_beside_a_progress_row() {
+    let (mut app, mut terminal) = fullscreen_chat(30, 80, 60);
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(Update::Resources {
+        session_id,
+        inventory: clickable_inventory(),
+    });
+    app.update(Update::Trust {
+        view: Box::new(untrusted_with_more(session_id)),
+        read: crate::network::trust::Read::Attached,
+    });
+    app.connection = Some(crate::network::ConnectionView {
+        transition: quip_runtime::daemon_state::DaemonTransition::Restarting,
+        since_ms: app.clock.now_ms(),
+        draining: false,
+    });
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let left = MouseButton::Left;
+    let click = |app: &mut App, terminal: &mut Terminal<TestBackend>, column, row| {
+        app.event(wheel(MouseEventKind::Down(left), column, row), &tx);
+        app.event(wheel(MouseEventKind::Up(left), column, row), &tx);
+        redraw(app, terminal);
+    };
+
+    app.scroll.scroll_to(0, true);
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal);
+    let progress = |terminal: &Terminal<TestBackend>| {
+        let rows = screen(terminal);
+        let row = rows
+            .iter()
+            .position(|row| row.contains(" Restarting the daemon… (0s)"))
+            .unwrap_or_else(|| panic!("no progress row: {rows:#?}"));
+        u16::try_from(row).unwrap()
+    };
+    // The trust notice follows the transcript, after the listing's rows.
+    let notice = app
+        .view
+        .document
+        .iter()
+        .position(|line| line.to_string().contains("This project is not trusted."))
+        .unwrap_or_else(|| panic!("no trust notice"));
+    assert!(notice >= app.view.transcript.start && app.view.listing.end <= notice);
+    // A row as drawn, without the scrollbar's column.
+    let body = |row: u16| {
+        rows[usize::from(row)]
+            .chars()
+            .take(79)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    // The count row, the skill warnings' row, then the trust row, which
+    // breaks between its counts; the hint follows the count of resources
+    // the trust view left out, short of the scrollbar's column.
+    let loaded = screen_row(&terminal, " Loaded 2 skills");
+    let problems = screen_row(&terminal, " 1 problem loading skills");
+    let trust = screen_row(&terminal, " Project resources ignored until trusted");
+    assert_eq!((problems, trust), (loaded + 1, loaded + 2), "{rows:#?}");
+    assert_eq!(body(problems), " 1 problem loading skills");
+    assert_eq!(
+        body(trust),
+        " Project resources ignored until trusted: 1 MCP server (/trust)"
+    );
+    let last = trust + 1;
+    assert_eq!(
+        body(last),
+        " 3 more project resources not listed · ctrl+o or click for details"
+    );
+    assert_eq!(body(last + 1), "");
+
+    // The progress row is not a listing row.
+    let progress_row = progress(&terminal);
+    click(&mut app, &mut terminal, 3, progress_row);
+    assert!(!app.startup_expanded);
+    // Either trust row expands the listing, with the trust view's lines.
+    click(&mut app, &mut terminal, 3, last);
+    assert!(app.startup_expanded && app.tools);
+    let more = screen_row(&terminal, "  3 more project resources not listed;");
+    assert_eq!(screen_row(&terminal, "[Resource diagnostics]"), more - 2);
+    assert!(progress(&terminal) > more);
+    click(&mut app, &mut terminal, 3, more);
+    assert!(!app.startup_expanded && !app.tools);
+    assert_eq!(
+        screen_row(&terminal, " Project resources ignored until trusted"),
+        trust
+    );
+    click(&mut app, &mut terminal, 3, trust);
+    assert!(app.startup_expanded);
+}
