@@ -49,6 +49,8 @@ impl FixedPrompt {
             // from a local engine's.
             ModelProvider::Anthropic(_) => "anthropic".into(),
             ModelProvider::Responses(_) => "responses".into(),
+            ModelProvider::CodexPipe(_) => "codex_pipe".into(),
+            ModelProvider::ClaudeSession(_) => "claude_session".into(),
         };
         let settings = format!(
             "{protocol}\n{:?}\n{}",

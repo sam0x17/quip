@@ -569,6 +569,7 @@ async fn after_attach(
                     tools: Vec::new(),
                     usage: Default::default(),
                     truncated: streamed.text_offset != 0 || streamed.thinking_offset != 0,
+                    notices: Vec::new(),
                     text_offset: streamed.text_offset,
                     thinking_offset: streamed.thinking_offset,
                     settings_keys: None,

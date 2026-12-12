@@ -81,15 +81,14 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
     let working = run
         .as_ref()
         .filter(|run| matches!(run.state, RunState::Running | RunState::Waiting));
+    // The phase alone: the preview's one-time notices stay due for the
+    // event stream, which shows them.
     let compacting = match working {
         Some(run) => matches!(
             lease
-                .request(ClientAction::GetTurnPreview {
-                    run_id: run.id,
-                    after: None,
-                })
+                .request(ClientAction::GetTurnPhase { run_id: run.id })
                 .await?,
-            ServerResult::TurnPreview(Some(preview)) if preview.phase == TurnPhase::Compacting
+            ServerResult::TurnPhase(Some(TurnPhase::Compacting))
         ),
         None => false,
     };

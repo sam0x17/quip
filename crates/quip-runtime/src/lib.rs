@@ -76,10 +76,15 @@ pub mod providers {
     pub use crate::execution::external::checks::*;
     pub use crate::execution::external::codex_report::*;
     pub use crate::execution::external::report::*;
+    pub use quip_external_config::claude::transport::{
+        LoginKind as ClaudeLoginKind, SessionEnabled as ClaudeSessionEnabled, SessionHint,
+        SessionPlan, SessionProfile, SettingSources, TransportChoice as ClaudeTransportChoice,
+    };
     pub use quip_external_config::codex::catalog::CatalogSource;
     pub use quip_external_config::command::stop_all as stop_credential_commands;
     pub use quip_external_config::{EnvView, Notice, ProcessSpawner, Spawner};
     pub use quip_models::wire::anthropic::Reachability;
+    pub use quip_models::wire::claude_session::STATE_DIR as CLAUDE_SESSION_STATE_DIR;
 }
 #[cfg(feature = "server")]
 pub mod service;

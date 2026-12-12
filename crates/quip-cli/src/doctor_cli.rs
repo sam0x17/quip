@@ -637,6 +637,7 @@ async fn check_claude(
             return;
         }
     };
+    claude.set_session_state(provider_cli::session_state(paths));
     let (checks, _) =
         provider_cli::claude_checks(&mut claude, spawner, provider_cli::Mode::Doctor).await;
     record_checks(
@@ -670,6 +671,7 @@ async fn check_codex(
             return;
         }
     };
+    codex.set_pipe_state(provider_cli::pipe_state(paths));
     let (checks, _) =
         provider_cli::codex_checks(&mut codex, spawner, provider_cli::Mode::Doctor).await;
     record_checks(

@@ -498,6 +498,12 @@ impl Supervisor {
             &settings,
         ));
         let trust = Arc::new(ProjectTrust::new(paths));
+        let external = Arc::new(external::ExternalProviders::with_state(&paths.state));
+        external.sweep_claude_sessions_at_start();
+        if let Some(live) = &live_settings {
+            let env = quip_external_config::EnvView::from_vars(std::env::vars_os());
+            external.sweep_at_start(&live.current().providers, &env);
+        }
         Ok(Self {
             resource_config_dir: paths.config.clone(),
             protected_paths: quip_agent::executor::QuipPaths {
@@ -536,7 +542,7 @@ impl Supervisor {
             live_settings,
             goals_paused_at_startup: 0,
             context_choices: std::sync::Mutex::new(None),
-            external: Arc::default(),
+            external,
             browsers: config
                 .lightpanda
                 .clone()
@@ -572,6 +578,13 @@ impl Supervisor {
             user_shells: Default::default(),
             previews: LivePreviews::default(),
         })
+    }
+
+    /// What hears the notices of each turn preview a client is handed: a
+    /// one-time provider notice counts as shown only then (CP §3.4).
+    fn notice_receipt(&self) -> crate::live::NoticeReceipt {
+        let external = Arc::clone(&self.external);
+        Arc::new(move |notices: &[String]| external.notices_delivered(notices))
     }
 
     fn engine_available(&self) -> bool {
@@ -1490,7 +1503,7 @@ impl Supervisor {
             // `untrusted_data` section, before each request.
             delegated: child.is_some(),
             project_instructions: Default::default(),
-            observer: Some(previews.begin(lease)),
+            observer: Some(previews.begin_with(lease, Some(self.notice_receipt()))),
             skill_catalog: None,
             permissions: Some(permissions),
             research_workspace,

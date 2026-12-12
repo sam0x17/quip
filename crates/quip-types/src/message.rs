@@ -173,18 +173,72 @@ pub struct ItemTag {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    /// The item as a Codex pipe received it, when Quip's own replay of the
+    /// block would send it differently (CP §6.3). An older Quip ignores it,
+    /// and one this build cannot read loads as none, keeping the id and
+    /// phase.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_replay"
+    )]
+    pub replay: Option<Box<ItemReplay>>,
 }
 
 impl ItemTag {
     /// The tag, or `None` when it holds nothing.
     pub fn boxed(self) -> Option<Box<Self>> {
-        (self.id.is_some() || self.phase.is_some()).then(|| Box::new(self))
+        (self.id.is_some() || self.phase.is_some() || self.replay.is_some()).then(|| Box::new(self))
     }
 
     /// Bytes the tag adds to its message, for storage bounds.
     pub fn byte_length(&self) -> usize {
-        self.id.as_ref().map_or(0, String::len) + self.phase.as_ref().map_or(0, String::len)
+        self.id.as_ref().map_or(0, String::len)
+            + self.phase.as_ref().map_or(0, String::len)
+            + self
+                .replay
+                .as_ref()
+                .map_or(0, |replay| replay.byte_length())
     }
+}
+
+/// Largest [`ItemReplay::raw`] kept: a larger record is not kept, and the
+/// block replays as Quip projects it.
+pub const MAX_ITEM_REPLAY_BYTES: usize = 64 * 1024;
+
+/// What a Codex pipe received for an output item that the block alone
+/// doesn't hold (CP §6.3): the model-visible field exactly as the backend
+/// sent it, such as a call's arguments with the model's own spacing or a
+/// message's content parts with their annotations. Only the endpoint and
+/// model that produced it replay it, as with a seal; every other target
+/// projects the block as usual.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemReplay {
+    /// The endpoint's key, as a seal's.
+    pub endpoint: String,
+    /// The wire model id that produced the item.
+    pub model: String,
+    /// The field as JSON text: a message's `content` array, or a call's
+    /// `arguments` string.
+    pub raw: String,
+}
+
+impl ItemReplay {
+    pub fn byte_length(&self) -> usize {
+        self.endpoint.len() + self.model.len() + self.raw.len()
+    }
+}
+
+/// A replay record that does not decode loads as none.
+fn lenient_replay<'de, D>(deserializer: D) -> Result<Option<Box<ItemReplay>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<ItemReplay>(value)
+        .ok()
+        .filter(|replay| replay.raw.len() <= MAX_ITEM_REPLAY_BYTES)
+        .map(Box::new))
 }
 
 /// Largest seal kept with a thinking block, counted by

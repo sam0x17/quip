@@ -799,6 +799,8 @@ fn the_drivable_filter_hides_lite_and_code_mode_models_unless_untested() {
         openai: true,
         untested,
         extra: &[],
+        pipe: false,
+        chatgpt: false,
     };
     let hidden = listing(&input(false));
     let slugs = |listing: &models::CodexListing| {
@@ -837,6 +839,16 @@ fn the_drivable_filter_hides_lite_and_code_mode_models_unless_untested() {
     assert!(shown.not_drivable.is_empty());
     assert_eq!(shown.default.as_deref(), Some("lite-default"));
     assert_eq!(quip_default(&entries, true).replaced, None);
+    // Through the Codex pipe every model is drivable and none is marked
+    // (CP §4.4).
+    let piped = listing(&ListingInput {
+        pipe: true,
+        ..input(false)
+    });
+    assert_eq!(piped.models.len(), 6);
+    assert!(piped.models.iter().all(|model| !model.untested));
+    assert!(piped.not_drivable.is_empty() && piped.default_note.is_none());
+    assert_eq!(piped.default.as_deref(), Some("lite-default"));
 }
 
 #[test]
@@ -865,6 +877,8 @@ fn listing_follows_the_provider_and_the_configured_model() {
         openai: true,
         untested: false,
         extra: &extra,
+        pipe: false,
+        chatgpt: false,
     });
     assert_eq!(
         openai
@@ -879,6 +893,27 @@ fn listing_follows_the_provider_and_the_configured_model() {
         openai.default_note.as_deref(),
         Some("lite-default uses a tool format Quip doesn't support yet; using direct")
     );
+    let chatgpt = listing(&ListingInput {
+        view: &config.view,
+        entries: &entries,
+        openai: true,
+        untested: false,
+        extra: &[],
+        pipe: true,
+        chatgpt: true,
+    });
+    // A ChatGPT login's picker shows the model an API key may not use, and
+    // the pipe drives the configured Lite model.
+    assert_eq!(
+        chatgpt
+            .models
+            .iter()
+            .map(|m| m.slug.as_str())
+            .collect::<Vec<_>>(),
+        ["lite-default", "chat-only", "direct"]
+    );
+    assert_eq!(chatgpt.default.as_deref(), Some("lite-default"));
+    assert_eq!(chatgpt.default_note, None);
     // Another provider lists its configured model and the extras only.
     let tree = Tree::new();
     tree.file(USER, "model = \"qwen3:32b\"\n");
@@ -889,6 +924,8 @@ fn listing_follows_the_provider_and_the_configured_model() {
         openai: false,
         untested: false,
         extra: &extra,
+        pipe: false,
+        chatgpt: false,
     });
     assert_eq!(
         local

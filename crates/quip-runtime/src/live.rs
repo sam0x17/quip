@@ -28,13 +28,52 @@ struct Slot {
     lease: RunLease,
     preview: Option<TurnPreview>,
     completed_at: Option<u64>,
+    receipt: Option<NoticeReceipt>,
+}
+
+/// Told the notices of each preview a client is handed, so that a one-time
+/// notice counts as shown only once a client has it (CP §3.4).
+pub(crate) type NoticeReceipt = Arc<dyn Fn(&[String]) + Send + Sync>;
+
+/// A run's preview read for a client, with the delivery of its notices.
+pub(crate) struct Fetched {
+    pub preview: TurnPreview,
+    /// `None` when the preview holds no notices or its run has no receipt.
+    pub delivery: Option<Delivery>,
+}
+
+/// The notices of a preview read for a client. They count as shown only
+/// once the answer that holds the preview is written, so a preview read and
+/// then withheld, or lost with its connection, leaves them due (CP §3.4).
+#[must_use = "the notices stay due until they are delivered"]
+pub(crate) struct Delivery {
+    notices: Vec<String>,
+    receipt: NoticeReceipt,
+}
+
+impl Delivery {
+    /// Tells the run's receipt that a client has the notices.
+    pub fn deliver(self) {
+        (self.receipt)(&self.notices);
+    }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct LivePreviews(Arc<Mutex<State>>);
 
 impl LivePreviews {
+    #[cfg(test)]
     pub fn begin(&self, lease: RunLease) -> Arc<dyn TurnObserver> {
+        self.begin_with(lease, None)
+    }
+
+    /// The observer of `lease`'s run; `receipt` hears the notices of each
+    /// of its previews a client is handed.
+    pub fn begin_with(
+        &self,
+        lease: RunLease,
+        receipt: Option<NoticeReceipt>,
+    ) -> Arc<dyn TurnObserver> {
         if let Ok(mut state) = self.0.lock() {
             state.slots.insert(
                 lease.run_id,
@@ -42,6 +81,7 @@ impl LivePreviews {
                     lease,
                     preview: None,
                     completed_at: None,
+                    receipt,
                 },
             );
         }
@@ -79,7 +119,7 @@ impl LivePreviews {
 
     /// A receiver that changes each time a newer snapshot of the run is
     /// stored, from any epoch, including one that begins after this call.
-    /// The value only counts stores; read the snapshot with [`Self::get`].
+    /// The value only counts stores; read the snapshot with [`Self::fetch`].
     /// A snapshot the observer drops on lock contention wakes nobody, and the
     /// next one stored does. If the previews' lock is poisoned, the receiver
     /// is already closed.
@@ -95,15 +135,49 @@ impl LivePreviews {
             .subscribe()
     }
 
-    pub fn get(&self, run: RunId, after: Option<&PreviewCursor>) -> Option<TurnPreview> {
+    /// The run's preview for a client, unless `after` says it has it. The
+    /// run's receipt hears the notices it holds once the caller delivers
+    /// them.
+    pub fn fetch(&self, run: RunId, after: Option<&PreviewCursor>) -> Option<Fetched> {
         let state = self.0.lock().ok()?;
-        let preview = state.slots.get(&run)?.preview.as_ref()?;
+        let slot = state.slots.get(&run)?;
+        let preview = slot.preview.as_ref()?;
         if after.is_some_and(|cursor| {
             cursor.stream_id == preview.stream_id && cursor.revision >= preview.revision
         }) {
             return None;
         }
-        Some(preview.clone())
+        let delivery = slot
+            .receipt
+            .clone()
+            .filter(|_| !preview.notices.is_empty())
+            .map(|receipt| Delivery {
+                notices: preview.notices.clone(),
+                receipt,
+            });
+        Some(Fetched {
+            preview: preview.clone(),
+            delivery,
+        })
+    }
+
+    /// The phase of the run's newest preview. Nothing is handed over, so its
+    /// notices stay due.
+    pub fn phase(&self, run: RunId) -> Option<TurnPhase> {
+        let state = self.0.lock().ok()?;
+        state
+            .slots
+            .get(&run)?
+            .preview
+            .as_ref()
+            .map(|preview| preview.phase)
+    }
+
+    /// [`Self::fetch`] without the notices' delivery, for tests that only
+    /// read.
+    #[cfg(test)]
+    pub fn get(&self, run: RunId, after: Option<&PreviewCursor>) -> Option<TurnPreview> {
+        self.fetch(run, after).map(|fetched| fetched.preview)
     }
 }
 
@@ -153,6 +227,11 @@ fn bounded(preview: &TurnPreview) -> bool {
         && preview.tools.iter().all(|tool| {
             tool.call_id.len() <= 1024 && tool.name.len() <= 256 && tool.arguments.len() <= 2048
         })
+        && preview.notices.len() <= 8
+        && preview
+            .notices
+            .iter()
+            .all(|notice| notice.len() <= 8 * 1024)
 }
 
 #[cfg(test)]
@@ -170,11 +249,80 @@ mod tests {
             tools: vec![],
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
             wait: None,
         }
+    }
+
+    /// A preview's notices reach its run's receipt each time a client is
+    /// handed it, and only then: a fetch delivers nothing until its
+    /// delivery is made, and a phase read hands nothing over.
+    #[test]
+    fn a_client_handed_a_preview_with_notices_tells_the_receipt() {
+        let previews = LivePreviews::default();
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let heard = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let receipt: NoticeReceipt = {
+            let heard = Arc::clone(&heard);
+            Arc::new(move |notices: &[String]| heard.lock().unwrap().push(notices.to_vec()))
+        };
+        let observer = previews.begin_with(lease, Some(receipt));
+        // Published but not fetched: nobody has it.
+        observer.observe(&preview(lease, 1));
+        let with_notice = TurnPreview {
+            notices: vec!["Quip is using the Codex pipe.".into()],
+            ..preview(lease, 2)
+        };
+        observer.observe(&with_notice);
+        assert!(heard.lock().unwrap().is_empty());
+        assert_eq!(previews.phase(lease.run_id), Some(TurnPhase::Generating));
+        assert!(previews.get(lease.run_id, None).is_some());
+        assert!(heard.lock().unwrap().is_empty());
+        let Fetched {
+            preview: fetched,
+            delivery,
+        } = previews.fetch(lease.run_id, None).unwrap();
+        assert!(heard.lock().unwrap().is_empty());
+        delivery.unwrap().deliver();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            std::slice::from_ref(&fetched.notices)
+        );
+        // A client that has this revision is handed nothing, so nothing is
+        // heard.
+        let cursor = PreviewCursor {
+            stream_id: fetched.stream_id.clone(),
+            revision: fetched.revision,
+        };
+        assert!(previews.fetch(lease.run_id, Some(&cursor)).is_none());
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        // A preview without notices tells the receipt nothing.
+        let other = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let receipt: NoticeReceipt = {
+            let heard = Arc::clone(&heard);
+            Arc::new(move |notices: &[String]| heard.lock().unwrap().push(notices.to_vec()))
+        };
+        previews
+            .begin_with(other, Some(receipt))
+            .observe(&preview(other, 1));
+        assert!(
+            previews
+                .fetch(other.run_id, None)
+                .unwrap()
+                .delivery
+                .is_none()
+        );
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        assert_eq!(previews.phase(RunId::new()), None);
     }
 
     #[test]

@@ -1484,7 +1484,8 @@ fn document_cost(document: &ExportDocument, counter: TokenCounter) -> (u64, u64)
         ExportDocument::Claude(entries) => {
             for entry in entries {
                 match entry {
-                    claude::Entry::CompactBoundary { .. } => {}
+                    // Exports write no attachment lines.
+                    claude::Entry::CompactBoundary { .. } | claude::Entry::Attachment(_) => {}
                     claude::Entry::CompactSummary { text } => add(text),
                     claude::Entry::User(blocks) => {
                         for block in blocks {

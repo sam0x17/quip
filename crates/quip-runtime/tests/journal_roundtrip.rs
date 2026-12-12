@@ -547,16 +547,17 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// protocol 6 the turn phase of a turn held for its settings, protocol 7
 /// environment bindings, protocol 8 per-chat MCP views, project trust and
 /// resource reloads, protocol 9 the Claude and Codex effort choice and
-/// provider rechecks, and protocol 10 per-chat tool flags. A client of any
-/// protocol from 3 up to the current one is refused with a mismatch, even
-/// for a request every version knows, and a current client reads the
-/// catalog, which is empty without an inference backend. The range and the
-/// message follow `PROTOCOL_VERSION`; the one exact assertion below is the
-/// test's only number to renumber at merge, and it fails if a second bump
-/// lands before the push that carries this one.
+/// provider rechecks, protocol 10 the transports' one-time notices in turn
+/// previews, and protocol 11 per-chat tool flags. A client of any protocol
+/// from 3 up to the current one is refused with a mismatch, even for a
+/// request every version knows, and a current client reads the catalog,
+/// which is empty without an inference backend. The range and the message
+/// follow `PROTOCOL_VERSION`; the one exact assertion below is the test's
+/// only number to renumber at merge, and it fails if a second bump lands
+/// before the push that carries this one.
 #[tokio::test]
 async fn the_current_protocol_serves_the_catalog_and_refuses_older_clients() {
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
     for version in 3..PROTOCOL_VERSION {

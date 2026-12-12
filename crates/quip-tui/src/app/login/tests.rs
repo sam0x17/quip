@@ -32,6 +32,7 @@ fn status(
         } else {
             String::new()
         },
+        transport: None,
     }
 }
 
@@ -833,4 +834,147 @@ fn first_sentences_problems_and_variable_names_are_recognized() {
     assert!(!environment_variable("experimental_bearer_token"));
     assert!(!environment_variable("_KEY"));
     assert!(!environment_variable(""));
+}
+
+#[test]
+fn a_codex_pipe_row_names_codexs_own_login_and_its_plan_usage() {
+    let mut codex = status(
+        ExternalProviderId::Codex,
+        ProviderState::Ready,
+        "",
+        "",
+        Vec::new(),
+    );
+    codex.endpoint = "Codex pipe".into();
+    codex.transport = Some(quip_types::ProviderTransport {
+        transport: "codex-pipe".into(),
+        kind: "chatgpt".into(),
+        login: "ChatGPT login (plus)".into(),
+        plan_usage: Some(quip_types::PlanUsage {
+            primary_percent: Some(12),
+            secondary_percent: Some(40),
+        }),
+    });
+    assert_eq!(
+        status_phrase(&codex),
+        "ready: ChatGPT login (plus) via Codex pipe, plan 12%/40%"
+    );
+    // Before Codex reports the plan's usage, the login alone.
+    if let Some(transport) = codex.transport.as_mut() {
+        transport.plan_usage = None;
+    }
+    assert_eq!(
+        status_phrase(&codex),
+        "ready: ChatGPT login (plus) via Codex pipe"
+    );
+}
+
+/// A Claude model on the Claude-session transport names Claude Code's own
+/// login and the plan's usage its steps reported (CT §11.3), as a Codex
+/// pipe row does.
+#[test]
+fn a_claude_session_row_names_the_login_and_its_plan_usage() {
+    let mut claude = status(
+        ExternalProviderId::Claude,
+        ProviderState::Ready,
+        "",
+        "",
+        Vec::new(),
+    );
+    claude.endpoint = "Claude session".into();
+    claude.transport = Some(quip_types::ProviderTransport {
+        transport: "claude-session".into(),
+        kind: "subscription".into(),
+        login: "Claude subscription".into(),
+        plan_usage: None,
+    });
+    assert_eq!(
+        status_phrase(&claude),
+        "ready: Claude subscription via Claude session"
+    );
+    if let Some(transport) = claude.transport.as_mut() {
+        transport.plan_usage = Some(quip_types::PlanUsage {
+            primary_percent: Some(62),
+            secondary_percent: Some(40),
+        });
+    }
+    assert_eq!(
+        status_phrase(&claude),
+        "ready: Claude subscription via Claude session, plan 62%/40%"
+    );
+}
+
+/// The footer keeps its fixed fields: a Codex pipe model's plan usage shows
+/// on `/model`'s detail line and in `/login`, never in the footer.
+#[test]
+fn the_plan_usage_of_a_codex_pipe_model_stays_out_of_the_footer() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.models.push(quip_types::ChatModel {
+        id: "codex/gpt-5.5".into(),
+        name: "GPT-5.5".into(),
+        provider: "Codex".into(),
+        external: Some(quip_types::ExternalModelInfo {
+            provider_id: ExternalProviderId::Codex,
+            wire_model: "gpt-5.5".into(),
+            api_window: 272_000,
+            efforts: Vec::new(),
+            default_effort: None,
+            image_tier: None,
+            billing: quip_types::Billing::Unknown,
+            endpoint_label: "Codex pipe".into(),
+            via: None,
+            untested: false,
+        }),
+        ..Default::default()
+    });
+    let mut codex = status(
+        ExternalProviderId::Codex,
+        ProviderState::Ready,
+        "",
+        "",
+        Vec::new(),
+    );
+    codex.transport = Some(quip_types::ProviderTransport {
+        transport: "codex-pipe".into(),
+        kind: "chatgpt".into(),
+        login: "ChatGPT login".into(),
+        plan_usage: Some(quip_types::PlanUsage {
+            primary_percent: Some(12),
+            secondary_percent: None,
+        }),
+    });
+    state.providers = vec![codex];
+    let footer = |app: &mut App| {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(WIDTH, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (buffer.area.height - 3..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    app.update(Update::ChatModels {
+        session_id: state.session_id,
+        state: Some(Box::new(state.clone())),
+        change: None,
+        error: None,
+    });
+    let shown = footer(&mut app);
+    assert!(!shown.contains("plan 12%"), "{shown}");
+    state.display.model = "codex/gpt-5.5".into();
+    app.update(Update::ChatModels {
+        session_id: state.session_id,
+        state: Some(Box::new(state)),
+        change: None,
+        error: None,
+    });
+    let shown = footer(&mut app);
+    assert!(shown.contains("gpt-5.5"), "{shown}");
+    assert!(!shown.contains("plan 12%"), "{shown}");
 }

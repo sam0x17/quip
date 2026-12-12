@@ -216,6 +216,7 @@ The workspace pins Rust 1.100.0 and supports a minimum of Rust 1.89. The [develo
 | [`quip-types`](https://crates.io/crates/quip-types) | Shared protocol and journal types |
 | [`quip-external-session`](https://crates.io/crates/quip-external-session) | Claude Code and Codex session formats |
 | [`quip-external-config`](https://crates.io/crates/quip-external-config) | What Claude Code and Codex configuration selects |
+| [`quip-codex-pipe`](https://crates.io/crates/quip-codex-pipe) | Client for the user's Codex app-server daemon |
 | [`quip-secrets`](https://crates.io/crates/quip-secrets) | Secret redaction |
 
 ## License

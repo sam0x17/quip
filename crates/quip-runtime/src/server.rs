@@ -921,6 +921,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             .map(|chat| &chat.previews)
             .or(durable_previews.as_ref());
         let mut written = None;
+        // The notices of a preview this answer hands over, delivered once
+        // it is written (CP §3.4).
+        let mut delivery = None;
         let creates_chat = crate::trust::creates_chat(&request.action, bound.is_some());
         let mut activity = if matches!(
             &request.action,
@@ -1121,9 +1124,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 )),
             }
         } else if let ClientAction::GetTurnPreview { run_id, after } = &request.action {
-            Ok(ServerResult::TurnPreview(previews.as_ref().and_then(
-                |previews| previews.get(*run_id, after.as_ref()),
-            )))
+            let fetched = previews.and_then(|previews| previews.fetch(*run_id, after.as_ref()));
+            Ok(ServerResult::TurnPreview(fetched.map(|fetched| {
+                delivery = fetched.delivery;
+                fetched.preview
+            })))
+        } else if let ClientAction::GetTurnPhase { run_id } = &request.action {
+            Ok(ServerResult::TurnPhase(
+                previews.and_then(|previews| previews.phase(*run_id)),
+            ))
         } else if let ClientAction::WaitEvents {
             session_id,
             after,
@@ -1143,7 +1152,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             };
             tokio::select! {
                 result = wait_events(journal, previews, request) => {
-                    result.map(|wait| ServerResult::EventWait(Box::new(wait)))
+                    result.map(|(wait, handed)| {
+                        delivery = handed;
+                        ServerResult::EventWait(Box::new(wait))
+                    })
                 }
                 () = hung_up(&mut stream) => return Ok(()),
             }
@@ -1442,6 +1454,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         .map_err(|_| RuntimeError::State("slow local client timed out".into()))??;
         if let Some(written) = written {
             let _ = written.send(());
+        }
+        if let Some(delivery) = delivery {
+            delivery.deliver();
         }
     }
 }
@@ -1854,6 +1869,7 @@ fn dispatch(
             ServerResult::Sessions(store.list_archived_sessions_page(before, limit)?)
         }
         ClientAction::GetTurnPreview { .. }
+        | ClientAction::GetTurnPhase { .. }
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }
         | ClientAction::ReadBlob { .. }

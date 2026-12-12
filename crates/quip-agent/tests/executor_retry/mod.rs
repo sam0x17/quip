@@ -224,6 +224,7 @@ impl InferenceRouter for ScriptedRouter {
                 larger_policies: Vec::new(),
                 revoked,
                 assignment: Box::new(Assignment(self.assignments.clone())),
+                notices: Vec::new(),
             })
             .into())
         })

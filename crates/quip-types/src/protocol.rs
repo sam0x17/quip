@@ -801,6 +801,14 @@ pub enum ClientAction {
     /// Start, watch or cancel a capacity probe. Daemons from before it
     /// answer `invalid_request`.
     Capacity(Box<CapacityCommand>),
+    // external-providers
+    /// The phase of the run's newest preview, for a client that does not
+    /// show the preview. Unlike [`ClientAction::GetTurnPreview`] it hands
+    /// no preview over, so the preview's one-time notices stay due for the
+    /// client that shows them.
+    GetTurnPhase {
+        run_id: RunId,
+    },
     // cli-flags
     /// A chat's saved tool selection and its ancestors', as the daemon
     /// reads them at the chat's next check. A journal read: a daemon without
@@ -940,6 +948,9 @@ pub enum ServerResult {
     ResourcesReloaded(Box<ResourceReload>),
     // auto-probe
     Capacity(Box<CapacityStatus>),
+    // external-providers
+    /// `None` when the daemon holds no preview of the run.
+    TurnPhase(Option<TurnPhase>),
     // cli-flags
     ChatTools(ChatToolsState),
     /// The chat a [`ClientAction::ResolveSession`] reference names, if any.

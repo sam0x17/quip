@@ -554,6 +554,8 @@ struct App {
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
+    /// The provider notices already shown for a run attempt (CP §3.4).
+    preview_notices: (Option<RunLease>, Vec<String>),
     /// Why the run's model dispatch waits for the GPU.
     gpu_wait: Option<String>,
     /// When the attached run's current wait began.
@@ -732,6 +734,7 @@ impl Default for App {
             agent: None,
             mailbox: None,
             preview: None,
+            preview_notices: (None, Vec::new()),
             gpu_wait: None,
             wait_seen: connection::WaitSeen::default(),
             connection: None,
@@ -1582,10 +1585,26 @@ impl App {
                 self.models.memory = self.probe.memory();
             }
             Update::Preview(preview) => {
-                if self.run.as_ref().is_some_and(|run| {
-                    run.lease() == preview.lease
-                        && matches!(run.state, RunState::Running | RunState::Waiting)
-                }) {
+                let Some(run) = self.run.as_ref().filter(|run| run.lease() == preview.lease) else {
+                    return;
+                };
+                let running = matches!(run.state, RunState::Running | RunState::Waiting);
+                // A provider notice goes in the transcript once per run
+                // attempt, however many previews carry it, even when the
+                // run ended before its preview arrived: the daemon counts
+                // it as shown once this client has it (CP §3.4).
+                let (lease, shown) = &mut self.preview_notices;
+                if *lease != Some(preview.lease) {
+                    *lease = Some(preview.lease);
+                    shown.clear();
+                }
+                for notice in &preview.notices {
+                    if !shown.contains(notice) {
+                        shown.push(notice.clone());
+                        self.transcript.add_notice(notice.clone(), false);
+                    }
+                }
+                if running {
                     self.note_wait(&preview);
                     self.preview = Some(preview);
                 }
@@ -3234,6 +3253,7 @@ mod tests {
                 layer: "user settings env".into(),
             }],
             endpoint: "llm-gateway.example.com".into(),
+            transport: None,
         });
         state
     }
@@ -3442,6 +3462,7 @@ mod tests {
             guidance: String::new(),
             credentials: Vec::new(),
             endpoint: "127.0.0.1".into(),
+            transport: None,
         });
         chat_model_update(&mut app, &state, None);
         let (actions, mut messages) = mpsc::channel(4);
@@ -3467,6 +3488,46 @@ mod tests {
         );
     }
 
+    /// Through the Codex pipe, `/model`'s detail line names Codex's own
+    /// login and, once Codex reported it, the plan usage the model draws on.
+    #[test]
+    fn a_codex_pipe_row_names_codexs_login_and_plan_usage_on_its_detail_line() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        let mut row = codex_row("gpt-5.5", "GPT-5.5", false);
+        if let Some(external) = row.external.as_mut() {
+            external.endpoint_label = "Codex pipe".into();
+            external.via = None;
+        }
+        state.models.push(row);
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Codex,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: Vec::new(),
+            endpoint: "Codex pipe".into(),
+            transport: Some(quip_types::ProviderTransport {
+                transport: "codex-pipe".into(),
+                kind: "chatgpt".into(),
+                login: "ChatGPT login (plus)".into(),
+                plan_usage: Some(quip_types::PlanUsage {
+                    primary_percent: Some(12),
+                    secondary_percent: Some(40),
+                }),
+            }),
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, _messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 140);
+        let expected = "Model Name: GPT-5.5 via Codex pipe, ChatGPT login (plus), plan 12%/40%.";
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+    }
+
     #[test]
     fn an_unusable_provider_shows_one_dim_status_line_and_no_rows() {
         let mut app = attached();
@@ -3480,6 +3541,7 @@ mod tests {
                 .into(),
             credentials: Vec::new(),
             endpoint: String::new(),
+            transport: None,
         });
         chat_model_update(&mut app, &state, None);
         let (actions, _messages) = mpsc::channel(4);
@@ -5953,6 +6015,7 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: Some("invalid TOML at line 3".into()),
@@ -6000,6 +6063,7 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
@@ -6165,6 +6229,73 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_notice_enters_the_transcript_once_per_run_attempt() {
+        let mut app = attached();
+        let run = running(&app);
+        app.run = Some(run.clone());
+        for revision in [1, 2] {
+            app.update(Update::Preview(TurnPreview {
+                lease: run.lease(),
+                stream_id: "stream".into(),
+                revision,
+                phase: TurnPhase::Generating,
+                text: String::new(),
+                thinking: String::new(),
+                tools: Vec::new(),
+                usage: TokenUsage::default(),
+                truncated: false,
+                notices: vec!["Quip is using your Codex login through the Codex pipe.".into()],
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
+                wait: None,
+            }));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let text = screen(&terminal).join("\n");
+        assert_eq!(text.matches("Quip is using").count(), 1, "{text}");
+    }
+
+    /// A run that ended before its preview arrived still shows the
+    /// preview's provider notice, which the daemon now counts as shown,
+    /// but not the stale stream; another run's preview shows neither.
+    #[test]
+    fn a_provider_notice_shows_even_when_its_run_ended_first() {
+        let mut app = attached();
+        let mut run = running(&app);
+        run.state = RunState::Completed;
+        app.run = Some(run.clone());
+        let preview = |lease| TurnPreview {
+            lease,
+            stream_id: "stream".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: "stale".into(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+            notices: vec!["Quip is using your Codex login through the Codex pipe.".into()],
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+            wait: None,
+        };
+        app.update(Update::Preview(preview(RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        })));
+        app.update(Update::Preview(preview(run.lease())));
+        assert!(app.preview.is_none());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let text = screen(&terminal).join("\n");
+        assert_eq!(text.matches("Quip is using").count(), 1, "{text}");
+        assert!(!text.contains("stale"), "{text}");
+    }
+
+    #[test]
     fn completed_run_rejects_stale_transient_preview() {
         let mut app = attached();
         let mut run = running(&app);
@@ -6180,6 +6311,7 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
@@ -6305,6 +6437,7 @@ mod tests {
             tools: vec![call("backend-1", "make build")],
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,

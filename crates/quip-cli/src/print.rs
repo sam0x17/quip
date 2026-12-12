@@ -256,6 +256,8 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         completed_barrier: None,
         completed_run: None,
         header_pending: options.json,
+        notices: Vec::new(),
+        polled: false,
         wait: None,
     };
     let mut user_interrupt = false;
@@ -300,6 +302,13 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
                     },
                     result => {
                         result.map_err(|error| observation_error(error, user_interrupt))?;
+                        if progress.polled {
+                            // A notice published after the last look is
+                            // still shown; the daemon keeps a finished run's
+                            // preview a while.
+                            let last = poll_preview(&mut client, &mut progress, &mut output, options.json, false);
+                            let _ = tokio::time::timeout(Duration::from_millis(500), last).await;
+                        }
                         break;
                     }
                 };
@@ -602,6 +611,10 @@ struct Progress {
     completed_barrier: Option<EventSequence>,
     completed_run: Option<Run>,
     header_pending: bool,
+    /// The provider notices already shown (CP §3.4), each once.
+    notices: Vec<String>,
+    /// Whether a preview was asked for while the run was running.
+    polled: bool,
     /// What the run waits for before its model request, from its latest
     /// preview.
     wait: Option<TurnWait>,
@@ -721,40 +734,71 @@ async fn monitor(
                 progress.completed_run = Some(run);
                 continue;
             }
-            if json || status.follows_turn() {
-                let ServerResult::TurnPreview(preview) = request(
-                    client,
-                    ClientAction::GetTurnPreview {
-                        run_id: progress.run.id,
-                        after: progress.preview.clone(),
-                    },
-                )
-                .await?
-                else {
-                    return Err("daemon returned the wrong preview response".into());
-                };
-                if let Some(preview) = preview.filter(|preview| preview.lease == progress.lease) {
-                    progress.preview = Some(PreviewCursor {
-                        stream_id: preview.stream_id.clone(),
-                        revision: preview.revision,
-                    });
-                    progress.wait = (preview.phase == TurnPhase::WaitingForModel)
-                        .then_some(preview.wait)
-                        .flatten();
-                    if json {
-                        output.json(serde_json::json!({"version":1,"type":"preview","run_id":progress.run.id,"preview":preview})).await?;
-                    }
-                }
-                if status.follows_turn() {
-                    let state = State::of_turn(&progress.run, progress.wait);
-                    status.report(state, output).await?;
-                }
+            // Previews are read in every mode: a provider notice is shown
+            // whatever the output (CP §3.4).
+            progress.polled = true;
+            poll_preview(client, progress, output, json, true).await?;
+            if status.follows_turn() {
+                let state = State::of_turn(&progress.run, progress.wait);
+                status.report(state, output).await?;
             }
         }
         if empty {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// Asks for the run's live preview and keeps what the run waits for from a
+/// new one: in JSON mode it is a `preview` record when `emit_preview`, and
+/// in every mode each provider notice it carries is shown once, as a
+/// `notice` record in JSON mode and a `Warning:` line on stderr in print
+/// mode (CP §3.4).
+async fn poll_preview(
+    client: &mut Client,
+    progress: &mut Progress,
+    output: &mut Output,
+    json: bool,
+    emit_preview: bool,
+) -> Result<()> {
+    let ServerResult::TurnPreview(preview) = request(
+        client,
+        ClientAction::GetTurnPreview {
+            run_id: progress.run.id,
+            after: progress.preview.clone(),
+        },
+    )
+    .await?
+    else {
+        return Err("daemon returned the wrong preview response".into());
+    };
+    let Some(preview) = preview.filter(|preview| preview.lease == progress.lease) else {
+        return Ok(());
+    };
+    progress.preview = Some(PreviewCursor {
+        stream_id: preview.stream_id.clone(),
+        revision: preview.revision,
+    });
+    progress.wait = (preview.phase == TurnPhase::WaitingForModel)
+        .then_some(preview.wait)
+        .flatten();
+    if json && emit_preview {
+        output.json(serde_json::json!({"version":1,"type":"preview","run_id":progress.run.id,"preview":preview})).await?;
+    }
+    for notice in &preview.notices {
+        if progress.notices.contains(notice) {
+            continue;
+        }
+        progress.notices.push(notice.clone());
+        if json {
+            output
+                .json(serde_json::json!({"version":1,"type":"notice","run_id":progress.run.id,"text":notice}))
+                .await?;
+        } else {
+            eprintln!("Warning: {notice}");
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn bind(client: &mut Client, session_id: SessionId) -> Result<(Session, bool)> {

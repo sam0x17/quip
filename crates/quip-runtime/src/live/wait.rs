@@ -6,8 +6,13 @@
 //! It reads the journal on entry, after a commit to the chat, and for every
 //! new snapshot except one that only grew the stream the client already
 //! follows while it generates: that one is answered without a read.
+//!
+//! The answer comes with the delivery of the notices of the preview it
+//! holds, for the caller to make once the answer is written. A preview read
+//! but withheld, because the page did not reach the chat's head, delivers
+//! nothing.
 
-use super::LivePreviews;
+use super::{Delivery, LivePreviews};
 use crate::{execution::store_error, journal::JournalHandle};
 use quip_types::*;
 use std::time::Duration;
@@ -34,13 +39,14 @@ struct Page {
 }
 
 /// Answers a [`ClientAction::WaitEvents`] from `journal`, and from
-/// `previews` when the daemon runs turns. The journal and previews are the
-/// connection's: an ephemeral chat's own when it is bound.
+/// `previews` when the daemon runs turns, with the delivery of the answered
+/// preview's notices. The journal and previews are the connection's: an
+/// ephemeral chat's own when it is bound.
 pub(crate) async fn wait_events(
     journal: &JournalHandle,
     previews: Option<&LivePreviews>,
     request: WaitEvents,
-) -> Result<EventWait, ProtocolError> {
+) -> Result<(EventWait, Option<Delivery>), ProtocolError> {
     let WaitEvents {
         session_id,
         after,
@@ -58,12 +64,12 @@ pub(crate) async fn wait_events(
     loop {
         // Snapshot before reading, so the read that follows holds whatever
         // the executor committed before it stored this snapshot.
-        let snapshot =
-            watched.and_then(|(watch, previews)| previews.get(watch.run_id, watch.after.as_ref()));
+        let snapshot = watched
+            .and_then(|(watch, previews)| previews.fetch(watch.run_id, watch.after.as_ref()));
         let after_commits = snapshot
             .as_ref()
             .zip(watched)
-            .is_some_and(|(snapshot, (watch, _))| !only_growth(snapshot, watch));
+            .is_some_and(|(snapshot, (watch, _))| !only_growth(&snapshot.preview, watch));
         if page.is_none() || committed || after_commits {
             page = Some(read(journal, session_id, after, limit).await?);
             #[cfg(test)]
@@ -82,13 +88,18 @@ pub(crate) async fn wait_events(
             // including all of them when it reads only the heads.
             let reached = events.last().map_or(after, |event| event.sequence);
             let drained = reached >= session_head;
-            return Ok(EventWait {
+            let (preview, delivery) = match snapshot.filter(|_| drained) {
+                Some(fetched) => (Some(fetched.preview), fetched.delivery),
+                None => (None, None),
+            };
+            let wait = EventWait {
                 timed_out: !fresh && limit != 0 && commits.is_some(),
                 events,
                 head,
                 session_head,
-                preview: snapshot.filter(|_| drained),
-            });
+                preview,
+            };
+            return Ok((wait, delivery));
         }
         committed = false;
         tokio::select! {
