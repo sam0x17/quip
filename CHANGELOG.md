@@ -67,6 +67,22 @@ journal format or the library APIs.
   while a chat is open. An older service keeps the earlier Enter, which
   copies the command, and says the service is older. The protocol is
   unchanged.
+- On a Mac, the managed oMLX engine serves every installed curated model, so
+  a chat can switch to `qwen4-standard` in `/model` while another stays on
+  `qwen4-abliterated`. Each start of the engine stages the configured model
+  as before and each other installed model with one instance, the alias
+  `local-ID` and the context ceiling of its own capacity receipt, or the
+  conservative fallback without one; a model installed while the engine runs
+  joins at its next start. The engine keeps one model loaded at a time: a
+  request for another model waits, shown as `Loading the model…` and
+  `• loading MODEL` on the path line, until the loaded model has no request
+  in flight, and Quip then unloads it before the other model loads. The loaded
+  model is preferred for up to two minutes, and a chat between two of its
+  requests keeps it for ten seconds, so two chats on two models take turns
+  in bursts. Each local model row says whether a measurement sets its
+  ceiling and whether the engine has it loaded (`local`, additive; the
+  protocol stays at 11), and `capacity/applied.json` records each model's
+  limits in its schema version 2.
 - Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
   or `"all"`, every GPU that can run the model, including one added later;
   otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set

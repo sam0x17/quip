@@ -3470,7 +3470,9 @@ to download in this terminal.` An answer this quip cannot read, as from a
 later service, is an error that names `quip restart`, never a missing
 service. An installed model is used like a downloaded one: choose it in
 `/settings` on the Model row, which restarts the service to load it; the
-job's last line says so.
+job's last line says so. On a Mac the managed oMLX engine also serves every
+installed model from its next start, so a chat can pick it in `/model`
+([Installed models in the oMLX engine](#installed-models-in-the-omlx-engine)).
 
 In the TUI, `/model` starts and follows the same jobs: Enter on an Available
 row, or `/model install ID`, opens the install screens, and the footer shows a
@@ -3606,6 +3608,80 @@ service is older;
 `--detach` without a service; 1 for other failures and a job another client
 cancelled; and 130 for Ctrl-C. `quip model download` exits 3 with the
 state above when a job or another process holds the model's lock.
+
+### Installed models in the oMLX engine
+
+Each start of the managed oMLX engine stages every installed curated model,
+not only the configured one. A model is installed when its files match their
+verification receipt in the directory the settings give it and its reviewed
+code still hashes to its pins, as `quip model install` and `quip model
+download` leave it. The configured model stays the generation's default: it
+keeps the resolved instance count and the aliases `local-qwen4`,
+`local-qwen4-2` and so on, and its first instance is oMLX's default. Each
+other model gets one instance, `models/<id>-instance-1`, serving the alias
+`local-<id>` at its own context ceiling, with its own `trust_remote_code`
+and PLE offload only for a Qwen4. A generation with one model stages the
+bytes it always did. A model installed while the engine runs joins at the
+engine's next start: a daemon start, `quip engine start` or `restart`, or the
+relaunch after a capacity probe. A model whose reviewed code changed is left
+out with a line in the daemon's log that names its repair (`quip model
+download ID`), and the engine starts with the others. `quip model list`, `quip
+doctor` and other clients without a daemon list the installed models the
+same way. On Linux the llama.cpp router still serves only the configured
+model.
+
+Each other model has its own capacity profile: one instance, the settings'
+context pin if any, and its own receipt, `STATE/capacity/omlx-ID.json`, which
+a probe of that model as the configured one with one instance writes. Without
+a matching receipt it gets the conservative fallback. Its chat rows, the
+ceilings `/model` offers for it and the ceiling its requests are clamped to
+are its own; a chat's stored ceiling applies to whichever model it uses,
+clamped to that model's limit. `capacity/applied.json` has schema version 2:
+`models` records each other model's `model`, `receipt_digest`,
+`context_tokens`, `instances`, `automatic` and `reason`, and is left out for a
+single model. A record of schema 1 still reads. A build from before schema 2
+reports such a record as unreadable until a launch of its own rewrites it.
+The generation's SSD cache stays `managed-omlx/cache-VERSION-ID-REVISION` of
+the configured model, shared by every model in the generation under its one
+64 GB cap; oMLX keys its entries by each model's path in the generation, so
+no directory is renamed.
+
+The engine keeps one model loaded at a time, since each curated model takes
+most of the memory budget and a receipt measures a model alone. The residency
+gate (`engine/residency.rs`) admits a request only for the loaded model, or
+for any model while none is loaded. A request for another model waits until
+the loaded model has no request in flight, then Quip unloads it explicitly
+with `POST /admin/api/models/<id>-instance-<n>/unload` for each of its
+instances, with the generation's key, before the request is sent, instead of
+leaving oMLX to evict it under memory pressure. An instance oMLX has not
+loaded (400) or does not list (404) counts as unloaded. A failed unload is
+tried three times, a second apart, and the gate then goes on. The unload runs
+on its own task, so a request cancelled while it waits never leaves the
+engine half switched. The waiting turn shows `TurnWait::Model`: the terminal
+chat's progress row says `Loading the model…` and its path line adds
+`• loading MODEL`, and print mode says `quip: Loading the model…`. The wait
+holds the waiting request's own slot, which only its model uses, and nothing
+of the loaded model's.
+
+Switching costs a full load, about 11 to 21 seconds for Qwen4, so the gate
+prefers the loaded model. A request for it is admitted while
+another model waits, until the oldest request for another model has waited
+120 seconds; from then on new requests for the loaded model wait, it drains,
+and the other model loads. A chat whose last request on the loaded model
+ended less than 10 seconds ago, such as one running the tools that request
+called, keeps the model that long before a request of another chat unloads
+it, within the same 120 seconds. Two chats on two models therefore alternate
+in bursts instead of reloading at every request.
+
+Each local row of `ListChatModels` and `GetChatModels` carries `local`:
+`receipt` is `measured` when a measurement on this host sets the model's
+ceiling and `fallback` otherwise, and `resident` says whether the engine has
+the model loaded or is loading it, as far as Quip knows: the model it last
+admitted a request for and has not unloaded since, until the engine's idle
+timeout has passed since that model's last request. The field is additive
+and left out for other models and by older daemons, which a client reads as
+before; a later receipt source reads as `unknown`. `PROTOCOL_VERSION` stays
+at 11.
 
 ### Download retries and transport failures
 
