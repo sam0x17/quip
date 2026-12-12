@@ -568,6 +568,137 @@ fn an_automatic_outcome_is_dismissed_for_every_terminal_and_ends_with_its_daemon
     assert_eq!(saved, "r1\n0193a0b0-0000-7000-8000-00000000000b\n");
 }
 
+/// The chat's state at the unmeasured host's conservative ceiling.
+fn conservative_state(app: &App) -> ChatModelState {
+    let mut state = model_state(app);
+    conservative(&mut state);
+    state
+}
+
+/// Attach the app's chat again, as a terminal starts on it, with a last
+/// reply whose request used `used` tokens of context.
+fn attach_with_context(app: &mut App, used: u64) {
+    let session = app.session.clone().unwrap();
+    let branch = app.branch.clone().unwrap();
+    let mut reply = Message::text(Role::Assistant, "Done.");
+    reply.usage = Some(TokenUsage {
+        input: used,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+    });
+    let node = ConversationNode {
+        id: NodeId::new(),
+        session_id: session.id,
+        branch_id: branch.id,
+        parent: None,
+        payload: NodePayload::Message(reply),
+        created_at: 1,
+    };
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session),
+        branch,
+        nodes: vec![node],
+        run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
+    });
+}
+
+/// A terminal that starts on an unmeasured host leaves the ceiling to the
+/// banner, whether the chat's limits or the capacity arrive first, and
+/// stays quiet as the same state is read again. A lower ceiling later in
+/// the session is still said.
+#[test]
+fn startup_on_an_unmeasured_host_leaves_the_ceiling_to_the_banner() {
+    for capacity_first in [false, true] {
+        let mut app = attached();
+        let mut state = conservative_state(&app);
+        if capacity_first {
+            capacity(&mut app, status(None));
+        }
+        chat_model_update(&mut app, &state, None);
+        if !capacity_first {
+            capacity(&mut app, status(None));
+        }
+        assert!(app.probe.banner.is_some());
+        assert!(ceiling_notice(&mut app, 120).is_empty());
+        chat_model_update(&mut app, &state, None);
+        capacity(&mut app, status(None));
+        let screen = drawn_screen(&mut app, 120, 30);
+        assert!(!screen.contains("Context ceiling:"), "{screen}");
+
+        state.context_limit = 131_072;
+        state.display.context_tokens = 131_072;
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(
+            ceiling_notice(&mut app, 120),
+            [
+                " Context ceiling: 131,072 tokens, a conservative default until /probe measures. \
+                 A longer chat compacts next turn."
+            ]
+        );
+    }
+}
+
+/// A chat whose last request was already longer than the ceiling is told
+/// at startup, once, since its next turn compacts it; one at the ceiling
+/// is not.
+#[test]
+fn startup_with_a_chat_longer_than_the_ceiling_says_it_compacts() {
+    let mut app = attached();
+    attach_with_context(&mut app, 300_000);
+    let state = conservative_state(&app);
+    chat_model_update(&mut app, &state, None);
+    capacity(&mut app, status(None));
+    assert!(app.probe.banner.is_some());
+    let notice = [
+        " Context ceiling: 262,144 tokens, a conservative default until /probe \
+                  measures. A longer chat compacts next turn.",
+    ];
+    assert_eq!(ceiling_notice(&mut app, 120), notice);
+    chat_model_update(&mut app, &state, None);
+    let said = app
+        .transcript
+        .rows(120)
+        .iter()
+        .filter(|row| row.to_string().contains("Context ceiling:"))
+        .count();
+    assert_eq!(said, 1);
+
+    let mut full = attached();
+    attach_with_context(&mut full, 262_144);
+    let state = conservative_state(&full);
+    chat_model_update(&mut full, &state, None);
+    assert!(ceiling_notice(&mut full, 120).is_empty());
+}
+
+/// Once an earlier terminal dismissed the banner, a later one starts
+/// without it and without the notice, unless its chat is already longer
+/// than the ceiling.
+#[test]
+fn startup_after_the_banner_was_dismissed_stays_quiet_unless_the_chat_is_longer() {
+    let state = tempfile::tempdir().unwrap();
+    let (actions, _messages) = mpsc::channel(8);
+    let mut first = attached();
+    first.probe = crate::app::probe::Probe::new(Some(state.path()));
+    capacity(&mut first, status(None));
+    press(&mut first, &actions, KeyCode::Esc);
+    assert!(first.probe.banner.is_none());
+
+    for (used, told) in [(0, false), (200_000, false), (300_000, true)] {
+        let mut later = attached();
+        later.probe = crate::app::probe::Probe::new(Some(state.path()));
+        attach_with_context(&mut later, used);
+        let models = conservative_state(&later);
+        chat_model_update(&mut later, &models, None);
+        capacity(&mut later, status(None));
+        assert!(later.probe.banner.is_none());
+        assert_eq!(!ceiling_notice(&mut later, 120).is_empty(), told, "{used}");
+    }
+}
+
 /// The context row names an unmeasured or stale ceiling and offers a
 /// re-probe with `p`; the panel shows the memory mode, read-only, and
 /// where to change it.

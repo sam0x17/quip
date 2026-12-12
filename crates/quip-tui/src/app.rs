@@ -557,7 +557,7 @@ struct App {
     /// The footer's note on the user service's update queue.
     service_notice: Option<String>,
     /// The conservative context ceiling and reason this process last
-    /// announced, so each is said once.
+    /// announced, or found as it attached the chat, so each is said once.
     conservative_context: Option<(u64, String)>,
     /// Capacity, the `/probe` modal, its footer segment and the banner.
     probe: probe::Probe,
@@ -2859,6 +2859,17 @@ mod tests {
             .collect()
     }
 
+    /// Make `state` the unmeasured host's conservative 262,144 tokens,
+    /// below the 1,048,576 configured.
+    pub(super) fn conservative(state: &mut ChatModelState) {
+        state.context_limit = 262_144;
+        state.display.context_tokens = 262_144;
+        state.context_choices = vec![16_384, 32_768, 65_536, 131_072, 262_144];
+        state.context_reason =
+            "conservative automatic limit; not measured on this host; configured 1,048,576".into();
+        state.context_conservative = true;
+    }
+
     /// A daemon at an unmeasured host's conservative ceiling is announced
     /// once, with the compaction it causes and `/probe`, including one
     /// that an automatic update relaunched below the previous limit; a
@@ -2881,15 +2892,6 @@ mod tests {
         assert_eq!(announced(&mut app), 0);
 
         // The relaunched daemon runs the fallback; refreshes repeat it.
-        let conservative = |state: &mut ChatModelState| {
-            state.context_limit = 262_144;
-            state.display.context_tokens = 262_144;
-            state.context_choices = vec![16_384, 32_768, 65_536, 131_072, 262_144];
-            state.context_reason =
-                "conservative automatic limit; not measured on this host; configured 1,048,576"
-                    .into();
-            state.context_conservative = true;
-        };
         conservative(&mut state);
         chat_model_update(&mut app, &state, None);
         chat_model_update(&mut app, &state, None);

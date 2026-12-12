@@ -449,6 +449,8 @@ impl App {
             .state
             .as_ref()
             .map(|state| state.preferences.revision);
+        // The first state since the chat was attached, as at startup.
+        let attached = self.models.state.is_none();
         if let Some(state) = state {
             self.models.state = Some(state);
         }
@@ -482,7 +484,7 @@ impl App {
             }
             return;
         }
-        self.announce_conservative_context();
+        self.announce_conservative_context(attached);
         let Some(state) = &self.models.state else {
             return;
         };
@@ -534,7 +536,12 @@ impl App {
     /// and that `/probe` measures. A daemon that an automatic update
     /// restarted with a lower ceiling is announced at the next refresh,
     /// before the chat's next turn compacts it.
-    fn announce_conservative_context(&mut self) {
+    ///
+    /// The state a chat starts or is attached with is recorded as said
+    /// without a notice: the capacity banner says the host is unmeasured,
+    /// and the footer and `/model` show the ceiling. Only a chat already
+    /// longer than the ceiling, which its next turn compacts, is told then.
+    fn announce_conservative_context(&mut self, attached: bool) {
         let Some(state) = self.models.state.as_ref() else {
             return;
         };
@@ -543,19 +550,25 @@ impl App {
             self.conservative_context = None;
             return;
         }
-        let announced = (state.context_limit, state.context_reason.clone());
-        if self.conservative_context.as_ref() == Some(&announced) {
+        let limit = state.context_limit;
+        let announced = (limit, state.context_reason.clone());
+        let changed = self.conservative_context.as_ref() != Some(&announced);
+        self.conservative_context = Some(announced);
+        let say = if attached {
+            self.context_used() > limit
+        } else {
+            changed
+        };
+        if !say {
             return;
         }
         // One row at 120 columns and two at 80. Why the daemon chose the
         // ceiling stays in `/model`, `/session` and `/settings`.
-        let message = format!(
+        self.notice(format!(
             "Context ceiling: {} tokens, a conservative default until /probe measures. A \
              longer chat compacts next turn.",
-            grouped(state.context_limit)
-        );
-        self.conservative_context = Some(announced);
-        self.notice(message);
+            grouped(limit)
+        ));
     }
 
     pub(super) fn apply_requested_chat_model(&mut self, actions: &mpsc::Sender<Action>) {
