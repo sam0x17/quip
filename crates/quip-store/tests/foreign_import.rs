@@ -845,12 +845,24 @@ fn reseal(text: &str) -> String {
 /// transaction: at a load average near 50, the same unoptimized import took
 /// from 0.6 to 3 s while its CPU time stayed between 0.51 and 0.55 s.
 ///
+/// CPU time grows with load too, though less: it includes the kernel's work
+/// for the thread and its waits for memory, and in a Linux virtual machine
+/// whose kernel reports no steal time, as Docker's on a Mac, the time the
+/// host gives the thread's processor to others. An import that misses the
+/// limit is therefore also measured against [`reference_work`], the same
+/// number of rows inserted into a fresh database on the same thread just
+/// after it, which a busy machine slows as well. The import costs 3.4 to 4
+/// times the reference on an idle Apple M5 Max and in a Linux container, so
+/// [`REFERENCE_FACTOR`] times it is about the CPU limit there; under load
+/// the import stayed under 4.9 times it while its CPU time rose to 0.8 s.
+///
 /// Either way the best of three runs counts, since a moment of load
 /// lengthens the wall time and a slower core uses more CPU time for the
 /// same work.
 #[test]
 fn a_maximum_import_commits_in_one_short_transaction() {
     const DEBUG_SLOWDOWN: u32 = 8;
+    const REFERENCE_FACTOR: u32 = 12;
     let optimized = !cfg!(debug_assertions);
     let nodes = if optimized {
         quip_store::MAX_FOREIGN_NODES
@@ -862,7 +874,7 @@ fn a_maximum_import_commits_in_one_short_transaction() {
     } else {
         std::time::Duration::from_secs(2) / 10 * DEBUG_SLOWDOWN
     };
-    let mut best = std::time::Duration::MAX;
+    let mut attempts = Vec::new();
     for _ in 0..3 {
         let mut journal = journal();
         // Two notices and three nodes per turn.
@@ -879,16 +891,64 @@ fn a_maximum_import_commits_in_one_short_transaction() {
         let elapsed = started.elapsed();
         eprintln!("committed {count} imported nodes in {work:?} of CPU time, {elapsed:?} in all");
         assert_eq!(outcome.revision.entry_count, count as u64);
-        best = best.min(if optimized { elapsed } else { work });
-        if best < limit {
-            break;
+        if optimized {
+            if elapsed < limit {
+                return;
+            }
+            attempts.push(format!("{elapsed:?}"));
+            continue;
+        }
+        if work < limit {
+            return;
+        }
+        let reference = reference_work(count);
+        eprintln!("the reference took {reference:?} of CPU time");
+        if work < reference * REFERENCE_FACTOR {
+            return;
+        }
+        attempts.push(format!("{work:?} of CPU time, the reference {reference:?}"));
+    }
+    let over = if optimized {
+        format!("{limit:?}")
+    } else {
+        format!("{limit:?} and {REFERENCE_FACTOR} times the reference")
+    };
+    panic!(
+        "the import transaction took {}, over {over}",
+        attempts.join("; ")
+    );
+}
+
+/// The CPU time this thread takes to insert `rows` rows of 512 bytes, each
+/// under a unique key, into a fresh database in one transaction, committed
+/// as the journal commits.
+fn reference_work(rows: usize) -> std::time::Duration {
+    let temp = tempfile::tempdir().unwrap();
+    let started = thread_cpu_time();
+    let mut connection = Connection::open(temp.path().join("reference.sqlite3")).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             CREATE TABLE rows(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, body BLOB NOT NULL);",
+        )
+        .unwrap();
+    let transaction = connection.transaction().unwrap();
+    {
+        let mut insert = transaction
+            .prepare("INSERT INTO rows(key, body) VALUES (?1, ?2)")
+            .unwrap();
+        let mut body = [0_u8; 512];
+        for row in 0..rows {
+            body[..8].copy_from_slice(&u64::try_from(row).unwrap().to_le_bytes());
+            insert
+                .execute(rusqlite::params![digest(&body), &body[..]])
+                .unwrap();
         }
     }
-    let clock = if optimized { "" } else { " of CPU time" };
-    assert!(
-        best < limit,
-        "the import transaction took {best:?}{clock}, over {limit:?}"
-    );
+    transaction.commit().unwrap();
+    drop(connection);
+    thread_cpu_time() - started
 }
 
 /// The CPU time the calling thread has used.

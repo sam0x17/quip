@@ -95,11 +95,11 @@ pub(crate) struct ModelListing {
 #[derive(Args)]
 pub(crate) struct ModelDownload {
     /// Model variant to download. Defaults to qwen4-abliterated.
-    #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
+    #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
     model: Option<String>,
     /// Select the model by name instead of the positional argument.
     #[arg(long = "model", value_name = "MODEL", conflicts_with = "model",
-          value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
+          value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
     model_flag: Option<String>,
     /// Save and use an override directory for this model.
     #[arg(long, value_name = "DIRECTORY")]
@@ -154,7 +154,10 @@ pub(crate) async fn run(
         Err(error) => return Err(error.into()),
     };
     let (destination, settings) = destination(&store, &config, model, args.destination.as_deref())?;
-    if platform_weights::verified_model_path(&config, model.id, &destination).is_err() {
+    // A stale receipt downloads again. So does reviewed remote code that no
+    // longer hashes to its pins under a receipt that still matches, a change
+    // that kept the files' identities; either way the download repairs it.
+    if platform_weights::ready_model_path(&config, model.id, &destination).is_err() {
         let fetch = ModelFetch::for_settings(&settings, model, &manifest, &destination);
         let token = DownloadCancellation::new();
         let operation = async {

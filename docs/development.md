@@ -524,7 +524,9 @@ the daemon uses and why, and the system prompt's and tools' tokens; change the
 backend with `quip setup`. The MCP and extension pages list each entry as
 enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
 `quip settings edit`. **Terminal interface**, after **Appearance**, opens the
-`[ui]` rows that "Terminal preferences" below describes.
+`[ui]` rows that "Terminal preferences" below describes and, between Quiet
+startup and Double Escape, **Default project trust**, the fallback that
+[Project trust](#project-trust) describes.
 
 With managed oMLX, `/settings` also selects the model, sets the RAM-limited
 instance count, and sets the idle unload interval in seconds. Without a capacity measurement
@@ -2762,8 +2764,13 @@ shows and whether its folder counts as trusted for project skills.
 The settings file accepts a fallback for a folder that no decision covers:
 `default_project_trust = "ask"`, the default, which the file leaves out,
 `"always"` or `"never"`. `quip settings set default_project_trust always`
-sets it from a shell, and setting `ask` removes the line. The daemon reads it
-at every trust check, so a change applies at the next model request or call.
+sets it from a shell, and setting `ask` removes the line. The **Default
+project trust** row on the Terminal interface page of `/settings` goes from
+`Ask` to `Always trust`, `Never trust` and back, with the description
+`Fallback behavior when no saved trust decision decides project trust`, and
+saves each value at once, as "Terminal preferences" describes. The daemon
+reads it at every trust check, so a change applies at the next model request
+or call, in every chat, with no restart.
 A build without project trust starts no project MCP servers or extensions
 and leaves `<state>/trust/` alone, but refuses a settings file that sets
 `default_project_trust`, so remove that line before rolling back to one.
@@ -2980,7 +2987,10 @@ new or changed resources, `Project resources changed since they were
 trusted. New or changed MCP servers and extensions are ignored. Use /trust
 to review them.` When a turn ends the client reads the folder again, and
 resources that changed during it add the second line, once for each set of
-resources. The startup listing counts the project resources that do not
+resources. When a new **Default project trust** saved in `/settings` stops
+resources that had started in the chat, the line that fits the folder
+follows; no question asks about them until `/reload` or the chat is next
+opened. The startup listing counts the project resources that do not
 start in a row of their own, by kind, and the folder's trust problems, such
 as `Project resources ignored until trusted: 2 MCP servers, 1 extension
 (/trust) · 1 project trust problem`. Ctrl+O names each resource under
@@ -3373,6 +3383,36 @@ read) and `in_use`. `list` adds `verification` (`verified` or `unknown`, with a
 `external_endpoint`. Neither command writes anything or needs a daemon, and
 both exit 0. `/model` shows the same models in its **Available** section
 ([Terminal controls](#terminal-controls)).
+
+Each Qwen4 snapshot carries four Python files that its configuration names for
+the tokenizer and processor: `encoding_qwen4.py`, `tokenization_qwen4.py`,
+`processing_qwen4.py` and `qwen4_detector.py`. The catalog lists them as the
+code reviewed for each model (`mac_remote_code`), and the embedded snapshot of
+the model's pinned revision gives each one's length and SHA-256. Every staging
+of an oMLX generation, for production or a probe, hashes them again. Each
+instance's entry in the staged `model_settings.json` gets `trust_remote_code:
+true` only while every listed file is a regular file directly in the model
+directory, not a link, whose length and digest match its pin; a model the
+catalog reviewed no code for stages `false`. The verification receipt binds
+each file's identity: its device and inode, length, mode, and modification and
+change times. Writing, replacing or removing a reviewed file therefore already
+makes the receipt stale, and the rehash at staging is defence in depth against
+a change that keeps the identity, such as silent corruption. Either way the
+engine does not start, and nothing is staged. When the model has a receipt for
+its directory and a reviewed file there no longer matches its pin, `quip
+doctor`'s `backend` line, a daemon start, `quip engine start` and a capacity
+probe say `qwen4-standard's reviewed tokenizer code changed on disk; run quip
+model download qwen4-standard to repair it` rather than the stale receipt's
+message (`ready_model_path`). A model never verified in its directory, such as
+one still downloading, keeps the receipt's own message. That command
+downloads a model whose receipt is stale, and checks the reviewed files before
+it skips one whose receipt matches, so it fetches the changed file again and
+verifies the model. oMLX runs as `python -I` with `--no-hf-cache` and an
+emptied environment that holds only a private `HOME` (the generation
+directory), `PATH`, `HF_HUB_OFFLINE=1` and `TOKENIZERS_PARALLELISM=false`, so
+model code cannot fetch more code from the Hub. The llama.cpp router likewise
+runs with `--offline`, an emptied environment and its generation directory as
+`HOME`.
 
 ### Model install jobs
 
@@ -7828,9 +7868,11 @@ name, then `ID`, `Repository` and `Commit` (the pinned revision), `Download`
 (what is left, as `49.8 GB (12.3 GB of 62.1 GB already here)`, or `nothing:
 every file is here and needs only verifying`), `Free disk` (what is left after
 the install where the files go, or, in the warning color, how much more it
-needs with the margin the service keeps free), `License` when the catalog
-names one, and on Linux `Quantization` (`Q3_K_M, the one Quip offers on this
-platform`), with **Install** and **Back**. The host computes these from the
+needs with the margin the service keeps free), `License` (the license the
+catalog records for the model, `Apache-2.0` for both Qwen4 models), and on
+Linux `Quantization` (`Q3_K_M, the one Quip offers on this platform`), with
+**Install** and **Back**. A terminal too short for every line leaves out the
+sentence about the Quip service first. The host computes these from the
 same receipts and catalog as `quip model available`, so the TUI never reads
 the catalog itself. Install sends `ModelCommand::Install` with a new command
 ID and shows **Downloading model**: the job's message, a 40-cell bar with the
@@ -8447,6 +8489,7 @@ only writer of its key in the panel:
 | **Editor padding** | Terminal interface | `ui.editor_padding_x` |
 | **Autocomplete rows** | Terminal interface | `ui.autocomplete_max_visible` |
 | **Quiet startup** | Terminal interface | `ui.quiet_startup`, shown as `off`, `header only` or `on` |
+| **Default project trust** | Terminal interface | `default_project_trust`, shown as `Ask`, `Always trust` or `Never trust` |
 | **Double Escape** | Terminal interface | `ui.double_escape_action`, shown as `open /tree`, `open /fork` or `nothing` |
 | **Tree filter** | Terminal interface | `ui.tree_filter_mode` |
 | **TUI mode** | Terminal interface | `ui.tui_mode` |
@@ -8465,7 +8508,12 @@ compaction changes the footer's `(auto)` and the next turn's compaction, Block
 images the next model request, Editor padding and Autocomplete rows the editor
 and its menu, and Show thinking the transcript. The double-Escape action and
 the tree filter apply when they are next used, and Quiet startup when a
-terminal next starts. TUI mode switches the layout and says `TUI mode:
+terminal next starts. Default project trust is read by the daemon at its next
+trust check, in every chat; once it is saved, the terminal reads the chat's
+project trust, inventory and extension commands again without a status, so
+the startup listing and the slash menu follow resources the new fallback
+starts or stops, and resources it stops add the chat's project trust
+warning line. TUI mode switches the layout and says `TUI mode:
 regular` or `TUI mode: fullscreen`; while transcript search, the model panel,
 `/tree` or a dialog is open, the row keeps its value and the status says
 `Close active overlays before changing TUI mode`. Leaving fullscreen returns
@@ -9031,9 +9079,13 @@ result, not an unknown effect, once its whole process group is verified
 stopped and its output pipes are closed. The model reads the result, which
 says that changes made before the stop remain and that a process that left the
 group may still be running, and the turn continues. A process outside the group
-that still holds the output pipes keeps the call `outcome_unknown`. A user
-abort, a capture failure, and a stop whose cleanup cannot be verified still
-leave the call `outcome_unknown`. A `!` shell command stopped the same way
+that still holds the output pipes keeps the call `outcome_unknown`. On macOS a
+new pipe closes on `exec` only a moment after it is made, and a process started
+in that moment inherits it, so Quip's tools never make a pipe while they start
+a process: no command they start can hold another call's pipes. A process that
+other parts of Quip start, such as a model engine, still can.
+A user abort, a capture failure, and a stop whose cleanup cannot be verified
+still leave the call `outcome_unknown`. A `!` shell command stopped the same way
 reports that it did not finish normally.
 
 ### Session and run inspection
@@ -11450,9 +11502,12 @@ quip-types` without the feature and checks that the normal dependency trees of
 `quip-cli` and the workspace build `quip-types` without it.
 
 `quip_types::fault::KNOWN_POINTS` lists the points; each accepts only the
-actions its call site can perform. No production code calls them yet: the
-journal, settings, blob, environment, setup, executor and workspace sites land
-with the failure-matrix rows that use them.
+actions its call site can perform. Production code calls one so far,
+`settings.vanished_grace_ms`: a `param` there sets how long a `settings.toml`
+that disappeared keeps its last contents in force, one second otherwise, so a
+test can keep an editor's rename window open however slow the machine. The
+journal, settings write, blob, environment, setup, executor and workspace
+sites land with the failure-matrix rows that use them.
 
 A `quip` process reads its plan once, from `QUIP_FAULTS`, after the hidden
 `__exec-gate`, `__shell-guard` and clipboard helpers have returned, so those

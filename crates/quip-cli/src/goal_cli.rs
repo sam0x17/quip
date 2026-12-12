@@ -1,8 +1,8 @@
 use clap::{Args, Subcommand};
-use quip_runtime::{Client, RuntimePaths};
+use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::{
-    Billing, ChatModelState, ClientAction, CommandId, GoalId, GoalRequest, GoalSpec, GoalTarget,
-    GoalUserCommand, ServerResult, SessionId,
+    Billing, ChatModelState, ClientAction, CommandId, ErrorCode, GoalId, GoalRequest, GoalSpec,
+    GoalTarget, GoalUserCommand, ServerResult, SessionId,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -95,7 +95,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: GoalArgs) -> Result<()> {
         args.command,
         GoalAction::Create(_) | GoalAction::Queue(_) | GoalAction::Replace { .. }
     );
-    let (goal_id, command) = match args.command {
+    let (goal_id, mut command) = match args.command {
         GoalAction::Status(target) => {
             let result = client
                 .request(ClientAction::GetGoal {
@@ -163,13 +163,30 @@ pub(crate) async fn run(paths: RuntimePaths, args: GoalArgs) -> Result<()> {
             (target.id, GoalUserCommand::Reopen { target })
         }
     };
-    let result = client
-        .request(ClientAction::GoalCommand(Box::new(GoalRequest {
-            id: request_id,
-            session_id,
-            command,
-        })))
-        .await?;
+    let mut refreshes = 0;
+    let result = loop {
+        let sent = client
+            .request(ClientAction::GoalCommand(Box::new(GoalRequest {
+                id: request_id,
+                session_id,
+                command: command.clone(),
+            })))
+            .await;
+        match sent {
+            Err(RuntimeError::Remote(error))
+                if error.code == ErrorCode::Conflict && refreshes < STOP_REFRESHES =>
+            {
+                match refreshed(&mut client, session_id, &command).await? {
+                    Some(current) => {
+                        command = current;
+                        refreshes += 1;
+                    }
+                    None => return Err(RuntimeError::Remote(error).into()),
+                }
+            }
+            sent => break sent?,
+        }
+    };
     let ServerResult::GoalCommand(receipt) = result else {
         return Err("daemon returned the wrong goal command response".into());
     };
@@ -227,6 +244,35 @@ fn goal_notice(state: &ChatModelState) -> Option<String> {
         )),
         Billing::Free => None,
     }
+}
+
+/// How many times a pause or cancel goes again to a goal that moved on.
+const STOP_REFRESHES: u32 = 4;
+
+/// `command` aimed at the goal's current revision, when it is a pause or a
+/// cancel refused because the goal moved on since it was read. The command
+/// line reads the revision itself, just before the command, and shows it to
+/// no one, while a running goal advances it at every attempt. A stop means
+/// the same at any revision of its goal, so it goes again to the same goal;
+/// the goal's state now decides whether it applies. `None` for another
+/// command, whose meaning can depend on what the goal was, and when the
+/// goal has not moved on, so the refusal had another reason.
+async fn refreshed(
+    client: &mut Client,
+    session_id: SessionId,
+    command: &GoalUserCommand,
+) -> Result<Option<GoalUserCommand>> {
+    let (GoalUserCommand::Pause { target } | GoalUserCommand::Cancel { target }) = command else {
+        return Ok(None);
+    };
+    let current = resolve(client, session_id, Some(target.id)).await?;
+    if current.revision == target.revision {
+        return Ok(None);
+    }
+    Ok(Some(match command {
+        GoalUserCommand::Pause { .. } => GoalUserCommand::Pause { target: current },
+        _ => GoalUserCommand::Cancel { target: current },
+    }))
 }
 
 async fn resolve(
@@ -333,5 +379,195 @@ mod notice_tests {
             ..ChatModel::default()
         };
         assert_eq!(goal_notice(&state(local)), None);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use quip_types::{
+        BlobRef, GoalCheckpoint, GoalOperationOutcome, GoalRecord, GoalSlot, GoalStatusKind,
+        GoalView, ProtocolError,
+    };
+    use std::sync::{Arc, Mutex};
+
+    fn view(id: GoalId, session_id: SessionId, revision: u64) -> ServerResult {
+        ServerResult::Goal(Some(Box::new(GoalView {
+            record: GoalRecord {
+                id,
+                session_id,
+                revision,
+                slot: GoalSlot::Active,
+                queue_order: None,
+                checkpoint: GoalCheckpoint {
+                    controller_revision: revision,
+                    status: GoalStatusKind::Running,
+                    wake_at: None,
+                    attempt: None,
+                    state: BlobRef {
+                        sha256: "00".repeat(32),
+                        byte_length: 0,
+                        media_type: "application/json".into(),
+                    },
+                },
+            },
+            spec: GoalSpec {
+                objective: "keep going".into(),
+                criteria: Vec::new(),
+            },
+            reason: None,
+            work_items: Vec::new(),
+        })))
+    }
+
+    /// A daemon whose goal is at `revision`, which advances by one after
+    /// each status read while `advancing`, as a running goal's attempts do
+    /// between a read and a command. A command must name the revision the
+    /// goal is at, or it is refused as the daemon refuses it.
+    fn moving_goal(
+        paths: &RuntimePaths,
+        id: GoalId,
+        revision: Arc<Mutex<u64>>,
+        advancing: usize,
+    ) -> tokio::task::JoinHandle<Vec<ClientAction>> {
+        let mut reads = 0;
+        crate::fake_daemon::serve(paths, move |action| {
+            let mut current = revision.lock().unwrap();
+            match action {
+                ClientAction::GetGoal { session_id, .. } => {
+                    let answer = view(id, *session_id, *current);
+                    if reads < advancing {
+                        *current += 1;
+                    }
+                    reads += 1;
+                    Ok(answer)
+                }
+                ClientAction::GoalCommand(request) => {
+                    let (GoalUserCommand::Pause { target }
+                    | GoalUserCommand::Cancel { target }
+                    | GoalUserCommand::Edit { target, .. }) = &request.command
+                    else {
+                        panic!("unexpected command {request:?}");
+                    };
+                    if target.revision != *current {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Conflict,
+                            "conflict: goal changed; refresh its status and retry",
+                        ));
+                    }
+                    *current += 1;
+                    Ok(ServerResult::GoalCommand(GoalOperationOutcome {
+                        command_id: request.id,
+                        first_event: 1,
+                        last_event: 1,
+                    }))
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        })
+    }
+
+    /// The revisions the commands named, in order, and the goals the status
+    /// reads asked for.
+    fn sent(asked: &[ClientAction]) -> (Vec<u64>, Vec<Option<GoalId>>) {
+        let mut revisions = Vec::new();
+        let mut reads = Vec::new();
+        for action in asked {
+            match action {
+                ClientAction::GetGoal { goal_id, .. } => reads.push(*goal_id),
+                ClientAction::GoalCommand(request) => match &request.command {
+                    GoalUserCommand::Pause { target }
+                    | GoalUserCommand::Cancel { target }
+                    | GoalUserCommand::Edit { target, .. } => revisions.push(target.revision),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+        }
+        (revisions, reads)
+    }
+
+    /// A goal that runs on between the command line's read and its pause
+    /// or cancel is paused or cancelled at the revision it reached, and the
+    /// command goes again to the goal it read first, not to whichever goal
+    /// is active then.
+    #[tokio::test]
+    async fn a_stop_goes_again_to_the_same_goal_when_it_moved_on() {
+        for stop in [
+            GoalAction::Pause(TargetArgs { goal_id: None }),
+            GoalAction::Cancel(TargetArgs { goal_id: None }),
+        ] {
+            let (_root, paths) = crate::fake_daemon::paths();
+            let id = GoalId::new();
+            let session_id = SessionId::new();
+            let daemon = moving_goal(&paths, id, Arc::new(Mutex::new(4)), 2);
+            let args = GoalArgs {
+                session_id,
+                command: stop,
+            };
+            run(paths.clone(), args).await.unwrap();
+            let (revisions, reads) = sent(&daemon.await.unwrap());
+            assert_eq!(revisions, [4, 5, 6]);
+            assert_eq!(reads, [None, Some(id), Some(id)]);
+        }
+    }
+
+    /// A stop refused while the goal stayed where it was read is refused
+    /// for another reason, and is not sent again; nor is a goal that keeps
+    /// moving on followed for ever. An edit is never sent again.
+    #[tokio::test]
+    async fn only_a_stop_to_a_goal_that_moved_on_goes_again_and_only_a_few_times() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let id = GoalId::new();
+        let revision = Arc::new(Mutex::new(4));
+        let session_id = SessionId::new();
+        // The goal is at 4 but refuses the command as if it were not.
+        let refusing = crate::fake_daemon::serve(&paths, move |action| match action {
+            ClientAction::GetGoal { session_id, .. } => Ok(view(id, *session_id, 4)),
+            ClientAction::GoalCommand(_) => Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                "conflict: goal command ID was already used with another request",
+            )),
+            other => panic!("unexpected request {other:?}"),
+        });
+        let args = GoalArgs {
+            session_id,
+            command: GoalAction::Cancel(TargetArgs { goal_id: None }),
+        };
+        let refused = run(paths.clone(), args).await.unwrap_err();
+        assert!(refused.to_string().contains("already used"), "{refused}");
+        let (revisions, reads) = sent(&refusing.await.unwrap());
+        assert_eq!(revisions, [4]);
+        assert_eq!(reads, [None, Some(id)]);
+
+        let (_root, paths) = crate::fake_daemon::paths();
+        let daemon = moving_goal(&paths, id, revision.clone(), usize::MAX);
+        let args = GoalArgs {
+            session_id,
+            command: GoalAction::Pause(TargetArgs { goal_id: Some(id) }),
+        };
+        let refused = run(paths.clone(), args).await.unwrap_err();
+        assert!(refused.to_string().contains("goal changed"), "{refused}");
+        let (revisions, _) = sent(&daemon.await.unwrap());
+        assert_eq!(revisions.len(), 1 + STOP_REFRESHES as usize);
+
+        let (_root, paths) = crate::fake_daemon::paths();
+        *revision.lock().unwrap() = 4;
+        let daemon = moving_goal(&paths, id, revision, 1);
+        let args = GoalArgs {
+            session_id,
+            command: GoalAction::Edit {
+                spec: SpecArgs {
+                    objective: "keep going further".into(),
+                    criteria: Vec::new(),
+                },
+                target: TargetArgs { goal_id: None },
+            },
+        };
+        let refused = run(paths.clone(), args).await.unwrap_err();
+        assert!(refused.to_string().contains("goal changed"), "{refused}");
+        let (revisions, reads) = sent(&daemon.await.unwrap());
+        assert_eq!(revisions, [4]);
+        assert_eq!(reads, [None]);
     }
 }

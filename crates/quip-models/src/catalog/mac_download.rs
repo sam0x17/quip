@@ -56,14 +56,14 @@ const fn snapshot(path: &'static str, size: u64) -> TierFile {
 }
 
 const ABLITERATED_MAC: [QuantTier; 1] = [mac_tier(
-    &super::MODEL_CATALOG[0],
+    &super::ABLITERATED,
     &[snapshot(
         "Qwen4-35B-A3B-Uncensored-oQ8e-mtp",
         62_059_353_720,
     )],
 )];
 const STANDARD_MAC: [QuantTier; 1] = [mac_tier(
-    &super::MODEL_CATALOG[1],
+    &super::STANDARD,
     &[snapshot("Qwen4-35B-A3B-oQ8e-mtp", 62_059_354_716)],
 )];
 
@@ -77,10 +77,10 @@ pub fn mac_ladder(entry: &CatalogEntry) -> &'static [QuantTier] {
     }
 }
 
-/// Build the verified-download manifest for the selected Mac catalog entry.
-/// Every URL uses the catalog's immutable revision.
-pub fn mac_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest, DownloadError> {
-    let mut snapshots: BTreeMap<&str, Snapshot<'_>> = serde_json::from_str(SNAPSHOTS)
+/// The embedded snapshot of `entry`'s Mac pin. A snapshot of another
+/// repository or revision is refused.
+fn pinned_snapshot(entry: &CatalogEntry) -> Result<Snapshot<'static>, DownloadError> {
+    let mut snapshots: BTreeMap<&str, Snapshot<'static>> = serde_json::from_str(SNAPSHOTS)
         .map_err(|_| DownloadError::InvalidManifest("embedded Mac snapshot metadata is invalid"))?;
     let snapshot = snapshots
         .remove(entry.id)
@@ -93,7 +93,50 @@ pub fn mac_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest, D
             "embedded Mac snapshot differs from the catalog pin",
         ));
     }
+    Ok(snapshot)
+}
 
+/// One file of [`CatalogEntry::mac_remote_code`] as the entry's Mac
+/// snapshot pins it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteCodePin {
+    /// Its path in the snapshot.
+    pub path: &'static str,
+    pub size: u64,
+    /// Lowercase hex.
+    pub sha256: &'static str,
+}
+
+/// The pins of `entry`'s reviewed remote code, in its listed order, from
+/// the embedded snapshot of the catalog's revision. A listed path the
+/// snapshot does not pin is refused, so no reviewed file goes unpinned.
+pub fn mac_remote_code_pins(entry: &CatalogEntry) -> Result<Vec<RemoteCodePin>, DownloadError> {
+    let snapshot = pinned_snapshot(entry)?;
+    entry
+        .mac_remote_code
+        .iter()
+        .map(|path| {
+            snapshot
+                .files
+                .iter()
+                .find(|file| file.path == *path)
+                .map(|file| RemoteCodePin {
+                    path: file.path,
+                    size: file.size,
+                    sha256: file.sha256,
+                })
+                .ok_or(DownloadError::InvalidManifest(
+                    "the Mac snapshot does not pin every reviewed remote-code file",
+                ))
+        })
+        .collect()
+}
+
+/// Build the verified-download manifest for the selected Mac catalog entry.
+/// Every URL uses the catalog's immutable revision.
+pub fn mac_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest, DownloadError> {
+    let snapshot = pinned_snapshot(entry)?;
+    let pin = entry.mac_artifact;
     let mut base = Url::parse("https://huggingface.co").expect("constant download origin");
     base.path_segments_mut()
         .expect("HTTPS supports path segments")
@@ -153,5 +196,34 @@ mod tests {
             mac_download_manifest(&entry),
             Err(DownloadError::InvalidManifest(_))
         ));
+        assert!(matches!(
+            mac_remote_code_pins(&entry),
+            Err(DownloadError::InvalidManifest(_))
+        ));
+    }
+
+    /// Reviewed code is pinned by the snapshot or refused, and an entry that
+    /// lists none has none.
+    #[test]
+    fn remote_code_pins_come_only_from_the_snapshot() {
+        let mut entry = MODEL_CATALOG[1];
+        entry.mac_remote_code = &["tokenization_qwen4.py", "unreviewed.py"];
+        assert!(matches!(
+            mac_remote_code_pins(&entry),
+            Err(DownloadError::InvalidManifest(_))
+        ));
+        entry.mac_remote_code = &["tokenization_qwen4.py"];
+        let pins = mac_remote_code_pins(&entry).unwrap();
+        assert_eq!(
+            pins,
+            [RemoteCodePin {
+                path: "tokenization_qwen4.py",
+                size: 14_766,
+                sha256: pins[0].sha256,
+            }]
+        );
+        assert_eq!(pins[0].sha256.len(), 64);
+        entry.mac_remote_code = &[];
+        assert!(mac_remote_code_pins(&entry).unwrap().is_empty());
     }
 }

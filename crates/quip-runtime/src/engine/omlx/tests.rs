@@ -357,3 +357,38 @@ fn launch_preserves_the_venv_executable_path_and_rejects_symlinked_logs() {
     symlink(&python, root.path().join("omlx.log")).unwrap();
     assert!(prepared.command(&python).is_err());
 }
+
+/// The flag that lets oMLX run a curated model's reviewed code is safe only
+/// inside this launch: isolated Python, no inherited environment, a private
+/// home and the Hub offline, so no module can fetch code from elsewhere.
+#[test]
+fn the_launch_runs_isolated_python_offline_in_a_private_home() {
+    let root = tempfile::tempdir().unwrap();
+    let prepared = prepared(root.path(), NonZeroU16::new(8000).unwrap());
+    let python = root.path().join("venv-python");
+    symlink("/bin/sh", &python).unwrap();
+    let command = prepared.command(&python).unwrap();
+    let std = command.as_std();
+    let args: Vec<_> = std.get_args().collect();
+    assert_eq!(args[0], "-I");
+    assert!(args.iter().any(|argument| argument == &"--no-hf-cache"));
+    let envs: Vec<_> = std
+        .get_envs()
+        .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
+        .collect();
+    let names: Vec<_> = envs.iter().map(|(key, _)| key.to_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["HF_HUB_OFFLINE", "HOME", "PATH", "TOKENIZERS_PARALLELISM"]
+    );
+    let value = |name: &str| {
+        envs.iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, value)| value.clone())
+            .unwrap()
+    };
+    assert_eq!(value("HOME"), root.path().as_os_str());
+    assert_eq!(value("HF_HUB_OFFLINE"), "1");
+    // Nothing else from the daemon's environment reaches the server.
+    assert!(format!("{std:?}").contains("env -i "));
+}

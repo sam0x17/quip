@@ -403,8 +403,8 @@ mod tests {
     fn pinned_files_record_the_bytes_full_offload_puts_on_the_gpu() {
         const MIB: f64 = 1024.0 * 1024.0;
         for entry in MODEL_CATALOG {
-            let files = linux_model_files(&entry);
-            let manifest = linux_download_manifest(&entry).unwrap();
+            let files = linux_model_files(entry);
+            let manifest = linux_download_manifest(entry).unwrap();
             assert_eq!(files.weights_bytes.gpu_resident, 17_644_137_984);
             assert_eq!(files.projector_bytes.gpu_resident, 899_263_424);
             // The figures the 2026-12-09 qualification reports.
@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn layer_layouts_account_for_every_gpu_resident_byte() {
         for entry in MODEL_CATALOG {
-            for tier in linux_ladder(&entry) {
+            for tier in linux_ladder(entry) {
                 let files = tier.linux_files().unwrap();
                 let bytes = files.weights_bytes;
                 let layout = bytes.layer_layout.unwrap();
@@ -558,9 +558,9 @@ mod tests {
             let pin = entry.linux_candidate.model_artifact;
             assert_eq!(pin.repository, recorded.repo);
             assert_eq!(pin.revision, recorded.revision);
-            let manifest = linux_download_manifest(&entry).unwrap();
+            let manifest = linux_download_manifest(entry).unwrap();
             let mut recorded_weights = 0;
-            for tier in linux_ladder(&entry) {
+            for tier in linux_ladder(entry) {
                 let files = tier.linux_files().unwrap();
                 for (role, quantization, path, bytes) in [
                     ("weights", tier.id, files.weights, files.weights_bytes),
@@ -610,19 +610,19 @@ mod tests {
         const MIB: f64 = 1024.0 * 1024.0;
         let mib = |bytes: u64| (bytes as f64 / MIB * 10.0).round() / 10.0;
         for entry in MODEL_CATALOG {
-            let q4 = find_tier(linux_ladder(&entry), "Q4_K_M").unwrap();
+            let q4 = find_tier(linux_ladder(entry), "Q4_K_M").unwrap();
             let files = q4.linux_files().unwrap();
             assert_eq!(mib(files.weights_bytes.gpu_resident), 21_626.0);
             assert_eq!(files.weights_bytes.mtp, 486_792_192);
             assert_eq!(files.projector_bytes.gpu_resident, 899_263_424);
             assert!(!q4.downloadable());
             assert!(matches!(
-                linux_tier_manifest(&entry, q4),
+                linux_tier_manifest(entry, q4),
                 Err(DownloadError::InvalidManifest(
                     "the quantization tier has no download pins in this release"
                 ))
             ));
-            let setup = linux_setup_tier(&entry);
+            let setup = linux_setup_tier(entry);
             let paths = |manifest: ArtifactManifest| -> Vec<(String, u64, String)> {
                 manifest
                     .artifacts()
@@ -637,12 +637,12 @@ mod tests {
                     .collect()
             };
             assert_eq!(
-                paths(linux_tier_manifest(&entry, setup).unwrap()),
-                paths(linux_download_manifest(&entry).unwrap())
+                paths(linux_tier_manifest(entry, setup).unwrap()),
+                paths(linux_download_manifest(entry).unwrap())
             );
             let other = linux_ladder(&MODEL_CATALOG[usize::from(entry.id == MODEL_CATALOG[0].id)]);
             assert!(matches!(
-                linux_tier_manifest(&entry, &other[1]),
+                linux_tier_manifest(entry, &other[1]),
                 Err(DownloadError::InvalidManifest(
                     "the quantization tier is not in this model's ladder"
                 ))

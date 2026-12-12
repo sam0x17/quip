@@ -401,8 +401,8 @@ impl Inventory {
     }
 
     /// What `/model`'s install confirmation shows of `model`: where it comes
-    /// from, what is already here and the free space where it goes. The
-    /// catalog names no licenses yet, so none is shown.
+    /// from, what is already here, the free space where it goes and the
+    /// license the catalog records for it.
     fn install_facts(&self, platform: Platform, model: &ModelRecord) -> InstallFacts {
         let artifact = platform.artifact(model.entry);
         let present_bytes = match &model.state {
@@ -423,7 +423,7 @@ impl Inventory {
             destination: model.location.clone(),
             free_bytes: space.map(|space| space.free_bytes),
             margin_bytes: space.map_or(0, |space| space.margin_bytes),
-            license: None,
+            license: Some(model.entry.license.label().to_owned()),
             quantization: platform.quantization().map(str::to_owned),
             configured: self.in_use(model.entry.id),
         }

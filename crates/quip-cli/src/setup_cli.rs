@@ -81,7 +81,7 @@ pub(crate) struct SetupArgs {
     #[arg(long)]
     reprobe: bool,
     /// Prepare and activate this model. Defaults to the saved model.
-    #[arg(long, value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
+    #[arg(long, value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
     model: Option<String>,
     /// Review the settings of your previous setup and apply compatible preferences during setup.
     #[arg(long)]

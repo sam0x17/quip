@@ -8,6 +8,8 @@ use quip_types::{
 use std::time::Instant;
 
 const LIST_LIMIT: u32 = 12;
+/// How many times a pause or cancel goes again to a goal that moved on.
+const STOP_REFRESHES: u32 = 4;
 const NO_ACTIVE: &str = "No active goal. Use /goal list or /goal <objective>.";
 
 impl Worker {
@@ -66,6 +68,7 @@ impl Worker {
                     after: After::Goal {
                         draft,
                         uncertain: false,
+                        refreshes: 0,
                     },
                 });
                 self.finish_pending().await?;
@@ -144,6 +147,65 @@ impl Worker {
             }
         };
         Ok(GoalEffect::Mutate(command))
+    }
+
+    /// `pending` aimed at its goal's current revision, when it is a pause
+    /// or a cancel that the daemon refused as a conflict because the goal
+    /// moved on since `/goal` read it. The terminal reads the revision just
+    /// before the command and shows it to no one, while a running goal
+    /// advances it at every attempt. A stop means the same at any revision
+    /// of its goal, so it goes again to the same goal, with the same command
+    /// ID: a refused command leaves no receipt. `None` for another command,
+    /// whose meaning can depend on what the goal was, after
+    /// [`STOP_REFRESHES`] tries, and when the goal has not moved on or
+    /// cannot be read, so the refusal stands.
+    pub(super) async fn refreshed_stop(&mut self, pending: &Pending) -> Option<Pending> {
+        let (
+            ClientAction::GoalCommand(request),
+            After::Goal {
+                draft,
+                uncertain,
+                refreshes,
+            },
+        ) = (&pending.action, &pending.after)
+        else {
+            return None;
+        };
+        let (GoalUserCommand::Pause { target } | GoalUserCommand::Cancel { target }) =
+            &request.command
+        else {
+            return None;
+        };
+        if *refreshes >= STOP_REFRESHES {
+            return None;
+        }
+        let current = self
+            .get_goal(request.session_id, Some(target.id))
+            .await
+            .ok()??;
+        if current.record.revision == target.revision {
+            return None;
+        }
+        let target = GoalTarget {
+            id: current.record.id,
+            revision: current.record.revision,
+        };
+        let command = match request.command {
+            GoalUserCommand::Pause { .. } => GoalUserCommand::Pause { target },
+            _ => GoalUserCommand::Cancel { target },
+        };
+        Some(Pending {
+            action: ClientAction::GoalCommand(Box::new(GoalRequest {
+                id: request.id,
+                session_id: request.session_id,
+                command,
+            })),
+            after: After::Goal {
+                draft: draft.clone(),
+                uncertain: *uncertain,
+                refreshes: refreshes + 1,
+            },
+        })
     }
 
     async fn get_goal(

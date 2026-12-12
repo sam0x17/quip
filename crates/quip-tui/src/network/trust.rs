@@ -41,6 +41,9 @@ pub(crate) enum Read {
     Reloaded,
     /// A choice was saved, or a question closed: the listing's lines only.
     Saved,
+    /// `/settings` saved a new `default_project_trust`: the listing's lines,
+    /// and a warning line when resources that had started stop.
+    Fallback,
 }
 
 /// A choice from the question or `/trust`, for the folder and the resources
@@ -276,7 +279,7 @@ impl Worker {
             Some(held) => self.finish_attach(held, view, status).await,
             None => {
                 if let Some(view) = view {
-                    self.trust_saved(view).await;
+                    self.trust_saved(view, Read::Saved).await;
                 }
                 if let Some(status) = status {
                     self.emit(Update::Status(status)).await;
@@ -286,14 +289,14 @@ impl Worker {
         }
     }
 
-    /// The listing and the slash menu follow a decision saved for the
-    /// attached chat, since the daemon starts or stops its project
-    /// extensions with it.
-    async fn trust_saved(&mut self, view: ProjectTrustView) {
+    /// The listing and the slash menu follow a decision, or a fallback,
+    /// saved for the attached chat, since the daemon starts or stops its
+    /// project extensions with it.
+    async fn trust_saved(&mut self, view: ProjectTrustView, read: Read) {
         let session_id = view.session_id;
         self.emit(Update::Trust {
             view: Box::new(view),
-            read: Read::Saved,
+            read,
         })
         .await;
         if self
@@ -359,7 +362,7 @@ impl Worker {
                         trusted,
                     })
                     .await;
-                    self.trust_saved(*view).await;
+                    self.trust_saved(*view, Read::Saved).await;
                     Ok(())
                 }
             }
@@ -467,10 +470,12 @@ impl Worker {
         self.emit(update).await;
     }
 
-    /// Reads the attached chat's trust after a run ended or `/reload`.
-    /// After `/reload`, resources waiting for review raise the question in
-    /// the chat; after a run, they only add a warning line. A failed read
-    /// says nothing.
+    /// Reads the attached chat's trust after a run ended, `/reload`, or a
+    /// new `default_project_trust` saved from `/settings`. After `/reload`,
+    /// resources waiting for review raise the question in the chat; after a
+    /// run, they only add a warning line; after a save, the listing and the
+    /// slash menu follow, as after a decision, with no question. A failed
+    /// read says nothing.
     pub(super) async fn reread_trust(&mut self, session_id: SessionId, read: Read) {
         if self.trust.question.is_some()
             || self
@@ -483,6 +488,10 @@ impl Worker {
         let Ok(view) = self.read_trust(session_id).await else {
             return;
         };
+        if read == Read::Fallback {
+            self.trust_saved(view, read).await;
+            return;
+        }
         if read == Read::Reloaded && self.trust.asks(&view) {
             self.trust.question = Some(Question {
                 view: view.clone(),

@@ -25,7 +25,9 @@ pub use probe::{OmlxLoad, OmlxOracle};
 ))]
 #[doc(hidden)]
 pub use verified_model::sparse_verified_fixture;
-pub use verified_model::{record_verified_model, verified_model_path, verify_model_for_setup};
+pub use verified_model::{
+    ready_model_path, record_verified_model, verified_model_path, verify_model_for_setup,
+};
 
 pub(crate) use http::Control as LocalOmlxControl;
 use http::Control;
@@ -64,6 +66,15 @@ pub enum OmlxError {
     UnsupportedPlatform,
     #[error("{0}")]
     Invalid(&'static str),
+    /// A file of the repository code the catalog reviewed for `model` no
+    /// longer hashes to its pin, so staging refuses to let oMLX run it. The
+    /// text is the state clients show, with the command that downloads the
+    /// pinned file again.
+    #[error(
+        "{model}'s reviewed tokenizer code changed on disk; run quip model download {model} to \
+         repair it"
+    )]
+    ReviewedCodeChanged { model: &'static str },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("could not encode the managed oMLX profile")]

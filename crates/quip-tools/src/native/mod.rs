@@ -11,6 +11,7 @@ pub mod process;
 mod search;
 mod shell;
 mod shell_guard;
+mod spawning;
 mod spool;
 
 pub(crate) use common::*;

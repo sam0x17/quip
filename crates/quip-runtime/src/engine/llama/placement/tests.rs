@@ -140,7 +140,7 @@ fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
             entry.linux_candidate.backend_source_revision,
             RULES_BACKEND_REVISION
         );
-        let files = linux_model_files(&entry);
+        let files = linux_model_files(entry);
         let bytes = files.weights_bytes;
         let placement = WeightPlacement::full_offload(bytes, files.projector_bytes);
         assert_eq!(placement.projector_bytes, EXPECTED.projector_bytes);

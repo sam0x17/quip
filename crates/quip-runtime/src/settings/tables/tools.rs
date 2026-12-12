@@ -54,8 +54,8 @@ impl SettingsStore {
     pub fn load_tools(&self) -> Result<ToolSettings, String> {
         let mut recent = self.recent();
         let read = self.read_settings(&mut recent);
-        let absent_for = self.absent_for(&read);
-        let contents = match recent.contents(read, Instant::now(), absent_for) {
+        let absence = self.absence(&read);
+        let contents = match recent.contents(read, Instant::now(), absence) {
             Ok(Some(contents)) => contents,
             Ok(None) => {
                 // The defaults are in force, as if a file read whole set them.

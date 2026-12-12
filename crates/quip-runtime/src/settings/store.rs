@@ -406,6 +406,11 @@ impl SettingsStore {
     pub(super) fn directory_modified(&self) -> SettingsResult<std::time::SystemTime> {
         self.directory(false)?.modified()
     }
+
+    /// The configuration directory as the store was opened with it.
+    pub(super) fn requested(&self) -> &Path {
+        &self.inner.requested
+    }
 }
 
 pub(crate) struct SettingsActivation {

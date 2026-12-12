@@ -2104,7 +2104,7 @@ async fn answer_read_during_a_continuation_starts_no_second_turn() {
     say(&mut call, RESULT).await;
     // The parent then reads the question. The child does not run again.
     let mut again = Vec::new();
-    while let Ok((mut call, body)) = timeout(Duration::from_millis(500), request(&listener)).await {
+    while let Some((mut call, body)) = request_within(&listener, Duration::from_millis(500)).await {
         if from_child(&body) {
             again.push(body["messages"].as_array().unwrap().last().cloned());
             say(&mut call, "Answered myself again.").await;

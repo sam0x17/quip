@@ -94,17 +94,19 @@ pub(crate) fn start(
     };
     let output = lock.file.try_clone()?;
     rustix::io::ioctl_fionbio(&reader, false)?;
-    let spooler = Command::new(helper)
-        .arg(JOB_SPOOL_COMMAND)
-        .arg(limit.to_string())
-        .env_clear()
-        .current_dir("/")
-        .stdin(Stdio::from(reader))
-        .stdout(Stdio::from(output))
-        .stderr(Stdio::null())
-        // Its own group: stopping the daemon's group leaves it running.
-        .process_group(0)
-        .spawn()?;
+    let spooler = super::spawning::exclusive(|| {
+        Command::new(helper)
+            .arg(JOB_SPOOL_COMMAND)
+            .arg(limit.to_string())
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::from(reader))
+            .stdout(Stdio::from(output))
+            .stderr(Stdio::null())
+            // Its own group: stopping the daemon's group leaves it running.
+            .process_group(0)
+            .spawn()
+    })?;
     lock.handed_over = true;
     Ok((spool, Some(spooler)))
 }

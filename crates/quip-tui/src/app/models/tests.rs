@@ -346,7 +346,7 @@ pub(in crate::app) fn catalog_model(
             destination: Some(format!("/Users/fixture/.quip/models/{id}").into()),
             free_bytes: Some(812_400_000_000),
             margin_bytes: 2 << 30,
-            license: None,
+            license: Some("Apache-2.0".into()),
             quantization: None,
             configured: id == "qwen4-abliterated",
         },

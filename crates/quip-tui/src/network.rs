@@ -267,8 +267,8 @@ pub(crate) enum Action {
     },
     /// `/trust`: read the chat's project trust for its dialog.
     OpenTrust(SessionId),
-    /// Read the attached chat's project trust again, after a run ended or
-    /// `/reload`.
+    /// Read the attached chat's project trust again, after a run ended,
+    /// `/reload` or a new `default_project_trust`.
     ReadTrust {
         session_id: SessionId,
         read: trust::Read,
@@ -596,6 +596,9 @@ enum After {
     Goal {
         draft: String,
         uncertain: bool,
+        /// How often a refused pause or cancel went again at the goal's
+        /// new revision.
+        refreshes: u32,
     },
     Agent {
         draft: String,
@@ -2146,6 +2149,13 @@ impl Worker {
                     || (matches!(pending.after, After::Delete { .. })
                         && !transient_busy(&error)) =>
             {
+                if error.code == ErrorCode::Conflict
+                    && let Some(again) = self.refreshed_stop(&pending).await
+                {
+                    // A stop to a goal that moved on goes again at once.
+                    self.pending = Some(again);
+                    return Ok(true);
+                }
                 if let After::Directory(step) = pending.after {
                     // A retry stages its next command for the loop above.
                     return self.directory_refused(*step, error).await;

@@ -179,6 +179,7 @@ mod with_the_feature {
                 "environment.save.before_rename",
                 "settings.write.before_rename",
                 "settings.write.after_rename",
+                "settings.vanished_grace_ms",
                 "setup.activate",
                 "setup.restore",
                 "tool.dispatch.after_start",

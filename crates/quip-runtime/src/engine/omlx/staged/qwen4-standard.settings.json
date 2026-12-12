@@ -1,0 +1,42 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8201,
+    "log_level": "info"
+  },
+  "model": {
+    "model_dirs": [
+      "ROOT/engine generations/generation/models"
+    ],
+    "model_fallback": false
+  },
+  "scheduler": {
+    "max_concurrent_requests": 1,
+    "prefill_priority": "context"
+  },
+  "memory": {
+    "prefill_memory_guard": true,
+    "memory_guard_tier": "aggressive"
+  },
+  "idle_timeout": {
+    "idle_timeout_seconds": null
+  },
+  "cache": {
+    "enabled": true,
+    "hot_cache_max_size": "0",
+    "ssd_cache_max_size": "64GB",
+    "ssd_cache_dir": "ROOT/engine generations/generation/ssd-cache"
+  },
+  "auth": {
+    "api_key": "API-KEY",
+    "skip_api_key_verification": false,
+    "allow_unauthenticated_inference": false
+  },
+  "huggingface": {
+    "hf_cache_enabled": false
+  },
+  "sampling": {
+    "max_context_window": 524288,
+    "max_tokens": 32768
+  }
+}

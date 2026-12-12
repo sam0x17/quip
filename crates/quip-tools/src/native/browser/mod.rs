@@ -228,27 +228,29 @@ impl Connection {
             .prefix("quip-lightpanda-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        let child = Command::new(executable)
-            .args([
-                "mcp",
-                "--tools",
-                &LIGHTPANDA_TOOLS.join(","),
-                "--v8-max-heap-mb",
-                "512",
-                "--http-max-response-size",
-                "33554432",
-            ])
-            .current_dir(profile.path())
-            .env_clear()
-            .env("HOME", profile.path())
-            .env("TMPDIR", profile.path())
-            .env("LIGHTPANDA_DISABLE_TELEMETRY", "true")
-            .env("LIGHTPANDA_DISABLE_CORE_DUMP", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()?;
+        let child = super::spawning::exclusive(|| {
+            Command::new(executable)
+                .args([
+                    "mcp",
+                    "--tools",
+                    &LIGHTPANDA_TOOLS.join(","),
+                    "--v8-max-heap-mb",
+                    "512",
+                    "--http-max-response-size",
+                    "33554432",
+                ])
+                .current_dir(profile.path())
+                .env_clear()
+                .env("HOME", profile.path())
+                .env("TMPDIR", profile.path())
+                .env("LIGHTPANDA_DISABLE_TELEMETRY", "true")
+                .env("LIGHTPANDA_DISABLE_CORE_DUMP", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+        })?;
         let mut process = OwnedProcess::new(child)?;
         let (stdin, stdout) = process.take_pipes()?;
         let mut rpc = StdioRpc::new(stdin, BufReader::new(stdout));

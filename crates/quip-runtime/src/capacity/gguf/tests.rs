@@ -167,7 +167,7 @@ fn golden_headers_reproduce_the_qualified_accounting() {
 
     // The catalog's pinned facts are these layouts, for every variant.
     for entry in MODEL_CATALOG {
-        for tier in linux_ladder(&entry) {
+        for tier in linux_ladder(entry) {
             let layout = match tier.id {
                 "Q3_K_M" => &q3,
                 "Q4_K_M" => &q4,

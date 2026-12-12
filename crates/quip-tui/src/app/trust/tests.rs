@@ -900,6 +900,156 @@ fn a_reload_reads_trust_for_the_chat_still_shown() {
     assert!(rx.try_recv().is_err());
 }
 
+/// A new `default_project_trust` saved from `/settings` reads the chat's
+/// trust again, quietly. A full queue keeps the read for the next update,
+/// apart from a read that a run or `/reload` owes, before or after the save,
+/// since only the fallback's read reads the chat's inventory and extension
+/// commands again. Without a chat nothing is read.
+#[test]
+fn a_saved_trust_fallback_reads_the_chats_trust_again() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(1);
+    let sent = |rx: &mut mpsc::Receiver<Action>| match rx.try_recv() {
+        Ok(Action::ReadTrust { session_id, read }) if session_id == id => Some(read),
+        _ => None,
+    };
+    app.trust_policy_saved(&tx);
+    assert_eq!(sent(&mut rx), Some(Read::Fallback));
+    tx.try_send(Action::Picker).unwrap();
+    app.trust_policy_saved(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+    app.send_trust_reads(&tx);
+    assert_eq!(sent(&mut rx), Some(Read::Fallback));
+    app.send_trust_reads(&tx);
+    assert!(rx.try_recv().is_err());
+
+    let mut run = running(&app);
+    for saved_first in [false, true] {
+        tx.try_send(Action::Picker).unwrap();
+        if saved_first {
+            app.trust_policy_saved(&tx);
+        }
+        // A run of the chat ends.
+        run.state = RunState::Running;
+        app.update(Update::Run(Some(run.clone())));
+        app.trust_after_update(&tx);
+        run.state = RunState::Completed;
+        app.update(Update::Run(Some(run.clone())));
+        app.trust_after_update(&tx);
+        if !saved_first {
+            app.trust_policy_saved(&tx);
+        }
+        assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+        app.send_trust_reads(&tx);
+        assert_eq!(sent(&mut rx), Some(Read::Fallback));
+        app.send_trust_reads(&tx);
+        assert_eq!(sent(&mut rx), Some(Read::RunEnded));
+        app.send_trust_reads(&tx);
+        assert!(rx.try_recv().is_err());
+    }
+    tx.try_send(Action::Picker).unwrap();
+    app.trust_reloaded(id);
+    app.trust_policy_saved(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+    app.send_trust_reads(&tx);
+    assert_eq!(sent(&mut rx), Some(Read::Fallback));
+    app.send_trust_reads(&tx);
+    assert_eq!(sent(&mut rx), Some(Read::Reloaded));
+    app.send_trust_reads(&tx);
+    assert!(rx.try_recv().is_err());
+
+    // A read owed to a chat no longer shown is dropped.
+    tx.try_send(Action::Picker).unwrap();
+    app.trust_policy_saved(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+    let shown = app.session.take();
+    app.send_trust_reads(&tx);
+    app.session = shown;
+    app.send_trust_reads(&tx);
+    assert!(rx.try_recv().is_err());
+    app.session = None;
+    app.trust_policy_saved(&tx);
+    assert!(rx.try_recv().is_err());
+}
+
+/// A new fallback that stops resources the chat had started adds the
+/// warning line an attach shows, since no question asks about them in a
+/// chat. A fallback that starts resources, or keeps stopped ones stopped,
+/// adds nothing, and a run that ends after it does not repeat the line.
+#[test]
+fn a_saved_trust_fallback_that_stops_started_resources_warns() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(8);
+    app.trust_after_update(&tx);
+    let mut save = |app: &mut App| {
+        app.trust_policy_saved(&tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::ReadTrust { session_id, read: Read::Fallback }) if session_id == id
+        ));
+    };
+    let read = |app: &mut App, view: &ProjectTrustView, read: Read| {
+        app.update(Update::Trust {
+            view: Box::new(view.clone()),
+            read,
+        });
+    };
+    // The warning lines in the transcript, each as one string.
+    let warnings = |app: &mut App| -> Vec<String> {
+        transcript(app)
+            .join("\n")
+            .split("\n\n")
+            .map(|line| line.trim().replace("\n ", " "))
+            .filter(|line| [UNTRUSTED, CHANGED].contains(&line.as_str()))
+            .collect()
+    };
+    // Nothing decides the folder, so `always` starts its valid resources.
+    let mut always = view(id);
+    always.policy = DefaultProjectTrust::Always;
+    always.prompt = None;
+    for resource in &mut always.resources[..2] {
+        resource.admitted = true;
+    }
+    let mut never = view(id);
+    never.policy = DefaultProjectTrust::Never;
+    never.prompt = None;
+    read(&mut app, &always, Read::Attached);
+    assert!(warnings(&mut app).is_empty());
+    save(&mut app);
+    read(&mut app, &view(id), Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED]);
+    save(&mut app);
+    read(&mut app, &never, Read::Fallback);
+    // A read the save did not ask for warns of nothing.
+    read(&mut app, &always, Read::Fallback);
+    read(&mut app, &never, Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED]);
+    save(&mut app);
+    read(&mut app, &always, Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED]);
+
+    // A trusted folder whose new server `always` started.
+    let mut trusted = changed_view(id);
+    trusted.policy = DefaultProjectTrust::Always;
+    trusted.prompt = None;
+    trusted.resources[0].admitted = true;
+    read(&mut app, &trusted, Read::Saved);
+    save(&mut app);
+    read(&mut app, &changed_view(id), Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED, CHANGED]);
+    read(&mut app, &changed_view(id), Read::RunEnded);
+    assert_eq!(warnings(&mut app), [UNTRUSTED, CHANGED]);
+    // A read for another chat warns of nothing in this one.
+    read(&mut app, &trusted, Read::Saved);
+    save(&mut app);
+    let mut other = view(SessionId::new());
+    other.prompt = None;
+    read(&mut app, &other, Read::Fallback);
+    assert_eq!(warnings(&mut app), [UNTRUSTED, CHANGED]);
+}
+
 #[test]
 fn the_listing_names_project_resources_that_do_not_start() {
     let mut app = attached();

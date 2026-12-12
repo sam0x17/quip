@@ -30,7 +30,8 @@ journal format or the library APIs.
   in `/settings` on the Model row.
 - `/model` installs curated models through the Quip service. Enter on an
   Available row, or `/model install ID`, opens **Install model** with the
-  model's ID, repository and commit, what is left to download and what is
+  model's ID, repository and commit, its license (`Apache-2.0` for both
+  Qwen4 models, as the catalog records), what is left to download and what is
   already here, the free disk space after the install (or how much more it
   needs), and on Linux the one quantization offered. **Install** starts a
   job and shows **Downloading model** with the job's message, a 40-cell bar,
@@ -413,6 +414,14 @@ journal format or the library APIs.
   `/trust`. Without them, print mode says on stderr when a folder's
   resources are ignored because it is not trusted or because they changed.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- `/settings` → Terminal interface has a Default project trust row, between
+  Quiet startup and Double Escape, which sets `default_project_trust` to
+  Ask, Always trust or Never trust and saves at once, as the other rows on
+  that page do. The daemon applies it at its next trust check, in every chat
+  and with no restart, and the terminal's startup listing and slash menu
+  follow the resources it starts or stops. When it stops resources that had
+  started in the chat, the chat's trust warning line follows.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - Claude and Codex models in chats, listed by default when configured
   (`enabled = "auto"`) but never selected by default: a chat stays on its
@@ -627,6 +636,18 @@ journal format or the library APIs.
 
 ### Changed
 
+- Managed oMLX lets a curated model run the tokenizer code its repository
+  ships only while each file the catalog reviewed for it is a regular file
+  whose length and SHA-256 match the model's pinned snapshot, checked again
+  at every engine start and probe; before, every model was trusted. A
+  reviewed file written, replaced or removed after the model was verified
+  keeps the engine from starting, and `quip doctor`, the daemon, `quip
+  engine start` and a capacity probe say `qwen4-standard's reviewed
+  tokenizer code changed on disk; run quip model download qwen4-standard
+  to repair it` instead of the stale verification receipt's message. That
+  command downloads the file again, also when the change left the file's
+  recorded inode, length and times as they were, so the receipt still
+  matches.
 - Settings that lack a required field, such as a stdio MCP server without
   `cwd`, now name it: ``invalid settings: `cwd` is required but missing``.
 - A saved GPU choice none of whose GPUs can run the model, after a GPU was
@@ -922,6 +943,33 @@ journal format or the library APIs.
 - An `edit` with a long patch writes the patch's spill file through a buffer.
   A patch of a few thousand lines made tens of thousands of system calls, and
   on a busy machine the edit took several seconds.
+- On a busy machine, a `bash` call stopped at its timeout or output limit
+  could report `outcome_unknown: true` and advise reconciling its effects
+  although its process group had stopped and all its output had arrived.
+  This had two causes, and the next entry describes the other. Quip gives
+  the stopped command's output pipes a quarter of a second to end, and when
+  it ran late it could stop waiting for pipes that had already ended. It now
+  reads them once more, without waiting, before deciding that another
+  process still holds them.
+- On macOS, a `bash` command could keep another `bash` call's output pipe
+  open. A new pipe there is not closed on `exec` until a moment after it is
+  made, and a command that another call started in that moment inherited the
+  pipe and kept it until it exited. The call that made the pipe, once stopped
+  at its timeout or output limit, then reported `outcome_unknown: true`
+  although its process group had stopped, and a call that finished could wait
+  for the other command to exit, up to its own timeout. Quip's tools no
+  longer make a pipe while they start a process, for `bash` commands, job
+  spoolers, Git, MCP servers, extensions and the Lightpanda browser. A
+  process that other parts of Quip start, such as a model engine, can still
+  inherit a pipe in that moment. Linux makes a pipe that closes on `exec` in
+  one step.
+- `quip goal SESSION_ID pause` and `quip goal SESSION_ID cancel`, and the
+  terminal's `/goal pause` and `/goal cancel`, no longer fail with
+  "conflict: goal changed; refresh its status and retry" when the goal starts
+  or ends an attempt between their own status read and their request. They
+  read the goal again and send the pause or cancel to the same goal at its
+  new revision, up to four more times. Other goal commands still refuse a
+  goal that changed.
 
 ## [0.1.0] - 2026-12-10
 

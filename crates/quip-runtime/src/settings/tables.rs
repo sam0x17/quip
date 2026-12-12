@@ -49,6 +49,26 @@ pub use permissions::{AgentPermissionsError, AgentPermissionsWrite};
 
 /// How long a settings file that disappeared keeps its last contents in force.
 const VANISHED_GRACE: Duration = Duration::from_secs(1);
+
+/// How long a settings file that a read found missing has been gone at
+/// least, and how long it may be gone before its last contents stop being
+/// in force.
+#[derive(Clone, Copy, Debug)]
+struct Absence {
+    at_least: Duration,
+    grace: Duration,
+}
+
+impl Absence {
+    /// Gone at least `at_least`, with the grace of [`VANISHED_GRACE`].
+    fn at_least(at_least: Duration) -> Self {
+        Self {
+            at_least,
+            grace: VANISHED_GRACE,
+        }
+    }
+}
+
 /// The unknown keys one read of `[agents]` skips before it gives up.
 const MAX_SKIPPED_KEYS: usize = 64;
 
@@ -162,13 +182,13 @@ pub(super) struct Recent {
 
 impl Recent {
     /// The contents in force after a read of the file found `read`. A
-    /// missing file has been gone for at least `absent_for`, and for at
-    /// least as long as reads have found it missing.
+    /// missing file has been gone as `absence` says, and for at least as
+    /// long as reads have found it missing.
     fn contents(
         &mut self,
         read: SettingsResult<Option<Arc<[u8]>>>,
         now: Instant,
-        absent_for: Duration,
+        absence: Absence,
     ) -> SettingsResult<Option<Arc<[u8]>>> {
         match read {
             Ok(Some(bytes)) => {
@@ -178,7 +198,7 @@ impl Recent {
             }
             Ok(None) | Err(SettingsError::Missing) => {
                 let since = *self.missing_since.get_or_insert(now);
-                if now.duration_since(since).max(absent_for) >= VANISHED_GRACE {
+                if now.duration_since(since).max(absence.at_least) >= absence.grace {
                     self.contents = None;
                 }
                 Ok(self.contents.clone())
@@ -193,9 +213,9 @@ impl Recent {
         &mut self,
         read: SettingsResult<Option<Arc<[u8]>>>,
         now: Instant,
-        absent_for: Duration,
+        absence: Absence,
     ) -> AgentsRead {
-        let contents = match self.contents(read, now, absent_for) {
+        let contents = match self.contents(read, now, absence) {
             Ok(Some(contents)) => contents,
             Ok(None) => {
                 // The defaults are in force, as if a file read whole set them.
@@ -264,8 +284,8 @@ impl SettingsStore {
     pub fn load_agents(&self) -> AgentsRead {
         let mut recent = self.recent();
         let read = self.read_settings(&mut recent);
-        let absent_for = self.absent_for(&read);
-        recent.agents(read, Instant::now(), absent_for)
+        let absence = self.absence(&read);
+        recent.agents(read, Instant::now(), absence)
     }
 
     /// The agent tables for offering tools and computing their revisions:
@@ -349,8 +369,8 @@ impl SettingsStore {
     ) -> SettingsResult<T> {
         let mut recent = self.recent();
         let read = self.read_settings(&mut recent);
-        let absent_for = self.absent_for(&read);
-        let Some(contents) = recent.contents(read, Instant::now(), absent_for)? else {
+        let absence = self.absence(&read);
+        let Some(contents) = recent.contents(read, Instant::now(), absence)? else {
             return Ok(T::default());
         };
         let last = parsed(&mut recent);
@@ -392,16 +412,22 @@ impl SettingsStore {
         }
     }
 
-    /// How long a file that `read` found missing has been gone at least:
-    /// since a file in the directory was last created, removed or renamed.
-    fn absent_for(&self, read: &SettingsResult<Option<Arc<[u8]>>>) -> Duration {
+    /// How long a file that `read` found missing has been gone at least,
+    /// since a file in the directory was last created, removed or renamed,
+    /// and its grace: [`VANISHED_GRACE`], or in a test what the
+    /// `settings.vanished_grace_ms` fault point gives this directory.
+    fn absence(&self, read: &SettingsResult<Option<Arc<[u8]>>>) -> Absence {
         if !matches!(read, Ok(None) | Err(SettingsError::Missing)) {
-            return Duration::ZERO;
+            return Absence::at_least(Duration::ZERO);
         }
-        self.directory_modified()
+        let at_least = self
+            .directory_modified()
             .ok()
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let grace = quip_types::fault::param("settings.vanished_grace_ms", Some(self.requested()))
+            .map_or(VANISHED_GRACE, Duration::from_millis);
+        Absence { at_least, grace }
     }
 
     fn recent(&self) -> std::sync::MutexGuard<'_, Recent> {
@@ -722,7 +748,11 @@ mod tests {
     impl Recent {
         /// A read in a directory that changed just now.
         fn observe(&mut self, read: SettingsResult<Option<Vec<u8>>>, now: Instant) -> AgentsRead {
-            self.agents(read.map(|bytes| bytes.map(Into::into)), now, Duration::ZERO)
+            self.agents(
+                read.map(|bytes| bytes.map(Into::into)),
+                now,
+                Absence::at_least(Duration::ZERO),
+            )
         }
 
         fn text(&mut self, text: &str) -> AgentsRead {
@@ -1109,7 +1139,7 @@ mod tests {
         let mut recent = Recent::default();
         recent.observe(Ok(Some(RESTRICTED.as_bytes().to_vec())), start);
         assert_eq!(
-            recent.agents(Ok(None), start, Duration::from_secs(5)),
+            recent.agents(Ok(None), start, Absence::at_least(Duration::from_secs(5))),
             AgentsRead::Missing
         );
     }

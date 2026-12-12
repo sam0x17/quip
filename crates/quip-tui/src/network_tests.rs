@@ -947,6 +947,211 @@ async fn goal_busy_rejection_returns_the_unchanged_draft() {
     .expect("busy goal rejection must reach the terminal");
 }
 
+/// The status a running goal answers with at `revision`.
+fn running_goal(goal_id: GoalId, session_id: SessionId, revision: u64) -> ServerResult {
+    ServerResult::Goal(Some(Box::new(GoalView {
+        record: GoalRecord {
+            id: goal_id,
+            session_id,
+            revision,
+            slot: GoalSlot::Active,
+            queue_order: None,
+            checkpoint: GoalCheckpoint {
+                controller_revision: revision,
+                status: GoalStatusKind::Running,
+                wake_at: None,
+                attempt: None,
+                state: BlobRef {
+                    sha256: "0".repeat(64),
+                    byte_length: 1,
+                    media_type: "application/json".into(),
+                },
+            },
+        },
+        spec: GoalSpec {
+            objective: "Keep going".into(),
+            criteria: Vec::new(),
+        },
+        reason: None,
+        work_items: Vec::new(),
+    })))
+}
+
+fn goal_changed() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Conflict,
+        "conflict: goal changed; refresh its status and retry",
+    )
+}
+
+/// A running goal advances its revision at every attempt, so one can start
+/// between `/goal pause` reading the goal and the pause arriving. The pause
+/// or cancel then goes again, with the same command ID, to the goal it read,
+/// at the revision the goal reached.
+#[tokio::test]
+async fn a_goal_stop_goes_again_to_the_same_goal_when_it_moved_on() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (word, verb) in [("pause", "paused"), ("cancel", "cancelled")] {
+            let (_directory, paths, listener) = fixture();
+            let (session, _) = session();
+            let session_id = session.id;
+            let goal_id = GoalId::new();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let query = read_request(&mut stream).await;
+                assert!(matches!(
+                    query.action,
+                    ClientAction::GetGoal { goal_id: None, .. }
+                ));
+                reply(&mut stream, &query, running_goal(goal_id, session_id, 7)).await;
+                let mut sent = Vec::new();
+                for revision in [7, 8, 9] {
+                    let request = read_request(&mut stream).await;
+                    let ClientAction::GoalCommand(command) = &request.action else {
+                        panic!("expected a goal command");
+                    };
+                    let (GoalUserCommand::Pause { target } | GoalUserCommand::Cancel { target }) =
+                        &command.command
+                    else {
+                        panic!("expected a stop");
+                    };
+                    assert_eq!(*target, GoalTarget { id: goal_id, revision });
+                    sent.push(command.clone());
+                    if revision == 9 {
+                        reply(
+                            &mut stream,
+                            &request,
+                            ServerResult::GoalCommand(GoalOperationOutcome {
+                                command_id: command.id,
+                                first_event: 20,
+                                last_event: 20,
+                            }),
+                        )
+                        .await;
+                        break;
+                    }
+                    reply_result(&mut stream, &request, Err(goal_changed())).await;
+                    let query = read_request(&mut stream).await;
+                    assert!(matches!(
+                        query.action,
+                        ClientAction::GetGoal { goal_id: Some(id), .. } if id == goal_id
+                    ));
+                    reply(
+                        &mut stream,
+                        &query,
+                        running_goal(goal_id, session_id, revision + 1),
+                    )
+                    .await;
+                }
+                sent
+            });
+
+            let (updates, mut received) = mpsc::channel(8);
+            let mut worker = worker(paths);
+            worker.attached = Some(session);
+            worker.updates = updates;
+            worker
+                .handle(Action::Goal {
+                    session_id,
+                    action: goal::Action::parse(word).unwrap(),
+                    draft: format!("/goal {word}"),
+                })
+                .await
+                .unwrap();
+            assert!(worker.pending.is_none());
+            let notice = format!("Goal {verb} ({goal_id}).");
+            assert!(
+                matches!(received.recv().await, Some(Update::GoalNotice(message)) if message == notice)
+            );
+            let sent = server.await.unwrap();
+            assert!(sent.iter().all(|command| command.id == sent[0].id
+                && command.session_id == session_id));
+        }
+    })
+    .await
+    .expect("a stop to a goal that moved on must finish");
+}
+
+/// The refusal stands when the goal did not move on, so the conflict had
+/// another cause, when a goal keeps moving on after four more tries, and
+/// for an edit, whose meaning depends on what the goal was.
+#[tokio::test]
+async fn a_goal_conflict_stands_for_an_unmoved_goal_a_restless_one_and_an_edit() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (word, attempts) in [("pause", 1), ("cancel", 5), ("edit Keep going", 1)] {
+            let (_directory, paths, listener) = fixture();
+            let (session, _) = session();
+            let session_id = session.id;
+            let goal_id = GoalId::new();
+            let stop = word != "edit Keep going";
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let query = read_request(&mut stream).await;
+                reply(&mut stream, &query, running_goal(goal_id, session_id, 7)).await;
+                let mut commands = 0;
+                let mut revision = 7;
+                loop {
+                    let request = read_request(&mut stream).await;
+                    match &request.action {
+                        ClientAction::GoalCommand(_) => {
+                            commands += 1;
+                            reply_result(&mut stream, &request, Err(goal_changed())).await;
+                        }
+                        ClientAction::GetGoal {
+                            goal_id: Some(id), ..
+                        } if stop && *id == goal_id => {
+                            // A restless goal moved on again; an unmoved one
+                            // is where it was read.
+                            if attempts > 1 {
+                                revision += 1;
+                            }
+                            reply(
+                                &mut stream,
+                                &request,
+                                running_goal(goal_id, session_id, revision),
+                            )
+                            .await;
+                            if attempts == 1 {
+                                break;
+                            }
+                        }
+                        other => panic!("unexpected request {other:?}"),
+                    }
+                    if commands == attempts && !(stop && attempts == 1) {
+                        break;
+                    }
+                }
+                commands
+            });
+
+            let (updates, mut received) = mpsc::channel(8);
+            let mut worker = worker(paths);
+            worker.attached = Some(session);
+            worker.updates = updates;
+            let draft = format!("/goal {word}");
+            worker
+                .handle(Action::Goal {
+                    session_id,
+                    action: goal::Action::parse(word).unwrap(),
+                    draft: draft.clone(),
+                })
+                .await
+                .unwrap();
+            assert!(worker.pending.is_none());
+            assert!(matches!(
+                received.recv().await,
+                Some(Update::Error { message, draft: Some(restored) })
+                    if message.contains("goal changed") && restored == draft
+            ));
+            assert_eq!(server.await.unwrap(), attempts);
+        }
+    })
+    .await
+    .expect("a standing goal conflict must reach the terminal");
+}
+
 /// `/agents list` shows what each child can use now: its cap within the
 /// settings read for the list, marked when the settings hold it below its
 /// cap. Without the settings, it shows the cap. A child with full access,
@@ -2001,8 +2206,26 @@ struct Answers {
     bind_delay: Duration,
     read_delay: Duration,
     reload_delay: Duration,
+    /// When given, a chat's inventory and reload are answered once the test
+    /// releases this gate, after their delays.
+    gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     /// The daemon's refusal of a reload, if it refuses.
     reload_refusal: Option<ProtocolError>,
+}
+
+impl Answers {
+    /// Waits for the test to release [`Answers::gate`], if there is one.
+    async fn gated(&self) {
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+    }
+}
+
+/// A gate for [`Answers`] that the test releases once per answer it lets
+/// through.
+fn answer_gate() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(0))
 }
 
 fn serve_answers(
@@ -2049,12 +2272,14 @@ fn serve_answers(
                         ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
                         ClientAction::GetSessionResources { session_id } if *session_id == id => {
                             tokio::time::sleep(answers.read_delay).await;
+                            answers.gated().await;
                             Ok(ServerResult::SessionResources(inventory.clone()))
                         }
                         ClientAction::ReloadSessionResources { session_id }
                             if *session_id == id =>
                         {
                             tokio::time::sleep(answers.reload_delay).await;
+                            answers.gated().await;
                             match &answers.reload_refusal {
                                 Some(refusal) => Err(refusal.clone()),
                                 None => {
@@ -2242,7 +2467,20 @@ async fn a_reload_runs_on_its_own_connection_while_the_worker_keeps_answering() 
             instructions: vec!["/project/AGENTS.md".into()],
             ..Default::default()
         };
-        let (server, mut requests) = serve_slow_inventory(listener, &session, false, &inventory);
+        // The reload is answered only once the worker has answered again,
+        // and no sooner than SLOW after it was asked for.
+        let gate = answer_gate();
+        let (server, mut requests) = serve_answers(
+            listener,
+            &session,
+            &inventory,
+            Answers {
+                read_delay: SLOW,
+                reload_delay: SLOW,
+                gate: Some(gate.clone()),
+                ..Answers::default()
+            },
+        );
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
@@ -2260,11 +2498,11 @@ async fn a_reload_runs_on_its_own_connection_while_the_worker_keeps_answering() 
         });
         let started = Instant::now();
         worker.handle(Action::Reload(id)).await.unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
         assert!(matches!(
             worker.ask(active_run.clone()).await,
             Ok(ServerResult::ActiveRun(None))
         ));
+        gate.add_permits(1);
         // The extensions are listed again with a restart.
         assert!(matches!(
             rx.recv().await,
@@ -2499,6 +2737,7 @@ async fn an_ephemeral_chat_that_runs_a_turn_reads_on_a_bound_connection_of_its_o
             instructions: vec!["/project/AGENTS.md".into()],
             ..Default::default()
         };
+        let gate = answer_gate();
         let (server, mut requests) = serve_answers(
             listener,
             &session,
@@ -2507,6 +2746,7 @@ async fn an_ephemeral_chat_that_runs_a_turn_reads_on_a_bound_connection_of_its_o
                 ephemeral: true,
                 bind_any: true,
                 read_delay: SLOW,
+                gate: Some(gate.clone()),
                 ..Answers::default()
             },
         );
@@ -2516,11 +2756,11 @@ async fn an_ephemeral_chat_that_runs_a_turn_reads_on_a_bound_connection_of_its_o
         assert!(worker.ask(active_run.clone()).await.is_ok());
         worker.run = Some(running_run(&session));
 
-        // The worker keeps polling the turn while the inventory is read.
-        let started = Instant::now();
+        // The worker keeps polling the turn while the inventory is read: the
+        // read is answered only once it has.
         worker.handle(Action::ReadResources(id)).await.unwrap();
         assert!(worker.ask(active_run).await.is_ok());
-        assert!(started.elapsed() < Duration::from_secs(1));
+        gate.add_permits(1);
         assert!(matches!(
             next_resource_update(&mut rx).await,
             Update::Resources { session_id, inventory: received }
