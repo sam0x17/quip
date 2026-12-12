@@ -9,6 +9,7 @@ use super::command;
 use std::{
     io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// The fixed `nvidia-smi` path, so `PATH` cannot redirect the query.
@@ -52,6 +53,9 @@ pub trait GpuInventory: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NvidiaSmi {
     executable: PathBuf,
+    /// How long a query may run: [`command::TOOL_TIMEOUT`], except for a
+    /// test fixture.
+    limit: Duration,
 }
 
 impl NvidiaSmi {
@@ -59,7 +63,16 @@ impl NvidiaSmi {
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            limit: command::TOOL_TIMEOUT,
         }
+    }
+
+    /// The same tool with `limit` for each query, for a fixture script
+    /// that a loaded test machine may take longer than the 2-second limit
+    /// to start and finish.
+    #[cfg(test)]
+    pub(crate) fn within(self, limit: Duration) -> Self {
+        Self { limit, ..self }
     }
 
     /// The system's `nvidia-smi` at [`NVIDIA_SMI`].
@@ -72,7 +85,7 @@ impl NvidiaSmi {
     }
 
     fn query(&self, fields: &str) -> io::Result<String> {
-        command::run(&self.executable, &[fields, FORMAT])
+        command::run_within(&self.executable, &[fields, FORMAT], self.limit)
     }
 }
 
@@ -610,8 +623,13 @@ pub(crate) mod tests {
         );
     }
 
+    /// How long a fixture query may take. Only the hanging tool's test
+    /// needs the 2-second limit: at a load average of 34, a fixture script
+    /// that answers at once took longer than that to start and finish.
+    pub(crate) const FIXTURE_LIMIT: Duration = Duration::from_secs(60);
+
     fn fake_smi(directory: &Path, body: &str) -> NvidiaSmi {
-        NvidiaSmi::new(script(directory, "nvidia-smi", body))
+        NvidiaSmi::new(script(directory, "nvidia-smi", body)).within(FIXTURE_LIMIT)
     }
 
     #[test]
@@ -713,7 +731,8 @@ pub(crate) mod tests {
             root.path(),
             "unreadable",
             &format!("echo '{FIRST}, 4242, lots'\n"),
-        ));
+        ))
+        .within(FIXTURE_LIMIT);
         assert_eq!(
             retry_busy(|| unreadable.compute_apps()).unwrap_err().kind(),
             io::ErrorKind::InvalidData

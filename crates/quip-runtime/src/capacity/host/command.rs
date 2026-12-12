@@ -27,6 +27,15 @@ const OUTPUT_GRACE: Duration = Duration::from_millis(100);
 /// (`InvalidData`) or other than UTF-8, or has not exited and closed its
 /// output within [`TOOL_TIMEOUT`] (`TimedOut`), which kills it.
 pub(crate) fn run<S: AsRef<OsStr>>(executable: &Path, args: &[S]) -> io::Result<String> {
+    run_within(executable, args, TOOL_TIMEOUT)
+}
+
+/// [`run`] with `limit` in place of [`TOOL_TIMEOUT`].
+pub(crate) fn run_within<S: AsRef<OsStr>>(
+    executable: &Path,
+    args: &[S],
+    limit: Duration,
+) -> io::Result<String> {
     let mut child = Command::new(executable)
         .env_clear()
         .env("LANG", "C")
@@ -35,14 +44,14 @@ pub(crate) fn run<S: AsRef<OsStr>>(executable: &Path, args: &[S]) -> io::Result<
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let deadline = Instant::now() + TOOL_TIMEOUT;
+    let deadline = Instant::now() + limit;
     let timed_out = || {
         io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
                 "{} did not finish within {} seconds",
                 executable.display(),
-                TOOL_TIMEOUT.as_secs()
+                limit.as_secs()
             ),
         )
     };

@@ -7,7 +7,9 @@ use super::*;
 use crate::capacity::{
     host::{
         GpuInventory, LinuxRoot, NvidiaSmi,
-        gpu::{GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory, GpuUsage},
+        gpu::{
+            GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory, GpuUsage, tests::FIXTURE_LIMIT,
+        },
         mac::{
             FREE_LEVEL_SYSCTL, FootprintCounters, MacReader, ProcessFootprint, SWAP_USAGE_SYSCTL,
         },
@@ -756,7 +758,8 @@ fn a_linux_sample_reads_nvidia_smi_at_its_fixed_queries() {
              *) exit 1 ;;\n\
              esac\n"
         ),
-    ));
+    ))
+    .within(FIXTURE_LIMIT);
     let proc = FakeProc::new();
     let clock = Arc::new(ManualClock::default());
     let mut sampler = LinuxSampler::new(Arc::new(smi), proc.root(), clock, SELECTED);
