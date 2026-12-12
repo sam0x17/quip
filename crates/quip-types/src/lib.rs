@@ -91,6 +91,17 @@ pub const PROTOCOL_VERSION: u32 = 9;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 
+/// The `Busy` refusal of a daemon that has closed admission to stop, as for
+/// an update or `quip restart`. Every daemon with user services words it
+/// this way, so a client can tell it from other busy replies: nothing was
+/// accepted, and the same command ID can go to the daemon that starts next.
+pub const SHUTDOWN_ADMISSION_CLOSED: &str = "daemon admission is closed for shutdown";
+
+/// Whether `error` is a daemon's refusal while it drains to stop.
+pub fn is_shutdown_refusal(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::Busy && error.message.starts_with(SHUTDOWN_ADMISSION_CLOSED)
+}
+
 /// Milliseconds since the Unix epoch; supplied by the caller for deterministic tests.
 pub type TimestampMs = u64;
 /// Revision of one explicitly named resource, not a global event cursor.

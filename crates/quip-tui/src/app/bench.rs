@@ -803,6 +803,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         });
         chat.draw();
         assert!(chat.screen_contains("STREAMED-WORDS"), "{}", chat.screen());

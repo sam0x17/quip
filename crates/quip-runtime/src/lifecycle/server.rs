@@ -31,10 +31,7 @@ impl Admission {
     pub fn enter(&self) -> std::result::Result<Activity, ProtocolError> {
         let mut state = self.0.state.lock().expect("admission mutex poisoned");
         if !state.0 {
-            return Err(protocol(
-                ErrorCode::Busy,
-                "daemon admission is closed for shutdown",
-            ));
+            return Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED));
         }
         state.1 += 1;
         Ok(Activity(self.clone()))

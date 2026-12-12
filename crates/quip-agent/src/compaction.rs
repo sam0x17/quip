@@ -869,8 +869,14 @@ pub enum CompactionError {
     InvalidSummary,
     #[error("summary estimate {tokens} exceeds the {limit}-token carry-forward limit")]
     SummaryTooLarge { tokens: u64, limit: u64 },
-    #[error("summary capacity retry exhausted at {chunk_bytes} bytes after {attempts} requests")]
-    CapacityExhausted { chunk_bytes: usize, attempts: usize },
+    /// The model refused even the smallest transcript chunk. `message` is
+    /// its last refusal, which says why.
+    #[error("the model refused even a {chunk_bytes}-byte summary request: {message}")]
+    CapacityExhausted {
+        chunk_bytes: usize,
+        attempts: usize,
+        message: String,
+    },
 }
 
 fn system_prompt_too_large(tokens: &u64, counted: &bool, trigger: &u64) -> String {
@@ -1707,11 +1713,12 @@ async fn summarize_transcript<P: SummaryProvider>(
                 }
             };
             match response {
-                Err(CompactionError::Provider(SummaryFailure::Capacity(_))) => {
+                Err(CompactionError::Provider(SummaryFailure::Capacity(message))) => {
                     if chunk.len() <= minimum {
                         return Err(CompactionError::CapacityExhausted {
                             chunk_bytes: chunk.len(),
                             attempts,
+                            message,
                         });
                     }
                     limit = (chunk.len() / 2).max(minimum);

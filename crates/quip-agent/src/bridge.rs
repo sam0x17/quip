@@ -18,7 +18,7 @@ use quip_store::BlobStore;
 use quip_tools::{ToolError, ToolResult, native::ArtifactSink};
 use quip_types::{
     BlobRef, ContentBlock, ItemTag, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message,
-    ReasoningSeal, Role, TextBlobKind, ToolOutcome,
+    ReasoningSeal, Role, TextBlobKind, ToolOutcome, TransientCause,
 };
 use std::{io::Read, sync::Arc};
 
@@ -1016,6 +1016,11 @@ async fn summarize(
 
 fn summary_failure(error: ModelError) -> SummaryFailure {
     match error.kind {
+        // The model does not fit in the memory free now; a shorter chunk
+        // would be refused the same way.
+        ErrorKind::MemoryAdmission if error.transient == Some(TransientCause::Memory) => {
+            SummaryFailure::Backend(error.message)
+        }
         ErrorKind::ContextOverflow | ErrorKind::MemoryAdmission => {
             SummaryFailure::Capacity(error.message)
         }

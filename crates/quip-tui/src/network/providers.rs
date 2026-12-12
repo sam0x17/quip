@@ -52,7 +52,9 @@ impl Worker {
             {
                 Ok(ServerResult::ProviderCheck(report)) => Ok(report),
                 Ok(_) => Err("unexpected provider check response".to_owned()),
-                Err(error) => Err(error.to_string()),
+                Err(error) => {
+                    Err(away_from_tui(&paths, &error).unwrap_or_else(|| error.to_string()))
+                }
             };
             let _ = updates
                 .send(Update::ProviderCheck {

@@ -420,7 +420,8 @@ impl Worker {
         let source = match self.durable_session(question.session_id).await {
             Ok(source) => source,
             Err(error) => {
-                self.directory_failed(&question, error.to_string()).await;
+                let message = self.said(&error).await;
+                self.directory_failed(&question, message).await;
                 return Ok(());
             }
         };
@@ -472,7 +473,7 @@ impl Worker {
                     Ok(ServerResult::Branch(branch)) => branch,
                     result => {
                         let message = match result {
-                            Err(error) => error.to_string(),
+                            Err(error) => self.said(&error).await,
                             Ok(_) => "unexpected branch response".into(),
                         };
                         self.discard_snapshot(snapshot);
@@ -529,8 +530,8 @@ impl Worker {
                     if let Some(snapshot) = step.kind.snapshot() {
                         self.discard_snapshot(snapshot);
                     }
-                    self.directory_failed(&step.question, error.to_string())
-                        .await;
+                    let message = self.said(&error).await;
+                    self.directory_failed(&step.question, message).await;
                     return Ok(());
                 }
             }

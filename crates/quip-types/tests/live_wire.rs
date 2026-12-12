@@ -24,6 +24,7 @@ fn preview(text_offset: u64, thinking_offset: u64, arguments_offset: u64) -> Tur
         text_offset,
         thinking_offset,
         settings_keys: None,
+        wait: None,
     }
 }
 
