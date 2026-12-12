@@ -109,8 +109,9 @@ Usage: quip-perf run --mode <MODE> --quip-bin <PATH> [OPTIONS]
 
 Runs the terminal scenarios of <MODE> against <PATH>. full measures every
 attach (B1), keystroke (B2) and idle (B3) scenario on long, a 20-session host
-and host-heavy, with 40x12 variants and 30 wakes of a coordinated child by
-user mail on long that are only reported, then an allocation pass that
+and host-heavy, and the direct attach again on xl (B1-xl), with 40x12
+variants and 30 wakes of a coordinated child by user mail on long that are
+only reported, then an allocation pass that
 probes what a client allocates to attach and render on medium, long and xl
 (B4, B4a, B4t), then a traced pass on medium, long and xl for frame times
 (B2f), idle frames and attach requests (B4i), and on

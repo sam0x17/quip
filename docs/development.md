@@ -11018,7 +11018,8 @@ cargo test -p quip-bench --test alloc_scaling --locked -- --nocapture
 `quip` as a user would and read its screen. A plan lists the cases for each
 fixture: smoke uses `tail`, a 20-session host and a 200-session host
 (`host@20`, `host@200`). Full mode uses `long`, `host@20` and `host-heavy`,
-with 40x12 variants named `narrow.*` that are only reported. For each
+and `xl` for the direct attach alone, with 40x12 variants named `narrow.*`
+that are only reported. For each
 fixture, `scenarios::Bench` copies the cached state into a private directory
 under `/tmp` whose path holds a space, binds the copy with `daemon::adopt`,
 starts the fake backend and runs `quip daemon run` against it in its own
