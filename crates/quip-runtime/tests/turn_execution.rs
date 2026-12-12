@@ -42,6 +42,8 @@ mod codex;
 mod environment;
 #[path = "turn_execution/extensions.rs"]
 mod extensions;
+#[path = "turn_execution/external_mail.rs"]
+mod external_mail;
 #[path = "turn_execution/goals.rs"]
 mod goals;
 #[path = "turn_execution/imports.rs"]
@@ -50,6 +52,8 @@ mod imports;
 mod live;
 #[path = "turn_execution/mcp.rs"]
 mod mcp;
+#[path = "turn_execution/mcp_host.rs"]
+mod mcp_host;
 #[path = "turn_execution/measured.rs"]
 mod measured;
 #[path = "turn_execution/permission_goals.rs"]

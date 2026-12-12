@@ -964,6 +964,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::RunExtensionCommand(_)
                 | ClientAction::SessionEnvironment(_)
                 | ClientAction::Environments(EnvironmentAction::Purge { dry_run: false, .. })
+                | ClientAction::DeliverExternalMail(_)
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
             || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -1053,6 +1054,16 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             }
         } else if matches!(request.action, ClientAction::ListEphemeral) {
             ephemeral_chats.list().await
+        } else if let ClientAction::DeliverExternalMail(delivery) = &request.action
+            && (bound.is_some() || ephemeral_chats.contains(delivery.session_id).await)
+        {
+            // gent-host: an ephemeral chat's mail would not outlive it.
+            Ok(ServerResult::ExternalMail(Box::new(
+                ExternalMailOutcome::Refused {
+                    refusal: ExternalMailRefusal::NotDeliverable,
+                    message: "Ephemeral chats cannot receive external mail.".into(),
+                },
+            )))
         } else if let ClientAction::GetSessionCard { session_id } = request.action
             && let Some(chat) = ephemeral_chats.active(session_id).await
         {
@@ -1362,6 +1373,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::AgentCommand(_)
                     | ClientAction::KillJob { .. }
                     | ClientAction::Mcp(_)
+                    | ClientAction::DeliverExternalMail(_)
             ) || (control.is_some()
                 && (matches!(
                     &request.action,
@@ -1409,6 +1421,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         mcp.session_id,
                     )
                     .await
+                } else if let ClientAction::DeliverExternalMail(delivery) = &request.action {
+                    crate::execution::deliver_external_without_engine(journal, delivery).await
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -1567,6 +1581,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         ClientAction::RunExtensionCommand(request) => Some(request.session_id),
         ClientAction::Mcp(request) => Some(request.session_id),
         ClientAction::ReloadSessionResources { session_id } => Some(*session_id),
+        ClientAction::DeliverExternalMail(request) => Some(request.session_id),
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
@@ -1593,6 +1608,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
     match action {
         ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
+        | ClientAction::DeliverExternalMail(_)
         | ClientAction::KillJob { .. }
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. }
@@ -1735,7 +1751,8 @@ fn dispatch(
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
         | ClientAction::KillJob { .. }
-        | ClientAction::Mcp(_) => {
+        | ClientAction::Mcp(_)
+        | ClientAction::DeliverExternalMail(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));

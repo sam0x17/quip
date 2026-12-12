@@ -41,6 +41,7 @@ fn line(kind: MailKind, from: &str, to: &str, preview: &str) -> MailLine {
         read: false,
         undelivered: None,
         waiting: false,
+        external: None,
     }
 }
 

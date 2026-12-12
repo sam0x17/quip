@@ -829,6 +829,12 @@ pub enum ClientAction {
         reference: String,
         cwd: String,
     },
+    // gent-host
+    /// Hand one message from outside Quip to one chat as external waking
+    /// mail (`quip deliver`). Additive, so no protocol bump: a daemon from
+    /// before it cannot read the request and answers `InvalidRequest` with a
+    /// restart hint. Answers [`ServerResult::ExternalMail`].
+    DeliverExternalMail(Box<ExternalMailRequest>),
     // model-install
     /// Install curated models as daemon jobs, and list, watch or cancel
     /// them. Daemons from before it answer `invalid_request`, which a client
@@ -960,6 +966,9 @@ pub enum ServerResult {
     ChatTools(ChatToolsState),
     /// The chat a [`ClientAction::ResolveSession`] reference names, if any.
     SessionMatch(Option<Session>),
+    // gent-host
+    /// The receipt of [`ClientAction::DeliverExternalMail`], or its refusal.
+    ExternalMail(Box<ExternalMailOutcome>),
     // model-install
     Models(Box<ModelReply>),
 }
@@ -1133,3 +1142,7 @@ pub struct ChatToolsState {
     /// Every one of them caps the chat, as do the `[tools]` settings.
     pub ancestors: Vec<Option<ToolFlags>>,
 }
+
+// gent-host
+mod external_mail;
+pub use external_mail::*;

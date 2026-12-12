@@ -75,6 +75,50 @@ journal format or the library APIs.
   that downloads each. Both read the verification receipts and file metadata
   only, and a model they cannot check is listed with the reason, never left
   out.
+- `quip deliver --session ID --from LABEL --message-id ID [--expects-reply]`
+  hands a message on stdin from outside Quip, such as a Gent host, to a chat
+  as external mail. It starts a turn in an idle chat, joins a running one
+  before its next model request, or waits, and prints one JSON line with the
+  receipt, which gives the message's current `state`, or a stable error code
+  and whether a retry may succeed, exiting 0, 1, 2, 3, 7 or 8. A resend with
+  the same message ID and content returns the original receipt, also after a
+  restart, and wakes nothing; other content under that ID is a conflict. It
+  waits for a daemon the user service is updating, restarting or starting,
+  and gives up on one that accepts the connection but does not answer within
+  20 seconds.
+- External mail names its self-reported sender everywhere and never reads as
+  the user: the model sees it as mail wrapped and datamarked as untrusted data
+  with instructions for replying through the delivering service, and the
+  terminal, the inbox, JSONL output, exports and checkpoints mark it as
+  external. Checkpoints name the messages that expected a reply without their
+  bodies. It never starts a one-turn answer run, which could not reply through
+  the delivering service; it waits for the chat's next full turn instead.
+  When other mail starts such a run and it is the first to read a message
+  that expects a reply (one it stages, one delivered while it runs, or one a
+  full turn staged before the user stopped it), the message stays unread and
+  its reply owed until the chat's next full turn. There a note asks for the
+  reply by message ID and sender before the first model request, once even
+  across a daemon crash or a new turn that replaces the paused one, and the
+  turn keeps the chat's own tools, saved tool selection and permissions; when
+  that turn lacks the service's tools, the note still ends the obligation.
+- Every stdio MCP server gets `QUIP_SESSION_ID`, `QUIP_HOME` and
+  `QUIP_CONFIG_HOME` from Quip, even when its `inherit_environment` list leaves
+  them out, over any captured or configured value. `QUIP_MCP_SCOPE=chat` marks
+  a per-chat connection and is removed from every other server's environment.
+- `connection_scope = "chat"` on a configured MCP server gives each chat its
+  own connection and `QUIP_SESSION_ID`, so a sub-agent with full permissions
+  can use the server through its own process instead of none; a sub-agent never
+  uses its root's connection.
+- Instructions that a configured MCP server sends when Quip connects reach the
+  model in a labelled `MCP server instructions` system section, each inside a
+  tag of its own that it cannot close, at most 16 KiB per server and 32 KiB in
+  all, while the server's tools are offered: a permission narrowing, a saved
+  tool selection or `[tools]` settings that leave out a server's tools leave
+  out its instructions. A project server's instructions are left out, and
+  chats whose servers send none get the same request bytes as before.
+- The MCP client name `quip` and the `mcp__<server>__<tool>` tool names are now
+  documented as stable, with a section on hosting Quip chats from messaging
+  services such as Gent.
 - A second built-in skill, `theme-authoring`, has the model create, edit or
   install terminal themes and check each change with `quip theme check`. It
   ships the built-in `dark` and `light` themes as starting points and a JSON
@@ -481,6 +525,8 @@ journal format or the library APIs.
 
 ### Changed
 
+- Settings that lack a required field, such as a stdio MCP server without
+  `cwd`, now name it: ``invalid settings: `cwd` is required but missing``.
 - `quip-tools`: `ExtensionSession::run_command` takes a `dispatch` check, as
   `call_tool` does, which it runs before starting a process and again just
   before it writes the command, so a process started again for the command

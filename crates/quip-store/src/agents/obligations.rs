@@ -773,6 +773,35 @@ pub(super) fn checkpoint_notes(c: &Connection, id: SessionId) -> Result<Option<S
         }
         sections.push(text);
     }
+    // gent-host: replies to mail from outside Quip go through the sender's
+    // own tools, so Quip cannot tell whether they were sent. Only the label
+    // and message id are restated: the body is the sender's data and the
+    // notes are not wrapped as data, so it stays in the mail itself, which
+    // agent_mail_read returns wrapped. Each message is restated at the
+    // first checkpoint after the model read it, not at every one.
+    let since = consumed_at_last_checkpoint(c, id)?;
+    let external: Vec<(String, String)> = {
+        let mut statement = c.prepare(EXTERNAL_REPLIES)?;
+        statement
+            .query_map(
+                params![id.to_string(), sql_integer(since)?, EXTERNAL_ENTRIES],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    if !external.is_empty() {
+        let mut text = String::from(
+            "External messages you read since the last checkpoint that expected a reply. Quip cannot see whether you replied; check with the delivering service's tools before replying again, and use agent_mail_read to read one again:\n",
+        );
+        for (label, message) in &external {
+            let _ = writeln!(
+                text,
+                "- message_id {message} from external sender \"{}\"",
+                external_label_for_display(label),
+            );
+        }
+        sections.push(text);
+    }
     if sections.is_empty() {
         return Ok(None);
     }
@@ -780,6 +809,51 @@ pub(super) fn checkpoint_notes(c: &Connection, id: SessionId) -> Result<Option<S
         "Quip's notes at this checkpoint, from its records:\n\n{}",
         sections.join("\n").trim_end()
     )))
+}
+
+/// The most external messages a checkpoint's notes restate.
+const EXTERNAL_ENTRIES: u32 = 4;
+
+/// External mail to `?1` that expected a reply and that its model was shown
+/// after the mailbox position `?2`, newest first: its sender's label and
+/// message id.
+const EXTERNAL_REPLIES: &str = "
+    SELECT json_extract(a.record, '$.external.label'),
+           json_extract(a.record, '$.external.message_id')
+    FROM mail m JOIN agent_mail a ON a.id = m.id
+        JOIN mailbox_cursors b ON b.session_id = m.recipient
+    WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sequence <= b.consumed
+      AND json_extract(a.record, '$.origin') = 'external'
+      AND json_extract(a.record, '$.external.expects_reply') = 1
+    ORDER BY m.sequence DESC LIMIT ?3";
+
+/// How much of `id`'s mailbox its model had been shown when its latest
+/// compaction checkpoint was written: 0 before the first.
+fn consumed_at_last_checkpoint(c: &Connection, id: SessionId) -> Result<MailSequence> {
+    let checkpoint: Option<i64> = c
+        .query_row(
+            "SELECT sequence FROM events
+             WHERE session_id = ?1 AND json_extract(event, '$.type') = 'node_appended'
+               AND json_extract(event, '$.data.node.payload.type') = 'compaction'
+             ORDER BY sequence DESC LIMIT 1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(checkpoint) = checkpoint else {
+        return Ok(0);
+    };
+    let through: Option<i64> = c
+        .query_row(
+            "SELECT json_extract(event, '$.data.through') FROM events
+             WHERE session_id = ?1 AND sequence < ?2
+               AND json_extract(event, '$.type') = 'mail_consumed'
+             ORDER BY sequence DESC LIMIT 1",
+            params![id.to_string(), checkpoint],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(through.map_or(0, |through| through.max(0) as u64))
 }
 
 /// Unread agent mail a session sent that is held, by recipient: held when

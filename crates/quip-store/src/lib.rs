@@ -34,7 +34,7 @@ pub use agents::delivery::MailLimits;
 pub use agents::turns::{AgentClaim, AgentTurnClaim};
 pub use agents::{
     AgentActor, AgentExecution, AgentPolicy, BindingProblem, FinalReply, InboxQuery, JobEnding,
-    JobLimits, MailView, NewJob, RunFence,
+    JobLimits, MailView, NewJob, RunFence, external_mail_id, external_reply_node_id,
 };
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;

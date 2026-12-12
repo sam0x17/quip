@@ -11,6 +11,8 @@ mod answers;
 mod comms;
 #[path = "agents/environment.rs"]
 mod environment;
+#[path = "agents/external.rs"]
+mod external;
 #[path = "agents/jobs.rs"]
 mod jobs;
 #[path = "agents/obligations.rs"]

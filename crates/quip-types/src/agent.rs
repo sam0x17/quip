@@ -376,6 +376,10 @@ pub enum AgentMailOrigin {
     Agent,
     /// Quip itself, reporting on the sender.
     System,
+    /// A sender outside Quip, through `quip deliver`. The sender's label is
+    /// self-reported and grants no authority. The message is from and to the
+    /// recipient's own chat; `AgentMailContext::external` names the sender.
+    External,
     /// An origin this build does not know.
     #[serde(other)]
     Unknown,
@@ -399,6 +403,25 @@ pub struct AgentMailContext {
     /// An answer Quip took from its sender's final message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub captured: bool,
+    /// For external mail: the sender outside Quip, its message id and
+    /// whether it expects a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalMail>,
+}
+
+/// A message from outside Quip as its recipient's mail records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalMail {
+    /// The sender's self-reported label, checked by
+    /// [`check_external_label`].
+    pub label: String,
+    /// The sender's own id for the message; with the recipient chat it keys
+    /// duplicate detection.
+    pub message_id: uuid::Uuid,
+    /// The sender asks for a reply, which goes back through the sender's own
+    /// tools: `agent_send` cannot reach it.
+    #[serde(default)]
+    pub expects_reply: bool,
 }
 
 impl AgentMailContext {
@@ -413,6 +436,7 @@ impl AgentMailContext {
             sent_from: None,
             quiet: false,
             captured: false,
+            external: None,
         }
     }
 }
@@ -1030,6 +1054,9 @@ pub struct MailLine {
     /// For a question: its asker waits for the answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waiting: bool,
+    /// For external mail: who sent it from outside Quip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalMail>,
 }
 
 /// Unread mail that waits for the user, and what would release it.

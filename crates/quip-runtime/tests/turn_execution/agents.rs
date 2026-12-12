@@ -3061,6 +3061,9 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
 #[path = "answers.rs"]
 mod answers;
 
+#[path = "external_replies.rs"]
+mod external_replies;
+
 #[path = "jobs.rs"]
 mod jobs;
 

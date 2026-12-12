@@ -15,6 +15,7 @@ mod capacity_view;
 mod cargo_install;
 mod chat_flags;
 mod daemon_cli;
+mod deliver_cli;
 mod diagnostics;
 mod doctor_cli;
 mod engine_cli;
@@ -368,6 +369,9 @@ enum Action {
     /// Manage coordinated agents and their mail.
     #[command(visible_alias = "agent")]
     Agents(agent_cli::AgentArgs),
+    /// Deliver a message from outside Quip, read from stdin, to a chat as
+    /// external mail.
+    Deliver(deliver_cli::DeliverArgs),
     /// Inspect or control daemon-owned turns.
     Run {
         #[command(subcommand)]
@@ -917,6 +921,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Update(options) => update_cli::run(paths, options).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
+        Action::Deliver(options) => deliver_cli::run(&paths, options).await?,
         Action::Migration { command } => migration_cli::run(paths, command).await?,
         Action::Env { command } => env_cli::run(&paths, command).await?,
         Action::Theme { command } => theme_cli::run(&paths, command)?,
@@ -1006,6 +1011,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Update(_)
                 | Action::Goal(_)
                 | Action::Agents(_)
+                | Action::Deliver(_)
                 | Action::Migration { .. }
                 | Action::Env { .. }
                 | Action::Theme { .. }

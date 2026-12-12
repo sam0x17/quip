@@ -612,6 +612,7 @@ pub(super) fn configure_external_tools(fixture: &Fixture, store: &SettingsStore)
             args: vec!["-c".into(), SERVER.into()],
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
+            connection_scope: Default::default(),
         },
     );
     let mut extension = ExtensionSettings::new("/bin/sh");

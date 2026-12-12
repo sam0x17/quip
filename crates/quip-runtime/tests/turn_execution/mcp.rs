@@ -59,6 +59,7 @@ fn initialize_with(
             args,
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
+            connection_scope: Default::default(),
         },
     );
     let snapshot = store.initialize(settings).unwrap();
@@ -386,6 +387,7 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
             args: Vec::new(),
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(Vec::new()),
+            connection_scope: Default::default(),
         },
     );
     add(
@@ -397,6 +399,7 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
             args: vec!["-c".into(), LABELS.into()],
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
+            connection_scope: Default::default(),
         },
     );
     let (_provider, endpoint) = listener().await;
@@ -617,6 +620,7 @@ fn add_server(fixture: &Fixture, store: &SettingsStore, name: &str, script: &str
             args: vec!["-c".into(), script.into()],
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(Vec::new()),
+            connection_scope: Default::default(),
         },
     );
 }
@@ -667,6 +671,7 @@ async fn a_view_connects_a_chats_servers_and_reports_one_that_cannot_start() {
             args: Vec::new(),
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(Vec::new()),
+            connection_scope: Default::default(),
         },
     );
     let (_provider, endpoint) = listener().await;
@@ -1064,6 +1069,7 @@ async fn an_http_credential_missing_from_the_snapshot_names_the_variable_and_env
             auth: Some(AuthReference::Environment {
                 name: "QUIP_CATALOG_TOKEN".into(),
             }),
+            connection_scope: Default::default(),
         },
     );
     store.initialize(settings).unwrap();

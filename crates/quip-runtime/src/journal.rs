@@ -198,6 +198,13 @@ impl Journal for JournalHandle {
         Box::pin(self.call(move |store| store.checkpoint_notes(id)))
     }
 
+    fn owed_external_replies(
+        &self,
+        id: SessionId,
+    ) -> JournalFuture<'_, Vec<(MailId, ExternalMail)>> {
+        Box::pin(self.call(move |store| store.owed_external_replies(id)))
+    }
+
     /// Read from this handle's own store, so a temporary chat's flags come
     /// from the memory journal that holds the chat.
     fn tool_flag_chain(&self, id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {

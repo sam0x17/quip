@@ -1511,6 +1511,64 @@ fn mail_cards_show_origin_kind_sender_and_short_id() {
     assert_eq!(text(&mut transcript, 80), compact);
 }
 
+/// Mail from outside Quip (gent-host) names its sender's label, marked
+/// external, with whether it expects a reply: never the user and never a
+/// note from Quip.
+#[test]
+fn external_mail_rows_and_cards_name_the_sender_outside_quip() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("Wait for Gent.");
+    let message = MailId::new().0;
+    let external = |chat: &mut Chat, expects_reply: bool, body: &str| {
+        let id = MailId::new();
+        let mut item = inbox(
+            id,
+            chat.session,
+            MailKind::Update,
+            body,
+            Some(AgentMailOrigin::External),
+        );
+        item.item.mail.to = chat.session;
+        if let Some(context) = item.context.as_mut() {
+            context.external = Some(quip_types::ExternalMail {
+                label: "gent:alice".into(),
+                message_id: message,
+                expects_reply,
+            });
+        }
+        chat.push(NodePayload::AgentMail {
+            items: vec![item],
+            framing: None,
+            envelope: None,
+        });
+        id
+    };
+    let asks = external(&mut chat, true, "Can you review PR 12?\nIt is small.");
+    external(&mut chat, false, "Deployed.");
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    assert_eq!(
+        shown(&mut transcript, 120, "⏺"),
+        [
+            " ⏺ gent:alice · external, expects a reply:",
+            "   Can you review PR 12?",
+            "   It is small.",
+            " ⏺ gent:alice · external:",
+            "   Deployed.",
+        ]
+    );
+    let mut full = chat.transcript(Appearance::full(), &family.names);
+    let cards = shown(&mut full, 160, "Agent activity");
+    assert_eq!(
+        cards[1],
+        format!(
+            " External update from gent:alice · {} · message {message} · expects a reply",
+            short(asks)
+        )
+    );
+    assert!(cards.iter().all(|row| !row.contains("You")), "{cards:#?}");
+}
+
 /// AR-07: rows depend on the journal and names alone, so a chat drawn
 /// piece by piece reads the same as one drawn at once after a restart, and
 /// so does every click; a reopened child and forty children over time

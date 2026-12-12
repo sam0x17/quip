@@ -323,7 +323,7 @@ impl Executor {
     /// nothing differs.
     /// The same patch removes the tools of Lightpanda, or of the only MCP
     /// server or extension, switched off in settings since they were
-    /// discovered.
+    /// discovered, and the MCP servers' instructions with the last MCP tool.
     ///
     /// The request holds its inference permit here, so the tools of a newly
     /// permitted browser, MCP server or extension are not discovered: the
@@ -354,7 +354,10 @@ impl Executor {
         {
             return Ok(Recheck::Held(keys));
         }
-        let mut patch = SystemPatch::default();
+        // The tools switched off go first, with the MCP instructions when the
+        // last server went, so a scope change below keeps the section to the
+        // servers whose tools remain.
+        let mut patch = off.unwrap_or_default();
         if initialized.as_ref() != Some(&(latest, filter.clone())) {
             if let Err(error) =
                 self.skill_index_patch(&loaded.projection, &mut patch, latest, &filter)
@@ -368,11 +371,6 @@ impl Executor {
                 initialized.as_ref(),
             );
             *initialized = Some((latest, filter.clone()));
-        }
-        for name in off.into_iter().flat_map(|off| off.tools_removed) {
-            if !patch.tools_removed.contains(&name) {
-                patch.tools_removed.push(name);
-            }
         }
         if patch != SystemPatch::default() {
             self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
@@ -467,6 +465,9 @@ impl Executor {
                 patch.tools_removed.push(tool.name.clone());
             }
         }
+        // The MCP servers' instructions go with their tools, whether the
+        // permissions or the tool selection took them.
+        self.narrow_mcp_instructions(projection, patch);
         self.permissions_section_patch(projection, patch, permissions);
     }
 

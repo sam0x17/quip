@@ -1,7 +1,10 @@
 //! Daemon admission and control for coordinated local agents.
 
+mod external;
 mod schedule;
 pub(super) mod workspace;
+
+pub(crate) use external::deliver_without_engine as deliver_external_without_engine;
 
 use super::*;
 use quip_agent::executor::{

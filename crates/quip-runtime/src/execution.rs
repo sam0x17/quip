@@ -12,7 +12,7 @@ mod mcp_controls;
 pub(crate) mod reload;
 mod supersede;
 mod user_shell;
-pub(crate) use agents::MailViews;
+pub(crate) use agents::{MailViews, deliver_external_without_engine};
 pub(crate) use branch_summary::SummaryHistory;
 pub(crate) use chat_models::{BackendModels, DaemonDisplay, GenerationCapacity, ImportDestination};
 pub use jobs::JobConfig;
@@ -851,11 +851,12 @@ impl Supervisor {
                 }
             }
         }
-        let (goal, coordinated_turn, shared_writer, ephemeral) = (
+        let (goal, coordinated_turn, shared_writer, ephemeral, session_id) = (
             run.goal,
             run.coordinated_turn,
             run.shared_writer,
             run.ephemeral.is_some(),
+            run.session_id,
         );
         if let Some(chat) = &run.ephemeral {
             self.journal
@@ -878,6 +879,7 @@ impl Supervisor {
         }
         if coordinated_turn {
             self.finish_agent_turn(id, self.stopping).await?;
+            self.close_ended_child_mcp(session_id).await?;
         }
         if !ephemeral && !self.stopping {
             // Agents whose mail this run left unread hear that it is held.
@@ -965,6 +967,8 @@ impl Supervisor {
             ClientAction::ReloadSessionResources { session_id } => {
                 self.reload_resources(session_id, control.ephemeral).await
             }
+            // gent-host
+            ClientAction::DeliverExternalMail(request) => self.deliver_external(*request).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
@@ -1420,8 +1424,9 @@ impl Supervisor {
             (goal, wake) => goal.or(wake),
         };
         let lease = run.lease();
-        // Only roots receive these adapters, even with nothing enabled, so a
+        // Roots receive these adapters, even with nothing enabled, so a
         // server or extension enabled later reaches the turn's next request.
+        // A child gets only the MCP servers with one connection per chat.
         // Discovery and dispatch both require full access.
         let (mcp, extensions) = if root_session {
             (
@@ -1446,7 +1451,15 @@ impl Supervisor {
                 )),
             )
         } else {
-            (None, None)
+            (
+                self.child_mcp(
+                    run.session_id,
+                    lease,
+                    &tool_context.environment,
+                    ephemeral.is_some(),
+                ),
+                None,
+            )
         };
         let provider = self.config.provider.clone();
         let permissions = child

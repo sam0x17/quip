@@ -629,16 +629,19 @@ fn wrap_user_content(
 }
 
 /// Encloses each data body of a mail message in its own wrapper
-/// (`source="mail"`), leaving Quip's headers, the reply call and the
+/// (`source="mail"`, or `source="external:<label>"` with the sender's
+/// message id as `ref` for mail from outside Quip, which is also datamarked
+/// and noted as web text is), leaving Quip's headers, the reply call and the
 /// authority line outside. Ranges that do not fit the text are skipped.
 fn wrap_mail_bodies(
     text: &str,
-    bodies: &[std::ops::Range<usize>],
+    bodies: &[crate::context::MailBody],
     marking: &Marking,
     node: &str,
 ) -> String {
     let mut out = text.to_owned();
-    for (part, range) in bodies.iter().enumerate().rev() {
+    for (part, body) in bodies.iter().enumerate().rev() {
+        let range = &body.range;
         if range.end > out.len()
             || range.start >= range.end
             || !out.is_char_boundary(range.start)
@@ -649,15 +652,20 @@ fn wrap_mail_bodies(
         let id = marking
             .key
             .id(node, u32::try_from(part + 1).unwrap_or(u32::MAX));
-        let body = out[range.clone()].trim_end_matches('\n').to_owned();
-        let trailing = &out[range.start + body.len()..range.end].to_owned();
-        let wrapped = untrusted::wrap(
-            &id,
-            &DataSource::new("mail", None),
-            None,
-            marking.datamark,
-            &body,
-        );
+        let source = match &body.external {
+            Some((label, message)) => {
+                DataSource::new(format!("external:{label}"), Some(message.clone()))
+            }
+            None => DataSource::new("mail", None),
+        };
+        let data = out[range.clone()].trim_end_matches('\n').to_owned();
+        let trailing = &out[range.start + data.len()..range.end].to_owned();
+        // Mail from outside Quip gets the instruction-like-text note that
+        // web and tool results get; mail between Quip's agents keeps none.
+        let note = (body.external.is_some() && marking.wrapper_notes)
+            .then(|| untrusted::note(&data))
+            .flatten();
+        let wrapped = untrusted::wrap(&id, &source, note.as_deref(), marking.datamark, &data);
         out.replace_range(range.clone(), &format!("{wrapped}{trailing}"));
     }
     out

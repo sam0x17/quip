@@ -854,7 +854,7 @@ fn question_parties(c: &Connection, question: MailId) -> Result<(SessionId, Sess
     Ok((mail.from, mail.to))
 }
 
-fn parse_run_id(raw: &str) -> Result<RunId> {
+pub(super) fn parse_run_id(raw: &str) -> Result<RunId> {
     raw.parse()
         .map_err(|_| StoreError::Corrupt("invalid coordinated run ID".into()))
 }
@@ -968,6 +968,10 @@ mod tests {
             ("latest mail turn", delivery::LATEST_MAIL_TURN, false),
             ("hourly mail turns", delivery::HOURLY_MAIL_TURNS, false),
             ("inbox page", surfaces::INBOX_NEWEST, true),
+            ("owed reply candidates", external::OWED_CANDIDATES, false),
+            ("owed reply consumption", external::CONSUMED_AT, false),
+            ("owed reply response", external::FIRST_RESPONSE, false),
+            ("owed reply answer run", external::ANSWER_RUN_BETWEEN, false),
         ] {
             let mut statement = store
                 .connection

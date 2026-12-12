@@ -4,7 +4,8 @@ mod connection;
 mod output;
 
 use super::{
-    Cancellation, ToolContext,
+    CONFIG_DIR_VARIABLE, Cancellation, MCP_CHAT_SCOPE, MCP_SCOPE_VARIABLE, SESSION_ID_VARIABLE,
+    STATE_DIR_VARIABLE, ToolContext,
     launch_check::{LaunchCheckError, LaunchFile},
 };
 use crate::{ToolError, ToolResult};
@@ -23,6 +24,18 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, sleep_until};
+
+/// The `clientInfo.name` Quip sends in every MCP `initialize`, with its
+/// package version as `clientInfo.version`. Servers may rely on it to tell
+/// Quip from other hosts, so it does not change.
+pub const CLIENT_NAME: &str = "quip";
+
+/// The most bytes of a server's `initialize` instructions a session keeps.
+/// Longer instructions are cut at a character boundary and end with
+/// [`INSTRUCTIONS_CUT`].
+pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
+/// The line that ends instructions cut at [`MAX_INSTRUCTIONS_BYTES`].
+pub const INSTRUCTIONS_CUT: &str = "[Instructions cut at 16 KiB.]";
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -51,6 +64,38 @@ pub enum McpEndpoint {
         url: String,
         bearer_token: Option<String>,
     },
+}
+
+/// The variables that name the chat and the daemon to a stdio MCP server,
+/// which Quip always sets from the chat's own snapshot.
+const IDENTITY_VARIABLES: [&str; 3] =
+    [SESSION_ID_VARIABLE, STATE_DIR_VARIABLE, CONFIG_DIR_VARIABLE];
+
+/// Sets the variables Quip owns in a stdio MCP server's `environment`, over
+/// whatever the server inherits or configures. `QUIP_SESSION_ID`,
+/// `QUIP_HOME` and `QUIP_CONFIG_HOME` take their values from `chat`, the
+/// chat's environment snapshot as its turns stamp it, and
+/// [`MCP_SCOPE_VARIABLE`] is set to [`MCP_CHAT_SCOPE`] only when the
+/// connection serves that one chat (`chat_scoped`). Any other value of the
+/// four is removed first, so neither a captured environment, an
+/// `inherit_environment` list that leaves them out, nor a configured `env`
+/// can drop or forge them. A variable `chat` lacks stays unset.
+pub fn set_identity_environment(
+    environment: &mut Vec<(OsString, OsString)>,
+    chat: &[(OsString, OsString)],
+    chat_scoped: bool,
+) {
+    environment.retain(|(key, _)| {
+        key != MCP_SCOPE_VARIABLE && !IDENTITY_VARIABLES.iter().any(|name| key == name)
+    });
+    for name in IDENTITY_VARIABLES {
+        if let Some((_, value)) = chat.iter().rev().find(|(key, _)| key == name) {
+            environment.push((name.into(), value.clone()));
+        }
+    }
+    if chat_scoped {
+        environment.push((MCP_SCOPE_VARIABLE.into(), MCP_CHAT_SCOPE.into()));
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +152,9 @@ pub struct McpSession {
     target: ServerTarget,
     connection: Option<Connection>,
     tools: BTreeMap<String, String>,
+    /// What the connected server's `initialize` said about using it, cut
+    /// to [`MAX_INSTRUCTIONS_BYTES`].
+    instructions: Option<String>,
     timeout: Duration,
 }
 
@@ -134,6 +182,7 @@ impl McpSession {
             target: ServerTarget::new(endpoint)?,
             connection: None,
             tools: BTreeMap::new(),
+            instructions: None,
             timeout: CALL_TIMEOUT,
         })
     }
@@ -167,8 +216,16 @@ impl McpSession {
             .map(|(prefixed, raw)| (prefixed.as_str(), raw.as_str()))
     }
 
+    /// The instructions the connected server's `initialize` gave, if any,
+    /// at most [`MAX_INSTRUCTIONS_BYTES`] and [`INSTRUCTIONS_CUT`]. `None`
+    /// before a connection and after `close`.
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
+
     pub fn close(&mut self) -> bool {
         self.tools.clear();
+        self.instructions = None;
         self.connection.take().is_some()
     }
 
@@ -301,7 +358,14 @@ impl McpSession {
     ) -> Result<Vec<ToolDefinition>, McpError> {
         if !self.is_connected() {
             self.close();
-            self.connection = Some(within(deadline, cancellation, self.target.connect()).await?);
+            let connection = within(deadline, cancellation, self.target.connect()).await?;
+            self.instructions = connection
+                .client
+                .peer_info()
+                .and_then(|info| info.instructions.clone())
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| cut_instructions(&text));
+            self.connection = Some(connection);
         }
         let connection = self.connection.as_ref().expect("connected");
         connection.clear_list_change();
@@ -397,6 +461,19 @@ fn definition(prefix: &str, tool: Tool) -> Result<(String, ToolDefinition), McpE
         parameters: Value::Object((*tool.input_schema).clone()),
     };
     Ok((raw, definition))
+}
+
+/// `text` within [`MAX_INSTRUCTIONS_BYTES`]: whole, or cut at a character
+/// boundary and followed by [`INSTRUCTIONS_CUT`] on its own line.
+fn cut_instructions(text: &str) -> String {
+    if text.len() <= MAX_INSTRUCTIONS_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_INSTRUCTIONS_BYTES - INSTRUCTIONS_CUT.len() - 1;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n{INSTRUCTIONS_CUT}", &text[..end])
 }
 
 fn valid_provider_character(byte: u8) -> bool {

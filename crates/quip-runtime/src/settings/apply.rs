@@ -477,6 +477,7 @@ qwen4-standard = "/models/qwen"
 [mcp.servers.tools]
 transport = "streamable_http"
 url = "http://127.0.0.1:1/mcp"
+connection_scope = "chat"
 
 [extensions.example]
 command = "/bin/true"
@@ -638,6 +639,10 @@ untrusted_content = "prompt"
         assert_eq!(class_of(&path("system_prompt")), ApplyClass::NextTurn);
         assert_eq!(
             class_of(&path("mcp.servers.x.enabled")),
+            ApplyClass::NextUse
+        );
+        assert_eq!(
+            class_of(&path("mcp.servers.x.connection_scope")),
             ApplyClass::NextUse
         );
         assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Client);

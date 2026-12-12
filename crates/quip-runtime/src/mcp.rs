@@ -1,9 +1,12 @@
 //! Daemon-owned sessions with the MCP servers in global settings, and with
 //! the project servers that a trust decision admits for a chat.
 //!
-//! Each root chat gets at most one session per enabled server. An admitted
-//! project server in the chat's folder takes the place of the global server
-//! of the same name for that chat. Before every spawn and dispatch, a
+//! Each root chat gets at most one session per enabled server. A global
+//! server with `connection_scope = "chat"` also gives each child agent with
+//! full permissions a session of its own, under the child's own id; a child
+//! never uses its root's sessions, and has none to other servers. An
+//! admitted project server in the chat's folder takes the place of the
+//! global server of the same name for that chat. Before every spawn and dispatch, a
 //! project server is checked against the chat's latest scan of its folder
 //! and the saved decisions, and its session closes once they no longer
 //! admit it. A turn opens a session when it collects tool definitions, and
@@ -27,7 +30,7 @@ pub(crate) mod view;
 use crate::{
     Result, RuntimeError, SettingsError, SettingsStore,
     browser::Browsers,
-    settings::{AgentsRead, McpServerSettings},
+    settings::{AgentsRead, McpConnectionScope, McpServerSettings},
     trust::{
         Evaluation, ProjectLaunch, ProjectScan, ProjectTrust, ResourceKind, TrustContext, TurnScan,
     },
@@ -73,6 +76,8 @@ const NOT_ADVERTISED: &str = "MCP tool was not advertised for this run.";
 const CHANGED: &str = "MCP tool configuration changed or access was disabled.";
 const CONNECTION_LIMIT: &str = "MCP server connection limit reached";
 const DISCOVERY_TIMED_OUT: &str = "MCP tool discovery timed out";
+/// A child's call to a server that keeps one connection per root chat.
+const ROOT_ONLY: &str = "This MCP server serves root chats only. Its connection_scope would have to be \"chat\" for each agent to get its own connection.";
 
 type ServerSettings = BTreeMap<String, McpServerSettings>;
 
@@ -106,10 +111,12 @@ pub(crate) enum ChatReload {
 
 /// What a chat may do with its MCP servers, as the supervisor found it.
 pub(crate) enum Access {
-    /// An unrestricted root chat, with the environment its servers inherit.
+    /// An unrestricted chat, with the environment its servers inherit. A
+    /// child chat (`child`) uses only servers with one connection per chat.
     Full {
         environment: Vec<(OsString, OsString)>,
         ephemeral: bool,
+        child: bool,
     },
     /// Every row is unavailable for this reason.
     Restricted(String),
@@ -309,6 +316,8 @@ struct Advertisement {
     lease: Option<RunLease>,
     /// The tools under the names their server gave, for views.
     tools: Vec<McpToolView>,
+    /// What the server's `initialize` said about using its tools.
+    instructions: Option<String>,
 }
 
 impl<K> Slot<K> {
@@ -326,22 +335,43 @@ impl<K> Slot<K> {
         self.shared().lease = None;
     }
 
-    fn advertise(&self, lease: RunLease, definitions: &[ToolDefinition], tools: Vec<McpToolView>) {
+    fn advertise(
+        &self,
+        lease: RunLease,
+        definitions: &[ToolDefinition],
+        tools: Vec<McpToolView>,
+        instructions: Option<&str>,
+    ) {
         let mut shared = self.shared();
         shared.definitions = definitions.to_vec();
         shared.lease = Some(lease);
         shared.tools = tools;
+        shared.instructions = instructions.map(str::to_owned);
     }
 
     /// Records a discovery made outside a turn. The run that received the
     /// earlier tools keeps them only if they are unchanged.
-    fn install(&self, definitions: Vec<ToolDefinition>, tools: Vec<McpToolView>) {
+    fn install(
+        &self,
+        definitions: Vec<ToolDefinition>,
+        tools: Vec<McpToolView>,
+        instructions: Option<&str>,
+    ) {
         let mut shared = self.shared();
         if shared.definitions != definitions {
             shared.definitions = definitions;
             shared.lease = None;
         }
         shared.tools = tools;
+        shared.instructions = instructions.map(str::to_owned);
+    }
+
+    /// The instructions of the session whose tools `lease` last received.
+    fn instructions(&self, lease: RunLease) -> Option<String> {
+        let shared = self.shared();
+        (shared.lease == Some(lease))
+            .then(|| shared.instructions.clone())
+            .flatten()
     }
 
     /// The tools advertised to `lease`, if it was the last run to receive them.
@@ -547,6 +577,9 @@ fn record<K: Clone + PartialEq>(
 
 struct TurnTools {
     ephemeral: bool,
+    /// A child chat's adapter, which serves only servers with one connection
+    /// per chat, never a root chat's connection.
+    child: bool,
     /// The project trust and the chat's context, which decide the chat's
     /// project servers.
     trust: Option<(Arc<ProjectTrust>, TrustContext)>,
@@ -566,6 +599,9 @@ struct TurnTools {
     /// The client attempt this run already waited for, per server. The run
     /// waits for each attempt once.
     waited: SyncMutex<BTreeMap<String, u64>>,
+    /// The instructions of the global servers whose tools the last
+    /// definition list offered, by name. Project servers give none.
+    instructions: SyncMutex<BTreeMap<String, String>>,
 }
 
 impl Drop for TurnTools {
@@ -641,6 +677,31 @@ impl McpServers {
         Arc::new(self.turn(session, lease, environment, ephemeral, Some(trust)))
     }
 
+    /// A child chat's adapter for one turn: the global servers configured
+    /// with one connection per chat, each through the child's own
+    /// connection under its own id. It has no tools while there are none,
+    /// and never a project server.
+    pub(crate) fn for_child_turn(
+        &self,
+        session: SessionId,
+        lease: RunLease,
+        environment: &[(OsString, OsString)],
+    ) -> Arc<dyn ExternalTools> {
+        let mut tools = self.turn(session, lease, environment, false, None);
+        tools.child = true;
+        Arc::new(tools)
+    }
+
+    /// Whether any configured server, enabled or not, has one connection per
+    /// chat, so child chats may list it.
+    pub(crate) fn has_chat_scoped(&self) -> bool {
+        load_servers(&self.settings).is_ok_and(|servers| {
+            servers
+                .values()
+                .any(|server| server.connection_scope() == McpConnectionScope::Chat)
+        })
+    }
+
     /// The chat's adapter for one run. A chat that has an entry already is
     /// held at once, so its sessions stay open while the turn runs; any
     /// other chat is added when the turn first finds a server enabled.
@@ -660,6 +721,7 @@ impl McpServers {
         }
         TurnTools {
             ephemeral,
+            child: false,
             trust: self.trust.clone().zip(trust),
             settings: self.settings.clone(),
             agents_from_settings: self.agents_from_settings,
@@ -672,6 +734,7 @@ impl McpServers {
             server_admission: self.server_admission.clone(),
             clock: self.clock.clone(),
             waited: SyncMutex::default(),
+            instructions: SyncMutex::default(),
         }
     }
 
@@ -827,23 +890,42 @@ impl McpServers {
                 .map(|executable| (executable, snapshot.settings.lightpanda)),
             _ => None,
         };
+        let child = matches!(access, Access::Full { child: true, .. });
         let (restriction, unavailable) = match access {
             Access::Restricted(reason) => (Some(reason.clone()), Some(reason.as_str())),
             Access::Full {
                 environment,
                 ephemeral,
-            } => (
-                None,
-                self.act(session, action, &servers, environment, *ephemeral)
-                    .err(),
-            ),
+                child,
+            } => {
+                // A child acts only on the servers it has its own
+                // connection to.
+                let usable = usable(&servers, *child);
+                (
+                    None,
+                    self.act(session, action, &usable, environment, *ephemeral)
+                        .err(),
+                )
+            }
         };
         let chat = self.chats().get(&session).cloned();
         let mut rows: Vec<_> = servers
             .iter()
-            .map(|(name, settings)| self.row(chat.as_deref(), name, settings, unavailable))
+            .map(|(name, settings)| {
+                let unavailable = if child && !chat_scoped(settings) {
+                    Some(view::ROOT_SCOPED)
+                } else {
+                    unavailable
+                };
+                self.row(chat.as_deref(), name, settings, unavailable)
+            })
             .collect();
         match browsers {
+            // A child's view leaves Lightpanda as unavailable, as before
+            // children could list servers.
+            Some(browsers) if child => {
+                rows.push(browsers.row(session, &self.settings_path, Some(view::CHILD)));
+            }
             Some(browsers) => {
                 if matches!(access, Access::Full { .. }) {
                     browsers.act(session, action);
@@ -1387,6 +1469,21 @@ impl McpServers {
         ChatReload::Restarted
     }
 
+    /// Closes the connections of a chat that has ended, such as a child
+    /// agent that finished, failed or was cancelled, and forgets the chat,
+    /// unless a turn holds it. A later turn of the chat connects again.
+    pub(crate) fn close_chat(&mut self, session: SessionId) {
+        if self.chats().contains_key(&session) && self.reload_chat(session) == ChatReload::Restarted
+        {
+            self.chats().remove(&session);
+        }
+    }
+
+    /// Whether the chat has an entry: connections, statuses or a turn.
+    pub(crate) fn tracks(&self, session: SessionId) -> bool {
+        self.chats().contains_key(&session)
+    }
+
     /// Stops client-started attempts first, so a server that never answers
     /// cannot hold up the stop.
     pub(crate) async fn shutdown(&mut self) -> Result<()> {
@@ -1496,6 +1593,7 @@ impl AttemptJob {
             }
         };
         let tools = tool_views(&session, &definitions);
+        let instructions = session.instructions().map(str::to_owned);
         let fresh = ServerSession {
             config: self.settings.clone(),
             endpoint: self.endpoint.clone(),
@@ -1522,7 +1620,8 @@ impl AttemptJob {
             Some(fresh)
         } else {
             let previous = open.replace(fresh);
-            self.slot.install(definitions, tools);
+            self.slot
+                .install(definitions, tools, instructions.as_deref());
             previous
         };
         drop(open);
@@ -1556,7 +1655,8 @@ impl AttemptJob {
         let error = match result {
             Ok(Ok(definitions)) => {
                 let tools = tool_views(&entry.session, &definitions);
-                self.slot.install(definitions, tools);
+                self.slot
+                    .install(definitions, tools, entry.session.instructions());
                 return Some((connected, Outcome::Connected));
             }
             Ok(Err(error)) => error.to_string(),
@@ -1617,6 +1717,15 @@ impl TurnTools {
     /// so they neither offer nor withdraw a tool; a call refuses on its own.
     fn allowed(&self) -> bool {
         allowed(&self.settings, self.agents_from_settings)
+    }
+
+    /// The servers in force that this chat may use: all of them for a root
+    /// chat, those with one connection per chat for a child.
+    fn servers(&self) -> ServerSettings {
+        usable(
+            &load_servers(&self.settings).unwrap_or_default(),
+            self.child,
+        )
     }
 
     fn permission_matches(
@@ -1801,7 +1910,12 @@ impl TurnTools {
                 }
                 self.record(health, name, config, connected, Outcome::Connected);
                 let tools = tool_views(&entry.session, &definitions);
-                slot.advertise(self.lease, &definitions, tools);
+                slot.advertise(
+                    self.lease,
+                    &definitions,
+                    tools,
+                    entry.session.instructions(),
+                );
                 return Ok(definitions);
             }
             Ok(Err(_)) if cancellation.is_cancelled() => {
@@ -1983,7 +2097,7 @@ impl ExternalTools for TurnTools {
     ) -> ExternalToolFuture<'a, Vec<ToolDefinition>> {
         Box::pin(async move {
             let mut definitions = Vec::new();
-            let servers = load_servers(&self.settings).unwrap_or_default();
+            let servers = self.servers();
             // A cancelled scan leaves the chat's project servers as they are.
             let Some((scanned, project)) = self.scan_project(cancellation).await else {
                 return definitions;
@@ -2000,6 +2114,7 @@ impl ExternalTools for TurnTools {
             };
             *chat.scanned.lock().expect("MCP scan lock") = scanned;
             self.retire(chat, &project);
+            let mut instructions = BTreeMap::new();
             for (name, settings) in servers {
                 if cancellation.is_cancelled() {
                     break;
@@ -2010,7 +2125,18 @@ impl ExternalTools for TurnTools {
                         .server_definitions(chat, &name, &settings, cancellation)
                         .await
                     {
-                        Ok(tools) => definitions.extend(tools),
+                        Ok(tools) => {
+                            // Only a server that offers this run tools
+                            // explains them.
+                            if !tools.is_empty()
+                                && let Some(text) = chat
+                                    .existing_slot(&name)
+                                    .and_then(|slot| slot.instructions(self.lease))
+                            {
+                                instructions.insert(name.clone(), text);
+                            }
+                            definitions.extend(tools);
+                        }
                         Err(error) => {
                             self.record(
                                 &chat.health,
@@ -2043,8 +2169,20 @@ impl ExternalTools for TurnTools {
                     }
                 }
             }
+            // A project server's instructions come from the repository, not
+            // the user, so they never reach the system prompt.
+            *self.instructions.lock().expect("MCP instructions lock") = instructions;
             definitions
         })
+    }
+
+    fn instructions(&self) -> Vec<(String, String)> {
+        self.instructions
+            .lock()
+            .expect("MCP instructions lock")
+            .iter()
+            .map(|(name, text)| (name.clone(), text.clone()))
+            .collect()
     }
 
     fn call<'a>(
@@ -2099,14 +2237,19 @@ impl ExternalTools for TurnTools {
                     )
                     .await;
             }
-            if !load_servers(&self.settings)
-                .is_ok_and(|servers| servers.get(server).is_some_and(McpServerSettings::enabled))
-            {
+            let configured = load_servers(&self.settings)
+                .ok()
+                .and_then(|servers| servers.get(server).cloned());
+            if !configured.as_ref().is_some_and(McpServerSettings::enabled) {
                 return refusal(if self.project_defines(server) {
                     CHANGED
                 } else {
                     "MCP server is disabled in global settings."
                 });
+            }
+            // A child never reaches a root chat's connection.
+            if self.child && !configured.as_ref().is_some_and(chat_scoped) {
+                return refusal(ROOT_ONLY);
             }
             let Some(chat) = chat else {
                 return refusal(NOT_ADVERTISED);
@@ -2134,7 +2277,7 @@ impl ExternalTools for TurnTools {
         if !self.allowed() {
             return None;
         }
-        let servers = load_servers(&self.settings).unwrap_or_default();
+        let servers = self.servers();
         let enabled: Vec<_> = servers
             .iter()
             .filter(|(_, server)| server.enabled())
@@ -2212,6 +2355,21 @@ async fn close<T: Send + 'static>(value: Option<T>) {
     if let Some(value) = value {
         let _ = tokio::task::spawn_blocking(move || drop(value)).await;
     }
+}
+
+/// Whether each chat that uses the server gets its own connection.
+fn chat_scoped(settings: &McpServerSettings) -> bool {
+    settings.connection_scope() == McpConnectionScope::Chat
+}
+
+/// `servers` a chat may use: all for a root chat, and for a `child` those
+/// with one connection per chat.
+fn usable(servers: &ServerSettings, child: bool) -> ServerSettings {
+    servers
+        .iter()
+        .filter(|(_, settings)| !child || chat_scoped(settings))
+        .map(|(name, settings)| (name.clone(), settings.clone()))
+        .collect()
 }
 
 /// Reads only `[mcp]`, so a problem elsewhere in the file leaves the

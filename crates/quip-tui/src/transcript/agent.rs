@@ -581,6 +581,9 @@ pub(super) struct MailView {
     note: bool,
     kind: MailKind,
     origin: Option<AgentMailOrigin>,
+    /// For mail from outside Quip: whether its sender expects a reply, and
+    /// the sender's id for the message. `from_name` holds its label.
+    external: Option<(bool, String)>,
     /// It was sent from a one-turn answer run.
     sent_from: bool,
     /// Terminal-safe, and bounded with the node's other messages.
@@ -627,9 +630,28 @@ impl MailView {
             if cut {
                 body.push_str(TRUNCATED);
             }
-            let from_name = envelope
-                .and_then(|envelope| envelope.parties.iter().find(|party| party.id == mail.from))
-                .map(|party| fragment_of(&party.name, NAME_LIMIT));
+            let origin = item.context.as_ref().map(|context| context.origin);
+            let sender = item
+                .context
+                .as_ref()
+                .filter(|_| origin == Some(AgentMailOrigin::External))
+                .and_then(|context| context.external.as_ref());
+            // Mail from outside Quip is named by its sender's label, and
+            // is never the chat's note to itself.
+            let from_name = match sender {
+                Some(sender) => Some(fragment_of(
+                    &quip_types::external_label_for_display(&sender.label),
+                    NAME_LIMIT,
+                )),
+                None if origin == Some(AgentMailOrigin::External) => {
+                    Some("external sender".to_owned())
+                }
+                None => envelope
+                    .and_then(|envelope| {
+                        envelope.parties.iter().find(|party| party.id == mail.from)
+                    })
+                    .map(|party| fragment_of(&party.name, NAME_LIMIT)),
+            };
             let size = body.len() + 64 + from_name.as_ref().map_or(0, String::len);
             remaining = remaining.saturating_sub(size);
             bytes += size;
@@ -637,9 +659,14 @@ impl MailView {
                 id: mail.id,
                 from: mail.from,
                 from_name,
-                note: mail.from == mail.to,
+                note: mail.from == mail.to && origin != Some(AgentMailOrigin::External),
                 kind: mail.kind,
-                origin: item.context.as_ref().map(|context| context.origin),
+                origin,
+                external: (origin == Some(AgentMailOrigin::External)).then(|| {
+                    sender.map_or((false, String::new()), |sender| {
+                        (sender.expects_reply, sender.message_id.to_string())
+                    })
+                }),
                 sent_from: item
                     .context
                     .as_ref()
@@ -1543,6 +1570,15 @@ pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &Age
     let (words, body): (&[&str], _) = if mail.note {
         // A chat's note to itself names no sender.
         (&[], None)
+    } else if let Some((expects_reply, _)) = &mail.external {
+        // Mail from outside Quip: never the user's words.
+        lead.push(who);
+        let words: &[&str] = if *expects_reply {
+            &[" · external, expects a reply:"]
+        } else {
+            &[" · external:"]
+        };
+        (words, Some(QUESTION_LINES))
     } else if mail.origin == Some(AgentMailOrigin::User) {
         lead.extend([styles.text("You, from "), who, styles.text(":")]);
         (&[], Some(usize::MAX))
@@ -1640,6 +1676,14 @@ pub(super) fn mail_card(
         crate::agent_lines::kind_label(mail.kind),
         short(mail.id)
     );
+    if let Some((expects_reply, message)) = &mail.external {
+        if !message.is_empty() {
+            title.push_str(&format!(" · message {message}"));
+        }
+        if *expects_reply {
+            title.push_str(" · expects a reply");
+        }
+    }
     if mail.sent_from {
         title.push_str(" · sent from a one-turn answer run");
     }

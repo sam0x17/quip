@@ -90,6 +90,32 @@ impl Store {
                 owed
             ],
         )?;
+        if query.unread_only {
+            // External mail whose reply is owed at the next full turn is
+            // still unread, though a one-turn answer run read it.
+            let mut added = false;
+            for owed in external::owed_replies(&snapshot, id)? {
+                if items.iter().any(|item| item.item.mail.id == owed.mail) {
+                    continue;
+                }
+                let item: AgentInboxItem = serde_json::from_str(&snapshot.query_row(
+                    INBOX_ITEM,
+                    [owed.mail.to_string()],
+                    |row| row.get::<_, String>(0),
+                )?)?;
+                if item.item.sequence > query.after && item.item.sequence < before {
+                    items.push(item);
+                    added = true;
+                }
+            }
+            if added {
+                items.sort_by_key(|item| item.item.sequence);
+                if query.newest_first {
+                    items.reverse();
+                }
+                items.truncate(query.limit as usize);
+            }
+        }
         let unread = Unread::new(&snapshot, id, view, &self.limits, now)?;
         for item in &mut items {
             item.state = Some(unread.state(&snapshot, &cursor, item)?);
@@ -131,6 +157,25 @@ impl Store {
         )? {
             unread.extend(line(c, mail)?);
         }
+        // External mail whose reply is owed at the next full turn is still
+        // unread, though a one-turn answer run read it. While that run's
+        // model request is open, the mail is past the read cursor and so
+        // listed and counted above already; once its model answered, it is
+        // older than anything unread above.
+        let owed_replies = external::owed_replies(c, id)?;
+        for owed in owed_replies.iter().rev() {
+            if unread.len() >= MailboxSummary::LINES {
+                break;
+            }
+            if unread.iter().any(|line| line.id == owed.mail) {
+                continue;
+            }
+            unread.extend(line(c, owed.mail)?);
+        }
+        let read_but_owed = owed_replies
+            .iter()
+            .filter(|owed| owed.sequence <= cursor.read)
+            .count();
         let unread_count: u32 = c.query_row(
             concat!(
                 "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
@@ -140,6 +185,8 @@ impl Store {
             params![id.to_string(), sql_integer(cursor.read)?],
             |row| row.get(0),
         )?;
+        let unread_count =
+            unread_count.saturating_add(u32::try_from(read_but_owed).unwrap_or(u32::MAX));
         let state = Unread::new(c, id, view, &self.limits, now)?;
         let mut sent = Vec::new();
         for mail in ids(
@@ -242,6 +289,12 @@ macro_rules! inbox_page {
 
 const INBOX_OLDEST: &str = inbox_page!("ASC");
 
+/// One message of an inbox page, by its ID `?1`.
+const INBOX_ITEM: &str = "SELECT json_object('item', json(m.record), 'context', json(a.record),
+                            'accepted_at', a.accepted_at)
+     FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+     WHERE m.id = ?1";
+
 pub(super) const INBOX_NEWEST: &str = inbox_page!("DESC");
 
 /// Unread mail to `?1` after `?2`, other than questions, what the user
@@ -293,13 +346,22 @@ fn ids(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<M
     .collect()
 }
 
-/// One message as a summary line, with its parties named.
+/// One message as a summary line, with its parties named. External mail
+/// names its sender by the label it gave.
 fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
-    type Row = (String, Option<String>, Option<i64>, bool, Option<String>);
+    type Row = (
+        String,
+        Option<String>,
+        Option<i64>,
+        bool,
+        Option<String>,
+        Option<String>,
+    );
     let row: Option<Row> = c
         .query_row(
             "SELECT m.record, json_extract(a.record, '$.origin'), a.accepted_at,
-                    m.sequence <= coalesce(b.read, 0), json_extract(a.record, '$.event')
+                    m.sequence <= coalesce(b.read, 0), json_extract(a.record, '$.event'),
+                    json_extract(a.record, '$.external')
              FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
                  LEFT JOIN mailbox_cursors b ON b.session_id = m.recipient
              WHERE m.id = ?1",
@@ -311,11 +373,12 @@ fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((record, origin, accepted_at, read, event)) = row else {
+    let Some((record, origin, accepted_at, read, event, external)) = row else {
         return Ok(None);
     };
     check_record(&record)?;
@@ -332,12 +395,20 @@ fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
         .map(|origin| serde_json::from_value(serde_json::Value::String(origin)))
         .transpose()?
         .unwrap_or(AgentMailOrigin::Unknown);
+    let external = external
+        .map(|external| serde_json::from_str::<ExternalMail>(&external))
+        .transpose()?
+        .filter(|_| origin == AgentMailOrigin::External);
+    let from_name = match &external {
+        Some(sender) => sender.label.clone(),
+        None => session_label(c, mail.from)?,
+    };
     Ok(Some(MailLine {
         id: mail.id,
         kind: mail.kind,
         origin,
         from: mail.from,
-        from_name: session_label(c, mail.from)?,
+        from_name,
         to: mail.to,
         to_name: session_label(c, mail.to)?,
         preview: job_line.unwrap_or_else(|| preview(&mail.body, MailboxSummary::PREVIEW)),
@@ -345,6 +416,7 @@ fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
         read,
         undelivered: if read { None } else { ended(c, mail.to)? },
         waiting: false,
+        external,
     }))
 }
 
@@ -368,13 +440,40 @@ fn owed(c: &Connection, id: SessionId) -> Result<Vec<obligations::OpenQuestion>>
     obligations::owed_questions(c, id, MAX_QUERY_ITEMS)
 }
 
+/// Where mail `mail` to `id` stands now, as its inbox shows it; `None` for
+/// mail the journal does not hold.
+pub(in crate::agents) fn mail_state(
+    c: &Connection,
+    id: SessionId,
+    mail: MailId,
+    view: MailView,
+    limits: &MailLimits,
+    now: TimestampMs,
+) -> Result<Option<MailState>> {
+    let Some(saved) = mail::lookup(c, mail)? else {
+        return Ok(None);
+    };
+    let item = AgentInboxItem::new(saved.envelope.item, Some(saved.envelope.context));
+    let cursor = mailbox(c, id)?;
+    Unread::new(c, id, view, limits, now)?
+        .state(c, &cursor, &item)
+        .map(Some)
+}
+
 /// Why unread mail to one session waits, as of one read.
 struct Unread {
+    session: SessionId,
     /// The session was cancelled or deleted, so it reads nothing more.
     ended: Option<UndeliveredCause>,
     /// A live turn reads it before its next model request.
     live: bool,
     hold: Option<HoldReason>,
+    /// Why mail from outside Quip waits where other mail would start a
+    /// one-turn answer run (see `answers::external_hold`).
+    external_hold: Option<HoldReason>,
+    /// Mail starts no turn in the session: it was imported, so only a turn
+    /// the user starts reads its mail.
+    imported: bool,
     /// When a rate limit lets mail that wakes the session start its turn.
     deferred: Option<TimestampMs>,
     /// Unconsumed mail that starts a turn by itself, with its sender and
@@ -393,14 +492,18 @@ impl Unread {
         let ended = ended(c, id)?;
         if ended.is_some() {
             return Ok(Self {
+                session: id,
                 ended,
                 live: false,
                 hold: None,
+                external_hold: None,
+                imported: false,
                 deferred: None,
                 waking: Vec::new(),
             });
         }
-        let live = commands::live_run(c, id)?.is_some_and(|run| {
+        let run = commands::live_run(c, id)?;
+        let live = run.as_ref().is_some_and(|run| {
             matches!(run.state, RunState::Running | RunState::Waiting) && !run.pause_requested
         });
         let hold = if live {
@@ -408,6 +511,13 @@ impl Unread {
         } else {
             answers::hold_reason(c, id, view.engine_available, view.paused_root)?
         };
+        let external_hold = if live || hold.is_some() {
+            None
+        } else {
+            let agent = find_agent(c, id)?;
+            answers::external_hold(c, id, agent.as_ref(), run.as_ref(), view.paused_root)?
+        };
+        let imported = crate::legacy_import::is_imported_session(c, id)?;
         let waking = {
             let mut statement = c.prepare(WAKING_MAIL)?;
             let rows = statement.query_map(
@@ -440,9 +550,12 @@ impl Unread {
             delivery::deferral(c, limits, id, now)?
         };
         Ok(Self {
+            session: id,
             ended,
             live,
             hold,
+            external_hold,
+            imported,
             deferred,
             waking,
         })
@@ -474,13 +587,23 @@ impl Unread {
             }
         }
         let sequence = item.item.sequence;
-        if sequence <= cursor.read {
+        // gent-host: external mail that a one-turn answer run read, but
+        // could not reply to, waits for the chat's next full turn as mail
+        // that was never read does.
+        let owed = sequence <= cursor.consumed
+            && item
+                .context
+                .as_ref()
+                .and_then(|context| context.external.as_ref())
+                .is_some_and(|external| external.expects_reply)
+            && external::reply_owed(c, self.session, mail.id)?;
+        if sequence <= cursor.read && !owed {
             return Ok(MailState::Read);
         }
         if let Some(cause) = self.ended {
             return Ok(MailState::Undelivered { cause });
         }
-        if sequence <= cursor.consumed {
+        if sequence <= cursor.consumed && !owed {
             return Ok(MailState::Staged);
         }
         if self.live {
@@ -495,6 +618,20 @@ impl Unread {
             return Ok(MailState::Held {
                 reason: HoldReason::ChainLimit,
             });
+        }
+        if item
+            .context
+            .as_ref()
+            .is_some_and(|context| context.origin == AgentMailOrigin::External)
+        {
+            if let Some(reason) = &self.external_hold {
+                return Ok(MailState::Held {
+                    reason: reason.clone(),
+                });
+            }
+            if self.imported {
+                return Ok(MailState::Queued);
+            }
         }
         let Some((_, _, user)) = self.waking.iter().find(|(id, _, _)| *id == mail.id) else {
             return Ok(MailState::Queued);
@@ -559,11 +696,17 @@ impl Unread {
             return Ok(None);
         };
         let mut senders = Vec::new();
-        for sender in self.waking_from_agents() {
-            if sender == id {
-                continue;
-            }
-            let name = session_label(c, sender)?;
+        for (mail, sender) in self.waking_from_agents() {
+            // A chat's notes to itself name no sender; external mail names
+            // the one outside Quip.
+            let name = if sender == id {
+                match external_label(c, mail)? {
+                    Some(label) => label,
+                    None => continue,
+                }
+            } else {
+                session_label(c, sender)?
+            };
             if !senders.contains(&name) && senders.len() < MailboxSummary::LINES {
                 senders.push(name);
             }
@@ -571,16 +714,27 @@ impl Unread {
         Ok(Some(MailDeferral { until, senders }))
     }
 
-    /// The senders of waking mail the user did not write, one entry per
-    /// message.
-    fn waking_from_agents(&self) -> Vec<SessionId> {
+    /// The waking mail the user did not write, with its senders.
+    fn waking_from_agents(&self) -> Vec<(MailId, SessionId)> {
         let mut seen = HashSet::new();
         self.waking
             .iter()
             .filter(|(mail, _, user)| !user && seen.insert(*mail))
-            .map(|(_, sender, _)| *sender)
+            .map(|(mail, sender, _)| (*mail, *sender))
             .collect()
     }
+}
+
+/// The label of external mail `mail`'s sender, or `None` for other mail.
+fn external_label(c: &Connection, mail: MailId) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT json_extract(record, '$.external.label') FROM agent_mail
+         WHERE id = ?1 AND json_extract(record, '$.origin') = 'external'",
+        [mail.to_string()],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()?
+    .flatten())
 }
 
 /// Whether acceptance held `mail` because the chain of answer runs that
