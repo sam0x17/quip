@@ -7029,15 +7029,15 @@ that conflict, such as `--resume --continue`, keep the parser's own error and
 exit 2, and so does a command line with more than 64 options the parser
 refuses.
 
-The reference CLI's resource and prompt flags that Quip does not implement
-yet are refused with a reason rather than as unknown options, so a
-command line copied from it stops before anything runs. `-e` or `--extension`,
-`-ne` or `--no-extensions`, `--skill`, `-ns` or `--no-skills`,
-`--prompt-template`, `-np` or `--no-prompt-templates`, `-nc` or
-`--no-context-files`, `--system-prompt`, `--append-system-prompt`,
-`--session-id` and `--offline` print
-`Error: --FLAG is not supported yet`, naming the long flag. `--verbose` is not
-refused: it is print mode's own option, which reports waits on stderr. `--session-dir` prints `Error: --session-dir is not supported; use
+The reference CLI's resource and prompt flags that Quip does not implement yet
+are refused with a reason rather than as unknown options, so a command line
+copied from it stops before anything runs. `-e` or `--extension`, `-ne` or
+`--no-extensions`, `--skill`, `-ns` or `--no-skills`, `--prompt-template`,
+`-np` or `--no-prompt-templates`, `-nc` or `--no-context-files`,
+`--system-prompt`, `--append-system-prompt`, `--session-id` and `--offline`
+print `Error: --FLAG is not supported yet`, naming the long flag. `--verbose`
+is not refused: it is print mode's own option, which reports waits on stderr.
+`--session-dir` prints `Error: --session-dir is not supported; use
 --state-dir`, and `--api-key` prints `Error: --api-key is not supported;
 configure the endpoint's auth in settings`. A flag that takes a value takes
 the next argument, whatever it is, so the value never becomes the prompt. At
