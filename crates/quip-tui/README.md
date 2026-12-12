@@ -30,7 +30,7 @@ initial layout.
 | Alt-Enter, Shift-Enter, Ctrl-J | Insert a newline |
 | Alt-Up / Alt-Down | Navigate input history |
 | Page Up / Page Down, mouse wheel | Scroll the visible transcript page |
-| Ctrl-T / Ctrl-O | Toggle reasoning / tool bodies |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool bodies. Ctrl-O also expands or collapses the startup header and the listing of loaded resources, and in fullscreen a click on a row of that listing does the same |
 | Ctrl-R | Open the chat picker |
 | Escape | Request a durable pause of active work, or cancel a running extension command |
 | Ctrl-C | Clear the editor. Press twice quickly to detach |

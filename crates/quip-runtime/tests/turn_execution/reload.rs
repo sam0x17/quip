@@ -186,6 +186,7 @@ async fn reloads_reach_only_chats_that_can_take_them_and_write_nothing() {
                 cwd: fixture.cwd.to_str().unwrap().into(),
                 name: "child".into(),
                 environment: root.environment,
+                tools: None,
             }))),
         )
         .await;

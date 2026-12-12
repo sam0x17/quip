@@ -1561,6 +1561,7 @@ fn new_chat(bench: &Bench) -> Result<SessionId, Error> {
             cwd: bench.project().display().to_string(),
             name: "Live".into(),
             environment,
+            tools: None,
         },
     ))))?;
     match created {

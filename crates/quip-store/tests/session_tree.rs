@@ -18,6 +18,7 @@ fn new_session(store: &mut Store) -> Session {
             cwd: "/tmp".into(),
             name: "Fixture".into(),
             environment: Some(EnvironmentId::new()),
+            tools: None,
         },
     ) else {
         panic!("expected a session");

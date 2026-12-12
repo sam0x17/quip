@@ -9,7 +9,7 @@
  Loaded 31 skills, 4 prompts, 2 extensions, 3 context files
  2 skills have differing copies; first copies used
  Project resources ignored until trusted: 2 MCP servers, 1 extension (/trust)
- 1 project trust problem · ctrl+o for details
+ 1 project trust problem · ctrl+o or click for details
 
  This project is not trusted. Project MCP servers and extensions are ignored.
  Use /trust to save a trust decision.

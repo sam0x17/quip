@@ -11,8 +11,10 @@ fn setup() -> PreparedSetup {
         models: ModelChoice {
             model: None,
             thinking: Some(ThinkingLevel::High),
+            scope: None,
         },
         name: Some("rpc ephemeral".into()),
+        tools: None,
         approve: None,
     }
 }

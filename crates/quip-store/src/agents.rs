@@ -129,7 +129,8 @@ macro_rules! replies_to_awaited {
 /// Mail `m` (with context `a`) counts toward update-only exchanges on its
 /// edge: an update, or a status that reports neither an outcome nor a stop,
 /// that the user did not write. A child's completion, failure or
-/// cancellation, a pause by Quip, mail that will not be read, a wait that
+/// cancellation, a pause by Quip (after an unknown outcome, or because its
+/// chat could not run), mail that will not be read, a wait that
 /// timed out, a question nobody would answer, a reminder of one and the end
 /// of a background job need their recipient's attention. See `delivery::chatter_kind`, which must agree.
 macro_rules! chatter_mail {
@@ -141,7 +142,8 @@ macro_rules! chatter_mail {
                       NOT IN ('completed','failed','cancelled','undelivered','held',
                               'wait_timed_out','cycle','reminder','job_exited','job_lost')
                   AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'paused'
-                           AND coalesce(json_extract(a.record, '$.event.cause'), '') = 'system')))"
+                           AND coalesce(json_extract(a.record, '$.event.cause'), '')
+                               IN ('system','environment'))))"
     };
 }
 
@@ -196,6 +198,7 @@ macro_rules! answer_wanted {
 
 mod answers;
 pub(super) mod delivery;
+mod environment;
 pub(crate) mod jobs;
 mod mail;
 mod notices;
@@ -213,6 +216,7 @@ pub(crate) use answers::{
     answer_record, count_answer_request, end_answer, request_boundary_pause, run_resumed,
     settle_unrun,
 };
+pub use environment::BindingProblem;
 
 use crate::*;
 use delivery::MailLimits;
@@ -725,6 +729,7 @@ fn spawn(
             cwd,
             name: spec.name.clone(),
             environment: parent.environment,
+            tools: None,
         },
         now,
     )?;

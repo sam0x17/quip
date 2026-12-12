@@ -197,4 +197,10 @@ impl Journal for JournalHandle {
     fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(self.call(move |store| store.checkpoint_notes(id)))
     }
+
+    /// Read from this handle's own store, so a temporary chat's flags come
+    /// from the memory journal that holds the chat.
+    fn tool_flag_chain(&self, id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {
+        Box::pin(self.call(move |store| store.tool_flag_chain(id)))
+    }
 }

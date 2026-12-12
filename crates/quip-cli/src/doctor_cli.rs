@@ -785,6 +785,22 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
         ),
         AgentsRead::Missing => {}
     }
+    check_tool_settings(report, store);
+}
+
+/// A `[tools]` table a running daemon cannot read, which holds turns as
+/// agent tables that cannot be read do. A file a newer Quip saved keeps the
+/// table last in force instead, which `check_agent_settings` reports.
+fn check_tool_settings(report: &mut Report, store: &SettingsStore) {
+    if let Err(keys) = store.load_tools() {
+        report.record(
+            "tool_settings",
+            Status::Failed,
+            format!(
+                "Waiting for settings.toml ({keys}). Turns, goal attempts and child turns wait until it is fixed."
+            ),
+        );
+    }
 }
 
 /// Whether the managed engine starts with the daemon, from the intent that
@@ -1309,6 +1325,11 @@ mod tests {
     }
 
     fn agent_settings_check(text: &str) -> Option<(Status, String)> {
+        settings_check(text, "agent_settings")
+    }
+
+    /// The check `name` that a saved file holding `text` gives.
+    fn settings_check(text: &str, name: &str) -> Option<(Status, String)> {
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config");
         let store = SettingsStore::open(&config).unwrap();
@@ -1327,8 +1348,35 @@ mod tests {
         report
             .checks
             .iter()
-            .find(|check| check.name == "agent_settings")
+            .find(|check| check.name == name)
             .map(|check| (check.status, check.detail.clone()))
+    }
+
+    #[test]
+    fn doctor_reports_a_tools_table_the_daemon_holds_turns_for() {
+        let text = "schema_version = 1\nrevision = 1\n\n[execution]\nmode = \"journal_only\"\n\n[tools]\ndefault = [\"sk-not-shown\"]\n";
+        let (status, detail) = settings_check(text, "tool_settings").unwrap();
+        assert!(status == Status::Failed, "{detail}");
+        assert_eq!(
+            detail,
+            "Waiting for settings.toml (tools.default is invalid). Turns, goal attempts and child turns wait until it is fixed."
+        );
+        // The agent permissions' notice about a file read in part names the
+        // refused list by key too.
+        let (status, detail) = settings_check(text, "agent_settings").unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert!(detail.contains("tools.default"), "{detail}");
+        assert!(!detail.contains("sk-not-shown"), "{detail}");
+        // A table that reads is not reported.
+        let unknown = text.replace("revision = 1\n", "revision = 1\nfuture = 1\n");
+        let unknown = unknown.replace("default = [\"sk-not-shown\"]", "exclude = [\"bash\"]");
+        assert!(settings_check(&unknown, "tool_settings").is_none());
+        assert!(settings_check(&unknown, "agent_settings").is_some());
+        // A newer Quip's table holds nothing: the daemon keeps the one last
+        // in force until it restarts.
+        let newer = "schema_version = 2\nrevision = 1\n\n[tools]\nallow = [\"read\"]\n";
+        assert!(settings_check(newer, "tool_settings").is_none());
+        assert!(settings_check(newer, "agent_settings").is_some());
     }
 
     #[test]

@@ -92,6 +92,7 @@ mod tests {
                     cwd: directory.path().display().to_string(),
                     name: "Benchmark journal".into(),
                     environment: None,
+                    tools: None,
                 },
             )))
             .unwrap();

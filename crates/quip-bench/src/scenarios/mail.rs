@@ -153,6 +153,7 @@ fn setup(bench: &Bench) -> Result<Chats, Error> {
             cwd: bench.project().display().to_string(),
             name: "Mail root".into(),
             environment,
+            tools: None,
         },
     ))))?;
     if !matches!(created, ServerResult::Command(_)) {

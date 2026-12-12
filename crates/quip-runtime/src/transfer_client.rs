@@ -325,22 +325,39 @@ pub async fn commit_import(
     preview: &SessionImportPreview,
     directory: Option<&Path>,
 ) -> Result<SessionImportReceipt> {
-    let commit = match (&preview.existing, directory) {
-        (Some(_), _) => SessionTransferAction::Commit {
-            environment: None,
-            cwd: None,
-        },
+    let (commit, snapshot) = match (&preview.existing, directory) {
+        (Some(_), _) => (
+            SessionTransferAction::Commit {
+                environment: None,
+                cwd: None,
+            },
+            None,
+        ),
         (None, Some(directory)) => {
             let directory = import_directory(Some(directory), None)?;
-            let environment = EnvironmentStore::open(&paths.state)?.capture_current()?;
-            SessionTransferAction::Commit {
-                environment: Some(environment),
-                cwd: directory.to_str().map(str::to_owned),
-            }
+            let snapshots = EnvironmentStore::open(&paths.state)?;
+            let environment = snapshots.capture_current()?;
+            (
+                SessionTransferAction::Commit {
+                    environment: Some(environment),
+                    cwd: directory.to_str().map(str::to_owned),
+                },
+                Some((snapshots, environment)),
+            )
         }
         (None, None) => return Err(state("a new import needs a working directory")),
     };
-    let SessionTransferResult::Imported(receipt) = transfer(client, commit).await? else {
+    let result = transfer(client, commit).await;
+    // A refused commit made no chat, so its snapshot binds nothing. A daemon
+    // that drains to stop refuses as busy but took nothing either; another
+    // busy or internal failure may have made the chat after all.
+    if let (Some((snapshots, environment)), Err(RuntimeError::Remote(error))) = (&snapshot, &result)
+        && (!matches!(error.code, ErrorCode::Busy | ErrorCode::Internal)
+            || quip_types::is_shutdown_refusal(error))
+    {
+        let _ = snapshots.discard(*environment);
+    }
+    let SessionTransferResult::Imported(receipt) = result? else {
         return Err(state("daemon returned an unexpected import result"));
     };
     Ok(receipt)

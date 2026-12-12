@@ -2520,6 +2520,7 @@ mod tests {
                         cwd: "/project".into(),
                         name: "Codex".into(),
                         environment: None,
+                        tools: None,
                     }),
                     1,
                 )
@@ -2954,6 +2955,7 @@ mod tests {
                 cwd: "/".into(),
                 name: "generation test".into(),
                 environment: None,
+                tools: None,
             };
             journal
                 .call(move |store| {

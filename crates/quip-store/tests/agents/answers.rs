@@ -2562,3 +2562,73 @@ fn a_busy_answer_run_owes_its_turn_across_a_restart() {
         assert_eq!(work.trigger, AgentTurnTrigger::DirectoryFree);
     }
 }
+
+/// A new user turn replaces neither a coordinated agent's paused turn nor a
+/// root's turn that an answer run left unfinished: guidance reaches the agent
+/// through its mail, and the answer run resumes as it began.
+#[test]
+fn a_new_turn_replaces_no_agent_turn_and_no_unfinished_answer_run() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let replace = |fixture: &mut Fixture, run: &Run| {
+        let session = fixture.store.get_session(run.session_id).unwrap();
+        let before = fixture.store.last_event_sequence().unwrap();
+        let refused = fixture.store.execute(
+            &CommandRequest::new(Command::BeginTurn {
+                id: RunId::new(),
+                session_id: session.id,
+                branch_id: run.branch_id,
+                expected_revision: fixture
+                    .store
+                    .get_branch(run.branch_id)
+                    .unwrap()
+                    .context_revision,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "Start over"),
+                supersede: Some(run.lease()),
+            }),
+            20,
+        );
+        assert_eq!(fixture.store.last_event_sequence().unwrap(), before);
+        assert_eq!(&fixture.store.get_run(run.id).unwrap(), run);
+        match refused {
+            Err(StoreError::Conflict(message)) => message,
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    };
+
+    let (_, child_lease, _) = running(&mut fixture);
+    run_state(&mut fixture, child_lease, RunState::Paused);
+    let paused_child = fixture.store.get_run(child_lease.run_id).unwrap();
+    assert!(replace(&mut fixture, &paused_child).contains("coordinated agent"));
+
+    // The root's paused turn answers a question in an answer run.
+    let (asker, _, actor) = running(&mut fixture);
+    let root_lease = fixture.run(root, fixture.branch);
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause { lease: root_lease }),
+            8,
+        )
+        .unwrap();
+    fixture
+        .operation(
+            actor,
+            &send(asker.id, root, MailKind::Question, None, "While paused?"),
+        )
+        .unwrap();
+    run_state(&mut fixture, root_lease, RunState::Paused);
+    let AgentClaim::Started(answer) = fixture
+        .store
+        .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, 10)
+        .unwrap()
+    else {
+        panic!("expected an answer run");
+    };
+    assert_eq!(answer.run.id, root_lease.run_id);
+    // A restart leaves the answer run interrupted, to resume as it began.
+    run_state(&mut fixture, answer.run.lease(), RunState::Interrupted);
+    let interrupted = fixture.store.get_run(root_lease.run_id).unwrap();
+    assert!(replace(&mut fixture, &interrupted).contains("answering an agent's mail"));
+}

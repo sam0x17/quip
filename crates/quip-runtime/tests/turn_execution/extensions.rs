@@ -613,6 +613,7 @@ async fn chats_without_extensions_list_no_commands_quietly() {
             cwd: fixture.cwd.to_str().unwrap().into(),
             name: "child".into(),
             environment: root.environment,
+            tools: None,
         }))),
     )
     .await;
