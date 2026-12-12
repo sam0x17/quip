@@ -61,12 +61,15 @@ impl Fixture {
 
     fn base_command(&self) -> ProcessCommand {
         let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"));
-        // A terminal launch reads the compatible agent directory from the environment,
-        // so the caller's must not reach it.
+        // A terminal launch reads the compatible agent directory and the overrides of what the
+        // terminal can show from the environment, so the caller's must not reach it.
         command
             .env_remove("HOME")
             .env_remove(quip_types::compat::AGENT_DIR_VAR)
             .env_remove("QUIP_CONFIG_HOME")
+            .env_remove("QUIP_TRUE_COLOR")
+            .env_remove("QUIP_HYPERLINKS")
+            .env_remove("QUIP_IMAGE_PROTOCOL")
             .stdin(Stdio::null())
             .env(
                 "STRAPON_PRIVATE_PRINT_TEST",
