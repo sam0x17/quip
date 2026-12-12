@@ -5,9 +5,10 @@
 //! mail. The mail stays unread and its reply
 //! owed; the chat's next full turn asks for that reply once, by message ID
 //! and sender, with the body in its context, under the chat's own
-//! permissions. Nothing starts a turn for it, and a crash in between keeps
-//! that state. Mail that expects no reply is read in the answer run as
-//! before.
+//! permissions and saved tool selection. That turn may be a resume or a new
+//! turn that replaces the paused one. Nothing starts a turn for it, and a
+//! crash in between keeps that state. Mail that expects no reply is read in
+//! the answer run as before.
 
 use super::{
     answers::{finished_child, pause_run, resume_run, stopped_run},
@@ -73,12 +74,12 @@ fn configure(fixture: &Fixture, endpoint: &str, permissions: AgentPermissions) -
     config
 }
 
-/// The tool names a model request offers.
+/// The tool names a model request offers, none when it sends no tools.
 fn offered(request: &Value) -> Vec<String> {
     let mut names: Vec<String> = request["tools"]
         .as_array()
-        .unwrap()
-        .iter()
+        .into_iter()
+        .flatten()
         .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
         .collect();
     names.sort();
@@ -162,7 +163,8 @@ async fn note_nodes(client: &mut Client, session: &Session) -> usize {
 /// A root chat the user paused with one-turn answers on, after mail from
 /// outside Quip and then a question from its finished child: the question
 /// started a one-turn answer run, which read both and returned the turn to
-/// its pause.
+/// its pause. With `saved` flags, the root saved that tool selection before
+/// its paused turn began.
 struct Answered {
     daemon: Daemon,
     client: Client,
@@ -182,11 +184,33 @@ async fn answered(
     permissions: AgentPermissions,
     expects_reply: bool,
 ) -> Answered {
+    answered_with(fixture, permissions, expects_reply, None).await
+}
+
+async fn answered_with(
+    fixture: &Fixture,
+    permissions: AgentPermissions,
+    expects_reply: bool,
+    saved: Option<ToolFlags>,
+) -> Answered {
     let (listener, endpoint) = listener().await;
     let config = configure(fixture, &endpoint, permissions);
     let (daemon, mut client) = fixture.start_config(Some(config.clone())).await;
     let root = fixture.session(&mut client).await;
     let child = finished_child(&mut client, &listener, root.id).await;
+    if let Some(flags) = saved {
+        command(
+            ask(
+                &mut client,
+                ClientAction::Execute(Box::new(CommandRequest::new(Command::SetChatTools {
+                    session_id: root.id,
+                    expected_revision: 0,
+                    flags,
+                }))),
+            )
+            .await,
+        );
+    }
 
     // The user's turn, paused while its model request is open.
     let run = start_turn(&mut client, &root).await;
@@ -376,6 +400,221 @@ async fn the_owed_reply_grants_a_restricted_chat_nothing() {
     assert!(gent_calls(&fixture).is_empty());
     // It was asked once; the user decides what happens next.
     assert_eq!(state(client, &answered.letter).await, MailState::Read);
+    quiet(&answered.listener).await;
+    answered.daemon.stop().await;
+}
+
+/// The full turn that is asked for the reply keeps the tool selection the
+/// chat saved: a chat saved with `--no-tools`, with `--tools read` or with
+/// `--no-mcp` is offered what it was offered before the answer run, never
+/// the Gent tool, and a call to that tool anyway is refused without
+/// starting. It is asked once all the same.
+#[tokio::test]
+async fn the_owed_reply_keeps_the_chats_saved_tool_selection() {
+    for (flag, saved) in [
+        (
+            "--no-tools",
+            ToolFlags {
+                no_tools: Some(NoTools::All),
+                ..ToolFlags::default()
+            },
+        ),
+        (
+            "--tools read",
+            ToolFlags {
+                tools: Some(vec!["read".into()]),
+                ..ToolFlags::default()
+            },
+        ),
+        (
+            "--no-mcp",
+            ToolFlags {
+                no_mcp: true,
+                ..ToolFlags::default()
+            },
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let mut answered = answered_with(&fixture, AgentPermissions::FULL, true, Some(saved)).await;
+        let client = &mut answered.client;
+        assert_owed(client, answered.root.id, &answered.letter).await;
+        let before = offered(&answered.prior);
+        assert!(
+            !before.iter().any(|name| name.starts_with("mcp__")),
+            "{flag}: {before:?}"
+        );
+
+        resume_run(client, &answered.run).await;
+        let (mut call, body) = request(&answered.listener).await;
+        assert_eq!(
+            notes(&body, &answered.letter),
+            1,
+            "{flag}: {}",
+            contents(&body)
+        );
+        assert_eq!(offered(&body), before, "{flag}");
+        let arguments = json!({"message_id": answered.letter.message_id, "body": "Friday."});
+        reply(&mut call, &tool("gent-reply", REPLY_TOOL, arguments)).await;
+        let (mut call, body) = request(&answered.listener).await;
+        assert!(
+            contents(&body).contains(&format!(
+                "{REPLY_TOOL} is not in this chat's tool selection"
+            )),
+            "{flag}: {}",
+            contents(&body)
+        );
+        say(&mut call, "I cannot reply from this chat.").await;
+        assert_eq!(
+            finished_run(client, answered.run.id).await.state,
+            RunState::Completed,
+            "{flag}"
+        );
+        let [call] = <[ToolInvocation; 1]>::try_from(
+            invocations(client, answered.run.id)
+                .await
+                .into_iter()
+                .filter(|call| call.name == REPLY_TOOL)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(call.outcome.unwrap().not_started(), "{flag}");
+        assert!(gent_calls(&fixture).is_empty(), "{flag}");
+        assert_eq!(state(client, &answered.letter).await, MailState::Read);
+        assert_eq!(note_nodes(client, &answered.root).await, 1, "{flag}");
+        quiet(&answered.listener).await;
+        answered.daemon.stop().await;
+    }
+}
+
+/// A user turn that starts in place of the paused one, as Escape and Enter
+/// do (`BeginTurn.supersede`), retried while the paused turn's executor is
+/// still finishing.
+async fn supersede(client: &mut Client, root: &Session, paused: &Run, text: &str) -> Run {
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: root.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the branch");
+    };
+    let replace = CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: root.id,
+        branch_id: root.active_branch,
+        expected_revision: branch.context_revision,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, text),
+        supersede: Some(paused.lease()),
+    });
+    let accepted = bounded(async {
+        loop {
+            match client
+                .request(ClientAction::StartTurn(Box::new(replace.clone())))
+                .await
+            {
+                Ok(response) => break command(response),
+                Err(RuntimeError::Remote(error))
+                    if error.code == ErrorCode::Busy && error.message == EXECUTOR_FINISHING => {}
+                Err(error) => panic!("the replacing turn was refused: {error}"),
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let replacing = receipt_run(&accepted);
+    assert_ne!(replacing.id, paused.id);
+    replacing
+}
+
+/// A new turn that replaces the paused one after the answer run is the
+/// chat's next full turn: it is asked for the reply once, after the user's
+/// new message, with the tools the paused turn had, and the replaced turn
+/// ends cancelled. A later turn is not asked again.
+#[tokio::test]
+async fn a_new_turn_in_place_of_the_paused_one_is_asked_for_the_reply_once() {
+    let fixture = Fixture::new();
+    let mut answered = answered(&fixture, AgentPermissions::FULL, true).await;
+    let client = &mut answered.client;
+    let letter = answered.letter.clone();
+    assert_owed(client, answered.root.id, &letter).await;
+    quiet(&answered.listener).await;
+
+    let replacing = supersede(client, &answered.root, &answered.run, "Start over.").await;
+    let (mut call, body) = request(&answered.listener).await;
+    let text = contents(&body);
+    assert_eq!(notes(&body, &letter), 1, "{text}");
+    assert!(
+        text.find("Start over.").unwrap() < text.find(OWED).unwrap(),
+        "the note follows the user's message: {text}"
+    );
+    assert_eq!(offered(&body), offered(&answered.prior));
+    let arguments = json!({"message_id": letter.message_id, "body": "Friday."});
+    reply(&mut call, &tool("gent-reply", REPLY_TOOL, arguments)).await;
+    let (mut call, body) = request(&answered.listener).await;
+    assert!(contents(&body).contains("Reply sent."), "{body}");
+    say(&mut call, "Replied through Gent.").await;
+    assert_eq!(
+        finished_run(client, replacing.id).await.state,
+        RunState::Completed
+    );
+    let replaced = get_run(client, answered.run.id).await;
+    assert_eq!(replaced.state, RunState::Cancelled);
+    assert_eq!(
+        replaced.reason.as_deref(),
+        Some(quip_store::SUPERSEDED_REASON)
+    );
+    assert_eq!(
+        gent_calls(&fixture),
+        vec![format!("reply {}", answered.root.id)]
+    );
+    assert_eq!(state(client, &letter).await, MailState::Read);
+    assert_eq!(note_nodes(client, &answered.root).await, 1);
+
+    let later = start_turn(client, &answered.root).await;
+    let (mut call, body) = request(&answered.listener).await;
+    assert_eq!(notes(&body, &letter), 1, "only the first note, in history");
+    say(&mut call, "Nothing more.").await;
+    finished_run(client, later.id).await;
+    assert_eq!(note_nodes(client, &answered.root).await, 1);
+    quiet(&answered.listener).await;
+    answered.daemon.stop().await;
+}
+
+/// The user pauses the resumed turn that asked for the reply before its
+/// model answers, then starts a new turn in its place. The note stays in
+/// history, so the new turn's model reads it once, and no second note is
+/// appended.
+#[tokio::test]
+async fn a_new_turn_in_place_of_the_asking_turn_keeps_its_one_note() {
+    let fixture = Fixture::new();
+    let mut answered = answered(&fixture, AgentPermissions::FULL, true).await;
+    let client = &mut answered.client;
+    let letter = answered.letter.clone();
+    assert_owed(client, answered.root.id, &letter).await;
+
+    resume_run(client, &answered.run).await;
+    let (_call, body) = request(&answered.listener).await;
+    assert_eq!(notes(&body, &letter), 1, "{}", contents(&body));
+    let resumed = get_run(client, answered.run.id).await;
+    pause_run(client, &resumed).await;
+    let paused = finished_run(client, answered.run.id).await;
+    assert_eq!(paused.state, RunState::Paused, "{:?}", paused.reason);
+    assert_eq!(note_nodes(client, &answered.root).await, 1);
+
+    let replacing = supersede(client, &answered.root, &paused, "Start over.").await;
+    let (mut call, body) = request(&answered.listener).await;
+    assert_eq!(notes(&body, &letter), 1, "{}", contents(&body));
+    assert!(offered(&body).contains(&REPLY_TOOL.to_owned()));
+    say(&mut call, "I will reply in a moment.").await;
+    assert_eq!(
+        finished_run(client, replacing.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(note_nodes(client, &answered.root).await, 1);
+    assert_eq!(state(client, &letter).await, MailState::Read);
     quiet(&answered.listener).await;
     answered.daemon.stop().await;
 }
