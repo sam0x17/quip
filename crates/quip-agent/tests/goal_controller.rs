@@ -855,3 +855,221 @@ fn resume_retries_work_blocked_on_a_permission_as_it_is() {
         }
     );
 }
+
+fn transient(error: &str) -> AttemptDirective {
+    AttemptDirective::TransientFailure {
+        error: error.into(),
+    }
+}
+
+fn failed(goal: &mut Goal, now: u64, error: &str) -> (GoalStatus, AttemptSettlement) {
+    let lease = claim(goal, ROOT, now);
+    settle(goal, lease, transient(error), now)
+}
+
+/// A model request that failed transiently, after any retries the policy
+/// allowed, is an attempt without progress: the goal backs off 1 s, then
+/// 5 s, and blocks on the third, and the item keeps the last failure.
+#[test]
+fn transient_failures_back_off_and_exhaust_like_unchanged_attempts() {
+    let mut goal = goal();
+    let (status, first) = failed(&mut goal, 10, "Service Unavailable");
+    assert_eq!(first.verdict, AttemptVerdict::Continue);
+    assert_eq!(first.retry.consecutive_unchanged(), 1);
+    assert_eq!(first.retry.last_failure(), Some("Service Unavailable"));
+    assert_eq!(
+        status,
+        GoalStatus::Waiting {
+            item: ROOT,
+            reason: WaitReason::Backoff { until: 1_010 }
+        }
+    );
+    let mut goal = restart(&goal);
+    assert_eq!(
+        goal.work()[&ROOT].retry.last_failure(),
+        Some("Service Unavailable")
+    );
+    let (status, second) = failed(&mut goal, 1_010, "Connection refused");
+    assert_eq!(second.retry.consecutive_unchanged(), 2);
+    assert_eq!(second.retry.last_failure(), Some("Connection refused"));
+    assert_eq!(
+        status,
+        GoalStatus::Waiting {
+            item: ROOT,
+            reason: WaitReason::Backoff { until: 6_010 }
+        }
+    );
+    let mut goal = restart(&goal);
+    let (status, third) = failed(&mut goal, 6_010, "Bad Gateway (after 2 retries)");
+    assert!(third.retry.exhausted());
+    assert_eq!(
+        status,
+        GoalStatus::Blocked {
+            block: GoalBlock::NoProgress { item: ROOT }
+        }
+    );
+    let goal = restart(&goal);
+    assert_eq!(
+        goal.work()[&ROOT].retry.last_failure(),
+        Some("Bad Gateway (after 2 retries)")
+    );
+    assert_eq!(goal.next_runnable(99_000), None);
+}
+
+/// Progress clears the failure with the rest of the streak, and so does a
+/// user's recovery.
+#[test]
+fn progress_and_recovery_clear_the_last_failure() {
+    let mut goal = goal();
+    failed(&mut goal, 0, "Service Unavailable");
+    let lease = claim(&mut goal, ROOT, 1_000);
+    let mut progress = goal.work()[&ROOT].progress.clone();
+    progress
+        .tool_observations
+        .insert(ToolObservation::Effect(Digest([9; 32])));
+    let result = controller(
+        &mut goal,
+        GoalCommand::Settle {
+            lease,
+            progress,
+            directive: transient("Service Unavailable"),
+        },
+        1_000,
+    );
+    let GoalEvent::AttemptSettled { settlement } = result.event else {
+        panic!("missing settlement");
+    };
+    assert_eq!(settlement.retry.consecutive_unchanged(), 0);
+    assert_eq!(settlement.retry.last_failure(), None);
+    assert!(matches!(
+        settlement.retry.last_reset(),
+        Some(WorkReset::Progress { .. })
+    ));
+    assert_eq!(result.status, GoalStatus::Running);
+
+    failed(&mut goal, 1_000, "Service Unavailable");
+    failed(&mut goal, 2_000, "Service Unavailable");
+    failed(&mut goal, 7_000, "Service Unavailable");
+    apply(
+        &mut goal,
+        Authority::User,
+        GoalCommand::Resume { retry_item: None },
+        8_000,
+    );
+    let retry = &goal.work()[&ROOT].retry;
+    assert_eq!(retry.last_reset(), Some(&WorkReset::UserRecovery));
+    assert_eq!(retry.last_failure(), None);
+}
+
+/// The last failure always describes the latest unchanged attempt: one
+/// that ended without a model failure clears it, and an attempt that was
+/// not charged leaves it as it was.
+#[test]
+fn an_unchanged_attempt_without_a_failure_clears_the_last_failure() {
+    let mut goal = goal();
+    failed(&mut goal, 0, "Service Unavailable");
+    let (_, settled) = no_effect(&mut goal, ROOT, 1_000);
+    assert_eq!(settled.retry.consecutive_unchanged(), 2);
+    assert_eq!(settled.retry.last_failure(), None);
+
+    failed(&mut goal, 6_000, "Service Unavailable");
+    apply(
+        &mut goal,
+        Authority::User,
+        GoalCommand::Resume { retry_item: None },
+        7_000,
+    );
+    let (_, resumed) = failed(&mut goal, 7_000, "Gateway Timeout");
+    assert_eq!(resumed.retry.last_failure(), Some("Gateway Timeout"));
+    // A wait is not charged and keeps the failure.
+    let lease = claim(&mut goal, ROOT, 8_000);
+    let (_, waited) = settle(
+        &mut goal,
+        lease,
+        AttemptDirective::Wait(WaitReason::EngineDisabled),
+        8_000,
+    );
+    assert_eq!(waited.retry.consecutive_unchanged(), 1);
+    assert_eq!(waited.retry.last_failure(), Some("Gateway Timeout"));
+}
+
+/// A mail-started attempt that is not charged yet still records the
+/// failure that ended it, and a paused goal's attempt is not charged.
+#[test]
+fn mail_attempts_record_their_failure_and_halted_attempts_are_not_charged() {
+    let mut goal = goal();
+    let lease = lease();
+    controller(
+        &mut goal,
+        GoalCommand::Claim {
+            item: ROOT,
+            lease,
+            mail: true,
+        },
+        0,
+    );
+    let (_, mail) = settle(&mut goal, lease, transient("Service Unavailable"), 0);
+    assert_eq!(mail.retry.consecutive_unchanged(), 0);
+    assert_eq!(mail.retry.mail_unchanged(), 1);
+    assert_eq!(mail.retry.last_failure(), Some("Service Unavailable"));
+
+    let lease = claim(&mut goal, ROOT, 10);
+    apply(
+        &mut goal,
+        Authority::User,
+        GoalCommand::Pause(PauseReason::UserRequested),
+        11,
+    );
+    let (status, halted) = settle(&mut goal, lease, transient("Retry cancelled"), 12);
+    assert_eq!(halted.verdict, AttemptVerdict::Halted);
+    assert_eq!(halted.retry.consecutive_unchanged(), 0);
+    assert_eq!(halted.retry.last_failure(), Some("Service Unavailable"));
+    assert_eq!(
+        status,
+        GoalStatus::Paused {
+            reason: PauseReason::UserRequested
+        }
+    );
+}
+
+/// The charge the runtime asks for before settling carries the failure
+/// that settling would keep, cut to the retry record's limit.
+#[test]
+fn an_unchanged_charge_keeps_a_bounded_failure() {
+    let mut goal = goal();
+    let lease = claim(&mut goal, ROOT, 0);
+    let progress = goal.work()[&ROOT].progress.clone();
+    let long = "é".repeat(quip_types::MAX_RETRY_ERROR_BYTES);
+    let charge = goal
+        .unchanged_charge(lease, &progress, &transient(&long), 0)
+        .unwrap()
+        .expect("a transient failure without progress is charged");
+    let kept = charge.last_failure().unwrap();
+    assert_eq!(kept.len(), quip_types::MAX_RETRY_ERROR_BYTES);
+    assert!(long.starts_with(kept));
+    let (_, settlement) = settle(&mut goal, lease, transient(&long), 0);
+    assert_eq!(settlement.retry, charge);
+}
+
+/// The failure is an optional field: a record from an older Quip reads
+/// without it, and a record without one does not write it.
+#[test]
+fn the_last_failure_is_optional_in_stored_records() {
+    let older: WorkRetry = serde_json::from_value(serde_json::json!({
+        "consecutive_unchanged": 1,
+        "eligible_at": 1_000,
+        "last_reset": null,
+    }))
+    .unwrap();
+    assert_eq!(older.consecutive_unchanged(), 1);
+    assert_eq!(older.last_failure(), None);
+    let written = serde_json::to_value(&older).unwrap();
+    assert!(written.get("last_failure").is_none(), "{written}");
+
+    let mut goal = goal();
+    failed(&mut goal, 0, "Service Unavailable");
+    let retry = goal.work()[&ROOT].retry.clone();
+    let written = serde_json::to_value(&retry).unwrap();
+    assert_eq!(written["last_failure"], "Service Unavailable");
+    assert_eq!(serde_json::from_value::<WorkRetry>(written).unwrap(), retry);
+}

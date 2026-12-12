@@ -116,7 +116,7 @@ impl Goal {
         }
         let now = now.max(attempt.started_at);
         let (verdict, _) = self.verdict(attempt, directive.clone(), now)?;
-        Ok(attempt.unchanged_retry(&item.retry, &verdict, now))
+        Ok(attempt.unchanged_retry(&item.retry, &verdict, model_failure(directive), now))
     }
 
     /// The runtime persists this result together with any run or mailbox
@@ -410,6 +410,8 @@ impl Goal {
         // Settlement must incorporate those accepted changes too.
         let current_delta = progress.delta_from(&self.item(attempt.item)?.progress)?;
         let now = now.max(attempt.started_at);
+        // The verdict consumes the directive; the item keeps its failure.
+        let failure = model_failure(&directive).map(str::to_owned);
         let (verdict, availability) = self.verdict(attempt, directive, now)?;
         let start = self.attempt.take().expect("validated active attempt");
         let item = self
@@ -421,7 +423,8 @@ impl Goal {
                 delta: current_delta,
             });
         } else if !delta.has_progress()
-            && let Some(retry) = start.unchanged_retry(&item.retry, &verdict, now)
+            && let Some(retry) =
+                start.unchanged_retry(&item.retry, &verdict, failure.as_deref(), now)
         {
             item.retry = retry;
         }
@@ -474,7 +477,11 @@ impl Goal {
             return Ok((AttemptVerdict::Halted, availability));
         }
         let result = match directive {
-            AttemptDirective::Continue => (AttemptVerdict::Continue, None),
+            // A transient model failure leaves the work as it was: no
+            // persisted verdict of its own, so any Quip reads the record.
+            AttemptDirective::Continue | AttemptDirective::TransientFailure { .. } => {
+                (AttemptVerdict::Continue, None)
+            }
             AttemptDirective::Wait(reason) => (
                 AttemptVerdict::Waiting {
                     reason: reason.clone(),
@@ -733,12 +740,15 @@ impl Goal {
 impl AttemptStart {
     /// The retry state that settling this attempt without progress, with
     /// `verdict`, leaves its item's `retry` in, or `None` when such an
-    /// attempt is not charged. Settling charges here and `unchanged_charge`
-    /// predicts the charge here, so the two always agree.
+    /// attempt is not charged. `failure` is the model failure that ended
+    /// the attempt, which the item keeps as its last failure. Settling
+    /// charges here and `unchanged_charge` predicts the charge here, so the
+    /// two always agree.
     fn unchanged_retry(
         &self,
         retry: &WorkRetry,
         verdict: &AttemptVerdict,
+        failure: Option<&str>,
         now: TimestampMs,
     ) -> Option<WorkRetry> {
         matches!(
@@ -749,9 +759,17 @@ impl AttemptStart {
         )
         .then(|| {
             let mut retry = retry.clone();
-            retry.unchanged_attempt(self.mail, now);
+            retry.unchanged_attempt(self.mail, failure, now);
             retry
         })
+    }
+}
+
+/// The model failure that ended an attempt, when `directive` reports one.
+fn model_failure(directive: &AttemptDirective) -> Option<&str> {
+    match directive {
+        AttemptDirective::TransientFailure { error } => Some(error),
+        _ => None,
     }
 }
 
