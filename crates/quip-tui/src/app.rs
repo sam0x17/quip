@@ -1578,26 +1578,13 @@ impl App {
                     return;
                 };
                 let running = matches!(run.state, RunState::Running | RunState::Waiting);
-                // A provider notice goes in the transcript once per run
-                // attempt, however many previews carry it, even when the
-                // run ended before its preview arrived: the daemon counts
-                // it as shown once this client has it (CP §3.4).
-                let (lease, shown) = &mut self.preview_notices;
-                if *lease != Some(preview.lease) {
-                    *lease = Some(preview.lease);
-                    shown.clear();
-                }
-                for notice in &preview.notices {
-                    if !shown.contains(notice) {
-                        shown.push(notice.clone());
-                        self.transcript.add_notice(notice.clone(), false);
-                    }
-                }
+                self.run_notices(preview.lease, &preview.notices);
                 if running {
                     self.note_wait(&preview);
                     self.preview = Some(preview);
                 }
             }
+            Update::EndedRunNotices { lease, notices } => self.run_notices(lease, &notices),
             Update::ActiveEphemeral(active) => {
                 if self.screen == Screen::Picker {
                     let selected = self
@@ -6259,6 +6246,33 @@ mod tests {
         let text = screen(&terminal).join("\n");
         assert_eq!(text.matches("Quip is using").count(), 1, "{text}");
         assert!(!text.contains("stale"), "{text}");
+    }
+
+    /// The notices of a run that ended between two polls, which the
+    /// network loop fetches from the run's last preview, go in the
+    /// transcript once, though the run is gone.
+    #[test]
+    fn an_ended_runs_notices_show_once_without_the_run() {
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Run(None));
+        let notice = "Claude gateway 127.0.0.1 refuses Quip's direct requests; using the claude CLI session instead.";
+        for _ in 0..2 {
+            app.update(Update::EndedRunNotices {
+                lease: run.lease(),
+                notices: vec![notice.into()],
+            });
+        }
+        assert!(app.preview.is_none());
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let text = screen(&terminal).join("\n");
+        assert_eq!(
+            text.matches("refuses Quip's direct requests").count(),
+            1,
+            "{text}"
+        );
     }
 
     #[test]

@@ -313,6 +313,12 @@ pub(crate) enum Update {
     Branch(Branch),
     Run(Option<Run>),
     Preview(TurnPreview),
+    /// The provider notices of a run that ended between two polls, from its
+    /// last preview, which the daemon keeps after the run.
+    EndedRunNotices {
+        lease: RunLease,
+        notices: Vec<String>,
+    },
     Picker(Vec<PickerRow>),
     Resources {
         session_id: SessionId,
@@ -2603,6 +2609,30 @@ impl Worker {
         }
         let previous_run = self.run.clone();
         self.refresh_runs().await?;
+        // A run that was running at the last poll and has ended since may
+        // have carried a one-time provider notice in a preview this client
+        // never fetched, as a chat's first turn can end within one poll;
+        // the daemon counts a notice as shown only once a client has it.
+        if let Some(ended) = previous_run.as_ref().filter(|previous| {
+            matches!(previous.state, RunState::Running | RunState::Waiting)
+                && self.run.as_ref().is_none_or(|run| {
+                    run.id != previous.id
+                        || !matches!(run.state, RunState::Running | RunState::Waiting)
+                })
+        }) && let Ok(ServerResult::TurnPreview(Some(preview))) = self
+            .ask(ClientAction::GetTurnPreview {
+                run_id: ended.id,
+                after: None,
+            })
+            .await
+            && !preview.notices.is_empty()
+        {
+            self.emit(Update::EndedRunNotices {
+                lease: preview.lease,
+                notices: preview.notices,
+            })
+            .await;
+        }
         if self.run != previous_run {
             self.emit(Update::Run(self.run.clone())).await;
         }
