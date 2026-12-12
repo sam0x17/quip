@@ -7305,17 +7305,18 @@ interpreter, is followed by its name, such as `/usr/bin/python3 (lint)`. A
 directories.
 
 `[Skill warnings]` lists skills that could not be read, each under its path
-with the reason. A skill whose frontmatter is not valid YAML names the line of
-its `SKILL.md` where the problem is and the reason in plain words, with the
-usual fix when there is one, such as `invalid YAML frontmatter at line 3: a
-value contains ': '; quote the value` or `text follows a closing quote; quote
-the whole value with the other kind of quote`. The text on that line is never
-shown, since frontmatter can hold secrets, and the skill does not load.
-`[Prompt conflicts]` lists templates that could not be read or whose name an
-earlier template took, with the copy that loaded marked `✓` and each skipped
-copy `✗`. A copy of the one that loaded is not listed, except a project skill
-that a skill from outside the project roots keeps out in a folder no trust
-decision trusts, as [Skills](#skills-and-captured-environments) describes.
+with the reason, and skills whose name an earlier skill took. A skill whose
+frontmatter is not valid YAML names the line of its `SKILL.md` where the
+problem is and the reason in plain words, with the usual fix when there is
+one, such as `invalid YAML frontmatter at line 3: a value contains ': '; quote
+the value` or `text follows a closing quote; quote the whole value with the
+other kind of quote`. The text on that line is never shown, since frontmatter
+can hold secrets, and the skill does not load. `[Prompt conflicts]` lists
+templates that could not be read or whose name an earlier template took. In
+both, the copy that loaded is marked `✓` and each skipped copy `✗`, and a copy
+of the one that loaded is not listed, except a project skill that a skill from
+outside the project roots keeps out in a folder no trust decision trusts, as
+[Skills](#skills-and-captured-environments) describes.
 Unreadable context files appear under `[Resource diagnostics]`, and so does an
 invalid `settings.toml`, which the collapsed row counts as a problem loading
 context files or settings: the listing then leaves out the `prompt_paths`
