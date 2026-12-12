@@ -31,22 +31,34 @@ pub struct SystemState {
     read: ReadTexts,
 }
 
-/// Why a system section stored as a blob has no text.
+/// Why a system section stored as a blob has no text, or why its text
+/// could not be stored as one. A run that needs the section blocks with
+/// this message.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("system section {name} is unavailable (blob {sha256} {reason})")]
 pub struct SectionUnavailable {
     pub name: String,
     pub sha256: String,
-    reason: &'static str,
+    reason: Cow<'static, str>,
 }
 
 impl SectionUnavailable {
-    fn new(name: &str, blob: &BlobRef, reason: &'static str) -> Self {
+    fn new(name: &str, sha256: &str, reason: impl Into<Cow<'static, str>>) -> Self {
         Self {
             name: name.to_owned(),
-            sha256: blob.sha256.clone(),
-            reason,
+            sha256: sha256.to_owned(),
+            reason: reason.into(),
         }
+    }
+}
+
+/// What a blob store's `error` says about a section's blob: `missing`,
+/// `corrupt` or `unreadable`.
+fn store_reason(error: &StoreError) -> Cow<'static, str> {
+    match error {
+        StoreError::NotFound { .. } => "missing".into(),
+        StoreError::Corrupt(_) => "corrupt".into(),
+        _ => "unreadable".into(),
     }
 }
 
@@ -327,45 +339,61 @@ fn read_text(
     name: &str,
     blob: &BlobRef,
 ) -> Result<Arc<str>, SectionUnavailable> {
-    let unavailable = |reason| SectionUnavailable::new(name, blob, reason);
+    let unavailable =
+        |reason: Cow<'static, str>| SectionUnavailable::new(name, &blob.sha256, reason);
     if blob.media_type != SECTION_MEDIA_TYPE {
-        return Err(unavailable("is not a system section"));
+        return Err(unavailable("is not a system section".into()));
     }
     let length = usize::try_from(blob.byte_length)
         .ok()
         .filter(|length| *length <= MAX_SECTION_BLOB_BYTES)
-        .ok_or_else(|| unavailable("is too large"))?;
-    let mut reader = blobs.open_reader(blob).map_err(|error| match error {
-        StoreError::NotFound { .. } => unavailable("missing"),
-        StoreError::Corrupt(_) => unavailable("corrupt"),
-        _ => unavailable("unreadable"),
-    })?;
+        .ok_or_else(|| unavailable("is too large".into()))?;
+    let mut reader = blobs
+        .open_reader(blob)
+        .map_err(|error| unavailable(store_reason(&error)))?;
     let mut bytes = vec![0; length];
     reader
         .read_exact(&mut bytes)
-        .map_err(|_| unavailable("corrupt"))?;
+        .map_err(|_| unavailable("corrupt".into()))?;
     let mut extra = [0; 1];
     if !matches!(reader.read(&mut extra), Ok(0)) {
-        return Err(unavailable("corrupt"));
+        return Err(unavailable("corrupt".into()));
     }
     String::from_utf8(bytes)
         .map(Arc::from)
-        .map_err(|_| unavailable("is not UTF-8 text"))
+        .map_err(|_| unavailable("is not UTF-8 text".into()))
 }
 
 /// Store each section of `patch` longer than [`MAX_INLINE_SECTION_BYTES`]
 /// as a blob, so the patch holds its reference rather than the text.
 /// Sections already stored, and shorter ones, are left as they are.
-pub fn store_large_sections(patch: &mut SystemPatch, blobs: &BlobStore) -> Result<(), StoreError> {
-    for (_, value) in &mut patch.sections {
+///
+/// A file the store already holds under a section's digest is verified,
+/// never overwritten: one that is corrupt, or not a private file, makes
+/// the section unavailable by its name and digest, as reading it would,
+/// and so does a failure to write the blob. A missing one is written
+/// again.
+pub fn store_large_sections(
+    patch: &mut SystemPatch,
+    blobs: &BlobStore,
+) -> Result<(), SectionUnavailable> {
+    for (name, value) in &mut patch.sections {
         if let Some(SectionText::Inline(text)) = value
             && text.len() > MAX_INLINE_SECTION_BYTES
         {
-            let blob = blobs.put(
-                text.as_bytes(),
-                SECTION_MEDIA_TYPE,
-                MAX_SECTION_BLOB_BYTES as u64,
-            )?;
+            let blob = blobs
+                .put(
+                    text.as_bytes(),
+                    SECTION_MEDIA_TYPE,
+                    MAX_SECTION_BLOB_BYTES as u64,
+                )
+                .map_err(|error| {
+                    let reason = match &error {
+                        StoreError::Io(_) => format!("not stored: {error}").into(),
+                        error => store_reason(error),
+                    };
+                    SectionUnavailable::new(name, &sha256_hex(text.as_bytes()), reason)
+                })?;
             *value = Some(SectionText::Blob { blob });
         }
     }
@@ -603,6 +631,67 @@ mod tests {
         let inline = stored(&blobs, "short", "rules");
         assert!(inline.section_matches("short", Some("rules")));
         assert!(!inline.section_matches("short", Some("rule")));
+    }
+
+    /// A blob store in a private temporary directory, with the path of
+    /// its files.
+    fn disk_blobs() -> (tempfile::TempDir, std::path::PathBuf, BlobStore) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = root.path().join("blobs");
+        let blobs = BlobStore::open(&directory).unwrap();
+        (root, directory, blobs)
+    }
+
+    #[test]
+    fn storing_a_section_writes_a_lost_blob_again_and_never_overwrites_a_bad_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, directory, blobs) = disk_blobs();
+        let text = large("Keep this rule. ");
+        let state = stored(&blobs, CUSTOM_PROMPT_SECTION, &text);
+        let blob = state.sections[0].1.blob().unwrap().clone();
+        let file = directory.join(&blob.sha256);
+        let store = || {
+            let mut patch = SystemPatch {
+                sections: vec![(CUSTOM_PROMPT_SECTION.into(), Some(text.as_str().into()))],
+                ..SystemPatch::default()
+            };
+            store_large_sections(&mut patch, &blobs).map(|()| patch)
+        };
+        let unavailable = |reason: &str| {
+            format!(
+                "system section {CUSTOM_PROMPT_SECTION} is unavailable (blob {} {reason})",
+                blob.sha256
+            )
+        };
+
+        std::fs::remove_file(&file).unwrap();
+        let patch = store().unwrap();
+        assert_eq!(
+            patch.sections[0].1.as_ref().and_then(SectionText::blob),
+            Some(&blob)
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), text.as_bytes());
+
+        let mut bytes = text.clone().into_bytes();
+        bytes[100] ^= 1;
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(store().unwrap_err().to_string(), unavailable("corrupt"));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        // A blob that cannot be written names the section too. A process
+        // that may write anywhere cannot see this.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(directory.join("probe"), b"").is_err() {
+            assert_eq!(
+                store().unwrap_err().to_string(),
+                unavailable("not stored: filesystem error: Permission denied (os error 13)")
+            );
+        }
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(store().is_ok());
     }
 
     #[test]

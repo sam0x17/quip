@@ -74,6 +74,52 @@ async fn execute(fixture: &Fixture) -> TurnOutcome {
     .unwrap()
 }
 
+/// Starts a turn in a new chat of the fixture's journal, in its directory.
+fn begin_new_chat(fixture: &mut Fixture) {
+    let cwd = fixture
+        .executor
+        .tool_context
+        .cwd
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let (session_id, branch_id) = (SessionId::new(), BranchId::new());
+    let mut store = fixture.journal.store.lock().unwrap();
+    store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: session_id,
+                branch_id,
+                parent_id: None,
+                cwd,
+                name: "Second chat".into(),
+                environment: None,
+                tools: None,
+            }),
+            1_010,
+        )
+        .unwrap();
+    let CommandResult::Run(run) = store
+        .execute(
+            &CommandRequest::new(Command::BeginTurn {
+                id: RunId::new(),
+                session_id,
+                branch_id,
+                expected_revision: 0,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "Start here."),
+                supersede: None,
+            }),
+            1_011,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected the new chat's run");
+    };
+    fixture.run = run;
+}
+
 fn resume(fixture: &mut Fixture) {
     let mut store = fixture.journal.store.lock().unwrap();
     let current = store.get_run(fixture.run.id).unwrap();
@@ -305,6 +351,60 @@ async fn a_lost_prompt_blob_blocks_the_run_until_the_prompt_changes() {
     let requests = server.finish().await;
     assert_eq!(requests.len(), 2);
     assert!(system_message(&requests[1]).ends_with("\n\nKeep edits small."));
+}
+
+#[tokio::test]
+async fn a_corrupt_prompt_blob_blocks_each_chat_that_sends_it_until_it_is_removed() {
+    let server = FakeServer::start(vec![
+        answer("Ready."),
+        answer("The new chat is ready."),
+        answer("The first chat is ready."),
+    ])
+    .await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let prompt = long_prompt();
+    fixture.executor.custom_system_prompt = prompt.clone();
+    assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    let sha256 = custom_sections(&fixture.history())[0]
+        .and_then(SectionText::blob)
+        .unwrap()
+        .sha256
+        .clone();
+    let file = fixture.root.path().join("blobs").join(&sha256);
+    // One byte changed in place keeps the file's length and mode.
+    let mut damaged = std::fs::read(&file).unwrap();
+    damaged[1_000] ^= 1;
+    std::fs::write(&file, &damaged).unwrap();
+    let blocked = TurnOutcome::Blocked {
+        reason: format!("system section custom_prompt is unavailable (blob {sha256} corrupt)"),
+    };
+
+    skill_execution::begin_followup(&mut fixture, "Continue.");
+    assert_eq!(execute(&fixture).await, blocked);
+    let first = fixture.run.clone();
+    // A new chat with the same prompt stores the same blob, which the
+    // store verifies and never overwrites: it blocks by name too, rather
+    // than end the run with the store's error.
+    begin_new_chat(&mut fixture);
+    assert_eq!(execute(&fixture).await, blocked);
+    assert!(custom_sections(&fixture.history()).is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), damaged);
+
+    // Once the damaged file is removed, the next run writes it again, and
+    // the first chat reads it with no new record.
+    std::fs::remove_file(&file).unwrap();
+    resume(&mut fixture);
+    assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(std::fs::read(&file).unwrap(), prompt.as_bytes());
+    fixture.run = first;
+    resume(&mut fixture);
+    assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(custom_sections(&fixture.history()).len(), 1);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert!(system_message(request).ends_with(&format!("\n\n{prompt}")));
+    }
 }
 
 #[tokio::test]

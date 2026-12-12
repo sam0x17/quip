@@ -59,7 +59,8 @@ use crate::{
     },
     context::{
         CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
-        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION, SectionCache, store_large_sections,
+        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION, SectionCache, SectionUnavailable,
+        store_large_sections,
     },
     perf,
 };
@@ -307,6 +308,10 @@ pub enum ExecutorError {
     EngineDisabled,
     #[error("tool worker failed: {0}")]
     Worker(String),
+    /// A system section the run sends cannot be read from, or stored in,
+    /// the blob store. The run blocks with this message.
+    #[error(transparent)]
+    Section(#[from] SectionUnavailable),
 }
 
 /// Assets are shared by all sessions. `tool_context.environment` is a captured
@@ -477,7 +482,17 @@ impl Executor {
         options: RunOptions<'_>,
     ) -> Result<TurnOutcome, ExecutorError> {
         let mut progress = Progress::new(lease, self.observer.clone());
-        let execution = || self.execute_inner(lease, cancellation, options, &mut progress);
+        let execution = || async {
+            match self
+                .execute_inner(lease, cancellation, options, &mut progress)
+                .await
+            {
+                // Whichever step met it, a system section that cannot be
+                // read or stored blocks the run by its name and digest.
+                Err(ExecutorError::Section(error)) => self.block(lease, error.to_string()).await,
+                result => result,
+            }
+        };
         let result = perf::run(perf::Kind::Run, execution).await;
         progress.finish(&result);
         result
