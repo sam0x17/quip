@@ -746,10 +746,12 @@ journal format or the library APIs.
   and the legacy settings import, which then writes nothing. In `/settings`,
   Enter on a prompt over 64 KiB opens it in the editor `external_editor`,
   `VISUAL` or `EDITOR` names, or shows it read-only with how to edit it when
-  none is configured. A
-  system prompt section stored as a blob may now be up to 4 MiB. Builds
-  from before refuse a settings file with a prompt over 64 KiB, so shorten
-  it before rolling back.
+  none is configured. A system prompt section stored as a blob may now be up
+  to 4 MiB. Builds from before refuse a settings file with a prompt over
+  64 KiB, so shorten it before rolling back. They also skip a `SYSTEM.md` or
+  `APPEND_SYSTEM.md` over 64 KiB with a diagnostic and use the next
+  candidate, or Quip's built-in instructions in place of a global
+  `SYSTEM.md`, so shorten those files too.
   [Saved settings and user services](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
 - A turn, `!` command or goal step whose directory or environment snapshot is
   gone, or whose snapshot cannot be read, is refused before anything is

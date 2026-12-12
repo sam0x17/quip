@@ -348,7 +348,11 @@ than 64 KiB as a blob (see [Project instructions and prompt
 templates](#project-instructions-and-prompt-templates)). Builds from before
 this limit allowed 64 KiB. They refuse a settings file whose prompt is longer
 with "custom prompt exceeds its limit or contains NUL" and leave the file as
-it is, so shorten the prompt before rolling back to one.
+it is, so shorten the prompt before rolling back to one. They also skip a
+`SYSTEM.md` or `APPEND_SYSTEM.md` over 64 KiB with a diagnostic and use the
+next candidate: another directory's file, or none, which leaves Quip's
+built-in instructions in place of a global `SYSTEM.md`. Shorten those files
+as well before rolling back.
 
 A running daemon reads some settings again after it starts. Each one belongs
 to an apply class:
@@ -423,7 +427,8 @@ draft's prompt when the editor exits; a file over 1 MiB is refused by its
 size and leaves the draft as it was. Without a configured editor, Enter shows
 the prompt read-only, under "Edit prompts over 64 KiB with an external editor
 (Ctrl+G settings) or quip settings update --system-prompt-stdin." The arrow
-keys, Page Up, Page Down, Home and End scroll it, and Esc goes back.
+keys, Page Up, Page Down, Home and End scroll it by wrapped row, so a prompt
+written as one long paragraph can be read to its end, and Esc goes back.
 A draft that changes only the prompt, skills, context policy, default thinking
 level, goal recovery, agents, Lightpanda, appearance, update checks or
 automatic model retry is saved without restarting the daemon; new turns use a
@@ -9868,9 +9873,11 @@ instructions. In the directory where you launch the chat,
 project folder when there is no Quip file, is read like an instruction file and comes before the other
 instruction files. A project `SYSTEM.md` is not used, because it would
 replace Quip's own instructions; the startup header reports it as a
-diagnostic. Each file may be up to 1 MiB, as long as the custom prompt.
-Quip skips a larger, unreadable, or non-UTF-8 file with a diagnostic and uses
-the next candidate. The project `APPEND_SYSTEM.md` also shares the 128 KiB
+diagnostic. Each file may be up to 1 MiB, as long as the custom prompt;
+builds from before allowed 64 KiB (see the rollback note under [Saved
+settings and user services](#saved-settings-and-user-services)). Quip skips
+a larger, unreadable, or non-UTF-8 file with a diagnostic and uses the next
+candidate. The project `APPEND_SYSTEM.md` also shares the 128 KiB
 that the instruction files may take together, JSON escaping included, and is
 skipped with "project instructions exceed the combined byte limit" when it
 does not fit.
