@@ -2890,10 +2890,31 @@ saves an override for the selected model under `[model_storage.locations]`.
 
 The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
-saved directory. Downloading stages the files for future activation. When
-Hugging Face is unreachable or refuses the download, it can continue from the
-Pirate Face BitTorrent swarm after a privacy notice; see
+saved directory. Downloading stages the files for future activation: switch
+every chat to a downloaded model in `/settings` under **Model for all Quip
+agents**. When Hugging Face is unreachable or refuses the download, it can
+continue from the Pirate Face BitTorrent swarm after a privacy notice; see
 [Model downloads and the Pirate Face fallback](#model-downloads-and-the-pirate-face-fallback).
+
+`quip model list` prints the curated models installed on this host: ID, name,
+download size, `verified` (`verified, in use` for the model the saved
+managed engine runs) and location. A model is installed when its files in
+its storage directory match the verification receipt a download or setup
+recorded, as the daemon checks before it starts the engine. The check reads
+the receipt and the files' metadata, never their contents, so a 62 GB model
+is not hashed again. `quip model available` prints the curated models this
+platform offers that are not installed, with their size, a state (`not
+downloaded`, `partial, 12.3 GB present` for a stopped download or files not
+verified yet, or `could not check: REASON`) and the command that installs
+each, `quip model download ID`. With an external endpoint it first says that
+the inference server manages its models. `--json` prints one object instead:
+`platform` (`macos-mlx`, `linux-gguf`, or `null` where Quip manages no
+engine) and `models`, each with `id`, `name`, `size_bytes` and `location`;
+`list` adds `verification` and `in_use`, and `available` adds `state`
+(`not_downloaded`, `partial` or `unknown`), `present_bytes`, `command`, a
+`reason` for `unknown` and a top-level `external_endpoint`. Neither command
+writes anything or needs a daemon, and both exit 0. `/model` shows the same
+models in its **Available** section ([Terminal controls](#terminal-controls)).
 
 ### Download retries and transport failures
 
@@ -6450,6 +6471,32 @@ effort selected instead, since `[thinking].default` does not reach the model;
 when it cannot open, the status reads `Effort: EFFORT · REASON`. Ctrl+P and
 Shift+Tab still cycle models and levels.
 
+Where Quip manages an engine (Apple Silicon macOS and x86_64 Linux), the panel
+also lists the curated models, in sections with plain headers: the daemon's own
+model under **Installed**, each external provider's models under the provider's
+name, then **Available**, the curated models for this platform that are not
+installed, with the size of the platform's download: the 8-bit MLX snapshots on
+the Mac, the Q3_K_M GGUF files on Linux. A row says `not installed`, `partial
+12.3 GB` after a stopped download, or `could not check` when its directory or
+the settings cannot be read. A curated model that is installed but that the
+daemon does not serve is listed under **Installed** as `downloaded`.
+Highlighting a curated row dims the **Effort** and **Context** rows, which do
+not apply to it and cannot take focus, and the line under them names the
+command, such as "Run `quip model download qwen4-standard` in a terminal to
+download and verify it (62.1 GB). Then switch to it in /settings under Model
+for all Quip agents." Enter installs and switches nothing: on an Available row
+it closes the panel, copies the command to the clipboard as a fullscreen
+selection is copied, and leaves the same advice as a notice; on a downloaded
+row its notice says where to switch. The search filters every section and keeps
+their order, and `/model ID` with the ID of an Available model opens the panel
+on its row. On a terminal too short for the headers, as at 24 rows, the rows go
+without them. With an external endpoint the Available section is replaced by
+"Models are managed by your inference server." The terminal asks the CLI for
+the catalog on a blocking thread each time the panel opens, showing "Checking
+downloaded models…" until the first answer and the previous answer after that.
+The answer comes from the same receipts as `quip model list`, so it costs file
+metadata only, and the protocol does not change.
+
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of the seven levels, else
 `[thinking].default`, else the backend's default, `high`. Each is clamped to
@@ -8396,6 +8443,11 @@ must stay usable without either implementation. The example extension builds by
 itself with only `quip-tools/sdk`, and its normal dependency tree must exclude
 the runtime, the Codex pipe, Tokio, the MCP client, and native search/process
 libraries.
+
+`quip-runtime`'s `test-fixtures` feature exposes sparse stand-ins for
+verified weights with their receipts, for `quip-cli`'s `quip model list`
+tests. Only `quip-cli`'s dev-dependency enables it, and the dependency check
+fails if the `quip` command's normal tree does.
 
 `quip-cli` enables the `mirror` feature of `quip-models`, and the daemon
 (`quip daemon run`) is the same binary, so no feature boundary keeps the

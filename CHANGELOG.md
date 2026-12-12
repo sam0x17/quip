@@ -10,6 +10,19 @@ journal format or the library APIs.
 
 ### Added
 
+- `/model` lists the curated models for this platform: the daemon's model
+  under **Installed**, each external provider's models under its name, and
+  under **Available** the models not installed, with their download size and
+  a partial download's progress. Highlighting one names the command that
+  installs it, and Enter copies `quip model download ID` and says how to
+  switch to the model afterwards. With an external endpoint the panel says
+  the inference server manages its models instead.
+- `quip model list [--json]` prints the installed curated models, where they
+  are and whether they are in use, and `quip model available [--json]` the
+  ones that are not, with their size, any partial download and the command
+  that installs each. Both read the verification receipts and file metadata
+  only.
+
 - A second built-in skill, `theme-authoring`, has the model create, edit or
   install terminal themes and check each change with `quip theme check`. It
   ships the built-in `dark` and `light` themes as starting points and a JSON
