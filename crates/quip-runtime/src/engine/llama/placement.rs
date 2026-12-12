@@ -39,10 +39,10 @@
 //! gives it, and the output layer on the last GPU. With pipeline
 //! parallelism expected, the `Host` row's compute bytes can also show
 //! whether llama.cpp kept it, since they hold the graph inputs once per
-//! pipeline copy, four with it and one without: below
-//! [`PIPELINE_DETECT_RATIO`] copies of [`PIPELINE_COPY_BYTES_PER_TOKEN`]
-//! the load reads as [`Verdict::FellBack`]. Quip splits with pipeline
-//! parallelism off
+//! pipeline copy, four with it and one without: when the bytes above one
+//! copy's fixed part are below [`PIPELINE_DETECT_RATIO`] copies of
+//! [`PIPELINE_COPY_BYTES_PER_TOKEN`], the load reads as
+//! [`Verdict::FellBack`]. Quip splits with pipeline parallelism off
 //! ([`PIPELINE_MODE`](crate::capacity::plan::split::PIPELINE_MODE)), so a
 //! launch expects none and never runs that check. The worker VRAM signal
 //! holds each GPU to the last full load's record for that GPU, and a spill
@@ -53,7 +53,7 @@
 mod tests;
 
 use super::{CONTROL_TIMEOUT, Router};
-use crate::capacity::{grouped, host::linux::ProcessMemory};
+use crate::capacity::{grouped, host::linux::ProcessMemory, plan::split::HOST_INPUT_FIXED_BYTES};
 use quip_models::catalog::LinuxFileBytes;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -93,19 +93,18 @@ const VRAM_TOLERANCE_DIVISOR: u64 = 200;
 const VRAM_TOLERANCE_MINIMUM_MIB: u64 = 128;
 /// The version of the rules for a launch split across several GPUs.
 const MULTI_RULES_VERSION: u32 = 1;
-/// A split's `Host` compute bytes below this many pipeline copies of the
+/// When a split's `Host` compute bytes, less one copy's fixed part
+/// ([`HOST_INPUT_FIXED_BYTES`]), are below this many pipeline copies of the
 /// graph inputs, [`PIPELINE_COPY_BYTES_PER_TOKEN`] per context token each,
-/// mean llama.cpp dropped pipeline parallelism. In the two-GPU
-/// qualification of 2026-12-12 the loads that kept four copies read 4.21 to
-/// 4.66 copies, from 831,488 down to 262,144 tokens, and those with one
-/// read 1.15 to 1.30, both above the copy count by their fixed bytes; 2.75
-/// lies midway between the closest two, 0.73 of the 1,024 bytes per token
-/// the design took one copy to be. One copy's fixed 21,105,984 bytes keep a
-/// load below about 44,500 tokens above the line, so a fallback there would
-/// read as kept, which only runs it without pipeline parallelism; llama.cpp
-/// drops parallelism only when its copies do not fit, hundreds of
-/// thousands of tokens up on GPUs Quip can split across.
-pub(super) const PIPELINE_DETECT_RATIO: f64 = 2.75;
+/// llama.cpp dropped pipeline parallelism: the line lies midway between the
+/// one copy it keeps without it and the four with it. Counted this way,
+/// the loads of the two-GPU qualification of 2026-12-12 that kept one copy
+/// read 1.00 copies and those that kept four 4.11 to 4.36, from 831,488
+/// down to 262,144 tokens, above four by the further copies' fixed bytes.
+/// Taking the fixed part off keeps a load that fell back below the line at
+/// any context; counted with it, a small context's fixed bytes lifted one
+/// copy above it.
+pub(super) const PIPELINE_DETECT_RATIO: f64 = 2.5;
 /// The `Host` compute bytes per context token of one copy of a split's
 /// graph inputs, which the pipeline check counts copies in; with `None` no
 /// load reads as [`Verdict::FellBack`].
@@ -160,7 +159,7 @@ fn multi_rules_identity(
         (PipelineMode::Off, _) => "off".to_owned(),
         (PipelineMode::On, None) => "unchecked".to_owned(),
         (PipelineMode::On, Some(copy)) => {
-            format!("host_compute>={PIPELINE_DETECT_RATIO}x{copy}B/token")
+            format!("host_compute-{HOST_INPUT_FIXED_BYTES}B>={PIPELINE_DETECT_RATIO}x{copy}B/token")
         }
     };
     format!(
@@ -598,14 +597,18 @@ pub(super) fn check(
 /// Whether llama.cpp dropped pipeline parallelism for a split load at
 /// `context` tokens, from the `Host` row's compute bytes, which hold one
 /// copy of the graph inputs, `copy_bytes_per_token` per context token, per
-/// pipeline copy. `None` when the row carries no compute bytes.
+/// pipeline copy, above one copy's fixed bytes. `None` when the row carries
+/// no compute bytes.
 pub(super) fn pipeline_fell_back(
     report: &MemoryReport,
     context: u64,
     copy_bytes_per_token: u64,
 ) -> Option<bool> {
-    let compute = report.host.compute?;
-    Some((compute as f64) < PIPELINE_DETECT_RATIO * (copy_bytes_per_token as f64) * context as f64)
+    let above_fixed = report.host.compute?.saturating_sub(HOST_INPUT_FIXED_BYTES);
+    Some(
+        (above_fixed as f64)
+            < PIPELINE_DETECT_RATIO * (copy_bytes_per_token as f64) * context as f64,
+    )
 }
 
 /// Whether the memory report and the file-backed RSS each say full, for the

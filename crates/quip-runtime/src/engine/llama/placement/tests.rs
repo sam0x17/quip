@@ -821,24 +821,34 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
             Verdict::Spilled(_)
         ));
     }
-    // The threshold sits at 2.75 copies.
+    // The threshold sits at 2.5 copies above one copy's fixed bytes.
     let context = 262_144;
     let at = |compute: u64| {
         let mut report = memory_report(split_memory(&counts, context, 4), 2).unwrap();
         report.host.compute = Some(compute);
         pipeline_fell_back(&report, context, copy)
     };
-    assert_eq!(at(11 * copy * context / 4), Some(false));
-    assert_eq!(at(11 * copy * context / 4 - 1), Some(true));
-    // One copy's fixed bytes keep a fallback below about 44,500 tokens
-    // above the line, so it reads as kept there.
-    for (context, fell_back) in [(32_768, false), (40_960, false), (45_056, true)] {
-        let report = memory_report(split_memory(&counts, context, 1), 2).unwrap();
-        assert_eq!(
-            pipeline_fell_back(&report, context, copy),
-            Some(fell_back),
-            "{context}"
-        );
+    assert_eq!(
+        at(HOST_INPUT_FIXED_BYTES + 5 * copy * context / 2),
+        Some(false)
+    );
+    assert_eq!(
+        at(HOST_INPUT_FIXED_BYTES + 5 * copy * context / 2 - 1),
+        Some(true)
+    );
+    assert_eq!(at(0), Some(true));
+    // At a small context one copy's fixed bytes, far more than its bytes
+    // per token, still leave a fallback below the line, and four copies
+    // above it.
+    for context in [4_096, 32_768, 40_960, 45_056] {
+        for (copies, fell_back) in [(1, true), (4, false)] {
+            let report = memory_report(split_memory(&counts, context, copies), 2).unwrap();
+            assert_eq!(
+                pipeline_fell_back(&report, context, copy),
+                Some(fell_back),
+                "{context} with {copies}"
+            );
+        }
     }
     // A row without compute bytes cannot tell, so the load is full.
     let mut unknown = memory_report(split_memory(&counts, context, 1), 2).unwrap();
@@ -942,7 +952,7 @@ fn the_split_rules_have_their_own_identity() {
         multi_rules_identity(PipelineMode::On, Some(271)),
         "quip-placement-multi-v1 memory_report:sum>=99%,each>=99%-of-share,host<=105% \
          rss_file:<gpu/4 worker_vram:max(expected/200,128MiB) \
-         pipeline:host_compute>=2.75x271B/token full:all-agree-and-two-or-rss-only"
+         pipeline:host_compute-21105984B>=2.5x271B/token full:all-agree-and-two-or-rss-only"
     );
     assert_eq!(
         multi_rules_identity(PipelineMode::On, None),
