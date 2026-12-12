@@ -3465,7 +3465,8 @@ user and replaced atomically. Records of another schema are left alone and
 not listed. A job that a stopped or crashed service left unfinished, in any
 state that runs, is queued again when the service starts and continues from
 the verified and partial files, so no byte is downloaded twice where the
-server gives a strong validator. The newest 32 finished jobs are kept; a
+server gives a strong validator. A paused job is not: it stays paused until
+a user resumes it. The newest 32 finished jobs are kept; a
 record in a state this build does not know, such as a later build's after
 a rollback, is never removed. A stopping service gives a running job up to
 10 seconds to checkpoint its files while it stops its agents and engine,
@@ -3482,6 +3483,7 @@ resumes from its verified files.
 | `failed` | Stopped, with a `failure.kind`: `disk_space`, `download` (such as HTTP 404), `integrity`, `verification`, `storage` or `unsupported`, a message and a next step. |
 | `cancelled` | Stopped by `quip model cancel`. The message says how much is kept and where; the next install continues from it. |
 | `needs_terminal` | Hugging Face failed in a way the Pirate Face fallback could get around (`fallback_reason` above). The next step is `quip model download ID`, which keeps the files already downloaded; after a dropped connection, a timeout or a 5xx, which may pass, it first suggests running `quip model install ID` again later. |
+| `paused` | Paused by `quip model pause`: `Paused. 12.3 GB of NAME is kept in DIR.`, with `quip model resume ID` as the next step. The verified and partial files are kept, the download slot goes to the next queued job, and the job stays paused when the service restarts. It has not finished: an install of its model gets it back as it is, `resume` queues it again, and `cancel` ends it. |
 
 Before downloading, a job needs room for what it still writes plus a
 margin of 2 GiB or 1% of the file system, whichever is more. It checks the
@@ -3513,8 +3515,19 @@ the job at its next start.
 
 Clients reach the jobs through the additive `Models` family:
 `ClientAction::Models(ModelCommand)` with `jobs` (and `since_revision` for
-cheap polling), `job`, `install` and `cancel`, answered by
-`ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. The
+cheap polling), `job`, `install`, `cancel`, `pause` and `resume`, answered by
+`ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. A pause
+answers once the job has stopped and written its record, as a cancel does,
+or as the job is after ten seconds; a resume answers at once with the job
+queued again, saying what it waits for. Pausing a job that is paused or
+finished, or resuming one that is not paused, answers with the job as it is.
+`pause` and `resume` came after the family, inside it: a service with model
+jobs but from before pausing cannot read them and answers `invalid_request`
+as above, which clients show as the state "This Quip service is older than
+pausing model installs; it updates at its next restart." with `quip
+restart` and `quip model cancel JOB` as next steps. The phase `paused` is
+new too: a client from before it reads it as `unknown`, and a service from
+before it leaves such a record alone. The
 revision starts from a random number at each service start, so one from an
 earlier service is never answered `unchanged`. The family does not change
 `PROTOCOL_VERSION`, which stays at 11. A service from before it answers
