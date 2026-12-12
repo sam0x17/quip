@@ -886,3 +886,79 @@ fn escape_cancels_a_running_shell_command_before_the_banner() {
     ));
     assert!(app.probe.banner.is_some());
 }
+
+/// A daemon whose llama.cpp engine splits the model across two GPUs, with
+/// the ceiling a measurement on one of them sets until a probe.
+fn two_gpu_status(measured: bool) -> CapacityStatus {
+    let mut status = status(None);
+    status.backend = EngineBackend::LlamaCpp;
+    status.work = None;
+    status.current = Some(CapacitySummary {
+        context_tokens: if measured { 765_952 } else { 184_320 },
+        memory: vec![MemoryMode::SsdPle],
+        gpus: vec![
+            "GPU 0 (GPU-e97ced9a…)".into(),
+            "GPU 1 (GPU-f3a81c52…)".into(),
+        ],
+        reason: if measured {
+            "measured on 2026-12-12 across 2 GPUs; configured 1,048,576".into()
+        } else {
+            "measured on 2026-12-09 on 1 GPU; provisional across 2 GPUs until a probe measures \
+             them; configured 1,048,576"
+                .into()
+        },
+        ..summary(0, measured)
+    });
+    status
+}
+
+/// `/probe` on two GPUs names them and the longer probe, the summary adds
+/// the GPU count, and a provisional ceiling from one GPU's measurement is
+/// called that in the summary and the banner, not the conservative
+/// default.
+#[test]
+fn the_probe_plan_and_banner_name_two_gpus_and_a_provisional_ceiling() {
+    let state = tempfile::tempdir().unwrap();
+    let mut app = attached();
+    app.probe = crate::app::probe::Probe::new(Some(state.path()));
+    let (actions, _messages) = mpsc::channel(8);
+    capacity(&mut app, two_gpu_status(false));
+    assert_eq!(
+        app.probe.banner.as_deref(),
+        Some(
+            "This host's capacity is not measured on its 2 GPUs: chats use a provisional \
+             184,320-token context measured on 1 GPU. /probe measures it (about 5 minutes, 80 \
+             seconds more if the weights are read from disk, at most 40 minutes)."
+        )
+    );
+    press(&mut app, &actions, KeyCode::Esc);
+
+    app.command("/probe", &actions);
+    let screen = drawn_screen(&mut app, 200, 40);
+    for expected in [
+        "About 5 minutes, 80 seconds more if the weights are read from disk, at most 40",
+        " On 2 GPUs: GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…), one copy split by layers.",
+        " Now: 184,320 tokens (provisional; measured 2026-12-09 on 1 GPU) · 1 instance · 2 GPUs \
+         · SSD-backed embeddings",
+    ] {
+        assert!(screen.contains(expected), "{expected:?} in\n{screen}");
+    }
+    press(&mut app, &actions, KeyCode::Esc);
+
+    capacity(&mut app, two_gpu_status(true));
+    app.command("/probe", &actions);
+    let screen = drawn_screen(&mut app, 200, 40);
+    assert!(
+        screen.contains(" Now: 765,952 tokens (measured) · 1 instance · 2 GPUs · SSD-backed"),
+        "{screen}"
+    );
+
+    // One GPU keeps today's texts.
+    let mut one = two_gpu_status(true);
+    one.current.as_mut().unwrap().gpus.truncate(1);
+    capacity(&mut app, one);
+    let screen = drawn_screen(&mut app, 200, 40);
+    assert!(!screen.contains("On 2 GPUs"), "{screen}");
+    assert!(!screen.contains("· 1 GPU"), "{screen}");
+    assert!(screen.contains("at most 20"), "{screen}");
+}
