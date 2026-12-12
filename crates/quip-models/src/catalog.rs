@@ -333,6 +333,18 @@ mod tests {
                 assert_eq!(pin.size, artifact.size(), "{path}");
                 assert_eq!(pin.sha256, artifact.sha256(), "{path}");
             }
+            // The snapshot ships no Python beyond the reviewed files, the
+            // only ones staging hashes before it lets oMLX run them.
+            let mut shipped: Vec<&str> = manifest
+                .artifacts()
+                .iter()
+                .map(|artifact| artifact.path())
+                .filter(|path| path.to_ascii_lowercase().ends_with(".py"))
+                .collect();
+            shipped.sort_unstable();
+            let mut reviewed = entry.mac_remote_code.to_vec();
+            reviewed.sort_unstable();
+            assert_eq!(shipped, reviewed, "{}", entry.id);
         }
         // Both snapshots ship the same reviewed code.
         assert_eq!(
