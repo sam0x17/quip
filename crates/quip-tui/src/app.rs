@@ -650,6 +650,10 @@ struct App {
     selection: selection::Selection,
     /// Fullscreen flashes at the top right, oldest first.
     flashes: Vec<selection::Flash>,
+    /// A fullscreen press in the prompt editor and the clicks before it.
+    composer_pointer: selection::ComposerPointer,
+    /// The selection copy the worker is writing, and the last copy's error.
+    copying: selection::Copying,
     /// The pending copy of the last reply came from Ctrl+X in fullscreen,
     /// which is confirmed with a flash.
     copy_flash: bool,
@@ -789,6 +793,8 @@ impl Default for App {
             printed: Default::default(),
             selection: selection::Selection::default(),
             flashes: Vec::new(),
+            composer_pointer: Default::default(),
+            copying: Default::default(),
             copy_flash: false,
             theme: ThemeController::default(),
             held_errors: Vec::new(),
@@ -1274,6 +1280,9 @@ impl App {
         {
             self.scroll.scroll_to_end();
             return true;
+        }
+        if let Some(redraw) = self.composer_mouse(mouse, actions) {
+            return redraw;
         }
         if let Some(redraw) = self.select_mouse(mouse, actions) {
             return redraw;

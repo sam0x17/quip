@@ -6696,7 +6696,10 @@ async fn copies_reach_the_clipboard_one_at_a_time_in_the_order_they_were_asked_f
         assert!(clipboard.lock().unwrap().is_empty());
         release.notify_one();
         for _ in 0..2 {
-            assert!(matches!(rx.recv().await, Some(Update::Copied(Ok(())))));
+            assert!(matches!(
+                rx.recv().await,
+                Some(Update::Copied(Ok(crate::terminal::Delivery::Clipboard)))
+            ));
         }
         assert_eq!(*clipboard.lock().unwrap(), ["word", "the whole line"]);
 
@@ -6712,7 +6715,10 @@ async fn copies_reach_the_clipboard_one_at_a_time_in_the_order_they_were_asked_f
             worker.copy_text(Some("last reply".into()), "Copied", "Nothing"),
             release_later
         );
-        assert!(matches!(rx.recv().await, Some(Update::Copied(Ok(())))));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Copied(Ok(crate::terminal::Delivery::Clipboard)))
+        ));
         assert!(matches!(
             rx.recv().await,
             Some(Update::Clipboard { message, copied: true }) if message == "Copied"

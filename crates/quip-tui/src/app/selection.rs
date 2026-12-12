@@ -13,7 +13,11 @@
 //! records no [`RowSource`] are copied as they are drawn.
 
 use super::App;
-use crate::{app::render::truncate, network::Action, row_source::RowSource, transcript::safe_text};
+use crate::{
+    app::render::truncate, network::Action, row_source::RowSource, terminal::Delivery,
+    transcript::safe_text,
+};
+pub(super) use composer::{ComposerArea, ComposerPointer};
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
@@ -33,6 +37,8 @@ const AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
 /// failed.
 pub(super) const FLASH_DURATION: Duration = Duration::from_millis(1000);
 pub(super) const ERROR_FLASH_DURATION: Duration = Duration::from_millis(5000);
+/// Codex's flash for a copy that failed; the clipboard's error goes to `/debug`.
+const COPY_FAILED: &str = "Copy failed · try again";
 /// iTerm2's default word characters, which the upstream fullscreen word selection joins words across.
 const JOINERS: [&str; 7] = ["/", "-", "+", "\\", "~", "_", "."];
 
@@ -106,6 +112,29 @@ pub(super) struct Selection {
     dragged: bool,
     clicks: Option<ClickHistory>,
     auto_scroll: Option<AutoScroll>,
+}
+
+/// Which selection an explicit copy came from, which a confirmed copy clears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopySource {
+    Transcript,
+    Composer,
+}
+
+/// A selection's copy that the worker has not reported yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCopy {
+    chars: usize,
+    /// An explicit copy clears its selection once the clipboard confirms it.
+    clears: Option<CopySource>,
+}
+
+/// The state of selection copies, as Codex reports them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Copying {
+    pending: Option<PendingCopy>,
+    /// Why the last copy failed, which `/debug` records.
+    pub(super) last_error: Option<String>,
 }
 
 /// A transient message at the top right of the fullscreen view, an entry of the upstream
@@ -272,6 +301,20 @@ impl Selection {
         count
     }
 
+    /// A Shift+left press at `point` with a selection: extend it from its anchor, in its unit,
+    /// and keep dragging while the button is held. Returns false without a selection.
+    pub fn shift_press(&mut self, point: DocPoint, rows: &Rows<'_>) -> bool {
+        if self.bounds().is_none() {
+            return false;
+        }
+        self.auto_scroll = None;
+        self.pressed = true;
+        self.dragged = true;
+        self.clicks = None;
+        self.extend(point, rows);
+        true
+    }
+
     /// A left drag to `point`. Returns false when no press in the transcript started one.
     pub fn drag(&mut self, point: DocPoint, rows: &Rows<'_>) -> bool {
         if !self.pressed || self.anchor.is_none() {
@@ -402,22 +445,22 @@ impl Selection {
         *self = Self::default();
     }
 
-    /// The upstream focus-out handling: a drag in progress ends and its selection goes, while a
-    /// selection already released stays. Returns whether the screen must redraw.
+    /// Codex's focus-out handling: a drag in progress ends without copying, and what it
+    /// selected stays, as a selection already released does. A press that selected nothing
+    /// is dropped. Returns whether the screen must redraw.
     pub fn focus_lost(&mut self) -> bool {
         let pressed = self.pressed;
-        let visible = pressed && self.bounds().is_some();
         self.pressed = false;
         self.dragged = false;
         self.auto_scroll = None;
         self.clicks = None;
-        if pressed {
+        if pressed && self.bounds().is_none() {
             self.anchor = None;
             self.head = None;
             self.unit = Unit::Char;
             self.initial = None;
         }
-        visible
+        false
     }
 
     /// The upstream `updateSelectionAutoScroll`: a drag on the first transcript row scrolls up and one
@@ -472,28 +515,44 @@ fn grapheme_cells(text: &str, column: usize) -> Option<(usize, usize)> {
 /// A segment is selectable when it holds a letter or digit or is a joiner, and two selectable
 /// neighbors join when either is a joiner.
 fn word_at(text: &str, column: usize) -> Option<(usize, usize)> {
-    struct Segment {
-        start: usize,
-        end: usize,
-        selectable: bool,
-        joiner: bool,
-    }
+    word_segments(text, |segment| {
+        (segment.start..segment.end).contains(&column)
+    })
+    .map(|(first, last)| (first.start, last.end))
+}
+
+/// [`word_at`] by byte offsets: the word at the grapheme starting at byte `byte` of `text`.
+pub(super) fn word_bytes(text: &str, byte: usize) -> Option<std::ops::Range<usize>> {
+    word_segments(text, |segment| segment.bytes.contains(&byte))
+        .map(|(first, last)| first.bytes.start..last.bytes.end)
+}
+
+#[derive(Clone)]
+struct Segment {
+    start: usize,
+    end: usize,
+    bytes: std::ops::Range<usize>,
+    selectable: bool,
+    joiner: bool,
+}
+
+/// The first and last segments of the word whose segment `clicked` picks.
+fn word_segments(text: &str, clicked: impl Fn(&Segment) -> bool) -> Option<(Segment, Segment)> {
     let mut segments = Vec::new();
     let mut start = 0;
-    for segment in text.split_word_bounds() {
+    for (byte, segment) in text.split_word_bound_indices() {
         let end = start + columns(segment);
         let joiner = JOINERS.contains(&segment);
         segments.push(Segment {
             start,
             end,
+            bytes: byte..byte + segment.len(),
             selectable: joiner || segment.chars().any(char::is_alphanumeric),
             joiner,
         });
         start = end;
     }
-    let clicked = segments
-        .iter()
-        .position(|segment| (segment.start..segment.end).contains(&column))?;
+    let clicked = segments.iter().position(clicked)?;
     let joins = |left: &Segment, right: &Segment| {
         left.selectable && right.selectable && (left.joiner || right.joiner)
     };
@@ -505,7 +564,7 @@ fn word_at(text: &str, column: usize) -> Option<(usize, usize)> {
     while last + 1 < segments.len() && joins(&segments[last], &segments[last + 1]) {
         last += 1;
     }
-    Some((segments[first].start, segments[last].end))
+    Some((segments[first].clone(), segments[last].clone()))
 }
 
 /// The upstream `getSelectionColumns`: the cells of `line`, document row `row`, that `bounds` covers
@@ -573,13 +632,16 @@ impl App {
         mouse: crossterm::event::MouseEvent,
         actions: &mpsc::Sender<Action>,
     ) -> Option<bool> {
-        use crossterm::event::{MouseButton, MouseEventKind};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
         if !self.fullscreen {
             return None;
         }
         let now = Instant::now();
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                // A press outside the editor ends its drag, and one in the transcript drops its
+                // selection.
+                self.composer_pointer.release();
                 if !self
                     .view
                     .area
@@ -591,13 +653,33 @@ impl App {
                     self.selection.reset();
                     return Some(visible);
                 }
+                self.editor.clear_selection();
                 let point = self.document_point(mouse.column, mouse.row)?;
                 let rows = Rows::sourced(
                     &self.view.document,
                     &self.view.sources,
                     usize::from(self.view.area.width),
                 );
+                // Shift+click extends a selection from its anchor, as Codex's does.
+                if mouse.modifiers.contains(KeyModifiers::SHIFT)
+                    && self.selection.shift_press(point, &rows)
+                {
+                    return Some(true);
+                }
                 self.selection.press(point, &rows, now);
+                Some(true)
+            }
+            MouseEventKind::Down(MouseButton::Right)
+                if self
+                    .view
+                    .area
+                    .contains(Position::new(mouse.column, mouse.row)) =>
+            {
+                // A right click copies the selection, as Codex's does; without one it does
+                // nothing.
+                let rows = self.selection_rows();
+                let text = self.selection.text(&rows)?;
+                self.copy_text(text, Some(CopySource::Transcript), actions);
                 Some(true)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -638,11 +720,9 @@ impl App {
                     self.click(mouse.column, mouse.row);
                     self.selection.clear();
                 } else if let Some(text) = self.selection.text(&rows) {
-                    // Upstream copies on release while `fullscreenCopyOnSelect` is on, its default.
-                    // The worker copies, so a slow clipboard tool never holds the screen.
-                    if actions.try_send(Action::CopyText(text)).is_err() {
-                        self.screen_flash("Copy failed", ERROR_FLASH_DURATION);
-                    }
+                    // Copy on release, as Codex and upstream do by default. The worker copies, so
+                    // a slow clipboard tool never holds the screen.
+                    self.copy_text(text, None, actions);
                 }
                 Some(true)
             }
@@ -653,6 +733,7 @@ impl App {
     /// The upstream focus-out: a drag in progress ends, and a transcript search label loses its hover
     /// underline. Returns whether the screen must redraw.
     pub(super) fn focus_lost(&mut self) -> bool {
+        self.composer_pointer.release();
         let selection = self.selection.focus_lost();
         let hover = self
             .search
@@ -670,16 +751,116 @@ impl App {
         });
     }
 
-    /// Report a copy the worker finished: upstream flashes `Copied!`, or the error, or `Copy failed`
-    /// when the error has no message.
-    pub(super) fn copied(&mut self, result: Result<(), String>) {
-        match result {
-            Ok(()) => self.screen_flash("Copied!", FLASH_DURATION),
-            Err(error) if error.trim().is_empty() => {
-                self.screen_flash("Copy failed", ERROR_FLASH_DURATION);
-            }
-            Err(error) => self.screen_flash(&error, ERROR_FLASH_DURATION),
+    /// Ask the worker to copy a selection's `text`. `explicit` names the selection a copy key
+    /// or a right click copied, which a confirmed copy clears. One copy runs at a time, as in
+    /// Codex: another while it runs only says so. Returns whether the copy was asked for.
+    pub(super) fn copy_text(
+        &mut self,
+        text: String,
+        explicit: Option<CopySource>,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
+        if self.copying.pending.is_some() {
+            self.screen_flash("Copy already in progress", FLASH_DURATION);
+            return false;
         }
+        let chars = text.chars().count();
+        if actions.try_send(Action::CopyText(text)).is_err() {
+            self.copying.last_error = Some("the worker's queue is full".into());
+            self.screen_flash(COPY_FAILED, ERROR_FLASH_DURATION);
+            return false;
+        }
+        self.copying.pending = Some(PendingCopy {
+            chars,
+            clears: explicit,
+        });
+        true
+    }
+
+    /// Report a copy the worker finished with Codex's states: copied with its size, sent to a
+    /// terminal that may not have taken it, or failed, whose error `/debug` keeps. A confirmed
+    /// explicit copy clears its selection.
+    pub(super) fn copied(&mut self, result: Result<Delivery, String>) {
+        let pending = self.copying.pending.take();
+        match result {
+            Ok(Delivery::Clipboard) => {
+                let chars = pending.as_ref().map(|pending| pending.chars);
+                let text = match chars {
+                    Some(1) => "Copied 1 char".to_owned(),
+                    Some(chars) => format!("Copied {chars} chars"),
+                    None => "Copied".to_owned(),
+                };
+                self.screen_flash(&text, FLASH_DURATION);
+                match pending.and_then(|pending| pending.clears) {
+                    Some(CopySource::Transcript) => self.selection.clear(),
+                    Some(CopySource::Composer) => self.editor.clear_selection(),
+                    None => {}
+                }
+            }
+            Ok(Delivery::Terminal) => {
+                self.screen_flash(
+                    "Copy sent to terminal · paste to verify",
+                    ERROR_FLASH_DURATION,
+                );
+            }
+            Err(error) => {
+                self.copying.last_error = Some(error);
+                self.screen_flash(COPY_FAILED, ERROR_FLASH_DURATION);
+            }
+        }
+    }
+
+    /// The keys a visible mouse selection takes, before any other handling: Cmd+C,
+    /// Ctrl+Shift+C, Ctrl+Insert, and plain Ctrl+C copy it, and Esc drops a transcript
+    /// selection. Returns whether the key was taken.
+    pub(super) fn selection_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if !self.fullscreen {
+            return false;
+        }
+        let transcript = self.selection.bounds().is_some() && !self.selection.pressed;
+        let composer = self.editor.selection().is_some();
+        if !transcript && !composer {
+            return false;
+        }
+        let modifiers = key.modifiers;
+        let plain = |expected: KeyModifiers| modifiers == expected;
+        let copy = match key.code {
+            KeyCode::Char('c') => {
+                plain(KeyModifiers::SUPER)
+                    || plain(KeyModifiers::CONTROL)
+                    || plain(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+            }
+            KeyCode::Char('C') => {
+                plain(KeyModifiers::CONTROL | KeyModifiers::SHIFT) || plain(KeyModifiers::CONTROL)
+            }
+            KeyCode::Insert => plain(KeyModifiers::CONTROL),
+            _ => false,
+        };
+        if copy {
+            let (text, source) = if transcript {
+                let rows = self.selection_rows();
+                (self.selection.text(&rows), CopySource::Transcript)
+            } else {
+                (
+                    self.editor.selected_text().map(str::to_owned),
+                    CopySource::Composer,
+                )
+            };
+            if let Some(text) = text {
+                self.copy_text(text, Some(source), actions);
+            }
+            return true;
+        }
+        if transcript && key.code == KeyCode::Esc && modifiers.is_empty() {
+            self.selection.clear();
+            return true;
+        }
+        false
     }
 
     /// When the pointer's timers next need the event loop: a flash ends or a drag held on the
@@ -766,9 +947,17 @@ impl App {
     /// right-aligned, as ` {text} ` in reverse video, cut to the width. Only the newest flashes
     /// that fit are shown.
     pub(super) fn draw_flashes(&self, buffer: &mut Buffer, area: Rect) {
-        let shown = self.flashes.len().saturating_sub(usize::from(area.height));
-        for (y, flash) in (area.y..).zip(&self.flashes[shown..]) {
-            let text = truncate(&format!(" {} ", flash.text), usize::from(area.width), "");
+        // A copy still running shows last, until the worker reports it.
+        let copying = self.copying.pending.as_ref().map(|_| "Copying…");
+        let texts: Vec<&str> = self
+            .flashes
+            .iter()
+            .map(|flash| flash.text.as_str())
+            .chain(copying)
+            .collect();
+        let shown = texts.len().saturating_sub(usize::from(area.height));
+        for (y, flash) in (area.y..).zip(&texts[shown..]) {
+            let text = truncate(&format!(" {flash} "), usize::from(area.width), "");
             let width = text.width() as u16;
             if width == 0 {
                 continue;
@@ -795,10 +984,13 @@ impl App {
     /// Upstream drops the selection and its flashes before the terminal leaves fullscreen.
     pub(super) fn reset_pointer(&mut self) {
         self.selection.reset();
+        self.composer_pointer = ComposerPointer::default();
+        self.editor.clear_selection();
         self.flashes.clear();
     }
 }
 
+mod composer;
 #[cfg(test)]
 mod copy_tests;
 #[cfg(test)]

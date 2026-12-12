@@ -21,7 +21,16 @@ use unicode_width::UnicodeWidthStr;
 #[cfg(test)]
 pub(crate) mod model;
 
-pub(crate) async fn copy_to_clipboard(text: &str) -> io::Result<()> {
+/// How a copy reached the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// A desktop clipboard tool took the text.
+    Clipboard,
+    /// The text went to the terminal as OSC 52, which may or may not set the clipboard.
+    Terminal,
+}
+
+pub(crate) async fn copy_to_clipboard(text: &str) -> io::Result<Delivery> {
     use std::{env, process::Stdio, time::Duration};
     use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
@@ -59,7 +68,7 @@ pub(crate) async fn copy_to_clipboard(text: &str) -> io::Result<()> {
             drop(stdin);
             let status = child.wait().await?;
             if status.success() {
-                Ok(())
+                Ok(Delivery::Clipboard)
             } else {
                 Err(io::Error::other(format!("{program} exited with {status}")))
             }
@@ -74,7 +83,8 @@ pub(crate) async fn copy_to_clipboard(text: &str) -> io::Result<()> {
     let mut output = io::stdout().lock();
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     write!(output, "\x1b]52;c;{encoded}\x07")?;
-    output.flush()
+    output.flush()?;
+    Ok(Delivery::Terminal)
 }
 
 pub(crate) struct TerminalGuard {

@@ -1,6 +1,11 @@
 //! Bounded plain-text editing. Byte offsets always refer to grapheme boundaries.
 
-use std::{cell::RefCell, collections::VecDeque, fmt};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    fmt,
+    ops::Range,
+};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
@@ -37,6 +42,11 @@ pub(crate) struct Editor {
     draft: Option<(String, usize)>,
     layout: RefCell<LayoutCache>,
     edits: EditHistory,
+    /// The other end of a mouse selection, whose moving end is the cursor.
+    anchor: Option<usize>,
+    /// The first byte of the view's top row, which a mouse gesture fixed so the text under the
+    /// pointer stays put. The view keeps it while the cursor stays in the window.
+    pin: Cell<Option<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +83,17 @@ pub(crate) struct EditorView {
     pub lines: Vec<String>,
     /// Zero-based display coordinates within `lines`, in terminal cells.
     pub cursor: (u16, u16),
+    /// The cells of a mouse selection, as a row of `lines` and a range of its columns.
+    pub selected: Vec<(u16, Range<u16>)>,
+}
+
+/// Where a click on the view landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hit {
+    /// The cursor position before the grapheme drawn under the pointer, or the row's end.
+    pub byte: usize,
+    /// The pointer was past the end of its row's text.
+    pub past_end: bool,
 }
 
 impl Editor {
@@ -99,28 +120,77 @@ impl Editor {
         self.text.is_empty()
     }
 
-    /// Rejects overflow without changing the text, selection, or history draft.
+    /// The mouse selection, when it covers any text.
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor?;
+        let range = anchor.min(self.cursor)..anchor.max(self.cursor);
+        (!range.is_empty()).then_some(range)
+    }
+
+    /// The selected text, if any.
+    pub fn selected_text(&self) -> Option<&str> {
+        self.selection().map(|range| &self.text[range])
+    }
+
+    /// Select from `anchor` to `cursor`, which is where the cursor goes. Both are held to
+    /// grapheme boundaries.
+    pub fn select(&mut self, anchor: usize, cursor: usize) {
+        self.cursor = next_boundary(&self.text, cursor.min(self.text.len()));
+        self.anchor = Some(next_boundary(&self.text, anchor.min(self.text.len())));
+        self.preferred_column = None;
+        self.edits.last = LastEdit::Other;
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    /// The range a typed or pasted text replaces: the selection, or the cursor.
+    fn target(&mut self) -> Range<usize> {
+        let range = self.selection().unwrap_or(self.cursor..self.cursor);
+        self.anchor = None;
+        range
+    }
+
+    /// Delete the selection, if there is one. Returns whether there was.
+    fn delete_selection(&mut self) -> bool {
+        let Some(range) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.anchor = None;
+        self.replace(range.start, range.end, "", false);
+        self.edits.last = LastEdit::Other;
+        true
+    }
+
+    /// Rejects overflow without changing the text, selection, or history draft. A selection
+    /// is replaced.
     pub fn insert(&mut self, text: &str) -> Result<(), EditError> {
-        let normalized = normalize(text, MAX_INPUT_BYTES - self.text.len())?;
+        let removed = self.selection().map_or(0, |range| range.len());
+        let normalized = normalize(text, MAX_INPUT_BYTES - (self.text.len() - removed))?;
         if normalized.is_empty() {
             return Ok(());
         }
-        self.replace(self.cursor, self.cursor, &normalized, false);
+        let target = self.target();
+        self.replace(target.start, target.end, &normalized, false);
         self.edits.last = LastEdit::Other;
         Ok(())
     }
 
     pub fn type_character(&mut self, ch: char) -> Result<(), EditError> {
         let mut encoded = [0; 4];
+        let removed = self.selection().map_or(0, |range| range.len());
         let normalized = normalize(
             ch.encode_utf8(&mut encoded),
-            MAX_INPUT_BYTES - self.text.len(),
+            MAX_INPUT_BYTES - (self.text.len() - removed),
         )?;
         if normalized.is_empty() {
             return Ok(());
         }
-        let merge = self.edits.last == LastEdit::Typing && !ch.is_whitespace();
-        self.replace(self.cursor, self.cursor, &normalized, merge);
+        let target = self.target();
+        let merge = target.is_empty() && self.edits.last == LastEdit::Typing && !ch.is_whitespace();
+        self.replace(target.start, target.end, &normalized, merge);
         self.edits.last = LastEdit::Typing;
         Ok(())
     }
@@ -135,6 +205,7 @@ impl Editor {
         consume_quote: bool,
         inside_quote: bool,
     ) -> Result<(), EditError> {
+        self.anchor = None;
         if start > self.cursor || !self.text.is_char_boundary(start) {
             return Ok(());
         }
@@ -154,6 +225,8 @@ impl Editor {
 
     pub fn set_text(&mut self, text: &str) -> Result<(), EditError> {
         let normalized = normalize(text, MAX_INPUT_BYTES)?;
+        self.anchor = None;
+        self.pin.set(None);
         self.layout.get_mut().clear();
         self.leave_history();
         self.reset_undo();
@@ -164,6 +237,8 @@ impl Editor {
     }
 
     pub fn take(&mut self) -> String {
+        self.anchor = None;
+        self.pin.set(None);
         self.layout.get_mut().clear();
         self.leave_history();
         self.reset_undo();
@@ -173,6 +248,7 @@ impl Editor {
     }
 
     pub fn left(&mut self) {
+        self.anchor = None;
         self.cursor = self.text[..self.cursor]
             .grapheme_indices(true)
             .next_back()
@@ -182,6 +258,7 @@ impl Editor {
     }
 
     pub fn right(&mut self) {
+        self.anchor = None;
         self.cursor += self.text[self.cursor..]
             .graphemes(true)
             .next()
@@ -191,6 +268,9 @@ impl Editor {
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
@@ -205,6 +285,9 @@ impl Editor {
     }
 
     pub fn delete(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let Some(grapheme) = self.text[self.cursor..].graphemes(true).next() else {
             return;
         };
@@ -215,6 +298,7 @@ impl Editor {
 
     /// Move to the beginning of the current logical line.
     pub fn home(&mut self) {
+        self.anchor = None;
         self.cursor = line_start(&self.text, self.cursor);
         self.preferred_column = None;
         self.edits.last = LastEdit::Other;
@@ -222,32 +306,44 @@ impl Editor {
 
     /// Move to the end of the current logical line.
     pub fn end(&mut self) {
+        self.anchor = None;
         self.cursor = line_end(&self.text, self.cursor);
         self.preferred_column = None;
         self.edits.last = LastEdit::Other;
     }
 
     pub fn word_left(&mut self) {
+        self.anchor = None;
         self.cursor = word_left(&self.text, self.cursor);
         self.preferred_column = None;
         self.edits.last = LastEdit::Other;
     }
 
     pub fn word_right(&mut self) {
+        self.anchor = None;
         self.cursor = word_right(&self.text, self.cursor);
         self.preferred_column = None;
         self.edits.last = LastEdit::Other;
     }
 
     pub fn kill_word_left(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         self.kill(word_left(&self.text, self.cursor), self.cursor, true);
     }
 
     pub fn kill_word_right(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         self.kill(self.cursor, word_right(&self.text, self.cursor), false);
     }
 
     pub fn kill_to_start(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let start = line_start(&self.text, self.cursor);
         let start = if start == self.cursor {
             start.saturating_sub(1)
@@ -258,6 +354,9 @@ impl Editor {
     }
 
     pub fn kill_to_end(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let end = line_end(&self.text, self.cursor);
         let end = if end == self.cursor {
             (end + 1).min(self.text.len())
@@ -268,6 +367,7 @@ impl Editor {
     }
 
     pub fn clear(&mut self) {
+        self.anchor = None;
         if self.text.is_empty() {
             return;
         }
@@ -276,6 +376,7 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
+        self.anchor = None;
         let Some(edit) = self.edits.undo.pop_back() else {
             return;
         };
@@ -290,6 +391,7 @@ impl Editor {
     }
 
     pub fn yank(&mut self) -> Result<(), EditError> {
+        self.anchor = None;
         let Some(text) = self.edits.kills.back() else {
             return Ok(());
         };
@@ -307,6 +409,7 @@ impl Editor {
     }
 
     pub fn yank_pop(&mut self) -> Result<(), EditError> {
+        self.anchor = None;
         let LastEdit::Yank { start, end } = self.edits.last else {
             return Ok(());
         };
@@ -328,6 +431,7 @@ impl Editor {
     }
 
     pub fn jump(&mut self, ch: char, forward: bool) {
+        self.anchor = None;
         let offset = if forward {
             self.text[self.cursor..]
                 .char_indices()
@@ -372,6 +476,10 @@ impl Editor {
 
     fn replace(&mut self, start: usize, end: usize, value: &str, coalesce: bool) {
         self.leave_history();
+        // An edit above the window's top row moves the text under it.
+        if self.pin.get().is_some_and(|pin| start < pin) {
+            self.pin.set(None);
+        }
         let removed = self.text[start..end].to_owned();
         if coalesce
             && let Some(last) = self.edits.undo.back_mut()
@@ -406,6 +514,7 @@ impl Editor {
 
     /// Preserve the desired cell column while traversing logical lines.
     pub fn up(&mut self) {
+        self.anchor = None;
         self.edits.last = LastEdit::Other;
         let start = line_start(&self.text, self.cursor);
         if start == 0 {
@@ -422,6 +531,7 @@ impl Editor {
     }
 
     pub fn down(&mut self) {
+        self.anchor = None;
         self.edits.last = LastEdit::Other;
         let end = line_end(&self.text, self.cursor);
         if end == self.text.len() {
@@ -439,6 +549,7 @@ impl Editor {
 
     /// Arrow keys walk rendered rows, then browse history at the editor's edge.
     pub fn navigate_up(&mut self, width: u16) {
+        self.anchor = None;
         if width == 0 {
             self.up();
         } else if !self.move_visual(-1, width) {
@@ -451,6 +562,7 @@ impl Editor {
     }
 
     pub fn navigate_down(&mut self, width: u16) {
+        self.anchor = None;
         if width == 0 {
             self.down();
         } else if !self.move_visual(1, width) {
@@ -463,6 +575,7 @@ impl Editor {
     }
 
     pub fn page(&mut self, down: bool, width: u16, rows: u16) {
+        self.anchor = None;
         if width != 0 {
             let rows = rows as isize;
             self.move_visual(if down { rows } else { -rows }, width);
@@ -540,6 +653,7 @@ impl Editor {
     }
 
     pub fn history_previous(&mut self) {
+        self.anchor = None;
         if self.history.is_empty() || self.history_index == Some(0) {
             return;
         }
@@ -553,17 +667,20 @@ impl Editor {
         self.reset_undo();
         self.text.clone_from(&self.history[index]);
         self.layout.get_mut().clear();
+        self.pin.set(None);
         self.cursor = 0;
         self.history_index = Some(index);
         self.preferred_column = None;
     }
 
     pub fn history_next(&mut self) {
+        self.anchor = None;
         let Some(index) = self.history_index else {
             return;
         };
         self.reset_undo();
         self.layout.get_mut().clear();
+        self.pin.set(None);
         if index + 1 < self.history.len() {
             self.history_index = Some(index + 1);
             self.text.clone_from(&self.history[index + 1]);
@@ -601,63 +718,49 @@ impl Editor {
             return EditorView {
                 lines: Vec::new(),
                 cursor: (0, 0),
+                selected: Vec::new(),
             };
         }
         let width = usize::from(width);
         let height = usize::from(height);
         let mut cache = self.layout.borrow_mut();
-        cache.cursor_column = cursor_column;
-        let restart = cache.width != width
-            || cache
-                .points
-                .first()
-                .is_none_or(|point| point.byte > self.cursor);
-        if restart {
-            cache.reset(width, logical_window_start(&self.text, self.cursor, height));
-        } else if cache
-            .points
-            .last()
-            .is_some_and(|point| self.cursor.saturating_sub(point.byte) > CHECKPOINT_STRIDE * 4)
-        {
-            let local_start = logical_window_start(&self.text, self.cursor, height);
-            if local_start > cache.points.last().expect("initialized cache").byte {
-                cache.reset(width, local_start);
-            }
-        }
-        let mut cursor =
-            cache
-                .locate(&self.text, self.cursor)
-                .place(&self.text, width, cursor_column);
-        // Moving upward can expose lines before a previously local cache origin.
-        if cursor.0 < height - 1 && cache.points[0].byte > 0 {
-            let local_start = logical_window_start(&self.text, self.cursor, height);
-            if local_start < cache.points[0].byte {
-                cache.reset(width, local_start);
-                cursor =
-                    cache
-                        .locate(&self.text, self.cursor)
-                        .place(&self.text, width, cursor_column);
-            }
-        }
-        let start = cursor.0.saturating_sub(height - 1);
+        let (cursor, start) = self.window(&mut cache, width, height, cursor_column);
         let stop = start + height;
+        let selection = self.selection();
         // Start before the requested row, so a checkpoint in its middle cannot
         // omit the row's leading cells.
         let checkpoint = cache.points.partition_point(|point| point.row < start);
         let mut position = cache.points[checkpoint.saturating_sub(1)];
         let mut lines = Vec::<String>::new();
+        let mut columns = Vec::<u16>::new();
+        let mut selected = Vec::<(u16, Range<u16>)>::new();
         while position.byte < self.text.len() {
             if position.cursor(width).0 >= stop {
                 break;
             }
+            let chosen = selection
+                .as_ref()
+                .is_some_and(|range| range.contains(&position.byte));
             let grapheme = cache.grapheme(&self.text, position.byte);
             position.advance(grapheme, width, |row, fragment| {
                 if (start..stop).contains(&row) {
                     let index = row - start;
                     while lines.len() <= index {
                         lines.push(String::new());
+                        columns.push(0);
                     }
                     lines[index].push_str(fragment);
+                    let from = columns[index];
+                    columns[index] += fragment.width() as u16;
+                    if chosen && columns[index] > from {
+                        let row = index as u16;
+                        match selected.last_mut() {
+                            Some((last, cells)) if *last == row && cells.end == from => {
+                                cells.end = columns[index];
+                            }
+                            _ => selected.push((row, from..columns[index])),
+                        }
+                    }
                 }
             });
         }
@@ -668,7 +771,158 @@ impl Editor {
         EditorView {
             lines,
             cursor: (cursor.1 as u16, (cursor.0 - start) as u16),
+            selected,
         }
+    }
+
+    /// Lay out the rows around the cursor and return where the cursor is drawn and the first
+    /// row of the window. The window ends at the cursor's row, unless a mouse gesture pinned
+    /// its top row and the cursor is still inside it.
+    fn window(
+        &self,
+        cache: &mut LayoutCache,
+        width: usize,
+        height: usize,
+        cursor_column: bool,
+    ) -> ((usize, usize), usize) {
+        cache.cursor_column = cursor_column;
+        let pin = self.pin.get().filter(|&pin| {
+            pin <= self.cursor && pin <= self.text.len() && self.text.is_char_boundary(pin)
+        });
+        let low = pin.unwrap_or(self.cursor);
+        let restart =
+            cache.width != width || cache.points.first().is_none_or(|point| point.byte > low);
+        if restart {
+            cache.reset(width, logical_window_start(&self.text, low, height));
+        } else if cache
+            .points
+            .last()
+            .is_some_and(|point| self.cursor.saturating_sub(point.byte) > CHECKPOINT_STRIDE * 4)
+        {
+            let local_start = logical_window_start(&self.text, low, height);
+            if local_start > cache.points.last().expect("initialized cache").byte {
+                cache.reset(width, local_start);
+            }
+        }
+        let mut cursor =
+            cache
+                .locate(&self.text, self.cursor)
+                .place(&self.text, width, cursor_column);
+        // Moving upward can expose lines before a previously local cache origin.
+        if cursor.0 < height - 1 && cache.points[0].byte > 0 {
+            let local_start = logical_window_start(&self.text, low, height);
+            if local_start < cache.points[0].byte {
+                cache.reset(width, local_start);
+                cursor =
+                    cache
+                        .locate(&self.text, self.cursor)
+                        .place(&self.text, width, cursor_column);
+            }
+        }
+        let start = cursor.0.saturating_sub(height - 1);
+        let pinned = pin
+            .filter(|&pin| pin >= cache.points[0].byte)
+            .map(|pin| cache.locate(&self.text, pin).cursor(width).0)
+            .filter(|&row| row <= cursor.0 && cursor.0 < row + height);
+        if pinned.is_none() {
+            self.pin.set(None);
+        }
+        (cursor, pinned.unwrap_or(start))
+    }
+
+    /// The first byte drawn on `row`, or the end of the text below the last row.
+    fn row_start(&self, cache: &mut LayoutCache, width: usize, row: usize) -> usize {
+        let checkpoint = cache.points.partition_point(|point| point.row < row);
+        let mut position = cache.points[checkpoint.saturating_sub(1)];
+        while position.byte < self.text.len() && position.cursor(width).0 < row {
+            let grapheme = cache.grapheme(&self.text, position.byte);
+            position.advance(grapheme, width, |_, _| {});
+        }
+        position.byte
+    }
+
+    /// Move the cursor to cell (`row`, `column`) of the view [`Editor::display`] (or
+    /// [`Editor::display_with_cursor_column`] when `cursor_column` is set) draws `width` by
+    /// `height`. The cursor goes before the grapheme drawn there, a wide one from either of
+    /// its cells, or to the end of the row past its text. A `row` above or below the window
+    /// takes the row next to it and scrolls the window by one row. The window keeps its rows
+    /// otherwise, so the text under the pointer stays put. With `extend`, a selection runs
+    /// from the cursor's old place, or the anchor it already has, to the new one.
+    pub fn click(
+        &mut self,
+        (width, height, cursor_column): (u16, u16, bool),
+        row: i32,
+        column: u16,
+        extend: bool,
+    ) -> Hit {
+        if width == 0 || height == 0 {
+            return Hit {
+                byte: self.cursor,
+                past_end: true,
+            };
+        }
+        let (width, height) = (usize::from(width), usize::from(height));
+        let column = usize::from(column);
+        let anchor = if extend {
+            Some(self.anchor.unwrap_or(self.cursor))
+        } else {
+            None
+        };
+        let cache = self.layout.get_mut();
+        let mut cache = std::mem::take(cache);
+        let (_, start) = self.window(&mut cache, width, height, cursor_column);
+        let target = if row < 0 {
+            start.saturating_sub(1)
+        } else if row as usize >= height {
+            start + height
+        } else {
+            start + row as usize
+        };
+        // As the arrow keys pick a column: the last position on the row at or before it.
+        let checkpoint = cache.points.partition_point(|point| point.row < target);
+        let mut position = cache.points[checkpoint.saturating_sub(1)];
+        let mut hit = None;
+        // The column after the row's last grapheme.
+        let mut row_end = 0;
+        loop {
+            let (line, at) = position.place(&self.text, width, cursor_column);
+            if line > target {
+                break;
+            }
+            let grapheme = (position.byte < self.text.len())
+                .then(|| cache.grapheme(&self.text, position.byte));
+            if line == target {
+                if at <= column || hit.is_none() {
+                    hit = Some(position.byte);
+                }
+                if let Some(grapheme) = grapheme.filter(|grapheme| *grapheme != "\n") {
+                    row_end = row_end.max(at + cell_width(grapheme, at));
+                }
+            }
+            let Some(grapheme) = grapheme else {
+                break;
+            };
+            position.advance(grapheme, width, |_, _| {});
+        }
+        // Below the last row: the end of the text.
+        let byte = hit.unwrap_or(self.text.len());
+        let past_end = hit.is_none() || column >= row_end;
+        // A row outside the window scrolls it by one.
+        let top = if target < start {
+            target
+        } else if target >= start + height {
+            target + 1 - height
+        } else {
+            start
+        };
+        let pin = self.row_start(&mut cache, width, top);
+        *self.layout.get_mut() = cache;
+        self.pin.set(Some(pin.min(byte)));
+        self.cursor = byte;
+        self.anchor = anchor;
+        self.preferred_column = None;
+        self.edits.last = LastEdit::Other;
+        Hit { byte, past_end }
     }
 
     fn leave_history(&mut self) {
@@ -1502,5 +1756,133 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Where a click at (`row`, `column`) of a `width` by `height` view lands.
+    fn click(editor: &mut Editor, size: (u16, u16), row: i32, column: u16) -> Hit {
+        editor.click((size.0, size.1, false), row, column, false)
+    }
+
+    #[test]
+    fn a_click_moves_the_cursor_to_the_grapheme_drawn_there() {
+        let mut editor = Editor::new();
+        // Rows of 6: a soft wrap, then a line with a wide character, an emoji family, a
+        // combining mark and a tab, and an empty line.
+        editor
+            .set_text("hello world\na界👨\u{200d}👩\u{200d}👧e\u{301}\tz\n\nend")
+            .unwrap();
+        let size = (6, 6);
+        assert_eq!(
+            editor.display(size.0, size.1).lines,
+            [
+                "hello ",
+                "world",
+                "a界👨\u{200d}👩\u{200d}👧e\u{301}",
+                "    z",
+                "",
+                "end"
+            ]
+        );
+        let text = editor.text().to_owned();
+        let at = |needle: &str| text.find(needle).unwrap();
+        // A plain cell, and the first cell of a wrapped row.
+        assert_eq!(click(&mut editor, size, 0, 1).byte, 1);
+        assert_eq!(click(&mut editor, size, 1, 0).byte, at("world"));
+        // Past the end of a row: its end, still on that row.
+        let hit = click(&mut editor, size, 1, 5);
+        assert_eq!((hit.byte, hit.past_end), (at("\na"), true));
+        assert!(!click(&mut editor, size, 1, 4).past_end);
+        // Both cells of a wide character and of an emoji cluster take their leading edge.
+        assert_eq!(click(&mut editor, size, 2, 1).byte, at("界"));
+        assert_eq!(click(&mut editor, size, 2, 2).byte, at("界"));
+        assert_eq!(click(&mut editor, size, 2, 4).byte, at("👨"));
+        // A combining mark stays with its base.
+        assert_eq!(click(&mut editor, size, 2, 5).byte, at("e\u{301}"));
+        // A tab's cells, which wrapped to the next row, are before the tab.
+        assert_eq!(click(&mut editor, size, 3, 2).byte, at("\tz"));
+        assert_eq!(click(&mut editor, size, 3, 4).byte, at("z"));
+        // An empty line, and a row below the last one.
+        let hit = click(&mut editor, size, 4, 3);
+        assert_eq!((hit.byte, hit.past_end), (at("\n\nend") + 1, true));
+        let hit = click(&mut editor, size, 5, 1);
+        assert_eq!((hit.byte, hit.past_end), (at("end") + 1, false));
+        // The cursor is drawn where the click was.
+        editor.set_text("ab界c").unwrap();
+        click(&mut editor, (8, 2), 0, 3);
+        assert_eq!(editor.display(8, 2).cursor, (2, 0));
+        // An empty editor puts the cursor at its start, wherever the click is.
+        editor.set_text("").unwrap();
+        assert_eq!(click(&mut editor, size, 2, 4).byte, 0);
+    }
+
+    #[test]
+    fn a_click_keeps_a_scrolled_window_still_and_a_drag_past_it_scrolls_by_one_row() {
+        let mut editor = Editor::new();
+        let lines: Vec<String> = (0..10).map(|n| format!("line {n}")).collect();
+        editor.set_text(&lines.join("\n")).unwrap();
+        let size = (10, 3);
+        // The window ends at the cursor, on the last line.
+        assert_eq!(
+            editor.display(size.0, size.1).lines,
+            ["line 7", "line 8", "line 9"]
+        );
+        // A click on its top row moves the cursor there, and the rows stay put.
+        click(&mut editor, size, 0, 2);
+        assert_eq!(&editor.text()[editor.cursor()..][..4], "ne 7");
+        let view = editor.display(size.0, size.1);
+        assert_eq!(view.lines, ["line 7", "line 8", "line 9"]);
+        assert_eq!(view.cursor, (2, 0));
+        // The arrow keys keep the window while the cursor stays in it.
+        editor.navigate_down(size.0);
+        assert_eq!(editor.display(size.0, size.1).lines[0], "line 7");
+        // A drag above the window moves one row up and scrolls, selecting from the cursor.
+        editor.click((size.0, size.1, false), -1, 0, true);
+        let view = editor.display(size.0, size.1);
+        assert_eq!(view.lines, ["line 6", "line 7", "line 8"]);
+        assert_eq!(view.cursor, (0, 0));
+        assert_eq!(editor.selected_text(), Some("line 6\nline 7\nli"));
+        // And one below scrolls down, keeping the anchor.
+        editor.click((size.0, size.1, false), 3, 9, true);
+        assert_eq!(
+            editor.display(size.0, size.1).lines,
+            ["line 7", "line 8", "line 9"]
+        );
+        assert_eq!(editor.selected_text(), Some("ne 8\nline 9"));
+    }
+
+    #[test]
+    fn a_selection_is_replaced_by_typing_and_deleted_by_editing_keys() {
+        let mut editor = Editor::new();
+        editor.set_text("one two three").unwrap();
+        editor.select(4, 7);
+        assert_eq!(editor.selected_text(), Some("two"));
+        // The selection's cells are drawn, row by row.
+        assert_eq!(editor.display(20, 2).selected, [(0, 4..7)]);
+        assert_eq!(editor.display(6, 3).selected, [(0, 4..6), (1, 0..1)]);
+        editor.type_character('X').unwrap();
+        assert_eq!(editor.text(), "one X three");
+        editor.undo();
+        assert_eq!(editor.text(), "one two three");
+        editor.select(8, 3);
+        editor.insert("+").unwrap();
+        assert_eq!(editor.text(), "one+three");
+        editor.select(0, 4);
+        editor.backspace();
+        assert_eq!(editor.text(), "three");
+        editor.select(5, 2);
+        editor.delete();
+        assert_eq!(editor.text(), "th");
+        editor.set_text("alpha beta").unwrap();
+        editor.select(0, 5);
+        editor.kill_word_right();
+        assert_eq!(editor.text(), " beta");
+        // Moving the cursor drops the selection; an empty one selects nothing.
+        editor.select(1, 3);
+        editor.left();
+        assert_eq!(editor.selection(), None);
+        editor.select(2, 2);
+        assert_eq!(editor.selected_text(), None);
+        editor.backspace();
+        assert_eq!(editor.text(), " eta");
     }
 }
