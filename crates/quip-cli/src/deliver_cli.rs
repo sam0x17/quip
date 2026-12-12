@@ -49,9 +49,13 @@ Prints one JSON line on stdout:
   {\"ok\":false,\"error\":{\"code\":\"session_not_found\",\"retryable\":false,
    \"message\":\"...\"}}
 disposition is started_turn, queued or held; a held message names its
-reason, such as {\"kind\":\"engine_stopped\"}. text and reason are for the
-local host and may name local details; do not relay them. Decide whether to
-send again by the error's code or retryable, not by the exit status alone.
+reason, such as {\"kind\":\"engine_stopped\"}. A started_turn message with no
+run_id stays pending until its turn can start: once the limit on running
+turns or a busy directory allows, or, in a chat whose directory is gone or
+whose environment snapshot cannot be used, once the user fixes that. text
+and reason are for the local host and may name local details; do not relay
+them. Decide whether to send again by the error's code or retryable, not by
+the exit status alone.
 
 While no daemon answers, quip deliver waits as long as the user service says
 it is updating (up to 150 seconds), restarting (150) or starting (90) the

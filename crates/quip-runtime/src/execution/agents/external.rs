@@ -41,7 +41,8 @@ impl Supervisor {
                 // Where the mail stands after that pass: staged in the turn
                 // it started, or still pending when the daemon had no room
                 // for that turn yet, such as while the chat's working
-                // directory is busy.
+                // directory is busy, or when the chat cannot run until the
+                // user fixes its directory or snapshot.
                 let view = self.mail_views().view();
                 if let Ok(Some(state)) = self
                     .journal

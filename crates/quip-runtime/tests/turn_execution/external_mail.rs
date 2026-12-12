@@ -425,3 +425,64 @@ async fn ephemeral_and_unknown_chats_refuse_external_mail() {
     }
     daemon.stop().await;
 }
+
+/// Mail to an idle root chat that cannot run, here because its directory is
+/// gone, is `started_turn` but starts no turn: it stays `pending`, with no
+/// run, through resends, until the user fixes the chat. The turn the fix
+/// lets it start reads it.
+#[tokio::test]
+async fn mail_to_a_chat_that_cannot_run_stays_pending_until_the_user_fixes_it() {
+    use super::environment::{change_binding, chat_in, current};
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let chat = chat_in(&fixture, &mut client, &gone).await;
+    fs::remove_dir(&gone).unwrap();
+    let letter = letter(chat.id, BODY, false);
+
+    let receipt = accepted(deliver(&mut client, &letter).await);
+    assert_eq!(receipt.disposition, ExternalDisposition::StartedTurn);
+    assert_eq!(receipt.run_id, None);
+    assert_eq!(receipt.state, Some(MailState::Pending));
+    no_request(&listener).await;
+    let again = accepted(deliver(&mut client, &letter).await);
+    assert_duplicate(&again, &receipt);
+    assert_eq!(again.run_id, None);
+    assert_eq!(again.state, Some(MailState::Pending));
+
+    // A directory override lets the scheduler start the turn it skipped.
+    let expected_revision = current(&mut client, &chat).await.metadata_revision;
+    change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: chat.id,
+            expected_revision,
+            cwd: Some(fixture.cwd.to_str().unwrap().into()),
+            descendants: false,
+        },
+    )
+    .await
+    .unwrap();
+    let (mut stream, body) = request(&listener).await;
+    assert_external(&model_mail(&body, BODY), &letter);
+    let ServerResult::ActiveRun(Some(run)) = ask(
+        &mut client,
+        ClientAction::GetActiveRun {
+            session_id: chat.id,
+        },
+    )
+    .await
+    else {
+        panic!("the mail starts the chat's turn");
+    };
+    say(&mut stream, "I will review it.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let read = accepted(deliver(&mut client, &letter).await);
+    assert_eq!(read.state, Some(MailState::Read));
+    daemon.stop().await;
+}

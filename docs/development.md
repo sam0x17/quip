@@ -6278,9 +6278,14 @@ failure. A receipt:
 `disposition` says what the delivery did. `started_turn`: the message starts
 a turn by itself, at once or as soon as the chat's limit on running turns or
 its busy working directory allows; `run_id` names the turn when it started at
-once. `queued`: the running turn reads it before its next model request
-(`run_id` names that turn), a rate limit holds the turn it starts until
-`deferred_until`, or it starts no turn and the chat reads it at its next one.
+once. A root chat that cannot run, because its working directory is gone or
+its environment snapshot cannot be used, starts that turn only after the user
+fixes it (see [Environment recovery](#environment-recovery)); until then the
+message stays `pending` with no `run_id`, and nothing in the receipt tells
+this from a short wait. `queued`: the running turn reads it before its next
+model request (`run_id` names that turn), a rate limit holds the turn it
+starts until `deferred_until`, or it starts no turn and the chat reads it at
+its next one.
 A chat imported from Claude Code, Codex, a Quip export or the legacy format
 starts no turn for mail until the user starts one in it, so mail to it is
 `queued`. `held`: it waits, and `reason` says why, as the inbox does:
