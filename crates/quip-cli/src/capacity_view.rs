@@ -631,12 +631,22 @@ pub(crate) fn status_line(
         _ => "no probe running",
     };
     if let Some(current) = live.and_then(|status| status.current.as_ref()) {
-        let when = match current.measured_at {
-            Some(at) => format!("measured {}", utc_date(at)),
-            None if current.automatic => "conservative default; not measured".into(),
-            None => current.reason.clone(),
+        // The daemon's summary has no floor; the files resolve the same one.
+        let floor = view
+            .and_then(|view| view.capacity.floor)
+            .filter(|floor| floor.tokens == current.context_tokens);
+        let when = match (current.measured_at, floor) {
+            (Some(at), _) => format!("measured {}", utc_date(at)),
+            (None, Some(floor)) if current.automatic => format!(
+                "provisional; measured {} on {}",
+                utc_date(floor.measured_at_ms),
+                gpus(floor.gpus)
+            ),
+            (None, _) if current.automatic => "conservative default; not measured".into(),
+            (None, _) => current.reason.clone(),
         };
         let count = current.instances;
+        let split = split_marker(current.gpus.len());
         let memory = current
             .memory_mode()
             .or_else(|| view.and_then(CapacityView::memory))
@@ -644,21 +654,32 @@ pub(crate) fn status_line(
             .unwrap_or_default();
         let health = live.map(health_markers).unwrap_or_default();
         return Some(format!(
-            "Capacity: {} tokens ({when}) · {count} instance{}{memory}{health} · {probe}",
+            "Capacity: {} tokens ({when}) · {count} instance{}{split}{memory}{health} · {probe}",
             grouped(current.context_tokens),
             if count == 1 { "" } else { "s" }
         ));
     }
     let view = view?;
+    let split = split_marker(view.target.gpus.known().map_or(0, |set| set.used.len()));
     let memory = view
         .memory()
         .map(|memory| format!(" · memory: {}", memory.label()))
         .unwrap_or_default();
     Some(format!(
-        "Capacity: {} · {}{memory} · {probe}",
+        "Capacity: {} · {}{split}{memory} · {probe}",
         view.ceiling(),
         view.instances()
     ))
+}
+
+/// ` · 2 GPUs` after the instance count when the model is split across
+/// several GPUs; nothing for one.
+fn split_marker(gpus: usize) -> String {
+    if gpus > 1 {
+        format!(" · {gpus} GPUs")
+    } else {
+        String::new()
+    }
 }
 
 /// What the daemon's capacity health adds to the status line: a cap
@@ -879,6 +900,7 @@ pub(crate) mod tests {
                 measured_at: Some(MEASURED_AT),
                 reason: "measured on 2026-12-09".into(),
                 memory: Vec::new(),
+                gpus: Vec::new(),
             }),
             run: None,
             work: None,
@@ -1022,6 +1044,68 @@ pub(crate) mod tests {
         assert_eq!(
             fallback.ceiling(),
             "32,768 tokens (conservative default; not measured)"
+        );
+    }
+
+    /// A split launch names its GPU count after the instances, from the
+    /// daemon or the files; a measurement on fewer of the GPUs reads as
+    /// provisional, not as the conservative default.
+    #[test]
+    fn status_names_the_gpus_a_split_runs_on() {
+        use quip_types::{CapacitySummary, EngineBackend};
+        let split = CapacityStatus {
+            backend: EngineBackend::LlamaCpp,
+            current: Some(CapacitySummary {
+                context_tokens: 765_952,
+                instances: 1,
+                automatic: true,
+                // 2026-12-12
+                measured_at: Some(MEASURED_AT + 3 * 86_400_000),
+                reason: "measured on 2026-12-12 across 2 GPUs; configured 1,048,576".into(),
+                memory: Vec::new(),
+                gpus: vec![
+                    "GPU 0 (GPU-e97ced9a…)".into(),
+                    "GPU 1 (GPU-f3a81c52…)".into(),
+                ],
+            }),
+            run: None,
+            work: None,
+            health: None,
+            auto_probe: Default::default(),
+        };
+        assert_eq!(
+            status_line(Some(&split), None).unwrap(),
+            "Capacity: 765,952 tokens (measured 2026-12-12) · 1 instance · 2 GPUs · no probe \
+             running"
+        );
+        // One GPU named, of several listed, is no split.
+        let mut one = split.clone();
+        one.current.as_mut().unwrap().gpus.truncate(1);
+        assert_eq!(
+            status_line(Some(&one), None).unwrap(),
+            "Capacity: 765,952 tokens (measured 2026-12-12) · 1 instance · no probe running"
+        );
+
+        let floored = view(split_target(), ReceiptLookup::Missing, subset_floor());
+        assert_eq!(
+            status_line(None, Some(&floored)).unwrap(),
+            "Capacity: 184,320 tokens (measured on 2026-12-09 on 1 GPU; provisional across 2 \
+             GPUs until a probe measures them) · 1 instance · 2 GPUs · memory: SSD-backed \
+             embeddings · no probe running"
+        );
+        let mut live = split.clone();
+        let current = live.current.as_mut().unwrap();
+        (current.context_tokens, current.measured_at) = (184_320, None);
+        assert_eq!(
+            status_line(Some(&live), Some(&floored)).unwrap(),
+            "Capacity: 184,320 tokens (provisional; measured 2026-12-09 on 1 GPU) · 1 instance \
+             · 2 GPUs · memory: SSD-backed embeddings · no probe running"
+        );
+        let fallback = view(split_target(), ReceiptLookup::Missing, Parts::default());
+        assert_eq!(
+            status_line(None, Some(&fallback)).unwrap(),
+            "Capacity: 32,768 tokens (conservative default; not measured) · 1 instance · 2 GPUs \
+             · memory: SSD-backed embeddings · no probe running"
         );
     }
 

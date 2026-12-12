@@ -43,8 +43,9 @@ enum ChangeEnd {
         EngineControl,
         std::result::Result<EngineStatus, ProtocolError>,
     ),
-    /// A capacity probe.
-    Probe(ProbeEnd),
+    /// A capacity probe, boxed because its run carries two capacity
+    /// summaries.
+    Probe(Box<ProbeEnd>),
     /// Production started again after a probe left it stopped for a daemon
     /// stop that did not happen.
     Relaunch(std::result::Result<EngineStatus, ProtocolError>),
@@ -615,7 +616,7 @@ async fn serve_inner(
                                     probe = Some(handle);
                                     engine_change = Some(Box::pin(async move {
                                         let (controller, end) = transition.await;
-                                        (controller, ChangeEnd::Probe(end))
+                                        (controller, ChangeEnd::Probe(Box::new(end)))
                                     }));
                                 }
                                 Err(refused) => {
@@ -680,7 +681,7 @@ async fn serve_inner(
                             probe = Some(handle);
                             engine_change = Some(Box::pin(async move {
                                 let (controller, end) = transition.await;
-                                (controller, ChangeEnd::Probe(end))
+                                (controller, ChangeEnd::Probe(Box::new(end)))
                             }));
                         }
                         Err(refused) => {

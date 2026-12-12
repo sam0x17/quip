@@ -235,6 +235,12 @@ pub struct CapacitySummary {
     /// the daemon does not own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<MemoryMode>,
+    /// The GPUs managed llama.cpp runs the model on, by label in CUDA
+    /// order, such as `GPU 0 (GPU-e97ced9a…)`. Empty on a host whose
+    /// driver lists at most one GPU, for other engines, and from a daemon
+    /// that predates the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<String>,
 }
 
 impl CapacitySummary {

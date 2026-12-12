@@ -824,6 +824,10 @@ pub struct ContextCapacity {
     /// The provisional ceiling a measurement on fewer of the launch's GPUs
     /// set, when no receipt matches and the context is automatic.
     pub floor: Option<SubsetFloor>,
+    /// Labels of the GPUs the launch uses, in CUDA order, such as
+    /// `GPU 0 (GPU-e97ced9a…)`; filled only on a host whose driver lists
+    /// more than one GPU, so a one-GPU host's status is unchanged.
+    pub gpu_labels: Vec<String>,
 }
 
 impl ContextCapacity {
@@ -910,6 +914,7 @@ impl ContextCapacity {
             measurement_bounds_pin: limits.measurement_bounds_pin,
             gpus: limits.gpus,
             floor,
+            gpu_labels: Vec::new(),
         }
     }
 
@@ -918,6 +923,7 @@ impl ContextCapacity {
         Self {
             measured: None,
             ignored: Some(IgnoredReceipt::Invalid),
+            gpu_labels: self.gpu_labels,
             ..Self::build(
                 Limits {
                     configured: self.configured,

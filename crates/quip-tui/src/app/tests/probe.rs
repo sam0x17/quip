@@ -19,6 +19,7 @@ fn summary(tokens: u64, measured: bool) -> CapacitySummary {
             "conservative automatic limit; not measured on this host".into()
         },
         memory: vec![MemoryMode::Resident],
+        gpus: Vec::new(),
     }
 }
 

@@ -221,6 +221,7 @@ fn summary(tokens: u64, reason: &str) -> CapacitySummary {
         measured_at: None,
         reason: reason.into(),
         memory: Vec::new(),
+        gpus: Vec::new(),
     }
 }
 

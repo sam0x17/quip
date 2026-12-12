@@ -743,6 +743,11 @@ pub struct AppliedCapacity {
     pub automatic: bool,
     /// The effective ceiling's reason, as [`ContextCapacity::reason`] says.
     pub reason: String,
+    /// The GPUs the generation launched on, by UUID in CUDA order, on a
+    /// host whose driver lists more than one GPU; empty otherwise, and then
+    /// left out, so a one-GPU host's record is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<String>,
 }
 
 impl AppliedCapacity {
@@ -780,6 +785,7 @@ impl AppliedCapacity {
             instances,
             automatic: capacity.automatic,
             reason: capacity.reason(),
+            gpus: Vec::new(),
         }
     }
 
@@ -796,6 +802,11 @@ impl AppliedCapacity {
                     hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
                 })
             })
+            || self.gpus.len() > 16
+            || !self
+                .gpus
+                .iter()
+                .all(|uuid| super::host::gpu::valid_uuid(uuid))
         {
             return Err("applied capacity record is malformed");
         }
@@ -1592,6 +1603,38 @@ mod tests {
         malformed.receipt_digest = None;
         malformed.instances = 0;
         assert!(write_applied(&state, &malformed).is_err());
+    }
+
+    /// A generation on a host that lists several GPUs names the ones it
+    /// launched on; a one-GPU host's record has no `gpus` at all, and a
+    /// record from before them reads as none.
+    #[test]
+    fn applied_capacity_names_the_gpus_of_a_host_that_lists_several() {
+        use super::super::host::gpu::tests::{FIRST, SECOND};
+        let (_root, state) = super::super::tests::state();
+        let single = applied();
+        let value = serde_json::to_value(&single).unwrap();
+        assert!(value.get("gpus").is_none(), "{value}");
+        let split = AppliedCapacity {
+            gpus: vec![FIRST.into(), SECOND.into()],
+            ..single.clone()
+        };
+        write_applied(&state, &split).unwrap();
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(state.join("capacity/applied.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["gpus"], serde_json::json!([FIRST, SECOND]));
+        assert_eq!(read_applied(&state).unwrap(), Some(split.clone()));
+        write_applied(&state, &single).unwrap();
+        assert_eq!(read_applied(&state).unwrap(), Some(single));
+
+        for gpus in [vec!["not a uuid".to_owned()], vec![FIRST.to_owned(); 17]] {
+            let malformed = AppliedCapacity {
+                gpus,
+                ..split.clone()
+            };
+            assert!(write_applied(&state, &malformed).is_err());
+        }
     }
 
     #[test]

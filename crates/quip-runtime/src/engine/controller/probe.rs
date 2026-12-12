@@ -233,6 +233,7 @@ pub(crate) fn summary(capacity: &ContextCapacity, memory: MemoryMode) -> Capacit
         measured_at: capacity.measured.map(|measured| measured.at_ms),
         reason: capacity.reason(),
         memory: vec![memory; capacity.instances.max(1) as usize],
+        gpus: capacity.gpu_labels.clone(),
     }
 }
 

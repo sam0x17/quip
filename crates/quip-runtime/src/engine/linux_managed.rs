@@ -15,7 +15,7 @@ use crate::{
         health::HealthMonitor,
         host::{
             DetectedGpus, Eligibility, EligibilityOptions, GpuChoice, GpuFacts, GpuInventory,
-            GpuSetFacts, HostFacts, NvidiaSmi, ReadHostFacts,
+            GpuSetFacts, HostFacts, NvidiaSmi, ReadHostFacts, choice::lowercase_uuid,
         },
         plan::OverheadEstimate,
         validations,
@@ -381,14 +381,27 @@ impl ManagedLlamaPlan {
         if launch {
             validations::apply(state, &target, &host_facts, &earlier);
         }
-        let capacity = target.resolve_with_floor(earlier.lookup.clone(), earlier.floor);
-        let applied = AppliedCapacity::new(
+        let mut capacity = target.resolve_with_floor(earlier.lookup.clone(), earlier.floor);
+        let mut applied = AppliedCapacity::new(
             &target.profile,
             &earlier.lookup,
             &capacity,
             1,
             crate::now_ms(),
         );
+        // A host that lists several GPUs names the ones the launch uses.
+        if let Some(reading) = gpus
+            .reading
+            .as_ref()
+            .filter(|reading| reading.selection.listed > 1)
+        {
+            let launched = reading.selection.launched();
+            capacity.gpu_labels = launched.iter().map(|gpu| gpu.label()).collect();
+            applied.gpus = launched
+                .iter()
+                .map(|gpu| lowercase_uuid(&gpu.device.uuid))
+                .collect();
+        }
         (capacity, Some(applied))
     }
 
@@ -1184,7 +1197,8 @@ mod tests {
     /// context: while both are checked the measurement is a provisional
     /// floor across them, which writes no receipt, and with the new GPU
     /// unchecked it carries over. Unchecking a GPU and checking it again
-    /// then restores each measurement without a probe.
+    /// then restores each measurement without a probe. Only the host that
+    /// lists two GPUs names them in the applied record and the summary.
     #[test]
     fn a_launch_restores_carries_over_or_floors_earlier_measurements() {
         use crate::capacity::{
@@ -1278,12 +1292,21 @@ mod tests {
         let (plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
         let state = plan.state_dir.clone();
         let validations = state.join("capacity/llama.cpp-qwen4-abliterated.validations.json");
+        let labels = ["GPU 0 (GPU-00000001…)", "GPU 1 (GPU-00000002…)"];
 
-        // One GPU, measured: nothing else is written.
+        // One GPU, measured: nothing names it, and nothing else is written.
         let plan = on(plan, &[FIRST]);
         let single = measure_on(&plan, 184_320);
-        let (capacity, _) = launch(&plan);
+        let (capacity, applied) = launch(&plan);
         assert_eq!(capacity.limit, 184_320);
+        assert!(capacity.gpu_labels.is_empty());
+        assert!(applied.gpus.is_empty());
+        assert!(
+            serde_json::to_value(&applied)
+                .unwrap()
+                .get("gpus")
+                .is_none()
+        );
         assert!(!validations.exists());
 
         // The second card, both checked: a floor, and the receipt stays.
@@ -1307,6 +1330,8 @@ mod tests {
             (applied.reason.clone(), applied.receipt_digest),
             (capacity.reason(), None)
         );
+        assert_eq!(capacity.gpu_labels, labels);
+        assert_eq!(applied.gpus, [FIRST, SECOND]);
         assert_eq!(
             read_receipt(&state, &single.profile),
             ReceiptLookup::Matched(single.clone())
@@ -1329,6 +1354,10 @@ mod tests {
         assert_eq!(capacity.limit, 184_320);
         assert_eq!(capacity.cause(), "measured on 2026-12-09");
         assert!(applied.receipt_digest.is_some());
+        assert_eq!(
+            (capacity.gpu_labels, applied.gpus),
+            (vec![labels[0].to_owned()], vec![FIRST.to_owned()])
+        );
         assert_eq!(
             current(&plan),
             "fixture probe (carried over from the measurement of 2026-12-09; the host now lists \
