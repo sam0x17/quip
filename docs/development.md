@@ -4427,9 +4427,11 @@ Each case below says how Quip reports the problem and what fixes it. None
 needs a daemon restart, and none prints a variable's value.
 
 - **A chat's snapshot is missing or cannot be read.** Its turns, `!`
-  commands, goal attempts and extension commands are refused with the
-  recovery in the message and `EnvironmentUnavailable` as the detail, and the
-  terminal client says so when it opens a chat whose snapshot file is gone.
+  commands and extension commands are refused with the recovery in the
+  message and `EnvironmentUnavailable` as the detail, and the terminal client
+  says so when it opens a chat whose snapshot file is gone. A goal attempt is
+  not refused: the goal blocks on its environment dependency, with the fix as
+  its next action, and is re-evaluated on its own once the fix commits.
   `quip doctor` names each chat that cannot load its snapshot, and `quip env
   list` those whose file is gone or not private. From a terminal whose
   environment the chat should have:
@@ -4444,10 +4446,11 @@ needs a daemon restart, and none prints a variable's value.
   an agent paused for it resumes, with nothing more to do.
 
 - **A chat's directory is gone.** Its turns are refused with
-  `MissingWorkingDirectory`. The terminal client asks, when it opens the
-  chat, whether to continue in the terminal's directory, which asks again
-  next time, or to fork into it. To move the chat for good, with the agent
-  chats that work in its directory:
+  `MissingWorkingDirectory`, and its goal blocks on its working-directory
+  dependency until the fix, as for a snapshot. The terminal client asks, when
+  it opens the chat, whether to continue in the terminal's directory, which
+  asks again next time, or to fork into it. To move the chat for good, with
+  the agent chats that work in its directory:
 
   ```sh
   quip session refresh-env CHAT_ID --cwd /new/dir
@@ -4490,8 +4493,11 @@ needs a daemon restart, and none prints a variable's value.
 
   Chats name snapshots by ID under `<state>/environments`, so the snapshots
   move with the state directory and no chat needs a refresh. The directories
-  chats work in stay as they are, except agent worktrees under the previous
-  state directory, which `--rewrite-worktrees` moves; a chat whose own
+  chats work in stay as they are. Agent chats that worked in worktrees under
+  the previous state directory keep pointing there: while one still runs,
+  rebind refuses until it is finished or cancelled from the old location, and
+  for finished or deleted ones `--rewrite-worktrees` rewrites their stored
+  directories to the same places in the new state directory. A chat whose own
   directory moved needs `quip session refresh-env CHAT_ID --cwd DIR`.
   [Move a state or config directory](#move-a-state-or-config-directory)
   lists the refusals and flags.
