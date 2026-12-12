@@ -668,13 +668,22 @@ embeddings keep 36.9 GiB per instance resident instead of 58.4 GiB and allow
 receipt's state, size, date and method, the pins, the fallback and whether it
 applies, the stale fields, the last run, and `health`, the limits the last
 engine launch recorded in `applied.json` and whether it used this receipt.
+On a host whose driver lists more than one GPU, `applied.json` also names
+the UUIDs of the GPUs the launch used, in CUDA order; a one-GPU host's
+record leaves the field out.
 GPU UUIDs in the check, in text and JSON, keep only their last four
 characters, such as `…6789`, because doctor output gets pasted into bug
 reports. `quip status` adds the same summary as `data.capacity`, such as
 `Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · memory:
 Resident · no probe running` or `Capacity: probe validating 589,824 tokens, step 5/5, ETA 1:42`,
 and prints it at a terminal; it asks the daemon and reads the files when the
-daemon does not answer. Measurements are receipts in the private state
+daemon does not answer. A model split across several GPUs adds their count
+after the instances, `Capacity: 765,952 tokens (measured 2026-12-12) · 1
+instance · 2 GPUs · no probe running`, and the daemon's capacity summary
+names the GPUs a launch uses, such as `GPU 0 (GPU-e97ced9a…)`, only on a
+host that lists more than one. A measurement across several GPUs reads
+`measured on 2026-12-12 across 2 GPUs` in `/model` and the doctor.
+Measurements are receipts in the private state
 directory under `capacity/`, one per backend and model. Each records the
 largest stable context, its date, and the profile it applies to:
 
@@ -754,7 +763,41 @@ when the running daemon applied exactly those settings; after a deferred or
 overridden settings change it names the next daemon start instead.
 `quip probe --plan` does not ask the daemon, so it gives the ceiling of an
 engine start with the settings it plans. Until `quip probe` writes a receipt,
-the conservative fallback applies.
+the conservative fallback applies, unless an earlier measurement stands in.
+
+Earlier measurements keep a change of GPUs from costing a probe. On a host
+whose driver lists more than one GPU, or for a receipt with a set token, a
+probe that applies a receipt records it in
+`capacity/<backend>-<model>.validations.json`, and the receipt it replaces
+too when that is not there yet: owner-only, at most 32 KiB, schema 1, at
+most 8 entries, most recently recorded first and one per profile, each with
+the host facts its profile digests and the GPUs it used. A host that lists
+one GPU writes nothing new. When an engine launch finds no receipt for its
+profile, or a stale one, the first of these applies:
+
+- **Exact.** An entry for the profile is written back as its receipt, with
+  ` (restored from the measurement of 2026-12-09)` after the method, so
+  unchecking a GPU and checking it again needs no probe.
+- **Carry-over.** The stale receipt, or an entry, measured on the GPUs the
+  launch uses while the host listed fewer, with the same binaries, preset,
+  weights and every other host fact, is rewritten for the profile with
+  ` (carried over from the measurement of 2026-12-09; the host now lists
+  more GPUs)`. A card added and left unchecked keeps the measurement.
+- **Provisional floor.** One measured on some of the GPUs the launch uses,
+  with the preset this build writes for them, sets an automatic context to
+  its measurement, at most the split's static ceiling, while that is above
+  the fallback. No receipt is written; `/model`, the doctor and
+  `applied.json` say `measured on 2026-12-09 on 1 GPU; provisional across 2
+  GPUs until a probe measures them`, `quip status` says `provisional;
+  measured 2026-12-09 on 1 GPU`, and `quip update` names the provisional
+  context in place of the conservative one. A context pin stands.
+
+The launch records the stale receipt it carries over or floors from, so a
+later choice can restore it. The doctor, `quip status`, `quip update` and
+`quip settings set capacity.gpus` resolve the same way from the files and
+write nothing; the next launch writes. A file from a later schema is neither
+used nor rewritten, one this build cannot read is replaced by the next
+record, and older builds never open the file.
 
 Capacity values in the settings file are pins, and a missing value is
 automatic:
