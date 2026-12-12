@@ -71,7 +71,7 @@ Setup installs a private llama.cpp CUDA environment and a systemd user service. 
 
 ### Other models
 
-`quip model available` lists the curated models for this machine that are not installed, with their size and the command that installs each, such as `quip model download qwen4-standard`; `quip model list` lists the installed ones and where they are. `/model` shows the same models under **Available** and copies the command when you press Enter on one. A download stages and verifies the files; switch to the model in `/settings` under **Model for all Quip agents**. [Prepare model files](https://github.com/sam0x17/quip/blob/main/docs/development.md#prepare-model-files)
+`quip model available` lists the curated models for this machine that are not installed, with their size and the command that downloads each, such as `quip model download qwen4-standard`; `quip model list` lists the installed ones and where they are. `/model` shows the same models under **Available** and copies the command when you press Enter on one. A download stages and verifies the files; to switch every chat to the model, choose it in `/settings` on the Model row. On a Mac with managed oMLX, choosing a model there that is not downloaded yet downloads it first. Without a managed engine, `quip setup --model ID` (on Linux, `quip setup --linux-candidate --model ID`) sets one up with the model. [Prepare model files](https://github.com/sam0x17/quip/blob/main/docs/development.md#prepare-model-files)
 
 ### When Hugging Face is unavailable
 

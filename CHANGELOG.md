@@ -13,16 +13,21 @@ journal format or the library APIs.
 - `/model` lists the curated models for this platform: the daemon's model
   under **Installed**, each external provider's models under its name, and
   under **Available** the models not installed, with their download size and
-  a partial download's progress. Highlighting one names the command that
-  installs it, and Enter copies `quip model download ID` and says how to
-  switch to the model afterwards. With an external endpoint the panel says
-  the inference server manages its models instead.
+  a partial download's progress. Highlighting one says how to get it for the
+  saved engine: on a Mac with managed oMLX, `/settings` on the Model row
+  downloads it and switches to it, on Linux `quip model download ID` comes
+  first, and without a managed engine `quip setup --model ID` sets one up
+  with it. Enter copies the command and leaves the advice as a notice. A
+  model with every file present but no receipt needs only verifying, and on a
+  Mac one the earlier install has is reused. With an external endpoint the
+  panel lists the server's models under **Inference server** and says it
+  manages its models instead.
 - `quip model list [--json]` prints the installed curated models, where they
   are and whether they are in use, and `quip model available [--json]` the
   ones that are not, with their size, any partial download and the command
-  that installs each. Both read the verification receipts and file metadata
-  only.
-
+  that downloads each. Both read the verification receipts and file metadata
+  only, and a model they cannot check is listed with the reason, never left
+  out.
 - A second built-in skill, `theme-authoring`, has the model create, edit or
   install terminal themes and check each change with `quip theme check`. It
   ships the built-in `dark` and `light` themes as starting points and a JSON
