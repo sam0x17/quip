@@ -9344,6 +9344,7 @@ async fn a_prompt_sent_during_an_update_waits_for_the_next_daemon() {
             branch.clone(),
             &"during the update".into(),
             None,
+            None,
         )
         .unwrap();
         let ClientAction::StartTurn(request) = &pending.action else {
@@ -9555,6 +9556,7 @@ async fn reads_during_an_update_name_the_update_instead_of_the_connection_error(
                 branch,
                 text: "during the update".into(),
                 attachments: Vec::new(),
+                supersede: None,
             },
             Action::CapacityCheck,
         ],
