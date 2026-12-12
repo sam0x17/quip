@@ -1616,8 +1616,10 @@ after an idle unload. While a turn waits for the GPU, `gpu_wait` holds the
 reason. External endpoints support inspection through this command. `quip
 daemon status` reports the service registration and lifecycle. `quip status`
 reports the daemon and its durable event cursor, with the engine's `gpu_wait`
-while a turn waits for the GPU and the capacity line in `data.capacity`. The
-terminal chat shows the same reason in its footer.
+while a turn waits for the GPU, the capacity line in `data.capacity`, and,
+only while a model install job has not ended, `data.models` ([Model install
+jobs](#model-install-jobs)). The terminal chat shows the same reason in its
+footer.
 
 The Cargo install from the official Git repository follows `main`. Opening a
 terminal chat starts a background check at most once an hour. If a new commit
@@ -3512,6 +3514,17 @@ characters and the end is the part that tells them apart. The command
 prints how the job ended once the service has written its record; a cancel
 whose record could not be written says so, since the service would resume
 the job at its next start.
+
+`quip status` adds a Models block while a job has not ended (queued,
+checking, downloading, verifying or paused): `data.models` holds the jobs
+list's `revision` and those jobs as the protocol sends them, newest first,
+and at a terminal stderr adds `Models:` with a line per job, such as
+`  qwen4-standard  downloading 23%  14.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m
+50s`, then for a queued or paused job its message, and its next step. A
+status with no such job is as it was, since finished jobs stay in `quip model
+jobs`; so is one from a service that does not answer within two seconds or
+is from before model jobs. `quip status` prints JSON, so it has no `--json`
+of its own.
 
 `quip model pause JOB` and `quip model resume JOB` take a job the same way.
 `pause` prints the paused job's message and next step (`Paused. 12.3 GB of

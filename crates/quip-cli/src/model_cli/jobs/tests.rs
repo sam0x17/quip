@@ -1078,3 +1078,52 @@ async fn an_install_resumes_a_paused_job_of_its_model() {
         "{error}"
     );
 }
+
+/// `quip status` shows a Models block only while a job has not ended,
+/// paused ones included; finished jobs stay in `quip model jobs`.
+#[test]
+fn the_status_block_lists_only_jobs_that_have_not_ended() {
+    let finished = ModelJobList {
+        revision: 4,
+        jobs: vec![
+            installed(),
+            job(ModelJobPhase::Cancelled, "Cancelled.", 0),
+            job(ModelJobPhase::Unknown, "Unpacking.", 0),
+        ],
+    };
+    assert_eq!(status_block(finished), None);
+    assert_eq!(status_block(ModelJobList::default()), None);
+
+    let downloading = ModelJob {
+        model: "qwen4-abliterated".into(),
+        progress: ModelJobProgress {
+            total_bytes: 62_100_000_000,
+            present_bytes: 12_300_000_000,
+            bytes_per_second: 85_200_000,
+            eta_seconds: Some(590),
+            ..ModelJobProgress::default()
+        },
+        ..job(ModelJobPhase::Downloading, "Downloading.", 0)
+    };
+    let list = ModelJobList {
+        revision: 9,
+        jobs: vec![downloading.clone(), paused(), installed()],
+    };
+    let block = status_block(list).unwrap();
+    assert_eq!(
+        block.lines,
+        [
+            "Models:",
+            "  qwen4-abliterated  downloading 19%  12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s",
+            "  qwen4-standard  paused 0%  10 B of 1.0 MB",
+            "    Paused. 10 B of Qwen4 35B A3B Standard is kept in /models.",
+            "    Next: quip model resume qwen4-standard continues it from the files already \
+             downloaded; quip model cancel qwen4-standard ends it.",
+        ]
+    );
+    assert_eq!(block.value["revision"], 9);
+    assert_eq!(
+        block.value["jobs"],
+        serde_json::to_value([downloading, paused()]).unwrap()
+    );
+}

@@ -945,6 +945,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             let mut status = serde_json::to_value(client.request(ClientAction::Status).await?)?;
             let gpu_wait = engine_gpu_wait(&mut client).await;
             let capacity = capacity_line(&paths, &mut client).await;
+            // Only while a model job has not ended.
+            let models = model_cli::jobs::status_models(&mut client).await;
             if let Some(data) = status
                 .get_mut("data")
                 .and_then(serde_json::Value::as_object_mut)
@@ -955,14 +957,20 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(line) = &capacity {
                     data.insert("capacity".into(), line.clone().into());
                 }
+                if let Some(models) = &models {
+                    data.insert("models".into(), models.value.clone());
+                }
             }
             println!("{}", serde_json::to_string_pretty(&status)?);
             // The JSON stays parseable; a person at a terminal also sees
-            // the line.
-            if let Some(line) = capacity
-                && std::io::IsTerminal::is_terminal(&std::io::stderr())
-            {
-                eprintln!("{line}");
+            // the lines.
+            if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                if let Some(line) = capacity {
+                    eprintln!("{line}");
+                }
+                for line in models.iter().flat_map(|models| &models.lines) {
+                    eprintln!("{line}");
+                }
             }
         }
         Action::Session {

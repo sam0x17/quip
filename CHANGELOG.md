@@ -32,6 +32,8 @@ journal format or the library APIs.
   downloaded so far, lets the next queued model download, and stays paused
   when the Quip service restarts until `quip model resume JOB` continues it.
   `quip model install` resumes its model's paused job.
+- `quip status` adds `data.models`, and at a terminal a Models block, while a
+  model install job has not ended, with each job's state and progress.
 - `/model` installs curated models through the Quip service. Enter on an
   Available row, or `/model install ID`, opens **Install model** with the
   model's ID, repository and commit, its license (`Apache-2.0` for both

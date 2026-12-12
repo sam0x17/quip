@@ -35,7 +35,7 @@ use quip_runtime::{
 };
 use quip_types::{
     ClientAction, CommandId, ErrorCode, ModelCommand, ModelFailureKind, ModelInstallRequest,
-    ModelJob, ModelJobPhase, ModelReply, ProtocolError, ServerResult,
+    ModelJob, ModelJobList, ModelJobPhase, ModelReply, ProtocolError, ServerResult,
     models::{older_build_state, older_pause_state, older_service_state},
 };
 use std::{
@@ -59,6 +59,8 @@ const GONE_WAIT: Duration = Duration::from_secs(10);
 /// How long the command asks a running service which job holds a model's
 /// lock before it says only that another process does.
 const HOLDER_WAIT: Duration = Duration::from_secs(5);
+/// How long `quip status` waits for the jobs, as for its other reads.
+const STATUS_WAIT: Duration = Duration::from_secs(2);
 /// How long one request may wait for its answer. A cancel takes the
 /// service up to ten seconds; a service that answers nothing for longer is
 /// treated as one that is restarting.
@@ -1131,4 +1133,64 @@ pub(crate) async fn lock_holder(paths: Option<&RuntimePaths>, entry: &CatalogEnt
         None => None,
     };
     lock_held(job.as_ref(), entry)
+}
+
+/// `quip status`'s Models block (design section 6.4): the jobs that have not
+/// ended, paused ones included, newest first. Finished jobs stay in `quip
+/// model jobs`, so a status with none of these is as it was before.
+#[derive(Debug, PartialEq)]
+pub(crate) struct StatusModels {
+    /// `data.models`: the revision and the jobs as the protocol sends them.
+    pub(crate) value: serde_json::Value,
+    /// What a terminal shows: `Models:`, then each job's model, state and
+    /// progress, with why a queued or paused job waits and its next step.
+    pub(crate) lines: Vec<String>,
+}
+
+/// The Models block for the jobs in `list`, or `None` when every job has
+/// ended.
+pub(crate) fn status_block(list: ModelJobList) -> Option<StatusModels> {
+    let jobs: Vec<ModelJob> = list
+        .jobs
+        .into_iter()
+        .filter(|job| !ends(job.phase))
+        .collect();
+    if jobs.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["Models:".to_owned()];
+    for job in &jobs {
+        lines.push(crate::terminal_safe(&format!(
+            "  {}  {}  {}",
+            job.model,
+            job.short_state(),
+            job.progress_line()
+        )));
+        if matches!(job.phase, ModelJobPhase::Queued | ModelJobPhase::Paused) {
+            lines.push(crate::terminal_safe(&format!("    {}", job.message)));
+        }
+        if let Some(step) = &job.next_step {
+            lines.push(crate::terminal_safe(&format!("    Next: {step}")));
+        }
+    }
+    Some(StatusModels {
+        value: serde_json::json!({ "revision": list.revision, "jobs": jobs }),
+        lines,
+    })
+}
+
+/// [`status_block`] for the service `client` reaches. A service that does
+/// not answer in time, or from before model jobs, has no block.
+pub(crate) async fn status_models(client: &mut Client) -> Option<StatusModels> {
+    let request = client.request(ClientAction::Models(Box::new(ModelCommand::Jobs {
+        since_revision: None,
+    })));
+    let Ok(Ok(ServerResult::Models(reply))) = tokio::time::timeout(STATUS_WAIT, request).await
+    else {
+        return None;
+    };
+    match *reply {
+        ModelReply::Jobs(list) => status_block(list),
+        _ => None,
+    }
 }

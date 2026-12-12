@@ -107,6 +107,14 @@ impl Fixture {
         assert!(output.status.success(), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
     }
+
+    /// `quip status`'s `data`.
+    fn status(&self) -> Value {
+        let output = self.quip(&["status"]);
+        assert!(output.status.success(), "{output:?}");
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        status["data"].clone()
+    }
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -127,6 +135,8 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     assert_eq!(listed["jobs"], serde_json::json!([]));
     let shown = fixture.quip(&["model", "jobs"]);
     assert_eq!(text(&shown.stdout), "No model jobs.\n");
+    // Without a job, `quip status` has no Models block.
+    assert_eq!(fixture.status().get("models"), None);
 
     let unknown = fixture.quip(&["model", "install", "qwen9-huge"]);
     assert_eq!(unknown.status.code(), Some(7), "{unknown:?}");
@@ -166,6 +176,9 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     assert_eq!(waiting["phase"], "queued");
     assert_eq!(waiting["model"], "qwen4-standard");
     let id = waiting["id"].as_str().unwrap().to_owned();
+    let models = fixture.status()["models"].clone();
+    assert_eq!(models["jobs"][0]["id"], id.as_str(), "{models}");
+    assert_eq!(models["jobs"][0]["phase"], "queued");
     // A second install gets the same job.
     let again = fixture.quip(&["model", "install", "qwen4-standard", "--detach"]);
     assert!(text(&again.stdout).contains(&id), "{again:?}");
@@ -183,6 +196,11 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     assert!(
         text(&again.stdout).starts_with(&format!("Model job {id} is paused already: ")),
         "{again:?}"
+    );
+    assert_eq!(
+        fixture.status()["models"]["jobs"][0]["phase"],
+        "paused",
+        "a paused job is in the status"
     );
     drop(daemon);
     assert_eq!(fixture.jobs()["jobs"][0]["phase"], "paused");
@@ -244,6 +262,11 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     let listed = fixture.jobs();
     assert_eq!(listed["jobs"][0]["id"], id.as_str());
     assert_eq!(listed["jobs"][0]["phase"], "cancelled");
+    assert_eq!(
+        fixture.status().get("models"),
+        None,
+        "a finished job leaves the status"
+    );
 
     // The daemon goes before the lock, so nothing downloads.
     drop(daemon);
