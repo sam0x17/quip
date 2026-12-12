@@ -128,11 +128,12 @@ macro_rules! replies_to_awaited {
 
 /// Mail `m` (with context `a`) counts toward update-only exchanges on its
 /// edge: an update, or a status that reports neither an outcome nor a stop,
-/// that neither the user nor a sender outside Quip wrote. A child's completion, failure or
-/// cancellation, a pause by Quip (after an unknown outcome, or because its
-/// chat could not run), mail that will not be read, a wait that
-/// timed out, a question nobody would answer, a reminder of one and the end
-/// of a background job need their recipient's attention. See `delivery::chatter_kind`, which must agree.
+/// that neither the user nor a sender outside Quip wrote. A child's
+/// completion, failure or cancellation, a pause by Quip (after an unknown
+/// outcome, or because its chat could not run), mail that will not be read,
+/// a wait that timed out, a question nobody would answer, a reminder of one
+/// and the end of a background job need their recipient's attention. See
+/// `delivery::chatter_kind`, which must agree.
 macro_rules! chatter_mail {
     () => {
         "json_extract(a.record, '$.origin') NOT IN ('user','external')

@@ -159,11 +159,11 @@ pub(in crate::agents) fn reset_chatter(c: &Connection, a: SessionId, b: SessionI
 
 /// Whether `mail`, with the status `event` it reports, counts toward
 /// update-only exchanges: an update, or a status that reports neither an
-/// outcome nor a stop, that the user did not write. A child's completion,
-/// failure or cancellation, a pause by Quip, after an unknown outcome or
-/// because its chat could not run, and mail that will not be read need their
-/// recipient's attention, so the limit never holds them back. See
-/// `chatter_mail!`, which must agree.
+/// outcome nor a stop, that neither the user nor a sender outside Quip
+/// wrote. A child's completion, failure or cancellation, a pause by Quip,
+/// after an unknown outcome or because its chat could not run, and mail
+/// that will not be read need their recipient's attention, so the limit
+/// never holds them back. See `chatter_mail!`, which must agree.
 fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEvent>) -> bool {
     let attention = matches!(
         event,

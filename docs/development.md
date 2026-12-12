@@ -6437,9 +6437,10 @@ gent:alice · message … · expects a reply`, and a Claude Code or Codex export
 carries it as a note marked as untrusted data, not the user's words.
 
 The local protocol gains the action `deliver_external_mail` and the result
-`external_mail`; both are additive, as is the receipt's `state`, so the
-protocol stays at version 9, and a daemon from before them answers that it
-cannot read the request, which `quip deliver` reports as `daemon_outdated`.
+`external_mail`; both are additive, as is the receipt's `state`, so they do
+not change the protocol version, and a daemon from before them answers that
+it cannot read the request, which `quip deliver` reports as
+`daemon_outdated`.
 The journal schema does not change: the first delivery takes a journal to
 the agent schema as the first delegated agent does. A build from before
 external mail reads the origin as unknown and ignores the sender.
