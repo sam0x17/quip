@@ -671,13 +671,14 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 11, for turns that wait while `settings.toml`
+- The local protocol is now 12, for turns that wait while `settings.toml`
   cannot be read, for environment bindings, for the per-chat MCP view,
   `/reload`, project trust, skill commands and the resource listing, for the
   Claude and Codex effort choice and `/login`'s Recheck, for the Claude and
   Codex transports' one-time notices in turn previews, for each chat's saved
-  tool selection, for the pause of an agent whose chat cannot run and for a
-  turn that replaces a paused one. Run
+  tool selection, for the pause of an agent whose chat cannot run, for a
+  turn that replaces a paused one and for reading only the messages after
+  those a terminal shows. Run
   `quip restart` after updating; until then the client reports a version
   mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to

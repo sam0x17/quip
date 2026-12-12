@@ -40,10 +40,11 @@ fn server(name: &str, state: McpConnectionState, tools: Vec<McpToolView>) -> Mcp
 fn the_mcp_controls_bump_the_local_protocol() {
     // The MCP controls took version 8, the next number above main's 7,
     // which added environment bindings. Version 9, for the Claude and Codex
-    // effort choice, 10, for the transports' notices, and 11, for saved tool
-    // selections and the environment pause cause, keep them; a later bump
-    // renumbers this test with it.
-    assert_eq!(PROTOCOL_VERSION, 11);
+    // effort choice, 10, for the transports' notices, 11, for saved tool
+    // selections and the environment pause cause, and 12, for reads of the
+    // nodes after a shown one, keep them; a later bump renumbers this test
+    // with it.
+    assert_eq!(PROTOCOL_VERSION, 12);
 }
 
 #[test]

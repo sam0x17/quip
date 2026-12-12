@@ -133,7 +133,11 @@ for a client that shows no preview, which leaves the notices due; and
 `ProviderStatus::transport`. Protocol 11 added saved tool selections
 (`SetChatTools`, `CreateSession.tools` and `GetChatTools`),
 `ResolveSession`, the `Environment` pause cause and `BeginTurn.supersede`, so
-a daemon from before them answers with a version mismatch.
+a daemon from before them answers with a version mismatch. Protocol 12 added
+`ClientAction::ReadBranchAfter`, the nodes after one a client already shows
+on a branch's current path, newest first and bounded as `ReadBranch` pages
+are, or `Conflict` when that node is no longer on the path; a terminal reads
+the page again with `ReadBranch` then.
 
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
 lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,

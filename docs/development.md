@@ -3476,8 +3476,8 @@ Clients reach the jobs through the additive `Models` family:
 cheap polling), `job`, `install` and `cancel`, answered by
 `ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. The
 revision starts from a random number at each service start, so one from an
-earlier service is never answered `unchanged`. The family does not change
-`PROTOCOL_VERSION`, which stays at 11. A service from before it answers
+earlier service is never answered `unchanged`. The family did not change
+`PROTOCOL_VERSION`, which was 11 when it arrived. A service from before it answers
 `invalid_request` ("the daemon cannot read this request"), which clients show
 as the state "This Quip service is older than model installs; it updates at
 its next restart." with `quip restart` and `quip model download ID` as next
@@ -4148,12 +4148,13 @@ Current limits:
   use protocol 6, those from before the per-chat MCP and reload requests
   use protocol 7, those from before the Claude and Codex effort choice and
   `/login`'s Recheck use protocol 8, those from before the transports'
-  one-time notices in turn previews use protocol 9, and those from before
-  saved tool selections use protocol 10; this build uses protocol 11. Older
-  daemons still accept lifecycle requests such as `quip restart`. A protocol 3
-  to 10 daemon answers every other request from this client, new actions
-  included, with a version mismatch, which the client reports with a hint to
-  run `quip restart`. So a daemon from before the providers answers a
+  one-time notices in turn previews use protocol 9, those from before saved
+  tool selections use protocol 10, and those from before reads of the nodes
+  after a shown one (`ReadBranchAfter`) use protocol 11; this build uses
+  protocol 12. Older daemons still accept lifecycle requests such as
+  `quip restart`. A protocol 3 to 11 daemon answers every other request from
+  this client, new actions included, with a version mismatch, which the
+  client reports with a hint to run `quip restart`. So a daemon from before the providers answers a
   Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
   with that mismatch and hint, as it answers this client's other requests. Only
   daemons from before protocol 3 close the connection on a request they cannot

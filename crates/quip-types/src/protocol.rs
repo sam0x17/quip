@@ -840,6 +840,19 @@ pub enum ClientAction {
     /// them. Daemons from before it answer `invalid_request`, which a client
     /// shows as [`crate::models::older_service_state`].
     Models(Box<ModelCommand>),
+    // performance
+    /// The nodes after `after` on the branch's current path, newest first,
+    /// in [`ServerResult::Nodes`], bounded as [`ClientAction::ReadBranch`]
+    /// pages are. When they fit, the last is the child of `after`; when they
+    /// do not, the reply is the branch's newest page, as `ReadBranch` without
+    /// a cursor reads it. `after` at the head reads nothing. A node that is
+    /// not on the current path answers [`ErrorCode::Conflict`]; read the
+    /// branch again with `ReadBranch`. Protocol 12 added it.
+    ReadBranchAfter {
+        branch_id: BranchId,
+        after: NodeId,
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

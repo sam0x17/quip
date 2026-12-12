@@ -1942,6 +1942,11 @@ fn dispatch(
             before,
             limit,
         } => ServerResult::Nodes(store.read_branch(branch_id, before, limit)?),
+        ClientAction::ReadBranchAfter {
+            branch_id,
+            after,
+            limit,
+        } => ServerResult::Nodes(store.read_branch_after(branch_id, after, limit)?),
         ClientAction::ReadSessionTree {
             session_id,
             after,

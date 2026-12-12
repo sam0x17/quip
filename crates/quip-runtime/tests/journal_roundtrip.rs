@@ -548,7 +548,8 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// environment bindings, protocol 8 per-chat MCP views, project trust and
 /// resource reloads, protocol 9 the Claude and Codex effort choice and
 /// provider rechecks, protocol 10 the transports' one-time notices in turn
-/// previews, and protocol 11 per-chat tool flags. A client of any protocol
+/// previews, protocol 11 per-chat tool flags, and protocol 12 reads of the
+/// nodes after a shown one (`ReadBranchAfter`). A client of any protocol
 /// from 3 up to the current one is refused with a mismatch, even for a
 /// request every version knows, and a current client reads the catalog,
 /// which is empty without an inference backend. The range and the message
@@ -557,7 +558,7 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// before the push that carries this one.
 #[tokio::test]
 async fn the_current_protocol_serves_the_catalog_and_refuses_older_clients() {
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
     for version in 3..PROTOCOL_VERSION {

@@ -301,6 +301,11 @@ fn action_names_come_from_the_frame_tag() {
             before: Some(NodeId::new()),
             limit: 100,
         },
+        ClientAction::ReadBranchAfter {
+            branch_id: BranchId::new(),
+            after: NodeId::new(),
+            limit: 100,
+        },
         ClientAction::ReadSessionTree {
             session_id,
             after: None,

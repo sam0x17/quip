@@ -463,7 +463,7 @@ async fn an_older_service_is_a_state_and_other_refusals_keep_their_codes() {
 
     // A newer one cannot be helped by a restart: its own words stay.
     let newer = format!(
-        "protocol 11 is unsupported; daemon uses 12; upgrade client/daemon together\
+        "protocol 12 is unsupported; daemon uses 13; upgrade client/daemon together\
          {NEWER_DAEMON_HINT}"
     );
     let mut newer_service = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
