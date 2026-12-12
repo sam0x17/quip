@@ -282,9 +282,9 @@ impl TerminalGuard {
                     EnterAlternateScreen,
                     Clear(ClearType::All),
                     MoveTo(0, 0),
-                    EnableMouseCapture,
                     EnableFocusChange
                 )?;
+                capture_mouse(&mut output)?;
             }
             enable_keyboard(&mut output)?;
             keyboard = true;
@@ -315,13 +315,8 @@ impl TerminalGuard {
             self.keyboard = false;
         }
         self.mode = TerminalMode::Fullscreen;
-        execute!(
-            output,
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableFocusChange,
-            Hide
-        )?;
+        execute!(output, EnterAlternateScreen, EnableFocusChange, Hide)?;
+        capture_mouse(&mut output)?;
         enable_keyboard(&mut output)?;
         self.keyboard = true;
         self.terminal = Terminal::new(CrosstermBackend::new(output))?;
@@ -375,10 +370,10 @@ impl TerminalGuard {
             EnterAlternateScreen,
             Clear(ClearType::All),
             MoveTo(0, 0),
-            EnableMouseCapture,
             EnableFocusChange,
             Hide
         )?;
+        capture_mouse(&mut output)?;
         enable_keyboard(&mut output)?;
         self.keyboard = true;
         self.terminal = Terminal::new(CrosstermBackend::new(output))?;
@@ -516,6 +511,57 @@ fn write_spans(output: &mut impl Write, width: usize, line: &Line<'_>) -> io::Re
     Ok(remaining)
 }
 
+/// Ask the terminal to report the mouse in fullscreen, unless tmux says its own mouse support
+/// is off, as Codex leaves the mouse alone there. Crossterm's capture asks for presses, drags
+/// and moves in SGR form. A terminal without mouse reporting ignores the request and keeps its
+/// own selection.
+fn capture_mouse(output: &mut impl Write) -> io::Result<()> {
+    let tmux = std::env::var_os("TMUX").filter(|value| !value.is_empty());
+    if tmux_allows_mouse(tmux.is_some(), probe_tmux_mouse) {
+        execute!(output, EnableMouseCapture)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether to capture the mouse inside tmux, when `inside` it: only a probe that reports
+/// `off` says no. A probe that fails or takes too long keeps capture on.
+fn tmux_allows_mouse(inside: bool, probe: impl FnOnce() -> Option<String>) -> bool {
+    !inside || probe().is_none_or(|mouse| mouse.trim() != "off")
+}
+
+/// The session's `mouse` option, read with `tmux display-message` within 100 ms.
+fn probe_tmux_mouse() -> Option<String> {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let mut child = Command::new("tmux")
+        .args(["display-message", "-p", "#{mouse}"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut output = String::new();
+    io::Read::read_to_string(&mut child.stdout.take()?, &mut output).ok()?;
+    Some(output)
+}
+
 fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
     // Legacy terminals ignore this push. Terminals with CSI-u can report
     // Shift+Ctrl+P distinctly from Ctrl+P without a startup probe.
@@ -563,6 +609,20 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmux_with_its_mouse_off_keeps_the_terminal_selection() {
+        let probed = |answer: Option<&str>| {
+            let answer = answer.map(str::to_owned);
+            move || answer
+        };
+        assert!(tmux_allows_mouse(false, || panic!("no probe outside tmux")));
+        assert!(tmux_allows_mouse(true, probed(Some("on\n"))));
+        assert!(!tmux_allows_mouse(true, probed(Some("off\n"))));
+        // A probe that fails or times out keeps capture on.
+        assert!(tmux_allows_mouse(true, probed(None)));
+        assert!(tmux_allows_mouse(true, probed(Some(""))));
+    }
     use ratatui::{
         style::{Color, Modifier, Style},
         text::Span,
