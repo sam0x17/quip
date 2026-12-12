@@ -550,3 +550,73 @@ async fn a_refused_credential_still_blocks_the_goal_at_once() {
     );
     daemon.stop().await;
 }
+
+/// With retries on, the retries inside a goal attempt are not attempts: a
+/// backend that keeps answering 503 costs each attempt one request and two
+/// retries, so the goal makes nine requests, under its 1 s and 5 s backoff
+/// between attempts, before it blocks with the last failure and how often
+/// it was retried.
+#[tokio::test]
+async fn with_retries_on_a_goal_whose_model_keeps_failing_makes_nine_requests() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = retry::start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+
+    for unchanged in 1..=3 {
+        for _ in 0..3 {
+            let (mut call, _) = request(&listener).await;
+            unavailable(&mut call).await;
+        }
+        let status = if unchanged < 3 {
+            GoalStatusKind::Waiting
+        } else {
+            GoalStatusKind::Blocked
+        };
+        let view = await_status(&mut client, session.id, goal, status).await;
+        let item = &view.work_items[0];
+        assert_eq!(item.consecutive_unchanged, unchanged);
+        let failure = item.last_failure.as_deref().unwrap();
+        assert!(failure.contains("try again shortly"), "{failure}");
+        assert!(failure.ends_with(" (after 2 retries)"), "{failure}");
+        if status == GoalStatusKind::Blocked {
+            let reason = view.reason.unwrap();
+            assert!(reason.contains("NoProgress"), "{reason}");
+            assert!(reason.contains("(after 2 retries)"), "{reason}");
+        }
+    }
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err(),
+        "a blocked goal sends no tenth request"
+    );
+    daemon.stop().await;
+}
+
+/// A retry that succeeds inside a goal attempt leaves no trace in the
+/// goal's accounting: the attempt counts once, by what its answer did, and
+/// carries no model failure.
+#[tokio::test]
+async fn a_retry_that_succeeds_inside_a_goal_attempt_is_not_an_attempt() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = retry::start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+
+    let (mut call, _) = request(&listener).await;
+    unavailable(&mut call).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "All done.").await;
+    let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    let item = &waiting.work_items[0];
+    assert_eq!(item.consecutive_unchanged, 1);
+    assert_eq!(item.last_failure, None);
+    daemon.stop().await;
+}
