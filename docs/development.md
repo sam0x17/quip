@@ -3086,9 +3086,10 @@ login is named rather than reported as no credential. In a terminal it asks "Sho
 same for Codex. Yes turns `off` into `auto` and keeps `auto` or `on`; no
 turns `auto` or `on` into `off`; any other answer changes nothing. Setup
 never asks for a credential and prints labels only. Without a terminal it
-asks nothing, keeps `[providers]` as saved, and for each provider that is off
-prints the `quip settings set providers.<name>.enabled auto` command that
-shows it. Both providers ship `off` until their live gates pass.
+asks nothing, keeps `[providers]` as saved, and for each provider saved as
+`off` prints the `quip settings set providers.<name>.enabled auto` command
+that shows it. Both providers default to `auto`, which lists a configured
+provider's models without selecting one; `off` hides them.
 
 To reduce unified memory use with managed oMLX, choose **SSD-backed** in
 the **Model memory** row of `/settings`, or run `quip settings set
