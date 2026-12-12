@@ -711,18 +711,29 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 11, for turns that wait while `settings.toml`
+- The local protocol is now 12, for turns that wait while `settings.toml`
   cannot be read, for environment bindings, for the per-chat MCP view,
   `/reload`, project trust, skill commands and the resource listing, for the
   Claude and Codex effort choice and `/login`'s Recheck, for the Claude and
   Codex transports' one-time notices in turn previews, for each chat's saved
-  tool selection, for the pause of an agent whose chat cannot run and for a
-  turn that replaces a paused one. Run
+  tool selection, for the pause of an agent whose chat cannot run, for a
+  turn that replaces a paused one and for system prompt sections stored as
+  blobs. Run
   `quip restart` after updating; until then the client reports a version
   mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
   schema 17 and saves a backup of the previous schema. Earlier builds refuse
   the journal after that; roll back by restoring the backup.
+- A system prompt section longer than 64 KiB, such as the custom prompt with
+  long instruction files after it, is kept in the blob store and the chat's
+  record holds its reference, so such a prompt no longer stops the turn with
+  "the system prompt exceeds the journal record limit". An unchanged section
+  is not written again. If its blob is lost, a turn that sends the section
+  is blocked with `system section NAME is unavailable (blob SHA256 missing)`
+  until the blob is restored or the prompt changes. The first such section
+  moves the journal to schema 19 and saves a backup of the previous schema.
+  Earlier builds refuse the journal after that; roll back by restoring the
+  backup.
 - A turn, `!` command or goal step whose directory or environment snapshot is
   gone, or whose snapshot cannot be read, is refused before anything is
   committed, never run with the daemon's own environment. The message names

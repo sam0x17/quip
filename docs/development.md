@@ -3524,7 +3524,7 @@ cheap polling), `job`, `install` and `cancel`, answered by
 `ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. The
 revision starts from a random number at each service start, so one from an
 earlier service is never answered `unchanged`. The family does not change
-`PROTOCOL_VERSION`, which stays at 11. A service from before it answers
+`PROTOCOL_VERSION`. A service from before it answers
 `invalid_request` ("the daemon cannot read this request"), which clients show
 as the state "This Quip service is older than model installs; it updates at
 its next restart." with `quip restart` and `quip model download ID` as next
@@ -4218,10 +4218,11 @@ Current limits:
   use protocol 6, those from before the per-chat MCP and reload requests
   use protocol 7, those from before the Claude and Codex effort choice and
   `/login`'s Recheck use protocol 8, those from before the transports'
-  one-time notices in turn previews use protocol 9, and those from before
-  saved tool selections use protocol 10; this build uses protocol 11. Older
-  daemons still accept lifecycle requests such as `quip restart`. A protocol 3
-  to 10 daemon answers every other request from this client, new actions
+  one-time notices in turn previews use protocol 9, those from before saved
+  tool selections use protocol 10, and those from before system prompt
+  sections stored as blobs use protocol 11; this build uses protocol 12.
+  Older daemons still accept lifecycle requests such as `quip restart`. A
+  protocol 3 to 11 daemon answers every other request from this client, new actions
   included, with a version mismatch, which the client reports with a hint to
   run `quip restart`. So a daemon from before the providers answers a
   Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
@@ -4462,8 +4463,9 @@ The first foreign import migrates the journal to version 12 (after a backup,
 as other migrations do), through any earlier versions it has not reached;
 journals that never import one keep their current schema, at most 11, unless
 their first agent or background job took them to schema 16, their first
-environment refresh or directory override to schema 17, or their first saved
-tool selection to schema 18, each of which includes this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
+environment refresh or directory override to schema 17, their first saved
+tool selection to schema 18, or their first system prompt section stored as a
+blob to schema 19, each of which includes this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
 statement. The transaction holds the journal, so an import is capped at
@@ -9842,6 +9844,41 @@ It ignores a whitespace-only `SYSTEM.md` or `APPEND_SYSTEM.md`, although
 next executes. Ctrl+O lists the selected system prompt files first under
 `[Context]`.
 
+The chat's journal records the system prompt as the built-in base text and
+named sections: `SYSTEM.md`, the custom prompt with the appended files and
+instruction files after it, the skill index, an active goal, and the sections
+for the tools the permissions allow, the MCP servers' instructions and
+untrusted data. A section
+longer than 64 KiB (`MAX_INLINE_SECTION_BYTES`) is kept in the blob store as
+`text/plain; charset=utf-8`, at most 2 MiB, and the record holds its SHA-256
+and length (`SectionText::Blob`, `{"blob": {...}}` in JSON) in place of the
+text; shorter sections stay in the record as plain strings, byte for byte as
+before. A turn reads and verifies each such section once, and a section whose
+text is unchanged, compared by length and then by its text or SHA-256, writes
+no new record and no new blob. A section longer than 2 MiB still blocks the
+turn as one over the journal record limit. If a section's blob is missing or
+corrupt, a turn that sends the section is blocked with `system section NAME
+is unavailable (blob SHA256 missing)` (or `corrupt`); restore the blob, or
+change the prompt so that a new section replaces it, which needs no read of
+the lost one. A compaction checkpoint keeps the reference. A JSONL export
+keeps it too, as provenance, without the blob: an import replaces the chat's
+system records, and its first turn applies the destination's prompt. The HTML
+export shows the text from the local blob store, or `[system section NAME
+unavailable]`. The session RPC shows the section's text like other stored
+text, or `{"blob": {...}}` with the reference when a read asks for
+`blobs: "ref"`. A temporary chat keeps such sections in its in-memory blob
+store.
+
+The first record that holds a section stored as a blob, a system patch or a
+compaction checkpoint, advances the journal to schema 19, the system-blobs
+step, taking any earlier step it lacks on the way, and saves a verified backup
+of the previous schema; a journal whose sections all fit stays where it is.
+The step changes no table: a build from before it would fail to read such a
+record partway through a chat, so it refuses the journal by its schema
+version instead. Roll back past it only by restoring that backup. Session
+pages carry the new form in local protocol 12, so a client or daemon from
+before it gets a version mismatch.
+
 Save a template as `.quip/prompts/review.md` in the directory where you
 launch the chat. This example defines a `/review` command.
 
@@ -10944,9 +10981,9 @@ a change that alters them on purpose bumps `SYNTH_VERSION`. Histories go to
 memory (`MemorySink`), to OpenAI stream scripts for a fake backend
 (`SseScriptSink`), or into a journal through `Store::execute` (`StoreSink`),
 which uses only the session, append, fork, mail, archive and run commands, plus
-one agent spawn and one cleared directory override that together take a
-fixture's journal through every schema step, and checks that every node and
-blob lands as generated.
+one agent spawn, one cleared directory override and one system prompt section
+stored as a blob that together take a fixture's journal through every schema
+step, and checks that every node and blob lands as generated.
 
 `fixtures::FixtureCache` builds a profile into a journal with its blobs,
 environment snapshots and a Git project template, keyed by
