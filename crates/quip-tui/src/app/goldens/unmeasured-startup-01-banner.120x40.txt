@@ -1,0 +1,40 @@
+  ⣠⣤⣤⣤⣤⣄⡀
+ ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
+ ⣿⣿  ⢤⣤⣌⠻⡇   escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+ ⠻⢿⣷⣶⣶⣿⣿⣷⡀    Press ctrl+o to show full startup help and loaded resources.
+   ⠉⠉⠉⠉⠉⠛⠛⠂
+ Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
+
+ Loaded 8 skills, 2 context files
+ 1 problem loading skills · 2 skills have differing copies; first copies used · ctrl+o for details
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Capacity not measured: conservative 262,144-token context. /probe measures it (about 8 min).
+ /probe measure  esc dismiss
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/262k (auto)                                                                         (local) qwen-abliterated • high
