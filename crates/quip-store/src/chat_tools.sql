@@ -1,4 +1,4 @@
--- Each chat's tool flags (Pi's --tools, --exclude-tools, --no-tools,
+-- Each chat's tool flags (the reference CLI's --tools, --exclude-tools, --no-tools,
 -- --no-builtin-tools and --no-mcp) with their revision. They cap the tools the
 -- chat and its descendants may use, so a build before this step, which would
 -- ignore them, must refuse the journal by its version. The first non-default

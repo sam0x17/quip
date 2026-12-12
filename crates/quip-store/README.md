@@ -186,7 +186,7 @@ the chats it spawns within about a minute share the start of their IDs, so the
 start of the user's own chat never names a newer sub-agent chat. A reference
 with a character no ID has names none.
 
-`SetChatTools` saves a chat's tool flags (`ToolFlags`: Pi's `--tools`,
+`SetChatTools` saves a chat's tool flags (`ToolFlags`: the reference CLI's `--tools`,
 `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`) under
 the revision of its tool flag record, which starts at 0 and is separate from
 the metadata revision. It refuses deleted chats, invalid flags and a stale

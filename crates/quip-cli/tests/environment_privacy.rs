@@ -619,7 +619,7 @@ impl Fixture {
             ("CLAUDE_CONFIG_DIR".into(), marked("claude")),
             ("CODEX_HOME".into(), marked("codex")),
             // Global instructions, under `HOME`.
-            ("PI_CODING_AGENT_DIR".into(), "~/agent".into()),
+            (compat::AGENT_DIR_VAR.into(), "~/agent".into()),
             ("QUIP_PRIVACY_MARKER".into(), value.into()),
             ("QUIP_PRIVACY_EXPECTED".into(), value.into()),
             ("QUIP_PRIVACY_SNAPSHOT".into(), label.into()),

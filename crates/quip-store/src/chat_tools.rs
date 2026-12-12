@@ -1,4 +1,4 @@
-//! Each chat's saved tool flags: Pi's `--tools`, `--exclude-tools`,
+//! Each chat's saved tool flags: the reference CLI's `--tools`, `--exclude-tools`,
 //! `--no-tools`, `--no-builtin-tools` and `--no-mcp` intent, which caps the
 //! tools the chat and its descendants may use.
 //!

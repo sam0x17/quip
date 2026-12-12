@@ -7,7 +7,7 @@ use super::{After, Pending, Update, refusal};
 use quip_types::ProtocolError;
 
 /// The status when the daemon refuses the take after a pause, with its
-/// reason. This is pi-extras' overflow text, which the wave-2 plan adopts,
+/// reason. This is client-extras' overflow text, which the wave-2 plan adopts,
 /// without its `Requesting pause; waiting for tool cleanup.` tail: the pause
 /// went first and the daemon accepted it before the take was sent.
 pub(super) fn stays_queued(reason: &str) -> String {
