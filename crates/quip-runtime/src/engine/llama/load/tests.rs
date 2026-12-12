@@ -196,7 +196,7 @@ impl Harness {
         let offload = Offload {
             placement,
             gpu: fake.gpu_read(),
-            expected: ExpectedVram::open(records.path(), PRESET.into(), context),
+            expected: ExpectedVram::open(records.path(), PRESET.into(), context, 1),
             estimate,
             split: None,
         };
@@ -252,7 +252,7 @@ impl Harness {
         let offload = Offload {
             placement,
             gpu: fake.gpu_read(),
-            expected: ExpectedVram::open(records.path(), PRESET.into(), context),
+            expected: ExpectedVram::open(records.path(), PRESET.into(), context, counts.len()),
             estimate,
             split: Some(SplitLoad {
                 layout: *q3_layout(),
@@ -314,8 +314,8 @@ impl Harness {
         self.gate.check_dispatch().await
     }
 
-    /// The last full load the loader has recorded.
-    fn recorded(&self) -> Option<FullLoad> {
+    /// The last full load the loader has recorded, on each GPU.
+    fn recorded(&self) -> Option<Vec<FullLoad>> {
         self.gate.loader.offload.as_ref()?.expected.last()
     }
 }
@@ -732,10 +732,10 @@ async fn a_full_load_records_the_workers_vram() {
     harness.dispatch().await.unwrap();
     assert_eq!(
         harness.recorded(),
-        Some(FullLoad {
+        Some(vec![FullLoad {
             worker_mib: WORKER_MIB,
             free_after_mib: FREE_AFTER_MIB,
-        })
+        }])
     );
 }
 
@@ -793,8 +793,8 @@ async fn recorded_harness(memory: Option<serde_json::Value>) -> Harness {
 
 async fn recorded_harness_with(memory: Option<serde_json::Value>, load: FullLoad) -> Harness {
     let records = private_temp();
-    ExpectedVram::open(records.path(), PRESET.into(), CONTEXT)
-        .record(load)
+    ExpectedVram::open(records.path(), PRESET.into(), CONTEXT, 1)
+        .record(vec![load])
         .await;
     Harness::gpu_recorded(FULL_RSS_KIB, memory, timing(), records).await
 }
@@ -820,7 +820,7 @@ async fn a_worker_below_the_recorded_vram_is_unloaded_as_spilled_without_the_mem
     );
     assert_unloaded(&harness, worker).await;
     // A spilled load never replaces the record.
-    assert_eq!(harness.recorded().unwrap().worker_mib, WORKER_MIB);
+    assert_eq!(harness.recorded().unwrap()[0].worker_mib, WORKER_MIB);
 }
 
 #[tokio::test]
@@ -843,10 +843,10 @@ async fn a_stale_vram_record_is_replaced_when_both_direct_signals_say_full() {
     assert_eq!(harness.fake.unload_requests(), 0);
     assert_eq!(
         harness.recorded(),
-        Some(FullLoad {
+        Some(vec![FullLoad {
             worker_mib: WORKER_MIB,
             free_after_mib: 23_730 + FREE_AFTER_MIB - WORKER_MIB,
-        })
+        }])
     );
 }
 
@@ -858,7 +858,7 @@ async fn a_worker_within_the_recorded_vram_is_verified_and_recorded_again() {
         .with(|state| state.gpu.worker_mib = Some(WORKER_MIB - 100));
     harness.dispatch().await.unwrap();
     assert_eq!(harness.fake.unload_requests(), 0);
-    assert_eq!(harness.recorded().unwrap().worker_mib, WORKER_MIB - 100);
+    assert_eq!(harness.recorded().unwrap()[0].worker_mib, WORKER_MIB - 100);
 }
 
 /// The recorded worker VRAM and the 1,024 MiB reserve.
@@ -1630,8 +1630,8 @@ async fn allow_partial_offload_keeps_a_spilled_load_with_a_notice() {
 /// A split load that fit only after llama.cpp turned pipeline parallelism
 /// off, as at the receipt's context once free memory shrank below what it
 /// measured, has the model entirely on the GPUs, so it is kept with a
-/// notice and never recorded as a full load. A later load that keeps
-/// parallelism ends the notice.
+/// notice but writes no VRAM records. A later load that keeps parallelism
+/// ends the notice and records each GPU.
 #[tokio::test]
 async fn a_split_load_without_pipeline_parallelism_is_kept_with_a_notice() {
     let context = 765_952;
@@ -1655,8 +1655,7 @@ async fn a_split_load_without_pipeline_parallelism_is_kept_with_a_notice() {
     assert!(monitor.record().unwrap().loads.is_empty());
     assert_eq!(harness.recorded(), None);
 
-    // After an idle unload, a load that keeps parallelism clears it. A
-    // split is still never recorded: one GPU reading does not cover it.
+    // After an idle unload, a load that keeps parallelism clears it.
     harness.fake.control().unload(MODEL).await.unwrap();
     harness.fake.wait_for("unloaded").await;
     harness.fake.with(|state| {
@@ -1665,7 +1664,11 @@ async fn a_split_load_without_pipeline_parallelism_is_kept_with_a_notice() {
     harness.dispatch().await.unwrap();
     assert_eq!(harness.fake.load_requests(), 2);
     assert_eq!(monitor.status(), None);
-    assert_eq!(harness.recorded(), None);
+    let full = FullLoad {
+        worker_mib: WORKER_MIB,
+        free_after_mib: FREE_AFTER_MIB,
+    };
+    assert_eq!(harness.recorded(), Some(vec![full; 2]));
 }
 
 /// A split load with one GPU short of its share is spilled, and the
@@ -2023,4 +2026,137 @@ async fn a_failed_split_load_names_what_each_gpu_had_free() {
         .await
         .unwrap();
     assert_eq!(harness.fake.load_requests(), 3);
+}
+
+/// GPU 1's worker VRAM after a full load of the split, and its free memory
+/// then.
+const GPU_1_LOAD: FullLoad = FullLoad {
+    worker_mib: 22_150,
+    free_after_mib: 2_060,
+};
+
+/// The split harness, with GPU 1 holding [`GPU_1_LOAD`] when loaded.
+async fn split_with_gpu_1_load() -> Harness {
+    let harness = Harness::split(SPLIT_CONTEXT, 4).await;
+    harness.fake.with(|state| {
+        let gpu = &mut state.more_gpus[0];
+        gpu.worker_mib = Some(GPU_1_LOAD.worker_mib);
+        gpu.idle_free_mib = GPU_1_LOAD.worker_mib + GPU_1_LOAD.free_after_mib;
+    });
+    harness
+}
+
+#[tokio::test]
+async fn a_full_split_load_records_each_gpu_and_the_next_load_needs_each_measurement() {
+    let harness = split_with_gpu_1_load().await;
+    harness.dispatch().await.unwrap();
+    let gpu_0 = FullLoad {
+        worker_mib: WORKER_MIB,
+        free_after_mib: FREE_AFTER_MIB,
+    };
+    assert_eq!(harness.recorded(), Some(vec![gpu_0, GPU_1_LOAD]));
+    // Each GPU's worker VRAM and the reserve, which both loads left free.
+    assert_eq!(
+        harness.gate.loader.need(),
+        Some(LoadNeed {
+            context_tokens: SPLIT_CONTEXT,
+            mib: vec![WORKER_MIB + 1_024, GPU_1_LOAD.worker_mib + 1_024],
+            source: NeedSource::Measured,
+        })
+    );
+
+    // After an idle unload, a display on GPU 1 holds the next load.
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    harness.fake.with(|state| {
+        state.more_gpus[0].non_compute_mib =
+            GPU_1_LOAD.worker_mib + GPU_1_LOAD.free_after_mib - 23_173;
+    });
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            assert_eq!(
+                harness.waiting().unwrap(),
+                format!(
+                    "GPU 1 (GPU-00000001…) has 23,173 MiB free; its share of the 765,952-token \
+                     context needs 23,174 MiB. No compute process accounts for the memory in use \
+                     on GPU 1: it is non-compute GPU memory use (display or graphics). \
+                     {WITHOUT_GPU_1}"
+                )
+            );
+            harness
+                .fake
+                .with(|state| state.more_gpus[0].non_compute_mib -= 1);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+}
+
+#[tokio::test]
+async fn a_split_load_beside_another_compute_job_on_any_gpu_records_nothing() {
+    let harness = split_with_gpu_1_load().await;
+    // The other job starts on GPU 1 while the model loads.
+    harness
+        .fake
+        .with(|state| state.load_delay = Duration::from_millis(300));
+    harness
+        .dispatch_while(async {
+            eventually("the load request", || harness.fake.load_requests() == 1).await;
+            harness.fake.with(|state| {
+                state.more_gpus[0].idle_free_mib += 600;
+                state.more_gpus[0].foreign = python(600);
+            });
+            harness.clock.slept(1).await;
+            harness
+                .fake
+                .with(|state| state.more_gpus[0].foreign.clear());
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.recorded(), None);
+    assert_eq!(harness.fake.unload_requests(), 0);
+}
+
+#[tokio::test]
+async fn a_worker_below_its_record_on_one_gpu_of_a_split_is_unloaded_and_names_the_gpu() {
+    let harness = split_with_gpu_1_load().await;
+    harness.dispatch().await.unwrap();
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    // The router sends no memory report and the file-backed RSS looks
+    // full, but GPU 1's worker sits 175 MiB below its record, past the 128
+    // MiB band.
+    harness.fake.with(|state| {
+        state.memory = None;
+        state.more_gpus[0].worker_mib = Some(GPU_1_LOAD.worker_mib - 175);
+    });
+    // The same load fit before, so the dispatch waits.
+    let mut dispatch = Box::pin(harness.dispatch());
+    tokio::select! {
+        result = &mut dispatch => panic!("a spilled load must wait, not end with {result:?}"),
+        () = harness.clock.slept(1) => {}
+    }
+    let message = harness.waiting().unwrap();
+    drop(dispatch);
+    assert!(
+        message.starts_with(
+            "llama.cpp put part of local-qwen4 on the CPU: the worker holds 21,975 MiB of GPU 1 \
+             (GPU-00000001…); the last full load of this context held 22,150 MiB there, and a \
+             full load holds at least 22,022 MiB, so Quip unloaded it."
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("a change in the GPUs' compute processes"),
+        "{message}"
+    );
+    // The idle unload and the spilled load's.
+    assert_eq!(harness.fake.unload_requests(), 2);
+    assert_eq!(harness.fake.status(), "unloaded");
+    assert_eq!(harness.fake.with(|state| state.workers.len()), 2);
+    // A spilled load never replaces the records.
+    assert_eq!(harness.recorded().unwrap()[1], GPU_1_LOAD);
 }

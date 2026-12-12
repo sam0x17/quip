@@ -722,7 +722,9 @@ impl LlamaOracle {
     fn placement_message(&self, verdict: &Verdict) -> String {
         let model = &self.router.model_id;
         match verdict {
-            Verdict::Spilled(evidence @ Evidence::DeviceShort { .. }) => {
+            Verdict::Spilled(
+                evidence @ (Evidence::DeviceShort { .. } | Evidence::DeviceVramShort { .. }),
+            ) => {
                 format!("llama.cpp put part of {model} on the CPU: {evidence}")
             }
             Verdict::Spilled(evidence) => format!(
@@ -769,7 +771,7 @@ impl Oracle for LlamaOracle {
             Some(worker) => self.placement.rss_file(worker).await,
             None => None,
         };
-        let verdict = self.placement.classify(report.as_ref(), rss_file, None);
+        let verdict = self.placement.classify(report.as_ref(), rss_file, &[]);
         let facts = self.facts(&verdict, report.as_ref(), rss_file);
         let memory = self.memory().await;
         // A load that fit only without pipeline parallelism did not fit.

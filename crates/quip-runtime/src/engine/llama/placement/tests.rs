@@ -653,7 +653,7 @@ fn a_split_load_is_full_when_each_gpu_holds_its_share() {
     let expected = split(&counts, None);
     let full = memory_report(split_memory(&counts, 184_320, 4), 2);
     assert_eq!(
-        check(&expected, full.as_ref(), Some(gib(0.55)), None),
+        check(&expected, full.as_ref(), Some(gib(0.55)), &[]),
         Verdict::Full
     );
     assert_eq!(
@@ -670,7 +670,7 @@ fn a_split_load_is_full_when_each_gpu_holds_its_share() {
     let mut spilled = full.clone().unwrap();
     spilled.devices[1].model -= moved;
     spilled.host.model += moved;
-    let verdict = check(&expected, Some(&spilled), Some(gib(0.55)), None);
+    let verdict = check(&expected, Some(&spilled), Some(gib(0.55)), &[]);
     let Verdict::Spilled(evidence) = verdict else {
         panic!("{verdict:?}")
     };
@@ -687,7 +687,7 @@ fn a_split_load_is_full_when_each_gpu_holds_its_share() {
     moved.devices[0].model -= 512 * MIB;
     moved.devices[1].model += 512 * MIB;
     assert!(matches!(
-        check(&expected, Some(&moved), Some(gib(0.55)), None),
+        check(&expected, Some(&moved), Some(gib(0.55)), &[]),
         Verdict::Spilled(Evidence::DeviceShort { ref label, .. }) if label.starts_with("GPU 0 ")
     ));
     // Within 1% of each share is full.
@@ -695,7 +695,7 @@ fn a_split_load_is_full_when_each_gpu_holds_its_share() {
     close.devices[1].model = shares[1] * 99 / 100 + 1;
     close.host.model += shares[1] - close.devices[1].model;
     assert_eq!(
-        check(&expected, Some(&close), Some(gib(0.55)), None),
+        check(&expected, Some(&close), Some(gib(0.55)), &[]),
         Verdict::Full
     );
 
@@ -706,13 +706,66 @@ fn a_split_load_is_full_when_each_gpu_holds_its_share() {
         gpu.model_bytes = None;
     }
     assert_eq!(
-        check(&partial, Some(&moved), Some(gib(0.55)), None),
+        check(&partial, Some(&moved), Some(gib(0.55)), &[]),
         Verdict::Full
     );
     assert!(matches!(
-        check(&partial, Some(&spilled), Some(gib(0.55)), None),
+        check(&partial, Some(&spilled), Some(gib(0.55)), &[]),
         Verdict::Spilled(Evidence::GpuShort { .. })
     ));
+}
+
+/// Each GPU of a split is held to the band around its own record.
+#[test]
+fn each_gpu_of_a_split_is_held_to_its_own_worker_vram_record() {
+    let counts = [20, 22];
+    let expected = split(&counts, None);
+    let full = memory_report(split_memory(&counts, 184_320, 4), 2);
+    let worker = |gpu_0: u64, gpu_1: u64| {
+        [
+            WorkerVram {
+                used_mib: gpu_0,
+                expected_mib: 22_880,
+            },
+            WorkerVram {
+                used_mib: gpu_1,
+                expected_mib: 22_150,
+            },
+        ]
+    };
+    let rss = Some(gib(0.55));
+    assert_eq!(
+        check(&expected, None, rss, &worker(22_880, 22_150)),
+        Verdict::Full
+    );
+    // GPU 1 sits 175 MiB below its record, past the 128 MiB band, though
+    // GPU 0 is within its own.
+    let short = worker(22_880, 21_975);
+    let verdict = check(&expected, None, rss, &short);
+    let Verdict::Spilled(evidence) = verdict else {
+        panic!("{verdict:?}")
+    };
+    assert_eq!(
+        evidence,
+        Evidence::DeviceVramShort {
+            label: "GPU 1 (GPU-00000001…)".into(),
+            used: 21_975,
+            expected: 22_150,
+            minimum: 22_022,
+        }
+    );
+    assert_eq!(
+        evidence.to_string(),
+        "the worker holds 21,975 MiB of GPU 1 (GPU-00000001…); the last full load of this \
+         context held 22,150 MiB there, and a full load holds at least 22,022 MiB"
+    );
+    // A GPU above its band makes the signal abstain, leaving the RSS.
+    assert_eq!(
+        check(&expected, None, rss, &worker(23_200, 22_150)),
+        Verdict::Full
+    );
+    // Two direct signals that agree on a full load outrank the records.
+    assert_eq!(check(&expected, full.as_ref(), rss, &short), Verdict::Full);
 }
 
 /// With pipeline parallelism expected and one copy's size known, the `Host`
@@ -727,7 +780,7 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
         let kept = memory_report(split_memory(&counts, context, 4), 2);
         let dropped = memory_report(split_memory(&counts, context, 1), 2);
         assert_eq!(
-            check(&expected, kept.as_ref(), Some(gib(0.55)), None),
+            check(&expected, kept.as_ref(), Some(gib(0.55)), &[]),
             Verdict::Full,
             "{context}"
         );
@@ -740,7 +793,7 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
             Some(false)
         );
         assert_eq!(
-            check(&expected, dropped.as_ref(), Some(gib(0.55)), None),
+            check(&expected, dropped.as_ref(), Some(gib(0.55)), &[]),
             Verdict::FellBack,
             "{context}"
         );
@@ -753,21 +806,21 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
                 &split(&counts, None),
                 dropped.as_ref(),
                 Some(gib(0.55)),
-                None
+                &[]
             ),
             Verdict::Full
         );
         let mut unmeasured = expected.clone();
         unmeasured.split.as_mut().unwrap().copy_bytes_per_token = None;
         assert_eq!(
-            check(&unmeasured, dropped.as_ref(), Some(gib(0.55)), None),
+            check(&unmeasured, dropped.as_ref(), Some(gib(0.55)), &[]),
             Verdict::Full
         );
         // A spilled load is spilled, whatever its compute bytes.
         let mut spilled = dropped.clone().unwrap();
         spilled.devices[1].model /= 2;
         assert!(matches!(
-            check(&expected, Some(&spilled), Some(gib(0.55)), None),
+            check(&expected, Some(&spilled), Some(gib(0.55)), &[]),
             Verdict::Spilled(_)
         ));
     }
@@ -791,7 +844,7 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
             &split(&counts, Some(context)),
             Some(&unknown),
             Some(gib(0.55)),
-            None
+            &[]
         ),
         Verdict::Full
     );
@@ -834,7 +887,7 @@ fn the_pipeline_check_abstains_until_a_split_measures_one_copy() {
             let mut report = kept.clone();
             report.host.compute = Some(copies * one_copy(context));
             assert_eq!(
-                check(&launch, Some(&report), Some(gib(0.55)), None),
+                check(&launch, Some(&report), Some(gib(0.55)), &[]),
                 Verdict::Full,
                 "{context} with {copies} copies"
             );

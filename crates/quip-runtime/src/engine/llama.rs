@@ -665,9 +665,10 @@ impl LlamaEngine {
         // Only GPU offload is checked for placement; the CPU profile holds
         // everything in host memory by design. The report stream reads a
         // row for each GPU the expectation names.
+        let gpus = expected.gpus();
         let reports = device
             .as_ref()
-            .map(|_| placement::MemoryReports::for_gpus(expected.gpus()));
+            .map(|_| placement::MemoryReports::for_gpus(gpus));
         let offload = device
             .zip(reports.clone())
             .map(|(device, reports)| load::Offload {
@@ -677,6 +678,7 @@ impl LlamaEngine {
                     &lease_directory,
                     preset_digest,
                     config.context_tokens,
+                    gpus,
                 ),
                 // The placement's GPU bytes are the weights the backend
                 // allocates, without the prediction block, and the

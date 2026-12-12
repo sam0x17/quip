@@ -21,8 +21,9 @@
 //!
 //! A model split across several GPUs is admitted on each: every GPU must
 //! have no other compute process and the free memory its own share needs,
-//! and the host must also have the split's pinned graph inputs available
-//! beside the 16 GiB floor. A GPU of the split that the driver no longer
+//! from that GPU's record of the last full load or its part of the
+//! estimate, and the host must also have the split's pinned graph inputs
+//! available beside the 16 GiB floor. A GPU of the split that the driver no longer
 //! lists refuses the dispatch until the engine restarts without it.
 //!
 //! A load that spills, or that fails, is unloaded and waits the same way when
@@ -286,7 +287,7 @@ pub(super) struct Offload {
     /// Reads the host and every GPU of the launch without creating a CUDA
     /// context.
     pub gpu: GpuRead,
-    /// The last full load of this preset and context.
+    /// The last full load of this preset and context on each GPU.
     pub expected: ExpectedVram,
     /// The planning estimate of the worker's VRAM for this model and
     /// backend build, which sizes a load until a full load is recorded.
@@ -586,9 +587,11 @@ impl Loader {
         let weights = offload.placement.expected();
         let (mib, source) = match (offload.expected.last(), offload.estimate, &offload.split) {
             // A load that fit with less than the reserve free does not wait
-            // for more. A split's records arrive with its per-GPU sizes.
-            (Some(last), _, None) => (
-                vec![last.worker_mib + RESERVE_MIB.min(last.free_after_mib)],
+            // for more, on any GPU.
+            (Some(last), _, _) => (
+                last.iter()
+                    .map(|last| last.worker_mib + RESERVE_MIB.min(last.free_after_mib))
+                    .collect(),
                 NeedSource::Measured,
             ),
             (_, Some(estimate), None) => (
@@ -818,25 +821,28 @@ impl Loader {
             None => None,
         };
         let gpu = self.gpu_state().await;
-        // The worker's VRAM on the launch's only GPU. A split's arrives with
-        // its per-GPU records.
+        // The worker's VRAM on each GPU of the launch, when the driver
+        // reports it on every one.
         let used = gpu
             .as_ref()
             .zip(worker)
-            .and_then(|(gpu, worker)| gpu.worker_mib(worker.pid))
-            .and_then(|used| match used[..] {
-                [used] => Some(used),
-                _ => None,
-            });
-        let vram = offload
+            .and_then(|(gpu, worker)| gpu.worker_mib(worker.pid));
+        let vram: Vec<WorkerVram> = offload
             .expected
             .last()
-            .zip(used)
-            .map(|(last, used_mib)| WorkerVram {
-                used_mib,
-                expected_mib: last.worker_mib,
-            });
-        let verdict = placement.classify(report.as_ref(), resident, vram);
+            .zip(used.as_ref())
+            .filter(|(last, used)| last.len() == used.len())
+            .map(|(last, used)| {
+                last.iter()
+                    .zip(used)
+                    .map(|(last, &used_mib)| WorkerVram {
+                        used_mib,
+                        expected_mib: last.worker_mib,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let verdict = placement.classify(report.as_ref(), resident, &vram);
         if verdict.is_full() {
             // The model is entirely on the GPUs, so a load whose pipeline
             // parallelism llama.cpp turned off is kept, with a notice.
@@ -846,18 +852,23 @@ impl Loader {
             }
             state.worker = worker;
             state.kept = None;
-            // Another compute job could have changed what the GPU had free,
-            // and a load that fell back is never a measurement.
-            if let (Some(gpu), Some(worker_mib)) = (&gpu, used)
+            // Another compute job on any GPU could have changed what it had
+            // free, and a load that fell back is never a measurement.
+            if let (Some(gpu), Some(used)) = (&gpu, used)
                 && !gpu.busy()
                 && !fell_back
             {
                 offload
                     .expected
-                    .record(FullLoad {
-                        worker_mib,
-                        free_after_mib: gpu.devices[0].free_mib,
-                    })
+                    .record(
+                        used.iter()
+                            .zip(&gpu.devices)
+                            .map(|(&worker_mib, device)| FullLoad {
+                                worker_mib,
+                                free_after_mib: device.free_mib,
+                            })
+                            .collect(),
+                    )
                     .await;
             }
             return Ok(());
@@ -896,7 +907,9 @@ impl Loader {
     fn kept_message(&self, verdict: &Verdict) -> String {
         let model = &self.router.model_id;
         let what = match verdict {
-            Verdict::Spilled(evidence @ Evidence::DeviceShort { .. }) => {
+            Verdict::Spilled(
+                evidence @ (Evidence::DeviceShort { .. } | Evidence::DeviceVramShort { .. }),
+            ) => {
                 format!("llama.cpp put part of {model} on the CPU: {evidence}")
             }
             Verdict::Spilled(evidence) => {
@@ -923,7 +936,9 @@ impl Loader {
             "Quip asked llama.cpp to unload it but could not confirm the unload"
         };
         match verdict {
-            Verdict::Spilled(evidence @ Evidence::DeviceShort { .. }) => format!(
+            Verdict::Spilled(
+                evidence @ (Evidence::DeviceShort { .. } | Evidence::DeviceVramShort { .. }),
+            ) => format!(
                 "llama.cpp put part of {model} on the CPU: {evidence}, so {action}{}",
                 self.hint()
             ),

@@ -43,8 +43,10 @@
 //! [`PIPELINE_DETECT_RATIO`] copies the load reads as
 //! [`Verdict::FellBack`]. How many bytes one copy takes is not measured on
 //! a split yet, so [`PIPELINE_COPY_BYTES_PER_TOKEN`] is `None` and the check
-//! abstains. These rules have their own identity, [`rules_identity_multi`],
-//! so a one-GPU receipt keeps its digest.
+//! abstains. The worker VRAM signal holds each GPU to the last full load's
+//! record for that GPU, and a spill names the GPU. These rules have their
+//! own identity, [`rules_identity_multi`], so a one-GPU receipt keeps its
+//! digest.
 
 #[cfg(test)]
 mod tests;
@@ -307,6 +309,15 @@ pub(super) enum Evidence {
         expected: u64,
         minimum: u64,
     },
+    /// The worker holds less of one GPU of a split than the last full load
+    /// did there, in MiB.
+    DeviceVramShort {
+        /// Such as `GPU 1 (GPU-f3a81c52…)`.
+        label: String,
+        used: u64,
+        expected: u64,
+        minimum: u64,
+    },
     NoSignals,
     WorkerUnreadable,
 }
@@ -351,6 +362,19 @@ impl fmt::Display for Evidence {
                 f,
                 "the worker holds {} MiB of GPU memory; the last full load of this context held {} \
                  MiB, and a full load holds at least {} MiB",
+                grouped(used),
+                grouped(expected),
+                grouped(minimum)
+            ),
+            Self::DeviceVramShort {
+                ref label,
+                used,
+                expected,
+                minimum,
+            } => write!(
+                f,
+                "the worker holds {} MiB of {label}; the last full load of this context held {} \
+                 MiB there, and a full load holds at least {} MiB",
                 grouped(used),
                 grouped(expected),
                 grouped(minimum)
@@ -461,19 +485,24 @@ pub(super) fn classify(
     rss_file: Option<u64>,
     vram: Option<WorkerVram>,
 ) -> Verdict {
-    check(&Expectation::one(expected), report.as_ref(), rss_file, vram)
+    check(
+        &Expectation::one(expected),
+        report.as_ref(),
+        rss_file,
+        vram.as_slice(),
+    )
 }
 
 /// Classify one load against `expected` from the router's memory report,
-/// the worker's file-backed RSS in bytes and the worker's VRAM against the
-/// last full load. A full load of a split that pipeline parallelism was
-/// expected for, and whose report shows llama.cpp dropped it, is
-/// [`Verdict::FellBack`].
+/// the worker's file-backed RSS in bytes and the worker's VRAM on each GPU
+/// against the last full load's there, in CUDA order and empty without one.
+/// A full load of a split that pipeline parallelism was expected for, and
+/// whose report shows llama.cpp dropped it, is [`Verdict::FellBack`].
 pub(super) fn check(
     expected: &Expectation,
     report: Option<&MemoryReport>,
     rss_file: Option<u64>,
-    vram: Option<WorkerVram>,
+    vram: &[WorkerVram],
 ) -> Verdict {
     let weights = expected.weights;
     let reported = report.map(|report| expected.report(report));
@@ -489,17 +518,36 @@ pub(super) fn check(
     });
     // Two direct signals that agree on a full load outrank the record.
     let direct_full = matches!((&reported, &resident), (Some(Ok(())), Some(Ok(()))));
-    let held = vram.filter(|_| !direct_full).and_then(|vram| {
-        if vram.used_mib < vram.minimum_mib() {
-            Some(Err(Evidence::VramShort {
-                used: vram.used_mib,
-                expected: vram.expected_mib,
-                minimum: vram.minimum_mib(),
+    // Each GPU is held to its own record's band: one below it is a spill,
+    // and one above it makes the signal abstain.
+    let short = vram
+        .iter()
+        .enumerate()
+        .find(|(_, vram)| vram.used_mib < vram.minimum_mib());
+    let held = match short {
+        _ if direct_full || vram.is_empty() => None,
+        Some((index, vram)) => {
+            let (used, minimum) = (vram.used_mib, vram.minimum_mib());
+            let split = expected.split.as_ref();
+            Some(Err(match split.and_then(|split| split.gpus.get(index)) {
+                Some(gpu) => Evidence::DeviceVramShort {
+                    label: gpu.label.clone(),
+                    used,
+                    expected: vram.expected_mib,
+                    minimum,
+                },
+                None => Evidence::VramShort {
+                    used,
+                    expected: vram.expected_mib,
+                    minimum,
+                },
             }))
-        } else {
-            (vram.used_mib <= vram.maximum_mib()).then_some(Ok(()))
         }
-    });
+        None => vram
+            .iter()
+            .all(|vram| vram.used_mib <= vram.maximum_mib())
+            .then_some(Ok(())),
+    };
     let signals = [reported, resident.clone(), held];
     if let Some(evidence) = signals
         .iter()
@@ -655,7 +703,7 @@ impl PlacementCheck {
         &self,
         report: Option<&MemoryReport>,
         rss_file: Option<u64>,
-        vram: Option<WorkerVram>,
+        vram: &[WorkerVram],
     ) -> Verdict {
         check(&self.expected, report, rss_file, vram)
     }
