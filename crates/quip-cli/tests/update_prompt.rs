@@ -734,3 +734,64 @@ fn ctrl_c_at_the_prompt_prints_the_launch_warnings_before_exiting() {
     assert!(fixture.cargo_calls().is_empty());
     assert!(fixture.proxied().is_empty());
 }
+
+/// Once the prompt has listened for Ctrl-C, a press no longer ends the
+/// process by itself. A `--session` launch that the user lets go on with
+/// **Not now** and that then waits for a daemon an update has stopped
+/// still ends on Ctrl-C, with exit 130, instead of waiting out the
+/// update's patience.
+#[test]
+fn ctrl_c_ends_a_wait_for_the_daemon_after_the_prompt() {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new();
+    // No daemon listens, and an update is replacing it.
+    fs::remove_file(fixture.state.path().join("daemon.sock")).unwrap();
+    let config = fixture.root.path().join("config");
+    let service = config.join("service");
+    fs::create_dir_all(&service).unwrap();
+    // The settings store reads only a private configuration directory.
+    for directory in [&config, &service] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        service.join("update.json"),
+        serde_json::json!({"candidate": {"executable": service.join("bin/quip")}}).to_string(),
+    )
+    .unwrap();
+    let mut command = fixture.command();
+    command
+        .args(["--session", "3f2a9c1e-0000-4000-8000-000000000000"])
+        .process_group(0);
+    let mut session = Session::start(command);
+    session.wait_for("Skip this version");
+    std::thread::sleep(SETTLE);
+    session.type_keys("2");
+    session.wait_for("quip: Updating Quip…");
+    let mut child = session.child.take().unwrap();
+    let group = Pid::from_raw(child.id() as i32).unwrap();
+    kill_process_group(group, Signal::INT).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Ctrl-C did not end the wait: {:?}", session.text());
+        }
+        session.read();
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(130), "{:?}", session.text());
+    while session.read() {}
+    assert!(
+        session
+            .text()
+            .contains("quip: interrupted while waiting for the Quip daemon"),
+        "{:?}",
+        session.text()
+    );
+    assert!(fixture.cargo_calls().is_empty());
+}

@@ -166,6 +166,18 @@ pub async fn run_with_settings(
     app::run(paths, launch, terminal, Some(source), presentation).await
 }
 
+/// What a terminal launch says when it could not reach the daemon, or
+/// waited for it and gave up: the error, as the chat's own launch reports
+/// it, so a step the CLI runs before the chat opens exits as the chat
+/// would. A missing daemon, or one that does not accept within the
+/// attempt's limit, is `Unreachable` (exit 8).
+pub fn launch_unavailable(
+    paths: &RuntimePaths,
+    error: quip_runtime::daemon_state::DaemonUnavailableOr,
+) -> TuiError {
+    network::binding::launch_unavailable(paths, error)
+}
+
 /// Identify a slash command that a prompt template can provide: a
 /// [`quip_runtime::turn::template_candidate`] that names none of the
 /// terminal's built-in commands.
