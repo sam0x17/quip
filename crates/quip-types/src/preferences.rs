@@ -20,16 +20,17 @@ pub const MAX_THINKING_MODEL_ID_BYTES: usize = 256;
 /// many bytes.
 pub const MAX_THINKING_LEVEL_BYTES: usize = 32;
 /// The custom system prompt (`system_prompt`) holds at most this many bytes.
-/// A longer prompt is refused with its size, never truncated.
-// Interim preview limit. TODO: restore the earlier install's 1 MiB prompt capacity with
-// blob-backed system sections that preserve compaction and replay before
-// settings migration is complete. Oversized imports must fail, never truncate.
-pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
+/// A longer prompt is refused with its size, never truncated. This is the
+/// earlier install's 1 MiB. A system section over
+/// [`MAX_INLINE_SECTION_BYTES`](crate::MAX_INLINE_SECTION_BYTES) is stored
+/// as a blob, so a prompt this long keeps compaction and replay working;
+/// whether it fits a backend is decided by its measured cost.
+pub const MAX_SYSTEM_PROMPT_BYTES: usize = 1024 * 1024;
 
 /// A custom system prompt longer than [`MAX_SYSTEM_PROMPT_BYTES`]. It names
-/// the prompt's size, never its text: `The custom prompt is 65,537 bytes;
-/// the limit is 65,536 bytes (64 KiB).` With `more`, the reader stopped
-/// counting at `bytes`, and the prompt is longer still.
+/// the prompt's size, never its text: `The custom prompt is 1,048,577
+/// bytes; the limit is 1,048,576 bytes (1 MiB).` With `more`, the reader
+/// stopped counting at `bytes`, and the prompt is longer still.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptTooLarge {
     pub bytes: usize,

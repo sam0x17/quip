@@ -430,3 +430,59 @@ async fn a_temporary_chat_keeps_a_long_custom_prompt_off_the_disk() {
     drop(client);
     daemon.stop().await;
 }
+
+/// A custom prompt, a global `SYSTEM.md` and a global `APPEND_SYSTEM.md`,
+/// each at the 1 MiB limit, reach the request whole. The custom prompt's
+/// section holds the prompt with the addendum after it, more than 2 MiB,
+/// and is stored as one blob, as `SYSTEM.md` is.
+#[tokio::test]
+async fn system_files_and_a_custom_prompt_at_their_limits_are_sent_whole() {
+    let (listener, endpoint) = listener().await;
+    let f = Fixture::new();
+    let fill = |rule: &str| {
+        let mut text = rule.repeat(MAX_SYSTEM_PROMPT_BYTES / rule.len());
+        text.push_str(&".".repeat(MAX_SYSTEM_PROMPT_BYTES - text.len()));
+        text
+    };
+    let system = fill("Follow this replaced policy. ");
+    let append = fill("Apply this global addendum. ");
+    let custom = fill("Keep each change small. ");
+    write(&f.paths.config.join("SYSTEM.md"), &system);
+    write(&f.paths.config.join("APPEND_SYSTEM.md"), &append);
+    // A window that holds the estimate of three such prompts.
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture",
+        std::env::current_exe().unwrap(),
+        8_388_608,
+        4096,
+    )
+    .unwrap();
+    config.base_system_prompt = "product-policy".into();
+    config.custom_system_prompt = custom.as_str().into();
+    config.skill_settings.enabled = false;
+    config.max_active_runs = 1;
+    let (daemon, mut client) = f.start_config(Some(config)).await;
+    let session = f.session(&mut client).await;
+
+    let (body, nodes) = turn(&mut client, &listener, &session).await;
+    let expected = with_untrusted_section(&format!("{system}\n\n{custom}\n\n{append}"));
+    assert!(system_text(&body) == expected, "the system prompt differs");
+    let stored = |name: &str| {
+        system_patches(&nodes)
+            .into_iter()
+            .flat_map(|patch| &patch.sections)
+            .find_map(|(section, text)| (section == name).then(|| text.as_ref()?.blob())?)
+            .unwrap_or_else(|| panic!("{name} must be stored as a blob"))
+            .byte_length
+    };
+    let section = stored("custom_prompt");
+    assert_eq!(section, 2 * MAX_SYSTEM_PROMPT_BYTES as u64 + 2);
+    assert!(section > 2 * 1024 * 1024 && section <= MAX_SECTION_BLOB_BYTES as u64);
+    assert_eq!(
+        stored(SYSTEM_OVERRIDE_SECTION),
+        MAX_SYSTEM_PROMPT_BYTES as u64
+    );
+    drop(client);
+    daemon.stop().await;
+}

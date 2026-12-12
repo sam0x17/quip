@@ -872,6 +872,12 @@ impl ResourceRoots {
 const _: () = assert!(
     quip_tools::resources::MAX_SYSTEM_FILE_BYTES == crate::settings::MAX_SYSTEM_PROMPT_BYTES
 );
+// The custom prompt's section holds the custom prompt, the global
+// `APPEND_SYSTEM.md` and the project instructions (at most 128 KiB, escaped
+// for JSON), so a section with each at its limit is still stored.
+const _: () = assert!(
+    2 * crate::settings::MAX_SYSTEM_PROMPT_BYTES + 512 * 1024 <= quip_types::MAX_SECTION_BLOB_BYTES
+);
 
 #[cfg(test)]
 mod tests {

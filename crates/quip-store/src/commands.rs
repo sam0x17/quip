@@ -1284,7 +1284,8 @@ fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Resu
         blob.media_type != SECTION_MEDIA_TYPE || blob.byte_length > MAX_SECTION_BLOB_BYTES as u64
     }) {
         return Err(StoreError::Invalid(format!(
-            "a system section stored as a blob requires {SECTION_MEDIA_TYPE} and at most 2MiB"
+            "a system section stored as a blob requires {SECTION_MEDIA_TYPE} and at most {} MiB",
+            MAX_SECTION_BLOB_BYTES >> 20
         )));
     }
     match payload {

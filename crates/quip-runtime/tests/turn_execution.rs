@@ -441,7 +441,8 @@ async fn request(listener: &TcpListener) -> (TcpStream, Value) {
         }
     }
     let length = length.expect("bounded JSON request must have content length");
-    assert!(length < 2 * 1024 * 1024);
+    // Room for system prompt files and a custom prompt at their limits.
+    assert!(length < 8 * 1024 * 1024);
     let mut body = vec![0; length];
     bounded(stream.read_exact(&mut body)).await.unwrap();
     (stream.into_inner(), serde_json::from_slice(&body).unwrap())

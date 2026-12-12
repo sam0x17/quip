@@ -277,7 +277,7 @@ fn refused_prompt(bytes: &str) -> String {
     format!("quip: The custom prompt is {bytes} bytes; the limit is {LIMIT_TEXT}.\n")
 }
 
-const LIMIT_TEXT: &str = "65,536 bytes (64 KiB)";
+const LIMIT_TEXT: &str = "1,048,576 bytes (1 MiB)";
 
 /// A custom prompt of exactly the limit, mixing what TOML escapes, saves
 /// through stdin and reads back byte for byte. One byte more is refused by
@@ -338,6 +338,67 @@ fn system_prompt_stdin_takes_the_limit_exactly_and_refuses_one_byte_more() {
         refused_prompt("more than 8,388,608")
     );
     assert!(std::fs::read(&path).unwrap() == before);
+}
+
+/// Whole documents carry a custom prompt of exactly the limit through
+/// `init --stdin` and `update --stdin`. A document whose prompt is one byte
+/// longer is refused by the prompt's size and changes nothing.
+#[test]
+fn stdin_documents_carry_a_custom_prompt_of_exactly_the_limit() {
+    use quip_runtime::MAX_SYSTEM_PROMPT_BYTES;
+    let root = tempfile::tempdir().unwrap();
+    let document = |prompt: &str| {
+        Settings {
+            system_prompt: prompt.to_owned(),
+            ..Settings::default()
+        }
+        .to_toml()
+        .unwrap()
+    };
+    let first = mixed_prompt(MAX_SYSTEM_PROMPT_BYTES);
+    success(&cli(
+        root.path(),
+        &["init", "--stdin"],
+        Some(&document(&first)),
+    ));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    assert!(store.load().unwrap().settings.system_prompt == first);
+
+    let second: String = first.chars().rev().collect();
+    assert_eq!(second.len(), MAX_SYSTEM_PROMPT_BYTES);
+    let updated = cli(
+        root.path(),
+        &["update", "--stdin"],
+        Some(&document(&second)),
+    );
+    success(&updated);
+    assert_eq!(receipt(&updated)["activation"], "next_turn");
+    let saved = store.load().unwrap();
+    assert!(saved.settings.system_prompt == second);
+    assert_eq!(saved.stamp.revision, 1);
+
+    let oversized = format!(
+        "schema_version = 1\nrevision = 1\nsystem_prompt = \"{}\"\n\n[execution]\nmode = \"journal_only\"\n",
+        "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1)
+    );
+    for arguments in [&["update", "--stdin"][..], &["init", "--stdin"][..]] {
+        let refused = cli(root.path(), arguments, Some(&oversized));
+        assert!(!refused.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&refused.stderr),
+            refused_prompt("1,048,577")
+        );
+        let unchanged = store.load().unwrap();
+        assert_eq!(unchanged.stamp, saved.stamp);
+        assert!(unchanged.toml == saved.toml);
+    }
+    let fresh = tempfile::tempdir().unwrap();
+    let refused = cli(fresh.path(), &["init", "--stdin"], Some(&oversized));
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        refused_prompt("1,048,577")
+    );
+    assert!(!fresh.path().join("config/settings.toml").exists());
 }
 
 #[test]

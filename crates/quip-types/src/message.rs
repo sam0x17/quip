@@ -459,8 +459,11 @@ pub const SYSTEM_OVERRIDE_SECTION: &str = "quip:system";
 /// section is stored as a blob and the record holds its [`BlobRef`].
 pub const MAX_INLINE_SECTION_BYTES: usize = 64 * 1024;
 
-/// The largest system section stored as a blob.
-pub const MAX_SECTION_BLOB_BYTES: usize = 2 * 1024 * 1024;
+/// The largest system section stored as a blob. The custom prompt's section
+/// holds the custom prompt, the global `APPEND_SYSTEM.md` and the project
+/// instructions after them, and the first two may each be
+/// [`MAX_SYSTEM_PROMPT_BYTES`](crate::MAX_SYSTEM_PROMPT_BYTES) long.
+pub const MAX_SECTION_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 /// The media type of a system section stored as a blob.
 pub const SECTION_MEDIA_TYPE: &str = "text/plain; charset=utf-8";

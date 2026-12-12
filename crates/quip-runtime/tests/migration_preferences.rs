@@ -177,11 +177,66 @@ fn legacy_settings_snapshots_reject_changes_and_non_utf8_without_echoing_values(
     );
     fs::write(&document, &original).unwrap();
     let reviewed = source.inventory(InventoryLimits::default()).unwrap();
-    assert!(matches!(
-        source.review_preferences(reviewed),
-        Err(SettingsImportError::Settings(_))
-    ));
+    let Err(refused) = source.review_preferences(reviewed) else {
+        panic!("an oversized prompt must stop the review");
+    };
+    assert!(
+        matches!(refused, SettingsImportError::Settings(_)),
+        "{refused}"
+    );
+    assert_eq!(
+        refused.to_string(),
+        "The custom prompt is 1,048,584 bytes; the limit is 1,048,576 bytes (1 MiB)."
+    );
     assert_eq!(fs::read_to_string(document).unwrap(), original);
+}
+
+/// The launcher's `system_prompt` imports byte for byte up to the custom
+/// prompt limit, with characters its TOML escapes. One byte more stops the
+/// review with the prompt's size, before anything is written.
+#[test]
+fn a_legacy_prompt_of_the_limit_imports_exactly_and_one_byte_more_stops_the_review() {
+    let unit = "Quote \"names\" and C:\\paths\\ exactly.\u{7}\r\nCafé λ 🙂 stays.\n";
+    let mut prompt = unit.repeat(MAX_SYSTEM_PROMPT_BYTES / unit.len());
+    prompt.push_str(&"x".repeat(MAX_SYSTEM_PROMPT_BYTES - prompt.len()));
+    let document = |prompt: &str| {
+        let mut document = toml_edit::DocumentMut::new();
+        document["system_prompt"] = toml_edit::value(prompt);
+        document.to_string()
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let source = source(root.path(), document(&prompt).as_bytes());
+    let reviewed = source.inventory(InventoryLimits::default()).unwrap();
+    let preferences = source.review_preferences(reviewed).unwrap();
+    let mut settings = Settings::default();
+    preferences.apply_global(&mut settings).unwrap();
+    assert!(settings.system_prompt == prompt);
+    let store = SettingsStore::open(root.path().join("quip config")).unwrap();
+    store.initialize(settings).unwrap();
+    assert!(store.load().unwrap().settings.system_prompt == prompt);
+
+    let root = tempfile::tempdir().unwrap();
+    prompt.push('x');
+    let original = document(&prompt);
+    let source = self::source(root.path(), original.as_bytes());
+    let reviewed = source.inventory(InventoryLimits::default()).unwrap();
+    let Err(refused) = source.review_preferences(reviewed) else {
+        panic!("a prompt over the limit must stop the review");
+    };
+    assert_eq!(
+        refused.to_string(),
+        "The custom prompt is 1,048,577 bytes; the limit is 1,048,576 bytes (1 MiB)."
+    );
+    assert_eq!(
+        fs::read_to_string(source.config.join("settings.toml")).unwrap(),
+        original
+    );
+    let entries: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, ["old config"]);
 }
 
 #[test]

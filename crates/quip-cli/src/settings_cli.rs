@@ -1003,4 +1003,39 @@ mod tests {
         );
         assert!(edit_document("# original\n", Some(command)).await.is_err());
     }
+
+    /// `quip settings set system_prompt` saves a prompt of exactly the limit
+    /// and refuses one byte more by its size, leaving the file as it was. No
+    /// operating system passes an argument this long to a new process, so
+    /// the command runs in this one.
+    #[tokio::test]
+    async fn settings_set_takes_a_prompt_of_the_limit_and_refuses_one_byte_more() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let set = |value: &str| {
+            SettingsAction::Set(SetSetting {
+                path: "system_prompt".into(),
+                value: Some(value.into()),
+                unset: false,
+                expected: Expected::default(),
+            })
+        };
+        let rule = "Keep each change small. ";
+        let mut prompt = rule.repeat(MAX_SYSTEM_PROMPT_BYTES / rule.len());
+        prompt.push_str(&"x".repeat(MAX_SYSTEM_PROMPT_BYTES - prompt.len()));
+        run(paths.clone(), set(&prompt)).await.unwrap();
+        let saved = store.load().unwrap();
+        assert!(saved.settings.system_prompt == prompt);
+
+        prompt.push('x');
+        let refused = run(paths.clone(), set(&prompt)).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "The custom prompt is 1,048,577 bytes; the limit is 1,048,576 bytes (1 MiB)."
+        );
+        let unchanged = store.load().unwrap();
+        assert_eq!(unchanged.stamp, saved.stamp);
+        assert!(unchanged.toml == saved.toml);
+    }
 }

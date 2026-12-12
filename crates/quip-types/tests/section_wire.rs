@@ -100,5 +100,5 @@ fn text_converts_into_an_inline_section() {
         SectionText::Inline("rules".into())
     );
     assert_eq!(MAX_INLINE_SECTION_BYTES, 65_536);
-    assert_eq!(MAX_SECTION_BLOB_BYTES, 2 * 1_048_576);
+    assert_eq!(MAX_SECTION_BLOB_BYTES, 4 * 1_048_576);
 }
