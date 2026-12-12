@@ -225,9 +225,11 @@ impl Screen {
         }
     }
 
-    /// Apply an operating system command ended by BEL. Only iTerm2's inline images are known:
-    /// one is drawn down from the cursor, as many rows tall as its shape needs at the width it
-    /// names in 9 x 18 pixel cells, and leaves the cursor on its last row, after its columns.
+    /// Apply an operating system command ended by BEL. Only iTerm2's inline images are known,
+    /// sized in cells as Quip sends them: one is drawn down from the cursor over the rows its
+    /// `height` names and leaves the cursor on its last row, after its columns. As iTerm2 does, an
+    /// image wider than the columns left on the row is narrowed to them and loses rows in
+    /// proportion, and one taller than 255 rows is cut to 255.
     fn operating_system_command(&mut self, body: &str) {
         let file = body
             .strip_prefix("1337;File=")
@@ -238,7 +240,6 @@ impl Screen {
             .map(|pair| pair.split_once('=').expect("key=value arguments"))
             .collect();
         assert_eq!(arguments.get("inline"), Some(&"1"), "{arguments:?}");
-        assert_eq!(arguments.get("height"), Some(&"auto"), "{arguments:?}");
         use base64::Engine;
         let data = base64::engine::general_purpose::STANDARD
             .decode(payload)
@@ -248,19 +249,20 @@ impl Screen {
             Some(Ok(data.len())),
             "size names the decoded bytes: {arguments:?}"
         );
-        let columns: usize = arguments
-            .get("width")
-            .expect("a width in cells")
-            .parse()
-            .expect("a width in cells");
-        let pixels = quip_types::image::read_image_dimensions(std::io::Cursor::new(&data))
-            .expect("an image the model can size");
-        let cell = crate::images::CellSize::default();
-        let rows = (columns as u64 * u64::from(cell.width) * u64::from(pixels.height))
-            .div_ceil(u64::from(pixels.width) * u64::from(cell.height))
-            .max(1);
+        let cells = |key: &str| -> usize {
+            arguments
+                .get(key)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_else(|| panic!("{key} in cells: {arguments:?}"))
+        };
+        let (mut columns, mut rows) = (cells("width").max(1), cells("height").max(1));
+        let room = self.width - self.column;
+        if columns > room {
+            rows = (rows * room / columns).max(1);
+            columns = room;
+        }
+        rows = rows.min(255);
         let (row, column) = (self.scrollback.len() + self.row, self.column);
-        let columns = columns.min(self.width - column);
         for line in 0..rows {
             if line > 0 {
                 self.line_feed();
@@ -1419,7 +1421,8 @@ mod tests {
         let mut output = Vec::new();
         super::super::write_lines(&mut output, 30, 10, &lines, &[], &images).unwrap();
         let output = String::from_utf8(output).unwrap();
-        let command = crate::images::iterm2::display(&images[1].as_ref().unwrap().image.base64, 4);
+        let image = images[1].as_ref().unwrap();
+        let command = crate::images::iterm2::display(&image.image.base64, image.fit);
         assert!(
             output.contains(&format!("\x1b[3A{command}\r\n")),
             "{output:?}"
@@ -1449,6 +1452,91 @@ mod tests {
         replay.draw_images(lines.clone(), images.clone());
         replay.assert_shows(&lines);
         assert_eq!(replay.cell_images(), cell_anchors(&images));
+    }
+
+    /// An iTerm2 image of `width` x `height` pixels, sized as the transcript sizes it at most
+    /// `width_cells` wide in a 30-column chat whose cells the client takes to be `cell`.
+    fn sized_iterm2_image(
+        width: u32,
+        height: u32,
+        cell: crate::images::CellSize,
+        width_cells: u16,
+    ) -> RowImage {
+        let mut png = Vec::new();
+        ::image::DynamicImage::ImageRgb8(::image::RgbImage::new(width, height))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        let prepared = crate::images::prepare("image/png", &png, ImageProtocol::Iterm2).unwrap();
+        RowImage {
+            id: 1,
+            fit: crate::images::fit_in(
+                30,
+                width_cells,
+                prepared.dimensions,
+                cell,
+                ImageProtocol::Iterm2,
+            ),
+            image: std::sync::Arc::new(prepared),
+            protocol: ImageProtocol::Iterm2,
+        }
+    }
+
+    /// iTerm2 counts an image's rows from its shape at its own cell size when it is not told
+    /// them: an image whose height limits it has its columns rounded up, so it would take one row
+    /// more than was kept for it even at the cell size the client knows, and a client that takes
+    /// the cells to be narrower than iTerm2's would keep too few rows for any image. Each would
+    /// leave the cursor below the row the writer counts on and send every later update to the
+    /// wrong row. The command names the rows kept, so the image takes exactly them.
+    #[test]
+    fn an_iterm2_image_takes_the_rows_kept_for_it_whatever_its_shape_or_the_cell_size() {
+        let narrow = crate::images::CellSize {
+            width: 8,
+            height: 18,
+        };
+        for (image, rows) in [
+            // 4 columns at 8 x 18 keep 2 rows; iTerm2's 9 x 18 cells would need 3.
+            (sized_iterm2_image(36, 180, narrow, 4), 2),
+            // At most 5 rows, the image is 5 columns wide, which at 9 x 18 cells would need
+            // 6 rows.
+            (
+                sized_iterm2_image(100, 210, crate::images::CellSize::default(), 10),
+                5,
+            ),
+        ] {
+            assert_eq!(image.fit.rows, rows);
+            let command = crate::images::iterm2::display(&image.image.base64, image.fit);
+            assert!(
+                command.contains(&format!(";height={rows}:")),
+                "{:?}",
+                &command[..60]
+            );
+            let mut lines = numbered(2, "line");
+            let mut images = vec![None; 2];
+            images.push(Some(image));
+            lines.extend((0..rows).map(|_| Line::default()));
+            lines.extend(numbered(2, "after"));
+            for height in [6, 12] {
+                let mut replay = Replay::new(30, height);
+                replay.draw_images(lines.clone(), images.clone());
+                replay.assert_shows(&lines);
+                assert_eq!(replay.cell_images(), cell_anchors(&images));
+                let mut edited = lines.clone();
+                edited[0] = Line::raw("line 000 edited");
+                replay.draw_images(edited.clone(), images.clone());
+                replay.assert_shows(&edited);
+                let last = edited.len() - 1;
+                edited[last] = Line::raw("after 001 edited");
+                assert_eq!(
+                    replay.draw_images(edited.clone(), images.clone()),
+                    InlinePlan::InPlace(vec![last])
+                );
+                replay.assert_shows(&edited);
+                assert_eq!(replay.cell_images(), cell_anchors(&images));
+            }
+        }
     }
 
     /// An update that writes over an iTerm2 image's rows clears them with the screen, so it

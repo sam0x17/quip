@@ -166,7 +166,9 @@ journal format or the library APIs.
   on the screen, and is then printed with its rows. `show_images = false`
   keeps the fallback lines.
 - On iTerm2, the regular layout prints tool-result images inline the same
-  way, sending the stored image with iTerm2's inline image command. In
+  way, sending the stored image with iTerm2's inline image command over
+  exactly the rows kept for it, so a tall image or a fractional cell size
+  cannot shift the rows printed after it. In
   fullscreen, iTerm2 images keep their fallback lines, since every frame
   redraws the screen, and the rows an exit leaves print them. A
   `[ui.terminal] images` change at `/reload` reads the images again for the

@@ -927,10 +927,10 @@ fn the_regular_layout_prints_iterm2_images() {
             .all(|line| line.width() == 0)
     );
     let output = String::from_utf8(output).unwrap();
-    let command = crate::images::iterm2::display(&prepared.base64, 25);
+    let command = crate::images::iterm2::display(&prepared.base64, shown.fit);
     assert!(
         command.starts_with(&format!(
-            "\x1b]1337;File=inline=1;size={};width=25;height=auto:",
+            "\x1b]1337;File=inline=1;size={};width=25;height=30:",
             bytes.len()
         )),
         "{command:?}"

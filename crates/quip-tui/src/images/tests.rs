@@ -62,6 +62,39 @@ fn an_unlimited_height_follows_the_width() {
     );
 }
 
+/// iTerm2 shrinks an image taller than 255 rows to that height, so no more rows are kept for one;
+/// kitty's are not limited.
+#[test]
+fn an_iterm2_image_keeps_at_most_the_rows_iterm2_draws() {
+    let square = ImageDimensions {
+        width: 1000,
+        height: 1000,
+    };
+    let cell = CellSize {
+        width: 10,
+        height: 10,
+    };
+    assert_eq!(
+        fit_in(600, 400, square, cell, Iterm2),
+        Fit {
+            columns: 255,
+            rows: 255
+        }
+    );
+    assert_eq!(
+        fit_in(600, 400, square, cell, Kitty),
+        Fit {
+            columns: 400,
+            rows: 400
+        }
+    );
+    // Below the limit both are as the reference agent sizes them.
+    assert_eq!(
+        fit_in(300, 200, square, cell, Iterm2),
+        fit_in(300, 200, square, cell, Kitty)
+    );
+}
+
 #[test]
 fn the_window_size_gives_the_cell_size_or_the_default() {
     assert_eq!(

@@ -123,7 +123,8 @@ fn less_distorted(upper: f64, ideal: f64) -> f64 {
 /// The cells a tool result's image covers in a transcript `width` columns wide, at most
 /// `width_cells` of them (`[ui.terminal] image_width_cells`) and two fewer than the width, and
 /// at most as tall as it is wide in pixels, as the reference agent's image component sizes it
-/// for `protocol`: only kitty's cell counts are chosen to distort the image less.
+/// for `protocol`: only kitty's cell counts are chosen to distort the image less. An iTerm2
+/// image is also at most [`iterm2::MAX_ROWS`] tall, as iTerm2 draws none taller.
 pub(crate) fn fit_in(
     width: u16,
     width_cells: u16,
@@ -133,7 +134,10 @@ pub(crate) fn fit_in(
 ) -> Fit {
     let columns = width.saturating_sub(2).min(width_cells).max(1);
     let rows = (u32::from(columns) * u32::from(cell.width)).div_ceil(u32::from(cell.height.max(1)));
-    let rows = u16::try_from(rows).unwrap_or(u16::MAX).max(1);
+    let mut rows = u16::try_from(rows).unwrap_or(u16::MAX).max(1);
+    if protocol == ImageProtocol::Iterm2 {
+        rows = rows.min(iterm2::MAX_ROWS);
+    }
     fit(
         dimensions,
         columns,

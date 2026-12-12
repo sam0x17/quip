@@ -666,10 +666,11 @@ fn write_rows(
 /// the rows kept for it below its first row are written, so the new lines first scroll the
 /// screen enough for the whole image: the cursor goes back up to the first row to draw it.
 /// kitty leaves the cursor there, so it comes down again; iTerm2 draws down to the image's last
-/// row and leaves the cursor on it. An image taller than the screen cannot be drawn that way:
-/// it is drawn from its first row, where a kitty image runs down over the rows written after it
-/// and an iTerm2 image moves the cursor down over its own rows. An iTerm2 image takes every row
-/// its shape needs, so it is drawn only while all of them are kept for it.
+/// row and leaves the cursor on it, since the command names the rows kept for the image. An
+/// image taller than the screen cannot be drawn that way: it is drawn from its first row, where
+/// a kitty image runs down over the rows written after it and an iTerm2 image moves the cursor
+/// down over its own rows. An iTerm2 image takes every row its command names, so it is drawn
+/// only while all of them are kept for it.
 fn write_lines(
     output: &mut impl Write,
     width: u16,
@@ -703,7 +704,7 @@ fn write_lines(
                     }
                 }
                 ImageProtocol::Iterm2 if reserved + 1 == usize::from(image.fit.rows.max(1)) => {
-                    let command = iterm2::display(&image.image.base64, image.fit.columns);
+                    let command = iterm2::display(&image.image.base64, image.fit);
                     if fits {
                         // The kept rows end at column 0 of a blank row, where the reference
                         // agent's image line starts too.

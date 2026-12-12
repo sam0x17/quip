@@ -7015,15 +7015,23 @@ iTerm2 draws an image into the screen's cells, where it scrolls with the text
 and goes when its rows are cleared, so the regular layout prints it as the
 reference agent does: the rows kept for it are written first, then the cursor
 goes back up to the first of them and an OSC 1337 `File=inline=1` command
-sends the image, `width` set to its columns and `height=auto`. iTerm2 draws it
-down over those rows and leaves the cursor on the last, where the next row
-follows; an image taller than the screen is sent from its first row. An
-iTerm2 image is drawn only over every row kept for it, and an update that
-clears its rows prints it again. In fullscreen, where every frame redraws the
-screen, the reference agent turns iTerm2 images off, and Quip does too: tool
-results keep their fallback lines there. The client still reads the images
-of the calls within a screen of the view, as it reads kitty's, so the rows an
-exit from fullscreen leaves print the iTerm2 images it holds.
+sends the image, `width` and `height` set to the columns and rows kept for it.
+iTerm2 draws it down over those rows, its shape kept within them from their
+top left corner, and leaves the cursor on the last, where the next row
+follows; an image taller than the screen is sent from its first row. The
+reference agent sends `height=auto` instead, which lets iTerm2 count the rows
+at its own fractional cell size: an image whose height limits it then takes
+one row more than was kept, since its columns are rounded up, and any image
+can when the cell size differs from the whole pixels the client knows, which
+leaves later updates a row off. Naming the rows draws the image the same way
+wherever the two counts agree. No iTerm2 image is kept more than 255 rows, the
+most iTerm2 draws. An iTerm2 image is drawn only over every row kept for it,
+and an update that clears its rows prints it again. In fullscreen, where every
+frame redraws the screen, the reference agent turns iTerm2 images off, and
+Quip does too: tool results keep their fallback lines there. The client still
+reads the images of the calls within a screen of the view, as it reads
+kitty's, so the rows an exit from fullscreen leaves print the iTerm2 images it
+holds.
 
 Colors follow the theme that `[appearance] theme` names, or a generated
 `system` theme without one. A theme file, or the built-in `dark` or `light`,
