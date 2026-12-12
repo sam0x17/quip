@@ -301,6 +301,8 @@ impl GpuLayout {
 type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Reads the host and GPU for a router process ID.
 type GpuRead = Arc<dyn Fn(u32) -> Result<gpu::GpuState, String> + Send + Sync>;
+/// The UUIDs of the GPUs the driver lists now.
+type GpuList = Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>;
 
 /// One GPU of a launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +323,9 @@ struct GpuSet {
     driver: String,
     /// Reads the host and the first GPU.
     read: GpuRead,
+    /// Lists the GPUs the driver lists now, which a probe router checks
+    /// the set against before it starts.
+    list: GpuList,
 }
 
 /// Which router a staged generation runs.
@@ -346,18 +351,27 @@ impl GpuSet {
         }
         let reading = reading.ok_or(LlamaError::GpuUnavailable)?;
         let gpu = Arc::new(gpu::NvidiaGpu::launched_on(reading)?);
-        let reader = gpu.clone();
+        let (reader, lister) = (gpu.clone(), gpu.clone());
         Self::of(
             reading,
             gpu.driver().to_owned(),
             Arc::new(move |pid| reader.state(pid)),
+            Arc::new(move || lister.listed()),
         )
     }
 
     /// The used GPUs of `reading` with the driver `driver`, whose first GPU
-    /// `read` reads. Every one must be a GPU the reading lists: one that is
-    /// not fails the launch, and the next launch selects again.
-    fn of(reading: &DetectedGpus, driver: String, read: GpuRead) -> Result<Self, LlamaError> {
+    /// `read` reads and whose driver `list` lists. The selection comes from
+    /// the GPUs that same reading lists, so a production launch, which
+    /// reads the inventory itself, launches only on listed GPUs; a probe
+    /// router, which launches on the reading the probe took at its start,
+    /// asks the driver again first.
+    fn of(
+        reading: &DetectedGpus,
+        driver: String,
+        read: GpuRead,
+        list: GpuList,
+    ) -> Result<Self, LlamaError> {
         let used = reading.selection.launched();
         if used.is_empty() {
             return Err(reading.selection.unusable_choice(&reading.choice).map_or(
@@ -367,23 +381,29 @@ impl GpuSet {
         }
         let gpus = used
             .iter()
-            .map(|gpu| {
-                let listed = reading
-                    .devices
-                    .iter()
-                    .any(|device| device.uuid.eq_ignore_ascii_case(&gpu.device.uuid));
-                if !listed {
-                    return Err(LlamaError::GpuNotListed(gpu.label()));
-                }
-                Ok(LaunchedGpu {
-                    uuid: gpu.device.uuid.clone(),
-                    label: gpu.label(),
-                    memory_total_mib: gpu.device.memory_total_mib,
-                    qualified: !gpu.unqualified,
-                })
+            .map(|gpu| LaunchedGpu {
+                uuid: gpu.device.uuid.clone(),
+                label: gpu.label(),
+                memory_total_mib: gpu.device.memory_total_mib,
+                qualified: !gpu.unqualified,
             })
-            .collect::<Result<_, _>>()?;
-        Ok(Self { gpus, driver, read })
+            .collect();
+        Ok(Self {
+            gpus,
+            driver,
+            read,
+            list,
+        })
+    }
+
+    /// The first GPU of the set that `listed`, the UUIDs the driver lists,
+    /// leaves out.
+    fn unlisted(&self, listed: &[String]) -> Option<&LaunchedGpu> {
+        self.gpus.iter().find(|gpu| {
+            !listed
+                .iter()
+                .any(|uuid| uuid.eq_ignore_ascii_case(&gpu.uuid))
+        })
     }
 
     /// `CUDA_VISIBLE_DEVICES`: the UUIDs in CUDA order.
@@ -467,7 +487,8 @@ pub enum LlamaError {
     /// [`GpuSelection::unusable_choice`](crate::capacity::host::GpuSelection::unusable_choice).
     #[error("{0}")]
     ChosenGpusUnavailable(String),
-    /// A used GPU is missing from the inventory the launch read.
+    /// A GPU of a probe router's set, read at the probe's start, is no
+    /// longer listed by the driver.
     #[error("{0} is no longer listed by the NVIDIA driver")]
     GpuNotListed(String),
     #[error("managed llama.cpp cannot split the model across {gpus} GPUs: {reason}")]
@@ -1163,6 +1184,7 @@ impl LlamaConfig {
             reading,
             "595.91.07".into(),
             Arc::new(|_| Err("no GPU in this test".into())),
+            Arc::new(|| Err("no GPU in this test".into())),
         )?;
         let Prepared {
             command, layout, ..

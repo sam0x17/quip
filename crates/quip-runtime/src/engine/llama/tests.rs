@@ -50,17 +50,32 @@ pub(super) fn fixture(root: &Path) -> LlamaConfig {
     }
 }
 
-/// The fixture's one GPU, an RTX 4090.
+/// The UUIDs of the fixture's GPUs: its one RTX 4090, and a second one the
+/// split tests add.
+pub(super) const FIXTURE_GPUS: [&str; 2] = [
+    "GPU-00000001-2345-6789-abcd-ef0123456789",
+    "GPU-00000002-2345-6789-abcd-ef0123456789",
+];
+
+/// A driver that lists `uuids`.
+pub(super) fn listing(uuids: &[&str]) -> GpuList {
+    let uuids: Vec<String> = uuids.iter().map(|uuid| (*uuid).to_owned()).collect();
+    Arc::new(move || Ok(uuids.clone()))
+}
+
+/// The fixture's one GPU, an RTX 4090, on a driver that lists both
+/// [`FIXTURE_GPUS`].
 pub(super) fn device(read: GpuRead) -> GpuSet {
     GpuSet {
         gpus: vec![LaunchedGpu {
-            uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
+            uuid: FIXTURE_GPUS[0].into(),
             label: "GPU 0 (GPU-00000001…)".into(),
             memory_total_mib: Some(24_564),
             qualified: true,
         }],
         driver: "580.95.05".into(),
         read,
+        list: listing(&FIXTURE_GPUS),
     }
 }
 
@@ -514,7 +529,8 @@ fn several_gpus_split_the_layers_in_the_preset() {
     assert!(GpuLayout::plan(&two_4090s(), config.layer_layout, 0, None, 1_048_576).is_err());
 }
 
-/// The used GPUs of a reading, every one of which it must list.
+/// The used GPUs of a reading, which come from the GPUs it lists, in CUDA
+/// order.
 #[test]
 fn a_launch_uses_every_gpu_the_reading_lists_in_cuda_order() {
     use crate::capacity::host::{
@@ -536,7 +552,7 @@ fn a_launch_uses_every_gpu_the_reading_lists_in_cuda_order() {
         choice,
     };
     let both = reading(devices.clone(), GpuChoice::All);
-    let set = GpuSet::of(&both, "580.95.05".into(), unreadable_gpu()).unwrap();
+    let set = GpuSet::of(&both, "580.95.05".into(), unreadable_gpu(), listing(&[])).unwrap();
     assert_eq!(set.visible_devices(), format!("{FIRST},{SECOND}"));
     assert_eq!(
         set.gpus
@@ -547,20 +563,32 @@ fn a_launch_uses_every_gpu_the_reading_lists_in_cuda_order() {
     );
     assert_eq!(set.split_devices().unwrap(), two_4090s());
 
-    // A used GPU the reading no longer lists fails the launch.
-    let mut vanished = both.clone();
-    vanished.devices.retain(|device| device.uuid != SECOND);
-    let Err(error) = GpuSet::of(&vanished, "580.95.05".into(), unreadable_gpu()) else {
-        panic!("a vanished GPU launched");
+    // The first GPU of the set a later listing of the driver leaves out,
+    // whatever the case of its UUID.
+    let listed = |uuids: &[&str]| {
+        uuids
+            .iter()
+            .map(|uuid| (*uuid).to_owned())
+            .collect::<Vec<_>>()
     };
     assert_eq!(
-        error.to_string(),
-        "GPU 0 (GPU-00000002…) is no longer listed by the NVIDIA driver"
+        set.unlisted(&listed(&[FIRST]))
+            .map(|gpu| gpu.label.as_str()),
+        Some("GPU 0 (GPU-00000002…)")
+    );
+    assert_eq!(
+        set.unlisted(&listed(&[SECOND]))
+            .map(|gpu| gpu.label.as_str()),
+        Some("GPU 1 (GPU-00000001…)")
+    );
+    assert_eq!(
+        set.unlisted(&listed(&[&SECOND.to_uppercase(), FIRST])),
+        None
     );
 
     // One chosen GPU is one UUID.
     let second = reading(devices.clone(), GpuChoice::listed([SECOND]));
-    let set = GpuSet::of(&second, "580.95.05".into(), unreadable_gpu()).unwrap();
+    let set = GpuSet::of(&second, "580.95.05".into(), unreadable_gpu(), listing(&[])).unwrap();
     assert_eq!(set.visible_devices(), SECOND);
 
     // Nothing used is today's error.
@@ -569,7 +597,7 @@ fn a_launch_uses_every_gpu_the_reading_lists_in_cuda_order() {
         GpuChoice::listed(["GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192"]),
     );
     assert!(matches!(
-        GpuSet::of(&none, "580.95.05".into(), unreadable_gpu()),
+        GpuSet::of(&none, "580.95.05".into(), unreadable_gpu(), listing(&[])),
         Err(LlamaError::ChosenGpusUnavailable(_))
     ));
 }
@@ -615,6 +643,19 @@ fn a_split_without_a_gpus_total_memory_does_not_launch() {
         preset.ends_with("device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\nn-gpu-layers = all\nfit = off\n"),
         "{preset}"
     );
+}
+
+/// The fixture's RTX 4090 and a second one, in CUDA order, whose first GPU
+/// `read` reads.
+pub(super) fn two_gpus(read: GpuRead) -> GpuSet {
+    let mut set = device(read);
+    set.gpus.push(LaunchedGpu {
+        uuid: FIXTURE_GPUS[1].into(),
+        label: "GPU 1 (GPU-00000002…)".into(),
+        memory_total_mib: Some(24_564),
+        qualified: true,
+    });
+    set
 }
 
 #[test]

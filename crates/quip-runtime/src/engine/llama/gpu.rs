@@ -135,6 +135,16 @@ impl NvidiaGpu {
         &self.driver
     }
 
+    /// The UUIDs of every GPU the driver lists now, from the same query as
+    /// the free memory [`Self::state`] reads.
+    pub(super) fn listed(&self) -> Result<Vec<String>, String> {
+        let rows = self
+            .inventory
+            .free_memory()
+            .map_err(|_| String::from("could not list the NVIDIA GPUs"))?;
+        Ok(rows.into_iter().map(|row| row.uuid).collect())
+    }
+
     /// Available system memory, free GPU memory and the compute processes on
     /// the selected GPU, split by whether they belong to the router's process
     /// group. Any unreadable fact fails the whole reading.

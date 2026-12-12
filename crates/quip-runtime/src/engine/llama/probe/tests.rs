@@ -2,14 +2,14 @@ use super::*;
 use crate::{
     capacity::probe::{Calibration, Markers, ProbeImage, ProbeSession, RecallSession, RecallSpec},
     engine::llama::{
-        engine_lease,
+        GpuList, engine_lease,
         fake_router::{
             FIXTURE_COPY_BYTES_PER_TOKEN, FakeGpu, FakeProc, FakeRouter, KEY, LoadScript,
             ROUTER_PID, RecallScript, memory, split_memory, split_shares,
         },
         gpu::ComputeApp,
         placement::Expectation,
-        tests::{device, fixture, private_temp, unreadable_gpu},
+        tests::{FIXTURE_GPUS, device, fixture, listing, private_temp, two_gpus, unreadable_gpu},
     },
 };
 use quip_models::vision::ImageTokenProfile;
@@ -422,6 +422,94 @@ async fn a_probe_router_does_not_start_on_a_gpu_in_use() {
                 .to_string()
                 .starts_with("the capacity probe did not start llama.cpp: ")
         );
+        assert_eq!(
+            fs::read_dir(&work).unwrap().count(),
+            0,
+            "nothing was staged"
+        );
+        drop(ProbePreset::new(&probe).unwrap());
+        probe.finish().unwrap();
+    }
+}
+
+/// A probe's routers launch on the GPUs the probe read at its start, up to
+/// 40 minutes before. CUDA hides every GPU after a `CUDA_VISIBLE_DEVICES`
+/// entry it does not know, so each router asks the driver again first: a
+/// GPU it no longer lists fails the start naming the GPU, and a listing it
+/// cannot read refuses it as an unreadable GPU does, before the GPU is read
+/// or anything is staged.
+#[tokio::test]
+async fn a_probe_router_does_not_start_on_a_gpu_the_driver_no_longer_lists() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let foreign = GpuState {
+        available_ram_kib: 64 * 1024 * 1024,
+        free_mib: 24_066,
+        total_mib: Some(24_564),
+        owned: Vec::new(),
+        foreign: vec![ComputeApp {
+            pid: 48_213,
+            name: Some("python3".into()),
+            used_mib: Some(2_600),
+        }],
+    };
+    let second = FIXTURE_GPUS[1].to_uppercase();
+    let unreadable: GpuList = Arc::new(|| Err("nvidia-smi failed".into()));
+    let cases: Vec<(GpuList, Result<(), &str>)> = vec![
+        (
+            listing(&[FIXTURE_GPUS[0]]),
+            Err("GPU 1 (GPU-00000002…) is no longer listed by the NVIDIA driver"),
+        ),
+        (
+            listing(&[FIXTURE_GPUS[1]]),
+            Err("GPU 0 (GPU-00000001…) is no longer listed by the NVIDIA driver"),
+        ),
+        (
+            unreadable,
+            Err(
+                "the capacity probe did not start llama.cpp: Quip could not read the GPU's \
+                 memory and compute processes",
+            ),
+        ),
+        // Both listed, whatever the case: the start goes on to the GPU,
+        // which another job uses.
+        (listing(&[&second, FIXTURE_GPUS[0]]), Ok(())),
+    ];
+    for (list, outcome) in cases {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.placement = EXPECTED;
+        let state = config.working_directory.parent().unwrap().to_owned();
+        let probe = probe_generations(&state, "unlisted");
+        config.working_directory = generation(&probe);
+        let work = config.working_directory.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let reading = foreign.clone();
+        let mut set = two_gpus(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(reading.clone())
+        }));
+        set.list = list;
+        let error = ProbeRouter::launch(config, ProbePreset::new(&probe).unwrap(), Some(set))
+            .await
+            .err()
+            .unwrap();
+        match outcome {
+            Err(text) => {
+                assert_eq!(error.to_string(), text);
+                assert_eq!(reads.load(Ordering::SeqCst), 0, "{text}");
+            }
+            Ok(()) => {
+                assert!(
+                    matches!(
+                        error,
+                        LlamaError::GpuRefused(GpuRefusal::ForeignCompute { pid: 48_213, .. })
+                    ),
+                    "{error:?}"
+                );
+                assert_eq!(reads.load(Ordering::SeqCst), 1);
+            }
+        }
         assert_eq!(
             fs::read_dir(&work).unwrap().count(),
             0,

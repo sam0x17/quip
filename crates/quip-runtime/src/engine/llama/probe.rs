@@ -148,7 +148,12 @@ impl ProbeRouter {
     /// including a worker of an earlier router that is still exiting, less
     /// than 16 GiB of available system memory, or less free GPU memory than
     /// the model needs before any context refuses the start with
-    /// [`LlamaError::GpuRefused`] before anything is staged.
+    /// [`LlamaError::GpuRefused`] before anything is staged. Before that the
+    /// driver must still list every GPU of the set, which the probe read at
+    /// its start: CUDA hides every GPU after a `CUDA_VISIBLE_DEVICES` entry
+    /// it does not know, so a GPU that left the bus since fails the start
+    /// with [`LlamaError::GpuNotListed`] naming it, instead of each load
+    /// failing without a reason.
     pub async fn start(config: LlamaConfig, preset: ProbePreset) -> Result<Self, LlamaError> {
         let device = GpuSet::launched_on(config.gpu_reading.as_deref())?;
         Self::launch(config, preset, Some(device)).await
@@ -159,6 +164,9 @@ impl ProbeRouter {
         preset: ProbePreset,
         device: Option<GpuSet>,
     ) -> Result<Self, LlamaError> {
+        if let Some(device) = &device {
+            check_listed(device).await?;
+        }
         let gpu = device.as_ref().map(|device| device.read.clone());
         if let Some(read) = &gpu {
             // No process of this router exists yet, so whatever computes on
@@ -398,6 +406,21 @@ fn load_need_mib(placement: WeightPlacement) -> u64 {
 
 /// One reading of the host and GPU for router `router`, read off the async
 /// runtime because it runs `nvidia-smi`.
+/// Whether the driver still lists every GPU of `device`: a listing that
+/// cannot be read refuses the start as an unreadable GPU does.
+async fn check_listed(device: &GpuSet) -> Result<(), LlamaError> {
+    let list = device.list.clone();
+    let listed = tokio::task::spawn_blocking(move || list())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(LlamaError::GpuRefused(GpuRefusal::Unreadable))?;
+    match device.unlisted(&listed) {
+        Some(gpu) => Err(LlamaError::GpuNotListed(gpu.label.clone())),
+        None => Ok(()),
+    }
+}
+
 async fn read_gpu(read: &GpuRead, router: u32) -> Result<GpuState, GpuRefusal> {
     let read = read.clone();
     tokio::task::spawn_blocking(move || read(router))
