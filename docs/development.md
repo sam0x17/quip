@@ -888,6 +888,45 @@ cut to their first 8 hexadecimal digits, so a pasted plan carries no whole
 hardware ID. The receipt lookup uses the facts the plan shows. Without a saved managed backend, it plans the
 profile `quip setup` would install: managed oMLX on a Mac, managed llama.cpp on
 Linux. An external endpoint keeps its configured context and is not probed.
+The ceiling an engine start would use follows the earlier measurements a
+launch reads from the validations file above: one of this very
+profile, or one carried over, is restored, and the receipt section adds `An
+earlier measurement of 741,376 tokens from 2026-12-12 matches this host and
+profile; the next engine start restores it.`; one on fewer of the GPUs sets
+a provisional ceiling, which the section names too. Neither writes a file.
+
+On a host that lists more than one GPU, the eligibility section lists every
+GPU in the driver's order with its memory and what it does for the model,
+in place of the one-GPU `GPU:` line, and the prediction gives each GPU's
+memory, the tensor split and the GPU that binds the context:
+
+```
+Eligibility
+  Eligible.
+  GPU 0 (GPU-e97ced9a…): NVIDIA GeForce RTX 4090, 24,564 MiB total, 24,066 MiB free; CUDA0, layers 0–19 and the vision projector
+  GPU 1 (GPU-f3a81c52…): NVIDIA GeForce RTX 4090, 24,564 MiB total, 24,210 MiB free; CUDA1, layers 20–39 and the output layer
+  Notice: Quip splits the model across 2 GPUs: GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…).
+
+Predicted decision
+  Quantization: Q3_K_M
+  Context: 765,952 tokens, limited by GPU 0's memory
+  GPU memory per GPU, at 765,952 tokens:
+  - GPU 0: 24,066 MiB free, 23,010 MiB available to the worker, 22,953 MiB predicted
+  - GPU 1: 24,210 MiB free, 23,154 MiB available to the worker, 22,214 MiB predicted
+  Tensor split: 20, 22 of 42 llama.cpp layer slots; pipeline parallelism on
+```
+
+An unused GPU reads `not used, compute 6.1, needs 8.9` or `not used, it is
+not chosen in capacity.gpus`; a GPU the model uses alone holds `every layer,
+the vision projector and the output layer`. Quip's own worker counts as
+free on each GPU it is on. The JSON adds `eligibility.gpus` (index, label,
+name, memory, free memory, whether it is eligible and used, why not, its
+CUDA index, its first and last layer and whether it holds the projector or
+the output layer), `prediction.devices` (each GPU's CUDA index, label, free,
+available and predicted bytes), `prediction.tensor_split` and
+`prediction.pipeline`, all left out on a host that lists one GPU. The
+probe's duration is then the split's: about 5 minutes, 80 seconds more if
+the weights are read from disk, and at most 40.
 
 `quip probe` without `--plan` measures through the running daemon, which runs
 the probe as an engine transition (below). It shows the start, follows the
@@ -2398,8 +2437,14 @@ model each holds and why each other one is not used, so the `capacity.gpus`
 choice is always visible:
 
 ```
-[ok] gpus  2 GPUs listed; the model is split across both (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0 and the vision projector; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA1 and the output layer.
+[ok] gpus  2 GPUs listed; the model is split across both (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, layers 0–19 and the vision projector; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA1, layers 20–39 and the output layer.
 ```
+
+Each GPU's layers come from the split a launch plans for the installed
+weights' tier, or the tier setup installs before any are verified. When that
+tier pins no layer layout or `nvidia-smi` does not report a GPU's total
+memory, the check names only the projector and the output layer, as in
+`CUDA0 and the vision projector`.
 
 A GPU the choice leaves out reads `not chosen in capacity.gpus`. When the model
 uses one GPU, that GPU holds `CUDA0, every layer, the vision projector and the
@@ -2419,6 +2464,26 @@ Quip's managed inference cannot run on this machine:
   - NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver 570.124.06 or newer); found NVIDIA GeForce RTX 3080 (compute 8.6, 10,240 MiB, driver 560.35.03)
   - Disk: Q3_K_M weights need 30,615,031,392 bytes in /home/u/.quip/models/qwen4-abliterated; 12,884,901,888 free
 ```
+
+On a host that lists more than one GPU, setup first names the GPUs the
+model would use and what each would hold, plans the tier across them and
+says so in the plan line:
+
+```
+GPUs: 2 of 2 used for one copy of the model, split by layers
+  GPU 0 (GPU-e97ced9a…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,066 MiB free; layers 0–19 and the vision projector
+  GPU 1 (GPU-f3a81c52…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,210 MiB free; layers 20–39 and the output layer
+Plan: Q3_K_M, predicted ceiling 765,952 tokens across 2 GPUs; Q4_K_M would fit 622,592 tokens on 2 GPUs but is not available for download in this release
+```
+
+A GPU the model does not use reads `not used, compute 6.1, needs 8.9` or
+`not used, it is not chosen in capacity.gpus`, and the lines name no layers
+when no tier fits. A GPU too busy for its share is a notice, not a refusal:
+`GPU 1 (GPU-f3a81c52…) cannot hold its share of the model now: Q3_K_M needs
+10,862 MiB of free memory on it for a 32,768-token context. Setup continues,
+and the capacity probe waits until that memory is free.` Setup reads
+`capacity.gpus` from an existing settings file; a first setup uses every GPU
+and saves nothing.
 
 An eligible host gets the plan and the disk line before the downloads start,
 such as `Plan: Q3_K_M, predicted ceiling 184,320 tokens; Q4_K_M needs 24,880
@@ -5414,6 +5479,19 @@ automatic context is not measured shows `This host's capacity is not measured: c
 262,144-token context. /probe measures it (about 8 minutes, usually under 20,
 at most 45).` above the editor. Esc on an empty editor dismisses it for that
 daemon, also in terminals opened later.
+
+When managed llama.cpp runs the model split across several GPUs, the
+capacity summaries in the dialog add the GPU count after the instances, as
+in `765,952 tokens (measured) · 1 instance · 2 GPUs`, the plan says `On 2
+GPUs: GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…), one copy split by
+layers.` after the duration, and the duration is the split's, `about 5
+minutes, 80 seconds more if the weights are read from disk, at most 40
+minutes`. A ceiling that a measurement on fewer of the GPUs sets reads
+`184,320 tokens (provisional; measured 2026-12-09 on 1 GPU)`, and its
+banner says `This host's capacity is not measured on its 2 GPUs: chats use a
+provisional 184,320-token context measured on 1 GPU. /probe measures it
+(…).` The terminal reads the floor from the daemon's reason, the summary's
+only word for it.
 
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
