@@ -1635,8 +1635,8 @@ mod tests {
 
         let ((mut stdout, mut stderr), (mut stdout_writer, stderr_writer)) = pipes();
         stdout_writer.write_all(b"partial").unwrap();
-        // Processes outside the stopped group may still hold both pipes: one
-        // writes all the while, the other nothing.
+        // A process outside the stopped group may still hold a pipe and
+        // write to it all the while; the silent case follows below.
         let flooding = std::thread::spawn(
             move || {
                 while stdout_writer.write_all(&[b'o'; 8192]).is_ok() {}
@@ -1654,11 +1654,47 @@ mod tests {
         )
         .await
         .expect("the drain hung");
-        assert!(!drained, "pipes still held are not drained");
+        assert!(!drained, "a pipe still written is not drained");
         assert!(capture.tail(usize::MAX).starts_with("partial"));
         // Closing the read end ends the writer.
         drop(stdout);
         flooding.join().unwrap();
         drop(stderr_writer);
+    }
+
+    /// A pipe that a process outside the stopped group holds and writes
+    /// nothing to has nothing to read when the deadline passes, which is
+    /// not its end, whether the other pipe ends during the drain or ended
+    /// before it.
+    #[tokio::test]
+    async fn a_silent_pipe_still_held_at_the_deadline_is_not_drained() {
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+
+        for stdout_ended in [false, true] {
+            let ((mut stdout, mut stderr), (mut stdout_writer, stderr_writer)) = pipes();
+            stdout_writer.write_all(b"done").unwrap();
+            drop(stdout_writer);
+            let mut chunk = [0_u8; 16];
+            if stdout_ended {
+                while stdout.read(&mut chunk).await.unwrap() > 0 {}
+            }
+            let mut capture = capture();
+            let drained = tokio::time::timeout(
+                HANG,
+                super::drain_pipes(
+                    (!stdout_ended).then_some(&mut stdout),
+                    Some(&mut stderr),
+                    &mut capture,
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+                ),
+            )
+            .await
+            .expect("the drain hung");
+            assert!(!drained, "a silent pipe still held is not drained");
+            let expected = if stdout_ended { "" } else { "done" };
+            assert_eq!(capture.tail(usize::MAX), expected);
+            drop(stderr_writer);
+        }
     }
 }
