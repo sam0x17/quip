@@ -3,8 +3,11 @@ mod context;
 pub(super) mod immediate;
 mod info;
 mod levels;
+mod prompt;
 mod theme;
 mod thinking;
+
+pub(super) use prompt::PROMPT_READ_LIMIT;
 
 use super::dialog::joined_lines;
 use super::models::grouped;
@@ -71,6 +74,9 @@ pub(super) enum Effect {
         level: Option<String>,
         previous: Option<String>,
     },
+    /// The custom prompt is too long for the inline editor: open it in the
+    /// external editor, or read-only without one.
+    EditPrompt,
 }
 
 /// The rows of the main page, in order. Code finds a row by what it is,
@@ -286,6 +292,8 @@ pub(super) struct Modal {
     /// saves at once. A draft save waits until none is left, so the
     /// session has moved past each of them before it compares the file.
     writes: Option<watch::Receiver<bool>>,
+    /// The custom prompt's edit in an external editor.
+    external: prompt::External,
 }
 
 struct PendingSave {
@@ -325,6 +333,9 @@ enum Mode {
     ModelLevel(usize),
     Info(info::Page),
     Edit(Box<Edit>),
+    /// The custom prompt, read-only from this line, when it is too long to
+    /// edit inline and no external editor is configured.
+    Prompt(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -415,6 +426,7 @@ impl Modal {
             themes: Themes::default(),
             theme_chosen: false,
             writes: None,
+            external: prompt::External::default(),
         })
     }
 
@@ -769,6 +781,10 @@ impl Modal {
             }
             return Effect::Stay;
         }
+        if matches!(self.mode, Mode::Prompt(_)) {
+            self.prompt_key(key);
+            return Effect::Stay;
+        }
         if matches!(self.mode, Mode::Models) && self.models_key(key) {
             return Effect::Stay;
         }
@@ -797,7 +813,7 @@ impl Modal {
             Mode::ModelLevel(model) => self.level_rows(model),
             Mode::Info(page) => self.info_entries(page).len() + 1,
             Mode::Unavailable(..) | Mode::Note(..) => 1,
-            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
+            Mode::Theme(_) | Mode::Edit(_) | Mode::Prompt(_) => unreachable!(),
         };
         self.selected = self
             .selected
@@ -884,6 +900,7 @@ impl Modal {
                     "Enable Lightpanda web search and browsing",
                     "Configure the Lightpanda executable in settings.toml.",
                 )),
+                MainRow::Prompt if self.long_prompt() => return Effect::EditPrompt,
                 MainRow::Prompt => self.edit(Field::Prompt),
                 MainRow::SkillDirectories => self.edit(Field::Directories),
                 MainRow::Context => self.show(Mode::Context),
@@ -972,7 +989,7 @@ impl Modal {
             Mode::Models => self.select_model(),
             Mode::ModelLevel(model) => return self.select_level(model),
             Mode::Info(_) | Mode::Unavailable(..) | Mode::Note(..) => self.show(Mode::Main),
-            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
+            Mode::Theme(_) | Mode::Edit(_) | Mode::Prompt(_) => unreachable!(),
         }
         Effect::Stay
     }
@@ -1759,7 +1776,11 @@ impl Modal {
             Mode::Models => self.models_page(),
             Mode::ModelLevel(model) => self.level_page(*model),
             Mode::Info(info_page) => self.info_page(*info_page),
-            Mode::Theme(_) | Mode::Unavailable(..) | Mode::Note(..) | Mode::Edit(_) => return None,
+            Mode::Theme(_)
+            | Mode::Unavailable(..)
+            | Mode::Note(..)
+            | Mode::Edit(_)
+            | Mode::Prompt(_) => return None,
         })
     }
 
@@ -1954,6 +1975,9 @@ impl Modal {
                     push_text(&mut rows, explanation, " ", width, muted);
                     rows.push(Line::raw(""));
                     rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
+                }
+                Mode::Prompt(first) => {
+                    self.prompt_rows(&mut rows, *first, (width, height), accent, muted);
                 }
                 Mode::Edit(edit) => {
                     push_text(&mut rows, &edit.field.title(), " ", width, accent);
@@ -2355,6 +2379,7 @@ impl super::App {
                 level,
                 previous,
             } => self.change_model_level(model, level, previous, actions),
+            Effect::EditPrompt => self.edit_long_prompt(),
         }
     }
 

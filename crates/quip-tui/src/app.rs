@@ -1078,7 +1078,10 @@ impl App {
         source.agent_permissions(paths)
     }
 
-    fn prepare_external_editor(&self) -> Result<external_editor::Edit, String> {
+    fn prepare_external_editor(&mut self) -> Result<external_editor::Edit, String> {
+        if let Some(edit) = self.take_prompt_edit() {
+            return Ok(edit);
+        }
         if self.session.is_none() || self.switching {
             return Err("Wait for the chat to open before launching an external editor.".into());
         }
@@ -1099,6 +1102,9 @@ impl App {
     }
 
     fn external_editor_limit(&self) -> usize {
+        if self.edits_prompt() {
+            return settings::PROMPT_READ_LIMIT;
+        }
         if self
             .tree
             .as_ref()
@@ -1112,6 +1118,9 @@ impl App {
     }
 
     fn finish_external_edit(&mut self, result: Result<String, external_editor::Error>) {
+        if self.edits_prompt() {
+            return self.finish_prompt_edit(result);
+        }
         let result = result.map_err(|error| error.to_string()).and_then(|text| {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             let text = text
