@@ -14,7 +14,8 @@ use std::{fs, sync::Arc};
 
 pub(super) const MINIMUM_AVAILABLE_RAM_KIB: u64 = 16 * 1024 * 1024;
 
-/// The GPU full offload uses, read through a [`GpuInventory`].
+/// The first GPU full offload uses, the one the GPU reader watches, read
+/// through a [`GpuInventory`].
 pub(super) struct NvidiaGpu {
     uuid: String,
     driver: String,
@@ -63,12 +64,13 @@ impl GpuState {
 }
 
 impl NvidiaGpu {
-    /// The one GPU the engine launches on from `reading`, the inventory a
+    /// The first GPU the engine launches on from `reading`, the inventory a
     /// launch read for its saved choice: the first used GPU of
     /// [`GpuRequirements::select_all`](crate::capacity::host::GpuRequirements::select_all),
-    /// which is the GPU eligibility checks and the GPU the launch's
-    /// capacity receipt was keyed by. Later readings of its state use the
-    /// system's `nvidia-smi`.
+    /// which is the GPU eligibility checks. The router loads on every used
+    /// GPU of the reading, which the launch's capacity receipt was keyed
+    /// by. Later readings of this GPU's state use the system's
+    /// `nvidia-smi`.
     pub(super) fn launched_on(reading: &DetectedGpus) -> Result<Self, LlamaError> {
         Self::launched_from(
             Arc::new(NvidiaSmi::system()),
@@ -77,10 +79,10 @@ impl NvidiaGpu {
         )
     }
 
-    /// The one GPU the engine launches on in `inventory` with `options` and
-    /// `choice`, read now. The selection reads the best-effort details, so
-    /// a GPU in MIG mode or a Prohibited compute mode is never chosen; when
-    /// they cannot be read it ignores them, as the check does with its
+    /// The first GPU the engine launches on in `inventory` with `options`
+    /// and `choice`, read now. The selection reads the best-effort details,
+    /// so a GPU in MIG mode or a Prohibited compute mode is never chosen;
+    /// when they cannot be read it ignores them, as the check does with its
     /// notice that says so, and the first used GPU is then the legacy pick
     /// whenever `choice` includes it.
     #[cfg(test)]
@@ -586,10 +588,11 @@ mod tests {
         assert_eq!(gpu.uuid(), SELECTED);
     }
 
-    /// The engine launches on the first used GPU of the reading its launch
-    /// took, without reading the inventory again, so it loads where the
-    /// launch's receipt was keyed; a choice none of whose GPUs it can use
-    /// is refused with the reason for each.
+    /// The engine's first GPU, which its GPU reader watches, is the first
+    /// used GPU of the reading its launch took, without reading the
+    /// inventory again, so it loads where the launch's receipt was keyed; a
+    /// choice none of whose GPUs it can use is refused with the reason for
+    /// each.
     #[test]
     fn the_engine_launches_on_a_chosen_gpu_and_refuses_a_choice_it_cannot_use() {
         use crate::capacity::host::{

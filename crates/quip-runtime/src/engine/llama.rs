@@ -89,10 +89,11 @@ pub struct LlamaConfig {
     pub working_directory: PathBuf,
     /// The GPU inventory read for this launch, sorted with the profile's
     /// eligibility options for the `[capacity] gpus` choice saved then. The
-    /// router loads on its first used GPU without reading the inventory
-    /// again, so it runs on the GPU the launch's capacity was keyed by.
-    /// `None` when the inventory could not be read, which fails a GPU
-    /// launch with [`LlamaError::GpuUnavailable`].
+    /// router loads on every used GPU of it, in CUDA order, without reading
+    /// the inventory again, so it runs on the GPUs the launch's capacity
+    /// was keyed by; the first is the one the GPU reader watches. `None`
+    /// when the inventory could not be read, which fails a GPU launch with
+    /// [`LlamaError::GpuUnavailable`].
     pub gpu_reading: Option<Arc<DetectedGpus>>,
     /// `[capacity] allow_partial_offload`: llama.cpp fits the model to the
     /// free GPU memory, putting what does not fit on the CPU, and a load

@@ -63,9 +63,10 @@ impl Measurement for DaemonMeasurement {
 
 impl DaemonMeasurement {
     /// The measurement of `target` for `request` with probe engines of
-    /// `plan`. Managed llama.cpp's probe routers load on the first used GPU
-    /// of `gpus`, the inventory read with `target`, which its sampler
-    /// watches. Errors name what this host lacks.
+    /// `plan`. Managed llama.cpp's probe routers load on every used GPU of
+    /// `gpus`, the inventory read with `target`, in CUDA order; the first
+    /// is the one the GPU reader and the sampler watch. Errors name what
+    /// this host lacks.
     pub(in crate::engine) async fn new(
         plan: Arc<EnginePlan>,
         paths: &RuntimePaths,
@@ -352,8 +353,9 @@ pub(in crate::engine) struct LlamaProbeEngines {
     paths: RuntimePaths,
     run_id: String,
     spec: RecallSpec,
-    /// The inventory the probe read at its start, whose first used GPU
-    /// every router loads on.
+    /// The inventory the probe read at its start, on every used GPU of
+    /// which, in CUDA order, every router loads; the first is the one the
+    /// GPU reader watches.
     gpus: Option<Arc<DetectedGpus>>,
     probe: Option<ProbeGenerations>,
     router: Option<ProbeRouter>,

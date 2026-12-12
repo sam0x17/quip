@@ -460,8 +460,8 @@ impl ManagedLlamaPlan {
         let work = lease_dir.join(format!("generation-{}", quip_types::CommandId::new()));
         Directory::create(&work).map_err(super::state_error)?;
         // The capacity profile follows the verified tier, as the launched
-        // files do, and the GPUs of one inventory reading, on whose first
-        // used GPU the router loads.
+        // files do, and the GPUs of one inventory reading, on every used
+        // GPU of which the router loads.
         let gpus = self.read_gpus().await;
         let (capacity, launched) =
             self.resolve_launch(&paths.state, weights.tier, &gpus.host, &gpus.facts());
@@ -516,9 +516,10 @@ impl ManagedLlamaPlan {
     /// idle release, and nice 19. Its placement keys are full offload, or
     /// with `partial_offload` llama.cpp's fit, which measures past the
     /// full-offload ceiling with part of the model on the CPU. It loads on
-    /// the first used GPU of `gpus`, the inventory the probe read at its
-    /// start, so every router of one probe measures the GPU its receipt is
-    /// keyed by, whatever is saved meanwhile.
+    /// every used GPU of `gpus`, the inventory the probe read at its start,
+    /// in CUDA order, so every router of one probe measures the GPUs its
+    /// receipt is keyed by, whatever is saved meanwhile; the first is the
+    /// one the GPU reader watches.
     pub async fn start_probe(
         &self,
         probe: &ProbeGenerations,

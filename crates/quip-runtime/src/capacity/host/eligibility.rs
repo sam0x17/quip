@@ -669,10 +669,11 @@ impl Eligibility {
     }
 
     /// Managed llama.cpp: x86_64 Linux, 60 GiB of system RAM and an NVIDIA
-    /// GPU that meets [`LLAMA_GPU`]. It checks the GPU the engine would use,
-    /// the first used GPU of [`GpuRequirements::select_all`] with the same
-    /// `options` and the saved `choice`, and lists every GPU with its
-    /// reason in [`Eligibility::gpus`].
+    /// GPU that meets [`LLAMA_GPU`]. It checks the first GPU the engine
+    /// would use, the first used GPU of [`GpuRequirements::select_all`]
+    /// with the same `options` and the saved `choice`, and lists every GPU
+    /// with its reason in [`Eligibility::gpus`]; the engine loads on every
+    /// used one.
     pub fn llama(
         facts: &HostFacts,
         gpus: &dyn GpuInventory,
