@@ -1303,7 +1303,10 @@ action (below), as `quip probe` and `quip setup` do:
   idle. A router starts and loads only when each GPU has its share's lower
   bound free, its blocks with the projector on the first GPU and the output
   layer on the last plus 512 MiB and the reserve, and system memory holds
-  16 GiB plus the pinned host copies of the split's inputs. The search keeps
+  16 GiB plus the pinned host copies of the split's inputs. A router start
+  refused for another compute process or a GPU short of its share defers
+  the probe as `gpu busy`, and one refused for system memory as `memory
+  pressure`, as the start gate does. The search keeps
   a track per GPU with its own `A`: the first load is at the largest context
   every GPU's share fits, 765,952 tokens on two RTX 4090s with 24,066 and
   24,210 MiB free, a load passes only with 1,056 MiB free on every GPU, each
@@ -1324,6 +1327,11 @@ action (below), as `quip probe` and `quip setup` do:
   supported yet.`, and `probe_duration_on` says `about 5 minutes, 80 seconds
   more if the weights are read from disk, at most 40 minutes`. The budgets
   and the duration are provisional until a two-GPU host qualifies them.
+  A build from before the split probe reads a split's report as
+  unreadable, and its run record, `probe-run.json`, until the next probe
+  rewrites it: rolled back, it loses that run's deferral backoff, and if
+  the daemon stopped during the probe, what recovery reads to stop the
+  probe router and restore the previous receipt.
 - The probe controller. It refuses a run while `probe-run.json` holds an
   unfinished one, and records each phase there before it changes and the
   probe engine's identity once it starts. Each request carries its own
