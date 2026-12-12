@@ -1,6 +1,7 @@
 //! What a chat says when it finds no daemon.
 
 use crate::TuiError;
+use quip_runtime::daemon_state::{self, DaemonTransition, DaemonUnavailableOr};
 use quip_runtime::{RuntimeError, RuntimePaths, binding};
 use std::io;
 
@@ -12,6 +13,9 @@ pub(crate) fn daemon_unavailable(paths: &RuntimePaths, error: RuntimeError) -> T
     if let Some(mismatch) = binding::unreachable_mismatch(paths, &error) {
         return TuiError::Unreachable(mismatch.to_string());
     }
+    if let Some(advice) = service_advice(paths, &error) {
+        return TuiError::Unreachable(format!("{error}; {advice}"));
+    }
     let missing = matches!(&error, RuntimeError::Io(io)
         if matches!(io.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused));
     let message = format!("{error}; start quip daemon run --endpoint URL in another terminal");
@@ -19,6 +23,33 @@ pub(crate) fn daemon_unavailable(paths: &RuntimePaths, error: RuntimeError) -> T
         TuiError::Unreachable(message)
     } else {
         TuiError::Message(message)
+    }
+}
+
+/// A launch that waited for the daemon and gave up: an installed service
+/// says what to do with it, and only a missing service suggests a
+/// foreground daemon.
+pub(crate) fn launch_unavailable(paths: &RuntimePaths, error: DaemonUnavailableOr) -> TuiError {
+    let error = error.into_runtime();
+    // A daemon that does not accept within the attempt's limit is
+    // unreachable too (exit 8).
+    if matches!(&error, RuntimeError::Io(io) if io.kind() == io::ErrorKind::TimedOut) {
+        return TuiError::Unreachable(format!(
+            "{error}; start quip daemon run --endpoint URL in another terminal"
+        ));
+    }
+    daemon_unavailable(paths, error)
+}
+
+/// What to do about a missing daemon that a user service should run, or
+/// `None` without a service or for another error.
+fn service_advice(paths: &RuntimePaths, error: &RuntimeError) -> Option<&'static str> {
+    if !daemon_state::is_daemon_absent(error) {
+        return None;
+    }
+    match daemon_state::daemon_transition(paths) {
+        DaemonTransition::NoService => None,
+        transition => Some(transition.advice()),
     }
 }
 
@@ -75,5 +106,51 @@ mod tests {
         // A daemon this user cannot reach is not missing.
         let denied = io::Error::from(io::ErrorKind::PermissionDenied).to_string();
         assert_eq!(message(io::ErrorKind::PermissionDenied), start(&denied));
+    }
+
+    #[test]
+    fn a_missing_daemon_of_an_installed_service_says_what_to_do_with_the_service() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let service = paths.config.join("service");
+        std::fs::create_dir_all(&service).unwrap();
+        let owner = |enabled: bool| {
+            std::fs::write(
+                service.join("owner.json"),
+                serde_json::json!({
+                    "current": {"installed": true, "enabled": enabled, "inhibited": !enabled},
+                    "pending": null,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let missing = || RuntimeError::Io(io::ErrorKind::NotFound.into());
+        let message = |error| match daemon_unavailable(&paths, error) {
+            TuiError::Unreachable(message) => message,
+            other => panic!("unexpected error {other:?}"),
+        };
+        owner(false);
+        assert!(
+            message(missing()).ends_with("; the Quip daemon is stopped; run `quip start`"),
+            "{}",
+            message(missing())
+        );
+        owner(true);
+        assert!(
+            message(missing())
+                .ends_with("; the Quip daemon did not come back; run `quip doctor` to see why"),
+            "{}",
+            message(missing())
+        );
+        let timed_out = DaemonUnavailableOr::Other(RuntimeError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out connecting to the Quip daemon at /state/daemon.sock",
+        )));
+        assert!(matches!(
+            launch_unavailable(&paths, timed_out),
+            TuiError::Unreachable(message) if message == "timed out connecting to the Quip daemon at /state/daemon.sock; start quip daemon run --endpoint URL in another terminal"
+        ));
     }
 }

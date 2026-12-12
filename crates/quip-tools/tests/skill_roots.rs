@@ -336,19 +336,23 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
     );
 }
 
-/// Two project roots' copies of one skill, and a user skill with a copy in
-/// the project. In a folder no trust decision trusts, neither project copy
-/// counts as a copy: each one a skill found before it keeps out is reported,
-/// even when it is the same skill. In a trusted folder the same copies pass
-/// over without a warning. Either way the first copy found loads, and the
-/// built-in skills keep their place.
+/// Two project roots' copies of one skill, two that differ, and a user skill
+/// with a copy in the project. In a folder no trust decision trusts, the
+/// project's copy of the user skill is reported even though it is the same
+/// skill, since trusting the folder would let it replace the user's. The
+/// same copy in two project roots passes over either way, since trust never
+/// changes which of them loads, while the differing ones are reported either
+/// way. In a trusted folder the user's copy passes over too. Either way the
+/// first copy found loads, and the built-in skills keep their place.
 #[test]
-fn an_untrusted_folders_project_copies_are_reported_even_when_they_are_the_same() {
+fn an_untrusted_folders_project_copy_of_another_roots_skill_is_reported() {
     let roots = Roots::new();
     let builtin = roots.base.join("builtin");
     roots.skill(builtin.join("shipped/SKILL.md"), "shipped");
     let near = roots.skill(roots.cwd.join(".agents/skills/fmt/SKILL.md"), "fmt");
-    let far = roots.skill(roots.repo.join(".agents/skills/fmt/SKILL.md"), "fmt");
+    roots.skill(roots.repo.join(".agents/skills/fmt/SKILL.md"), "fmt");
+    let lint = roots.skill(roots.cwd.join(".agents/skills/lint/SKILL.md"), "lint");
+    let rival = roots.rival(roots.repo.join(".agents/skills/lint/SKILL.md"), "lint");
     let user = roots.skill(roots.home.join(".agents/skills/notes/SKILL.md"), "notes");
     let project = roots.skill(roots.cwd.join(".quip/skills/notes/SKILL.md"), "notes");
     let catalog = |paths: SkillPaths| {
@@ -370,12 +374,16 @@ fn an_untrusted_folders_project_copies_are_reported_even_when_they_are_the_same(
         [
             ("notes", "user"),
             ("fmt", "project"),
+            ("lint", "project"),
             ("shipped", "builtin")
         ]
     );
     assert_eq!(
         collisions(&untrusted),
-        [(project.clone(), user.clone()), (far, near.clone())]
+        [
+            (project.clone(), user.clone()),
+            (rival.clone(), lint.clone())
+        ]
     );
     assert_eq!(origin(&untrusted, "notes"), Some(user));
 
@@ -385,13 +393,15 @@ fn an_untrusted_folders_project_copies_are_reported_even_when_they_are_the_same(
         [
             ("notes", "project"),
             ("fmt", "project"),
+            ("lint", "project"),
             ("shipped", "builtin")
         ]
     );
-    assert!(collisions(&trusted).is_empty(), "{:?}", trusted.diagnostics);
+    assert_eq!(collisions(&trusted), [(rival, lint.clone())]);
     assert_eq!(origin(&trusted, "notes"), Some(project));
     for catalog in [&untrusted, &trusted] {
         assert_eq!(origin(catalog, "fmt"), Some(near.clone()));
+        assert_eq!(origin(catalog, "lint"), Some(lint.clone()));
     }
 }
 

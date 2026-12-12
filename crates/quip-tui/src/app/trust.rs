@@ -682,12 +682,15 @@ impl App {
             lines: self.trust_lines(),
             ignored,
             problems: invalid + view.diagnostics.len() + usize::from(view.store_problem.is_some()),
+            omitted: usize::try_from(view.omitted_resources).unwrap_or(usize::MAX),
         }
     }
 
     /// The listing's lines for the chat's project resources that do not
-    /// start, the folder's own problems, and why saved decisions cannot be
-    /// read.
+    /// start, then how many resources the trust view left out, the folder's
+    /// own problems, and why saved decisions cannot be read. The count of
+    /// those left out shows only beside another line, as on the collapsed
+    /// row, since the terminal cannot tell whether they start.
     pub(super) fn trust_lines(&self) -> Vec<String> {
         let Some(view) = &self.trust.view else {
             return Vec::new();
@@ -706,8 +709,15 @@ impl App {
                 ),
             })
             .collect();
-        lines.extend(view.diagnostics.iter().cloned());
-        lines.extend(view.store_problem.iter().cloned());
+        let problems = view.diagnostics.iter().chain(&view.store_problem);
+        if view.omitted_resources > 0 && (!lines.is_empty() || problems.clone().next().is_some()) {
+            let more = view.omitted_resources;
+            let noun = if more == 1 { "resource" } else { "resources" };
+            lines.push(format!(
+                "{more} more project {noun} not listed; quip trust status lists them all"
+            ));
+        }
+        lines.extend(problems.cloned());
         lines
     }
 }

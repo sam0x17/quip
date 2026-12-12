@@ -326,7 +326,10 @@ impl Worker {
                     }
                 }
                 Ok(view) => return self.question_view(view, Some(CHANGED.into())).await,
-                Err(error) => return self.question_failed(error.to_string()).await,
+                Err(error) => {
+                    let message = self.trust_failure(error).await;
+                    return self.question_failed(message).await;
+                }
             }
         }
         let trusted = choice.choice.approves_resources();
@@ -373,13 +376,29 @@ impl Worker {
                         .await;
                         Ok(())
                     }
-                    Err(error) => self.trust_refused(asked, error.to_string()).await,
+                    Err(error) => {
+                        let message = self.trust_failure(error).await;
+                        self.trust_refused(asked, message).await
+                    }
                 }
             }
-            Err(TuiError::Runtime(RuntimeError::Remote(error))) => {
-                self.trust_refused(asked, refusal(&error)).await
+            Err(error) => {
+                let message = self.trust_failure(error).await;
+                self.trust_refused(asked, message).await
             }
-            Err(error) => self.trust_refused(asked, error.to_string()).await,
+        }
+    }
+
+    /// What a trust request the user made shows when it failed: the
+    /// service's state while the daemon updates or restarts, as other
+    /// requests show it, or else the daemon's refusal or the error.
+    async fn trust_failure(&mut self, error: TuiError) -> String {
+        if let Some(away) = self.away(&error).await {
+            return away;
+        }
+        match error {
+            TuiError::Runtime(RuntimeError::Remote(error)) => refusal(&error),
+            error => error.to_string(),
         }
     }
 
@@ -439,8 +458,7 @@ impl Worker {
             {
                 Update::Status(UNAVAILABLE.into())
             }
-            Err(TuiError::Runtime(RuntimeError::Remote(error))) => Update::Status(refusal(&error)),
-            Err(error) => Update::Status(error.to_string()),
+            Err(error) => Update::Status(self.trust_failure(error).await),
         };
         self.emit(update).await;
     }

@@ -240,10 +240,14 @@ impl Worker {
         let limit = timeout.saturating_mul(2);
         match tokio::time::timeout(timeout, self.ask_within(action, limit)).await {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(TuiError::Runtime(RuntimeError::Remote(error)))) => {
-                Err(Failure::Said(refusal(&error)))
-            }
-            Ok(Err(error)) => Err(Failure::Said(error.to_string())),
+            // While the daemon is away the read says what the service does.
+            Ok(Err(error)) => Err(Failure::Said(match self.away(&error).await {
+                Some(away) => away,
+                None => match error {
+                    TuiError::Runtime(RuntimeError::Remote(error)) => refusal(&error),
+                    error => error.to_string(),
+                },
+            })),
             Err(_) => {
                 self.client = None;
                 Err(Failure::TimedOut)
@@ -289,14 +293,19 @@ async fn side_request(
 ) -> Result<ServerResult, Failure> {
     let mut client = match client {
         Some(client) => client,
-        None => connect(paths)
-            .await
-            .map_err(|error| Failure::Said(error.to_string()))?,
+        None => connect(paths).await.map_err(|error| {
+            Failure::Said(away_from_tui(paths, &error).unwrap_or_else(|| error.to_string()))
+        })?,
     };
     match tokio::time::timeout(timeout, client.request(action)).await {
         Ok(Ok(result)) => Ok(result),
-        Ok(Err(RuntimeError::Remote(error))) => Err(Failure::Said(refusal(&error))),
-        Ok(Err(error)) => Err(Failure::Said(error.to_string())),
+        // While the daemon is away the read says what the service does.
+        Ok(Err(error)) => Err(Failure::Said(away_from(paths, &error).unwrap_or_else(
+            || match error {
+                RuntimeError::Remote(error) => refusal(&error),
+                error => error.to_string(),
+            },
+        ))),
         Err(_) => Err(Failure::TimedOut),
     }
 }

@@ -28,7 +28,39 @@ pub struct TurnPreview {
     /// rest allows and a widening waits until it is fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_keys: Option<String>,
+    /// What a turn in [`TurnPhase::WaitingForModel`] waits for, once it has
+    /// waited a moment, or `None`. Any other phase clears it. Older daemons
+    /// omit it, and older clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<TurnWait>,
 }
+
+/// What holds a turn before its model request is sent. A daemon names a
+/// wait only after it has lasted [`TURN_WAIT_GRACE_MS`], so a request that
+/// passes at once never shows one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnWait {
+    /// The managed engine is starting, restarting or measuring, and the
+    /// request waits for it to take requests again.
+    Engine,
+    /// Every inference slot is in use. `ahead` counts the requests that
+    /// started waiting for a slot earlier and still wait; the request runs
+    /// when a slot frees after them.
+    Queued { ahead: u32 },
+    /// The engine loads the model, or waits for the GPU memory a load
+    /// needs, before the request is sent. `EngineStatus::gpu_wait` says
+    /// which while it waits for the GPU.
+    Model,
+    /// A wait from a newer daemon. Never written.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
+/// How long a turn waits before its preview names the wait: shorter waits
+/// pass unseen, so a request that is admitted at once publishes no
+/// preview for it.
+pub const TURN_WAIT_GRACE_MS: u64 = 250;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewToolCall {

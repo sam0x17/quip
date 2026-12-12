@@ -315,33 +315,37 @@ the user roots (`<config>/skills`, the compatible agent directory's `skills`,
 `~/.agents/skills`), Codex, Claude, Claude plugins, the project roots
 (`<cwd>/.quip/skills`, the legacy project directory's `skills`, and
 `.agents/skills` in the working directory and each ancestor up to the Git
-root), and last the skills shipped with Quip (`SkillSource::Builtin`).
-`SkillSettings::user` and `project` turn those roots off. User and project
-roots collect more than `SKILL.md` files: Markdown files directly in a
-`skills` root, or below an `.agents/skills` root, are skills when they have a
-description; only hidden entries and `node_modules` are skipped; `.gitignore`,
-`.ignore` and `.fdignore` apply, parent directories first; and directories and
-ignore files that cannot be read and symlinks that cannot be followed are
-passed over without a diagnostic. Project roots stop at a quarter of each
-traversal limit, and the skill limits count only skills that load. In every
-root, a skill without a `name` takes the name of the directory discovery found
-it in, before symlinks are resolved. Duplicate names keep the earlier source,
-and a skill that shadows a built-in one is not reported; canonical inode
-identity deduplicates symlinks and hard links. A later copy of the loaded skill
-is not reported either: the same bytes, from the same plugin or none, and for
-a `SKILL.md` a directory whose entries match the loaded one's by path, kind and
-file size, with hidden entries such as `.git` and `.DS_Store` left out. Only
-copies of the same length are read, within eight times `max_skill_bytes`
-(16 MiB by default) and `max_entries` listed entries per discovery; a copy
-past them, or one that cannot be read, is reported. Directory entries are
-sorted, hidden directories are skipped except `.system`, and traversal has
-depth, entry, directory, path-byte, skill-count, and index-byte limits. A
-skill directory stops traversal below that directory. Limits and malformed
-metadata produce bounded diagnostics rather than an unbounded scan. In the
-additional, Codex, Claude and plugin roots, a symlink whose target is gone,
-to a skill directory or in place of a `SKILL.md`, is reported as
-`broken link: <target> does not exist; remove the link or restore its
-target`, with the end of a chain of links and a relative target resolved
+root), and last the skills shipped with Quip (`SkillSource::Builtin`). With
+`SkillPaths::project_first`, for a folder a trust decision trusts, the project
+roots come first and the rest keep their order. `SkillSettings::user` and
+`project` turn those roots off. User and project roots collect more than
+`SKILL.md` files: Markdown files directly in a `skills` root, or below an
+`.agents/skills` root, are skills when they have a description; only hidden
+entries and `node_modules` are skipped; `.gitignore`, `.ignore` and
+`.fdignore` apply, parent directories first; and directories and ignore files
+that cannot be read and symlinks that cannot be followed are passed over
+without a diagnostic. Project roots stop at a quarter of each traversal limit,
+and the skill limits count only skills that load. In every root, a skill
+without a `name` takes the name of the directory discovery found it in, before
+symlinks are resolved. Duplicate names keep the earlier source, and a skill
+that shadows a built-in one is not reported; canonical inode identity
+deduplicates symlinks and hard links. A later copy of the loaded skill is not
+reported either: the same bytes, from the same plugin or none, and for a
+`SKILL.md` a directory whose entries match the loaded one's by path, kind and
+file size, with hidden entries such as `.git` and `.DS_Store` left out.
+Without `project_first`, a project skill that a skill from outside the project
+roots keeps out is reported even when it is a copy, since trusting the folder
+would let it replace that skill. Only copies of the same length are read,
+within eight times `max_skill_bytes` (16 MiB by default) and `max_entries`
+listed entries per discovery; a copy past them, or one that cannot be read, is
+reported. Directory entries are sorted, hidden directories are skipped except
+`.system`, and traversal has depth, entry, directory, path-byte, skill-count,
+and index-byte limits. A skill directory stops traversal below that directory.
+Limits and malformed metadata produce bounded diagnostics rather than an
+unbounded scan. In the additional, Codex, Claude and plugin roots, a symlink
+whose target is gone, to a skill directory or in place of a `SKILL.md`, is
+reported as `broken link: <target> does not exist; remove the link or restore
+its target`, with the end of a chain of links and a relative target resolved
 from the link's folder. Other filesystem errors say what discovery could not
 do, such as `could not list this folder: permission denied`.
 

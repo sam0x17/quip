@@ -851,6 +851,7 @@ fn resource_diagnostics_name_the_project_resources_that_do_not_start() {
         ],
         ignored: vec![("MCP server", 2), ("extension", 1)],
         problems: 2,
+        omitted: 0,
     };
     let rows = Listing {
         trust: &trust,
@@ -945,6 +946,43 @@ fn resource_diagnostics_name_the_project_resources_that_do_not_start() {
             .rows(80, false)
         ),
         [" 1 project trust problem · ctrl+o for details", ""]
+    );
+    // Resources the trust view left out follow the counts they are not in,
+    // and alone add no row.
+    let omitted = TrustListing {
+        omitted: 5,
+        ..trust.clone()
+    };
+    assert_eq!(
+        text(
+            &Listing {
+                trust: &omitted,
+                quiet: true,
+                ..listing(&ResourceInventory::default(), &[], &NO_CLIENT)
+            }
+            .rows(80, false)
+        ),
+        [
+            " Project resources ignored until trusted: 2 MCP servers, 1 extension (/trust)",
+            " 2 project trust problems · 5 more project resources not listed",
+            " ctrl+o for details",
+            "",
+        ]
+    );
+    let alone = TrustListing {
+        lines: Vec::new(),
+        ignored: Vec::new(),
+        problems: 0,
+        omitted: 5,
+    };
+    assert!(
+        Listing {
+            trust: &alone,
+            quiet: true,
+            ..listing(&ResourceInventory::default(), &[], &NO_CLIENT)
+        }
+        .rows(80, false)
+        .is_empty()
     );
     // Nothing to report adds no row.
     assert!(
