@@ -56,14 +56,22 @@ pub(crate) enum ModelAction {
     /// List the Quip service's model install jobs, newest first, with their state and next step.
     Jobs(ModelListing),
     /// Stop a model install job. Its downloaded files are kept for the next install.
-    Cancel(ModelCancel),
+    Cancel(ModelJobTarget),
+    /// Pause a model install job: it keeps its downloaded files, lets the next job download, and
+    /// stays paused, also when the Quip service restarts, until quip model resume.
+    Pause(ModelJobTarget),
+    /// Continue a paused model install job from its downloaded files.
+    Resume(ModelJobTarget),
 }
 
 impl ModelAction {
     /// Whether the command works with the Quip service's model jobs, and so
     /// needs the state directory as well as the config directory.
     pub(crate) fn uses_service(&self) -> bool {
-        matches!(self, Self::Install(_) | Self::Jobs(_) | Self::Cancel(_))
+        matches!(
+            self,
+            Self::Install(_) | Self::Jobs(_) | Self::Cancel(_) | Self::Pause(_) | Self::Resume(_)
+        )
     }
 }
 
@@ -80,7 +88,7 @@ pub(crate) struct ModelInstall {
 }
 
 #[derive(Args)]
-pub(crate) struct ModelCancel {
+pub(crate) struct ModelJobTarget {
     /// The job: its ID, a unique start or end of its ID, or a model with an unfinished job.
     job: String,
 }
@@ -116,9 +124,11 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let args = match action {
         ModelAction::Download(args) => args,
-        ModelAction::Install(_) | ModelAction::Jobs(_) | ModelAction::Cancel(_) => {
-            unreachable!("model jobs need the state directory")
-        }
+        ModelAction::Install(_)
+        | ModelAction::Jobs(_)
+        | ModelAction::Cancel(_)
+        | ModelAction::Pause(_)
+        | ModelAction::Resume(_) => unreachable!("model jobs need the state directory"),
         ModelAction::List(listing) | ModelAction::Available(listing) => {
             let inventory = inventory(config, &Host::current());
             let output = io::stdout().lock();

@@ -3513,6 +3513,21 @@ prints how the job ended once the service has written its record; a cancel
 whose record could not be written says so, since the service would resume
 the job at its next start.
 
+`quip model pause JOB` and `quip model resume JOB` take a job the same way.
+`pause` prints the paused job's message and next step (`Paused. 12.3 GB of
+NAME is kept in DIR.` then `quip model resume ID continues it from the files
+already downloaded; quip model cancel ID ends it.`), or that the job is
+paused already or had ended; a pause whose record could not be written says
+the job continues if the service restarts. `resume` prints `Model job JOB
+continues:` with what it waits for, then that `quip model install ID`
+follows it; a job that is not paused, or is installed, is said as it is and
+exits 0, and one that ended otherwise cannot continue: it exits 3 and names
+`quip model install ID`, which starts a new job from the files already
+downloaded. Both need a running service and exit 8 without one. `quip model
+install` for a model whose job is paused resumes that job, saying so first,
+since the command asks for the model, and a job paused while the command
+follows it ends the following with the job's message and next step, exit 3.
+
 Clients reach the jobs through the additive `Models` family:
 `ClientAction::Models(ModelCommand)` with `jobs` (and `since_revision` for
 cheap polling), `job`, `install`, `cancel`, `pause` and `resume`, answered by
@@ -3546,8 +3561,9 @@ the same request again.
 `quip model install` exits 0 once the model is installed or the job started
 with `--detach`; 7 for an ID that is not a curated model or a job that is
 gone; 3 when the job cannot run (not enough disk space, an unusable
-directory, a platform where Quip manages no engine), another process holds
-the model's lock while `--destination` is saved, or the service is older;
+directory, a platform where Quip manages no engine, a pause), another
+process holds the model's lock while `--destination` is saved, or the
+service is older;
 8 for `needs_terminal`, a service that stopped and did not come back, or
 `--detach` without a service; 1 for other failures and a job another client
 cancelled; and 130 for Ctrl-C. `quip model download` exits 3 with the

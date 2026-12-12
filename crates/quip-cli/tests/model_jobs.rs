@@ -1,5 +1,5 @@
-//! `quip model install`, `jobs` and `cancel` through a journal-only daemon
-//! in a throwaway home, and offline. No job downloads anything: the one
+//! `quip model install`, `jobs`, `pause`, `resume` and `cancel` through a
+//! journal-only daemon in a throwaway home, and offline. No job downloads anything: the one
 //! that starts waits for a model lock this test holds until the daemon is
 //! gone, which it takes before the daemon starts, so that even a panic
 //! kills the daemon before the lock is let go. An install without a daemon,
@@ -121,7 +121,7 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     // daemon goes first however the test ends.
     let store = SettingsStore::open(fixture.path("config")).unwrap();
     let held = store.lock_model_download("qwen4-standard").unwrap();
-    let daemon = fixture.daemon();
+    let mut daemon = fixture.daemon();
     let listed = fixture.jobs();
     assert_eq!(listed["service"], "running");
     assert_eq!(listed["jobs"], serde_json::json!([]));
@@ -169,6 +169,51 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     // A second install gets the same job.
     let again = fixture.quip(&["model", "install", "qwen4-standard", "--detach"]);
     assert!(text(&again.stdout).contains(&id), "{again:?}");
+
+    // A paused job stays paused when the daemon restarts, and resuming it
+    // puts it back behind the same lock.
+    let paused = fixture.quip(&["model", "pause", "qwen4-standard"]);
+    assert!(paused.status.success(), "{paused:?}");
+    assert_eq!(
+        text(&paused.stdout),
+        "Paused.\nquip model resume qwen4-standard continues it; quip model cancel \
+         qwen4-standard ends it.\n"
+    );
+    let again = fixture.quip(&["model", "pause", &id]);
+    assert!(
+        text(&again.stdout).starts_with(&format!("Model job {id} is paused already: ")),
+        "{again:?}"
+    );
+    drop(daemon);
+    assert_eq!(fixture.jobs()["jobs"][0]["phase"], "paused");
+    daemon = fixture.daemon();
+    thread::sleep(Duration::from_millis(200));
+    let listed = fixture.jobs();
+    assert_eq!(listed["service"], "running");
+    assert_eq!(listed["jobs"][0]["phase"], "paused", "{listed}");
+    let resumed = fixture.quip(&["model", "resume", "qwen4-standard"]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(
+        text(&resumed.stdout).starts_with(&format!("Model job {id} continues: ")),
+        "{resumed:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let job = fixture.jobs()["jobs"][0].clone();
+        if job["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Another Quip process"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the job never waited: {job}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let resumed = fixture.quip(&["model", "resume", &id]);
+    assert!(
+        text(&resumed.stdout).starts_with(&format!("Model job {id} is not paused; it is queued")),
+        "{resumed:?}"
+    );
 
     // A download in this terminal, or another directory, needs the lock:
     // a state that exits 3, not a bare error. The waiting job does not

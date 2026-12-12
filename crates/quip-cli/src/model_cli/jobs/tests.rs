@@ -187,7 +187,15 @@ fn the_job_commands_parse() {
         panic!("expected a cancel");
     };
     assert_eq!(cancel.job, "01938a3e");
-    for action in ["install", "jobs", "cancel"] {
+    let ModelAction::Pause(pause) = parsed(&["quip", "model", "pause", "qwen4-standard"]) else {
+        panic!("expected a pause");
+    };
+    assert_eq!(pause.job, "qwen4-standard");
+    let ModelAction::Resume(resume) = parsed(&["quip", "model", "resume", "00aa"]) else {
+        panic!("expected a resume");
+    };
+    assert_eq!(resume.job, "00aa");
+    for action in ["install", "jobs", "cancel", "pause", "resume"] {
         let mut args = vec!["quip", "model", action];
         if action != "jobs" {
             args.push("qwen4-standard");
@@ -686,6 +694,10 @@ fn end_states_have_the_shared_exit_codes() {
         exit_for(&job(ModelJobPhase::Cancelled, "Cancelled.", 0)),
         ExitCode::Error
     );
+    assert_eq!(
+        exit_for(&job(ModelJobPhase::Paused, "Paused.", 0)),
+        ExitCode::Blocked
+    );
     let (code, text) = report(&Followed::Ended(job(
         ModelJobPhase::Unknown,
         "Unpacking.",
@@ -857,4 +869,212 @@ async fn cancel_says_what_is_kept_and_needs_a_running_service() {
     let error = cancel_job(&mut mismatch, &paths, ID).await.unwrap_err();
     assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
     assert_eq!(error.to_string(), older_build_state(None));
+}
+
+fn paused() -> ModelJob {
+    ModelJob {
+        next_step: Some(
+            "quip model resume qwen4-standard continues it from the files already downloaded; \
+             quip model cancel qwen4-standard ends it."
+                .into(),
+        ),
+        ..job(
+            ModelJobPhase::Paused,
+            "Paused. 10 B of Qwen4 35B A3B Standard is kept in /models.",
+            10,
+        )
+    }
+}
+
+fn listing(jobs: Vec<ModelJob>) -> std::result::Result<ModelReply, Unanswered> {
+    Ok(ModelReply::Jobs(ModelJobList { revision: 1, jobs }))
+}
+
+fn throwaway_paths(root: &tempfile::TempDir) -> RuntimePaths {
+    RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap()
+}
+
+/// A job another client pauses ends the following with how to resume it,
+/// exit 3, and the display closes as unfinished.
+#[tokio::test]
+async fn following_stops_at_a_pause_with_how_to_resume() {
+    let downloading = job(ModelJobPhase::Downloading, "Downloading.", 400_000);
+    let mut fake = Fake::new([reply(downloading.clone()), reply(paused())]);
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let interrupts = never(&fake);
+    let followed = follow(
+        &mut fake,
+        downloading,
+        &mut Screen::captured(Arc::clone(&lines)),
+        FakeClock(Duration::ZERO),
+        interrupts,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&followed, Followed::Ended(job) if job.phase == ModelJobPhase::Paused),
+        "{followed:?}"
+    );
+    assert_eq!(fake.sent.len(), 2, "nothing is asked after the pause");
+    let (code, text) = report(&followed);
+    assert_eq!(code, ExitCode::Blocked);
+    assert_eq!(
+        text,
+        "Paused. 10 B of Qwen4 35B A3B Standard is kept in /models.\nquip model resume \
+         qwen4-standard continues it from the files already downloaded; quip model cancel \
+         qwen4-standard ends it."
+    );
+}
+
+#[tokio::test]
+async fn pause_says_what_is_kept_and_pausing_again_changes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = throwaway_paths(&root);
+    let downloading = job(ModelJobPhase::Downloading, "Downloading.", 10);
+    let mut fake = Fake::new([listing(vec![downloading.clone()]), reply(paused())]);
+    let text = pause_job(&mut fake, &paths, "qwen4-standard")
+        .await
+        .unwrap();
+    assert_eq!(text, summary(&paused()));
+    assert_eq!(
+        fake.sent[1],
+        ModelCommand::Pause {
+            job: downloading.id
+        }
+    );
+
+    // A paused job, or one that has ended, is not asked again.
+    let mut fake = Fake::new([listing(vec![paused()])]);
+    let text = pause_job(&mut fake, &paths, ID).await.unwrap();
+    assert_eq!(
+        text,
+        format!("Model job {ID} is paused already: {}", summary(&paused()))
+    );
+    assert_eq!(fake.sent.len(), 1);
+    let mut fake = Fake::new([listing(vec![installed()])]);
+    let text = pause_job(&mut fake, &paths, ID).await.unwrap();
+    assert!(text.starts_with("Model job "), "{text}");
+    assert!(text.contains("had already ended"), "{text}");
+    assert_eq!(fake.sent.len(), 1);
+
+    // A job still stopping when the service answers says so.
+    let mut fake = Fake::new([listing(vec![downloading.clone()]), reply(downloading)]);
+    let text = pause_job(&mut fake, &paths, ID).await.unwrap();
+    assert!(text.contains("is still pausing"), "{text}");
+
+    // Without a service nothing pauses: its records are read, and the
+    // state says so.
+    let mut absent = Fake::new([Err(Unanswered::Gone { coming_back: false })]);
+    let error = pause_job(&mut absent, &paths, ID).await.unwrap_err();
+    assert_eq!(exit_code(error.as_ref()), ExitCode::Unreachable);
+    assert!(
+        error
+            .to_string()
+            .starts_with("The Quip service is not running"),
+        "{error}"
+    );
+}
+
+/// A service with model jobs but from before pausing refuses the command
+/// unread: the state that it is older, exit 3, never a bare error.
+#[tokio::test]
+async fn a_service_from_before_pausing_is_a_state() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = throwaway_paths(&root);
+    let unread = || {
+        Err(Unanswered::Refused(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            "the daemon cannot read this request (unknown variant `pause`); if Quip was \
+             updated, run `quip restart` so the daemon matches this client",
+        )))
+    };
+    let downloading = job(ModelJobPhase::Downloading, "Downloading.", 10);
+    let mut fake = Fake::new([listing(vec![downloading]), unread()]);
+    let error = pause_job(&mut fake, &paths, ID).await.unwrap_err();
+    assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
+    assert_eq!(error.to_string(), older_pause_state());
+
+    let mut fake = Fake::new([listing(vec![paused()]), unread()]);
+    let error = resume_job(&mut fake, &paths, ID).await.unwrap_err();
+    assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
+    assert_eq!(error.to_string(), older_pause_state());
+
+    // A service from before model jobs refuses the listing first.
+    let mut fake = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        UNREADABLE,
+    )))]);
+    let error = pause_job(&mut fake, &paths, ID).await.unwrap_err();
+    assert_eq!(error.to_string(), older_service_state(None));
+}
+
+#[tokio::test]
+async fn resume_queues_a_paused_job_and_says_what_else_it_cannot_continue() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = throwaway_paths(&root);
+    let queued = job(ModelJobPhase::Queued, "Resuming.", 10);
+    let mut fake = Fake::new([listing(vec![paused()]), reply(queued.clone())]);
+    let text = resume_job(&mut fake, &paths, "qwen4-standard")
+        .await
+        .unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "Model job {ID} continues: Resuming.\nquip model install qwen4-standard follows it, \
+             and quip model pause qwen4-standard pauses it again."
+        )
+    );
+    assert_eq!(fake.sent[1], ModelCommand::Resume { job: paused().id });
+
+    // A job that runs is not paused; an installed one has ended well.
+    let mut fake = Fake::new([listing(vec![queued])]);
+    let text = resume_job(&mut fake, &paths, ID).await.unwrap();
+    assert_eq!(
+        text,
+        format!("Model job {ID} is not paused; it is queued: Resuming.")
+    );
+    let mut fake = Fake::new([listing(vec![installed()])]);
+    let text = resume_job(&mut fake, &paths, ID).await.unwrap();
+    assert!(text.contains("had already ended"), "{text}");
+
+    // A cancelled job cannot continue: a new install continues its files.
+    let cancelled = job(
+        ModelJobPhase::Cancelled,
+        "Cancelled. 10 B of Qwen4 35B A3B Standard is kept in /models.",
+        10,
+    );
+    let mut fake = Fake::new([listing(vec![cancelled])]);
+    let error = resume_job(&mut fake, &paths, ID).await.unwrap_err();
+    assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Model job {ID} had already ended, so it cannot continue: Cancelled. 10 B of Qwen4 \
+             35B A3B Standard is kept in /models. quip model install qwen4-standard starts a new \
+             job, which continues from the files already downloaded."
+        )
+    );
+    assert_eq!(fake.sent.len(), 1);
+}
+
+/// An install that gets back the model's paused job resumes it, since the
+/// command asks for the model.
+#[tokio::test]
+async fn an_install_resumes_a_paused_job_of_its_model() {
+    let queued = job(ModelJobPhase::Queued, "Resuming.", 10);
+    let mut fake = Fake::new([reply(queued.clone())]);
+    assert_eq!(
+        resume_for_install(&mut fake, &paused()).await.unwrap(),
+        queued
+    );
+    assert_eq!(fake.sent, [ModelCommand::Resume { job: paused().id }]);
+    let mut gone = Fake::new([Err(Unanswered::Gone { coming_back: false })]);
+    let error = resume_for_install(&mut gone, &paused()).await.unwrap_err();
+    assert_eq!(exit_code(error.as_ref()), ExitCode::Unreachable);
+    assert!(
+        error
+            .to_string()
+            .contains("quip model resume qwen4-standard"),
+        "{error}"
+    );
 }

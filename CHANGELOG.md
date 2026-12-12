@@ -28,6 +28,10 @@ journal format or the library APIs.
   a running service, `quip model install` downloads in the terminal, or with
   `--detach` says so and exits 8. An installed model is used by choosing it
   in `/settings` on the Model row.
+- `quip model pause JOB` pauses a model install job: it keeps the files
+  downloaded so far, lets the next queued model download, and stays paused
+  when the Quip service restarts until `quip model resume JOB` continues it.
+  `quip model install` resumes its model's paused job.
 - `/model` installs curated models through the Quip service. Enter on an
   Available row, or `/model install ID`, opens **Install model** with the
   model's ID, repository and commit, its license (`Apache-2.0` for both
