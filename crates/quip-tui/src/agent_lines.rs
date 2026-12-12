@@ -28,6 +28,11 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
         _ => lines.push("↳ /agents reply <agent|id> <answer>".into()),
     }
     for line in &summary.unread {
+        // Mail from outside Quip names its sender, never the user.
+        if let Some(sender) = &line.external {
+            lines.push(format!("{}: {}", external_sender(sender), line.preview));
+            continue;
+        }
         // A note Quip wrote the chat about itself, such as a background
         // job's end, has no agent to name.
         if line.from == line.to {
@@ -63,6 +68,20 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
         ));
     }
     lines
+}
+
+/// How the terminal names the sender of mail from outside Quip: its label,
+/// marked external, and whether it waits for a reply.
+pub(crate) fn external_sender(sender: &ExternalMail) -> String {
+    format!(
+        "External · {}{}",
+        external_label_for_display(&sender.label),
+        if sender.expects_reply {
+            " (expects a reply)"
+        } else {
+            ""
+        }
+    )
 }
 
 /// What the user wrote, while it waits, once its recipient read it, or
@@ -201,7 +220,16 @@ pub(crate) fn traffic_line(
             .unwrap_or_else(|| crate::agents::short(id))
     };
     let origin = item.context.as_ref().map(|context| context.origin);
+    let external = item
+        .context
+        .as_ref()
+        .and_then(|context| context.external.as_ref())
+        .filter(|_| origin == Some(AgentMailOrigin::External));
     let from = match origin {
+        Some(AgentMailOrigin::External) => match external {
+            Some(sender) => format!("{} (external)", external_label_for_display(&sender.label)),
+            None => "External sender".to_owned(),
+        },
         Some(AgentMailOrigin::User) if mail.from == this => "You".to_owned(),
         Some(AgentMailOrigin::User) => format!("You as {}", name(mail.from)),
         Some(AgentMailOrigin::System) => format!("Quip for {}", name(mail.from)),
@@ -352,6 +380,69 @@ mod tests {
             waiting: false,
             external: None,
         }
+    }
+
+    #[test]
+    fn external_mail_names_its_sender_and_never_the_user() {
+        let chat = SessionId::new();
+        let sender = ExternalMail {
+            label: "gent:alice".into(),
+            message_id: MailId::new().0,
+            expects_reply: true,
+        };
+        let external = MailLine {
+            origin: AgentMailOrigin::External,
+            from: chat,
+            from_name: "gent:alice".into(),
+            to: chat,
+            external: Some(sender.clone()),
+            ..line(MailKind::Update, "gent:alice", "Can you review PR 12?")
+        };
+        let quiet = MailLine {
+            external: Some(ExternalMail {
+                expects_reply: false,
+                ..sender.clone()
+            }),
+            ..external.clone()
+        };
+        let summary = MailboxSummary {
+            unread: vec![external, quiet],
+            unread_count: 2,
+            ..MailboxSummary::default()
+        };
+        assert_eq!(
+            pending(&summary, 0),
+            [
+                "External · gent:alice (expects a reply): Can you review PR 12?",
+                "External · gent:alice: Can you review PR 12?",
+            ]
+        );
+        assert_eq!(origin_label(Some(AgentMailOrigin::External)), "External");
+        let id = MailId::new();
+        let mut context = AgentMailContext::new(id, id, AgentMailOrigin::External);
+        context.external = Some(sender);
+        let item = AgentInboxItem {
+            item: MailItem {
+                sequence: 1,
+                mail: AgentMail {
+                    id,
+                    from: chat,
+                    to: chat,
+                    reply_to: None,
+                    kind: MailKind::Update,
+                    body: "Hi.".into(),
+                    attachments: Vec::new(),
+                },
+            },
+            context: Some(context),
+            accepted_at: None,
+            state: None,
+        };
+        let names = [(chat, "Parent chat".to_owned())].into_iter().collect();
+        assert_eq!(
+            traffic_line(&item, chat, &names),
+            "gent:alice (external) -> Parent chat: Hi. (update)"
+        );
     }
 
     #[test]

@@ -2437,14 +2437,26 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
         } => {
             let mut senders = Vec::new();
             // A chat's notes to itself, such as the copy of what the user
-            // sent as it, name no sender.
-            for item in items
-                .iter()
-                .take(MAX_BLOCKS)
-                .filter(|item| item.item.mail.from != item.item.mail.to)
-            {
-                let name = mail_party(envelope.as_deref(), item.item.mail.from)
-                    .unwrap_or_else(|| crate::agents::short(item.item.mail.from));
+            // sent as it, name no sender; mail from outside Quip names its
+            // own.
+            for item in items.iter().take(MAX_BLOCKS) {
+                let external = item
+                    .context
+                    .as_ref()
+                    .filter(|context| context.origin == quip_types::AgentMailOrigin::External)
+                    .map(|context| match &context.external {
+                        Some(sender) => format!(
+                            "{} (external)",
+                            quip_types::external_label_for_display(&sender.label)
+                        ),
+                        None => "an external sender".to_owned(),
+                    });
+                let name = match external {
+                    Some(name) => name,
+                    None if item.item.mail.from == item.item.mail.to => continue,
+                    None => mail_party(envelope.as_deref(), item.item.mail.from)
+                        .unwrap_or_else(|| crate::agents::short(item.item.mail.from)),
+                };
                 if !senders.contains(&name) {
                     senders.push(name);
                 }
