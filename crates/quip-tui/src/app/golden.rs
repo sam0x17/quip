@@ -22,6 +22,7 @@ mod agents;
 mod baseline;
 mod compact;
 mod focus;
+mod models;
 mod startup;
 mod unmeasured;
 

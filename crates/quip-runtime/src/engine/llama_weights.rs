@@ -274,8 +274,9 @@ fn model_manifest(
 /// Stand sparse files of the pinned sizes in for `model`'s GGUF weights in
 /// `weights` and record their verification receipt under `config` without
 /// hashing them, as setup would after a download.
-#[cfg(test)]
-pub(crate) fn sparse_verified_fixture(config: &Path, model: &str, weights: &Path) {
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub fn sparse_verified_fixture(config: &Path, model: &str, weights: &Path) {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let (pin, manifest, _) = model_manifest(model).unwrap();
     std::fs::DirBuilder::new()
