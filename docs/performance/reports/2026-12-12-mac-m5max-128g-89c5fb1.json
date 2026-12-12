@@ -1,0 +1,1471 @@
+{
+  "schema": "quip-perf-report/1",
+  "id": "2026-12-12T18-12-41Z-mac-m5max-128g-89c5fb1",
+  "mode": "full",
+  "qualified": false,
+  "unqualified_reasons": [
+    "memory pressure: warn",
+    "only keystroke.idle_full_window, keystroke.idle_burst, keystroke.large_draft, keystroke.transcript_search, keystroke.regular_mode_idle_full_window, keystroke.streaming_text, keystroke.streaming_tools, keystroke.regular_mode_streaming_tools, keystroke.picker_search, narrow, attach.resume_direct, attach.resume_regular, attach.continue, attach.in_tui_switch, rss.idle_fresh, trace ran (--only)",
+    "rss.idle_fresh: CPU outside the measured processes: 4.63 cores, limit 0.5",
+    "rss.idle_fresh: memory pressure: warn",
+    "attach.resume_direct: CPU outside the measured processes: 2.53 cores, limit 0.5",
+    "attach.resume_direct: memory pressure: warn",
+    "attach.resume_regular: CPU outside the measured processes: 1.40 cores, limit 0.5",
+    "attach.resume_regular: memory pressure: warn",
+    "keystroke.idle_full_window: CPU outside the measured processes: 1.38 cores, limit 0.5",
+    "keystroke.idle_full_window: memory pressure: warn",
+    "keystroke.idle_burst: CPU outside the measured processes: 8.79 cores, limit 0.5",
+    "keystroke.idle_burst: memory pressure: warn",
+    "keystroke.large_draft: CPU outside the measured processes: 7.08 cores, limit 0.5",
+    "keystroke.large_draft: memory pressure: warn",
+    "keystroke.transcript_search: CPU outside the measured processes: 3.26 cores, limit 0.5",
+    "keystroke.transcript_search: memory pressure: warn",
+    "keystroke.regular_mode_idle_full_window: CPU outside the measured processes: 11.16 cores, limit 0.5",
+    "keystroke.regular_mode_idle_full_window: memory pressure: warn",
+    "keystroke.streaming_text: CPU outside the measured processes: 15.26 cores, limit 0.5",
+    "keystroke.streaming_text: memory pressure: warn",
+    "keystroke.streaming_tools: CPU outside the measured processes: 7.45 cores, limit 0.5",
+    "keystroke.streaming_tools: memory pressure: warn",
+    "keystroke.regular_mode_streaming_tools: CPU outside the measured processes: 5.43 cores, limit 0.5",
+    "keystroke.regular_mode_streaming_tools: memory pressure: warn",
+    "attach.continue: CPU outside the measured processes: 1.39 cores, limit 0.5",
+    "attach.continue: memory pressure: warn",
+    "attach.in_tui_switch: CPU outside the measured processes: 1.87 cores, limit 0.5",
+    "attach.in_tui_switch: memory pressure: warn",
+    "keystroke.picker_search: CPU outside the measured processes: 1.36 cores, limit 0.5",
+    "keystroke.picker_search: memory pressure: warn"
+  ],
+  "command": [
+    "quip-perf",
+    "run",
+    "--mode",
+    "full",
+    "--quip-bin",
+    "/tmp/quip-w2-infra-perf/pf10/quip-before",
+    "--profile-id",
+    "mac-m5max-128g",
+    "--only",
+    "keystroke.idle_full_window,keystroke.idle_burst,keystroke.large_draft,keystroke.transcript_search,keystroke.regular_mode_idle_full_window,keystroke.streaming_text,keystroke.streaming_tools,keystroke.regular_mode_streaming_tools,keystroke.picker_search,narrow,attach.resume_direct,attach.resume_regular,attach.continue,attach.in_tui_switch,rss.idle_fresh,trace",
+    "--out",
+    "/tmp/quip-w2-infra-perf/pf10/runs"
+  ],
+  "build": {
+    "git_commit": "89c5fb1daf5ff4374137301f26069fe7d6ee9d20",
+    "git_dirty": false,
+    "cargo_lock_sha256": "0e945317c75290926e857e66e7b4362eadb0e740ef5efb4855773c38f31b5105",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "target": "aarch64-apple-darwin",
+    "cargo_profile": "release",
+    "profile_settings": {
+      "lto": "thin",
+      "codegen-units": 1,
+      "strip": true,
+      "opt-level": 3,
+      "debug": false
+    },
+    "rustflags": "",
+    "profile_hash": "sha256:07ded0f00d83c8d3715d74116e5611832a2e80e4d5e40e4856c0ccf3fb73fb9d",
+    "quip_binary_sha256": "e00488cdd092fee25012907a463e36a29c9ced55b2bce1232e99162b881d300f",
+    "quip_features_digest": "sha256:89d3099406ae3dfa12aa1573bfa3d1bd86d24273c20273e595e7be20b51797c4",
+    "quip_build_identity": null,
+    "harness_binary_sha256": "caa48a0787a6019200b0531dff5bab1250c35e3ae6861ba18b9ff1f528f6d1a3"
+  },
+  "hardware": {
+    "profile_id": "mac-m5max-128g",
+    "host_fingerprint": "sha256:326ec2a64fcb4111931a44c0f545a577c61422b69111ada4dbeb5b006ba3f29f",
+    "os": "macOS 27.2.1",
+    "kernel": "Darwin 27.2.0",
+    "cpu": "Apple M5 Max",
+    "cores_physical": 18,
+    "cores_performance": 12,
+    "memory_bytes": 137438953472,
+    "storage": "APFS internal SSD",
+    "power": "ac",
+    "thermal": "nominal",
+    "low_power_mode": false,
+    "virtualized": false,
+    "gpu": null,
+    "gpu_driver": null,
+    "cpu_governor": null,
+    "cpuset": null
+  },
+  "environment": {
+    "pty": {
+      "cols": 120,
+      "rows": 40,
+      "term": "xterm-256color",
+      "terminal_replies": "dark",
+      "keys": {
+        "backspace": "0x7f",
+        "detach": "0x04",
+        "escape": "csi-u",
+        "search_toggle": "csi-u"
+      }
+    },
+    "tui_mode": "fullscreen+regular",
+    "daemon": "foreground-isolated",
+    "backend": {
+      "kind": "fake-sse",
+      "rate_tok_s": 100,
+      "ttft_ms": 200,
+      "context_tokens": 1048576
+    },
+    "fixtures": [
+      {
+        "profile": "long",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "cbac74c7c471637e8fd32a8078e1d0adae97bc0f5edafd8c141cca061209029d",
+        "nominal_tokens": 1000000,
+        "nodes": 827
+      },
+      {
+        "profile": "host@20",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "bd1cfe145ece7bd3873f1c9a844b2c20eda5f9286cf262acf009fa9c97b3ae1b",
+        "nominal_tokens": 1000000,
+        "nodes": 1259
+      },
+      {
+        "profile": "host-heavy",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "4778ffa3b301b3f8260a0d4dd4be524e58760eb675579a2579914a9fb30c0d69",
+        "nominal_tokens": 1000000,
+        "nodes": 99656
+      },
+      {
+        "profile": "medium",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "2d638fc1a5b33d9bc16b4f367b3ce236d990f9d17120e26386dd11b714334f1c",
+        "nominal_tokens": 250000,
+        "nodes": 425
+      },
+      {
+        "profile": "xl",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "3ff78d79074ebedd452d5c53c859a1deef9b18a2f375f0e66de06ca05924758c",
+        "nominal_tokens": 10000000,
+        "nodes": 5012
+      },
+      {
+        "profile": "long-active",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "cf965cc3d5d14c62f46ea712feba7083af6b6140a7d01726046c768679a21d29",
+        "nominal_tokens": 900000,
+        "nodes": 657
+      }
+    ],
+    "neighbors": {
+      "engines": [],
+      "other_cpu_cores": null,
+      "memory_pressure": null
+    }
+  },
+  "budgets": {
+    "attach_warm_p95_ms": 500,
+    "keystroke_p95_ms": 50,
+    "frame_p95_ms": 50,
+    "idle_footprint_mib": 150
+  },
+  "results": [
+    {
+      "id": "pty.exec_calibration",
+      "unit": "ms",
+      "n": 5,
+      "timeouts": 0,
+      "p50": 4.398125,
+      "p95": 4.474084,
+      "p99": 4.474084,
+      "max": 4.474084,
+      "mean": 4.347917,
+      "stddev": 0.126295,
+      "ci95": [
+        4.191104,
+        4.50473
+      ],
+      "mad": 0.075959,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "rss.idle_fresh",
+      "unit": "MiB",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 17.344734,
+      "p95": 17.391609,
+      "p99": 17.391609,
+      "max": 17.391609,
+      "mean": 17.287443,
+      "stddev": 0.118737,
+      "ci95": [
+        17.243106,
+        17.331779
+      ],
+      "mad": 0.046875,
+      "budget": 150.0,
+      "status": "unqualified",
+      "breakdown": {
+        "max_mib": 17.391609,
+        "output_bytes": 25.0,
+        "output_chunks": 1.0
+      }
+    },
+    {
+      "id": "cpu.idle",
+      "unit": "%",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 0.450118,
+      "p95": 1.364949,
+      "p99": 1.434115,
+      "max": 1.434115,
+      "mean": 0.552583,
+      "stddev": 0.289554,
+      "ci95": [
+        0.444463,
+        0.660702
+      ],
+      "mad": 0.047204,
+      "budget": null,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.rss.idle_fresh",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 1.0,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "mean": 1.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "fail"
+    },
+    {
+      "id": "attach.resume_direct",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 48.934542,
+      "p95": 64.796083,
+      "p99": 65.404834,
+      "max": 65.404834,
+      "mean": 52.755683,
+      "stddev": 6.892648,
+      "ci95": [
+        50.181963,
+        55.329403
+      ],
+      "mad": 1.547292,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 13.249459,
+        "settled_ms": 48.934542
+      }
+    },
+    {
+      "id": "check.attach.resume_direct",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.resume_regular",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 65.767917,
+      "p95": 67.942375,
+      "p99": 68.185209,
+      "max": 68.185209,
+      "mean": 64.014115,
+      "stddev": 4.908897,
+      "ci95": [
+        62.181129,
+        65.847101
+      ],
+      "mad": 1.181853,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 27.691187,
+        "settled_ms": 65.777417
+      }
+    },
+    {
+      "id": "check.attach.resume_regular",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.idle_full_window",
+      "unit": "ms",
+      "n": 500,
+      "timeouts": 0,
+      "p50": 1.028146,
+      "p95": 1.274041,
+      "p99": 3.854958,
+      "max": 9.716667,
+      "mean": 1.042485,
+      "stddev": 0.683368,
+      "ci95": [
+        0.982441,
+        1.10253
+      ],
+      "mad": 0.124187,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.idle_full_window",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.idle_burst",
+      "unit": "ms",
+      "n": 500,
+      "timeouts": 0,
+      "p50": 0.39623,
+      "p95": 13.437584,
+      "p99": 30.141917,
+      "max": 50.716292,
+      "mean": 2.321617,
+      "stddev": 5.968551,
+      "ci95": [
+        1.797188,
+        2.846046
+      ],
+      "mad": 0.052271,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.idle_burst",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.large_draft",
+      "unit": "ms",
+      "n": 200,
+      "timeouts": 0,
+      "p50": 0.419854,
+      "p95": 3.974875,
+      "p99": 13.173959,
+      "max": 37.589208,
+      "mean": 1.146961,
+      "stddev": 3.464857,
+      "ci95": [
+        0.663827,
+        1.630095
+      ],
+      "mad": 0.040125,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.large_draft",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.transcript_search",
+      "unit": "ms",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 0.505667,
+      "p95": 0.840417,
+      "p99": 2.577416,
+      "max": 8.88,
+      "mean": 0.644002,
+      "stddev": 0.880746,
+      "ci95": [
+        0.469243,
+        0.818761
+      ],
+      "mad": 0.040334,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.transcript_search",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.regular_mode_idle_full_window",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 0.339708,
+      "p95": 12.612791,
+      "p99": 35.490125,
+      "max": 67.779834,
+      "mean": 2.559019,
+      "stddev": 6.801477,
+      "ci95": [
+        1.786245,
+        3.331792
+      ],
+      "mad": 0.064708,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.regular_mode_idle_full_window",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "narrow.attach.resume_direct",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 57.046437,
+      "p95": 101.153667,
+      "p99": 125.670166,
+      "max": 125.670166,
+      "mean": 63.577322,
+      "stddev": 18.275026,
+      "ci95": [
+        56.753414,
+        70.40123
+      ],
+      "mad": 4.09375,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "first_frame_ms": 18.67123,
+        "settled_ms": 57.258584
+      }
+    },
+    {
+      "id": "check.narrow.attach.resume_direct",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "narrow.keystroke.idle_full_window",
+      "unit": "ms",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 0.334876,
+      "p95": 2.815041,
+      "p99": 30.351,
+      "max": 34.999125,
+      "mean": 1.467911,
+      "stddev": 5.206121,
+      "ci95": [
+        0.434903,
+        2.500918
+      ],
+      "mad": 0.038147,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "check.narrow.keystroke.idle_full_window",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.streaming_text",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 17.509438,
+      "p95": 48.6005,
+      "p99": 80.8965,
+      "max": 99.101042,
+      "mean": 20.776491,
+      "stddev": 16.433267,
+      "ci95": [
+        18.909369,
+        22.643614
+      ],
+      "mad": 9.102812,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.streaming_text",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.streaming_tools",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 19.968,
+      "p95": 33.310334,
+      "p99": 37.03475,
+      "max": 69.209375,
+      "mean": 19.151965,
+      "stddev": 10.873983,
+      "ci95": [
+        17.91648,
+        20.387451
+      ],
+      "mad": 8.726209,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.streaming_tools",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.regular_mode_streaming_tools",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 16.629104,
+      "p95": 32.148625,
+      "p99": 34.338958,
+      "max": 34.805416,
+      "mean": 17.112417,
+      "stddev": 9.833566,
+      "ci95": [
+        15.995142,
+        18.229691
+      ],
+      "mad": 8.478646,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.regular_mode_streaming_tools",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.continue",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 61.623875,
+      "p95": 65.623667,
+      "p99": 65.940625,
+      "max": 65.940625,
+      "mean": 58.778486,
+      "stddev": 7.019402,
+      "ci95": [
+        56.157436,
+        61.399536
+      ],
+      "mad": 2.608709,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 25.618105,
+        "settled_ms": 61.632291
+      }
+    },
+    {
+      "id": "check.attach.continue",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.in_tui_switch",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 34.329958,
+      "p95": 36.536167,
+      "p99": 38.463417,
+      "max": 38.463417,
+      "mean": 34.358818,
+      "stddev": 1.499877,
+      "ci95": [
+        33.798763,
+        34.918873
+      ],
+      "mad": 0.844895,
+      "budget": 500.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.attach.in_tui_switch",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.picker_search",
+      "unit": "ms",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1.275229,
+      "p95": 1.733083,
+      "p99": 5.0875,
+      "max": 11.209584,
+      "mean": 1.410707,
+      "stddev": 1.095987,
+      "ci95": [
+        1.193239,
+        1.628175
+      ],
+      "mad": 0.192021,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.picker_search",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "frame.build",
+      "unit": "ms",
+      "n": 532,
+      "timeouts": 0,
+      "p50": 0.567,
+      "p95": 29.356,
+      "p99": 33.296,
+      "max": 35.29,
+      "mean": 4.529758,
+      "stddev": 8.786775,
+      "ci95": [
+        3.781394,
+        5.278121
+      ],
+      "mad": 0.2995,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.262,
+        "draw_ms_p50": 0.0415,
+        "over_16ms_pct": 12.406015
+      }
+    },
+    {
+      "id": "frame.build.key",
+      "unit": "ms",
+      "n": 394,
+      "timeouts": 0,
+      "p50": 0.7285,
+      "p95": 27.303,
+      "p99": 34.054,
+      "max": 35.29,
+      "mean": 4.713338,
+      "stddev": 8.742978,
+      "ci95": [
+        3.847375,
+        5.5793
+      ],
+      "mad": 0.401,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.2955,
+        "draw_ms_p50": 0.0465,
+        "over_16ms_pct": 12.436548
+      }
+    },
+    {
+      "id": "frame.build.resize",
+      "unit": "ms",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 1.65,
+      "p95": 1.669,
+      "p99": 1.669,
+      "max": 1.669,
+      "mean": 1.639667,
+      "stddev": 0.035642,
+      "ci95": [
+        1.551127,
+        1.728207
+      ],
+      "mad": 0.019,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.269,
+        "draw_ms_p50": 0.056,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.tick",
+      "unit": "ms",
+      "n": 110,
+      "timeouts": 0,
+      "p50": 0.263,
+      "p95": 0.558,
+      "p99": 0.824,
+      "max": 0.924,
+      "mean": 0.302409,
+      "stddev": 0.116243,
+      "ci95": [
+        0.280442,
+        0.324376
+      ],
+      "mad": 0.025,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.227,
+        "draw_ms_p50": 0.0355,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.update",
+      "unit": "ms",
+      "n": 25,
+      "timeouts": 0,
+      "p50": 21.08,
+      "p95": 33.008,
+      "p99": 33.888,
+      "max": 33.888,
+      "mean": 20.58368,
+      "stddev": 10.221657,
+      "ci95": [
+        16.364384,
+        24.802976
+      ],
+      "mad": 8.387,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.231,
+        "draw_ms_p50": 0.073,
+        "over_16ms_pct": 68.0
+      }
+    },
+    {
+      "id": "ipc.attach_requests",
+      "unit": "requests",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 14.0,
+      "p95": 14.0,
+      "p99": 14.0,
+      "max": 14.0,
+      "mean": 14.0,
+      "stddev": 0.0,
+      "ci95": [
+        14.0,
+        14.0
+      ],
+      "mad": 0.0,
+      "budget": 16.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 14.0,
+        "medium": 14.0,
+        "xl": 14.0
+      }
+    },
+    {
+      "id": "ipc.attach_response_bytes",
+      "unit": "bytes",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 80707.0,
+      "p95": 80719.0,
+      "p99": 80719.0,
+      "max": 80719.0,
+      "mean": 80707.333333,
+      "stddev": 11.503623,
+      "ci95": [
+        80678.756437,
+        80735.91023
+      ],
+      "mad": 11.0,
+      "budget": 2621440.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 80707.0,
+        "medium": 80719.0,
+        "xl": 80696.0
+      }
+    },
+    {
+      "id": "ipc.attach_independence",
+      "unit": "bytes",
+      "n": 2,
+      "timeouts": 0,
+      "p50": 0.5,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "mean": 0.5,
+      "stddev": 0.707107,
+      "ci95": [
+        -5.8531,
+        6.8531
+      ],
+      "mad": 0.5,
+      "budget": 1024.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 0.0,
+        "xl": 1.0
+      }
+    },
+    {
+      "id": "ipc.record_independence",
+      "unit": "bytes",
+      "n": 2,
+      "timeouts": 0,
+      "p50": 0.5,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "mean": 0.5,
+      "stddev": 0.707107,
+      "ci95": [
+        -5.8531,
+        6.8531
+      ],
+      "mad": 0.5,
+      "budget": 65536.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 0.0,
+        "xl": 1.0
+      }
+    },
+    {
+      "id": "timing.residual_pct",
+      "unit": "%",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.114741,
+      "p95": 0.114741,
+      "p99": 0.114741,
+      "max": 0.114741,
+      "mean": 0.114741,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 5.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "timing.generate_agreement",
+      "unit": "ratio",
+      "n": 9,
+      "timeouts": 0,
+      "p50": 0.026085,
+      "p95": 0.053275,
+      "p99": 0.053275,
+      "max": 0.053275,
+      "mean": 0.029883,
+      "stddev": 0.009912,
+      "ci95": [
+        0.022265,
+        0.037502
+      ],
+      "mad": 0.002985,
+      "budget": 1.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.trace.timing",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "check.trace.idle_frames",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "check.trace",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    }
+  ],
+  "ipc": {
+    "attach.long": {
+      "requests_before_attach_done": 14,
+      "bytes": 80707,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 599,
+          "record_bytes": 454
+        },
+        "capacity": {
+          "requests": 1,
+          "max_response_bytes": 132,
+          "record_bytes": 0
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 116,
+          "record_bytes": 454
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 274,
+          "record_bytes": 166
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 1777,
+          "record_bytes": 908
+        },
+        "get_chat_tools": {
+          "requests": 1,
+          "max_response_bytes": 215,
+          "record_bytes": 0
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 349,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 214,
+          "record_bytes": 1816
+        },
+        "get_project_trust": {
+          "requests": 1,
+          "max_response_bytes": 714,
+          "record_bytes": 454
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 117,
+          "record_bytes": 166
+        },
+        "get_session": {
+          "requests": 9,
+          "max_response_bytes": 563,
+          "record_bytes": 454
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 1079,
+          "record_bytes": 454
+        },
+        "get_tool_summaries": {
+          "requests": 1,
+          "max_response_bytes": 142,
+          "record_bytes": 0
+        },
+        "lifecycle": {
+          "requests": 1,
+          "max_response_bytes": 469,
+          "record_bytes": 0
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 152,
+          "record_bytes": 454
+        },
+        "mcp": {
+          "requests": 1,
+          "max_response_bytes": 280,
+          "record_bytes": 454
+        },
+        "models": {
+          "requests": 1,
+          "max_response_bytes": 173,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74330,
+          "record_bytes": 74288
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 116,
+          "record_bytes": 0
+        }
+      }
+    },
+    "attach.medium": {
+      "requests_before_attach_done": 14,
+      "bytes": 80719,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 603,
+          "record_bytes": 458
+        },
+        "capacity": {
+          "requests": 1,
+          "max_response_bytes": 132,
+          "record_bytes": 0
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 116,
+          "record_bytes": 458
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 274,
+          "record_bytes": 166
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 1777,
+          "record_bytes": 916
+        },
+        "get_chat_tools": {
+          "requests": 1,
+          "max_response_bytes": 215,
+          "record_bytes": 0
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 349,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 214,
+          "record_bytes": 1832
+        },
+        "get_project_trust": {
+          "requests": 1,
+          "max_response_bytes": 718,
+          "record_bytes": 458
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 117,
+          "record_bytes": 166
+        },
+        "get_session": {
+          "requests": 9,
+          "max_response_bytes": 567,
+          "record_bytes": 458
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 1079,
+          "record_bytes": 458
+        },
+        "get_tool_summaries": {
+          "requests": 1,
+          "max_response_bytes": 142,
+          "record_bytes": 0
+        },
+        "lifecycle": {
+          "requests": 1,
+          "max_response_bytes": 469,
+          "record_bytes": 0
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 152,
+          "record_bytes": 458
+        },
+        "mcp": {
+          "requests": 1,
+          "max_response_bytes": 280,
+          "record_bytes": 458
+        },
+        "models": {
+          "requests": 1,
+          "max_response_bytes": 173,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74330,
+          "record_bytes": 74288
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 116,
+          "record_bytes": 0
+        }
+      }
+    },
+    "attach.xl": {
+      "requests_before_attach_done": 14,
+      "bytes": 80696,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 595,
+          "record_bytes": 450
+        },
+        "capacity": {
+          "requests": 1,
+          "max_response_bytes": 132,
+          "record_bytes": 0
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 116,
+          "record_bytes": 450
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 275,
+          "record_bytes": 167
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 1777,
+          "record_bytes": 900
+        },
+        "get_chat_tools": {
+          "requests": 1,
+          "max_response_bytes": 215,
+          "record_bytes": 0
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 349,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 214,
+          "record_bytes": 1800
+        },
+        "get_project_trust": {
+          "requests": 1,
+          "max_response_bytes": 710,
+          "record_bytes": 450
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 117,
+          "record_bytes": 167
+        },
+        "get_session": {
+          "requests": 9,
+          "max_response_bytes": 559,
+          "record_bytes": 450
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 1079,
+          "record_bytes": 450
+        },
+        "get_tool_summaries": {
+          "requests": 1,
+          "max_response_bytes": 142,
+          "record_bytes": 0
+        },
+        "lifecycle": {
+          "requests": 1,
+          "max_response_bytes": 469,
+          "record_bytes": 0
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 152,
+          "record_bytes": 450
+        },
+        "mcp": {
+          "requests": 1,
+          "max_response_bytes": 280,
+          "record_bytes": 450
+        },
+        "models": {
+          "requests": 1,
+          "max_response_bytes": 173,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74330,
+          "record_bytes": 74289
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 116,
+          "record_bytes": 0
+        }
+      }
+    }
+  },
+  "resources": {
+    "idle_fresh": {
+      "daemon": {
+        "footprint": 8520184,
+        "rss": 29638656,
+        "pss": null,
+        "anon": null,
+        "file": null
+      },
+      "tui": {
+        "footprint": 9716240,
+        "rss": 24690688,
+        "pss": null,
+        "anon": null,
+        "file": null
+      },
+      "gated_total_mib": 17.344734,
+      "excluded": []
+    },
+    "idle_after_activity": null,
+    "attach_peak": 9404944,
+    "idle_cpu_pct": {
+      "daemon": 0.472635,
+      "tui": 0.080048
+    }
+  },
+  "timings": [
+    {
+      "scenario": "turn.long-active",
+      "wall_ms": 16816.087,
+      "harness_ms": {
+        "commit": 12.913,
+        "context_costs": 1.585,
+        "load_context": 222.587,
+        "prepare_request": 20.846,
+        "preview": 1.145,
+        "request_send": 24.974,
+        "tool_dispatch": 6.583,
+        "tool_settle": 5.796
+      },
+      "backend_ms": {
+        "count_tokens": 122.819,
+        "generate": 16101.637
+      },
+      "stream_cpu_ms": 15.849,
+      "queue_ms": {
+        "admission": 1.089
+      },
+      "retry_ms": {},
+      "tool_ms": {
+        "tool_execute": 274.818
+      },
+      "residual_pct": 0.114741
+    }
+  ],
+  "live": null,
+  "regressions": [],
+  "notes": "Timing: backend `generate` time runs from a request's start to the end of its stream, less the executor's own time serializing and writing the request (`request_send`) and updating its preview (`preview`), which are harness. It still holds the executor reading, decoding and assembling the stream (`stream_cpu`, shown beside the categories) and any wait between writing the request and its arrival at the backend."
+}

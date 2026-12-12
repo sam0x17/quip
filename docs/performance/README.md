@@ -59,10 +59,12 @@ records that binary's hash and its feature digest.
 is full and scrolled to the end, so the logo is out of view, and the traced
 pass checks that the window drew no frames. A scenario where the logo is
 visible (a new or short chat) may only see frames whose cause is `logo`.
-The untraced `rss.*` cases cannot see frames, since the client writes no
-synchronized output, so they report the terminal's output during the window
-as `output_chunks` and `output_bytes`, and any output fails the case's
-check: every draw writes at least the cursor's state.
+The untraced `rss.*` cases do not count frames: they report the terminal's
+output during the window as `output_chunks` and `output_bytes`, and any
+output fails the case's check. Every fullscreen frame writes at least its
+synchronized-output brackets and the cursor's state, 41 bytes for a frame
+that changes nothing (25 before the brackets), and every regular-mode update
+that writes is bracketed too.
 
 "Nominal tokens" are UTF-8 content bytes divided by four. Live runs report
 the daemon's own count of each turn's context, the engine's tokenizer count
@@ -806,7 +808,7 @@ nothing.
 | --- | --- | --- | --- | --- |
 | `MAX_NODES` 200, `MAX_WINDOW_BYTES` 2 MiB, `MAX_ROWS` 4096, `MAX_NODE_BYTES` 16 KiB | `crates/quip-tui/src/transcript.rs` | B2 `streaming_tools`, B2f `update`, B3 TUI share, B4 |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `streaming_tools` p95 32.6 ms, `update` p95 35.1 ms, TUI 7.5 MiB of 14.4 MiB, attach peak 1.82 MB on `medium`, `long` and `xl` alike |
 | `ReadBranch` page limit 100, `MAX_PAGE_BYTES` 2 MiB | `crates/quip-tui/src/network.rs`; `crates/quip-store/src/lib.rs` | B1, B4i bytes |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): attach p95 62.0 ms; 9 requests and 76,852 response bytes before `attach_done` |
-| Draw interval 33 ms | `crates/quip-tui/src/app.rs` | B2, B2f, B3c |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle keys p95 1.3 ms, keys during a stream p95 32.6 to 41.0 ms, `frame.build` p95 28.2 ms, idle CPU 0.92% |
+| Frame throttle 16 ms, work tick 33 ms (a fixed 33 ms draw interval before PF10) | `crates/quip-tui/src/app/schedule.rs` | B2, B2f, B3c |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md) with the fixed interval: idle keys p95 1.3 ms, keys during a stream p95 32.6 to 41.0 ms, `frame.build` p95 28.2 ms, idle CPU 0.92%. [2026-12-12 after PF10](reports/2026-12-12-mac-m5max-128g-8b7eea8.md): keys during a stream p95 1.4 to 3.4 ms, `frame.build` p95 1.1 ms, `frame.build.update` p95 18.0 ms, idle CPU 0.5% ([before](reports/2026-12-12-mac-m5max-128g-89c5fb1.md): 32.1 to 48.6 ms, 29.4 ms, 33.0 ms, 0.5%) |
 | Poll 250 ms, goal refresh 2 s | `crates/quip-tui/src/network.rs` | B2s, B3c, `ipc.poll_load` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle CPU 0.92% (daemon 0.80%, TUI 0.12%), `poll_load` rounds 0.58 ms for 1 TUI and 4.6 ms for 16; B2s not measured yet |
 | Preview publish 100 ms, 16 KiB tails | `crates/quip-agent/src/executor/preview.rs` | B2s, B2f `tick` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `tick` p95 0.78 ms; B2s not measured yet |
 | Journal channel depth 64 | `crates/quip-runtime/src/server.rs` | `ipc.poll_load` p95, B1 under load |  | Not measured: the microbenchmarks report medians, and no attach runs beside polling TUIs |
@@ -839,6 +841,8 @@ Model and engine hardware floors are not restated here; see
 
 <!-- quip-perf:reports -->
 - [2026-12-12-mac-m5max-128g-b829cd4](reports/2026-12-12-mac-m5max-128g-b829cd4.md): full, unqualified, 4 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-8b7eea8](reports/2026-12-12-mac-m5max-128g-8b7eea8.md): full, unqualified, 22 pass, 1 fail
+- [2026-12-12-mac-m5max-128g-89c5fb1](reports/2026-12-12-mac-m5max-128g-89c5fb1.md): full, unqualified, 22 pass, 1 fail
 - [2026-12-12-mac-m5max-128g-3d55f1a](reports/2026-12-12-mac-m5max-128g-3d55f1a.md): full, unqualified, 4 pass, 0 fail
 - [2026-12-11-mac-m5max-128g-63e3211](reports/2026-12-11-mac-m5max-128g-63e3211.md): full, unqualified, 39 pass, 0 fail
 <!-- /quip-perf:reports -->

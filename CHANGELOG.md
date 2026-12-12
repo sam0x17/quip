@@ -809,8 +809,8 @@ journal format or the library APIs.
 - A key or a paste shows on screen at once, also while a turn streams or a
   shell runs, where it waited up to 33 ms for the terminal's next draw tick.
   Other changes, such as streamed text and a chat that opens, are drawn at
-  most every 16 ms instead of on that tick; spinners still turn on a 33 ms
-  tick while work is under way, and an idle chat still draws nothing.
+  most every 16 ms instead of on that tick, and spinners still turn on a
+  33 ms tick while work is under way.
   [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
 - Each frame reaches the terminal as one synchronized update (`ESC[?2026h`
   … `ESC[?2026l`), in fullscreen and in the regular layout, so a terminal

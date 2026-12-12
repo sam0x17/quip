@@ -11279,9 +11279,9 @@ symbolic-ref` and a detached `HEAD` showed no branch. On the M5 Max,
 ([before](performance/reports/2026-12-12-mac-m5max-128g-3d55f1a.md),
 [after](performance/reports/2026-12-12-mac-m5max-128g-b829cd4.md)). The attach
 cases (B1) did not move beyond their spread from run to run: the attached
-chat's frame waits for the client's 33 ms draw tick, about 36 ms after its
+chat's frame waited for the client's 33 ms draw tick, about 36 ms after its
 first frame in every run of either build, and the process ended within that
-wait.
+wait. Frame scheduling, below, removed that wait.
 
 **Frame scheduling** (`quip-tui/src/app/schedule.rs`). The run loop draws
 when a frame is due, at a deadline, instead of on a fixed 33 ms tick. A key
@@ -11306,7 +11306,17 @@ tick. The schedule's unit tests drive it with a clock the test sets: a key
 drawn at once right after a frame and ahead of a waiting one, changes
 coalesced to 16 ms, a key that changed nothing asking for no frame, ticks
 while work is under way, no timer when idle and the logo's faces drawn on
-time.
+time. On the M5 Max, in two alternating rounds of each build under other
+load, keys typed while a turn streamed fell from 16.6 to 20.0 ms at the
+median and 32.1 to 48.6 ms at p95 to 0.4 to 0.5 ms and 0.9 to 10.8 ms, and
+`frame.build` p95 from 29.4 to 1.1 ms. A chat that opens shows about 17 ms
+after the first frame instead of at the next tick, so the warm attach cases
+fell from 48.4 to 65.8 ms at the median to 30.6 to 33.6 ms, and
+`attach.in_tui_switch` from 34 to 19 ms. Keys in an idle chat, already drawn
+at once when no tick was running, stayed near 1 ms, and idle CPU stayed
+at 0.5 to 0.7% of a core at the median
+([before](performance/reports/2026-12-12-mac-m5max-128g-89c5fb1.md),
+[after](performance/reports/2026-12-12-mac-m5max-128g-8b7eea8.md)).
 
 Each frame reaches the terminal as one synchronized update (`ESC[?2026h`
 ... `ESC[?2026l`), so a terminal that supports synchronized output shows a
