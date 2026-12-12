@@ -570,6 +570,72 @@ async fn a_narrowed_tool_selection_takes_the_instructions_with_the_tools() {
     daemon.stop().await;
 }
 
+/// The only MCP server, switched off while a chat's request waits for the
+/// only inference slot, leaves that request with its tools and its
+/// instructions both gone, although the chat discovered them before it
+/// queued and its permissions and tool selection did not change.
+#[tokio::test]
+async fn the_only_server_switched_off_while_queued_takes_its_instructions_with_its_tools() {
+    use super::permissions_live::{begin, queued_for_model, saved, say, start, system_patches};
+    use quip_agent::executor::mcp_instructions::SECTION_NAME;
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings.mcp.servers.insert(
+        "gent".into(),
+        server_with(&fixture, StdioScript::new("gent").instructions(GENT_NOTES)),
+    );
+    store.update(&snapshot.stamp, settings).unwrap();
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let busy = fixture.session(&mut client).await;
+    let queued = fixture.session(&mut client).await;
+    let busy_run = begin(&mut client, &busy).await;
+    // The other chat's request holds the only inference slot.
+    let (mut busy_call, busy_first) = request(&listener).await;
+    assert!(system(&busy_first).contains(GENT_NOTES));
+    let run = begin(&mut client, &queued).await;
+    queued_for_model(&mut client, run.id).await;
+    let sections = |nodes: &[ConversationNode]| -> Vec<Option<String>> {
+        system_patches(nodes)
+            .into_iter()
+            .flat_map(|patch| &patch.sections)
+            .filter(|(name, _)| name == SECTION_NAME)
+            .map(|(_, text)| text.clone())
+            .collect()
+    };
+    let discovered = sections(&history(&mut client, queued.active_branch).await);
+    assert!(
+        matches!(discovered.as_slice(), [Some(text)] if text.contains(GENT_NOTES)),
+        "{discovered:?}"
+    );
+    set_enabled(&store, "gent", false);
+    say(&mut busy_call, "Done.").await;
+
+    let (mut call, first) = request(&listener).await;
+    assert!(
+        !offered(&first).contains(&"mcp__gent__probe".to_owned()),
+        "{first}"
+    );
+    assert!(
+        !system(&first).contains("MCP server instructions"),
+        "{}",
+        system(&first)
+    );
+    say(&mut call, "Done.").await;
+    for id in [busy_run.id, run.id] {
+        assert_eq!(
+            finished_run(&mut client, id).await.state,
+            RunState::Completed
+        );
+    }
+    let removed = sections(&history(&mut client, queued.active_branch).await);
+    assert_eq!(removed.len(), 2, "{removed:?}");
+    assert_eq!(removed[1], None);
+    daemon.stop().await;
+}
+
 /// A server with one connection per chat: it starts only when Quip marks
 /// its process as serving one chat, records its PIDs in `<name>-pids` and
 /// its calls in `<name>-calls`, each tagged with the calling chat's id.
