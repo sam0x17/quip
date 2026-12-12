@@ -21,10 +21,13 @@ use quip_runtime::{
     RuntimeError, RuntimePaths,
     capacity::{
         grouped,
-        host::{Eligibility, EligibilityOptions, GpuChoice, GpuInventory, HostFacts, NvidiaSmi},
+        host::{
+            Eligibility, EligibilityOptions, GpuChoice, GpuInventory, GpuSelection, HostFacts,
+            NvidiaSmi,
+        },
         plan::{
-            DeviceFree, NoTier, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement,
-            QuantizationInputs, plan_quantization,
+            DeviceFree, GpuHolding, MINIMUM_CONTEXT, NoTier, OverheadEstimate, PIPELINE_MODE,
+            ProjectorPlacement, QuantizationInputs, plan_quantization,
         },
     },
     engine::{EngineIntent, read_engine_intent, runs_managed_llama},
@@ -292,18 +295,32 @@ fn plan_linux_setup(
         candidate.gguf_architecture,
         candidate.backend_source_revision,
     );
-    if let Some(gpu) = &eligibility.gpu {
-        match (gpu_free_bytes(host, &gpu.device.uuid), overhead) {
-            (Some(free_bytes), Some(overhead)) => {
+    let used = eligibility
+        .gpus
+        .as_ref()
+        .map(|selection| selection.launched().to_vec())
+        .unwrap_or_default();
+    let split = used.len() > 1;
+    // What each used GPU holds of the chosen tier, in CUDA order.
+    let mut holdings = Vec::new();
+    if !used.is_empty() {
+        let devices = used
+            .iter()
+            .map(|gpu| {
+                Some(DeviceFree {
+                    uuid: gpu.device.uuid.clone(),
+                    label: gpu.label(),
+                    memory_total_mib: gpu.device.memory_total_mib,
+                    free_bytes: gpu_free_bytes(host, &gpu.device.uuid)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        match (devices, overhead) {
+            (Some(devices), Some(overhead)) => {
                 let plan = plan_quantization(
                     ladder,
                     &QuantizationInputs {
-                        devices: vec![DeviceFree {
-                            uuid: gpu.device.uuid.clone(),
-                            label: gpu.label(),
-                            memory_total_mib: gpu.device.memory_total_mib,
-                            free_bytes,
-                        }],
+                        devices,
                         model_limit: u64::from(model.mac_profile.context_tokens),
                         projector: ProjectorPlacement::Pinned,
                         overhead,
@@ -315,10 +332,18 @@ fn plan_linux_setup(
                         if let Some(chosen) = ladder.iter().find(|tier| tier.id == choice.tier) {
                             tier = chosen;
                         }
+                        if let Some(split) = &choice.split {
+                            holdings = split.plan.devices.iter().map(GpuHolding::of).collect();
+                        }
                         let mut line = format!(
-                            "Plan: {}, predicted ceiling {} tokens",
+                            "Plan: {}, predicted ceiling {} tokens{}",
                             choice.tier,
-                            grouped(choice.context_tokens)
+                            grouped(choice.context_tokens),
+                            if split {
+                                format!(" across {} GPUs", used.len())
+                            } else {
+                                String::new()
+                            }
                         );
                         for other in &plan.candidates {
                             let Some(reason) = &other.reason else {
@@ -337,8 +362,9 @@ fn plan_linux_setup(
                 }
             }
             (None, _) => notices.push(format!(
-                "Could not read the GPU's free memory, so setup installs {} without a \
-                 capacity prediction.",
+                "Could not read {} free memory, so setup installs {} without a capacity \
+                 prediction.",
+                if split { "the GPUs'" } else { "the GPU's" },
                 tier.id
             )),
             (_, None) => notices.push(format!(
@@ -347,6 +373,13 @@ fn plan_linux_setup(
                 tier.id
             )),
         }
+    }
+    if let Some(selection) = eligibility
+        .gpus
+        .as_ref()
+        .filter(|selection| selection.listed > 1 && !selection.used.is_empty())
+    {
+        lines.splice(0..0, gpu_lines(host, selection, &holdings));
     }
     let space = disk(tier)?;
     let purpose = format!("{} weights", tier.id);
@@ -382,6 +415,79 @@ fn plan_linux_setup(
     Ok(LinuxSetupPlan { notices, lines })
 }
 
+/// On a host that lists several GPUs, which the model uses and what each
+/// holds of it (`holdings`, in CUDA order, empty when no tier is chosen):
+///
+/// ```text
+/// GPUs: 2 of 2 used for one copy of the model, split by layers
+///   GPU 0 (GPU-e97ced9a…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,066 MiB free; layers 0–19 and the vision projector
+/// ```
+fn gpu_lines(
+    host: &LinuxSetupHost<'_>,
+    selection: &GpuSelection,
+    holdings: &[GpuHolding],
+) -> Vec<String> {
+    let used = selection.used.len();
+    let mut lines = vec![if used > 1 {
+        format!(
+            "GPUs: {used} of {} used for one copy of the model, split by layers",
+            selection.listed
+        )
+    } else {
+        format!("GPUs: {used} of {} used for the model", selection.listed)
+    }];
+    let free = host.gpus.free_memory().unwrap_or_default();
+    let mut rows: Vec<(Option<u32>, String)> = Vec::new();
+    let describe = |label: String, name: &str, total: Option<u64>, uuid: &str, role: String| {
+        let free = free
+            .iter()
+            .find(|row| row.uuid == uuid)
+            .and_then(|row| row.free_mib)
+            .map_or_else(
+                || "free memory unknown".to_owned(),
+                |mib| format!("{} MiB free", grouped(mib)),
+            );
+        let total = total.map_or_else(
+            || "memory unknown".to_owned(),
+            |mib| format!("{} MiB", grouped(mib)),
+        );
+        format!("  {label}: {name}, {total}, {free}{role}")
+    };
+    for (cuda, gpu) in selection.used.iter().enumerate() {
+        let holding = if used == 1 {
+            Some(GpuHolding::whole())
+        } else {
+            holdings.get(cuda).cloned()
+        };
+        rows.push((
+            gpu.details.as_ref().and_then(|details| details.index),
+            describe(
+                gpu.label(),
+                &gpu.device.name,
+                gpu.device.memory_total_mib,
+                &gpu.device.uuid,
+                holding.map_or_else(String::new, |holding| format!("; {}", holding.text())),
+            ),
+        ));
+    }
+    for gpu in &selection.excluded {
+        rows.push((
+            gpu.details.as_ref().and_then(|details| details.index),
+            describe(
+                gpu.label(),
+                &gpu.device.name,
+                gpu.device.memory_total_mib,
+                &gpu.device.uuid,
+                format!("; not used, {}", gpu.reason.text()),
+            ),
+        ));
+    }
+    // The driver's order.
+    rows.sort_by_key(|(index, _)| index.unwrap_or(u32::MAX));
+    lines.extend(rows.into_iter().map(|(_, row)| row));
+    lines
+}
+
 /// The notice when the plan chooses no tier and setup installs `tier`
 /// without a capacity prediction. Only memory that is busy now is worth
 /// waiting for.
@@ -393,6 +499,18 @@ fn no_tier_notice(no_tier: &NoTier, tier: &str) -> String {
         } => format!(
             "The GPU cannot hold the model now: {needing} {requirement}. Setup continues, and \
              the capacity probe waits until that memory is free."
+        ),
+        NoTier::BusyShare {
+            tier: needing,
+            gpu,
+            need_mib,
+            ..
+        } => format!(
+            "{gpu} cannot hold its share of the model now: {needing} needs {} MiB of free \
+             memory on it for a {}-token context. Setup continues, and the capacity probe \
+             waits until that memory is free.",
+            grouped(*need_mib),
+            grouped(MINIMUM_CONTEXT)
         ),
         NoTier::Unfit {
             tier: needing,
@@ -1232,6 +1350,9 @@ mod preflight_tests {
         devices: Vec<GpuDevice>,
         free_mib: u64,
         apps: Vec<GpuComputeApp>,
+        details: Vec<GpuDetails>,
+        /// GPUs whose free memory is not `free_mib`.
+        free: Vec<(&'static str, u64)>,
     }
 
     impl GpuInventory for Gpus {
@@ -1239,7 +1360,7 @@ mod preflight_tests {
             Ok(self.devices.clone())
         }
         fn details(&self) -> io::Result<Vec<GpuDetails>> {
-            Ok(Vec::new())
+            Ok(self.details.clone())
         }
         fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
             Ok(self
@@ -1247,7 +1368,12 @@ mod preflight_tests {
                 .iter()
                 .map(|device| GpuFreeMemory {
                     uuid: device.uuid.clone(),
-                    free_mib: Some(self.free_mib),
+                    free_mib: Some(
+                        self.free
+                            .iter()
+                            .find(|(uuid, _)| *uuid == device.uuid)
+                            .map_or(self.free_mib, |(_, mib)| *mib),
+                    ),
                 })
                 .collect())
         }
@@ -1272,7 +1398,137 @@ mod preflight_tests {
             }],
             free_mib,
             apps: Vec::new(),
+            details: Vec::new(),
+            free: Vec::new(),
         }
+    }
+
+    const SECOND: &str = "GPU-00000002-2345-6789-abcd-ef0123456789";
+    const THIRD: &str = "GPU-00000003-2345-6789-abcd-ef0123456789";
+
+    /// The details of the GPU `nvidia-smi` lists at `index`.
+    fn indexed(uuid: &str, index: u32) -> GpuDetails {
+        GpuDetails {
+            uuid: uuid.into(),
+            compute_mode: None,
+            mig_enabled: None,
+            display_active: Some(false),
+            index: Some(index),
+            pci_bus_id: None,
+        }
+    }
+
+    /// Two RTX 4090s with 24,066 and 24,210 MiB free, and with `third` a
+    /// GTX 1080 that cannot run the model.
+    fn two_4090s(third: bool) -> Gpus {
+        let mut gpus = rtx_4090(24_066);
+        let mut second = gpus.devices[0].clone();
+        second.uuid = SECOND.into();
+        gpus.devices.push(second);
+        gpus.details = vec![indexed(UUID, 0), indexed(SECOND, 1)];
+        gpus.free = vec![(SECOND, 24_210)];
+        if third {
+            gpus.devices.push(GpuDevice {
+                uuid: THIRD.into(),
+                name: "NVIDIA GeForce GTX 1080".into(),
+                compute_capability: Some("6.1".into()),
+                memory_total_mib: Some(8_192),
+                driver: Some("595.91.07".into()),
+            });
+            gpus.details.push(indexed(THIRD, 2));
+            gpus.free.push((THIRD, 8_000));
+        }
+        gpus
+    }
+
+    /// A host that lists several GPUs says which ones the model uses and
+    /// what each holds before the plan; one GPU too busy for its share is
+    /// named in the notice.
+    #[test]
+    fn setup_names_each_gpu_of_a_split_and_a_gpu_too_busy_for_its_share() {
+        let enough = DiskSpace {
+            missing: 0,
+            free: 1 << 40,
+        };
+        let (plan, _) = preflight(
+            &linux(64 * 1024 * 1024),
+            &two_4090s(false),
+            EligibilityOptions::default(),
+            enough,
+            &|_| false,
+        );
+        let plan = plan.unwrap();
+        assert_eq!(
+            plan.lines[..4],
+            [
+                "GPUs: 2 of 2 used for one copy of the model, split by layers",
+                "  GPU 0 (GPU-00000001…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,066 MiB free; \
+                 layers 0–19 and the vision projector",
+                "  GPU 1 (GPU-00000002…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,210 MiB free; \
+                 layers 20–39 and the output layer",
+                "Plan: Q3_K_M, predicted ceiling 765,952 tokens across 2 GPUs; Q4_K_M would fit \
+                 622,592 tokens on 2 GPUs but is not available for download in this release",
+            ]
+        );
+
+        let (plan, _) = preflight(
+            &linux(64 * 1024 * 1024),
+            &two_4090s(true),
+            EligibilityOptions::default(),
+            enough,
+            &|_| false,
+        );
+        let plan = plan.unwrap();
+        assert_eq!(
+            plan.lines[3],
+            "  GPU 2 (GPU-00000003…): NVIDIA GeForce GTX 1080, 8,192 MiB, 8,000 MiB free; not \
+             used, compute 6.1, needs 8.9"
+        );
+
+        let mut busy = two_4090s(false);
+        busy.free = vec![(SECOND, 9_872)];
+        let (plan, _) = preflight(
+            &linux(64 * 1024 * 1024),
+            &busy,
+            EligibilityOptions::default(),
+            enough,
+            &|_| false,
+        );
+        let plan = plan.unwrap();
+        assert!(
+            plan.notices.contains(
+                &"GPU 1 (GPU-00000002…) cannot hold its share of the model now: Q3_K_M needs \
+                  10,862 MiB of free memory on it for a 32,768-token context. Setup continues, \
+                  and the capacity probe waits until that memory is free."
+                    .to_owned()
+            ),
+            "{:?}",
+            plan.notices
+        );
+        // No tier is chosen, so the GPUs' lines name no layers.
+        assert_eq!(
+            plan.lines[1],
+            "  GPU 0 (GPU-00000001…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,066 MiB free"
+        );
+        assert!(plan.lines[3].starts_with("Disk: "), "{:?}", plan.lines);
+    }
+
+    /// One listed GPU prints no GPU lines.
+    #[test]
+    fn setup_on_one_gpu_prints_no_gpu_lines() {
+        let (plan, _) = preflight(
+            &linux(64 * 1024 * 1024),
+            &rtx_4090(24_066),
+            EligibilityOptions::default(),
+            DiskSpace {
+                missing: 0,
+                free: 1 << 40,
+            },
+            &|_| false,
+        );
+        let plan = plan.unwrap();
+        assert!(plan.lines[0].starts_with("Plan: Q3_K_M, predicted ceiling 184,320 tokens;"));
+        assert!(!plan.lines.iter().any(|line| line.starts_with("GPUs:")));
     }
 
     fn rtx_4090(free_mib: u64) -> Gpus {

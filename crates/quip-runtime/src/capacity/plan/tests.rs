@@ -1609,8 +1609,10 @@ fn a_split_that_cannot_hold_the_minimum_names_the_gpu_that_misses_it_most() {
     );
     assert_eq!(
         busy.chosen,
-        Err(NoTier::Busy {
+        Err(NoTier::BusyShare {
             tier: "Q3_K_M".into(),
+            gpu: "GPU 1 (GPU-00000001…)".into(),
+            need_mib: 10_862,
             requirement: "needs 10,862 MiB of free memory on GPU 1 (GPU-00000001…) for its \
                           share of a 32,768-token context with Q3_K_M; it has 9,872 MiB free"
                 .into()
