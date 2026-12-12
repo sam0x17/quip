@@ -3927,17 +3927,21 @@ reads it, a value that is not a list, `null` included, counts as an empty
 list, which leaves no built-in tool, and entries that are not text are
 skipped.
 
-The four `retry` values map as one table, laid over Quip's defaults rather
-than the agent's: a file that leaves out `maxRetries` or `maxAgentDelayMs`
-gets Quip's 2 retries and 10-second cap, not the agent's 3 and 60 seconds,
-and the imported table replaces a `[retry]` saved in Quip. A file without
-them keeps Quip's table. When Quip cannot take the table, for example with
+The review checks the four `retry` values as one table, laid over Quip's
+defaults rather than the agent's: for a file that leaves out `maxRetries` or
+`maxAgentDelayMs`, it checks Quip's 2 retries and 10-second cap, not the
+agent's 3 and 60 seconds. When Quip cannot take the table, for example with
 more than 10 retries, a first delay outside 100 ms to one minute, a cap
 above ten minutes, or a first delay above the cap, which Quip's default cap
 makes of any first delay over 10 seconds when the file gives no cap, the
 review lists each of the four values the file gives as out of range, such
 as `agent.retry.maxRetries (out of range)`, and Quip keeps its own
-`[retry]`. `retry.provider.maxRetries` is mapped when it is `0`, the
+`[retry]`. Otherwise setup lays the values the file gives over the `[retry]`
+saved in Quip, and a value the file leaves out keeps the saved one, which on
+a new installation is Quip's default. The exception is a saved delay that
+cannot hold with a given one, such as a saved 1-second cap under a given
+2-second first delay: it takes Quip's default instead, as the review checked
+it, so every mapped value applies. `retry.provider.maxRetries` is mapped when it is `0`, the
 agent's recommended value, since Quip retries only whole model requests and
 has no retries inside the provider. Any other value of it is listed as
 `(out of range)`, and the provider's other keys as unmapped. The legacy

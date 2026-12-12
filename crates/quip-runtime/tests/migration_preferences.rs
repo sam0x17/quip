@@ -886,19 +886,27 @@ editor_padding_x = 1 # One cell.
     );
 }
 
-/// The agent's `retry` values that `[retry]` has map onto it as one table:
-/// Quip's defaults with the values laid over them. A table Quip cannot take
-/// keeps Quip's own, and its values are reported out of range. Nothing is
-/// clamped and the import goes on.
+/// The review checks the agent's `retry` values that `[retry]` has as one
+/// table, Quip's defaults with the values laid over them, and the import
+/// lays the values it mapped over the saved `[retry]`. A table Quip cannot
+/// take keeps Quip's own, and its values are reported out of range.
+/// Nothing is clamped and the import goes on.
 #[test]
-fn retry_values_map_as_one_table_over_quips_defaults() {
+fn retry_values_are_checked_as_one_table_and_laid_over_the_saved_one() {
     /// Reviews `agent` and applies it over a Quip table that differs from
     /// the defaults, returning the review's lists and the table.
     fn retry_review(agent: &Value) -> (Vec<String>, Vec<String>, RetrySettings) {
+        retry_review_over(agent, SAVED)
+    }
+    /// Reviews `agent` and applies it over `saved`.
+    fn retry_review_over(
+        agent: &Value,
+        saved: RetrySettings,
+    ) -> (Vec<String>, Vec<String>, RetrySettings) {
         let root = tempfile::tempdir().unwrap();
         let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
         let mut quip = Settings {
-            retry: SAVED,
+            retry: saved,
             ..Settings::default()
         };
         preferences.apply_global(&mut quip).unwrap();
@@ -957,15 +965,80 @@ fn retry_values_map_as_one_table_over_quips_defaults() {
         "{document}"
     );
 
-    // Values the file leaves out take Quip's defaults, not the agent's own
-    // and not those saved in Quip.
+    // Values the file leaves out keep those saved in Quip, and over Quip's
+    // defaults its defaults, never the agent's own 3 retries and 60 seconds.
     let (mapped, _, retry) = retry_review(&json!({ "retry": { "maxRetries": 3 } }));
     assert_eq!(mapped, names(&["agent.retry.maxRetries"]));
     assert_eq!(
         retry,
         RetrySettings {
             max_retries: 3,
+            ..SAVED
+        }
+    );
+    let (_, _, retry) = retry_review_over(
+        &json!({ "retry": { "maxRetries": 3 } }),
+        RetrySettings::default(),
+    );
+    assert_eq!(
+        retry,
+        RetrySettings {
+            max_retries: 3,
             ..RetrySettings::default()
+        }
+    );
+    // A file that repeats a saved value changes nothing.
+    let saved = RetrySettings {
+        max_delay_ms: 30_000,
+        ..SAVED
+    };
+    let (mapped, unmapped, retry) =
+        retry_review_over(&json!({ "retry": { "enabled": true } }), saved);
+    assert_eq!(mapped, names(&["agent.retry.enabled"]));
+    assert!(unmapped.is_empty(), "{unmapped:?}");
+    assert_eq!(retry, saved);
+
+    // A saved delay that cannot hold with a given one takes Quip's default,
+    // as the review checked it, and the given values all apply: here an
+    // 8-second saved cap under a 9-second first delay, and a 30-second
+    // saved first delay over a 5-second cap.
+    let (mapped, unmapped, retry) = retry_review(&json!({
+        "retry": { "enabled": false, "maxRetries": 3, "baseDelayMs": 9_000 },
+    }));
+    assert_eq!(
+        mapped,
+        names(&[
+            "agent.retry.baseDelayMs",
+            "agent.retry.enabled",
+            "agent.retry.maxRetries",
+        ])
+    );
+    assert!(unmapped.is_empty(), "{unmapped:?}");
+    assert_eq!(
+        retry,
+        RetrySettings {
+            enabled: false,
+            max_retries: 3,
+            base_delay_ms: 9_000,
+            max_delay_ms: RetrySettings::default().max_delay_ms,
+        }
+    );
+    let (mapped, unmapped, retry) = retry_review_over(
+        &json!({ "retry": { "maxAgentDelayMs": 5_000 } }),
+        RetrySettings {
+            base_delay_ms: 30_000,
+            max_delay_ms: 60_000,
+            ..SAVED
+        },
+    );
+    assert_eq!(mapped, names(&["agent.retry.maxAgentDelayMs"]));
+    assert!(unmapped.is_empty(), "{unmapped:?}");
+    assert_eq!(
+        retry,
+        RetrySettings {
+            base_delay_ms: RetrySettings::default().base_delay_ms,
+            max_delay_ms: 5_000,
+            ..SAVED
         }
     );
 
@@ -1004,7 +1077,7 @@ fn retry_values_map_as_one_table_over_quips_defaults() {
         retry,
         RetrySettings {
             enabled: false,
-            ..RetrySettings::default()
+            ..SAVED
         }
     );
 

@@ -501,11 +501,11 @@ journal format or the library APIs.
 - `quip setup --import-legacy` imports the legacy harness's thinking,
   compaction, terminal and image preferences.
 - `quip setup --import-legacy` imports the legacy harness's retry
-  preferences into `[retry]`, as one table over Quip's defaults: values the
-  file leaves out take Quip's 2 retries and 10-second cap. A table Quip
-  cannot take, such as one with 50 retries, keeps Quip's own, and the review
-  lists its values as out of range. The provider's `maxRetries` maps only
-  when it is `0`.
+  preferences into `[retry]`. Values the file leaves out keep the counts and
+  delays saved in Quip, or Quip's 2 retries and 10-second cap, never the
+  legacy harness's own defaults. A table Quip cannot take, such as one with
+  50 retries, keeps Quip's own, and the review lists its values as out of
+  range. The provider's `maxRetries` maps only when it is `0`.
 - `/settings` has an **Automatic model retry** checkbox after **Automatic
   Quip updates**. It turns `[retry] enabled` on or off without a restart and
   keeps the retry counts and delays saved in the file; a save of only the

@@ -282,7 +282,9 @@ impl LegacySettings {
 
 /// The agent `settings.json` values the review mapped. [`AgentPreferences::apply`]
 /// lays each one over Quip's settings; a value the file leaves out, or
-/// one the review reported unmapped, keeps Quip's own.
+/// one the review reported unmapped, keeps Quip's own. The one exception is
+/// a saved retry delay that cannot hold with an imported one (see
+/// [`RetryImport::over`]).
 #[derive(Default)]
 struct AgentPreferences {
     external_editor: Option<String>,
@@ -307,10 +309,11 @@ struct AgentPreferences {
     retry: RetryImport,
 }
 
-/// The agent's `retry` values that map to `[retry]`. They map as one table:
-/// Quip's defaults with these values laid over them, which applies only
-/// when Quip accepts the whole table. Absent values keep Quip's defaults,
-/// not the agent's own.
+/// The agent's `retry` values that map to `[retry]`. The review checks them
+/// as one table, Quip's defaults with these values laid over them, and maps
+/// them only when Quip accepts the whole table, so absent values count as
+/// Quip's defaults, not the agent's own. Applying them lays them over the
+/// saved `[retry]` instead (see [`RetryImport::over`]).
 #[derive(Default)]
 struct RetryImport {
     enabled: Option<bool>,
@@ -351,6 +354,35 @@ impl RetryImport {
             max_delay_ms: self.max_delay_ms.unwrap_or(defaults.max_delay_ms),
         };
         table.validate().is_ok().then_some(table)
+    }
+
+    /// `saved` with the values laid over it, or `None` when [`Self::table`]
+    /// is `None`. A value the file leaves out keeps the saved one, except a
+    /// saved delay that cannot hold with a given one, such as a saved
+    /// 1-second cap under a given 2-second first delay. Both delays then
+    /// come from [`Self::table`], the given one and Quip's default for the
+    /// other, as the review checked them, so every mapped value applies and
+    /// nothing is clamped.
+    fn over(&self, saved: &RetrySettings) -> Option<RetrySettings> {
+        let reviewed = self.table()?;
+        let mut table = *saved;
+        if self.enabled.is_some() {
+            table.enabled = reviewed.enabled;
+        }
+        if self.max_retries.is_some() {
+            table.max_retries = reviewed.max_retries;
+        }
+        if self.base_delay_ms.is_some() {
+            table.base_delay_ms = reviewed.base_delay_ms;
+        }
+        if self.max_delay_ms.is_some() {
+            table.max_delay_ms = reviewed.max_delay_ms;
+        }
+        if table.validate().is_err() {
+            table.base_delay_ms = reviewed.base_delay_ms;
+            table.max_delay_ms = reviewed.max_delay_ms;
+        }
+        Some(table)
     }
 }
 
@@ -563,7 +595,7 @@ impl AgentPreferences {
 
     /// Lay the mapped values over `settings`. A per-model level replaces
     /// Quip's level for the same model and keeps the others. Mapped retry
-    /// values replace the whole `[retry]` table, since they map as one.
+    /// values are laid over the saved `[retry]` by [`RetryImport::over`].
     fn apply(&self, settings: &mut Settings) {
         fn overlay<T: Copy>(setting: &mut T, imported: Option<T>) {
             if let Some(value) = imported {
@@ -606,7 +638,7 @@ impl AgentPreferences {
         if let Some(default) = &self.tools_default {
             settings.tools.default = Some(default.clone());
         }
-        if let Some(retry) = self.retry.table() {
+        if let Some(retry) = self.retry.over(&settings.retry) {
             settings.retry = retry;
         }
     }
