@@ -279,8 +279,9 @@ impl Unsupported {
 }
 
 /// The reference CLI's resource, prompt, session and network flags, which
-/// Quip refuses until it implements them.
-const UNSUPPORTED: [Unsupported; 14] = [
+/// Quip refuses until it implements them. `--verbose` is not among them: it
+/// is the command's own print-mode option.
+const UNSUPPORTED: [Unsupported; 13] = [
     Unsupported::new("extension", true).short('e'),
     Unsupported::new("no-extensions", false),
     Unsupported::new("skill", true),
@@ -294,7 +295,6 @@ const UNSUPPORTED: [Unsupported; 14] = [
     Unsupported::new("session-dir", true)
         .because("--session-dir is not supported; use --state-dir"),
     Unsupported::new("offline", false),
-    Unsupported::new("verbose", false),
     Unsupported::new("api-key", true)
         .because("--api-key is not supported; configure the endpoint's auth in settings"),
 ];
@@ -1093,7 +1093,6 @@ mod tests {
             ),
             (&["--session-id", "abc"], yet("--session-id")),
             (&["--offline"], yet("--offline")),
-            (&["--verbose"], yet("--verbose")),
             (
                 &["--session-dir", "/tmp/s"],
                 "Error: --session-dir is not supported; use --state-dir".to_owned(),
@@ -1129,10 +1128,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            messages(&["--offline", "--offline", "--verbose"]),
+            messages(&["--offline", "--offline", "--no-context-files"]),
             [
                 "Error: --offline is not supported yet",
-                "Error: --verbose is not supported yet",
+                "Error: --no-context-files is not supported yet",
             ]
         );
         // A subcommand that repeats a top-level flag adds no second error.

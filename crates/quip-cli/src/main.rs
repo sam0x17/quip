@@ -1704,6 +1704,19 @@ async fn fork_request(
 mod tests {
     use super::*;
 
+    /// Clap checks a command's definition only when it first parses one in a
+    /// debug build, so a clash, such as a chat flag that takes the ID of
+    /// another option, would stop every `quip` command. `--verbose` is print
+    /// mode's own option, which the chat flags must not refuse.
+    #[test]
+    fn the_command_definition_is_valid_and_takes_verbose_in_print_mode() {
+        Arguments::command().debug_assert();
+        let arguments =
+            Arguments::try_parse_from(["quip", "--print", "--verbose", "hello"]).unwrap();
+        assert!(arguments.print && arguments.verbose);
+        assert!(arguments.chat.setup().1.is_empty());
+    }
+
     #[test]
     fn ring_is_the_default_tls_provider_although_aws_lc_rs_is_linked() {
         // The mirror's BitTorrent client links the second provider into the CLI.
