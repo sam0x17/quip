@@ -1323,11 +1323,17 @@ mod tests {
         }
     }
 
-    /// A load of 765,952 tokens split across two RTX 4090s, with each GPU's
-    /// planning estimate.
+    /// A load of 933,888 tokens split across two RTX 4090s, with each GPU's
+    /// need from `source`. The tests below give each GPU's need by hand: an
+    /// estimate of 24,020 and 23,018 MiB is the planning model's prediction
+    /// at that context plus the 1,056 MiB reserve, a measured need of 24,012
+    /// and 23,010 MiB a load that held 8 MiB less, and a lower bound of
+    /// 10,516 and 9,777 MiB each GPU's blocks, with the projector on the
+    /// first and the output layer on the last, plus the fixed overhead and
+    /// the reserve.
     fn split_need(source: NeedSource, mib: &[u64]) -> LoadNeed {
         LoadNeed {
-            context_tokens: 765_952,
+            context_tokens: 933_888,
             mib: mib.to_vec(),
             source,
         }
@@ -1348,7 +1354,7 @@ mod tests {
     /// GPU, says what holds it there, and how to run without it.
     #[test]
     fn a_split_waits_for_each_gpus_share_and_names_the_gpu() {
-        let estimated = split_need(NeedSource::Estimated, &[24_008, 23_270]);
+        let estimated = split_need(NeedSource::Estimated, &[24_020, 23_018]);
         assert_eq!(
             admission(
                 &split_reading(&[24_066, 24_210]),
@@ -1370,20 +1376,20 @@ mod tests {
         assert_eq!(
             split_wait(&split_reading(&[24_066, 9_872]), Some(&estimated)),
             format!(
-                "GPU 1 (GPU-00000002…) has 9,872 MiB free; its share of the 765,952-token \
-                 context needs an estimated 23,270 MiB. No compute process uses GPU 1. Unless a \
+                "GPU 1 (GPU-00000002…) has 9,872 MiB free; its share of the 933,888-token \
+                 context needs an estimated 23,018 MiB. No compute process uses GPU 1. Unless a \
                  display or other non-compute use releases memory, its share of the context does \
                  not fit GPU 1; lower context_tokens.{REMEDY_0}"
             )
         );
         // A measured need short because of a display, and because Quip's
         // previous worker is still exiting.
-        let measured = split_need(NeedSource::Measured, &[23_976, 23_238]);
+        let measured = split_need(NeedSource::Measured, &[24_012, 23_010]);
         assert_eq!(
             split_wait(&split_reading(&[24_066, 21_300]), Some(&measured)),
             format!(
-                "GPU 1 (GPU-00000002…) has 21,300 MiB free; its share of the 765,952-token \
-                 context needs 23,238 MiB. No compute process accounts for the memory in use on \
+                "GPU 1 (GPU-00000002…) has 21,300 MiB free; its share of the 933,888-token \
+                 context needs 23,010 MiB. No compute process accounts for the memory in use on \
                  GPU 1: it is non-compute GPU memory use (display or graphics).{REMEDY_0}"
             )
         );
@@ -1391,18 +1397,18 @@ mod tests {
         exiting.devices[0].owned = vec![app(7, None, Some(22_900))];
         assert_eq!(
             split_wait(&exiting, Some(&measured)),
-            "GPU 0 (GPU-00000001…) has 1,200 MiB free; its share of the 765,952-token context \
-             needs 23,976 MiB. The previous llama.cpp worker still holds 22,900 MiB on GPU 0. To \
+            "GPU 0 (GPU-00000001…) has 1,200 MiB free; its share of the 933,888-token context \
+             needs 24,012 MiB. The previous llama.cpp worker still holds 22,900 MiB on GPU 0. To \
              run without GPU 0, run quip settings set capacity.gpus 1, then quip engine restart \
              --force, which ends this turn."
         );
         // A build without an estimate needs each GPU's weights, the
         // projector on the first, before the context.
-        let lower = split_need(NeedSource::LowerBound, &[10_516, 9_778]);
+        let lower = split_need(NeedSource::LowerBound, &[10_516, 9_777]);
         assert_eq!(
             split_wait(&split_reading(&[10_000, 24_210]), Some(&lower)),
             "GPU 0 (GPU-00000001…) has 10,000 MiB free; its share of the weights and projector \
-             needs at least 10,516 MiB before the 765,952-token context. No compute process \
+             needs at least 10,516 MiB before the 933,888-token context. No compute process \
              accounts for the memory in use on GPU 0: it is non-compute GPU memory use (display \
              or graphics). To run without GPU 0, run quip settings set capacity.gpus 1, then \
              quip engine restart --force, which ends this turn."
@@ -1410,17 +1416,17 @@ mod tests {
         assert!(
             split_wait(&split_reading(&[24_066, 9_000]), Some(&lower)).starts_with(
                 "GPU 1 (GPU-00000002…) has 9,000 MiB free; its share of the weights needs at \
-                 least 9,778 MiB before the 765,952-token context."
+                 least 9,777 MiB before the 933,888-token context."
             )
         );
         // When every GPU holds the dispatch, none can be left out.
         assert_eq!(
             split_wait(&split_reading(&[9_000, 9_000]), Some(&estimated)),
-            "GPU 0 (GPU-00000001…) has 9,000 MiB free; its share of the 765,952-token context \
-             needs an estimated 24,008 MiB. No compute process uses GPU 0. Unless a display or \
+            "GPU 0 (GPU-00000001…) has 9,000 MiB free; its share of the 933,888-token context \
+             needs an estimated 24,020 MiB. No compute process uses GPU 0. Unless a display or \
              other non-compute use releases memory, its share of the context does not fit GPU \
              0; lower context_tokens. GPU 1 (GPU-00000002…) has 9,000 MiB free; its share of \
-             the 765,952-token context needs an estimated 23,270 MiB. No compute process uses \
+             the 933,888-token context needs an estimated 23,018 MiB. No compute process uses \
              GPU 1. Unless a display or other non-compute use releases memory, its share of the \
              context does not fit GPU 1; lower context_tokens."
         );
@@ -1441,12 +1447,12 @@ mod tests {
                  uses 14,210 MiB on GPU 1.{REMEDY_0}"
             )
         );
-        let estimated = split_need(NeedSource::Estimated, &[24_008, 23_270]);
+        let estimated = split_need(NeedSource::Estimated, &[24_020, 23_018]);
         assert_eq!(
             split_wait(&busy, Some(&estimated)),
             format!(
-                "GPU 1 (GPU-00000002…) has 9,872 MiB free; its share of the 765,952-token \
-                 context needs an estimated 23,270 MiB. Process 812345 (python3) uses 14,210 MiB \
+                "GPU 1 (GPU-00000002…) has 9,872 MiB free; its share of the 933,888-token \
+                 context needs an estimated 23,018 MiB. Process 812345 (python3) uses 14,210 MiB \
                  on GPU 1.{REMEDY_0}"
             )
         );
@@ -1490,9 +1496,9 @@ mod tests {
     /// split is blocked naming it; a measured need fit before and waits.
     #[test]
     fn an_estimate_above_one_gpus_total_blocks_the_split() {
-        let oversized = split_need(NeedSource::Estimated, &[24_008, 25_100]);
+        let oversized = split_need(NeedSource::Estimated, &[24_020, 25_100]);
         let blocked = Admission::Block(
-            "the 765,952-token context needs an estimated 25,100 MiB of free memory on GPU 1 \
+            "the 933,888-token context needs an estimated 25,100 MiB of free memory on GPU 1 \
              (GPU-00000002…), more than its 24,564 MiB in total; lower context_tokens or check \
              more GPUs"
                 .into(),
@@ -1576,7 +1582,7 @@ mod tests {
             label: "GPU 1 (GPU-00000002…)".into(),
         });
         assert_eq!(admission(&state, None, MINIMUM_AVAILABLE_RAM_KIB), gone);
-        let estimated = split_need(NeedSource::Estimated, &[24_008, 23_270]);
+        let estimated = split_need(NeedSource::Estimated, &[24_020, 23_018]);
         assert_eq!(
             admission(&state, Some(&estimated), MINIMUM_AVAILABLE_RAM_KIB),
             gone
