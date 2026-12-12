@@ -400,6 +400,25 @@ fn write_extension(path: &Path, mode: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Starts an extension whose script the test just wrote, again after a short
+/// wait while Linux reports it busy. Another test's fork can hold the
+/// script's write descriptor until that child execs, so a script written
+/// moments before can fail to start with `ExecutableFileBusy`.
+async fn start_written(session: &mut ExtensionSession, cancellation: &Cancellation) {
+    for attempt in 1..=20u64 {
+        match session.start(cancellation).await {
+            Err(ExtensionHostError::Spawn(std::io::ErrorKind::ExecutableFileBusy)) => {
+                tokio::time::sleep(Duration::from_millis(10 * attempt)).await;
+            }
+            started => {
+                started.unwrap();
+                return;
+            }
+        }
+    }
+    session.start(cancellation).await.unwrap();
+}
+
 fn checked_launch(directory: &Path, executable: &Path, verify: Vec<LaunchFile>) -> ExtensionLaunch {
     ExtensionLaunch {
         executable: executable.to_path_buf(),
@@ -453,6 +472,8 @@ async fn a_changed_executable_is_refused_before_it_starts() {
     // the file again.
     let current = LaunchFile::digest(&executable, 1 << 20).unwrap();
     let mut session = ExtensionSession::new("fake", launch(vec![current])).unwrap();
+    start_written(&mut session, &cancellation).await;
+    // Starting a running extension again returns its description.
     assert_eq!(
         session.start(&cancellation).await.unwrap().definitions[0].name,
         "ext__fake__echo"
@@ -502,7 +523,7 @@ async fn an_executable_symlink_pointed_elsewhere_is_refused_before_it_starts() {
 
     let mut session =
         ExtensionSession::new("fake", checked_launch(&directory, &executable, verify)).unwrap();
-    session.start(&cancellation).await.unwrap();
+    start_written(&mut session, &cancellation).await;
     assert_eq!(pids(&directory).len(), 1);
     session.shutdown().await;
 

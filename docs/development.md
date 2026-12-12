@@ -6216,12 +6216,12 @@ reports.
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
-| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into expanded boxes, a group under its row, while reads and fetched pages stay at their collapsed header as long as the `reads` switch is on, and clears what clicks opened. Ctrl-T's choice is saved as the default |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into expanded boxes, a group under its row, while reads and fetched pages stay at their collapsed header as long as the `reads` switch is on, and clears what clicks opened. It also expands or collapses the startup header and the listing of loaded resources below it. Ctrl-T's choice is saved as the default |
 | Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
-| Click | Fullscreen only: show one more level of one item. A row of several calls opens into collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A click toggles a settled tool box, thinking block, or skill, compaction or branch-summary card between its collapsed and expanded forms. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
+| Click | Fullscreen only: show one more level of one item. A row of several calls opens into collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A click toggles a settled tool box, thinking block, or skill, compaction or branch-summary card between its collapsed and expanded forms. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. A click on a row of the startup listing expands or collapses it as Ctrl-O does. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
 | Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
 | Mouse drag | Fullscreen only: select transcript text and copy it when the button comes up |
 | Double / triple click | Fullscreen only: select a word or a line and copy it. Keep the button down and drag to extend by words or lines |
@@ -8070,6 +8070,12 @@ directory. An ignore file that cannot be read adds no rules and no warning. An
 ignore file over 64 KiB, or one past 4,096 patterns in a root, leaves its
 directory out with a warning. The additional, Codex, Claude and plugin roots
 find only `SKILL.md` files and also skip `target`, `venv` and `__pycache__`.
+They report a symbolic link whose target is gone, to a skill directory or in
+place of a `SKILL.md`, as `broken link: <target> does not exist; remove the
+link or restore its target`, following a chain of links to the path that is
+missing and resolving a relative target from the link's folder, and a
+directory or file they cannot read with what they could not do, such as
+`could not list this folder: permission denied`.
 Project roots may use at most a quarter of each discovery limit, 128 skills,
 4,096 directory entries, 256 directories and 2 MiB of paths, so a large
 repository cannot crowd out the global roots, also when a trusted folder's
@@ -8772,49 +8778,67 @@ used` or `1 problem loading prompts`, and the chat folder's project trust adds
 one after them, as [Project trust](#project-trust) describes. The last row
 ends with the key that lists the details, `· ctrl+o for details`, or `· ctrl+o
 to list` when only the count row shows. Like the header's hints, it names
-Ctrl+O, which key handling binds itself. A count of problems is drawn in the
-warning color, or in the error color when one of them is an error, and names
-with later copies are dimmed. Since the daemon reports a later skill or
-template only when it differs from the one that loaded, their rows say the
-copies differ; an older daemon, which reported identical copies too, may make
-that row overstate it, as may a project skill that a skill from outside the
-project roots keeps out in a folder no trust decision trusts, which is
-reported even when it is a copy. Theme and keybinding names, which the
-terminal finds itself, are `found more than once`. On a narrow screen a row
-breaks between its counts. The reference agent lists every name here and shows
-its diagnostics in full; Quip counts them so that a long listing, such as
-dozens of skills kept for two tools, never pushes the header and logo off the
-screen.
+Ctrl+O, which key handling binds itself. In fullscreen, which captures the
+mouse, it ends with `· ctrl+o or click for details` or `· ctrl+o or click to
+list` instead, and starts a row of its own when it does not fit after the
+counts. There the rows stop a column short of the edge, which the scrollbar
+takes once the view scrolls. A count of problems is drawn in the warning
+color, or in the error color when one of them is an error, and names with
+later copies are dimmed. Since the daemon reports a later skill or template
+only when it differs from the one that loaded, their rows say the copies
+differ; an older daemon, which reported identical copies too, may make that
+row overstate it, as may a project skill that a skill from outside the project
+roots keeps out in a folder no trust decision trusts, which is reported even
+when it is a copy. Theme and keybinding names, which the terminal finds
+itself, are `found more than once`. On a narrow screen a row breaks between
+its counts. The reference agent lists every name here and shows its
+diagnostics in full; Quip counts them so that a long listing, such as dozens
+of skills kept for two tools, never pushes the header and logo off the screen.
 
 Ctrl+O, which expands the header, lists the sections in full; in fullscreen,
-before the chat has a message, the view then starts at the header rather
-than at the end of the listing. The header and listing start collapsed even
-when `expand_tool_output` is on, and the first Ctrl+O then expands them and
-leaves the tool output expanded. `[Context]` names the instruction files in
-the order they are read, one path per line, with `~` for the home directory.
-`[Skills]`, `[Prompts]` and `[Extensions]` are grouped under `project`, for
-the working directory's `.quip/prompts`, the legacy project directory's
-`prompts` and the project skill roots, and `user`, for everything else, each
-sorted by path, with a Claude plugin's skills under `plugin:<name>` and each
-extension at its executable's path. A skill or extension whose name its path
-does not give, a skill whose frontmatter names it otherwise than its
-directory or an extension whose command is an interpreter, is followed by its
-name, such as `/usr/bin/python3 (lint)`. A `prompt_paths` template is a `user`
-template even inside the project's prompt directories.
+before the chat has a message, the view then starts at the header rather than
+at the end of the listing. In fullscreen a left click on any row of the
+collapsed listing does the same as Ctrl+O, expanding the tool output too, and
+a click on a row of the expanded listing collapses both again. A click is a
+press and release on one cell, so a drag across the rows still selects their
+text. A blank row and the header above the listing do nothing, and once the
+transcript has scrolled the listing off the screen, a click where it was
+reaches the transcript instead. Regular mode leaves the mouse to the terminal,
+so there only Ctrl+O expands the listing. The header and listing start
+collapsed even when `expand_tool_output` is on, and the first Ctrl+O then
+expands them and leaves the tool output expanded. `[Context]` names the
+instruction files in the order they are read, one path per line, with `~` for
+the home directory. `[Skills]`, `[Prompts]` and `[Extensions]` are grouped
+under `project`, for the working directory's `.quip/prompts`, the legacy
+project directory's `prompts` and the project skill roots, and `user`, for
+everything else, each sorted by path, with a Claude plugin's skills under
+`plugin:<name>` and each extension at its executable's path. A skill or
+extension whose name its path does not give, a skill whose frontmatter names
+it otherwise than its directory or an extension whose command is an
+interpreter, is followed by its name, such as `/usr/bin/python3 (lint)`. A
+`prompt_paths` template is a `user` template even inside the project's prompt
+directories.
 
-`[Skill warnings]` lists skills that could not be read, and `[Prompt
-conflicts]` templates that could not be read or whose name an earlier
-template took, with the copy that loaded marked `✓` and each skipped copy
-`✗`. A copy of the one that loaded is not listed, except a project skill that
-a skill from outside the project roots keeps out in a folder no trust decision
-trusts, as [Skills](#skills-and-captured-environments) describes. Unreadable
-context files appear under `[Resource diagnostics]`, and so does an invalid
-`settings.toml`, which the collapsed row counts as a problem loading context
-files or settings: the listing then leaves out the `prompt_paths` templates
-and the extensions, while a daemon with inference still lists the skills its
-turns use. Each list keeps at most 64 prompt and context warnings together
-and 128 skill warnings, and ends with how many more it left out. If the
-listing would pass 6 MiB, which takes thousands of long or escaped paths,
+`[Skill warnings]` lists skills that could not be read, each under its path
+with the reason, and skills whose name an earlier skill took. A skill whose
+frontmatter is not valid YAML names the line of its `SKILL.md` where the
+problem is and the reason in plain words, with the usual fix when there is
+one, such as `invalid YAML frontmatter at line 3: a value contains ': '; quote
+the value` or `text follows a closing quote; quote the whole value with the
+other kind of quote`. The text on that line is never shown, since frontmatter
+can hold secrets, and the skill does not load. `[Prompt conflicts]` lists
+templates that could not be read or whose name an earlier template took. In
+both, the copy that loaded is marked `✓` and each skipped copy `✗`, and a copy
+of the one that loaded is not listed, except a project skill that a skill from
+outside the project roots keeps out in a folder no trust decision trusts, as
+[Skills](#skills-and-captured-environments) describes.
+Unreadable context files appear under `[Resource diagnostics]`, and so does an
+invalid `settings.toml`, which the collapsed row counts as a problem loading
+context files or settings: the listing then leaves out the `prompt_paths`
+templates and the extensions, while a daemon with inference still lists the
+skills its turns use. Each list keeps at most 64 prompt and context warnings
+together and 128 skill warnings, and ends with how many more it left out. If
+the listing would pass 6 MiB, which takes thousands of long or escaped paths,
 long messages are cut first, then warnings from the longest list, then the
 last skills' descriptions, then the last skills, and the warnings and skills
 left out are counted the same way. The collapsed rows read those notes: the
