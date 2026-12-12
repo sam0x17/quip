@@ -221,6 +221,40 @@ fn every_control_lands_in_its_field_and_order() {
     }
 }
 
+/// A tool's top-level `oneOf`, `anyOf` or `allOf` is folded as for the
+/// Messages API, with the same "Input constraint" sentence: Quip's `read`
+/// has one, and the direct Responses path sent it as it was before.
+#[test]
+fn no_tool_reaches_the_api_with_a_top_level_combinator() {
+    let mut conversation = request(vec![RequestMessage::user("hi")]);
+    conversation.tools = vec![ToolDefinition {
+        name: "read".into(),
+        description: "Read a file.".into(),
+        parameters: json!({"type": "object", "properties": {
+            "path": {"type": "string"}, "blob": {"type": "object"}},
+            "oneOf": [{"required": ["path"], "not": {"required": ["blob"]}},
+                      {"required": ["blob"], "not": {"required": ["path"]}}]}),
+    }];
+    let built = build_with(&conversation, &Options::default()).unwrap();
+    let tool = &built.body["tools"][0];
+    for key in crate::wire::tools::TOP_LEVEL_COMBINATORS {
+        assert!(tool["parameters"].get(key).is_none(), "{tool}");
+    }
+    assert_eq!(
+        tool["description"],
+        "Input constraint: Provide parameters for exactly one of: (path) or (blob).\n\n\
+         Read a file."
+    );
+    assert_eq!(
+        tool["parameters"]["properties"],
+        json!({"path": {"type": "string"}, "blob": {"type": "object"}})
+    );
+    assert_eq!(tool["type"], "function");
+    assert_eq!(tool["strict"], false);
+    // The request keeps the original definition for validating arguments.
+    assert!(conversation.tools[0].parameters.get("oneOf").is_some());
+}
+
 #[test]
 fn effort_and_summary_are_sent_alone_and_never_invented() {
     let simple = request(vec![RequestMessage::user("hi")]);

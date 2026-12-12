@@ -4851,7 +4851,13 @@ max_concurrent_requests = 4
   reserve can only lower the token trigger, and with automatic compaction
   off the chat compacts at neither trigger and blocks a request that would
   need compaction to fit, as a local chat does. The estimate is the previous
-  reply's usage plus an OpenAI estimate over newer messages.
+  reply's usage plus an OpenAI estimate over newer messages. A tool whose
+  schema has a top-level `oneOf`, `anyOf` or `allOf`, such as Quip's
+  `read`, is sent with it folded into the schema and the description
+  ("Input constraint: Provide parameters for exactly one of: (path) or
+  (blob)."), as Claude requests send it; Quip still checks a call's
+  arguments against the original schema. The Codex pipe sends tools as
+  they are, which Codex accepted live.
 - **Redaction.** Tool results and `!` output are redacted of the Codex
   credential values, as for Claude.
 

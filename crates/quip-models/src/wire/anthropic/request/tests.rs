@@ -398,7 +398,7 @@ fn no_tool_reaches_the_api_with_a_top_level_combinator() {
     ] {
         let built = build_with(&request, &options);
         let tool = &built.body["tools"][0];
-        for key in super::super::tools::TOP_LEVEL_COMBINATORS {
+        for key in crate::wire::tools::TOP_LEVEL_COMBINATORS {
             assert!(tool["input_schema"].get(key).is_none(), "{tool}");
         }
         assert_eq!(

@@ -193,7 +193,10 @@ journal format or the library APIs.
   in and never sends a claude.ai or ChatGPT login itself, which only the
   Claude-session transport and the Codex pipe below use; it refuses the
   ChatGPT backend and removes the providers' credential values from tool
-  output. A chat reads
+  output. A tool whose schema has a top-level `oneOf`, `anyOf` or `allOf`,
+  such as `read`, reaches both APIs with it folded into the schema and an
+  "Input constraint: …" sentence in its description, as Claude Code sends
+  an MCP tool; the Messages API refuses the combinator. A chat reads
   `[providers]` at each model request, so turning a provider off stops a
   running turn at its next request.
   [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats),
