@@ -1756,8 +1756,6 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// "66k" or "max (1.0M)" for status lines, in the footer's token format;
-/// "1M" or "default (400K)" for an external model.
 /// Whether a chat whose last request used `used` tokens of context compacts
 /// at its next turn, as the `/probe` result reckons it: past the compaction
 /// point the daemon reports for the chat's window, its own ceiling within
@@ -1780,6 +1778,8 @@ fn compacts_next_turn(state: &ChatModelState, used: u64) -> bool {
     used > trigger
 }
 
+/// "66k" or "max (1.0M)" for status lines, in the footer's token format;
+/// "1M" or "default (400K)" for an external model.
 fn context_summary(state: &ChatModelState) -> String {
     if let Some(model) = current_model(state).filter(|model| model.external.is_some()) {
         let tokens = short_tokens(state.display.context_tokens);
