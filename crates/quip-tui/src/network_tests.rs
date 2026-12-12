@@ -1163,7 +1163,11 @@ async fn a_run_that_ended_between_polls_hands_over_its_notices() {
         };
         let lease = run.lease();
         let notice = "Quip is using your Codex login through the Codex pipe.";
-        let (served_session, served_branch) = (session.clone(), branch.clone());
+        // The run's reply moved the branch on: the history follows the
+        // notices, which then sit above the reply.
+        let mut served_branch = branch.clone();
+        served_branch.context_revision += 1;
+        let served_session = session.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -1214,16 +1218,22 @@ async fn a_run_that_ended_between_polls_hands_over_its_notices() {
         assert_eq!(worker.run, None);
         drop(worker);
         let mut handed = Vec::new();
+        let mut order = Vec::new();
         while let Some(update) = rx.recv().await {
-            if let Update::EndedRunNotices {
-                lease: ended,
-                notices,
-            } = update
-            {
-                handed.push((ended, notices));
+            match update {
+                Update::EndedRunNotices {
+                    lease: ended,
+                    notices,
+                } => {
+                    order.push("notices");
+                    handed.push((ended, notices));
+                }
+                Update::History { .. } => order.push("history"),
+                _ => {}
             }
         }
         assert_eq!(handed, [(lease, vec![notice.to_owned()])]);
+        assert_eq!(order, ["notices", "history"]);
         assert_eq!(server.await.unwrap(), 1);
     })
     .await
