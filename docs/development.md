@@ -1545,6 +1545,24 @@ hold the model: the idle unload still runs, so after the idle timeout the model
 is unloaded and loaded again once the GPU is free. Cancel the turn to stop
 waiting; the run pauses as for any cancel.
 
+With the model split across several GPUs, Quip checks each GPU: no other
+compute process may use it, and it must have the free memory its own share
+needs. That is the GPU's record of the last full load plus the reserve, or
+its part of the planner's estimate plus the reserve and the 32 MiB, or, for
+a build without an estimate, its layers, the projector on the first GPU and
+the output layer on the last, plus 512 MiB and the reserve. An estimate above
+any GPU's total memory blocks the run. The wait names each GPU that holds
+it, such as `GPU 1 (GPU-f3a81c52…)`, and while another GPU is left it says
+how to run without it: `quip settings set capacity.gpus` with the remaining
+GPUs, then `quip engine restart --force`, which ends the turn. Quip never
+drops a GPU by itself, since the capacity receipt belongs to the set. Loading
+a split also needs the pinned copies of its graph inputs in available system
+memory beside the 16 GiB, 4 × 1,024 bytes per context token with pipeline
+parallelism on, 19.0 GiB in all at 765,952 tokens. If the NVIDIA driver no
+longer lists a GPU of the split, the dispatch is refused with the advice to
+run `quip engine restart`, which continues on the remaining GPUs, and a turn
+already waiting keeps waiting with that message.
+
 If a load puts part of the model on the CPU, or its worker exits, Quip unloads
 it. The turn waits when the same load fit before or another compute process was
 running. It loads again only after free GPU memory rose above its level after
@@ -1552,14 +1570,14 @@ the failure or the GPU's compute processes changed, and at most once every 5
 minutes, because each load may read the weights from disk. Later turns wait for
 the same change until a load succeeds. Otherwise the launched context does
 not fit, and the run is blocked with the reason, such as the worker's exit code
-and the GPU's free memory: free GPU memory or lower `context_tokens`, then
+and each GPU's free memory: free GPU memory or lower `context_tokens`, then
 retry the turn with `/run-resume`.
 If Quip cannot confirm where the model went, it unloads the model and blocks
 the run. Quip checks placement from the router's memory report, the worker's
 file-backed memory, and the worker's GPU memory against the last full load of
-the same weights, projector, launch settings and context. A worker below that
-load by more than 0.5% or 128 MiB, whichever is larger, counts as part of the
-model on the CPU. When the memory report and the file-backed memory both show
+the same weights, projector, launch settings and context, on each GPU of a
+split. A worker below that load by more than 0.5% or 128 MiB, whichever is
+larger, counts as part of the model on the CPU. When the memory report and the file-backed memory both show
 a full load, they outrank an older record, which the new load replaces. Less
 than 16 GiB of available system memory, or a GPU Quip cannot read, blocks the
 run when the dispatch first checks. A turn already waiting waits out a dip in
@@ -1569,7 +1587,8 @@ during a turn, the next request is refused and the run is blocked until you
 resume it, when Quip loads and checks the model again. Each engine start
 removes the previous generation directories under `managed-llama/` once the
 new router is healthy. The record of full loads, `managed-llama/vram-loads.json`,
-stays. A managed oMLX start keeps the three newest previous generation
+stays. A split load writes one record per GPU in the same format, which an
+older build reads and ignores. A managed oMLX start keeps the three newest previous generation
 directories under `managed-omlx/`, whose `omlx.log` files help after a crash,
 and removes older ones once the new server is healthy.
 
