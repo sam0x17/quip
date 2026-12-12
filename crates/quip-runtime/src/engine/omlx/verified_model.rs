@@ -1,4 +1,4 @@
-use super::OmlxError;
+use super::{OmlxError, config::ReviewedCode};
 use crate::engine::verified_model::{self, ModelFormat, ModelPin, ModelVerificationError};
 use quip_models::{
     catalog::{catalog_entry, mac_download_manifest},
@@ -44,6 +44,18 @@ pub fn verified_model_path(
     Ok(verified_model::verified_model_path(
         config, weights, pin, &manifest,
     )?)
+}
+
+/// [`verified_model_path`], once the repository code the catalog reviewed
+/// for `model` also still hashes to its pins there, as staging requires. A
+/// receipt holds file identities, so bytes changed in place keep it
+/// matching; `quip model download` checks this before it skips a model, so
+/// the command the engine's state names repairs such a change.
+pub fn ready_model_path(config: &Path, model: &str, weights: &Path) -> Result<PathBuf, OmlxError> {
+    let verified = verified_model_path(config, model, weights)?;
+    let entry = catalog_entry(model).ok_or(OmlxError::Invalid("unknown pinned oMLX model"))?;
+    ReviewedCode::of(entry)?.check(&verified)?;
+    Ok(verified)
 }
 
 /// Stand sparse files of the pinned sizes in for `model`'s oMLX snapshot in
@@ -103,5 +115,32 @@ impl From<ModelVerificationError> for OmlxError {
                 message,
             )),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn a_matching_receipt_is_not_ready_while_reviewed_code_differs() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().canonicalize().unwrap().join("config");
+        DirBuilder::new().mode(0o700).create(&config).unwrap();
+        let weights = config.join("models").join("qwen4-standard");
+        assert!(ready_model_path(&config, "qwen4-standard", &weights).is_err());
+
+        // The stand-ins hold zeros where the reviewed tokenizer code was, as
+        // if it changed after the download, and their receipt still matches.
+        sparse_verified_fixture(&config, "qwen4-standard", &weights);
+        verified_model_path(&config, "qwen4-standard", &weights).unwrap();
+        assert_eq!(
+            ready_model_path(&config, "qwen4-standard", &weights)
+                .unwrap_err()
+                .to_string(),
+            "qwen4-standard's reviewed tokenizer code changed on disk; run quip model download \
+             qwen4-standard to repair it"
+        );
     }
 }

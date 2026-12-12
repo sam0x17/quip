@@ -25,7 +25,9 @@ pub use probe::{OmlxLoad, OmlxOracle};
 ))]
 #[doc(hidden)]
 pub use verified_model::sparse_verified_fixture;
-pub use verified_model::{record_verified_model, verified_model_path, verify_model_for_setup};
+pub use verified_model::{
+    ready_model_path, record_verified_model, verified_model_path, verify_model_for_setup,
+};
 
 pub(crate) use http::Control as LocalOmlxControl;
 use http::Control;

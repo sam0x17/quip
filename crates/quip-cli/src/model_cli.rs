@@ -154,7 +154,9 @@ pub(crate) async fn run(
         Err(error) => return Err(error.into()),
     };
     let (destination, settings) = destination(&store, &config, model, args.destination.as_deref())?;
-    if platform_weights::verified_model_path(&config, model.id, &destination).is_err() {
+    // A directory whose receipt still matches is downloaded again when its
+    // reviewed remote code changed in place, which repairs it.
+    if platform_weights::ready_model_path(&config, model.id, &destination).is_err() {
         let fetch = ModelFetch::for_settings(&settings, model, &manifest, &destination);
         let token = DownloadCancellation::new();
         let operation = async {

@@ -191,6 +191,16 @@ pub fn verified_model_path(
     verified_weights(config, model, weights).map(|verified| verified.directory)
 }
 
+/// [`verified_model_path`]: llama.cpp runs no repository code, so a
+/// verified directory is ready to serve.
+pub fn ready_model_path(
+    config: &Path,
+    model: &str,
+    weights: &Path,
+) -> Result<PathBuf, LlamaWeightsError> {
+    verified_model_path(config, model, weights)
+}
+
 /// One quantization tier of a catalog model's GGUF weights and the pinned
 /// files that hold it. Each downloadable tier has its own files, so the
 /// engine launches and the capacity profile digests the files of the tier

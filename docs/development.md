@@ -3381,9 +3381,11 @@ file identities, not contents, so a file changed in place still matches it,
 and this check is what finds the change. The engine then does not start: `quip
 doctor`'s `backend` line, a daemon start and `quip engine start` say
 `qwen4-standard's reviewed tokenizer code changed on disk; run quip model
-download qwen4-standard to repair it`, and nothing is staged. oMLX runs as
-`python -I` with `--no-hf-cache` and an emptied environment that holds only a
-private `HOME` (the generation directory), `PATH`, `HF_HUB_OFFLINE=1` and
+download qwen4-standard to repair it`, and nothing is staged. That command
+checks the same files before it skips a downloaded model, so it downloads the
+changed file again and verifies the model. oMLX runs as `python -I` with
+`--no-hf-cache` and an emptied environment that holds only a private `HOME`
+(the generation directory), `PATH`, `HF_HUB_OFFLINE=1` and
 `TOKENIZERS_PARALLELISM=false`, so model code cannot fetch more code from the
 Hub.
 

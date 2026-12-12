@@ -1,7 +1,7 @@
 use super::{
     OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, check_python,
     config::{ReviewedCode, Staging, check_capacity, maximum_instances_for_memory},
-    verified_model_path,
+    ready_model_path, verified_model_path,
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
@@ -89,12 +89,11 @@ impl ManagedOmlxPlan {
         let weights = settings
             .model_storage
             .destination(&config_dir, catalog.id)?;
-        let verified = verified_model_path(&config_dir, catalog.id, &weights)?;
         // The receipt's file identities cannot show a reviewed file whose
         // bytes changed in place, so the preflight hashes them as staging
         // does, and `quip doctor` names a change.
+        ready_model_path(&config_dir, catalog.id, &weights)?;
         let reviewed = ReviewedCode::of(catalog)?;
-        reviewed.check(&verified)?;
         Ok(Self {
             settings: settings.clone(),
             managed: managed.clone(),
