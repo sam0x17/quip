@@ -37,8 +37,12 @@ pub const LINUX_SOFT_BUDGET: Duration = Duration::from_secs(8 * 60);
 pub const LINUX_HARD_BUDGET: Duration = Duration::from_secs(20 * 60);
 /// The same for one copy split by layers across several GPUs, whose
 /// ceiling is several times one GPU's: the near-full recall prompt at it
-/// alone may take minutes to prefill. Provisional until a split host
-/// qualifies them.
+/// alone may take minutes to prefill. The two-GPU qualification of
+/// 2026-12-12 put a probe at about 300 seconds, a load, a 32K prefill and
+/// two near-full prefills of 145 seconds at 763,850 tokens, and about 420
+/// at the ceiling without pipeline parallelism; one and a half times and
+/// four times either stay under these, which hold until a probe on a split
+/// host is timed.
 pub const LINUX_SPLIT_SOFT_BUDGET: Duration = Duration::from_secs(15 * 60);
 pub const LINUX_SPLIT_HARD_BUDGET: Duration = Duration::from_secs(40 * 60);
 

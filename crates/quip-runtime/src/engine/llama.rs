@@ -310,28 +310,35 @@ impl GpuLayout {
         )
     }
 
-    /// What each GPU holds of a split at `context` tokens, which sizes the
-    /// free memory a load needs on it and the host memory its pinned graph
-    /// inputs take; `None` for one GPU. The host memory counts
-    /// [`PIPELINE_MODE`]'s copies under partial offload too, since
-    /// llama.cpp's fit can put every layer on the GPUs, which turns
-    /// pipeline parallelism on.
-    fn split_load(&self, context: u32) -> Option<load::SplitLoad> {
+    /// What each GPU holds of a split loaded with `compute` at `context`
+    /// tokens, which sizes the free memory a load needs on it and the host
+    /// memory its pinned graph inputs take; `None` for one GPU. Full
+    /// offload keeps the split's pipeline mode, and so its copies of the
+    /// graph inputs. Partial offload counts four copies whatever the mode:
+    /// its preset cannot carry the override that turns pipeline
+    /// parallelism off, since llama.cpp's fit gives up when one is set, and
+    /// a fit that keeps every layer on the GPUs without moving a tensor
+    /// leaves it on.
+    fn split_load(&self, compute: Compute, context: u32) -> Option<load::SplitLoad> {
         if self.gpus <= 1 {
             return None;
         }
+        let pipeline = match compute {
+            Compute::FullOffload => self.pipeline,
+            Compute::PartialOffload | Compute::Cpu => PipelineMode::On,
+        };
         Some(load::SplitLoad {
             layout: self.layer_layout?,
             devices: self.loads.clone(),
-            host_bytes: self.pipeline.host_bytes(u64::from(context)),
+            host_bytes: pipeline.host_bytes(u64::from(context)),
         })
     }
 
     /// What a load with `compute` on `gpus` at `context` tokens must put
     /// where. A split's full offload checks each GPU's share and, with
-    /// pipeline parallelism on, whether llama.cpp kept it, once
-    /// [`placement::PIPELINE_COPY_BYTES_PER_TOKEN`] is measured; under
-    /// partial offload llama.cpp's fit decides the shares.
+    /// pipeline parallelism on, whether llama.cpp kept it, counting copies
+    /// of [`placement::PIPELINE_COPY_BYTES_PER_TOKEN`]; under partial
+    /// offload llama.cpp's fit decides the shares.
     fn expectation(
         &self,
         gpus: &GpuSet,
@@ -1270,7 +1277,7 @@ impl LlamaConfig {
             preset_digest,
             probe_claim,
             expected,
-            split: device.and_then(|_| layout.split_load(self.context_tokens)),
+            split: device.and_then(|_| layout.split_load(self.compute(true), self.context_tokens)),
         })
     }
 }

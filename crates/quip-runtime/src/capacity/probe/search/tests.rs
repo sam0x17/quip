@@ -542,7 +542,7 @@ const SECOND_GPU: &str = "GPU 1 (GPU-f3a81c52…)";
 /// The Q3_K_M weights split 20 and 22 layer slots across two RTX 4090s
 /// with `free` MiB free, as the probe's routers launch them.
 fn split_inputs(free: [u64; 2]) -> LinuxSearchInputs {
-    use crate::capacity::plan::split::{PipelineMode, SplitDevice, plan_split};
+    use crate::capacity::plan::split::{PIPELINE_MODE, SplitDevice, plan_split};
     let layout = *quip_models::catalog::linux_model_files(&MODEL_CATALOG[0])
         .weights_bytes
         .layer_layout
@@ -558,7 +558,7 @@ fn split_inputs(free: [u64; 2]) -> LinuxSearchInputs {
         &layout,
         q3().projector_bytes,
         &QWEN4_B13085_OVERHEAD,
-        PipelineMode::On,
+        PIPELINE_MODE,
         LIMIT,
     );
     assert_eq!(plan.counts, [20, 22]);
@@ -638,13 +638,13 @@ fn real_split_ceiling(inputs: &LinuxSearchInputs, per_mille: [u64; 2]) -> u64 {
 fn a_split_search_loads_at_the_live_ceiling_and_names_the_binding_gpu() {
     let inputs = split_inputs([24_066, 24_210]);
     let mut search = LinuxSearch::new(inputs.clone());
-    assert_eq!(search.planned_ceiling(), Some(765_952));
+    assert_eq!(search.planned_ceiling(), Some(933_888));
     let loads = search_loads(&mut search, &split_gpus(&inputs, [1_000, 1_000]));
-    assert_eq!(loads, [(765_952, LoadPurpose::Ceiling, true)]);
-    assert_eq!(search.validation(), Some(765_952));
-    search.record_validation(765_952, true);
+    assert_eq!(loads, [(933_888, LoadPurpose::Ceiling, true)]);
+    assert_eq!(search.validation(), Some(933_888));
+    search.record_validation(933_888, true);
     let result = search.result().unwrap();
-    assert_eq!(result.context_tokens, 765_952);
+    assert_eq!(result.context_tokens, 933_888);
     assert_eq!(result.vram_bytes.as_ref().map(Vec::len), Some(2));
     assert!(
         result
@@ -660,14 +660,14 @@ fn a_split_search_loads_at_the_live_ceiling_and_names_the_binding_gpu() {
             .iter()
             .map(|point| (point.context_tokens, point.cuda_index))
             .collect::<Vec<_>>(),
-        [(765_952, Some(0)), (765_952, Some(1))]
+        [(933_888, Some(0)), (933_888, Some(1))]
     );
 
     // With less free memory on GPU 1, it binds instead.
     let inputs = split_inputs([24_066, 23_000]);
     let mut search = LinuxSearch::new(inputs.clone());
     let ceiling = search.planned_ceiling().unwrap();
-    assert!(ceiling < 765_952);
+    assert!(ceiling < 933_888);
     let loads = search_loads(&mut search, &split_gpus(&inputs, [1_000, 1_000]));
     assert_eq!(loads, [(ceiling, LoadPurpose::Ceiling, true)]);
     search.record_validation(ceiling, true);
@@ -689,7 +689,7 @@ fn a_split_search_refits_each_gpu_and_steps_down_on_the_binding_one() {
     let gpus = split_gpus(&inputs, truth);
     let mut search = LinuxSearch::new(inputs.clone());
     let (first, _) = search.next_load().unwrap();
-    assert_eq!(first, 765_952);
+    assert_eq!(first, 933_888);
     let LinuxLoad::Measured(readings) = gpus(first) else {
         panic!("both GPUs hold the load");
     };
@@ -724,18 +724,19 @@ fn a_split_search_refits_each_gpu_and_steps_down_on_the_binding_one() {
 }
 
 /// A split load that fit only after llama.cpp turned pipeline parallelism
-/// off is Failed, as an out-of-memory load is: it adds no point to either
-/// GPU and the search steps down below it.
+/// off, which only a split with it on can do, is Failed, as an
+/// out-of-memory load is: it adds no point to either GPU and the search
+/// steps down below it.
 #[test]
 fn a_split_load_whose_pipeline_fell_back_fails_without_a_point() {
     let inputs = split_inputs([24_066, 24_210]);
     let mut search = LinuxSearch::new(inputs.clone());
-    assert_eq!(search.next_load(), Some((765_952, LoadPurpose::Ceiling)));
+    assert_eq!(search.next_load(), Some((933_888, LoadPurpose::Ceiling)));
     assert!(!search.record_load(LinuxLoad::Failed));
     assert!(search.points().is_empty());
     let (next, purpose) = search.next_load().unwrap();
     assert_eq!(purpose, LoadPurpose::Ceiling);
-    assert!(next < 765_952);
+    assert!(next < 933_888);
     assert!(search.record_load(split_gpus(&inputs, [1_000, 1_000])(next)));
     assert!(
         search

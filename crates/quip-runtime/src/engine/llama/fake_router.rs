@@ -409,8 +409,16 @@ pub(super) fn split_shares(counts: &[u32]) -> Vec<u64> {
 }
 
 /// Each GPU's part of a Q3_K_M split into `counts` slots with full
-/// offload and pipeline parallelism on, as the split planner gives it.
+/// offload in Quip's pipeline mode, as the split planner gives it.
 pub(super) fn split_loads(counts: &[u32]) -> Vec<crate::capacity::plan::vram::DeviceLoad> {
+    split_loads_in(counts, crate::capacity::plan::split::PIPELINE_MODE)
+}
+
+/// [`split_loads`] in pipeline mode `mode`.
+pub(super) fn split_loads_in(
+    counts: &[u32],
+    mode: crate::capacity::plan::split::PipelineMode,
+) -> Vec<crate::capacity::plan::vram::DeviceLoad> {
     let layout = q3_layout();
     let slots = layout.slots();
     let mut start = 0;
@@ -429,28 +437,22 @@ pub(super) fn split_loads(counts: &[u32]) -> Vec<crate::capacity::plan::vram::De
                 attention_blocks: run.clone().filter(|slot| layout.holds_kv(*slot)).count() as u32,
                 projector: index == 0,
                 output: run.end == slots,
-                split: Some(crate::capacity::plan::split::PipelineMode::On),
+                split: Some(mode),
             }
         })
         .collect()
 }
 
-/// Host compute bytes besides the pipeline copies in [`split_memory`].
-pub(super) const SPLIT_HOST_COMPUTE_FIXED: u64 = 16 << 20;
-/// The `Host` compute bytes per context token of one pipeline copy in
-/// [`split_memory`]: the design's figure for the KQ mask, which no split has
-/// measured, so tests that expect the pipeline check pass it explicitly
-/// rather than reading the unmeasured
-/// [`PIPELINE_COPY_BYTES_PER_TOKEN`](super::placement::PIPELINE_COPY_BYTES_PER_TOKEN).
-pub(super) const FIXTURE_COPY_BYTES_PER_TOKEN: u64 = 1_024;
-
 /// The `memory` object a full load of the Q3_K_M weights split into
 /// `counts` slots at `context` tokens reports: a row per GPU with its share
 /// of the weights, the KV cache of its attention blocks and a compute
-/// buffer, and the `Host` row with the host-side weights and `copies`
-/// copies of [`FIXTURE_COPY_BYTES_PER_TOKEN`] per context token, four with
-/// pipeline parallelism and one after llama.cpp dropped it.
+/// buffer, and the `Host` row with the host-side weights and the compute
+/// bytes the two-GPU qualification measured for `copies` copies of the
+/// graph inputs, four with pipeline parallelism and one without it.
 pub(super) fn split_memory(counts: &[u32], context: u64, copies: u64) -> Value {
+    use crate::capacity::plan::split::{
+        HOST_COPY_BYTES_PER_TOKEN, HOST_COPY_FIXED_BYTES, HOST_INPUT_FIXED_BYTES,
+    };
     let layout = q3_layout();
     let mut start = 0;
     let mut devices: Vec<Value> = counts
@@ -470,7 +472,9 @@ pub(super) fn split_memory(counts: &[u32], context: u64, copies: u64) -> Value {
         .collect();
     devices.push(json!({
         "kind": "host", "name": "Host", "model": 12_060_602_368_u64, "context": 0,
-        "compute": copies * FIXTURE_COPY_BYTES_PER_TOKEN * context + SPLIT_HOST_COMPUTE_FIXED,
+        "compute": copies * HOST_COPY_BYTES_PER_TOKEN * context
+            + HOST_INPUT_FIXED_BYTES
+            + (copies - 1) * HOST_COPY_FIXED_BYTES,
     }));
     json!({"n_ctx": context, "devices": devices})
 }

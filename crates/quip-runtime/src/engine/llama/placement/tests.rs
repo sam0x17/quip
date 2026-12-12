@@ -1,7 +1,7 @@
 use super::*;
+use crate::capacity::plan::split::PipelineMode;
 use crate::engine::llama::fake_router::{
-    FIXTURE_COPY_BYTES_PER_TOKEN, FakeRouter, MODEL, SPLIT_HOST_COMPUTE_FIXED, full_offload_memory,
-    memory, split_memory, split_shares,
+    FakeRouter, MODEL, full_offload_memory, memory, split_memory, split_shares,
 };
 use serde_json::json;
 
@@ -627,7 +627,7 @@ fn a_split_report_has_one_row_per_gpu() {
 
 /// What a full-offload split of the Q3_K_M weights into `counts` puts on
 /// each GPU, with pipeline parallelism expected at `context` tokens, or
-/// never checked with `None`, counted in copies of the fixture's `Host`
+/// never checked with `None`, counted in copies of the measured `Host`
 /// bytes per token.
 fn split(counts: &[u32], pipeline_context: Option<u64>) -> Expectation {
     Expectation {
@@ -642,7 +642,7 @@ fn split(counts: &[u32], pipeline_context: Option<u64>) -> Expectation {
                 })
                 .collect(),
             pipeline_context,
-            copy_bytes_per_token: Some(FIXTURE_COPY_BYTES_PER_TOKEN),
+            copy_bytes_per_token: PIPELINE_COPY_BYTES_PER_TOKEN,
         }),
     }
 }
@@ -768,14 +768,15 @@ fn each_gpu_of_a_split_is_held_to_its_own_worker_vram_record() {
     assert_eq!(check(&expected, full.as_ref(), rss, &short), Verdict::Full);
 }
 
-/// With pipeline parallelism expected and one copy's size known, the `Host`
-/// row's compute bytes show whether llama.cpp kept it: four copies of the
-/// graph inputs with it, one after it fell back. Only a full load is
-/// checked, and a one-GPU load never is.
+/// With pipeline parallelism expected, the `Host` row's compute bytes show
+/// whether llama.cpp kept it: four copies of the graph inputs with it, one
+/// after it fell back. Only a full load is checked, and a one-GPU load
+/// never is.
 #[test]
 fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
     let counts = [20, 22];
-    for context in [32_768, 262_144, 831_488] {
+    let copy = PIPELINE_COPY_BYTES_PER_TOKEN.unwrap();
+    for context in [65_536, 262_144, 831_488] {
         let expected = split(&counts, Some(context));
         let kept = memory_report(split_memory(&counts, context, 4), 2);
         let dropped = memory_report(split_memory(&counts, context, 1), 2);
@@ -785,11 +786,7 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
             "{context}"
         );
         assert_eq!(
-            pipeline_fell_back(
-                kept.as_ref().unwrap(),
-                context,
-                FIXTURE_COPY_BYTES_PER_TOKEN
-            ),
+            pipeline_fell_back(kept.as_ref().unwrap(), context, copy),
             Some(false)
         );
         assert_eq!(
@@ -824,17 +821,25 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
             Verdict::Spilled(_)
         ));
     }
-    // The threshold sits at 2.5 copies.
+    // The threshold sits at 2.75 copies.
     let context = 262_144;
-    let copy = FIXTURE_COPY_BYTES_PER_TOKEN;
     let at = |compute: u64| {
         let mut report = memory_report(split_memory(&counts, context, 4), 2).unwrap();
         report.host.compute = Some(compute);
         pipeline_fell_back(&report, context, copy)
     };
-    assert_eq!(at(5 * copy * context / 2), Some(false));
-    assert_eq!(at(5 * copy * context / 2 - 1), Some(true));
-    const { assert!(SPLIT_HOST_COMPUTE_FIXED < FIXTURE_COPY_BYTES_PER_TOKEN * 32_768) };
+    assert_eq!(at(11 * copy * context / 4), Some(false));
+    assert_eq!(at(11 * copy * context / 4 - 1), Some(true));
+    // One copy's fixed bytes keep a fallback below about 44,500 tokens
+    // above the line, so it reads as kept there.
+    for (context, fell_back) in [(32_768, false), (40_960, false), (45_056, true)] {
+        let report = memory_report(split_memory(&counts, context, 1), 2).unwrap();
+        assert_eq!(
+            pipeline_fell_back(&report, context, copy),
+            Some(fell_back),
+            "{context}"
+        );
+    }
     // A row without compute bytes cannot tell, so the load is full.
     let mut unknown = memory_report(split_memory(&counts, context, 1), 2).unwrap();
     unknown.host.compute = None;
@@ -859,58 +864,95 @@ fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
     );
 }
 
-/// The design counted one pipeline copy as the 1,024-byte-per-token KQ
-/// mask. The RTX 4090 qualification's one-GPU loads, which keep one copy,
-/// report `Host` compute of 21,105,984 bytes plus 271 bytes per context
-/// token, so four such copies would read as fallen back against that size,
-/// which fails every probe load of a split and shows a false notice. Until
-/// a split measures one copy, a launch's check abstains.
+/// The `Host` compute bytes of every split load of the two-GPU
+/// qualification of 2026-12-12 read as the copies llama.cpp logged: four
+/// with pipeline parallelism from 262,144 to 831,488 tokens, one without it,
+/// and one after llama.cpp dropped it at 1,052,672 tokens, from the
+/// `CUDA_Host` compute buffer it logged before that load failed. The design
+/// took one copy to be the 1,024-byte-per-token KQ mask, at which every
+/// one of them would read as fallen back.
 #[test]
-fn the_pipeline_check_abstains_until_a_split_measures_one_copy() {
-    // One GPU, one sequence: the elastic-capacity matrix and the auto-probe
-    // key runs at 184,320 and 196,608 tokens.
-    let one_copy = |context: u64| 21_105_984 + 271 * context;
-    assert_eq!(one_copy(184_320), 71_056_704);
-    assert_eq!(one_copy(196_608), 74_386_752);
+fn the_pipeline_check_reads_the_qualifications_host_rows() {
+    assert_eq!(PIPELINE_COPY_BYTES_PER_TOKEN, Some(271));
+    let copy = PIPELINE_COPY_BYTES_PER_TOKEN.unwrap();
     let counts = [20, 22];
-    for context in [184_320, 262_144, 765_952] {
-        let mut kept = memory_report(split_memory(&counts, context, 4), 2).unwrap();
-        kept.host.compute = Some(4 * one_copy(context));
+    let loads: [(u64, u64, bool); 7] = [
+        (262_144, 330_839_296, false),
+        (524_288, 615_003_392, false),
+        (765_952, 876_967_168, false),
+        (831_488, 948_008_192, false),
+        (262_144, 92_147_008, true),
+        (524_288, 163_188_032, true),
+        // 292.19 MiB, as the router log rounds it.
+        (1_052_672, 306_383_421, true),
+    ];
+    for (context, compute, fell_back) in loads {
+        let mut report = memory_report(split_memory(&counts, context, 4), 2).unwrap();
+        report.host.compute = Some(compute);
         assert_eq!(
-            pipeline_fell_back(&kept, context, 1_024),
-            Some(true),
-            "{context}"
+            pipeline_fell_back(&report, context, copy),
+            Some(fell_back),
+            "{context}: {compute}"
         );
-        let mut launch = split(&counts, Some(context));
-        launch.split.as_mut().unwrap().copy_bytes_per_token = PIPELINE_COPY_BYTES_PER_TOKEN;
-        for copies in [4, 1] {
-            let mut report = kept.clone();
-            report.host.compute = Some(copies * one_copy(context));
-            assert_eq!(
-                check(&launch, Some(&report), Some(gib(0.55)), &[]),
-                Verdict::Full,
-                "{context} with {copies} copies"
-            );
-        }
+        assert_eq!(
+            pipeline_fell_back(&report, context, 1_024),
+            Some(true),
+            "{context}: {compute}"
+        );
+        assert_eq!(
+            check(
+                &split(&counts, Some(context)),
+                Some(&report),
+                Some(gib(0.55)),
+                &[]
+            ),
+            if fell_back {
+                Verdict::FellBack
+            } else {
+                Verdict::Full
+            },
+            "{context}: {compute}"
+        );
+    }
+    // The fake router reports the same rows.
+    for (context, compute) in [(262_144, 330_839_296), (524_288, 615_003_392)] {
+        let report = memory_report(split_memory(&counts, context, 4), 2).unwrap();
+        assert_eq!(report.host.compute, Some(compute));
+    }
+    for (context, compute) in [(262_144, 92_147_008), (524_288, 163_188_032)] {
+        let report = memory_report(split_memory(&counts, context, 1), 2).unwrap();
+        assert_eq!(report.host.compute, Some(compute));
     }
 }
 
 #[test]
 fn the_split_rules_have_their_own_identity() {
     // A launch on several GPUs folds this text into its capacity preset
-    // digest; one GPU keeps rules_identity. The pipeline check is named
-    // only once one copy's size is measured.
+    // digest; one GPU keeps rules_identity. Quip splits with pipeline
+    // parallelism off, so nothing is checked and the check's constants are
+    // left out; on, it names them, or says it is unchecked without one
+    // copy's size.
     assert_eq!(
         rules_identity_multi(),
+        "quip-placement-multi-v1 memory_report:sum>=99%,each>=99%-of-share,host<=105% \
+         rss_file:<gpu/4 worker_vram:max(expected/200,128MiB) \
+         pipeline:off full:all-agree-and-two-or-rss-only"
+    );
+    assert_eq!(
+        multi_rules_identity(PipelineMode::On, Some(271)),
+        "quip-placement-multi-v1 memory_report:sum>=99%,each>=99%-of-share,host<=105% \
+         rss_file:<gpu/4 worker_vram:max(expected/200,128MiB) \
+         pipeline:host_compute>=2.75x271B/token full:all-agree-and-two-or-rss-only"
+    );
+    assert_eq!(
+        multi_rules_identity(PipelineMode::On, None),
         "quip-placement-multi-v1 memory_report:sum>=99%,each>=99%-of-share,host<=105% \
          rss_file:<gpu/4 worker_vram:max(expected/200,128MiB) \
          pipeline:unchecked full:all-agree-and-two-or-rss-only"
     );
     assert_eq!(
-        multi_rules_identity(Some(1_024)),
-        "quip-placement-multi-v1 memory_report:sum>=99%,each>=99%-of-share,host<=105% \
-         rss_file:<gpu/4 worker_vram:max(expected/200,128MiB) \
-         pipeline:host_compute>=2.5x1024B/token full:all-agree-and-two-or-rss-only"
+        multi_rules_identity(PipelineMode::Off, None),
+        rules_identity_multi()
     );
     assert_ne!(rules_identity_multi(), rules_identity());
 }

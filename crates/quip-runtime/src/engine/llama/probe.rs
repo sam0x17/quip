@@ -174,7 +174,7 @@ impl ProbeRouter {
             Some(device) => {
                 let split = config
                     .layout(Some(device))?
-                    .split_load(config.context_tokens);
+                    .split_load(config.compute(true), config.context_tokens);
                 Some((
                     device.read.clone(),
                     ProbeNeed::new(config.placement, split.as_ref()),

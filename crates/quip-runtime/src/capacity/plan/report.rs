@@ -47,8 +47,9 @@ const LINUX_EXPECTED_SECONDS: u64 = 2 * 60;
 const LINUX_COLD_LOAD_SECONDS: u64 = 80;
 const LINUX_WORST_SECONDS: u64 = 20 * 60;
 /// The same for one copy split across several GPUs, whose ceiling is
-/// several times one GPU's and takes longer to validate. Provisional until
-/// a split host qualifies it.
+/// several times one GPU's and takes longer to validate: the two-GPU
+/// qualification of 2026-12-12 estimated about 300 seconds from its loads
+/// and prefills, and a probe on a split host has yet to time one.
 const LINUX_SPLIT_EXPECTED_SECONDS: u64 = 5 * 60;
 const LINUX_SPLIT_WORST_SECONDS: u64 = 40 * 60;
 
@@ -709,7 +710,8 @@ impl ProbePlan {
                 if prediction.devices.is_empty() {
                     ""
                 } else {
-                    ", with per-GPU shares from the GGUF layer sizes"
+                    ", with per-GPU shares from the GGUF layer sizes and the two-GPU \
+                     qualification of 2026-12-12"
                 }
             ));
         }

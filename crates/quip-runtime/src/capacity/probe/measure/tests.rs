@@ -411,7 +411,7 @@ struct TwoGpus {
 const SPLIT_LABELS: [&str; 2] = ["GPU 0 (GPU-e97ced9a…)", "GPU 1 (GPU-f3a81c52…)"];
 
 fn two_gpu_split() -> ProbeSplit {
-    use crate::capacity::plan::split::{SplitDevice, plan_split};
+    use crate::capacity::plan::split::{PIPELINE_MODE, SplitDevice, plan_split};
     let layout = *quip_models::catalog::linux_model_files(&MODEL_CATALOG[0])
         .weights_bytes
         .layer_layout
@@ -428,13 +428,13 @@ fn two_gpu_split() -> ProbeSplit {
         &layout,
         q3().projector_bytes,
         &QWEN4_B13085_OVERHEAD,
-        PipelineMode::On,
+        PIPELINE_MODE,
         MODEL_LIMIT,
     );
     ProbeSplit {
         layout,
         counts: plan.counts,
-        pipeline: PipelineMode::On,
+        pipeline: PIPELINE_MODE,
         devices: plan
             .devices
             .into_iter()
@@ -2246,11 +2246,11 @@ fn two_gpus(truth_per_mille: [u64; 2]) -> LinuxScript {
     }
 }
 
-/// Two RTX 4090s with 24,066 and 24,210 MiB free hold 765,952 tokens on
-/// one load, limited by GPU 0, and the report keeps each GPU, the counts
-/// and each GPU's memory after the load.
+/// Two RTX 4090s with 24,066 and 24,210 MiB free hold 933,888 tokens on
+/// one load, limited by GPU 0, and the report keeps each GPU, the counts,
+/// the pipeline mode and each GPU's memory after the load.
 #[tokio::test]
-async fn a_linux_probe_split_across_two_gpus_loads_once_at_765_952() {
+async fn a_linux_probe_split_across_two_gpus_loads_once_at_933_888() {
     let (_root, state) = state();
     let target = linux_target();
     let mut probe = linux_probe(two_gpus([1_000, 1_000]));
@@ -2263,17 +2263,17 @@ async fn a_linux_probe_split_across_two_gpus_loads_once_at_765_952() {
     )
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
-    assert_eq!(loads(&probe.world), [(765_952, true)]);
+    assert_eq!(loads(&probe.world), [(933_888, true)]);
     assert_eq!(
         lock(&probe.world).asks,
-        [765_952 - VALIDATION_MARGIN_TOKENS]
+        [933_888 - VALIDATION_MARGIN_TOKENS]
     );
     let receipt = applied_receipt(&state, &target, 1);
-    assert_eq!(receipt.context_tokens, 765_952);
+    assert_eq!(receipt.context_tokens, 933_888);
     assert!(
         receipt.method.starts_with(
-            "quip-probe v1 llama Q3_K_M on 2 GPUs k=1: validated 765952 (recall 4/4, \
-             worker 22,953 and 22,214 MiB, 1,113 and 1,996 MiB free, decode 108 of 120 tokens/s)"
+            "quip-probe v1 llama Q3_K_M on 2 GPUs k=1: validated 933888 (recall 4/4, \
+             worker 22,964 and 21,962 MiB, 1,102 and 2,248 MiB free, decode 108 of 120 tokens/s)"
         ),
         "{}",
         receipt.method
@@ -2284,8 +2284,8 @@ async fn a_linux_probe_split_across_two_gpus_loads_once_at_765_952() {
         .unwrap();
     assert_eq!(
         report.decision.limited_by,
-        "GPU memory: GPU 0 (GPU-e97ced9a…) has 1,113 MiB free at 765,952 tokens, and 4,096 \
-         more tokens need about 67 MiB on it beyond the 1,056 MiB reserve"
+        "GPU memory: GPU 0 (GPU-e97ced9a…) has 1,102 MiB free at 933,888 tokens, and 4,096 \
+         more tokens need about 55 MiB on it beyond the 1,056 MiB reserve"
     );
     assert_eq!(
         report.decision.reasons[0],
@@ -2310,7 +2310,10 @@ async fn a_linux_probe_split_across_two_gpus_loads_once_at_765_952() {
         ]
     );
     assert_eq!(report.tensor_split, [20, 22]);
-    assert_eq!(report.pipeline, Some(PipelineMode::On));
+    assert_eq!(
+        report.pipeline,
+        Some(crate::capacity::plan::split::PipelineMode::Off)
+    );
     // Each GPU's free memory is in its device, not the one-GPU condition.
     assert_eq!(report.conditions.gpu_free_bytes, None);
     let load = report
@@ -2324,8 +2327,8 @@ async fn a_linux_probe_split_across_two_gpus_loads_once_at_765_952() {
             .map(|row| (row.cuda_index, row.worker_mib, row.free_mib))
             .collect::<Vec<_>>(),
         [
-            (0, Some(22_953), Some(1_113)),
-            (1, Some(22_214), Some(1_996)),
+            (0, Some(22_964), Some(1_102)),
+            (1, Some(21_962), Some(2_248)),
         ]
     );
     assert!(load.device_memory.iter().all(|row| row.model.is_some()));
@@ -2352,9 +2355,9 @@ async fn a_split_probe_steps_down_on_the_gpu_that_holds_less_than_planned() {
     // The first load misses by more than 3%, so a second point refits it.
     assert_eq!(
         loads(&probe.world),
-        [(765_952, true), (65_536, true), (741_376, true)]
+        [(933_888, true), (65_536, true), (921_600, true)]
     );
-    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 741_376);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 921_600);
     let report = read_report(&state, "llama", "qwen4-abliterated")
         .unwrap()
         .unwrap();
@@ -2362,14 +2365,15 @@ async fn a_split_probe_steps_down_on_the_gpu_that_holds_less_than_planned() {
         report
             .decision
             .limited_by
-            .starts_with("GPU memory: GPU 1 (GPU-f3a81c52…) has 1,106 MiB free at 741,376 tokens"),
+            .starts_with("GPU memory: GPU 1 (GPU-f3a81c52…) has 1,113 MiB free at 921,600 tokens"),
         "{}",
         report.decision.limited_by
     );
 }
 
 /// A split load that fit only after llama.cpp turned pipeline parallelism
-/// off failed, and its step says so.
+/// off, which only a split with it on can do, failed, and its step says
+/// so.
 #[tokio::test]
 async fn a_split_load_whose_pipeline_fell_back_fails_and_says_so() {
     let (_root, state) = state();
@@ -2389,14 +2393,14 @@ async fn a_split_load_whose_pipeline_fell_back_fails_and_says_so() {
     assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
     assert_eq!(
         loads(&probe.world),
-        [(765_952, true), (729_088, true), (761_856, true)]
+        [(933_888, true), (888_832, true), (929_792, true)]
     );
     assert!(
         !lock(&probe.world)
             .asks
-            .contains(&(765_952 - VALIDATION_MARGIN_TOKENS))
+            .contains(&(933_888 - VALIDATION_MARGIN_TOKENS))
     );
-    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 761_856);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 929_792);
     let report = read_report(&state, "llama", "qwen4-abliterated")
         .unwrap()
         .unwrap();
@@ -2407,7 +2411,7 @@ async fn a_split_load_whose_pipeline_fell_back_fails_and_says_so() {
             first.context_tokens,
             first.pipeline_fell_back
         ),
-        (ProbeStepOutcome::LoadFailed, Some(765_952), true)
+        (ProbeStepOutcome::LoadFailed, Some(933_888), true)
     );
     assert!(first.device_memory.is_empty());
     assert!(!report.steps[1].pipeline_fell_back);
@@ -2569,7 +2573,7 @@ async fn a_split_probe_runs_under_its_longer_budgets() {
     )
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
-    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 765_952);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 933_888);
 
     let (_root, state) = self::state();
     let mut probe = linux_probe(LinuxScript {

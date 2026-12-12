@@ -1058,7 +1058,7 @@ mod tests {
         assert!(
             preset.ends_with(
                 "device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\n\
-                 n-gpu-layers = all\nfit = off\n"
+                 n-gpu-layers = all\nfit = off\noverride-tensor = ^quip-no-match$=CUDA0\n"
             ),
             "{preset}"
         );

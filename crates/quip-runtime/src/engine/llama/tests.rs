@@ -443,25 +443,25 @@ fn split_layout() -> GpuLayout {
 /// llama.cpp's fit, which the override would abort.
 #[test]
 fn several_gpus_split_the_layers_in_the_preset() {
-    let on = split_layout();
-    assert_eq!(on.gpus, 2);
-    assert_eq!(on.counts, [20, 22]);
-    assert_eq!(on.pipeline, PipelineMode::On);
+    let off = split_layout();
+    assert_eq!(off.gpus, 2);
+    assert_eq!(off.counts, [20, 22]);
+    assert_eq!(off.pipeline, PipelineMode::Off);
     // Each GPU's share is its blocks, with the output layer on the last;
     // together they are the weights the backend allocates.
     let config = fixture(&private_temp().keep());
-    assert_eq!(on.shares.iter().sum::<u64>(), config.placement.gpu_bytes);
-    assert_eq!(on.shares[0].div_ceil(1 << 20), 8_122);
+    assert_eq!(off.shares.iter().sum::<u64>(), config.placement.gpu_bytes);
+    assert_eq!(off.shares[0].div_ceil(1 << 20), 8_122);
+    let on = GpuLayout {
+        pipeline: PipelineMode::On,
+        ..off.clone()
+    };
     let full = Compute::FullOffload.keys(&on);
     assert_eq!(
         full,
         "device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\nn-gpu-layers = all\n\
          fit = off\n"
     );
-    let off = GpuLayout {
-        pipeline: PipelineMode::Off,
-        ..on.clone()
-    };
     assert_eq!(
         Compute::FullOffload.keys(&off),
         format!("{full}override-tensor = ^quip-no-match$=CUDA0\n")
@@ -476,7 +476,7 @@ fn several_gpus_split_the_layers_in_the_preset() {
     let three = GpuLayout {
         gpus: 3,
         counts: vec![15, 13, 14],
-        ..on.clone()
+        ..off.clone()
     };
     assert!(
         Compute::FullOffload.keys(&three).starts_with(
@@ -490,21 +490,21 @@ fn several_gpus_split_the_layers_in_the_preset() {
         quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
     let files = quip_models::catalog::linux_model_files(entry);
     let one = capacity_preset_digest(entry.id, files, &GpuLayout::one());
-    let split = capacity_preset_digest(entry.id, files, &on);
+    let split = capacity_preset_digest(entry.id, files, &off);
     assert_eq!(
         GpuLayout::for_tier(entry, files, &two_4090s()),
-        Ok(on.clone())
+        Ok(off.clone())
     );
-    let without = capacity_preset_digest(entry.id, files, &off);
+    let with = capacity_preset_digest(entry.id, files, &on);
     let other = capacity_preset_digest(
         entry.id,
         files,
         &GpuLayout {
             counts: vec![21, 21],
-            ..on.clone()
+            ..off.clone()
         },
     );
-    let digests = [&one, &split, &without, &other];
+    let digests = [&one, &split, &with, &other];
     for (index, digest) in digests.iter().enumerate() {
         assert_eq!(
             digests.iter().filter(|other| other == &digest).count(),
@@ -518,7 +518,7 @@ fn several_gpus_split_the_layers_in_the_preset() {
         32_768,
         1_024,
         Compute::FullOffload,
-        &on,
+        &off,
     );
     let placement = WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes);
     assert_eq!(split, capacity_digest(&text.text(), placement, 2));
@@ -634,7 +634,10 @@ fn a_split_without_a_gpus_total_memory_does_not_launch() {
         )));
     let preset = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
     assert!(
-        preset.ends_with("device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\nn-gpu-layers = all\nfit = off\n"),
+        preset.ends_with(
+            "device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\nn-gpu-layers = all\n\
+             fit = off\noverride-tensor = ^quip-no-match$=CUDA0\n"
+        ),
         "{preset}"
     );
 }
@@ -806,9 +809,11 @@ fn a_staged_split_carries_each_gpus_share_to_its_placement_check() {
 /// A staged split hands the production router each GPU's part of the
 /// model, which sizes the free memory a load needs on that GPU, and the
 /// pinned host memory of the split's graph inputs at the launch's context,
-/// which a load needs beside the 16 GiB floor; partial offload keeps both,
-/// since llama.cpp's fit may still put every layer on the GPUs. A launch on
-/// one GPU or none has no split, so its load needs today's figures.
+/// which a load needs beside the 16 GiB floor: one copy of them in Quip's
+/// pipeline mode. Partial offload keeps both, since llama.cpp's fit may
+/// still put every layer on the GPUs, and counts four copies, since its
+/// preset has no override to keep pipeline parallelism off. A launch on one
+/// GPU or none has no split, so its load needs today's figures.
 #[test]
 fn a_staged_split_carries_each_gpus_part_to_its_admission() {
     let staged = |device: Option<GpuSet>, allow_partial_offload| {
@@ -820,15 +825,16 @@ fn a_staged_split_carries_each_gpus_part_to_its_admission() {
         let Prepared { split, .. } = config.prepare_blocking(device.as_ref()).unwrap();
         split
     };
-    let split = load::SplitLoad {
+    let split = |mode: PipelineMode| load::SplitLoad {
         layout: *fake_router::q3_layout(),
         devices: fake_router::split_loads(&[20, 22]),
-        host_bytes: PIPELINE_MODE.host_bytes(262_144),
+        host_bytes: mode.host_bytes(262_144),
     };
-    for partial in [false, true] {
+    assert_eq!(PIPELINE_MODE, PipelineMode::Off);
+    for (partial, mode) in [(false, PIPELINE_MODE), (true, PipelineMode::On)] {
         assert_eq!(
-            staged(Some(two_gpus(unreadable_gpu())), partial).as_ref(),
-            Some(&split),
+            staged(Some(two_gpus(unreadable_gpu())), partial),
+            Some(split(mode)),
             "partial offload {partial}"
         );
         assert_eq!(staged(Some(device(unreadable_gpu())), partial), None);

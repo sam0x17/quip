@@ -1446,19 +1446,22 @@ fn two_gpus() -> QuantizationInputs {
 }
 
 #[test]
-fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_765_952_tokens() {
+fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_933_888_tokens() {
     let plan = plan_quantization(ladder(), &two_gpus());
     assert_eq!(plan.free_bytes, (24_066 + 24_210) * MIB);
     assert_eq!(plan.available_bytes, (23_010 + 23_154) * MIB);
     let choice = plan.chosen.as_ref().unwrap();
     assert_eq!(
         (choice.tier.as_str(), choice.context_tokens),
-        ("Q3_K_M", 765_952)
+        ("Q3_K_M", 933_888)
     );
     let split = choice.split.as_ref().unwrap();
     assert_eq!(split.plan.counts, [20, 22]);
-    assert_eq!(split.plan.static_ceiling, Some(765_952));
-    // GPU 0 binds: one more step would need 23,022 MiB of its 23,010.
+    // The split is planned on each GPU's total memory less the driver
+    // allowance, 22,932 MiB; the live ceiling on the 23,010 MiB GPU 0 has
+    // free, one step higher.
+    assert_eq!(split.plan.static_ceiling, Some(929_792));
+    // GPU 0 binds: one more step would need 23,021 MiB of its 23,010.
     assert_eq!(split.limited_by, Some(0));
     let devices: Vec<(&str, u64, u64, u64)> = split
         .devices
@@ -1475,8 +1478,8 @@ fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_765_952_tokens() {
     assert_eq!(
         devices,
         [
-            ("GPU 0 (GPU-00000000…)", 24_066, 23_010, 22_952),
-            ("GPU 1 (GPU-00000001…)", 24_210, 23_154, 22_214),
+            ("GPU 0 (GPU-00000000…)", 24_066, 23_010, 22_964),
+            ("GPU 1 (GPU-00000001…)", 24_210, 23_154, 21_962),
         ]
     );
     assert_eq!(
@@ -1496,22 +1499,22 @@ fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_765_952_tokens() {
                 .layer_layout
                 .unwrap(),
             &next,
-            770_048
+            937_984
         ) as f64
             / MIB as f64)
             .round(),
-        23_022.0
+        23_021.0
     );
 
-    // Q4_K_M is planning data only: it would fit 622,592 tokens with the
+    // Q4_K_M is planning data only: it would fit 757,760 tokens with the
     // same split.
     let q4 = &plan.candidates[0];
     assert!(q4.eligible && !q4.downloadable);
-    assert_eq!(q4.predicted_context_tokens, Some(622_592));
+    assert_eq!(q4.predicted_context_tokens, Some(757_760));
     assert_eq!(
         q4.reason.as_deref(),
         Some(
-            "Q4_K_M would fit 622,592 tokens on 2 GPUs but is not available for download in \
+            "Q4_K_M would fit 757,760 tokens on 2 GPUs but is not available for download in \
              this release"
         )
     );
@@ -1521,17 +1524,17 @@ fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_765_952_tokens() {
     let standard = plan_quantization(linux_ladder(&MODEL_CATALOG[1]), &two_gpus());
     assert_eq!(standard.chosen, plan.chosen);
 
-    // Without pipeline parallelism the same split holds more.
-    let off = plan_quantization(
+    // With pipeline parallelism the same split holds less.
+    let on = plan_quantization(
         ladder(),
         &QuantizationInputs {
-            pipeline: PipelineMode::Off,
+            pipeline: PipelineMode::On,
             ..two_gpus()
         },
     );
-    let off = off.chosen.unwrap();
-    assert_eq!(off.split.unwrap().plan.counts, [20, 22]);
-    assert!(off.context_tokens > 900_000, "{}", off.context_tokens);
+    let on = on.chosen.unwrap();
+    assert_eq!(on.split.unwrap().plan.counts, [20, 22]);
+    assert_eq!(on.context_tokens, 880_640);
 }
 
 #[test]
@@ -1591,12 +1594,12 @@ fn a_split_needs_each_tiers_layer_layout() {
     let choice = plan.chosen.as_ref().unwrap();
     assert_eq!(
         (choice.tier.as_str(), choice.context_tokens),
-        ("Q4_K_M", 622_592)
+        ("Q4_K_M", 757_760)
     );
     assert_eq!(choice.split.as_ref().unwrap().plan.counts, [20, 22]);
     assert_eq!(
         plan.candidates[1].reason.as_deref(),
-        Some("Q3_K_M fits 765,952 tokens on 2 GPUs; Q4_K_M has higher quality and fits")
+        Some("Q3_K_M fits 933,888 tokens on 2 GPUs; Q4_K_M has higher quality and fits")
     );
 }
 
@@ -1612,17 +1615,17 @@ fn a_split_that_cannot_hold_the_minimum_names_the_gpu_that_misses_it_most() {
         Err(NoTier::BusyShare {
             tier: "Q3_K_M".into(),
             gpu: "GPU 1 (GPU-00000001…)".into(),
-            need_mib: 10_862,
-            requirement: "needs 10,862 MiB of free memory on GPU 1 (GPU-00000001…) for its \
+            need_mib: 10_393,
+            requirement: "needs 10,393 MiB of free memory on GPU 1 (GPU-00000001…) for its \
                           share of a 32,768-token context with Q3_K_M; it has 9,872 MiB free"
                 .into()
         })
     );
     assert!(busy.candidates.iter().all(|candidate| !candidate.eligible));
-    // With 10,862 MiB free it holds the minimum.
+    // With 10,393 MiB free it holds the minimum.
     let enough = plan_quantization(
         ladder(),
-        &gpus_inputs(vec![gpu_free(0, 24_066 * MIB), gpu_free(1, 10_862 * MIB)]),
+        &gpus_inputs(vec![gpu_free(0, 24_066 * MIB), gpu_free(1, 10_393 * MIB)]),
     );
     assert_eq!(
         enough.chosen.unwrap().context_tokens,
@@ -1641,7 +1644,7 @@ fn a_split_that_cannot_hold_the_minimum_names_the_gpu_that_misses_it_most() {
         small.chosen,
         Err(NoTier::Unfit {
             tier: "Q3_K_M".into(),
-            requirement: "needs 12,485 MiB of memory on GPU 0 (GPU-00000000…) for its share of \
+            requirement: "needs 12,343 MiB of memory on GPU 0 (GPU-00000000…) for its share of \
                           a 32,768-token context with Q3_K_M, more than its 8,192 MiB in total"
                 .into()
         })
@@ -1779,7 +1782,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
         &listed_4090s(false),
         directory.path(),
     );
-    assert_eq!(plan.prediction.context_tokens, Some(765_952));
+    assert_eq!(plan.prediction.context_tokens, Some(933_888));
     assert_eq!(
         plan.prediction.limited_by.as_deref(),
         Some("GPU 0's memory")
@@ -1799,17 +1802,18 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
             "  Notice: Quip splits the model across 2 GPUs: GPU 0 (GPU-00000001…) and GPU 1 \
              (GPU-00000002…).",
             "  GPUs: all",
-            "  Context: 765,952 tokens, limited by GPU 0's memory",
-            "  GPU memory per GPU, at 765,952 tokens:",
-            "  - GPU 0: 24,066 MiB free, 23,010 MiB available to the worker, 22,953 MiB \
+            "  Context: 933,888 tokens, limited by GPU 0's memory",
+            "  GPU memory per GPU, at 933,888 tokens:",
+            "  - GPU 0: 24,066 MiB free, 23,010 MiB available to the worker, 22,964 MiB \
              predicted",
-            "  - GPU 1: 24,210 MiB free, 23,154 MiB available to the worker, 22,214 MiB \
+            "  - GPU 1: 24,210 MiB free, 23,154 MiB available to the worker, 21,962 MiB \
              predicted",
-            "  Tensor split: 20, 22 of 42 llama.cpp layer slots; pipeline parallelism on",
-            "  - Q3_K_M (rank 1): chosen, 765,952 tokens",
+            "  Tensor split: 20, 22 of 42 llama.cpp layer slots; pipeline parallelism off",
+            "  - Q3_K_M (rank 1): chosen, 933,888 tokens",
             "  One copy is split by layers across 2 GPUs; a copy per GPU is not supported yet.",
             "  Coefficients: planning estimate from the RTX 4090 qualification of 2026-12-09, \
-             with per-GPU shares from the GGUF layer sizes; a probe measures them.",
+             with per-GPU shares from the GGUF layer sizes and the two-GPU qualification of \
+             2026-12-12; a probe measures them.",
             "Duration: a probe stops the model for about 5 minutes, 80 seconds more if the \
              weights are read from disk, at most 40 minutes; --plan stops nothing",
         ],
@@ -1843,7 +1847,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
     assert_eq!(json["eligibility"]["gpus"][1]["output"], true);
     let prediction = &json["prediction"];
     assert_eq!(prediction["tensor_split"], serde_json::json!([20, 22]));
-    assert_eq!(prediction["pipeline"], "on");
+    assert_eq!(prediction["pipeline"], "off");
     assert_eq!(
         prediction["devices"][1],
         serde_json::json!({
@@ -1940,7 +1944,7 @@ fn a_plan_lists_every_gpu_and_why_each_unused_one_is_not_used() {
         &listed_4090s(true),
         directory.path(),
     );
-    assert_eq!(plan.prediction.context_tokens, Some(765_952));
+    assert_eq!(plan.prediction.context_tokens, Some(933_888));
     assert_lines(
         &plan.render(),
         &[
@@ -2045,7 +2049,7 @@ fn a_split_plan_frees_quips_worker_on_each_gpu_and_names_a_busy_one() {
         directory.path(),
         &quip,
     );
-    assert_eq!(plan.prediction.context_tokens, Some(765_952));
+    assert_eq!(plan.prediction.context_tokens, Some(933_888));
     assert_eq!(
         plan.notes,
         [
@@ -2057,7 +2061,7 @@ fn a_split_plan_frees_quips_worker_on_each_gpu_and_names_a_busy_one() {
         &plan.render(),
         &[
             "  - GPU 1: 24,210 MiB free with Quip's worker unloaded (4,210 MiB free now), 23,154 \
-           MiB available to the worker, 22,214 MiB predicted",
+           MiB available to the worker, 21,962 MiB predicted",
         ],
     );
     assert_eq!(plan.prediction.devices[0].quip_worker_bytes, 20_000 * MIB);
@@ -2074,7 +2078,7 @@ fn a_split_plan_frees_quips_worker_on_each_gpu_and_names_a_busy_one() {
     assert_eq!(
         plan.prediction.error.as_deref(),
         Some(
-            "needs 10,862 MiB of free memory on GPU 1 (GPU-00000002…) for its share of a \
+            "needs 10,393 MiB of free memory on GPU 1 (GPU-00000002…) for its share of a \
              32,768-token context with Q3_K_M; it has 9,872 MiB free"
         )
     );
@@ -2276,11 +2280,11 @@ fn a_plan_names_the_provisional_ceiling_of_a_measurement_on_fewer_gpus() {
     )
     .unwrap();
     let plan = build(&settings, &two, &listed_4090s(false), directory.path());
-    assert_eq!(plan.receipt.effective_context_tokens, Some(765_952));
+    assert_eq!(plan.receipt.effective_context_tokens, Some(929_792));
     assert_eq!(
         plan.receipt.explanation,
         "No saved receipt for this host and profile. A measurement on 1 GPU from 2025-12-10 \
-         sets a provisional ceiling of 765,952 tokens until a probe measures the GPUs this \
+         sets a provisional ceiling of 929,792 tokens until a probe measures the GPUs this \
          profile uses."
     );
 }

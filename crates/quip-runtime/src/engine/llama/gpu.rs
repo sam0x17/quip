@@ -1536,13 +1536,17 @@ mod tests {
     #[test]
     fn a_split_load_needs_the_host_floor_with_its_pinned_inputs() {
         use crate::capacity::plan::split::PipelineMode;
-        let floor = MINIMUM_AVAILABLE_RAM_KIB + PipelineMode::On.host_bytes(765_952) / 1024;
-        assert_eq!(floor, 19_841_024);
+        // One copy at the 929,792 tokens two RTX 4090s hold.
+        let floor = MINIMUM_AVAILABLE_RAM_KIB + PipelineMode::Off.host_bytes(929_792) / 1024;
+        assert_eq!(floor, 17_043_895);
         assert_eq!(
             crate::capacity::ram_gib(MINIMUM_AVAILABLE_RAM_KIB),
             "16 GiB"
         );
-        assert_eq!(crate::capacity::ram_gib(floor), "19.0 GiB");
+        assert_eq!(crate::capacity::ram_gib(floor), "16.3 GiB");
+        // Four with pipeline parallelism at 765,952 tokens.
+        let on = MINIMUM_AVAILABLE_RAM_KIB + PipelineMode::On.host_bytes(765_952) / 1024;
+        assert_eq!(crate::capacity::ram_gib(on), "16.9 GiB");
         assert_eq!(
             crate::capacity::ram_gib(MINIMUM_AVAILABLE_RAM_KIB + 1),
             "16.1 GiB"
@@ -1552,7 +1556,7 @@ mod tests {
         assert_eq!(
             admission(&state, None, floor),
             Admission::Refuse(Refusal::HostMemory(
-                "llama.cpp needs 19.0 GiB of available system memory".into()
+                "llama.cpp needs 16.3 GiB of available system memory".into()
             ))
         );
         state.available_ram_kib = floor;

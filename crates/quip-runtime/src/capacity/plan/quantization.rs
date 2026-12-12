@@ -122,7 +122,7 @@ pub enum NoTier {
     Busy { tier: String, requirement: String },
     /// The same for a split: one GPU, `gpu` (such as `GPU 1
     /// (GPU-f3a81c52…)`), needs `need_mib` of free memory for its share of
-    /// the minimum context. `requirement` reads `needs 10,862 MiB of free
+    /// the minimum context. `requirement` reads `needs 10,393 MiB of free
     /// memory on GPU 1 (…) for its share of a 32,768-token context with
     /// Q3_K_M; it has 9,872 MiB free`.
     BusyShare {
@@ -134,7 +134,7 @@ pub enum NoTier {
     /// No free memory would let these GPUs hold the tier: a GPU's share is
     /// larger than its total memory, a GPU's total memory is unknown, or
     /// the tier has no per-layer sizes for a split. `requirement` has the
-    /// same shape, such as `needs 12,485 MiB of memory on GPU 0 (…) for its
+    /// same shape, such as `needs 12,343 MiB of memory on GPU 0 (…) for its
     /// share of a 32,768-token context with Q3_K_M, more than its 8,192 MiB
     /// in total`.
     Unfit { tier: String, requirement: String },

@@ -43,6 +43,11 @@ pub struct OverheadEstimate {
     /// overhead. A layer split puts each attention block's KV cache on that
     /// block's GPU and replicates the rest of the overhead on every GPU.
     pub kv_bytes_per_attention_block: u64,
+    /// What the first GPU of a split holds less than the replicated
+    /// overhead ([`Self::split_bytes`]).
+    pub split_first_less_bytes: u64,
+    /// What every later GPU of a split holds less than it.
+    pub split_other_less_bytes: u64,
     /// Where the coefficients come from, for reports.
     pub source: &'static str,
 }
@@ -55,7 +60,20 @@ pub struct OverheadEstimate {
 /// are added back here: the weights term is what the engine allocates, and
 /// the total is the qualification's. Of the overhead, the KV cache takes
 /// 25,600 bytes per token, measured, over Qwen4's 10 attention blocks: the
-/// attention and indexer keys of each, 2,560 bytes.
+/// attention and indexer keys of each, 2,560 bytes, which the two-GPU
+/// qualification of 2026-12-12 confirmed per GPU (2,559.7 and 2,560.3 bytes
+/// per token per attention block over seven loads).
+///
+/// Split across two RTX 4090s, each GPU held less than the overhead without
+/// its KV cache that a split replicates: the first 45.3 MiB less, and the
+/// second 308.9 MiB less. Each GPU holds the recurrent state of its own
+/// blocks, about half of the 63 MiB, and only the first holds the
+/// projector's compute buffer, which the one-GPU overhead counts. Both
+/// fits also fall by about 15 bytes per token, at most 15 MiB at the model
+/// limit, which the estimate leaves out so a share still grows with the
+/// context. With these, each GPU of the seven split loads with and without
+/// pipeline parallelism, from 262,144 to 831,488 tokens, held at most 27
+/// MiB less than its prediction and never more.
 pub const QWEN4_B13085_OVERHEAD: OverheadEstimate = OverheadEstimate {
     architecture: QWEN4_GGUF_ARCHITECTURE,
     backend_revision: LLAMA_CPP_CANDIDATE_REVISION,
@@ -71,6 +89,8 @@ pub const QWEN4_B13085_OVERHEAD: OverheadEstimate = OverheadEstimate {
     base_bytes: QWEN4_LINEAR_BASE_BYTES,
     bytes_per_token: QWEN4_BYTES_PER_TOKEN,
     kv_bytes_per_attention_block: 2_560,
+    split_first_less_bytes: 47_500_492,
+    split_other_less_bytes: 323_905_126,
     source: "planning estimate from the RTX 4090 qualification of 2026-12-09",
 };
 
@@ -122,9 +142,8 @@ impl OverheadEstimate {
     }
 
     /// The overhead without its KV cache that a layer split replicates on
-    /// every GPU at `context` tokens. Replicating all of it is
-    /// conservative, since each GPU holds the recurrent state of its own
-    /// blocks only.
+    /// every GPU at `context` tokens, before [`Self::split_bytes`] takes
+    /// off what each GPU measured less.
     ///
     /// The plain difference does not always grow with the context: below
     /// the first measured point the overhead is flat while the KV cache
@@ -144,6 +163,23 @@ impl OverheadEstimate {
             .take_while(|point| *point <= context)
             .map(|point| self.without_kv(layout, point))
             .fold(self.without_kv(layout, context), u64::max)
+    }
+
+    /// The overhead without its KV cache on a GPU of a layer split at
+    /// `context` tokens, the first GPU when `first`: what
+    /// [`Self::replicated_bytes`] gives every GPU, less what that GPU held
+    /// less on two RTX 4090s. A GPU between the first and the last is
+    /// taken as the last: neither holds the projector's compute buffer, and
+    /// with more GPUs each holds less of the recurrent state, so the
+    /// prediction stays above what it holds. The difference is fixed, so
+    /// the share still grows with the context.
+    pub fn split_bytes(&self, layout: &LayerLayout, first: bool, context: u64) -> u64 {
+        let less = if first {
+            self.split_first_less_bytes
+        } else {
+            self.split_other_less_bytes
+        };
+        self.replicated_bytes(layout, context).saturating_sub(less)
     }
 
     /// The points and slope as a report records them.
@@ -182,7 +218,8 @@ pub struct DeviceLoad {
     /// The last GPU holds the output layer.
     pub output: bool,
     /// The pipeline mode of a split across several GPUs; `None` when one
-    /// GPU holds the whole model.
+    /// GPU holds the whole model. The first GPU of a split is the one that
+    /// holds the projector.
     pub split: Option<PipelineMode>,
 }
 
@@ -239,7 +276,7 @@ impl VramModel {
     /// ```
     ///
     /// `A(C)` is the overhead without its KV cache
-    /// ([`OverheadEstimate::replicated_bytes`] across several GPUs, which
+    /// ([`OverheadEstimate::split_bytes`] for each GPU of a split, which
     /// grows with the context from the first measured point up), `E(C)` the
     /// pipeline's copies of split inputs ([`PipelineMode::device_bytes`])
     /// and `k` the KV cache per token of the GPU's attention blocks. When
@@ -252,9 +289,11 @@ impl VramModel {
             .kv_bytes_per_attention_block
             .saturating_mul(u64::from(load.attention_blocks))
             .saturating_mul(context);
-        let pipeline = load.split.map_or(0, |mode| mode.device_bytes(context));
+        let pipeline = load
+            .split
+            .map_or(0, |mode| mode.device_bytes(load.projector, context));
         let replicated = match load.split {
-            Some(_) => self.overhead.replicated_bytes(layout, context),
+            Some(_) => self.overhead.split_bytes(layout, load.projector, context),
             None => self.overhead.without_kv(layout, context),
         };
         load.block_bytes

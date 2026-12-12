@@ -1,11 +1,12 @@
 use super::*;
 use crate::{
+    capacity::plan::split::{PIPELINE_MODE, PipelineMode},
     capacity::probe::{Calibration, Markers, ProbeImage, ProbeSession, RecallSession, RecallSpec},
     engine::llama::{
         GpuList, engine_lease,
         fake_router::{
-            FIXTURE_COPY_BYTES_PER_TOKEN, FakeGpu, FakeProc, FakeRouter, KEY, LoadScript,
-            ROUTER_PID, RecallScript, memory, q3_layout, split_loads, split_memory, split_shares,
+            FakeGpu, FakeProc, FakeRouter, KEY, LoadScript, ROUTER_PID, RecallScript, memory,
+            q3_layout, split_loads_in, split_memory, split_shares,
         },
         gpu::{ComputeApp, DeviceState},
         placement::Expectation,
@@ -563,11 +564,14 @@ async fn a_split_probe_router_checks_every_gpu_and_names_the_one_at_fault() {
     let root = private_temp();
     let mut config = fixture(root.path());
     config.placement = EXPECTED;
-    config.context_tokens = 765_952;
+    config.context_tokens = 933_888;
     let split = config
         .layout(Some(&two_gpus(unreadable_gpu())))
         .unwrap()
-        .split_load(config.context_tokens)
+        .split_load(
+            crate::engine::llama::Compute::FullOffload,
+            config.context_tokens,
+        )
         .unwrap();
     let need = ProbeNeed::new(EXPECTED, Some(&split));
     // The first GPU holds the projector, the second the output layer; the
@@ -577,7 +581,7 @@ async fn a_split_probe_router_checks_every_gpu_and_names_the_one_at_fault() {
         need,
         ProbeNeed {
             gpu_mib: vec![10_516, 9_777],
-            ram_kib: 19_841_024,
+            ram_kib: 17_044_980,
         }
     );
     assert_eq!(10_516 + 9_777, 17_221 + 2 * (512 + 1_024));
@@ -614,21 +618,21 @@ async fn a_split_probe_router_checks_every_gpu_and_names_the_one_at_fault() {
         ),
         (
             GpuState {
-                available_ram_kib: 19_841_023,
+                available_ram_kib: 17_044_979,
                 ..host(idle(1))
             },
             GpuRefusal::HostMemory {
-                available_mib: 19_375,
-                need_kib: 19_841_024,
+                available_mib: 16_645,
+                need_kib: 17_044_980,
             },
-            "19,375 MiB of system memory is available; llama.cpp needs 19.0 GiB",
+            "16,645 MiB of system memory is available; llama.cpp needs 16.3 GiB",
         ),
     ];
     for (reading, refusal, text) in cases {
         let root = private_temp();
         let mut config = fixture(root.path());
         config.placement = EXPECTED;
-        config.context_tokens = 765_952;
+        config.context_tokens = 933_888;
         let state = config.working_directory.parent().unwrap().to_owned();
         let probe = probe_generations(&state, "split");
         config.working_directory = generation(&probe);
@@ -696,12 +700,12 @@ fn gpu_refusals_name_the_process_and_the_memory() {
 }
 
 /// What each GPU of a split of `counts` layer slots holds at `context`
-/// tokens, with pipeline parallelism on.
-fn split_load(counts: &[u32], context: u64) -> SplitLoad {
+/// tokens in pipeline mode `mode`.
+fn split_load(counts: &[u32], context: u64, mode: PipelineMode) -> SplitLoad {
     SplitLoad {
         layout: *q3_layout(),
-        devices: split_loads(counts),
-        host_bytes: crate::capacity::plan::split::PipelineMode::On.host_bytes(context),
+        devices: split_loads_in(counts, mode),
+        host_bytes: mode.host_bytes(context),
     }
 }
 
@@ -723,15 +727,27 @@ impl Harness {
     }
 
     /// A probe of the weights split 20 and 22 layer slots across two GPUs
-    /// at `context` tokens with pipeline parallelism, whose loads report
-    /// `copies` copies of the KQ mask on the host.
-    async fn split(context: u64, copies: u64) -> Self {
-        Self::split_with(context, copies, |_| {}).await
+    /// at `context` tokens with pipeline parallelism on, whose loads report
+    /// `copies` copies of the graph inputs on the host: four, or one where
+    /// llama.cpp turned parallelism off for the load.
+    async fn split_on(context: u64, copies: u64) -> Self {
+        Self::split_in(context, PipelineMode::On, copies, |_| {}).await
     }
 
-    /// [`Harness::split`] with `gpus` changing the two GPUs, both idle
-    /// RTX 4090s, before the first reading.
-    async fn split_with(context: u64, copies: u64, gpus: impl FnOnce(&mut [FakeGpu; 2])) -> Self {
+    /// A probe of the same split in Quip's pipeline mode, with `gpus`
+    /// changing the two GPUs, both idle RTX 4090s, before the first reading.
+    async fn split_with(context: u64, gpus: impl FnOnce(&mut [FakeGpu; 2])) -> Self {
+        Self::split_in(context, PIPELINE_MODE, PIPELINE_MODE.copies(), gpus).await
+    }
+
+    /// A split probe in pipeline mode `mode` whose loads report `copies`
+    /// copies of the graph inputs.
+    async fn split_in(
+        context: u64,
+        mode: PipelineMode,
+        copies: u64,
+        gpus: impl FnOnce(&mut [FakeGpu; 2]),
+    ) -> Self {
         let counts = [20, 22];
         let expected = Expectation {
             weights: EXPECTED,
@@ -744,11 +760,11 @@ impl Harness {
                         model_bytes: Some(bytes),
                     })
                     .collect(),
-                pipeline_context: Some(context),
-                copy_bytes_per_token: Some(FIXTURE_COPY_BYTES_PER_TOKEN),
+                pipeline_context: (mode == PipelineMode::On).then_some(context),
+                copy_bytes_per_token: placement::PIPELINE_COPY_BYTES_PER_TOKEN,
             }),
         };
-        let need = ProbeNeed::new(EXPECTED, Some(&split_load(&counts, context)));
+        let need = ProbeNeed::new(EXPECTED, Some(&split_load(&counts, context, mode)));
         let harness = Self::expecting(
             FULL_RSS_KIB,
             split_memory(&counts, context, copies),
@@ -1049,7 +1065,7 @@ async fn a_spilled_probe_load_is_unloaded_and_fails_with_its_placement() {
 /// request, naming the GPU.
 #[tokio::test]
 async fn a_split_probe_load_is_refused_on_either_gpu() {
-    let mut harness = Harness::split_with(262_144, 4, |gpus| {
+    let mut harness = Harness::split_with(262_144, |gpus| {
         gpus[1].foreign = vec![ComputeApp {
             pid: 794_421,
             name: Some("python3".into()),
@@ -1066,7 +1082,10 @@ async fn a_split_probe_load_is_refused_on_either_gpu() {
             gpu: Some("GPU 1 (GPU-00000001…)".into()),
         })
     );
-    let need = ProbeNeed::new(EXPECTED, Some(&split_load(&[20, 22], 262_144)));
+    let need = ProbeNeed::new(
+        EXPECTED,
+        Some(&split_load(&[20, 22], 262_144, PIPELINE_MODE)),
+    );
     let short = need.gpu_mib[1] - 1;
     harness.fake.with(|state| {
         state.more_gpus[0].foreign.clear();
@@ -1092,12 +1111,13 @@ async fn a_split_probe_load_is_refused_on_either_gpu() {
     assert_eq!(harness.fake.load_requests(), 1);
 }
 
-/// A split load that fit only after llama.cpp turned pipeline parallelism
-/// off did not fit: it is unloaded and fails, so the search steps down and
-/// never measures it. The same load with parallelism is full.
+/// With pipeline parallelism on, a split load that fit only after
+/// llama.cpp turned it off did not fit: it is unloaded and fails, so the
+/// search steps down and never measures it. The same load with parallelism
+/// is full.
 #[tokio::test]
 async fn a_split_probe_load_without_pipeline_parallelism_fails() {
-    let mut kept = Harness::split(262_144, 4).await;
+    let mut kept = Harness::split_on(262_144, 4).await;
     kept.oracle.ready_to_count().await.unwrap();
     let warmup = kept.prompt(4_096).await;
     let load = kept.oracle.load(&warmup).await.unwrap();
@@ -1108,7 +1128,7 @@ async fn a_split_probe_load_without_pipeline_parallelism_fails() {
     );
     assert_eq!(kept.fake.unload_requests(), 0);
 
-    let mut dropped = Harness::split(831_488, 1).await;
+    let mut dropped = Harness::split_on(831_488, 1).await;
     dropped.oracle.ready_to_count().await.unwrap();
     let warmup = dropped.prompt(4_096).await;
     let error = dropped.oracle.load(&warmup).await.unwrap_err();

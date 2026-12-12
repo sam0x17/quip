@@ -1466,8 +1466,8 @@ mod preflight_tests {
                  layers 0–19 and the vision projector",
                 "  GPU 1 (GPU-00000002…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,210 MiB free; \
                  layers 20–39 and the output layer",
-                "Plan: Q3_K_M, predicted ceiling 765,952 tokens across 2 GPUs; Q4_K_M would fit \
-                 622,592 tokens on 2 GPUs but is not available for download in this release",
+                "Plan: Q3_K_M, predicted ceiling 933,888 tokens across 2 GPUs; Q4_K_M would fit \
+                 757,760 tokens on 2 GPUs but is not available for download in this release",
             ]
         );
 
@@ -1498,7 +1498,7 @@ mod preflight_tests {
         assert!(
             plan.notices.contains(
                 &"GPU 1 (GPU-00000002…) cannot hold its share of the model now: Q3_K_M needs \
-                  10,862 MiB of free memory on it for a 32,768-token context. Setup continues, \
+                  10,393 MiB of free memory on it for a 32,768-token context. Setup continues, \
                   and the capacity probe waits until that memory is free."
                     .to_owned()
             ),

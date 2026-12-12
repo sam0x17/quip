@@ -40,13 +40,14 @@
 //! parallelism expected, the `Host` row's compute bytes can also show
 //! whether llama.cpp kept it, since they hold the graph inputs once per
 //! pipeline copy, four with it and one without: below
-//! [`PIPELINE_DETECT_RATIO`] copies the load reads as
-//! [`Verdict::FellBack`]. How many bytes one copy takes is not measured on
-//! a split yet, so [`PIPELINE_COPY_BYTES_PER_TOKEN`] is `None` and the check
-//! abstains. The worker VRAM signal holds each GPU to the last full load's
-//! record for that GPU, and a spill names the GPU. These rules have their
-//! own identity, [`rules_identity_multi`], so a one-GPU receipt keeps its
-//! digest.
+//! [`PIPELINE_DETECT_RATIO`] copies of [`PIPELINE_COPY_BYTES_PER_TOKEN`]
+//! the load reads as [`Verdict::FellBack`]. Quip splits with pipeline
+//! parallelism off
+//! ([`PIPELINE_MODE`](crate::capacity::plan::split::PIPELINE_MODE)), so a
+//! launch expects none and never runs that check. The worker VRAM signal
+//! holds each GPU to the last full load's record for that GPU, and a spill
+//! names the GPU. These rules have their own identity,
+//! [`rules_identity_multi`], so a one-GPU receipt keeps its digest.
 
 #[cfg(test)]
 mod tests;
@@ -94,26 +95,29 @@ const VRAM_TOLERANCE_MINIMUM_MIB: u64 = 128;
 const MULTI_RULES_VERSION: u32 = 1;
 /// A split's `Host` compute bytes below this many pipeline copies of the
 /// graph inputs, [`PIPELINE_COPY_BYTES_PER_TOKEN`] per context token each,
-/// mean llama.cpp dropped pipeline parallelism: midway between the one copy
-/// it keeps without it and the four with it. Provisional until the two-GPU
-/// qualification sets it from the measured `Host` rows.
-pub(super) const PIPELINE_DETECT_RATIO: f64 = 2.5;
+/// mean llama.cpp dropped pipeline parallelism. In the two-GPU
+/// qualification of 2026-12-12 the loads that kept four copies read 4.21 to
+/// 4.66 copies, from 831,488 down to 262,144 tokens, and those with one
+/// read 1.15 to 1.30, both above the copy count by their fixed bytes; 2.75
+/// lies midway between the closest two, 0.73 of the 1,024 bytes per token
+/// the design took one copy to be. One copy's fixed 21,105,984 bytes keep a
+/// load below about 44,500 tokens above the line, so a fallback there would
+/// read as kept, which only runs it without pipeline parallelism; llama.cpp
+/// drops parallelism only when its copies do not fit, hundreds of
+/// thousands of tokens up on GPUs Quip can split across.
+pub(super) const PIPELINE_DETECT_RATIO: f64 = 2.75;
 /// The `Host` compute bytes per context token of one copy of a split's
-/// graph inputs, which the pipeline check counts copies in; `None` until
-/// the two-GPU qualification measures it, and until then no load reads as
-/// [`Verdict::FellBack`].
+/// graph inputs, which the pipeline check counts copies in; with `None` no
+/// load reads as [`Verdict::FellBack`].
 ///
 /// The design took one copy to be the F16 KQ mask, 1,024 bytes per context
-/// token, but the RTX 4090 qualification's one-GPU loads, which keep one
-/// copy, report `Host` compute of 21,105,984 bytes plus 271 bytes per
-/// context token: 71,056,704 bytes at 184,320 tokens, about 385 bytes per
-/// token. Four such copies stay below 2.5 × 1,024 bytes per token, so with
-/// that size every split load that kept pipeline parallelism would read as
-/// fallen back, failing every probe load and showing a false notice. A
-/// missed fallback only runs a context without pipeline parallelism, so the
-/// check abstains until measured two-GPU `Host` rows, with and without
-/// parallelism, give the size and confirm the copies show there.
-pub(super) const PIPELINE_COPY_BYTES_PER_TOKEN: Option<u64> = None;
+/// token, but one copy is 271 bytes: the one-GPU loads of the RTX 4090
+/// qualification and the two-GPU loads without pipeline parallelism of
+/// 2026-12-12 report 21,105,984 bytes plus 271 per context token, and the
+/// two-GPU loads with it 46,675,200 bytes plus 1,084, four copies. The
+/// copies do show in the row, so the check counts them in this size.
+pub(super) const PIPELINE_COPY_BYTES_PER_TOKEN: Option<u64> =
+    Some(crate::capacity::plan::split::HOST_COPY_BYTES_PER_TOKEN);
 
 /// The llama.cpp source revision (`b13085`) these placement rules were
 /// measured on. The MTP exclusion, the tolerances and the file-backed RSS
@@ -137,16 +141,28 @@ pub(super) fn rules_identity() -> String {
 /// [`rules_identity`] for a launch split across several GPUs, which the
 /// capacity profile's preset digest of such a launch includes instead.
 pub(super) fn rules_identity_multi() -> String {
-    multi_rules_identity(PIPELINE_COPY_BYTES_PER_TOKEN)
+    multi_rules_identity(
+        crate::capacity::plan::split::PIPELINE_MODE,
+        PIPELINE_COPY_BYTES_PER_TOKEN,
+    )
 }
 
-/// [`rules_identity_multi`] with the pipeline check counting copies of
-/// `copy_bytes_per_token`, or with no pipeline check.
-fn multi_rules_identity(copy_bytes_per_token: Option<u64>) -> String {
-    let pipeline = copy_bytes_per_token.map_or_else(
-        || "unchecked".to_owned(),
-        |copy| format!("host_compute>={PIPELINE_DETECT_RATIO}x{copy}B/token"),
-    );
+/// [`rules_identity_multi`] for a split with pipeline parallelism `mode`,
+/// whose check counts copies of `copy_bytes_per_token` when it is on. Off,
+/// llama.cpp has no parallelism to drop and nothing is checked, so the
+/// check's constants do not enter the digest.
+fn multi_rules_identity(
+    mode: crate::capacity::plan::split::PipelineMode,
+    copy_bytes_per_token: Option<u64>,
+) -> String {
+    use crate::capacity::plan::split::PipelineMode;
+    let pipeline = match (mode, copy_bytes_per_token) {
+        (PipelineMode::Off, _) => "off".to_owned(),
+        (PipelineMode::On, None) => "unchecked".to_owned(),
+        (PipelineMode::On, Some(copy)) => {
+            format!("host_compute>={PIPELINE_DETECT_RATIO}x{copy}B/token")
+        }
+    };
     format!(
         "quip-placement-multi-v{MULTI_RULES_VERSION} memory_report:sum>={MINIMUM_GPU_PERCENT}%,\
          each>={MINIMUM_GPU_PERCENT}%-of-share,host<={MAXIMUM_HOST_PERCENT}% \
