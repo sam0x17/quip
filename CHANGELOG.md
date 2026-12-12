@@ -739,6 +739,18 @@ journal format or the library APIs.
   backup. A JSONL export of a chat with such a section holds its reference,
   which builds with protocol 11 or earlier cannot read, so they refuse the
   file.
+- The custom prompt may be up to 1 MiB instead of 64 KiB, and a global
+  `SYSTEM.md` or `APPEND_SYSTEM.md` up to 1 MiB as well. A longer prompt is
+  refused with its exact size, such as "The custom prompt is 1,048,577 bytes;
+  the limit is 1,048,576 bytes (1 MiB).", by `quip settings`, `/settings`
+  and the legacy settings import, which then writes nothing. In `/settings`,
+  Enter on a prompt over 64 KiB opens it in the editor `external_editor`,
+  `VISUAL` or `EDITOR` names, or shows it read-only with how to edit it when
+  none is configured. A
+  system prompt section stored as a blob may now be up to 4 MiB. Builds
+  from before refuse a settings file with a prompt over 64 KiB, so shorten
+  it before rolling back.
+  [Saved settings and user services](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
 - A turn, `!` command or goal step whose directory or environment snapshot is
   gone, or whose snapshot cannot be read, is refused before anything is
   committed, never run with the daemon's own environment. The message names

@@ -332,7 +332,23 @@ against the backend: `capacity.auto_probe` takes `prompt`, `idle` or `off`,
 `capacity.allow_partial_offload` can be `true` only on managed llama.cpp, and
 `execution.qwen4_ple_ssd_offload` (`true` or `false`) applies to managed oMLX
 only. Every edit keeps comments and rejects concurrent changes to the
-underlying file. The custom prompt is limited to 64 KiB.
+underlying file.
+
+The custom prompt may be up to 1 MiB (1,048,576 bytes of UTF-8) and cannot
+contain NUL. A longer one is refused by its exact size, and nothing is saved:
+"The custom prompt is 1,048,577 bytes; the limit is 1,048,576 bytes (1 MiB)."
+`settings update --system-prompt-stdin` counts its input up to the 8 MiB
+limit of a settings file and says "more than 8,388,608 bytes" past it.
+`settings set system_prompt`, `settings update --stdin`,
+`settings init --stdin`, `/settings` and the import of the legacy harness's
+settings by `quip setup --import-legacy` refuse a longer prompt the same way;
+the import stops before it writes anything. A daemon holds one shared copy of the saved
+prompt for its turns, and the journal keeps a custom prompt section longer
+than 64 KiB as a blob (see [Project instructions and prompt
+templates](#project-instructions-and-prompt-templates)). Builds from before
+this limit allowed 64 KiB. They refuse a settings file whose prompt is longer
+with "custom prompt exceeds its limit or contains NUL" and leave the file as
+it is, so shorten the prompt before rolling back to one.
 
 A running daemon reads some settings again after it starts. Each one belongs
 to an apply class:
@@ -396,6 +412,16 @@ including the Codex, Claude, User and Project skill sources described under
 Skills. Use the arrow keys to move and Space or Enter to toggle a checkbox.
 Fullscreen mode also accepts clicks. Choose **Save and apply changes** to save
 the draft.
+The **System prompt additions** row shows the prompt's length in characters.
+Enter edits a prompt of up to 64 KiB in the panel. A longer prompt opens in
+the editor that `external_editor` in the settings, `VISUAL` or `EDITOR`
+names, as Ctrl+G picks it but without its `nano` fallback, and the saved file
+replaces the draft's prompt when the editor exits; a file over 1 MiB is
+refused by its size and leaves the draft as it was. Without a configured
+editor, Enter shows the prompt read-only, under "Edit prompts over 64 KiB
+with an external editor (Ctrl+G settings) or quip settings update
+--system-prompt-stdin." The arrow keys, Page Up, Page Down, Home and End
+scroll it, and Esc goes back.
 A draft that changes only the prompt, skills, context policy, default thinking
 level, goal recovery, agents, Lightpanda, appearance, update checks or
 automatic model retry is saved without restarting the daemon; new turns use a
@@ -9840,8 +9866,12 @@ instructions. In the directory where you launch the chat,
 project folder when there is no Quip file, is read like an instruction file and comes before the other
 instruction files. A project `SYSTEM.md` is not used, because it would
 replace Quip's own instructions; the startup header reports it as a
-diagnostic. Each file may be up to 64 KiB. Quip skips a larger, unreadable,
-or non-UTF-8 file with a diagnostic and uses the next candidate.
+diagnostic. Each file may be up to 1 MiB, as long as the custom prompt.
+Quip skips a larger, unreadable, or non-UTF-8 file with a diagnostic and uses
+the next candidate. The project `APPEND_SYSTEM.md` also shares the 128 KiB
+that the instruction files may take together, JSON escaping included, and is
+skipped with "project instructions exceed the combined byte limit" when it
+does not fit.
 
 Instructions therefore take precedence in this order: Quip's built-in
 instructions or the global `SYSTEM.md`, the custom system prompt, the
@@ -9858,14 +9888,16 @@ instruction files after it, the skill index, an active goal, and the sections
 for the tools the permissions allow, the MCP servers' instructions and
 untrusted data. A section
 longer than 64 KiB (`MAX_INLINE_SECTION_BYTES`) is kept in the blob store as
-`text/plain; charset=utf-8`, at most 2 MiB, and the record holds its SHA-256
+`text/plain; charset=utf-8`, at most 4 MiB, and the record holds its SHA-256
 and length (`SectionText::Blob`, `{"blob": {...}}` in JSON) in place of the
 text; shorter sections stay in the record as plain strings, byte for byte as
 before. A turn reads and verifies each such section once, and a section whose
 text is unchanged, compared by length and then by the text read, writes no
-new record and no new blob. A section longer than 2 MiB still blocks the turn
-as one over the journal record limit. A compaction checkpoint keeps the
-reference.
+new record and no new blob. 4 MiB holds the custom prompt's section with
+each part at its limit: a 1 MiB custom prompt, a 1 MiB global
+`APPEND_SYSTEM.md` and 128 KiB of instructions. A section longer than 4 MiB
+still blocks the turn as one over the journal record limit. A compaction
+checkpoint keeps the reference.
 
 Chats with the same prompt share one blob. A section whose blob cannot be
 read matches no text, so a turn whose prompt holds that text stores it
