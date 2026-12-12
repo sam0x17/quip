@@ -37,6 +37,7 @@ fn a_branch_page_counts_its_branch_and_node_records_on_the_reading_thread() {
             cwd: "/synthetic/project".into(),
             name: "counted".into(),
             environment: None,
+            tools: None,
         },
     ) else {
         panic!("expected a session");

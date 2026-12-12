@@ -471,7 +471,10 @@ async fn picker_open(
     let (width, height) = options.size;
     let (_chat, marks) = open_headless(
         options.paths.clone(),
-        quip_tui::LaunchMode::Resume { session: None },
+        quip_tui::LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        },
         width,
         height,
         &mut hooks,

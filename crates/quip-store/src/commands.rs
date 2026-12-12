@@ -17,7 +17,7 @@ pub(super) fn apply_request(
 
 /// The steps of a command that writes records older builds cannot read. An
 /// internal caller has no journal path, so it cannot apply such a command.
-fn request_steps(steps: Option<schema::Steps<'_>>) -> Result<schema::Steps<'_>> {
+pub(super) fn request_steps(steps: Option<schema::Steps<'_>>) -> Result<schema::Steps<'_>> {
     steps.ok_or_else(|| {
         StoreError::Invalid("this command takes a schema step and must be a journal request".into())
     })
@@ -52,7 +52,11 @@ pub(super) fn create_session(
     check_cwd(cwd)?;
     validate_name(name, true)?;
     let root_id = match parent_id {
-        Some(parent) => writable_session(c, parent)?.root_id,
+        Some(parent) => {
+            let root_id = writable_session(c, parent)?.root_id;
+            chat_tools::check_nesting(c, parent)?;
+            root_id
+        }
         None => id,
     };
     let session = Session {
@@ -103,19 +107,29 @@ fn apply_with_waiting(
             cwd,
             name,
             environment,
-        } => create_session(
-            c,
-            SessionCreation {
-                id: *id,
-                branch_id: *branch_id,
-                parent_id: *parent_id,
-                cwd,
-                name,
-                environment: *environment,
-                copied_from: None,
-            },
-            now,
-        ),
+            tools,
+        } => {
+            if let Some(tools) = tools {
+                tools.validate().map_err(StoreError::Invalid)?;
+            }
+            let result = create_session(
+                c,
+                SessionCreation {
+                    id: *id,
+                    branch_id: *branch_id,
+                    parent_id: *parent_id,
+                    cwd,
+                    name,
+                    environment: *environment,
+                    copied_from: None,
+                },
+                now,
+            )?;
+            if let Some(tools) = tools {
+                chat_tools::write_initial(c, steps, *id, tools)?;
+            }
+            Ok(result)
+        }
         Command::RenameSession {
             session_id,
             expected_revision,
@@ -159,6 +173,11 @@ fn apply_with_waiting(
             *expected_revision,
             now,
         ),
+        Command::SetChatTools {
+            session_id,
+            expected_revision,
+            flags,
+        } => chat_tools::set(c, steps, *session_id, *expected_revision, flags, now),
         Command::AppendNode {
             session_id,
             branch_id,
@@ -386,7 +405,9 @@ fn apply_with_waiting(
             cwd,
             environment,
         } => {
-            let source = writable_session(c, *source_session_id)?;
+            // A deleted chat can be copied, as it can be exported. The copy
+            // is a new chat; the deleted one stays as it is.
+            let source = session(c, *source_session_id)?;
             revision(source.metadata_revision, *expected_revision)?;
             let active = own_branch(c, *source_session_id, source.active_branch)?;
             revision(active.context_revision, *expected_context_revision)?;
@@ -413,11 +434,6 @@ fn apply_with_waiting(
             message,
             supersede,
         } => {
-            if supersede.is_some() {
-                return Err(StoreError::Invalid(
-                    "starting a turn in place of a paused one is not supported yet; use /run-resume".into(),
-                ));
-            }
             if message.role != Role::User
                 || message.tool_call_id.is_some()
                 || message.content.iter().any(|block| {
@@ -437,13 +453,24 @@ fn apply_with_waiting(
                     "a turn must begin with a user message".into(),
                 ));
             }
+            let expected_revision = match supersede {
+                Some(lease) => supersede::end_replaced_run(
+                    c,
+                    *session_id,
+                    *branch_id,
+                    *expected_revision,
+                    *lease,
+                    now,
+                )?,
+                None => *expected_revision,
+            };
             let run = begin_run(c, *id, *session_id, *branch_id, now, true)?;
             apply(
                 c,
                 &Command::AppendNode {
                     session_id: *session_id,
                     branch_id: *branch_id,
-                    expected_revision: *expected_revision,
+                    expected_revision,
                     id: *user_node_id,
                     payload: NodePayload::Message(message.clone()),
                     lease: Some(run.lease()),

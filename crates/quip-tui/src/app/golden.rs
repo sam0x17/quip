@@ -24,6 +24,7 @@ mod compact;
 mod focus;
 mod models;
 mod startup;
+mod unmeasured;
 
 use super::App;
 use crate::{palette::TestPalette, transcript::TranscriptTheme};

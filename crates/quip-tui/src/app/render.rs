@@ -48,6 +48,10 @@ pub(super) struct TranscriptView {
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
     /// The document rows that hold the transcript.
     pub transcript: std::ops::Range<usize>,
+    /// The document rows of the loaded-resources listing below the startup
+    /// header, collapsed or expanded, its blank rows included. A click on
+    /// one of them that holds text expands or collapses it, as Ctrl+O does.
+    pub listing: std::ops::Range<usize>,
     /// The document rows on screen.
     pub shown: std::ops::Range<usize>,
     /// The fullscreen frame's width, which the transcript was drawn at.
@@ -326,10 +330,7 @@ impl App {
         }
         let open_chat = self.session.as_ref().map(|session| super::probe::OpenChat {
             name: &session.name,
-            used: self
-                .usage
-                .as_ref()
-                .map_or(0, |usage| prompt_tokens(usage) + usage.output),
+            used: self.context_used(),
             ceiling: self
                 .models
                 .state()
@@ -537,8 +538,10 @@ impl App {
             self.logo_frame,
             self.preferences.quiet_startup,
         );
+        let listing = lines.len();
         lines.extend_from_slice(self.loaded_resources(width));
         let offset = lines.len();
+        self.view.listing = listing..offset;
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
         self.transcript.set_live(self.is_working() && !self.older);
@@ -670,6 +673,14 @@ impl App {
         self.live_drawn = drawn;
         self.draw_focus(&mut lines, offset);
         (lines, prompts)
+    }
+
+    /// The context the chat's last saved request used, its prompt and
+    /// reply, or 0 before any.
+    pub(super) fn context_used(&self) -> u64 {
+        self.usage
+            .as_ref()
+            .map_or(0, |usage| prompt_tokens(usage) + usage.output)
     }
 
     /// Whether the logo is on screen when the first row shown is

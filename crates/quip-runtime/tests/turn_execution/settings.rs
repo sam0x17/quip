@@ -905,8 +905,10 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
         models: ModelChoice {
             model: Some(model.into()),
             thinking: None,
+            scope: None,
         },
         name: None,
+        tools: None,
         approve: None,
     };
     let shown = |state: &ChatModelState| {
@@ -922,6 +924,8 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
         session.id,
         &launch("primary"),
         true,
+        chat_setup::ChatOrigin::Existing,
+        &mut Vec::new(),
     ))
     .await
     .unwrap();
@@ -938,6 +942,8 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
         session.id,
         &launch("alternate"),
         true,
+        chat_setup::ChatOrigin::Existing,
+        &mut Vec::new(),
     ))
     .await
     .unwrap();

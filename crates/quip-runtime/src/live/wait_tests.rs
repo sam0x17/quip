@@ -116,6 +116,7 @@ impl Fixture {
             cwd: "/synthetic/project".into(),
             name: "waited on".into(),
             environment: None,
+            tools: None,
         }))
         .await;
         id

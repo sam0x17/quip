@@ -72,6 +72,7 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("agents", "next_use"),
         ("agents.permissions", "immediate"),
         ("lightpanda", "immediate"),
+        ("tools", "immediate"),
         ("default_project_trust", "immediate"),
         ("pirate_face_fallback", "next_use"),
         ("appearance", "client"),
@@ -397,6 +398,24 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
         browser["changes"],
         serde_json::json!([{"path": "lightpanda", "class": "immediate"}])
     );
+    // A tool exclusion reaches every chat at its next check.
+    let excluded = receipt(&cli(
+        root.path(),
+        &["set", "tools.exclude", r#"["bash"]"#],
+        None,
+    ));
+    assert_eq!(excluded["activation"], "immediate");
+    assert_eq!(
+        excluded["changes"],
+        serde_json::json!([{"path": "tools.exclude", "class": "immediate"}])
+    );
+    assert_eq!(store.load().unwrap().settings.tools.exclude, ["bash"]);
+    success(&cli(
+        root.path(),
+        &["set", "tools.exclude", "--unset"],
+        None,
+    ));
+    assert!(store.load().unwrap().settings.tools.is_default());
     // The command the Pirate Face notice gives turns the fallback off for
     // the next model download, and setting it on again removes the key.
     let fallback = receipt(&cli(

@@ -54,8 +54,39 @@ journal format or the library APIs.
   `read-only` agent permission preset. They write only `[agents.permissions]`,
   so they work while a whole save refuses the file.
 - The `immediate` apply class, for `[agents.permissions]`, `lightpanda`,
-  `default_project_trust` and `[security]`, in save receipts and
+  `[tools]`, `default_project_trust` and `[security]`, in save receipts and
   `quip settings show --json`.
+- A `[tools]` table in `settings.toml` sets the built-in tools each root chat
+  starts from (`tools.default`) and the tools no chat or sub-agent may use
+  (`tools.exclude`, which takes `*` patterns). Running chats follow a change
+  at their next tool call or model request, without a restart. A file Quip
+  cannot read whole never widens the table, and a table Quip cannot read
+  holds turns until it is fixed. A settings import turns a `defaultTools`
+  list that leaves out a built-in tool into `tools.default`. Earlier builds
+  refuse a file with a `[tools]` table, even an empty one, so remove it
+  before rolling back; unsetting its last key removes an empty table unless a
+  comment sits on its header.
+  [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
+- The chat flags `--tools` (`-t`), `--exclude-tools` (`-xt`), `--no-tools`
+  (`-nt`), `--no-builtin-tools` (`-nbt`) and `--no-mcp` choose the tools a
+  chat may use. A new chat keeps the selection; a later `--session`,
+  `--continue` or `resume` with tool flags replaces it, and without them the
+  chat keeps it. Print mode warns on stderr when it replaces a different
+  saved selection or keeps one, and the terminal shows the same warnings
+  after the chat, also when no chat flag is given, each once per chat. The
+  terminal applies the chat flags, all but `--name`, to each root chat that
+  `/new`, `/fork`, `/clone`, `/resume`, the picker or `/import` opens after
+  the launch chat, and shows no chat until its tool selection is set. A
+  `--tools` list that mixes names with `+name` or `-name` entries exits 1
+  before any chat opens.
+  [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
+- `quip session tools CHAT_ID` prints a chat's saved tool selection as JSON,
+  with the selections of the ancestors that cap it. `--tools`,
+  `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`
+  replace the whole selection, and `--reset` clears it. The chat and its
+  sub-agents follow a change at their next tool call or model request,
+  without a restart.
+  [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 - A refused tool call tells the model what was refused, why, and how the user
   can allow it. A call refused before it starts settles without starting.
 - A goal whose work needs a permission that the settings turned off blocks on
@@ -376,7 +407,7 @@ journal format or the library APIs.
   `Waiting for the engine…`, and with managed llama.cpp `Waiting for the
   GPU…` or `Loading the model…`. The footer says when an update is
   installing or queued. The daemon names the wait in the turn's preview as
-  the optional `wait` field, so the protocol stays at version 9.
+  the optional `wait` field, so the wait needs no protocol bump.
 - Print mode writes those waits, the daemon's updates and restarts, and
   model retries as single `quip:` lines on stderr when stderr is a terminal,
   or with the new `--verbose` flag. `--json` writes the daemon's states as
@@ -407,6 +438,28 @@ journal format or the library APIs.
   collapsed even with `expand_tool_output` on. With `quiet_startup` the count
   of what loaded stays hidden and the diagnostic rows still show. The status
   line's note of further extension problems names the key that shows them.
+- In fullscreen, a click on any row of the collapsed startup listing expands
+  it as Ctrl+O does, and a click on the expanded listing collapses it again. A
+  drag across the rows still selects their text. The last collapsed row there
+  ends with `· ctrl+o or click for details`, and the collapsed rows stop a
+  column short of the edge, which the scrollbar takes; regular mode, which
+  leaves the mouse to the terminal, keeps `· ctrl+o for details`. `/hotkeys`
+  in fullscreen and the `quip-tui` README name the click.
+- `[Skill warnings]` says plainly why a skill did not load. A link in a skill
+  root whose target is gone shows `broken link: <target> does not exist;
+  remove the link or restore its target`, in place of `skill filesystem
+  operation failed (entity not found)`, and other filesystem errors say what
+  could not be done, such as `could not list this folder: permission denied`.
+  Frontmatter that is not valid YAML names the line of `SKILL.md` and the
+  reason, with the usual fix, such as `invalid YAML frontmatter at line 3: a
+  value contains ': '; quote the value`, in place of `invalid skill YAML
+  frontmatter`, and never shows the text on that line. A `[` or `{` that never
+  closes is reported on the line that opens it. Such a skill still does not
+  load.
+- `quip-tools`: frontmatter the YAML parser refuses is
+  `SkillError::Frontmatter { line, reason }`, where it was
+  `SkillError::Invalid`, and `SkillError::Io` reads `could not read the skill
+  files: <reason>`.
 - A skill or prompt template found again under a later root is no longer
   reported as a name collision when it is a copy of the one that loaded, such
   as a skill kept in both `~/.codex/skills` and `~/.claude/skills`: a template
@@ -451,11 +504,13 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 10, for turns that wait while `settings.toml`
+- The local protocol is now 11, for turns that wait while `settings.toml`
   cannot be read, for environment bindings, for the per-chat MCP view,
   `/reload`, project trust, skill commands and the resource listing, for the
-  Claude and Codex effort choice and `/login`'s Recheck, and for the Claude
-  and Codex transports' one-time notices in turn previews. Run
+  Claude and Codex effort choice and `/login`'s Recheck, for the Claude and
+  Codex transports' one-time notices in turn previews, for each chat's saved
+  tool selection, for the pause of an agent whose chat cannot run and for a
+  turn that replaces a paused one. Run
   `quip restart` after updating; until then the client reports a version
   mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
@@ -466,6 +521,32 @@ journal format or the library APIs.
   committed, never run with the daemon's own environment. The message names
   the fix, and a typed detail lets clients act on it. A goal refused this way
   waits, and runs again once a refresh or directory override fixes its chat.
+- Enter in a chat whose turn you paused, or a restart or an internal error
+  interrupted, starts a new turn in its place instead of asking for
+  `/run-resume`. The old turn ends cancelled with the reason `interrupted by
+  the user; superseded by a new turn` and keeps what it wrote; tool calls it
+  never ran get a `Not run` result, and queued input goes to the new turn.
+  Goal turns, blocked ones such as a turn whose model request failed, and
+  turns with a tool call still settling or of unknown outcome keep
+  `/run-resume`; in a sub-agent's chat, Enter still sends guidance mail.
+  [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
+- Escape or `/pause` during a turn brings the messages queued for it back to
+  the editor above your draft, steering first, then follow-ups, so Enter sends
+  them as the new turn. Before, they stayed queued and ran when the turn was
+  resumed. Goal and sub-agent turns, and turns on another branch, still keep
+  their queue, and a queue too large for the editor stays queued.
+  [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
+- In fullscreen, Ctrl+Shift+F no longer opens transcript search over a
+  question, the project trust question, the `/login` selector, the `/probe`
+  window, the `/mcp` manager, the `/reload` box, the rename or delete dialog,
+  a settings, model or permissions panel, or the tree, so Escape closes what
+  is on screen instead of a search opened over it.
+- A sub-agent whose directory or environment snapshot cannot be used pauses
+  instead of failing, and its parent gets one message with the fix. It
+  resumes on its own after a refresh or directory override, or within 30
+  seconds of its directory coming back. Before, an agent that had not started
+  failed, and one that had waited without a word.
+  [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
 - `/env` is a built-in command, so a prompt template or extension command
   named `env` no longer runs from the terminal client.
 - A `settings.toml` that is removed while the daemon runs now means the
@@ -486,6 +567,11 @@ journal format or the library APIs.
   default, and Ctrl+T shows or hides it. The `full` transcript preset in
   `/settings` and the `[appearance.collapse]` switches bring back the tool
   boxes.
+- A chat may sit at most 17 levels deep, root included, as deep as the
+  deepest agent tree. `quip session new --parent` on a chat 17 levels deep
+  exits 1 with `quip: InvalidRequest: invalid operation: chats nest at most 17
+  levels deep, counting the root chat`; before, chats could nest without
+  limit.
 - Without `--tui-mode`, a terminal chat starts in `[ui] tui_mode`, fullscreen
   unless the settings say `regular`. The flag never changes the setting.
 - Earlier builds refuse a settings file whose `[thinking].default` is
@@ -517,7 +603,14 @@ journal format or the library APIs.
   then uses the largest context that held. Under the default
   `[capacity] auto_probe = "prompt"`, doctor, `quip status`, the update notice
   and a terminal banner offer the probe; nothing runs without you. A
-  `context_tokens` pin keeps its value.
+  `context_tokens` pin keeps its value. The banner reads `Capacity not
+  measured: conservative 262,144-token context. /probe measures it (about 8
+  min).`, one row at 120 columns and two at 80, so the startup header and
+  logo stay on an 80x24 screen. A terminal chat that finds its daemon
+  restarted at a conservative ceiling, as after an automatic update, says
+  once, in one row at 120 columns and two at 80, that a longer chat compacts
+  at its next turn; at startup it says so only for a chat already past its
+  compaction point.
 - Model requests differ from 0.1.0 by default, since
   `untrusted_content = "mark"` is the default: the system prompt gains the
   `untrusted_data` section, data arrives inside delimiters, chat-template
@@ -548,9 +641,13 @@ journal format or the library APIs.
   chat makes meanwhile say nothing, and requests the user makes say to try
   again when the daemon is back. Print mode waits too, also when it starts
   during the update, and follows an accepted turn on the new daemon. A
-  terminal whose daemon came back newer says to reopen the chat with `quip
-  resume <id>` instead of a version mismatch, and errors that remain name
-  the daemon socket and what failed.
+  launch with `--model` or `--models`, which lists the daemon's models
+  first, waits the same way, and so does the chat that `--session` or
+  `--fork` opens, whose import or copy goes again to the next daemon when
+  the old one refused it while draining. Ctrl-C ends a terminal launch's
+  wait with exit 130. A terminal whose daemon came back newer says to
+  reopen the chat with `quip resume <id>` instead of a version mismatch, and
+  errors that remain name the daemon socket and what failed.
 - A turn whose model does not fit in the memory free now, as oMLX answers
   with 507 while a build holds memory, waits and retries with `Waiting for
   memory: the model needs 60.68GB, and 35.73GB is available` instead of

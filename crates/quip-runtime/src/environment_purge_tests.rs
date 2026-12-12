@@ -425,6 +425,7 @@ fn an_offline_purge_holds_the_state_lock_and_leaves_the_journal_as_it_was() {
                 cwd: "/".into(),
                 name: String::new(),
                 environment: Some(named),
+                tools: None,
             }),
             1,
         )
@@ -502,6 +503,7 @@ fn an_offline_purge_without_the_journal_deletes_nothing() {
                 cwd: "/".into(),
                 name: String::new(),
                 environment: Some(named),
+                tools: None,
             }),
             1,
         )
@@ -849,6 +851,7 @@ fn an_offline_listing_reads_the_journal_without_the_lock_and_changes_nothing() {
                     cwd: "/".into(),
                     name: String::new(),
                     environment: Some(environment),
+                    tools: None,
                 }),
                 1,
             )

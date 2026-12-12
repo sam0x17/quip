@@ -9,8 +9,8 @@ use crate::{
 };
 use quip_models::catalog::{MODEL_CATALOG, catalog_entry};
 use quip_types::{
-    DoubleEscapeAction, MAX_CONTEXT_OVERRIDE_TOKENS, QuietStartup, ThinkingLevel, TreeFilterMode,
-    TuiMode, UiPreferences,
+    BUILTIN_TOOL_NAMES, DoubleEscapeAction, MAX_CONTEXT_OVERRIDE_TOKENS, QuietStartup,
+    ThinkingLevel, ToolSettings, TreeFilterMode, TuiMode, UiPreferences,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -300,6 +300,10 @@ struct AgentPreferences {
     tui_mode: Option<TuiMode>,
     auto_resize: Option<bool>,
     block_images: Option<bool>,
+    /// `tools.default` for a `defaultTools` list that leaves out a built-in
+    /// tool. A list that keeps them all maps to no value, so built-in tools
+    /// a later Quip adds stay on.
+    tools_default: Option<Vec<String>>,
 }
 
 /// An agent value of the wrong JSON type, such as a string for
@@ -314,6 +318,9 @@ enum Mapping {
     Mapped,
     /// Quip keeps its own setting, for this reason. Nothing is clamped.
     Unmapped(&'static str),
+    /// Quip applies it, except the entries named here, which the review
+    /// reports unmapped.
+    MappedExcept(Vec<String>),
 }
 
 /// A number outside the range Quip accepts, or a name Quip does not know.
@@ -402,7 +409,12 @@ const AGENT_SETTINGS: &[(&str, AgentReader)] = &[
     ("images.blockImages", |_, value, agent| {
         flag(value, &mut agent.block_images)
     }),
+    ("defaultTools", default_tools),
 ];
+
+/// The keys whose `null` the agent reads as a value rather than as unset:
+/// `defaultTools`, which it reads as an empty list.
+const NULL_READ: &[&str] = &["defaultTools"];
 
 impl AgentPreferences {
     /// Read the agent settings through [`AGENT_SETTINGS`]. Each key Quip applies is
@@ -421,12 +433,19 @@ impl AgentPreferences {
             match mapping {
                 Some(Ok(Mapping::Mapped)) => mapped.push(name),
                 Some(Ok(Mapping::Unmapped(reason))) => unmapped.push(format!("{name} ({reason})")),
+                Some(Ok(Mapping::MappedExcept(entries))) => {
+                    unmapped.extend(entries.iter().map(|entry| report_name(&name, entry)));
+                    mapped.push(name);
+                }
                 Some(Err(WrongType)) => return Err(SettingsImportError::WrongJsonType(name)),
                 None => unmapped.push(name),
             }
             Ok(())
         };
-        for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
+        for (key, value) in fields
+            .iter()
+            .filter(|(key, value)| !value.is_null() || NULL_READ.contains(&key.as_str()))
+        {
             if let Some(read) = agent_reader(None, key) {
                 report(format!("agent.{key}"), Some(read(key, value, &mut agent)))?;
                 continue;
@@ -503,6 +522,9 @@ impl AgentPreferences {
         overlay(&mut ui.tui_mode, self.tui_mode);
         overlay(&mut settings.images.auto_resize, self.auto_resize);
         overlay(&mut settings.images.block_images, self.block_images);
+        if let Some(default) = &self.tools_default {
+            settings.tools.default = Some(default.clone());
+        }
     }
 }
 
@@ -549,6 +571,81 @@ fn parse_qwen(
         }
     }
     Ok(values)
+}
+
+/// Reads `defaultTools` as the agent's `getDefaultTools` reads it: a value
+/// that is not a list, `null` included, is an empty list, and entries that
+/// are not text are skipped. Names in it other than built-in tools are
+/// reported unmapped: Quip enables those tools whatever `tools.default`
+/// says.
+fn default_tools(
+    _: &str,
+    value: &Value,
+    agent: &mut AgentPreferences,
+) -> Result<Mapping, WrongType> {
+    let entries: Vec<String> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect();
+    let others = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .strip_prefix('+')
+                .or_else(|| entry.strip_prefix('-'))
+                .unwrap_or(entry)
+        })
+        .filter(|name| !name.is_empty() && !BUILTIN_TOOL_NAMES.contains(name))
+        .map(str::to_owned)
+        .collect();
+    agent.tools_default = built_in_default(entries);
+    Ok(Mapping::MappedExcept(others))
+}
+
+/// The `tools.default` that keeps the built-in tools a `defaultTools`
+/// list enables, or `None` when it enables all of them. A list of only
+/// `+name` and `-name` entries keeps those that name a built-in tool, as
+/// they are, so built-in tools a later Quip adds stay on; any other list
+/// becomes the built-in tools it resolves to. Other names in it are agent,
+/// MCP or extension tools, which Quip enables whatever `tools.default` says.
+fn built_in_default(entries: Vec<String>) -> Option<Vec<String>> {
+    let settings = ToolSettings {
+        default: Some(entries),
+        exclude: Vec::new(),
+    };
+    let mut built_in: Vec<String> = Vec::new();
+    for name in settings.default_tools() {
+        if BUILTIN_TOOL_NAMES.contains(&name.as_str()) && !built_in.contains(&name) {
+            built_in.push(name);
+        }
+    }
+    if built_in.len() == BUILTIN_TOOL_NAMES.len() {
+        return None;
+    }
+    let entries = settings.default.unwrap_or_default();
+    if !entries.is_empty()
+        && entries
+            .iter()
+            .all(|entry| entry.starts_with('+') || entry.starts_with('-'))
+    {
+        // Modifiers of other names add or remove no built-in tool, so the
+        // rest resolve to the same built-in tools.
+        let modifiers = ToolSettings {
+            default: Some(
+                entries
+                    .into_iter()
+                    .filter(|entry| BUILTIN_TOOL_NAMES.contains(&&entry[1..]))
+                    .collect(),
+            ),
+            exclude: Vec::new(),
+        };
+        if modifiers.validate().is_ok() {
+            return modifiers.default;
+        }
+    }
+    Some(built_in)
 }
 
 fn report_name(section: &str, name: &str) -> String {

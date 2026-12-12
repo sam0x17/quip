@@ -188,6 +188,7 @@ fn action_names_come_from_the_frame_tag() {
         cwd: "/project".into(),
         name: "named".into(),
         environment: None,
+        tools: None,
     });
     let actions = vec![
         ClientAction::GetSessionResources { session_id },
@@ -395,6 +396,7 @@ async fn a_client_round_trip_records_sizes_and_times_without_content() {
             cwd: format!("/home/someone/{MARKER}"),
             name: MARKER.into(),
             environment: None,
+            tools: None,
         }))),
     };
     let response = client.exchange_traced(request, Some(trace)).await.unwrap();
@@ -439,6 +441,7 @@ async fn daemon_requests_count_the_record_bytes_of_the_jobs_they_wait_for() {
                 cwd: format!("/home/someone/{MARKER}"),
                 name: MARKER.into(),
                 environment: None,
+                tools: None,
             }),
             1,
         )
@@ -721,6 +724,7 @@ async fn served_attach_helper() {
         cwd: format!("/home/someone/{MARKER}"),
         name: MARKER.into(),
         environment: None,
+        tools: None,
     }];
     // Each append raises the branch's context revision by one.
     commands.extend((0..40).map(|index| Command::AppendNode {

@@ -303,6 +303,7 @@ fn create_chat(store: &mut quip_store::Store, cwd: &Path) -> quip_types::Session
                 cwd: cwd.to_str().unwrap().into(),
                 name: "Agent".into(),
                 environment: None,
+                tools: None,
             }),
             1,
         )
@@ -841,6 +842,7 @@ fn chats_working_under_the_previous_state_directory_are_not_stranded() {
                     cwd: cwd.to_str().unwrap().into(),
                     name: "Agent".into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )

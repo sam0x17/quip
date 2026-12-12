@@ -656,12 +656,7 @@ async fn the_approve_flags_apply_once_to_each_chat_the_client_opens() {
             });
             let (mut worker, mut rx) = trust_worker(paths);
             worker.trust = State::new(Some(approve));
-            worker.launch_setup = Some(PreparedSetup {
-                approve: Some(approve),
-                ..PreparedSetup::default()
-            });
             worker.attach(a).await.unwrap();
-            assert!(worker.launch_setup.is_none());
             worker.attach(b).await.unwrap();
             worker.attach(a).await.unwrap();
             worker.handle(choice(a, other, "sha256:one")).await.unwrap();
@@ -692,6 +687,195 @@ async fn the_approve_flags_apply_once_to_each_chat_the_client_opens() {
         .await
         .expect("the chats must open within the timeout");
     }
+}
+
+/// A client started with `--approve`, and with `--model` when `models`,
+/// whose launch opens the chat `id` with `initial_prompt`.
+fn model_and_approve(
+    paths: RuntimePaths,
+    id: SessionId,
+    initial_prompt: Option<UserPrompt>,
+    models: bool,
+) -> (
+    mpsc::Sender<Action>,
+    mpsc::Receiver<Update>,
+    tokio::task::JoinHandle<()>,
+) {
+    let setup = if models {
+        launch_model_setup()
+    } else {
+        PreparedSetup::default()
+    };
+    let (actions, receiver) = mpsc::channel(8);
+    let (updates, rx) = mpsc::channel(256);
+    let client = tokio::spawn(work(
+        paths,
+        Launch {
+            mode: LaunchMode::Resume {
+                session: Some(id),
+                initial_prompt,
+            },
+            setup: PreparedSetup {
+                approve: Some(true),
+                ..setup
+            },
+            warnings: Vec::new(),
+        },
+        receiver,
+        updates,
+    ));
+    (actions, rx, client)
+}
+
+/// The launch takes `--approve` out of the chat flags, so it reaches the
+/// chat through the trust state alone: the chat flags apply first, then
+/// exactly one trust choice, then the attach's own trust read.
+#[tokio::test]
+async fn the_approve_flag_with_a_model_flag_saves_one_choice_after_the_chat_flags() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            bind(&mut stream, &session).await;
+            // The chat flags: the tool selection, then the model.
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
+            let read = read_request(&mut stream).await;
+            assert!(
+                matches!(read.action, ClientAction::GetChatModels { .. }),
+                "expected the chat models read, got {:?}",
+                read.action
+            );
+            reply(
+                &mut stream,
+                &read,
+                ServerResult::ChatModels(launch_chat_models(id, 3)),
+            )
+            .await;
+            let write = read_request(&mut stream).await;
+            assert!(
+                matches!(write.action, ClientAction::SetChatModels(_)),
+                "expected the model change, got {:?}",
+                write.action
+            );
+            reply(
+                &mut stream,
+                &write,
+                ServerResult::ChatModels(launch_chat_models(id, 4)),
+            )
+            .await;
+            // Then the trust flag: its read and its one choice.
+            let read = expect_read(&mut stream, id).await;
+            reply(&mut stream, &read, trust(waiting(id, "sha256:one"))).await;
+            let save = expect_save(
+                &mut stream,
+                id,
+                ProjectTrustChoice::TrustSession,
+                "sha256:one",
+            )
+            .await;
+            reply(&mut stream, &save, trust(granted(id, true))).await;
+            // Then the attach's own read, and the chat is shown: a second
+            // choice or read here fails the attach's next request.
+            let read = expect_read(&mut stream, id).await;
+            reply(&mut stream, &read, trust(granted(id, true))).await;
+            answer_shown(&mut stream, id, &branch).await;
+        });
+        let (actions, mut rx, client) = model_and_approve(paths, id, None, true);
+        loop {
+            match rx.recv().await.expect("the client stopped") {
+                Update::Attached { session, .. } => {
+                    assert_eq!(session.id, id);
+                    break;
+                }
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+        server.await.unwrap();
+        drop(actions);
+        client.await.unwrap();
+    })
+    .await
+    .expect("the chat must open within the timeout");
+}
+
+/// A refused `--approve` still shows the chat, and the command line's prompt
+/// goes back to the editor with the refusal instead of starting a turn.
+#[tokio::test]
+async fn a_refused_approve_flag_returns_the_launch_prompt_to_the_editor() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            bind(&mut stream, &session).await;
+            answer_saved_tools(&mut stream, id, ToolFlags::default()).await;
+            let read = expect_read(&mut stream, id).await;
+            reply(&mut stream, &read, trust(waiting(id, "sha256:one"))).await;
+            let save = expect_save(
+                &mut stream,
+                id,
+                ProjectTrustChoice::TrustSession,
+                "sha256:one",
+            )
+            .await;
+            reply_result(
+                &mut stream,
+                &save,
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "fixture refusal",
+                )),
+            )
+            .await;
+            let read = expect_read(&mut stream, id).await;
+            reply(&mut stream, &read, quiet_trust(id)).await;
+            answer_shown(&mut stream, id, &branch).await;
+            // Nothing starts a turn while the client runs; the other
+            // requests are refused until it closes the connection.
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                assert!(
+                    !matches!(request.action, ClientAction::StartTurn(_)),
+                    "the launch prompt started a turn"
+                );
+                reply_result(
+                    &mut stream,
+                    &request,
+                    Err(ProtocolError::new(ErrorCode::NotFound, "not served")),
+                )
+                .await;
+            }
+        });
+        let prompt = UserPrompt::from("run the tests");
+        let (actions, mut rx, client) = model_and_approve(paths, id, Some(prompt.clone()), false);
+        let mut attached = false;
+        let (message, draft) = loop {
+            match rx.recv().await.expect("the client stopped") {
+                Update::Attached { .. } => attached = true,
+                Update::Error { message, draft } => break (message, draft),
+                _ => {}
+            }
+        };
+        assert!(attached, "the chat is shown before the refusal");
+        assert!(message.contains("fixture refusal"), "{message}");
+        assert_eq!(draft, Some(prompt.text));
+        drop(actions);
+        while rx.recv().await.is_some() {}
+        client.await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .expect("a refused trust flag must keep its prompt");
 }
 
 #[tokio::test]

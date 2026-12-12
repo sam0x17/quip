@@ -144,6 +144,7 @@ impl Fixture {
                 cwd: self.cwd.to_str().unwrap().into(),
                 name: name.into(),
                 environment: Some(environment),
+                tools: None,
             }))),
         )
         .await;

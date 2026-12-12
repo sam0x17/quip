@@ -122,7 +122,11 @@ struct Question {
 pub(super) struct Held {
     pub(super) session: Session,
     pub(super) ephemeral: bool,
-    /// Why the launch flags did not apply, shown once the chat is.
+    /// Why the chat flags after the tool selection did not apply, shown
+    /// once the chat is.
+    pub(super) flags_error: Option<(super::chat_flags::Application, TuiError)>,
+    /// Why `--approve` or `--no-approve` did not apply, shown once the chat
+    /// is.
     pub(super) setup_error: Option<TuiError>,
 }
 

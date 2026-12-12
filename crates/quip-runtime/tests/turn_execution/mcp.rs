@@ -905,6 +905,7 @@ async fn child_and_restricted_chats_list_unavailable_servers_until_permissions_w
             cwd: fixture.cwd.to_str().unwrap().into(),
             name: "child".into(),
             environment: root.environment,
+            tools: None,
         }))),
     )
     .await;

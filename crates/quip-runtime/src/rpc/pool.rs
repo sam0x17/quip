@@ -560,6 +560,7 @@ mod tests {
                 cwd: "/".into(),
                 name: String::new(),
                 environment: None,
+                tools: None,
             })),
             environment: InlineEnvironment(String::new()),
         }

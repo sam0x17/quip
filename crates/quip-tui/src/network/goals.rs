@@ -11,16 +11,18 @@ const LIST_LIMIT: u32 = 12;
 const NO_ACTIVE: &str = "No active goal. Use /goal list or /goal <objective>.";
 
 impl Worker {
+    /// Reads the attached chat's goal card and reports it when it changed,
+    /// and once after each attach even when the chat has no goal, so the
+    /// client can tell a chat without a goal from one whose card it has not
+    /// read yet. A daemon that serves no cards counts as one without goals.
     pub(super) async fn refresh_goal_card(&mut self, session_id: SessionId) {
         self.goal_refresh = Some(Instant::now() + GOAL_REFRESH_INTERVAL);
-        match self.ask(ClientAction::GetGoalCard { session_id }).await {
-            Ok(ServerResult::GoalCard(goal)) => {
-                if self.goal_card != goal {
-                    self.goal_card = goal.clone();
-                    self.emit(Update::GoalCard { session_id, goal }).await;
-                }
+        let goal = match self.ask(ClientAction::GetGoalCard { session_id }).await {
+            Ok(ServerResult::GoalCard(goal)) => goal,
+            Ok(_) => {
+                self.goal_refresh = None;
+                return;
             }
-            Ok(_) => self.goal_refresh = None,
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if matches!(
                     error.code,
@@ -28,8 +30,13 @@ impl Worker {
                 ) =>
             {
                 self.goal_refresh = None;
+                None
             }
-            Err(_) => {}
+            Err(_) => return,
+        };
+        if self.goal_card.as_ref() != Some(&goal) {
+            self.goal_card = Some(goal.clone());
+            self.emit(Update::GoalCard { session_id, goal }).await;
         }
     }
 
