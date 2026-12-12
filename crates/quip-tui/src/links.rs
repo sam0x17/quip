@@ -426,13 +426,13 @@ fn domain_end(bytes: &[u8], from: usize) -> Option<usize> {
         end = next;
     }
     let ends_well = |position: usize| !matches!(bytes.get(position), Some(b'-' | b'_'));
-    for count in (1..=labels.len()).rev() {
-        let full = labels[..count - 1]
-            .iter()
-            .all(|label| label.end > label.start && bytes[label.end - 1].is_ascii_alphanumeric());
-        if !full {
-            continue;
-        }
+    // The labels before the first that is empty or ends otherwise are the only ones that can
+    // come before the last, so each label is looked at once or twice.
+    let first_bad = labels
+        .iter()
+        .position(|label| label.end == label.start || !bytes[label.end - 1].is_ascii_alphanumeric())
+        .unwrap_or(labels.len());
+    for count in (1..=labels.len().min(first_bad + 1)).rev() {
         let last = &labels[count - 1];
         let found = (last.start + 1..=last.end)
             .rev()

@@ -361,6 +361,26 @@ fn long_runs_are_scanned_once() {
 }
 
 #[test]
+fn a_domain_with_many_labels_is_scanned_once() {
+    // Each count of labels the address could end after needs the labels before it to end in a
+    // letter or digit. Those are found once, so tens of thousands of labels take no noticeable
+    // time.
+    let labels = 60_000;
+    let address = format!("a@b{}", ".c".repeat(labels));
+    let text = format!("{address}{}", ".-".repeat(labels));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        found(&text),
+        [(address.as_str(), format!("mailto:{address}"))]
+    );
+    let text = format!("a@b{}", ".c-".repeat(labels));
+    assert_eq!(found(&text), []);
+    let text = format!("a@b.c.c-{}", ".c".repeat(labels));
+    assert_eq!(found(&text), [("a@b.c", "mailto:a@b.c".to_owned())]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
 fn tool_paths_link_to_file_urls_as_upstream_makes_them() {
     let target = |path: &str| file_target(path, Some("/work/proj"), Some("/Users/me"));
     for (path, url) in [
