@@ -4517,33 +4517,53 @@ it is resumed by hand.
 
 Snapshot values stay in `<state>/environments`. The daemon loads a snapshot
 to start a chat's processes and to check a refresh, and never returns, logs
-or stores a value or a variable's name; the journal holds snapshot IDs. Only
-the client compares names: `/env` shows counts, and `quip session
-refresh-env --dry-run` names variables but never a value. Tools see the
-values in their own processes, and the model sees only what the tools print.
+or stores a value or a variable's name; the journal holds snapshot IDs. The
+exception is the paths of the files Quip finds through the snapshot's
+`HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`, and
+through the `~/` entries of the skill and prompt path settings: skills,
+global instructions and prompt templates. The chat's context names each
+skill and instruction file by its path, as the reference agent's system
+prompt does, so the model can read the file, and a client lists the
+instruction and template files of a chat. Those paths, with the directory
+each variable names at their start, are in the model's requests and wherever
+the chat's context goes: the journal, `quip session history`, `quip events`
+and exports, so do not name those directories with anything the model should
+not see. Only the client compares names: `/env` shows counts, and
+`quip session refresh-env --dry-run` names variables but never a value. A
+client command may use its own terminal's environment: `quip session export
+--to claude` writes under that terminal's `CLAUDE_CONFIG_DIR` and prints the
+path. Tools see the values in their own processes, and the model sees what
+the tools print.
 
 `crates/quip-cli/tests/environment_privacy.rs` checks this end to end with
 the `quip` binary. Three terminals set random markers: two variables with the
 same value, a value with a quote, a line break and a brace, a variable whose
-name holds a marker, and markers in the paths that `SHELL`, `PATH` and
-`TMPDIR` name, which the daemon and its tools use. A daemon started without
-them runs a chat through a turn, a refresh, a turn after it, a goal and its
-continuation, and an agent that pauses because its snapshot is gone, which
-wakes its parent; the bash tool, run by the marked shell, an MCP server and
-an extension each check that both variables match, without printing them.
-The CLI is then refused with typed details, among them a refresh whose
-`SHELL` names no file under a marked path and a chat whose marked shell is
-gone, whose goal blocks; lists and purges snapshots; and exports the chat as
-HTML, JSONL, and Claude Code and Codex sessions. The bytes on the daemon's
-socket in both directions, the requests the fake model received, the MCP
-server's and the extension's protocol messages, the daemon's standard output
-and error, every command's output, the journal's files and values read while
-the daemon runs after each stage, since stopping it empties the write-ahead
-log, and every file under the test's temporary root except the snapshot
-store are searched for the markers: raw, base64 encoded at each offset, and
-as the JSON array of numbers the snapshot store writes, and in the journal
-and its backups also value by value. The dry run's output may hold the
-marked name but no value. In the terminal client,
+name holds a marker, and markers in the paths that `SHELL`, `PATH`,
+`TMPDIR`, `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` name, which the daemon
+and its tools use; the directories of the last two hold a skill each, and
+`HOME` holds global instructions, which `PI_CODING_AGENT_DIR` names as
+`~/agent`. A daemon started without them runs a chat
+through a turn, a refresh, a turn after it, a goal and its continuation, and
+an agent that pauses because its snapshot is gone, which wakes its parent;
+the bash tool, run by the marked shell, an MCP server and an extension each
+check that both variables match, without printing them. The CLI is then
+refused with typed details, among them a refresh whose `SHELL` names no file
+under a marked path and a chat whose marked shell is gone, whose goal
+blocks; lists and purges snapshots; and exports the chat as HTML, JSONL, and
+Claude Code and Codex sessions. The bytes on the daemon's socket in both
+directions, the requests the fake model received, the MCP server's and the
+extension's protocol messages, the daemon's standard output and error, every
+command's output, the journal's files and values read while the daemon runs
+after each stage, since stopping it empties the write-ahead log, and every
+file under the test's temporary root except the snapshot store are searched
+for the markers: raw, base64 encoded at each offset, and as the JSON array of
+numbers the snapshot store writes, and in the journal and its backups also
+value by value. The markers of `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`
+may appear only within the paths of the skill and instruction files, in the
+model's requests, the socket, the journal, history, events and exports, and
+within the paths of the files an export to Claude Code or Codex wrote, in
+that command's output; anywhere else they fail the search too. The dry run's
+output may hold the marked name but no value. In the terminal client,
 `env_shows_no_name_or_value_of_the_snapshot_or_this_terminal` checks the
 `/env` screen the same way. The suite uses a temporary root under `/tmp`, for
 a short socket path, and a loopback fake model, and takes about ten seconds.

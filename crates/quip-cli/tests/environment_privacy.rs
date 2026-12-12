@@ -3,16 +3,16 @@
 //! Each terminal the test plays has random markers in its environment: two
 //! variables with the same value, a value that would break naive JSON, a
 //! variable whose name holds a marker, and markers in the paths that
-//! `SHELL`, `PATH` and `TMPDIR` name, which the daemon and its tools use. A
-//! private daemon, started with none of them, runs a chat through a turn, a
-//! refresh, a turn after it, a goal and its continuation, and an agent that
-//! pauses because its snapshot is gone, which wakes its parent, and runs its
-//! turn once bound again. The bash tool, run by the marked shell, an MCP
-//! server and an extension each check the values without printing them. The
-//! CLI is then refused with typed details, also for a refresh whose `SHELL`
-//! names no file and for a chat whose shell is gone, whose goal blocks; lists
-//! and purges snapshots; and exports the chat as HTML, JSONL and Claude Code
-//! and Codex sessions.
+//! `SHELL`, `PATH`, `TMPDIR`, `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`
+//! name, which the daemon and its tools use. A private daemon, started with
+//! none of them, runs a chat through a turn, a refresh, a turn after it, a
+//! goal and its continuation, and an agent that pauses because its snapshot
+//! is gone, which wakes its parent, and runs its turn once bound again. The
+//! bash tool, run by the marked shell, an MCP server and an extension each
+//! check the values without printing them. The CLI is then refused with
+//! typed details, also for a refresh whose `SHELL` names no file and for a
+//! chat whose shell is gone, whose goal blocks; lists and purges snapshots;
+//! and exports the chat as HTML, JSONL and Claude Code and Codex sessions.
 //!
 //! Every byte that crossed the daemon's socket in either direction, every
 //! request the fake model endpoint received, the MCP server's and the
@@ -24,6 +24,15 @@
 //! offset, and as the JSON array of numbers the snapshot store itself
 //! writes, and in SQLite databases also value by value. Only `quip session
 //! refresh-env --dry-run`, which runs in the client, may print names.
+//!
+//! One exception is pinned: Quip finds skills and global instructions under
+//! `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and the chat's context names
+//! those files by path, as the reference agent's does. Those paths, and so
+//! the markers in them, may appear wherever the context goes: the model's
+//! requests, the journal, the socket, history, events and exports. Anywhere
+//! else, or in any other text there, those markers fail the search too. An
+//! export to Claude Code or Codex may print the path it wrote in its own
+//! terminal's directories.
 
 use base64::Engine;
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
@@ -98,6 +107,13 @@ struct Markers {
     path: String,
     /// In the directory `TMPDIR` names.
     tmp: String,
+    /// In the directory `HOME` names, under which the terminals' agent
+    /// directory, `~/agent`, holds global instructions.
+    home: String,
+    /// In the directory `CLAUDE_CONFIG_DIR` names, where Quip finds skills.
+    claude: String,
+    /// In the directory `CODEX_HOME` names, where Quip finds skills.
+    codex: String,
 }
 
 impl Markers {
@@ -112,11 +128,14 @@ impl Markers {
             shell: marker(),
             path: marker(),
             tmp: marker(),
+            home: marker(),
+            claude: marker(),
+            codex: marker(),
         }
     }
 
-    /// Every marker that must stay in the snapshot store.
-    fn all(&self) -> [&str; 8] {
+    /// The markers that must stay in the snapshot store.
+    fn strict(&self) -> [&str; 8] {
         [
             &self.a,
             &self.b,
@@ -129,8 +148,14 @@ impl Markers {
         ]
     }
 
+    /// The markers of the directories where Quip finds skills and global
+    /// instructions, whose paths a chat's context names.
+    fn placed(&self) -> [&str; 3] {
+        [&self.home, &self.claude, &self.codex]
+    }
+
     /// Every marker in a value, which the refresh dry run must not print.
-    fn values(&self) -> [&str; 7] {
+    fn values(&self) -> [&str; 10] {
         [
             &self.a,
             &self.b,
@@ -139,6 +164,9 @@ impl Markers {
             &self.shell,
             &self.path,
             &self.tmp,
+            &self.home,
+            &self.claude,
+            &self.codex,
         ]
     }
 
@@ -246,6 +274,108 @@ fn assert_clean(what: &str, bytes: &[u8], markers: &[&str]) {
     Search::new(markers).assert_clean(what, bytes);
 }
 
+/// `bytes` with every occurrence of each of `allowed` taken out.
+fn without(bytes: &[u8], allowed: &[String]) -> Vec<u8> {
+    let mut rest = bytes.to_vec();
+    for allowed in allowed.iter().map(String::as_bytes) {
+        let mut kept = Vec::with_capacity(rest.len());
+        let mut at = 0;
+        while at < rest.len() {
+            if rest[at..].starts_with(allowed) {
+                at += allowed.len();
+            } else {
+                kept.push(rest[at]);
+                at += 1;
+            }
+        }
+        rest = kept;
+    }
+    rest
+}
+
+/// The bytes of one direction of a connection with the base64 data of each
+/// transfer decoded and put after them, in order, so that an export read
+/// over the socket is searched as the export file is.
+fn decode_transfers(stream: &[u8]) -> Vec<u8> {
+    fn take(value: &mut Value, data: &mut Vec<u8>) {
+        match value {
+            Value::Object(fields) => {
+                for (name, field) in fields.iter_mut() {
+                    match field {
+                        Value::String(encoded) if name == "base64" => {
+                            if let Ok(decoded) =
+                                base64::engine::general_purpose::STANDARD.decode(&*encoded)
+                            {
+                                data.extend(decoded);
+                                encoded.clear();
+                            }
+                        }
+                        field => take(field, data),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| take(item, data)),
+            _ => {}
+        }
+    }
+    let (mut text, mut data) = (Vec::new(), Vec::new());
+    for line in stream.split(|byte| *byte == b'\n') {
+        match serde_json::from_slice::<Value>(line) {
+            Ok(mut value) => {
+                take(&mut value, &mut data);
+                text.extend(serde_json::to_vec(&value).unwrap());
+            }
+            Err(_) => text.extend_from_slice(line),
+        }
+        text.push(b'\n');
+    }
+    text.extend(data);
+    text
+}
+
+/// What a surface may hold of the directories `HOME`, `CLAUDE_CONFIG_DIR`
+/// and `CODEX_HOME` name.
+enum Placed<'a> {
+    /// Nothing.
+    Never,
+    /// Only within these paths: the files a chat's context names, or the
+    /// files a client wrote in its own terminal's directories.
+    Within(&'a [String]),
+    /// Searched in another form: database pages split a long value, so the
+    /// values the database holds are searched, and a transfer's base64 data
+    /// is searched decoded.
+    SearchedApart,
+}
+
+/// The searches for the strict and the placed markers.
+struct Searches {
+    strict: Search,
+    placed: Search,
+}
+
+impl Searches {
+    fn new(markers: &Markers) -> Self {
+        Self {
+            strict: Search::new(&markers.strict()),
+            placed: Search::new(&markers.placed()),
+        }
+    }
+
+    /// Fails when `bytes`, described by `what`, holds any form of a strict
+    /// marker, or of a placed marker outside what `placed` allows.
+    fn assert_private(&self, what: &str, bytes: &[u8], placed: &Placed) {
+        self.strict.assert_clean(what, bytes);
+        match placed {
+            Placed::Never => self.placed.assert_clean(what, bytes),
+            Placed::Within(allowed) => self.placed.assert_clean(
+                &format!("{what}, outside the paths it may name,"),
+                &without(bytes, allowed),
+            ),
+            Placed::SearchedApart => {}
+        }
+    }
+}
+
 #[test]
 fn the_search_finds_a_marker_in_base64_at_any_offset_and_as_numbers() {
     let marker = marker();
@@ -277,6 +407,33 @@ fn the_search_finds_a_marker_in_base64_at_any_offset_and_as_numbers() {
         let cut = format!("{padding}{}", &marker[..marker.len() - 1]);
         assert!(holds(cut.as_bytes(), &[&marker]).is_none(), "{offset}");
     }
+}
+
+#[test]
+fn a_placed_marker_is_allowed_only_within_the_paths_named() {
+    let marker = marker();
+    let directory = format!("/tmp/home-{marker}");
+    let allowed = vec![format!("{directory}/agent/AGENTS.md")];
+    let named = format!(r#"{{"path":"{}"}}"#, allowed[0]);
+    assert!(holds(&without(named.as_bytes(), &allowed), &[&marker]).is_none());
+    for leak in [
+        format!("{named} HOME={directory}"),
+        format!("{named} {directory}/agent/other.md"),
+    ] {
+        assert!(holds(&without(leak.as_bytes(), &allowed), &[&marker]).is_some());
+    }
+    // An export read over the socket in chunks is searched decoded and
+    // joined again.
+    let engine = base64::engine::general_purpose::STANDARD;
+    let (head, tail) = named.split_at(named.len() / 2);
+    let stream = format!(
+        "{}\n{}\n",
+        json!({"type": "data", "data": {"offset": 0, "base64": engine.encode(head)}}),
+        json!({"type": "data", "data": {"offset": 1, "base64": engine.encode(tail)}}),
+    );
+    let decoded = decode_transfers(stream.as_bytes());
+    assert!(contains(&decoded, named.as_bytes()));
+    assert!(holds(&without(&decoded, &allowed), &[&marker]).is_none());
 }
 
 struct Daemon(Option<Child>);
@@ -332,15 +489,17 @@ impl Fixture {
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let markers = Markers::new();
         for name in [
-            "work", "home", "bin", "tmp", "claude", "codex", "protocol", "exports", "logs",
-            "config",
+            "work", "home", "bin", "tmp", "protocol", "exports", "logs", "config",
         ]
         .into_iter()
         .map(String::from)
         .chain(
             [
+                ("home", &markers.home),
                 ("bin", &markers.path),
                 ("tmp", &markers.tmp),
+                ("claude", &markers.claude),
+                ("codex", &markers.codex),
                 ("shell", &markers.shell),
                 ("gone", &markers.shell),
             ]
@@ -379,6 +538,21 @@ impl Fixture {
             live_pages: Mutex::new(Vec::new()),
             live_values: Mutex::new(Vec::new()),
         };
+        for (directory, skill) in [
+            (fixture.marked("claude"), "privacy-claude"),
+            (fixture.marked("codex"), "privacy-codex"),
+        ] {
+            let folder = directory.join("skills").join(skill);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {skill}\ndescription: A skill the privacy suite places.\n---\nNothing to do.\n"),
+            )
+            .unwrap();
+        }
+        let agent = fixture.marked("home").join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(agent.join("AGENTS.md"), "Answer briefly.\n").unwrap();
         fixture.configure_probes();
         fixture
     }
@@ -391,12 +565,28 @@ impl Fixture {
     /// holds its marker.
     fn marked(&self, name: &str) -> PathBuf {
         let marker = match name {
+            "home" => &self.markers.home,
             "bin" => &self.markers.path,
             "tmp" => &self.markers.tmp,
+            "claude" => &self.markers.claude,
+            "codex" => &self.markers.codex,
             "shell" | "gone" => &self.markers.shell,
             _ => unreachable!("{name}"),
         };
         self.path(&format!("{name}-{marker}"))
+    }
+
+    /// The files a chat's context names by path, which are under the
+    /// directories `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` name.
+    fn located(&self) -> Vec<String> {
+        [
+            self.marked("claude").join("skills/privacy-claude/SKILL.md"),
+            self.marked("codex").join("skills/privacy-codex/SKILL.md"),
+            self.marked("home").join("agent/AGENTS.md"),
+        ]
+        .iter()
+        .map(|path| path.to_str().unwrap().to_owned())
+        .collect()
     }
 
     fn state(&self) -> PathBuf {
@@ -421,14 +611,15 @@ impl Fixture {
     /// whose marker variables hold `value`.
     fn terminal(&self, label: &str, value: &str) -> Environment {
         let marked = |name: &str| self.marked(name).to_str().unwrap().to_owned();
-        let path = |name: &str| self.path(name).to_str().unwrap().to_owned();
         vec![
-            ("HOME".into(), path("home")),
+            ("HOME".into(), marked("home")),
             ("PATH".into(), format!("{}:/usr/bin:/bin", marked("bin"))),
             ("TMPDIR".into(), marked("tmp")),
             ("SHELL".into(), format!("{}/sh", marked("shell"))),
-            ("CLAUDE_CONFIG_DIR".into(), path("claude")),
-            ("CODEX_HOME".into(), path("codex")),
+            ("CLAUDE_CONFIG_DIR".into(), marked("claude")),
+            ("CODEX_HOME".into(), marked("codex")),
+            // Global instructions, under `HOME`.
+            ("PI_CODING_AGENT_DIR".into(), "~/agent".into()),
             ("QUIP_PRIVACY_MARKER".into(), value.into()),
             ("QUIP_PRIVACY_EXPECTED".into(), value.into()),
             ("QUIP_PRIVACY_SNAPSHOT".into(), label.into()),
@@ -1463,6 +1654,25 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
     fixture.read_journal("the agent");
     refusals_carry_typed_details(&scene).await;
     fixture.read_journal("the refusals");
+    // A client lists the chat's instruction files, as the reference
+    // agent's start screen does.
+    let ServerResult::SessionResources(resources) = request(
+        paths,
+        ClientAction::GetSessionResources {
+            session_id: scene.root,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat's resources");
+    };
+    assert!(
+        resources
+            .instructions
+            .iter()
+            .any(|path| fixture.located().contains(path)),
+        "{resources:?}"
+    );
 
     // Snapshot A, which no chat names since the refresh, is listed and
     // purged once it is old enough.
@@ -1534,29 +1744,98 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
         );
     }
 
-    // The search.
-    let mut searched: Vec<(String, Vec<u8>)> = Vec::new();
-    for request in scene.model.requests.lock().unwrap().iter() {
-        searched.push(("a model request".into(), request.raw.clone()));
+    // The search. The markers of the directories where Quip finds skills
+    // and global instructions may appear only within the paths of those
+    // files, which the chat's context names, as the reference agent's does,
+    // wherever the context goes; and within the files an export wrote in
+    // its own terminal's directories, in the output that names them.
+    let markers = &fixture.markers;
+    let located = fixture.located();
+    let requests = scene.model.requests.lock().unwrap();
+    for path in &located {
+        assert!(
+            requests
+                .iter()
+                .any(|request| contains(&request.raw, path.as_bytes())),
+            "no model request names {path}"
+        );
+    }
+    let mut written = Vec::new();
+    files(
+        &fixture.marked("claude").join("projects"),
+        Path::new(""),
+        &mut written,
+    );
+    files(
+        &fixture.marked("codex").join("sessions"),
+        Path::new(""),
+        &mut written,
+    );
+    assert_eq!(written.len(), 2, "{written:?}");
+    let written: Vec<String> = written
+        .iter()
+        .map(|path| path.to_str().unwrap().to_owned())
+        .collect();
+    let mut searched: Vec<(String, Vec<u8>, Placed)> = Vec::new();
+    for request in requests.iter() {
+        searched.push((
+            "a model request".into(),
+            request.raw.clone(),
+            Placed::Within(&located),
+        ));
     }
     for stream in streams {
-        searched.push(("bytes on the daemon's socket".into(), stream));
+        let decoded = decode_transfers(&stream);
+        let what = "bytes on the daemon's socket";
+        searched.push((what.into(), stream, Placed::SearchedApart));
+        searched.push((
+            format!("{what}, transfers decoded,"),
+            decoded,
+            Placed::Within(&located),
+        ));
     }
-    searched.extend(fixture.outputs.lock().unwrap().iter().cloned());
+    for (what, output) in fixture.outputs.lock().unwrap().iter() {
+        let placed = if what.starts_with("quip session history ") || what == "quip events" {
+            Placed::Within(&located)
+        } else if what.contains(" --to ") {
+            Placed::Within(&written)
+        } else {
+            Placed::Never
+        };
+        searched.push((what.clone(), output.clone(), placed));
+    }
+    let state = fixture.path("state");
     let mut found = Vec::new();
-    files(
-        fixture.root.path(),
-        &fixture.state().join("environments"),
-        &mut found,
-    );
+    files(&fixture.path("."), &state.join("environments"), &mut found);
+    let carries_context = [
+        state.join("blobs"),
+        fixture.path("exports"),
+        fixture.marked("claude").join("projects"),
+        fixture.marked("codex").join("sessions"),
+    ];
     let mut databases = 0;
     for path in &found {
-        searched.push((path.display().to_string(), std::fs::read(path).unwrap()));
         let name = path.file_name().unwrap().to_string_lossy();
+        let placed = if name.starts_with("journal.sqlite3") {
+            Placed::SearchedApart
+        } else if carries_context.iter().any(|root| path.starts_with(root)) {
+            Placed::Within(&located)
+        } else {
+            Placed::Never
+        };
+        searched.push((
+            path.display().to_string(),
+            std::fs::read(path).unwrap(),
+            placed,
+        ));
         if name == "journal.sqlite3" || name.starts_with("journal.sqlite3.pre-v") {
             databases += 1;
             for value in database_values(path) {
-                searched.push((format!("a value in {}", path.display()), value));
+                searched.push((
+                    format!("a value in {}", path.display()),
+                    value,
+                    Placed::Within(&located),
+                ));
             }
         }
     }
@@ -1572,12 +1851,11 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
             "{expected} was not searched: {found:?}"
         );
     }
-    for directory in ["claude", "codex", "blobs"] {
+    for directory in &carries_context {
         assert!(
-            found
-                .iter()
-                .any(|path| path.components().any(|part| part.as_os_str() == directory)),
-            "nothing in {directory} was searched: {found:?}"
+            found.iter().any(|path| path.starts_with(directory)),
+            "nothing in {} was searched: {found:?}",
+            directory.display()
         );
     }
     let live_pages = fixture.live_pages.lock().unwrap();
@@ -1587,11 +1865,15 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
             .any(|(what, bytes)| what.contains("journal.sqlite3-wal after") && !bytes.is_empty()),
         "no write-ahead log was read while the daemon ran"
     );
-    searched.extend(live_pages.iter().cloned());
-    searched.extend(fixture.live_values.lock().unwrap().iter().cloned());
-    let search = Search::new(&fixture.markers.all());
-    for (what, bytes) in &searched {
-        search.assert_clean(what, bytes);
+    for (what, bytes) in live_pages.iter() {
+        searched.push((what.clone(), bytes.clone(), Placed::SearchedApart));
+    }
+    for (what, value) in fixture.live_values.lock().unwrap().iter() {
+        searched.push((what.clone(), value.clone(), Placed::Within(&located)));
+    }
+    let searches = Searches::new(markers);
+    for (what, bytes, placed) in &searched {
+        searches.assert_private(what, bytes, placed);
     }
     let values = fixture.markers.values();
     assert_clean("the refresh dry run", &dry.stdout, &values);
@@ -1604,6 +1886,7 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
         &fixture.markers.tail,
         &fixture.markers.name,
         &fixture.markers.shell,
+        &fixture.markers.home,
     ] {
         assert!(holds(&stored, &[marker]).is_some());
     }
