@@ -65,6 +65,10 @@ pub(super) struct Trust {
     /// A read the worker owes the attached chat: after a run ended, or
     /// after `/reload`.
     due: Option<(SessionId, Read)>,
+    /// The chat owed a read after `/settings` saved a new fallback. It is
+    /// kept apart from `due`, since only this read also reads the chat's
+    /// inventory and extension commands again.
+    fallback_due: Option<SessionId>,
     /// The chat shown after the last update, and whether its run was
     /// active then.
     seen: Option<(SessionId, bool)>,
@@ -635,40 +639,32 @@ impl App {
     /// fallback, which the daemon reads at its next trust check: the
     /// attached chat's trust is read again, quietly, and with it the
     /// listing and the slash menu, since the fallback can start or stop the
-    /// folder's MCP servers and extensions. A full queue keeps the read for
-    /// the next update, unless another read is owed already.
+    /// folder's MCP servers and extensions.
     pub(super) fn trust_policy_saved(&mut self, actions: &mpsc::Sender<Action>) {
-        let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
-            return;
-        };
-        let read = Read::Saved;
-        if actions
-            .try_send(Action::ReadTrust { session_id, read })
-            .is_err()
-        {
-            self.trust.due.get_or_insert((session_id, read));
+        if let Some(session) = &self.session {
+            self.trust.fallback_due = Some(session.id);
+            self.send_trust_reads(actions);
         }
     }
 
-    /// Asks the worker for a read the attached chat is owed. A full queue
-    /// keeps it for the next update.
+    /// Asks the worker for the reads the attached chat is owed, the
+    /// fallback's first. A full queue keeps them for the next update, and
+    /// a read owed to a chat no longer shown is dropped.
     pub(super) fn send_trust_reads(&mut self, actions: &mpsc::Sender<Action>) {
-        let Some((session_id, read)) = self.trust.due else {
-            return;
+        let shown = self.session.as_ref().map(|session| session.id);
+        // Whether a read is still owed once it was sent or dropped.
+        let owed = |(session_id, read): (SessionId, Read)| {
+            Some(session_id) == shown
+                && actions
+                    .try_send(Action::ReadTrust { session_id, read })
+                    .is_err()
         };
-        if self
-            .session
-            .as_ref()
-            .is_none_or(|session| session.id != session_id)
-        {
-            self.trust.due = None;
-            return;
-        }
-        if actions
-            .try_send(Action::ReadTrust { session_id, read })
-            .is_ok()
-        {
-            self.trust.due = None;
+        self.trust.fallback_due = self
+            .trust
+            .fallback_due
+            .filter(|&session_id| owed((session_id, Read::Saved)));
+        if self.trust.fallback_due.is_none() {
+            self.trust.due = self.trust.due.filter(|&due| owed(due));
         }
     }
 

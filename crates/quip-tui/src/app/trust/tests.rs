@@ -902,41 +902,75 @@ fn a_reload_reads_trust_for_the_chat_still_shown() {
 
 /// A new `default_project_trust` saved from `/settings` reads the chat's
 /// trust again, quietly. A full queue keeps the read for the next update,
-/// unless a read is owed already, which reads the same trust; without a chat
-/// nothing is read.
+/// apart from a read that a run or `/reload` owes, before or after the save,
+/// since only the fallback's read reads the chat's inventory and extension
+/// commands again. Without a chat nothing is read.
 #[test]
 fn a_saved_trust_fallback_reads_the_chats_trust_again() {
     let mut app = attached();
     let id = app.session.as_ref().unwrap().id;
     let (tx, mut rx) = mpsc::channel(1);
+    let sent = |rx: &mut mpsc::Receiver<Action>| match rx.try_recv() {
+        Ok(Action::ReadTrust { session_id, read }) if session_id == id => Some(read),
+        _ => None,
+    };
     app.trust_policy_saved(&tx);
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(Action::ReadTrust { session_id, read: Read::Saved }) if session_id == id
-    ));
+    assert_eq!(sent(&mut rx), Some(Read::Saved));
     tx.try_send(Action::Picker).unwrap();
     app.trust_policy_saved(&tx);
     assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
     app.send_trust_reads(&tx);
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(Action::ReadTrust { session_id, read: Read::Saved }) if session_id == id
-    ));
+    assert_eq!(sent(&mut rx), Some(Read::Saved));
+    app.send_trust_reads(&tx);
+    assert!(rx.try_recv().is_err());
+
+    let mut run = running(&app);
+    for saved_first in [false, true] {
+        tx.try_send(Action::Picker).unwrap();
+        if saved_first {
+            app.trust_policy_saved(&tx);
+        }
+        // A run of the chat ends.
+        run.state = RunState::Running;
+        app.update(Update::Run(Some(run.clone())));
+        app.trust_after_update(&tx);
+        run.state = RunState::Completed;
+        app.update(Update::Run(Some(run.clone())));
+        app.trust_after_update(&tx);
+        if !saved_first {
+            app.trust_policy_saved(&tx);
+        }
+        assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+        app.send_trust_reads(&tx);
+        assert_eq!(sent(&mut rx), Some(Read::Saved));
+        app.send_trust_reads(&tx);
+        assert_eq!(sent(&mut rx), Some(Read::RunEnded));
+        app.send_trust_reads(&tx);
+        assert!(rx.try_recv().is_err());
+    }
+    tx.try_send(Action::Picker).unwrap();
     app.trust_reloaded(id);
-    tx.try_send(Action::Picker).unwrap();
     app.trust_policy_saved(&tx);
     assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
     app.send_trust_reads(&tx);
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(Action::ReadTrust { session_id, read: Read::Reloaded }) if session_id == id
-    ));
+    assert_eq!(sent(&mut rx), Some(Read::Saved));
+    app.send_trust_reads(&tx);
+    assert_eq!(sent(&mut rx), Some(Read::Reloaded));
+    app.send_trust_reads(&tx);
+    assert!(rx.try_recv().is_err());
+
+    // A read owed to a chat no longer shown is dropped.
+    tx.try_send(Action::Picker).unwrap();
+    app.trust_policy_saved(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+    let shown = app.session.take();
+    app.send_trust_reads(&tx);
+    app.session = shown;
     app.send_trust_reads(&tx);
     assert!(rx.try_recv().is_err());
     app.session = None;
     app.trust_policy_saved(&tx);
     assert!(rx.try_recv().is_err());
-    assert!(app.trust.due.is_none());
 }
 
 #[test]
