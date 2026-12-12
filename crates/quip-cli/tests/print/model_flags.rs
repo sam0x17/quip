@@ -240,6 +240,70 @@ fn a_model_flag_during_an_update_waits_for_the_next_daemon_s_catalog() {
     );
 }
 
+/// A model list read that the daemon refuses because it drains to stop is
+/// read again from the daemon that starts next, after the launch says it
+/// waits, and the chat found before it opens there with the flag applied.
+#[test]
+fn a_catalog_read_refused_as_the_daemon_drains_is_read_again_on_the_next_daemon() {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let mut command = fixture.base_command();
+    command.args([
+        "--print",
+        "--verbose",
+        "--model",
+        "standard",
+        "--session",
+        &fixture.session.id.to_string(),
+        "test input",
+    ]);
+    let server = std::thread::spawn(move || {
+        fixture.resolve();
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::ListChatModels));
+        refuse(
+            &mut stream,
+            &request,
+            ProtocolError::new(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED),
+        );
+        drop(stream);
+        let Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        } = fixture;
+        let listener = restart_daemon(directory.path(), listener);
+        let fixture = Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        };
+        serve_catalog(&fixture.listener);
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
+        expect_change(
+            &fixture,
+            &mut stream,
+            ChatModelChange::Model("qwen4-standard".into()),
+        );
+        complete_turn(&fixture, stream);
+        drop(fixture);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(
+        stderr,
+        "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+    );
+}
+
 /// `--models` warns on stderr before the turn while stdout keeps only the
 /// answer, and the chat, which has no history, gets the scope and starts on
 /// its first model, since the scope leaves out the daemon's default, in the

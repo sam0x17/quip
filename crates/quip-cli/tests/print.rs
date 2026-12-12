@@ -2820,6 +2820,100 @@ fn a_launch_that_waited_then_finds_no_chat_says_the_daemon_is_back_and_stops() {
     }
 }
 
+/// A `--session` lookup that the daemon refuses because it drains to stop,
+/// before the model flags and again when the chat opens, is made again on
+/// the daemon that starts next, after the launch says it waits, and the
+/// turn runs there.
+#[test]
+fn a_lookup_refused_as_the_daemon_drains_is_made_again_on_the_next_daemon() {
+    let fixture = Fixture::new();
+    updating_service(&fixture);
+    let mut command = fixture.base_command();
+    command
+        .args(["--print", "--verbose", "--session"])
+        .arg(fixture.session.id.to_string())
+        .arg("test input");
+    let server = std::thread::spawn(move || {
+        // The lookup before the model flags, then the one as the chat opens.
+        for _ in 0..2 {
+            let mut stream = accept(&fixture.listener);
+            let request = read(&mut stream);
+            assert!(
+                matches!(&request.action, ClientAction::ResolveSession { .. }),
+                "{:?}",
+                request.action
+            );
+            refuse(
+                &mut stream,
+                &request,
+                ProtocolError::new(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED),
+            );
+        }
+        let Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        } = fixture;
+        let listener = restart_daemon(directory.path(), listener);
+        let fixture = Fixture {
+            directory,
+            listener,
+            session,
+            branch,
+        };
+        let (mut stream, run, request) = fixture.prepare(
+            fixture.open(),
+            Message::text(Role::User, "test input"),
+            true,
+        );
+        let ClientAction::StartTurn(turn) = &request.action else {
+            unreachable!()
+        };
+        reply(&mut stream, &request, receipt(turn.id, &run));
+        loop {
+            let request = read(&mut stream);
+            match request.action {
+                ClientAction::ReadEvents { .. } => {
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Events(vec![
+                            node(
+                                &run,
+                                12,
+                                NodePayload::Message(Message::text(
+                                    Role::Assistant,
+                                    "after the update",
+                                )),
+                            ),
+                            ended(&run, 13, RunState::Completed),
+                        ]),
+                    );
+                    break;
+                }
+                ClientAction::GetTurnPreview { .. } => {
+                    reply(&mut stream, &request, ServerResult::TurnPreview(None))
+                }
+                action => panic!("unexpected request {action:?}"),
+            }
+        }
+        drop(fixture);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "after the update\n"
+    );
+    assert_eq!(
+        stderr,
+        "quip: Updating Quip to 1e0240e8…\nquip: Reconnected to the daemon.\n"
+    );
+}
+
 #[test]
 fn print_mode_follows_its_turn_from_the_next_daemon_after_a_restart() {
     let fixture = Fixture::new();
