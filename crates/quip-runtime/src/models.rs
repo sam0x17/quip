@@ -16,6 +16,11 @@
 //! privacy notice or take its answer, so it never uses the mirror. CI fails
 //! if daemon code names the mirror's module or its fetch.
 //!
+//! The service never writes the settings. A job takes the model's location
+//! saved when it runs, so a client that wants another directory saves it
+//! first, as `quip model download --destination` does, and a location the
+//! user changed while the job waited is the one it uses.
+//!
 //! Clients reach the service through [`quip_types::ClientAction::Models`]
 //! and poll it; a later removal (MIA5) runs through the engine's transition
 //! queue instead.
@@ -40,12 +45,13 @@ use quip_models::download::{
 use quip_types::{
     ErrorCode, ModelCommand, ModelFailureKind, ModelInstallRequest, ModelJob, ModelJobFailure,
     ModelJobId, ModelJobList, ModelJobPhase, ModelJobProgress, ModelReply, ProtocolError,
-    ServerResult, models::human_bytes,
+    SHUTDOWN_ADMISSION_CLOSED, ServerResult, models::human_bytes,
 };
 use records::{JobRecord, JobStore, MAX_COMMAND_IDS};
 use source::{CatalogSource, ModelPlan, ModelSource, PlanError};
 use std::{
     any::Any,
+    hash::{BuildHasher, RandomState},
     io,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -60,8 +66,11 @@ const LOCK_RETRY: Duration = Duration::from_secs(30);
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a cancel waits for a running job to stop before answering.
 const CANCEL_WAIT: Duration = Duration::from_secs(10);
-/// How long a stopping daemon waits for a running job to checkpoint.
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
+/// How long a stopping daemon waits for a running job to checkpoint. It
+/// stops its engine meanwhile, and the service manager kills a daemon that
+/// takes more than 30 seconds to exit, so this stays well under that. A job
+/// that does not stop in time resumes from its verified files.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// Finished jobs kept for `quip model jobs`; older ones are removed.
 const KEPT_FINISHED_JOBS: usize = 32;
 
@@ -114,10 +123,12 @@ struct Inner {
 struct State {
     /// Oldest first.
     jobs: Vec<Entry>,
-    /// The high bits of every revision: the daemon's start time, so a
-    /// revision from an earlier daemon does not match.
+    /// Random for each daemon start and added to every revision, so a
+    /// revision from an earlier daemon does not match one of this daemon's.
     salt: u64,
     counter: u64,
+    /// The job the worker has claimed. It is claimed together with its
+    /// choice, so a cancel never misses a job about to start.
     running: Option<Running>,
 }
 
@@ -125,6 +136,8 @@ struct Entry {
     record: JobRecord,
     /// A queued job waits until then for a lock another process holds.
     retry_at: Option<Instant>,
+    /// Why the last write of the record failed, while it has.
+    unsaved: Option<String>,
 }
 
 struct Running {
@@ -143,7 +156,7 @@ enum Stop {
 
 impl State {
     fn revision(&self) -> u64 {
-        self.salt | self.counter
+        self.salt.wrapping_add(self.counter)
     }
 
     fn entry(&self, id: ModelJobId) -> Option<&Entry> {
@@ -207,14 +220,16 @@ fn disk_failure(name: &str, model: &str, place: &str, short: Shortfall) -> Outco
             human_bytes(short.free)
         ),
         next_step: Some(format!(
-            "Free {missing} there and run quip model install {model} again; the files already \
-             downloaded are kept."
+            "Free {missing} there and run quip model install {model} again, which continues \
+             from the files already downloaded; quip model download {model} downloads in this \
+             terminal without the safety margin."
         )),
     }
 }
 
 enum Next {
-    Run(ModelJobId),
+    /// Run this job, claimed already, with this token.
+    Run(ModelJobId, DownloadCancellation),
     At(Instant),
     Idle,
 }
@@ -283,7 +298,9 @@ impl ModelService {
                 resumed.push(job.id);
             }
         }
-        let salt = (now / 1000) << 32;
+        // A revision is only compared for equality, so any number that
+        // differs between two starts in the same second will do.
+        let salt = RandomState::new().hash_one((now, std::process::id()));
         let service = Self(Arc::new(Inner {
             config: paths.config.clone(),
             environment,
@@ -294,6 +311,7 @@ impl ModelService {
                     .map(|record| Entry {
                         record,
                         retry_at: None,
+                        unsaved: None,
                     })
                     .collect(),
                 salt,
@@ -349,7 +367,8 @@ impl ModelService {
     }
 
     /// Stop the worker. A running job checkpoints its partial files and is
-    /// left queued, so the next daemon resumes it.
+    /// left queued, so the next daemon resumes it. Waits at most
+    /// [`SHUTDOWN_WAIT`]; the daemon stops its engine meanwhile.
     pub(crate) async fn shutdown(&self) {
         if let Some(running) = &mut self.state().running {
             running.stop.get_or_insert(Stop::Daemon);
@@ -382,7 +401,8 @@ impl ModelService {
     }
 
     /// Write the job's newest state to its record. A failure is reported
-    /// on the daemon's standard error and returned.
+    /// on the daemon's standard error, kept in the job's entry until a
+    /// later write succeeds, and returned.
     async fn save(&self, id: ModelJobId) -> Result<(), String> {
         let store = match &self.0.store {
             Ok(store) => Arc::clone(store),
@@ -394,7 +414,16 @@ impl ModelService {
             let Some(record) = service.state().entry(id).map(|entry| entry.record.clone()) else {
                 return Ok(());
             };
-            store.save(&record).map_err(|error| error.to_string())
+            // The I/O error alone: the record is not a settings file.
+            let result = store.save(&record).map_err(|error| match error {
+                SettingsError::Io(error) => error.to_string(),
+                error => error.to_string(),
+            });
+            // Under the write lock, so the outcome of the last write stays.
+            if let Some(entry) = service.state().entry_mut(id) {
+                entry.unsaved = result.as_ref().err().cloned();
+            }
+            result
         })
         .await
         .unwrap_or_else(|| Err("the write stopped unexpectedly".into()));
@@ -406,25 +435,17 @@ impl ModelService {
 
     async fn install(&self, request: ModelInstallRequest) -> Result<ModelJob, ProtocolError> {
         if self.0.stopping.is_cancelled() {
+            // Worded as the daemon's own drain refusal, so a client waits
+            // for the next daemon and sends the same request to it.
             return Err(ProtocolError::new(
                 ErrorCode::Busy,
-                "the Quip service is stopping; install the model once it is back",
+                format!("{SHUTDOWN_ADMISSION_CLOSED}; the Quip service is stopping"),
             ));
         }
         if let Err(reason) = &self.0.store {
             return Err(ProtocolError::new(
                 ErrorCode::Internal,
                 format!("the Quip service cannot keep model jobs: {reason}"),
-            ));
-        }
-        if request
-            .destination
-            .as_ref()
-            .is_some_and(|path| !path.is_absolute())
-        {
-            return Err(ProtocolError::new(
-                ErrorCode::InvalidRequest,
-                "the model directory must be an absolute path",
             ));
         }
         let plan = self
@@ -456,18 +477,6 @@ impl ModelService {
             if let Some(entry) = state.jobs.iter_mut().rev().find(|entry| {
                 entry.record.job.model == request.model && !finished(entry.record.job.phase)
             }) {
-                if request.destination.is_some()
-                    && request.destination != entry.record.requested_destination
-                {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        format!(
-                            "{} is already being installed (job {}); cancel that job first to \
-                             choose another directory",
-                            plan.name, entry.record.job.id
-                        ),
-                    ));
-                }
                 let ids = &mut entry.record.command_ids;
                 ids.push(request.command_id);
                 if ids.len() > MAX_COMMAND_IDS {
@@ -505,8 +514,9 @@ impl ModelService {
                 };
                 let id = job.id;
                 state.jobs.push(Entry {
-                    record: JobRecord::new(job, request.command_id, request.destination),
+                    record: JobRecord::new(job, request.command_id),
                     retry_at: None,
+                    unsaved: None,
                 });
                 state.counter += 1;
                 self.0.changed.send_replace(state.revision());
@@ -541,7 +551,7 @@ impl ModelService {
                 let mut state = self.state();
                 let entry = state.entry_mut(id).ok_or_else(|| not_found(id))?;
                 if finished(entry.record.job.phase) {
-                    return Ok(entry.record.job.clone());
+                    break;
                 }
                 match &mut state.running {
                     Some(running) if running.id == id => {
@@ -562,24 +572,17 @@ impl ModelService {
                 self.finish(id, Outcome::Cancelled).await;
                 break;
             }
-            // The worker settles it; a run that ends queued, as one whose
-            // lock was busy, is settled here on the next pass.
+            // The worker settles it and writes its record before it lets
+            // the job go; a run that ends queued, as one whose lock was
+            // busy, is settled here on the next pass.
             let settled = tokio::time::timeout_at(deadline, async {
                 loop {
-                    {
-                        let state = self.state();
-                        let still_running = state
-                            .running
-                            .as_ref()
-                            .is_some_and(|running| running.id == id);
-                        let done = state
-                            .entry(id)
-                            .is_none_or(|entry| finished(entry.record.job.phase));
-                        if done || !still_running {
-                            return;
-                        }
-                    }
-                    if changes.changed().await.is_err() {
+                    let still_running = self
+                        .state()
+                        .running
+                        .as_ref()
+                        .is_some_and(|running| running.id == id);
+                    if !still_running || changes.changed().await.is_err() {
                         return;
                     }
                 }
@@ -590,17 +593,48 @@ impl ModelService {
             }
         }
         self.0.wake.notify_one();
-        self.job(id).ok_or_else(|| not_found(id))
+        let mut job = self.job(id).ok_or_else(|| not_found(id))?;
+        if let Some(reason) = self.write_again(id).await
+            && job.phase == ModelJobPhase::Cancelled
+        {
+            // Said in this answer only: the job itself is cancelled.
+            let note = format!(
+                "The cancel could not be written to the job's record ({reason}), so the job \
+                 starts again if the Quip service restarts; quip model cancel {id} stops it \
+                 then."
+            );
+            job.next_step = Some(match job.next_step.take() {
+                Some(step) => format!("{note} {step}"),
+                None => note,
+            });
+        }
+        Ok(job)
+    }
+
+    /// Write job `id` again when its last write failed, and say why it
+    /// still fails.
+    async fn write_again(&self, id: ModelJobId) -> Option<String> {
+        let unsaved = self
+            .state()
+            .entry(id)
+            .is_some_and(|entry| entry.unsaved.is_some());
+        if !unsaved {
+            return None;
+        }
+        self.save(id).await.err()
     }
 
     /// Remove the oldest finished jobs beyond [`KEPT_FINISHED_JOBS`].
     async fn prune(&self) {
         let removed: Vec<ModelJobId> = {
             let mut state = self.state();
+            // Only phases this build knows to be final: a phase from a later
+            // build, such as one a rollback left behind, is not this
+            // build's to remove.
             let finished_jobs: Vec<ModelJobId> = state
                 .jobs
                 .iter()
-                .filter(|entry| finished(entry.record.job.phase))
+                .filter(|entry| entry.record.job.phase.is_finished())
                 .map(|entry| entry.record.job.id)
                 .collect();
             let excess = finished_jobs.len().saturating_sub(KEPT_FINISHED_JOBS);
@@ -635,8 +669,8 @@ impl ModelService {
                 return;
             }
             let wait = match self.next() {
-                Next::Run(id) => {
-                    self.run(id).await;
+                Next::Run(id, token) => {
+                    self.run(id, token).await;
                     continue;
                 }
                 Next::At(deadline) => Some(deadline),
@@ -655,11 +689,16 @@ impl ModelService {
         }
     }
 
-    /// The oldest queued job that may start now, or when the next one may.
+    /// The oldest queued job that may start now, claimed as the running
+    /// one under the same lock, or when the next one may start.
     fn next(&self) -> Next {
-        let state = self.state();
+        let mut state = self.state();
+        if state.running.is_some() {
+            return Next::Idle;
+        }
         let now = Instant::now();
         let mut earliest: Option<Instant> = None;
+        let mut ready = None;
         for entry in &state.jobs {
             if entry.record.job.phase != ModelJobPhase::Queued {
                 continue;
@@ -668,19 +707,26 @@ impl ModelService {
                 Some(at) if at > now => {
                     earliest = Some(earliest.map_or(at, |earliest| earliest.min(at)));
                 }
-                _ => return Next::Run(entry.record.job.id),
+                _ => {
+                    ready = Some(entry.record.job.id);
+                    break;
+                }
             }
+        }
+        if let Some(id) = ready {
+            let token = self.0.stopping.child_token();
+            state.running = Some(Running {
+                id,
+                token: token.clone(),
+                stop: None,
+            });
+            return Next::Run(id, token);
         }
         earliest.map_or(Next::Idle, Next::At)
     }
 
-    async fn run(&self, id: ModelJobId) {
-        let token = self.0.stopping.child_token();
-        self.state().running = Some(Running {
-            id,
-            token: token.clone(),
-            stop: None,
-        });
+    /// Run job `id`, which [`Self::next`] claimed with `token`.
+    async fn run(&self, id: ModelJobId, token: DownloadCancellation) {
         let outcome = self.attempt(id, &token).await;
         self.finish(id, outcome).await;
         {
@@ -740,14 +786,18 @@ impl ModelService {
 
     /// One run of a job: lock, place, check, download and verify.
     async fn attempt(&self, id: ModelJobId, token: &DownloadCancellation) -> Outcome {
-        let Some((model, requested)) = self.state().entry(id).map(|entry| {
+        let Some((model, name)) = self.state().entry(id).map(|entry| {
             (
                 entry.record.job.model.clone(),
-                entry.record.requested_destination.clone(),
+                entry.record.job.name.clone(),
             )
         }) else {
             return Outcome::Cancelled;
         };
+        // A cancel, or the daemon stopping, as the job was claimed.
+        if token.is_cancelled() {
+            return self.stopped(&name, &model, "");
+        }
         let environment = &self.0.environment;
         let plan = match environment.source.plan(&model) {
             Ok(plan) => Arc::new(plan),
@@ -773,11 +823,12 @@ impl ModelService {
         });
         let _ = self.save(id).await;
 
-        // The lock `quip model download` takes, held to the end of the run.
+        // The lock `quip model download` takes, held to the end of the run,
+        // and the location saved now.
         let config = self.0.config.clone();
         let placed = {
             let (plan, config) = (Arc::clone(&plan), config.clone());
-            blocking(move || take_directory(&config, &plan, requested.as_deref())).await
+            blocking(move || take_directory(&config, &plan)).await
         };
         let (_lock, destination) = match placed {
             Some(Ok(placed)) => placed,
@@ -1123,12 +1174,12 @@ enum Placement {
     Unusable(String),
 }
 
-/// Take the model's lock and choose its directory, as `quip model download`
-/// does. Blocking.
+/// Take the model's lock and choose its directory as `quip model download`
+/// does without `--destination`: the location saved in the settings now, or
+/// the default. Nothing is written to the settings. Blocking.
 fn take_directory(
     config: &std::path::Path,
     plan: &ModelPlan,
-    requested: Option<&std::path::Path>,
 ) -> Result<(Box<dyn Any + Send>, PathBuf), Placement> {
     let store =
         SettingsStore::open(config).map_err(|error| Placement::Unusable(error.to_string()))?;
@@ -1139,13 +1190,15 @@ fn take_directory(
         }
         Err(error) => return Err(Placement::Unusable(error.to_string())),
     };
-    let (destination, _) = storage::model_destination(&store, config, plan.entry, requested)
+    let (destination, _) = storage::model_destination(&store, config, plan.entry, None)
         .map_err(|error| Placement::Unusable(error.to_string()))?;
     Ok((lock, destination))
 }
 
 /// Whether a job in `phase` will not run again on its own. A phase from a
-/// later daemon counts as finished, so this one leaves it alone.
+/// later daemon counts as finished, so this one leaves it alone: it neither
+/// runs nor cancels it, and a new install of its model starts another job.
+/// Pruning removes only the phases this build knows are final.
 fn finished(phase: ModelJobPhase) -> bool {
     phase.is_finished() || phase == ModelJobPhase::Unknown
 }

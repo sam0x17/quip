@@ -803,29 +803,34 @@ async fn serve_inner(
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         // A running model download checkpoints its partial files and stays
-        // queued for the next start.
-        models.shutdown().await;
-        if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-        if let Some(handle) = &probe {
-            handle.stop(ProbeStop::Daemon);
-        }
-        if probe.is_some() {
-            // A probe that does not end in time is recovered at the next
-            // start from its record.
-            if let Some((controller, _)) = bounded_change(&mut engine_change).await {
+        // queued for the next start. It stops beside the agents and the
+        // engine, so its wait never delays their orderly stop past the
+        // service manager's exit timeout.
+        let (_, stopped) = tokio::join!(models.shutdown(), async {
+            if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
+            if let Some(handle) = &probe {
+                handle.stop(ProbeStop::Daemon);
+            }
+            if probe.is_some() {
+                // A probe that does not end in time is recovered at the next
+                // start from its record.
+                if let Some((controller, _)) = bounded_change(&mut engine_change).await {
+                    engine = Some(controller);
+                }
+            } else if let Some(change) = engine_change {
+                let (controller, _) = change.await;
                 engine = Some(controller);
             }
-        } else if let Some(change) = engine_change {
-            let (controller, _) = change.await;
-            engine = Some(controller);
-        }
-        if let Some(engine) = engine.as_mut().and_then(EngineController::process) {
-            let result = match lifecycle.take_engine_shutdown() {
-                Some(permit) => engine.stop_prepared(permit).await,
-                None => engine.stop(true).await,
-            };
-            result.map_err(|error| RuntimeError::State(format!("managed engine shutdown: {error}")))?;
-        }
+            if let Some(engine) = engine.as_mut().and_then(EngineController::process) {
+                let result = match lifecycle.take_engine_shutdown() {
+                    Some(permit) => engine.stop_prepared(permit).await,
+                    None => engine.stop(true).await,
+                };
+                result.map_err(|error| RuntimeError::State(format!("managed engine shutdown: {error}")))?;
+            }
+            Ok::<(), RuntimeError>(())
+        });
+        stopped?;
         loop_result
     }
     .await;

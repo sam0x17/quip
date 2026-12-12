@@ -1,8 +1,10 @@
 //! `quip model install`, `jobs` and `cancel` through a journal-only daemon
 //! in a throwaway home, and offline. No job downloads anything: the one
 //! that starts waits for a model lock this test holds until the daemon is
-//! gone, and an install without a daemon, which would download in the
-//! terminal, never runs here.
+//! gone, which it takes before the daemon starts, so that even a panic
+//! kills the daemon before the lock is let go. An install without a daemon,
+//! which would download in the terminal, runs here only with `--detach`,
+//! which stops instead.
 
 use quip_runtime::settings::SettingsStore;
 use serde_json::Value;
@@ -114,6 +116,11 @@ fn text(bytes: &[u8]) -> &str {
 #[test]
 fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     let fixture = Fixture::new();
+    // `quip model download` in another terminal holds the model's lock, so
+    // the job waits instead of downloading. Bound before the daemon, so the
+    // daemon goes first however the test ends.
+    let store = SettingsStore::open(fixture.path("config")).unwrap();
+    let held = store.lock_model_download("qwen4-standard").unwrap();
     let daemon = fixture.daemon();
     let listed = fixture.jobs();
     assert_eq!(listed["service"], "running");
@@ -137,10 +144,6 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
         return;
     }
 
-    // `quip model download` in another terminal holds the model's lock, so
-    // the job waits instead of downloading.
-    let store = SettingsStore::open(fixture.path("config")).unwrap();
-    let held = store.lock_model_download("qwen4-standard").unwrap();
     let started = fixture.quip(&["model", "install", "qwen4-standard", "--detach"]);
     assert!(started.status.success(), "{started:?}");
     let said = text(&started.stdout);
@@ -167,6 +170,29 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     let again = fixture.quip(&["model", "install", "qwen4-standard", "--detach"]);
     assert!(text(&again.stdout).contains(&id), "{again:?}");
 
+    // A download in this terminal, or another directory, needs the lock:
+    // a state that exits 3, not a bare error. The waiting job does not
+    // hold it, so the state names another process.
+    let download = fixture.quip(&["model", "download", "qwen4-standard"]);
+    assert_eq!(download.status.code(), Some(3), "{download:?}");
+    assert!(
+        text(&download.stderr).contains("quip: Another Quip process is downloading "),
+        "{download:?}"
+    );
+    let elsewhere = fixture.path("work").join("models");
+    let moved = fixture.quip(&[
+        "model",
+        "install",
+        "qwen4-standard",
+        "--destination",
+        elsewhere.to_str().unwrap(),
+    ]);
+    assert_eq!(moved.status.code(), Some(3), "{moved:?}");
+    assert!(
+        !elsewhere.exists(),
+        "nothing is saved or made without the lock"
+    );
+
     let cancelled = fixture.quip(&["model", "cancel", "qwen4-standard"]);
     assert!(cancelled.status.success(), "{cancelled:?}");
     assert_eq!(text(&cancelled.stdout), "Cancelled.\n");
@@ -183,4 +209,17 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     assert_eq!(recorded["jobs"][0]["id"], id.as_str());
     let offline = fixture.quip(&["model", "cancel", &id]);
     assert_eq!(offline.status.code(), Some(8), "{offline:?}");
+    // In the background needs the service: without one, a state, and no
+    // download in this terminal.
+    let detached = fixture.quip(&["model", "install", "qwen4-standard", "--detach"]);
+    assert_eq!(detached.status.code(), Some(8), "{detached:?}");
+    let said = text(&detached.stderr);
+    assert!(
+        said.starts_with("quip: No Quip service is running, so nothing can install "),
+        "{said}"
+    );
+    assert!(
+        said.contains("quip model download qwen4-standard"),
+        "{said}"
+    );
 }

@@ -30,18 +30,14 @@ pub(super) struct JobRecord {
     /// The requests answered with this job, so a repeated one gets it again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) command_ids: Vec<CommandId>,
-    /// The directory the request asked to save as the model's location.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) requested_destination: Option<PathBuf>,
     pub(super) job: ModelJob,
 }
 
 impl JobRecord {
-    pub(super) fn new(job: ModelJob, command_id: CommandId, destination: Option<PathBuf>) -> Self {
+    pub(super) fn new(job: ModelJob, command_id: CommandId) -> Self {
         Self {
             schema_version: JOB_SCHEMA_VERSION,
             command_ids: vec![command_id],
-            requested_destination: destination,
             job,
         }
     }
@@ -50,6 +46,9 @@ impl JobRecord {
 /// The open jobs directory.
 pub(super) struct JobStore {
     directory: Directory,
+    /// Tests make every write fail while it is set.
+    #[cfg(test)]
+    pub(super) fail_writes: std::sync::atomic::AtomicBool,
 }
 
 impl JobStore {
@@ -57,6 +56,8 @@ impl JobStore {
     pub(super) fn open(state: &Path) -> SettingsResult<Self> {
         Ok(Self {
             directory: Directory::create(&jobs_directory(state))?,
+            #[cfg(test)]
+            fail_writes: Default::default(),
         })
     }
 
@@ -67,6 +68,12 @@ impl JobStore {
     }
 
     pub(super) fn save(&self, record: &JobRecord) -> SettingsResult<()> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(SettingsError::Io(io::Error::other(
+                "injected write failure",
+            )));
+        }
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|_| SettingsError::Invalid("a model job could not be encoded"))?;
         if bytes.len() > MAX_JOB_BYTES {

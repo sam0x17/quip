@@ -3,10 +3,14 @@
 //!
 //! `install` asks the service to download and verify a curated model, then
 //! follows the job by polling it, with the download progress display on a
-//! terminal. Ctrl-C stops following and leaves the job running. Without a
-//! running service the model downloads in this terminal, as `quip model
-//! download` does. A service from before model jobs answers with a refusal
-//! it could not read the request, shown as the state that it is older.
+//! terminal. Ctrl-C stops following and leaves the job running. A service
+//! that is restarting, or draining to restart, is waited for and asked
+//! again with the same request. Without a service the model downloads in
+//! this terminal, as `quip model download` does, unless `--detach` asked
+//! for the background. A service from before model jobs answers with a
+//! refusal it could not read the request, shown as the state that it is
+//! older. The service never writes the settings, so `--destination` is
+//! saved here first, as `quip model download --destination` saves it.
 
 use super::{ModelAction, ModelCancel, ModelDownload, ModelInstall, ModelListing, model_name};
 use crate::{
@@ -14,16 +18,20 @@ use crate::{
     exit::{CliExit, ExitCode, connect_error, is_no_daemon},
     probe_cli::{Clock, CtrlC, Interrupts, SystemClock},
 };
-use quip_models::{catalog::catalog_entry, download::DownloadProgress};
+use quip_models::{
+    catalog::{CatalogEntry, catalog_entry},
+    download::DownloadProgress,
+};
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths,
-    daemon_state::{DaemonTransition, daemon_transition},
+    daemon_state::{DaemonTransition, daemon_transition, is_connection_dropped, is_draining},
     models::read_jobs,
     refused_as_older, refused_unread,
 };
 use quip_types::{
     ClientAction, CommandId, ErrorCode, ModelCommand, ModelFailureKind, ModelInstallRequest,
-    ModelJob, ModelJobPhase, ModelReply, ProtocolError, ServerResult, models::older_service_state,
+    ModelJob, ModelJobPhase, ModelReply, ProtocolError, ServerResult,
+    models::{older_build_state, older_service_state},
 };
 use std::{
     error::Error,
@@ -43,8 +51,14 @@ const POLL: Duration = Duration::from_millis(500);
 const RESTART_WAIT: Duration = Duration::from_secs(120);
 /// How long it waits for a service nothing is known to start again.
 const GONE_WAIT: Duration = Duration::from_secs(10);
+/// How long the command asks a running service which job holds a model's
+/// lock before it says only that another process does.
+const HOLDER_WAIT: Duration = Duration::from_secs(5);
 
 const RESTARTING: &str = "The Quip service is restarting; the download continues when it is back.";
+const RESTARTING_BEFORE_START: &str =
+    "The Quip service is restarting; the install starts when it is back.";
+const BACK: &str = "The Quip service is back.";
 
 /// Run `quip model install`, `jobs` or `cancel`.
 pub(crate) async fn run(paths: &RuntimePaths, action: &ModelAction) -> Result<()> {
@@ -60,8 +74,9 @@ pub(crate) async fn run(paths: &RuntimePaths, action: &ModelAction) -> Result<()
 
 /// Why the service did not answer a request.
 pub(crate) enum Unanswered {
-    /// No Quip service answered: none runs, or it is restarting.
-    /// `coming_back` when its service manager is starting it again.
+    /// No Quip service answered: none runs, it is restarting, or it drains
+    /// to restart and took nothing. `coming_back` when its service manager
+    /// is starting it again, or it drains.
     Gone {
         coming_back: bool,
     },
@@ -131,22 +146,77 @@ impl JobService for Service<'_> {
                         "the Quip service answered a model request with something else".into(),
                     ));
                 }
-                Err(RuntimeError::Remote(error)) => return Err(Unanswered::Refused(error)),
-                Err(_) => self.client = None,
+                Err(error) => match lost(error) {
+                    Lost::Dropped => self.client = None,
+                    Lost::Draining => {
+                        self.client = None;
+                        return Err(Unanswered::Gone { coming_back: true });
+                    }
+                    Lost::Answered(unanswered) => return Err(unanswered),
+                },
             }
         }
         Err(self.gone())
     }
 }
 
-/// A refusal as the command reports it. A service that could not read the
-/// request is older than model jobs, which is a state with a next step.
+/// What a request that failed on an open connection means.
+pub(crate) enum Lost {
+    /// The service closed the connection, as one that stops does: connect
+    /// again once before it counts as gone.
+    Dropped,
+    /// The service drains to stop, as for an update or a restart, and took
+    /// nothing: the same request goes to the service that starts next.
+    Draining,
+    /// The service answered, or this client could not read its answer.
+    Answered(Unanswered),
+}
+
+/// How the command treats `error` from a request on an open connection.
+/// Only a dropped connection or a draining service can mean the service is
+/// going; an answer this client cannot read means it runs another build.
+pub(crate) fn lost(error: RuntimeError) -> Lost {
+    if is_draining(&error) {
+        return Lost::Draining;
+    }
+    if is_connection_dropped(&error) {
+        return Lost::Dropped;
+    }
+    Lost::Answered(match error {
+        RuntimeError::Remote(error) => Unanswered::Refused(error),
+        error @ (RuntimeError::Json(_) | RuntimeError::FrameTooLarge) => Unanswered::Failed(
+            format!(
+                "this quip cannot read the Quip service's answer ({error}); if Quip was \
+                 updated, run quip restart so the service matches this quip"
+            )
+            .into(),
+        ),
+        error => Unanswered::Failed(Box::new(error)),
+    })
+}
+
+/// The state that a refusal from a service older than this client stands
+/// for: one that cannot read model requests is older than model installs,
+/// and one that refuses this client's protocol is an older build, which may
+/// well have them. `None` for any other refusal.
+fn older_state(error: &ProtocolError, model: Option<&str>) -> Option<String> {
+    if !refused_unread(error) || refused_as_older(error) {
+        return None;
+    }
+    Some(match error.code {
+        ErrorCode::VersionMismatch => older_build_state(model),
+        _ => older_service_state(model),
+    })
+}
+
+/// A refusal as the command reports it. A service older than this client
+/// is a state with a next step.
 fn refusal(error: ProtocolError, model: Option<&str>) -> Box<dyn Error> {
+    if let Some(state) = older_state(&error, model) {
+        return Box::new(CliExit::new(ExitCode::Blocked, state));
+    }
     if refused_as_older(&error) {
         return Box::new(CliExit::new(ExitCode::Blocked, error.message));
-    }
-    if refused_unread(&error) {
-        return Box::new(CliExit::new(ExitCode::Blocked, older_service_state(model)));
     }
     let code = match error.code {
         ErrorCode::NotFound => ExitCode::NotFound,
@@ -293,7 +363,7 @@ pub(crate) async fn follow(
         match service.request(ModelCommand::Job { job: job.id }).await {
             Ok(ModelReply::Job(next)) => {
                 if gone_since.take().is_some() {
-                    screen.line("The Quip service is back.");
+                    screen.line(BACK);
                 }
                 job = *next;
                 screen.show(&job);
@@ -385,21 +455,89 @@ pub(crate) fn report(followed: &Followed) -> (ExitCode, String) {
     }
 }
 
-/// Start the job for `request`. `None` when no service is running.
+/// How asking the service for a job went.
+#[derive(Debug)]
+pub(crate) enum Started {
+    Job(Box<ModelJob>),
+    /// No Quip service answered. `waited` when one was restarting and did
+    /// not come back in time.
+    NoService {
+        waited: bool,
+    },
+}
+
+/// Start the job for `request`. A service that is restarting, or drains
+/// to restart, is a state on `screen`: the same request goes again until
+/// it is back, for as long as [`follow`] waits for a restart.
 pub(crate) async fn start(
     service: &mut impl JobService,
     request: &ModelInstallRequest,
-) -> Result<Option<ModelJob>> {
-    match service
-        .request(ModelCommand::Install(request.clone()))
-        .await
-    {
-        Ok(ModelReply::Job(job)) => Ok(Some(*job)),
-        Ok(_) => Err("the Quip service answered an install with something other than a job".into()),
-        Err(Unanswered::Gone { .. }) => Ok(None),
-        Err(Unanswered::Refused(error)) => Err(refusal(error, Some(&request.model))),
-        Err(Unanswered::Failed(error)) => Err(error),
+    screen: &mut Screen,
+    mut clock: impl Clock,
+) -> Result<Started> {
+    let mut gone_since: Option<Duration> = None;
+    loop {
+        match service
+            .request(ModelCommand::Install(request.clone()))
+            .await
+        {
+            Ok(ModelReply::Job(job)) => {
+                if gone_since.is_some() {
+                    screen.line(BACK);
+                }
+                return Ok(Started::Job(job));
+            }
+            Ok(_) => {
+                return Err(
+                    "the Quip service answered an install with something other than a job".into(),
+                );
+            }
+            Err(Unanswered::Gone { coming_back }) => {
+                let now = clock.now();
+                let since = match gone_since {
+                    Some(since) => since,
+                    None if !coming_back => return Ok(Started::NoService { waited: false }),
+                    None => {
+                        screen.line(RESTARTING_BEFORE_START);
+                        *gone_since.insert(now)
+                    }
+                };
+                let wait = if coming_back { RESTART_WAIT } else { GONE_WAIT };
+                if now.saturating_sub(since) >= wait {
+                    return Ok(Started::NoService { waited: true });
+                }
+                clock.sleep(POLL).await;
+            }
+            Err(Unanswered::Refused(error)) => return Err(refusal(error, Some(&request.model))),
+            Err(Unanswered::Failed(error)) => return Err(error),
+        }
     }
+}
+
+/// What `install` does when no service answered: download in this
+/// terminal, or with `--detach`, which asked for the background, stop
+/// with the state. The text says why.
+pub(crate) fn without_service(
+    waited: bool,
+    detach: bool,
+    entry: &CatalogEntry,
+) -> std::result::Result<String, CliExit> {
+    let why = if waited {
+        "The Quip service did not come back"
+    } else {
+        "No Quip service is running"
+    };
+    let (name, id) = (model_name(entry), entry.id);
+    if detach {
+        return Err(CliExit::new(
+            ExitCode::Unreachable,
+            format!(
+                "{why}, so nothing can install {name} in the background; start it with quip \
+                 start, or run quip model download {id} to download in this terminal."
+            ),
+        ));
+    }
+    Ok(format!("{why}, so {name} downloads in this terminal."))
 }
 
 async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
@@ -418,23 +556,26 @@ async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
         .as_deref()
         .map(super::absolute)
         .transpose()?;
+    if let Some(destination) = &destination {
+        super::save_location(paths, entry, destination).await?;
+    }
     let request = ModelInstallRequest {
         command_id: CommandId::new(),
         model: entry.id.into(),
-        destination: destination.clone(),
     };
     let mut service = Service::new(paths);
-    let Some(job) = start(&mut service, &request).await? else {
-        eprintln!(
-            "The Quip service is not running, so {} downloads in this terminal.",
-            model_name(entry)
-        );
-        let download = ModelAction::Download(ModelDownload {
-            model: Some(entry.id.into()),
-            model_flag: None,
-            destination,
-        });
-        return super::run(&paths.config, &download).await;
+    let mut screen = Screen::terminal();
+    let job = match start(&mut service, &request, &mut screen, SystemClock).await? {
+        Started::Job(job) => *job,
+        Started::NoService { waited } => {
+            eprintln!("{}", without_service(waited, args.detach, entry)?);
+            let download = ModelAction::Download(ModelDownload {
+                model: Some(entry.id.into()),
+                model_flag: None,
+                destination,
+            });
+            return super::run(&paths.config, Some(paths), &download).await;
+        }
     };
     if args.detach {
         println!(
@@ -449,14 +590,7 @@ async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
         "Model job {} installs {} in the Quip service; Ctrl-C stops following it, not the job.",
         job.id, job.name
     );
-    let followed = follow(
-        &mut service,
-        job,
-        &mut Screen::terminal(),
-        SystemClock,
-        CtrlC::new(),
-    )
-    .await?;
+    let followed = follow(&mut service, job, &mut screen, SystemClock, CtrlC::new()).await?;
     match report(&followed) {
         (ExitCode::Ok, text) => {
             println!("{text}");
@@ -467,24 +601,25 @@ async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
 }
 
 /// Whether the jobs come from a running service, its records, or nowhere.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
     Running,
     NotRunning,
-    Older,
+    /// The service is older than this client; the state says how.
+    Older(String),
 }
 
 impl Source {
-    fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             Self::Running => "running",
             Self::NotRunning => "not_running",
-            Self::Older => "older",
+            Self::Older(_) => "older",
         }
     }
 
     /// What the listing says about where its jobs come from.
-    fn note(self) -> Option<String> {
+    fn note(&self) -> Option<String> {
         match self {
             Self::Running => None,
             Self::NotRunning => Some(
@@ -492,7 +627,7 @@ impl Source {
                  unfinished ones continue when it starts."
                     .into(),
             ),
-            Self::Older => Some(older_service_state(None)),
+            Self::Older(state) => Some(state.clone()),
         }
     }
 }
@@ -516,17 +651,17 @@ pub(crate) async fn listed(
             jobs.reverse();
             Ok((Source::NotRunning, jobs))
         }
-        Err(Unanswered::Refused(error)) if refused_unread(&error) && !refused_as_older(&error) => {
-            Ok((Source::Older, Vec::new()))
-        }
-        Err(Unanswered::Refused(error)) => Err(refusal(error, None)),
+        Err(Unanswered::Refused(error)) => match older_state(&error, None) {
+            Some(state) => Ok((Source::Older(state), Vec::new())),
+            None => Err(refusal(error, None)),
+        },
         Err(Unanswered::Failed(error)) => Err(error),
     }
 }
 
 async fn jobs(paths: &RuntimePaths, listing: &ModelListing) -> Result<()> {
     let (source, jobs) = listed(&mut Service::new(paths), paths).await?;
-    let written = write_jobs(source, &jobs, listing.json, io::stdout().lock());
+    let written = write_jobs(&source, &jobs, listing.json, io::stdout().lock());
     // A reader that hangs up early, such as `head`, is not an error.
     match written {
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -538,7 +673,7 @@ async fn jobs(paths: &RuntimePaths, listing: &ModelListing) -> Result<()> {
 /// next step under it. Where the jobs come from goes first, or into the
 /// object.
 pub(crate) fn write_jobs(
-    source: Source,
+    source: &Source,
     jobs: &[ModelJob],
     json: bool,
     mut output: impl Write,
@@ -574,8 +709,10 @@ pub(crate) fn write_jobs(
     Ok(())
 }
 
-/// The job `text` names: its ID, the start of one, or a model with an
-/// unfinished job.
+/// The job `text` names: its ID, a unique start or end of one of at least
+/// four characters, or a model with an unfinished job. An ID starts with
+/// its creation time, so jobs of the same weeks share their first
+/// characters; its last ones are random.
 pub(crate) fn resolve<'a>(jobs: &'a [ModelJob], text: &str) -> Result<&'a ModelJob> {
     if let Some(job) = jobs.iter().find(|job| job.id.to_string() == text) {
         return Ok(job);
@@ -595,7 +732,10 @@ pub(crate) fn resolve<'a>(jobs: &'a [ModelJob], text: &str) -> Result<&'a ModelJ
     }
     let matching: Vec<&ModelJob> = if text.len() >= 4 {
         jobs.iter()
-            .filter(|job| job.id.to_string().starts_with(text))
+            .filter(|job| {
+                let id = job.id.to_string();
+                id.starts_with(text) || id.ends_with(text)
+            })
             .collect()
     } else {
         Vec::new()
@@ -635,9 +775,7 @@ pub(crate) async fn cancel_job(
             )
             .into());
         }
-        Source::Older => {
-            return Err(CliExit::new(ExitCode::Blocked, older_service_state(None)).into());
-        }
+        Source::Older(state) => return Err(CliExit::new(ExitCode::Blocked, state).into()),
     }
     let target = resolve(&jobs, text)?;
     if ends(target.phase) {
@@ -688,4 +826,63 @@ async fn cancel(paths: &RuntimePaths, args: &ModelCancel) -> Result<()> {
     let text = cancel_job(&mut Service::new(paths), paths, &args.job).await?;
     println!("{text}");
     Ok(())
+}
+
+/// The service's job that holds `model`'s lock: one of the model's that is
+/// checking, downloading or verifying. `None` when the service does not
+/// answer, or no job of it holds the lock.
+pub(crate) async fn installing(service: &mut impl JobService, model: &str) -> Option<ModelJob> {
+    let reply = service
+        .request(ModelCommand::Jobs {
+            since_revision: None,
+        })
+        .await;
+    let Ok(ModelReply::Jobs(list)) = reply else {
+        return None;
+    };
+    list.jobs.into_iter().find(|job| {
+        job.model == model
+            && matches!(
+                job.phase,
+                ModelJobPhase::Checking | ModelJobPhase::Downloading | ModelJobPhase::Verifying
+            )
+    })
+}
+
+/// What a command that needs `entry`'s lock says when another process
+/// holds it: the service's job when one of its jobs does, with how to
+/// follow or stop it, else another Quip process. Both exit 3.
+pub(crate) fn lock_held(job: Option<&ModelJob>, entry: &CatalogEntry) -> CliExit {
+    let name = model_name(entry);
+    let text = match job {
+        Some(job) => format!(
+            "The Quip service is installing {name} as model job {id} ({phase}, {progress}); quip \
+             model install {model} follows it, and quip model cancel {id} stops it and keeps \
+             its files.",
+            id = job.id,
+            phase = job.phase.as_str(),
+            progress = job.progress_line(),
+            model = entry.id,
+        ),
+        None => format!(
+            "Another Quip process is downloading {name} into its directory; run this again once \
+             it has finished."
+        ),
+    };
+    CliExit::new(ExitCode::Blocked, text)
+}
+
+/// [`lock_held`] for `entry`, asking the service at `paths`, when there is
+/// one, which of its jobs holds the lock.
+pub(crate) async fn lock_holder(paths: Option<&RuntimePaths>, entry: &CatalogEntry) -> CliExit {
+    let job = match paths {
+        Some(paths) => {
+            tokio::time::timeout(HOLDER_WAIT, installing(&mut Service::new(paths), entry.id))
+                .await
+                .ok()
+                .flatten()
+        }
+        None => None,
+    };
+    lock_held(job.as_ref(), entry)
 }

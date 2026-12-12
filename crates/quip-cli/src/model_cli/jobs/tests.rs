@@ -1,6 +1,8 @@
 use super::*;
 use crate::{Action, Arguments};
 use clap::Parser;
+use quip_runtime::NEWER_DAEMON_HINT;
+use quip_types::SHUTDOWN_ADMISSION_CLOSED;
 use quip_types::{ModelJobFailure, ModelJobId, ModelJobList, ModelJobProgress};
 use std::{
     collections::VecDeque,
@@ -13,6 +15,11 @@ use std::{
 const ID: &str = "01938a3e-9a4b-7cc0-8000-0000000000aa";
 const UNREADABLE: &str = "the daemon cannot read this request (unknown variant `models`); if Quip \
                           was updated, run `quip restart` so the daemon matches this client";
+/// A protocol-10 service's answer to a protocol-11 client: older, yet it
+/// may have model installs.
+const MISMATCH: &str = "protocol 11 is unsupported; daemon uses 10; upgrade client/daemon \
+                        together; the daemon is older than this client: if Quip was updated, run \
+                        `quip restart`";
 
 /// A service that answers from a script and counts the requests.
 struct Fake {
@@ -111,6 +118,27 @@ fn installed() -> ModelJob {
             "Qwen4 35B A3B Standard is installed in /models/qwen4-standard.",
             1_000_000,
         )
+    }
+}
+
+fn request() -> ModelInstallRequest {
+    ModelInstallRequest {
+        command_id: CommandId::new(),
+        model: "qwen4-standard".into(),
+    }
+}
+
+fn entry() -> &'static CatalogEntry {
+    catalog_entry("qwen4-standard").unwrap()
+}
+
+fn draining() -> std::result::Result<ModelReply, Unanswered> {
+    match lost(RuntimeError::Remote(ProtocolError::new(
+        ErrorCode::Busy,
+        SHUTDOWN_ADMISSION_CLOSED,
+    ))) {
+        Lost::Draining => Err(Unanswered::Gone { coming_back: true }),
+        _ => panic!("a draining service is restarting"),
     }
 }
 
@@ -281,12 +309,7 @@ async fn a_restarting_service_is_a_state_and_following_resumes_when_it_is_back()
     let lines = lines.lock().unwrap().clone();
     assert_eq!(
         lines,
-        [
-            "Starting.",
-            RESTARTING,
-            "The Quip service is back.",
-            installed().message.as_str()
-        ]
+        ["Starting.", RESTARTING, BACK, installed().message.as_str()]
     );
 }
 
@@ -314,46 +337,230 @@ async fn a_service_that_does_not_come_back_ends_following_with_where_the_job_is(
     assert!(text.contains("continues when it starts again"), "{text}");
 }
 
+/// Start `request` on `fake` with a fake clock, and the lines it showed.
+async fn started(fake: &mut Fake, request: &ModelInstallRequest) -> (Result<Started>, Vec<String>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let result = start(
+        fake,
+        request,
+        &mut Screen::captured(Arc::clone(&lines)),
+        FakeClock(Duration::ZERO),
+    )
+    .await;
+    let lines = lines.lock().unwrap().clone();
+    (result, lines)
+}
+
 #[tokio::test]
 async fn an_older_service_is_a_state_and_other_refusals_keep_their_codes() {
-    let request = ModelInstallRequest {
-        command_id: CommandId::new(),
-        model: "qwen4-standard".into(),
-        destination: None,
-    };
+    let request = request();
     let mut older = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
         ErrorCode::InvalidRequest,
         UNREADABLE,
     )))]);
-    let error = start(&mut older, &request).await.unwrap_err();
+    let error = started(&mut older, &request).await.0.unwrap_err();
     assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
     assert_eq!(
         error.to_string(),
         older_service_state(Some("qwen4-standard"))
     );
 
+    // An older protocol says only that the build is older.
+    let mut mismatch = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
+        ErrorCode::VersionMismatch,
+        MISMATCH,
+    )))]);
+    let error = started(&mut mismatch, &request).await.0.unwrap_err();
+    assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
+    assert_eq!(error.to_string(), older_build_state(Some("qwen4-standard")));
+
+    // A newer one cannot be helped by a restart: its own words stay.
+    let newer = format!(
+        "protocol 10 is unsupported; daemon uses 11; upgrade client/daemon together\
+         {NEWER_DAEMON_HINT}"
+    );
+    let mut newer_service = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
+        ErrorCode::VersionMismatch,
+        newer.clone(),
+    )))]);
+    let error = started(&mut newer_service, &request).await.0.unwrap_err();
+    assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
+    assert_eq!(error.to_string(), newer);
+
     let mut refusing = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
         ErrorCode::NotFound,
         "qwen4-standard is not a curated model; quip model available lists them",
     )))]);
-    let error = start(&mut refusing, &request).await.unwrap_err();
+    let error = started(&mut refusing, &request).await.0.unwrap_err();
     assert_eq!(exit_code(error.as_ref()), ExitCode::NotFound);
 
-    let mut conflict = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
-        ErrorCode::Conflict,
-        "already being installed",
-    )))]);
-    let error = start(&mut conflict, &request).await.unwrap_err();
-    assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
-
-    // No service: the caller downloads in this terminal instead.
+    // No service: the caller downloads in this terminal instead, at once.
     let mut absent = Fake::new([Err(Unanswered::Gone { coming_back: false })]);
-    assert!(start(&mut absent, &request).await.unwrap().is_none());
+    let (result, lines) = started(&mut absent, &request).await;
+    assert!(
+        matches!(result.unwrap(), Started::NoService { waited: false }),
+        "{lines:?}"
+    );
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(absent.sent.len(), 1);
 
     let mut running = Fake::new([reply(job(ModelJobPhase::Queued, "Starting.", 0))]);
-    let started = start(&mut running, &request).await.unwrap().unwrap();
-    assert_eq!(started.phase, ModelJobPhase::Queued);
+    let Started::Job(job) = started(&mut running, &request).await.0.unwrap() else {
+        panic!("expected the job");
+    };
+    assert_eq!(job.phase, ModelJobPhase::Queued);
     assert_eq!(running.sent, [ModelCommand::Install(request)]);
+}
+
+/// A service that drains for an update or restart, or that its manager is
+/// starting again, is a state: the same request goes to the service that
+/// comes back, which a second terminal download would only race.
+#[tokio::test]
+async fn an_install_waits_for_a_restarting_service_and_sends_the_same_request_again() {
+    let request = request();
+    let mut fake = Fake::new([
+        draining(),
+        Err(Unanswered::Gone { coming_back: true }),
+        Err(Unanswered::Gone { coming_back: true }),
+        reply(job(ModelJobPhase::Queued, "Starting.", 0)),
+    ]);
+    let (result, lines) = started(&mut fake, &request).await;
+    let Started::Job(job) = result.unwrap() else {
+        panic!("expected the job: {lines:?}");
+    };
+    assert_eq!(job.id.to_string(), ID);
+    assert_eq!(lines, [RESTARTING_BEFORE_START, BACK]);
+    assert_eq!(fake.sent.len(), 4);
+    assert!(
+        fake.sent
+            .iter()
+            .all(|sent| *sent == ModelCommand::Install(request.clone())),
+        "the same command ID each time: {:?}",
+        fake.sent
+    );
+
+    // One that does not come back in time leaves the terminal download.
+    let mut gone = Fake::new((0..1000).map(|_| draining()));
+    let (result, lines) = started(&mut gone, &request).await;
+    assert!(matches!(
+        result.unwrap(),
+        Started::NoService { waited: true }
+    ));
+    assert_eq!(lines, [RESTARTING_BEFORE_START]);
+    assert_eq!(
+        gone.sent.len() as u128,
+        RESTART_WAIT.as_millis() / POLL.as_millis() + 1
+    );
+}
+
+#[test]
+fn without_a_service_an_install_downloads_here_unless_it_was_to_run_in_the_background() {
+    assert_eq!(
+        without_service(false, false, entry()).unwrap(),
+        format!(
+            "No Quip service is running, so {} downloads in this terminal.",
+            model_name(entry())
+        )
+    );
+    assert!(
+        without_service(true, false, entry())
+            .unwrap()
+            .starts_with("The Quip service did not come back, so ")
+    );
+    let detached = without_service(false, true, entry()).unwrap_err();
+    assert_eq!(detached.code(), ExitCode::Unreachable);
+    let text = detached.to_string();
+    assert!(text.contains("nothing can install"), "{text}");
+    assert!(text.contains("quip start"), "{text}");
+    assert!(
+        text.contains("quip model download qwen4-standard"),
+        "{text}"
+    );
+}
+
+/// Only a dropped connection or a draining service mean the service is
+/// going. An answer this quip cannot read, as a later build's, says to
+/// restart; it is not a missing service, which would download here too.
+#[test]
+fn only_a_dropped_connection_or_a_drain_count_as_the_service_going() {
+    let dropped = RuntimeError::Io(io::Error::from(io::ErrorKind::UnexpectedEof));
+    assert!(matches!(lost(dropped), Lost::Dropped));
+    assert!(matches!(
+        lost(RuntimeError::Remote(ProtocolError::new(
+            ErrorCode::Busy,
+            format!("{SHUTDOWN_ADMISSION_CLOSED}; the Quip service is stopping"),
+        ))),
+        Lost::Draining
+    ));
+    let busy = lost(RuntimeError::Remote(ProtocolError::new(
+        ErrorCode::Busy,
+        "a capacity probe holds new work",
+    )));
+    assert!(matches!(
+        busy,
+        Lost::Answered(Unanswered::Refused(ProtocolError {
+            code: ErrorCode::Busy,
+            ..
+        }))
+    ));
+    let unreadable = serde_json::from_str::<ModelReply>(r#"{"type":"later","data":{}}"#)
+        .map_err(RuntimeError::from)
+        .unwrap_err();
+    let Lost::Answered(Unanswered::Failed(error)) = lost(unreadable) else {
+        panic!("an unreadable answer is a failure");
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("cannot read the Quip service's answer"),
+        "{text}"
+    );
+    assert!(text.contains("quip restart"), "{text}");
+}
+
+#[test]
+fn a_held_lock_names_the_service_job_that_holds_it() {
+    let downloading = job(ModelJobPhase::Downloading, "Downloading.", 400_000);
+    let held = lock_held(Some(&downloading), entry());
+    assert_eq!(held.code(), ExitCode::Blocked);
+    assert_eq!(
+        held.to_string(),
+        format!(
+            "The Quip service is installing {} as model job {ID} (downloading, 400.0 kB of \
+             1.0 MB); quip model install qwen4-standard follows it, and quip model cancel {ID} \
+             stops it and keeps its files.",
+            model_name(entry())
+        )
+    );
+    let other = lock_held(None, entry());
+    assert_eq!(other.code(), ExitCode::Blocked);
+    assert!(
+        other
+            .to_string()
+            .starts_with("Another Quip process is downloading "),
+        "{other}"
+    );
+}
+
+#[tokio::test]
+async fn only_a_job_that_holds_the_lock_is_named() {
+    let list = |jobs: Vec<ModelJob>| Ok(ModelReply::Jobs(ModelJobList { revision: 1, jobs }));
+    let other_model = ModelJob {
+        model: "qwen4-abliterated".into(),
+        ..job(ModelJobPhase::Downloading, "Downloading.", 10)
+    };
+    let queued = job(ModelJobPhase::Queued, "Waiting.", 10);
+    let verifying = job(ModelJobPhase::Verifying, "Verifying.", 10);
+    let mut fake = Fake::new([
+        list(vec![other_model.clone(), queued.clone()]),
+        list(vec![other_model, queued, verifying.clone()]),
+        Err(Unanswered::Gone { coming_back: false }),
+    ]);
+    assert_eq!(installing(&mut fake, "qwen4-standard").await, None);
+    assert_eq!(
+        installing(&mut fake, "qwen4-standard").await,
+        Some(verifying)
+    );
+    assert_eq!(installing(&mut fake, "qwen4-standard").await, None);
 }
 
 #[test]
@@ -403,7 +610,7 @@ fn end_states_have_the_shared_exit_codes() {
 
 fn written(source: Source, jobs: &[ModelJob], json: bool) -> String {
     let mut output = Vec::new();
-    write_jobs(source, jobs, json, &mut output).unwrap();
+    write_jobs(&source, jobs, json, &mut output).unwrap();
     String::from_utf8(output).unwrap()
 }
 
@@ -452,8 +659,12 @@ fn jobs_list_as_text_and_as_json() {
     assert_eq!(value["service"], "running");
     assert!(value.get("message").is_none());
     assert_eq!(value["jobs"][0]["phase"], "installed");
-    let older: serde_json::Value =
-        serde_json::from_str(&written(Source::Older, &[], true)).unwrap();
+    let older: serde_json::Value = serde_json::from_str(&written(
+        Source::Older(older_service_state(None)),
+        &[],
+        true,
+    ))
+    .unwrap();
     assert_eq!(older["service"], "older");
     assert_eq!(older["jobs"], serde_json::json!([]));
     assert_eq!(older["message"], older_service_state(None));
@@ -490,6 +701,9 @@ fn cancel_finds_a_job_by_its_id_the_start_of_it_or_its_model() {
     );
     let error = resolve(&jobs, "ffff").unwrap_err();
     assert_eq!(exit_code(error.as_ref()), ExitCode::NotFound);
+    // The end of an ID is random, so a few characters of it find one job.
+    assert_eq!(resolve(&jobs, "00aa").unwrap().id, unfinished.id);
+    assert_eq!(resolve(&jobs, "00bb").unwrap().id, other);
     // Too short to be the start of an ID.
     let error = resolve(&jobs, "019").unwrap_err();
     assert_eq!(exit_code(error.as_ref()), ExitCode::NotFound);
@@ -548,4 +762,12 @@ async fn cancel_says_what_is_kept_and_needs_a_running_service() {
     let error = cancel_job(&mut older, &paths, ID).await.unwrap_err();
     assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
     assert_eq!(error.to_string(), older_service_state(None));
+
+    let mut mismatch = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
+        ErrorCode::VersionMismatch,
+        MISMATCH,
+    )))]);
+    let error = cancel_job(&mut mismatch, &paths, ID).await.unwrap_err();
+    assert_eq!(exit_code(error.as_ref()), ExitCode::Blocked);
+    assert_eq!(error.to_string(), older_build_state(None));
 }

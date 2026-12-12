@@ -29,10 +29,13 @@ pub enum ModelCommand {
     },
     /// One job, answered [`ModelReply::Job`], or `not_found`.
     Job { job: ModelJobId },
-    /// Download and verify a curated model. A model with an unfinished job
-    /// gets that job back, whichever client started it, and so does a
-    /// repeated `command_id`. One model downloads at a time; the others wait
-    /// as `queued`.
+    /// Download and verify a curated model into its saved location. A model
+    /// with an unfinished job gets that job back, whichever client started
+    /// it, and so does a repeated `command_id`. One model downloads at a
+    /// time; the others wait as `queued`. The service never writes the
+    /// settings: a client that wants another directory saves it as the
+    /// model's location first, as `quip model download --destination` does,
+    /// and a job takes the location saved when it runs.
     Install(ModelInstallRequest),
     /// Stop a job that has not finished. Its partial files are kept, and a
     /// later install continues from them. Answered with the job once it has
@@ -47,10 +50,6 @@ pub struct ModelInstallRequest {
     pub command_id: CommandId,
     /// A catalog ID, such as `qwen4-standard`.
     pub model: String,
-    /// An absolute directory to save as the model's location before the
-    /// download, as `quip model download --destination` does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<PathBuf>,
 }
 
 /// The answer to a [`ModelCommand`].
@@ -260,14 +259,26 @@ pub enum ModelFailureKind {
 /// What a client shows instead of an error when the daemon cannot read a
 /// model request because it is older than model installs.
 pub fn older_service_state(model: Option<&str>) -> String {
-    let here = match model {
-        Some(model) => format!("quip model download {model}"),
-        None => "quip model download ID".to_owned(),
-    };
     format!(
         "This Quip service is older than model installs; it updates at its next restart. Run \
-         quip restart, or {here} to download in this terminal."
+         quip restart, or {} to download in this terminal.",
+        download_command(model)
     )
+}
+
+/// What a client shows instead of an error when the daemon refuses every
+/// request of this client's protocol because its build is older. It may have
+/// model installs, so this names only the older build.
+pub fn older_build_state(model: Option<&str>) -> String {
+    format!(
+        "This Quip service is older than this quip; it updates at its next restart. Run quip \
+         restart, or {} to download in this terminal.",
+        download_command(model)
+    )
+}
+
+fn download_command(model: Option<&str>) -> String {
+    format!("quip model download {}", model.unwrap_or("ID"))
 }
 
 /// Decimal bytes with one decimal place, as `12.3 GB`. Downloads use decimal

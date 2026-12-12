@@ -1,24 +1,29 @@
 //! The model job service against a loopback Hugging Face ([`hub`]):
 //! installs, resumed transfers, refusals, cancels, restarts, the queue, the
-//! lock shared with `quip model download`, the disk checks, and the same
-//! through a daemon.
+//! lock shared with `quip model download`, the saved location, the disk
+//! checks, pruning and failed writes, and the same through a daemon, with a
+//! chat running beside a download.
 
 mod hub;
 
 use super::{
-    ModelEnvironment, ModelService,
+    Entry, KEPT_FINISHED_JOBS, ModelEnvironment, ModelService, Next, Outcome,
     disk::RECHECK_BYTES,
     jobs_directory, read_jobs,
     records::{JobRecord, JobStore},
     source::ModelSource,
+    storage,
 };
 use crate::{
-    Client, RuntimeError, RuntimePaths, refused_unread,
+    Client, ExecutionConfig, RuntimeError, RuntimePaths, refused_unread,
     server::{ServeOptions, serve_with_options},
     settings::{SettingsError, SettingsStore},
 };
 use hub::{FILES, FakeDisk, Fault, Hub, HubSource, STALL, WEIGHTS, WEIGHTS_BYTES, content};
-use quip_models::download::{DownloadOptions, RetryPolicy};
+use quip_models::{
+    catalog::catalog_entry,
+    download::{DownloadCancellation, DownloadError, DownloadOptions, RetryPolicy},
+};
 use quip_test_support::{
     bounded::{DEFAULT, bounded, bounded_for},
     http::CapturedRequest,
@@ -26,15 +31,15 @@ use quip_test_support::{
 use quip_types::*;
 use std::{
     fs,
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, UnixStream},
     sync::oneshot,
     task::JoinHandle,
 };
@@ -119,8 +124,18 @@ impl Fixture {
 
     /// Start a daemon whose model jobs use the hub, and connect.
     async fn daemon(&self, disk: FakeDisk) -> (Daemon, Client) {
+        self.daemon_with(disk, None).await
+    }
+
+    /// [`Self::daemon`] with chats that ask `execution`'s model.
+    async fn daemon_with(
+        &self,
+        disk: FakeDisk,
+        execution: Option<ExecutionConfig>,
+    ) -> (Daemon, Client) {
         let (stop, stopped) = oneshot::channel::<()>();
         let options = ServeOptions {
+            execution,
             models: Some(self.environment(disk)),
             ..ServeOptions::default()
         };
@@ -170,8 +185,23 @@ fn request(model: &str) -> ModelInstallRequest {
     ModelInstallRequest {
         command_id: CommandId::new(),
         model: model.into(),
-        destination: None,
     }
+}
+
+/// A private directory, made as a user's would be.
+fn private_directory(path: &Path) -> PathBuf {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+    path.canonicalize().unwrap()
+}
+
+/// A job's record as the service wrote it, with the fields a test checks.
+fn record(paths: &RuntimePaths, job: &ModelJob) -> serde_json::Value {
+    let path = jobs_directory(&paths.state).join(format!("{}.json", job.id));
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
 fn reply(result: ServerResult) -> ModelReply {
@@ -523,18 +553,14 @@ async fn a_service_stopped_mid_download_resumes_the_job_when_it_starts_again() {
     service.shutdown().await;
 }
 
-/// A crash leaves the record as the job last was; the next start puts it
-/// back in the queue. A record of another schema is not touched.
-#[tokio::test]
-async fn a_job_a_crash_left_downloading_runs_again_and_other_records_are_left_alone() {
-    let fixture = fixture().await;
-    let now = crate::now_ms();
-    let crashed = ModelJob {
+/// A job as a record holds it, in `phase`, created at `created_at`.
+fn recorded_job(model: &str, phase: ModelJobPhase, created_at: u64) -> ModelJob {
+    ModelJob {
         id: ModelJobId::new(),
-        model: MODEL.into(),
-        name: "Fixture qwen4-standard".into(),
-        phase: ModelJobPhase::Downloading,
-        message: "Downloading Fixture qwen4-standard from Hugging Face.".into(),
+        model: model.into(),
+        name: format!("Fixture {model}"),
+        phase,
+        message: format!("{} Fixture {model}.", phase.as_str()),
         next_step: None,
         failure: None,
         progress: ModelJobProgress {
@@ -545,35 +571,64 @@ async fn a_job_a_crash_left_downloading_runs_again_and_other_records_are_left_al
             eta_seconds: Some(262),
             ..ModelJobProgress::default()
         },
-        destination: Some(fixture.destination(MODEL)),
-        created_at: now,
-        updated_at: now,
-    };
-    JobStore::open(&fixture.paths.state)
+        destination: None,
+        created_at,
+        updated_at: created_at,
+    }
+}
+
+fn write_record(paths: &RuntimePaths, job: &ModelJob) {
+    JobStore::open(&paths.state)
         .unwrap()
-        .save(&JobRecord::new(crashed.clone(), CommandId::new(), None))
+        .save(&JobRecord::new(job.clone(), CommandId::new()))
         .unwrap();
-    let later = jobs_directory(&fixture.paths.state).join(format!("{}.json", ModelJobId::new()));
-    let later_record = r#"{"schema_version":2,"job":{"phase":"verifying"}}"#;
+}
+
+/// Write `text` as the record file of a new job ID, as another build would.
+fn write_foreign_record(paths: &RuntimePaths, text: &str) -> PathBuf {
+    let path = jobs_directory(&paths.state).join(format!("{}.json", ModelJobId::new()));
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&later)
+        .open(&path)
         .unwrap()
-        .write_all(later_record.as_bytes())
+        .write_all(text.as_bytes())
         .unwrap();
+    path
+}
 
-    let service = fixture.start(FakeDisk::free(PLENTY)).await;
-    let job = settled(&service, crashed.id).await;
-    assert_eq!(job.phase, ModelJobPhase::Installed, "{job:#?}");
-    assert_eq!(job.created_at, crashed.created_at);
-    let ModelReply::Jobs(listed) = list(&service, None).await else {
-        panic!("expected the jobs");
-    };
-    assert_eq!(listed.jobs, vec![job]);
-    service.shutdown().await;
-    assert_eq!(fs::read_to_string(&later).unwrap(), later_record);
+/// A crash leaves the record as the job last was, in any phase that runs;
+/// the next start puts it back in the queue. A record of another schema is
+/// not touched.
+#[tokio::test]
+async fn a_job_a_crash_left_running_runs_again_and_other_records_are_left_alone() {
+    for phase in [
+        ModelJobPhase::Checking,
+        ModelJobPhase::Downloading,
+        ModelJobPhase::Verifying,
+    ] {
+        let fixture = fixture().await;
+        let crashed = ModelJob {
+            destination: Some(fixture.destination(MODEL)),
+            ..recorded_job(MODEL, phase, crate::now_ms())
+        };
+        write_record(&fixture.paths, &crashed);
+        let later_record = r#"{"schema_version":2,"job":{"phase":"verifying"}}"#;
+        let later = write_foreign_record(&fixture.paths, later_record);
+
+        let service = fixture.start(FakeDisk::free(PLENTY)).await;
+        let job = settled(&service, crashed.id).await;
+        assert_eq!(job.phase, ModelJobPhase::Installed, "{phase:?}: {job:#?}");
+        assert_eq!(job.created_at, crashed.created_at);
+        let ModelReply::Jobs(listed) = list(&service, None).await else {
+            panic!("expected the jobs");
+        };
+        assert_eq!(listed.jobs, vec![job]);
+        service.shutdown().await;
+        assert_eq!(fs::read_to_string(&later).unwrap(), later_record);
+        fixture.assert_files(MODEL);
+    }
 }
 
 #[tokio::test]
@@ -598,16 +653,6 @@ async fn one_model_downloads_at_a_time_and_repeated_requests_get_the_same_job() 
     assert_eq!(install(&service, request(MODEL)).await.id, first.id);
     assert_eq!(install(&service, first_request).await.id, first.id);
     assert_eq!(install(&service, second_request).await.id, second.id);
-    // Unless it names another directory.
-    let elsewhere = refused(
-        &service,
-        ModelCommand::Install(ModelInstallRequest {
-            destination: Some(fixture.root.path().join("elsewhere")),
-            ..request(MODEL)
-        }),
-    )
-    .await;
-    assert_eq!(elsewhere.code, ErrorCode::Conflict, "{elsewhere:?}");
 
     let ModelReply::Jobs(listed) = list(&service, None).await else {
         panic!("expected the jobs");
@@ -691,7 +736,16 @@ async fn a_disk_without_room_for_the_model_and_its_margin_fails_before_downloadi
         "{}",
         job.message
     );
-    assert!(job.next_step.unwrap().starts_with("Free "));
+    // The terminal download keeps no margin, which the next step says.
+    assert_eq!(
+        job.next_step.unwrap(),
+        format!(
+            "Free {} there and run quip model install qwen4-standard again, which continues \
+             from the files already downloaded; quip model download qwen4-standard downloads \
+             in this terminal without the safety margin.",
+            models::human_bytes(TOTAL + (2 << 30) - (1 << 30))
+        )
+    );
     assert!(fixture.hub.http.requests().is_empty());
     service.shutdown().await;
 }
@@ -730,15 +784,6 @@ async fn requests_the_service_cannot_take_are_refused_with_the_reason() {
         unknown.message,
         "qwen9-huge is not a curated model; quip model available lists them"
     );
-    let relative = refused(
-        &service,
-        ModelCommand::Install(ModelInstallRequest {
-            destination: Some("models/here".into()),
-            ..request(MODEL)
-        }),
-    )
-    .await;
-    assert_eq!(relative.code, ErrorCode::InvalidRequest);
     let missing = ModelJobId::new();
     for command in [
         ModelCommand::Job { job: missing },
@@ -768,8 +813,10 @@ async fn requests_the_service_cannot_take_are_refused_with_the_reason() {
     assert_eq!(listed.jobs[0].id, id);
     settled(&service, id).await;
     service.shutdown().await;
+    // Worded as a daemon's drain, so a client waits for the next daemon.
     let stopping = refused(&service, ModelCommand::Install(request(OTHER))).await;
     assert_eq!(stopping.code, ErrorCode::Busy);
+    assert!(is_shutdown_refusal(&stopping), "{stopping:?}");
 }
 
 async fn ask(client: &mut Client, command: ModelCommand) -> ModelReply {
@@ -898,6 +945,507 @@ async fn a_daemon_restarted_mid_download_resumes_its_job() {
     daemon.stop().await;
 }
 
+/// Write `bytes` to `path` private to this user, as a download leaves it.
+fn write_private(path: &Path, bytes: &[u8]) {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+/// A job takes the location saved when it runs and never writes the
+/// settings. A download in a terminal that installed the model elsewhere
+/// while the job waited leaves the job nothing to download.
+#[tokio::test]
+async fn a_waiting_job_installs_where_the_model_is_saved_when_it_runs_and_writes_no_settings() {
+    let fixture = fixture().await;
+    fixture
+        .hub
+        .fault(&Hub::path(MODEL, WEIGHTS), Fault::Pause(SENT, STALL));
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let first = install(&service, request(MODEL)).await;
+    paused(&service, first.id).await;
+    let waiting = install(&service, request(OTHER)).await;
+    assert_eq!(waiting.phase, ModelJobPhase::Queued);
+
+    // Meanwhile `quip model download OTHER --destination ELSEWHERE` saves
+    // that location under the model's lock and installs the model there.
+    let elsewhere = private_directory(&fixture.root.path().join("elsewhere"));
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    {
+        let _lock = store.lock_model_download(OTHER).unwrap();
+        let entry = catalog_entry(OTHER).unwrap();
+        storage::model_destination(&store, &fixture.paths.config, entry, Some(&elsewhere)).unwrap();
+        for file in FILES {
+            write_private(&elsewhere.join(file), &content(OTHER, file));
+        }
+        fixture
+            .source
+            .verify(
+                &fixture.paths.config,
+                OTHER,
+                &elsewhere,
+                &DownloadCancellation::new(),
+                &mut |_| {},
+            )
+            .unwrap();
+    }
+    let settings = fixture.paths.config.join("settings.toml");
+    let saved = fs::read(&settings).unwrap();
+
+    assert_eq!(
+        cancel(&service, first.id).await.phase,
+        ModelJobPhase::Cancelled
+    );
+    let installed = settled(&service, waiting.id).await;
+    assert_eq!(installed.phase, ModelJobPhase::Installed, "{installed:#?}");
+    assert_eq!(installed.destination.as_deref(), Some(elsewhere.as_path()));
+    assert!(
+        fixture
+            .hub
+            .http
+            .requests()
+            .iter()
+            .all(|request| !request.path().starts_with("/qwen4-abliterated/")),
+        "nothing downloads again"
+    );
+    assert!(!fixture.destination(OTHER).exists());
+    assert_eq!(
+        fs::read(&settings).unwrap(),
+        saved,
+        "the service writes no settings"
+    );
+    service.shutdown().await;
+}
+
+/// A cancel that comes as the worker claims a job stops it before it
+/// starts: the job is claimed with its choice, so the cancel finds it
+/// running and stops it there.
+#[tokio::test]
+async fn a_cancel_as_the_job_is_claimed_stops_it_before_anything_downloads() {
+    let fixture = fixture().await;
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    // A job the worker was not told about, which this test claims the way
+    // the worker does.
+    let queued = recorded_job(MODEL, ModelJobPhase::Queued, crate::now_ms());
+    service.state().jobs.push(Entry {
+        record: JobRecord::new(queued.clone(), CommandId::new()),
+        retry_at: None,
+        unsaved: None,
+    });
+    let Next::Run(id, token) = service.next() else {
+        panic!("the queued job is claimed");
+    };
+    assert_eq!(id, queued.id);
+    assert!(
+        matches!(service.next(), Next::Idle),
+        "one job runs at a time"
+    );
+    let cancelling = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(ModelCommand::Cancel { job: id }).await }
+    });
+    bounded(async {
+        while !token.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    service.run(id, token).await;
+    let cancelled = job(reply(bounded(cancelling).await.unwrap().unwrap()));
+    assert_eq!(cancelled.phase, ModelJobPhase::Cancelled, "{cancelled:#?}");
+    assert!(fixture.hub.http.requests().is_empty());
+    assert!(!fixture.destination(MODEL).exists());
+    service.shutdown().await;
+}
+
+/// Pruning keeps the newest finished jobs and never removes a record whose
+/// phase this build does not know, such as a later build's paused job left
+/// by a rollback.
+#[tokio::test]
+async fn pruning_keeps_the_newest_finished_jobs_and_every_phase_it_does_not_know() {
+    let fixture = fixture().await;
+    let now = crate::now_ms();
+    let later = recorded_job(MODEL, ModelJobPhase::Queued, now - 1000);
+    let later_text = serde_json::to_string(&JobRecord::new(later.clone(), CommandId::new()))
+        .unwrap()
+        .replace(r#""phase":"queued""#, r#""phase":"paused""#);
+    JobStore::open(&fixture.paths.state).unwrap();
+    let later_path = jobs_directory(&fixture.paths.state).join(format!("{}.json", later.id));
+    write_private(&later_path, later_text.as_bytes());
+    let cancelled: Vec<ModelJob> = (0..=KEPT_FINISHED_JOBS as u64)
+        .map(|index| recorded_job(OTHER, ModelJobPhase::Cancelled, now + index))
+        .collect();
+    for job in &cancelled {
+        write_record(&fixture.paths, job);
+    }
+    let file =
+        |job: &ModelJob| jobs_directory(&fixture.paths.state).join(format!("{}.json", job.id));
+
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    assert_eq!(
+        service.job(later.id).map(|job| job.phase),
+        Some(ModelJobPhase::Unknown)
+    );
+    // The new job is not the later build's: this build cannot run that one.
+    let id = install(&service, request(MODEL)).await.id;
+    assert_ne!(id, later.id);
+    assert!(
+        !file(&cancelled[0]).exists(),
+        "the oldest finished job goes"
+    );
+    assert_eq!(settled(&service, id).await.phase, ModelJobPhase::Installed);
+    bounded(async {
+        while file(&cancelled[1]).exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    service.shutdown().await;
+    assert_eq!(fs::read_to_string(&later_path).unwrap(), later_text);
+    for job in &cancelled[2..] {
+        assert!(file(job).exists(), "{job:#?}");
+    }
+    let recorded = read_jobs(&fixture.paths.state).unwrap();
+    let finished = recorded
+        .iter()
+        .filter(|job| job.phase.is_finished())
+        .count();
+    assert_eq!(finished, KEPT_FINISHED_JOBS);
+    assert!(recorded.iter().any(|job| job.id == later.id));
+}
+
+/// A revision from an earlier service, even one started in the same
+/// second with the same jobs, is never answered `unchanged`.
+#[tokio::test]
+async fn a_restarted_service_never_answers_unchanged_to_an_earlier_revision() {
+    let fixture = fixture().await;
+    let first = fixture.start(FakeDisk::free(PLENTY)).await;
+    let ModelReply::Jobs(before) = list(&first, None).await else {
+        panic!("expected the jobs");
+    };
+    first.shutdown().await;
+    let started = Instant::now();
+    let second = fixture.start(FakeDisk::free(PLENTY)).await;
+    let ModelReply::Jobs(after) = list(&second, Some(before.revision)).await else {
+        panic!(
+            "a new service answered an earlier service's revision unchanged ({:?} later)",
+            started.elapsed()
+        );
+    };
+    assert_ne!(after.revision, before.revision);
+    assert_eq!(after.jobs, before.jobs);
+    second.shutdown().await;
+}
+
+/// A cancel whose record cannot be written says that it may not outlast
+/// the service; once writes work, cancelling again writes it.
+#[tokio::test]
+async fn a_cancel_whose_record_cannot_be_written_says_it_may_not_last() {
+    let fixture = fixture().await;
+    fixture
+        .hub
+        .fault(&Hub::path(MODEL, WEIGHTS), Fault::Pause(SENT, STALL));
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let id = install(&service, request(MODEL)).await.id;
+    let running = paused(&service, id).await;
+    let store = service.0.store.as_ref().unwrap();
+    store.fail_writes.store(true, Ordering::SeqCst);
+    let cancelled = cancel(&service, id).await;
+    assert_eq!(cancelled.phase, ModelJobPhase::Cancelled, "{cancelled:#?}");
+    let step = cancelled.next_step.clone().unwrap();
+    assert_eq!(
+        step,
+        format!(
+            "The cancel could not be written to the job's record (injected write failure), so \
+             the job starts again if the Quip service restarts; quip model cancel {id} stops it \
+             then. quip model install qwen4-standard continues from the files already \
+             downloaded."
+        )
+    );
+    assert_eq!(
+        record(&fixture.paths, &running)["job"]["phase"],
+        "downloading"
+    );
+
+    store.fail_writes.store(false, Ordering::SeqCst);
+    let again = cancel(&service, id).await;
+    assert_eq!(
+        again.next_step.as_deref(),
+        Some("quip model install qwen4-standard continues from the files already downloaded.")
+    );
+    assert_eq!(
+        record(&fixture.paths, &running)["job"]["phase"],
+        "cancelled"
+    );
+    service.shutdown().await;
+}
+
+/// Another download writing the model's directory without its lock makes
+/// the job wait, as a held lock does.
+#[tokio::test]
+async fn a_directory_another_download_writes_makes_the_job_wait() {
+    let fixture = fixture().await;
+    let destination = private_directory(&fixture.destination(MODEL));
+    let staging = private_directory(&destination.join(".quip-download"));
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(staging.join("lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&held).unwrap();
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let id = install(&service, request(MODEL)).await.id;
+    let waiting = until(&service, id, "the job waits for the directory", |job| {
+        job.message.starts_with("Another Quip process")
+    })
+    .await;
+    assert_eq!(waiting.phase, ModelJobPhase::Queued);
+    assert!(fixture.hub.http.requests().is_empty());
+    drop(held);
+    let job = settled(&service, id).await;
+    assert_eq!(job.phase, ModelJobPhase::Installed, "{job:#?}");
+    fixture.assert_files(MODEL);
+    service.shutdown().await;
+}
+
+/// A disk that fills while files are written fails the job as a disk
+/// state with the free space, whichever layer reports it.
+#[tokio::test]
+async fn a_full_disk_while_writing_is_a_disk_state() {
+    let fixture = fixture().await;
+    let service = fixture.start(FakeDisk::free(1 << 20)).await;
+    let full = || io::Error::from_raw_os_error(rustix::io::Errno::NOSPC.raw_os_error());
+    for error in [
+        DownloadError::Io(full()),
+        DownloadError::Io(io::Error::from(ErrorKind::StorageFull)),
+        DownloadError::Artifact {
+            path: WEIGHTS.into(),
+            remote: None,
+            source: Box::new(DownloadError::Io(full())),
+        },
+    ] {
+        let Outcome::Failed {
+            failure,
+            message,
+            next_step,
+        } = service.download_failure("Fixture qwen4-standard", MODEL, "/models/here", &error)
+        else {
+            panic!("{error} is a failure");
+        };
+        assert_eq!(failure.kind, ModelFailureKind::DiskSpace, "{error}");
+        assert!(failure.resumable);
+        assert_eq!(failure.free_bytes, Some(1 << 20));
+        assert_eq!(
+            message,
+            "The disk holding /models/here filled up while Fixture qwen4-standard downloaded \
+             (1.0 MB free)."
+        );
+        assert!(next_step.unwrap().starts_with("Free space there"));
+    }
+    // Other local failures are not about the disk.
+    let other = DownloadError::Io(io::Error::from(ErrorKind::PermissionDenied));
+    let Outcome::Failed { failure, .. } =
+        service.download_failure("Fixture qwen4-standard", MODEL, "/models/here", &other)
+    else {
+        panic!("a failure");
+    };
+    assert_eq!(failure.kind, ModelFailureKind::Download);
+    assert!(matches!(
+        service.download_failure(
+            "Fixture qwen4-standard",
+            MODEL,
+            "/models/here",
+            &DownloadError::Busy
+        ),
+        Outcome::Busy
+    ));
+    service.shutdown().await;
+}
+
+/// The design's case: a chat keeps answering while a model downloads in
+/// the same daemon.
+#[tokio::test]
+async fn a_chat_answers_while_a_model_installs() {
+    let fixture = fixture().await;
+    let weights = Hub::path(MODEL, WEIGHTS);
+    fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        provider.local_addr().unwrap()
+    );
+    let answer = "Answered during the download.";
+    let model = tokio::spawn(async move {
+        let (stream, _) = provider.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(stream.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": answer}, "finish_reason": "stop"}]
+        });
+        let events = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{events}",
+            events.len()
+        );
+        let mut stream = stream.into_inner();
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let execution = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    let (daemon, mut client) = fixture
+        .daemon_with(FakeDisk::free(PLENTY), Some(execution))
+        .await;
+    let started = job(ask(&mut client, ModelCommand::Install(request(MODEL))).await);
+    poll(&mut client, started.id, "the transfer pauses", |job| {
+        job.progress.present_bytes >= 300 + SENT as u64
+    })
+    .await;
+
+    let cwd = private_directory(&fixture.root.path().join("project"));
+    let opened = bounded(client.request(ClientAction::OpenEphemeral {
+        request: Box::new(CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: cwd.to_string_lossy().into_owned(),
+            name: String::new(),
+            environment: None,
+        })),
+        environment: InlineEnvironment(String::new()),
+    }))
+    .await
+    .unwrap();
+    let ServerResult::Command(opened) = opened else {
+        panic!("expected the chat, got {opened:?}");
+    };
+    let CommandResult::Session(session) = opened.result else {
+        panic!("expected the chat");
+    };
+    let turn = bounded(
+        client.request(ClientAction::StartTurn(Box::new(CommandRequest::new(
+            Command::BeginTurn {
+                id: RunId::new(),
+                session_id: session.id,
+                branch_id: session.active_branch,
+                expected_revision: 0,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "Are you there?"),
+                supersede: None,
+            },
+        )))),
+    )
+    .await
+    .unwrap();
+    let ServerResult::Command(turn) = turn else {
+        panic!("expected the turn, got {turn:?}");
+    };
+    let CommandResult::Run(run) = turn.result else {
+        panic!("expected the run");
+    };
+    let finished = bounded_for(DEFAULT, "the chat's turn", async {
+        loop {
+            let ServerResult::Run(run) = client
+                .request(ClientAction::GetRun { run_id: run.id })
+                .await
+                .unwrap()
+            else {
+                panic!("expected the run");
+            };
+            if !matches!(run.state, RunState::Running | RunState::Waiting) {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(finished.state, RunState::Completed, "{:?}", finished.reason);
+    bounded(model).await.unwrap();
+
+    // The download is where it was, still running.
+    let during = job(ask(&mut client, ModelCommand::Job { job: started.id }).await);
+    assert_eq!(during.phase, ModelJobPhase::Downloading, "{during:#?}");
+    let cancelled = job(ask(&mut client, ModelCommand::Cancel { job: started.id }).await);
+    assert_eq!(cancelled.phase, ModelJobPhase::Cancelled);
+    drop(client);
+    daemon.stop().await;
+}
+
+/// The CI rule, here too: the service's model code never names the Pirate
+/// Face mirror's module or fetch, so it cannot reach the fallback.
+#[test]
+fn the_model_service_never_names_the_mirror() {
+    let reach = [
+        ["mirror", "::"].concat(),
+        ["::", "mirror"].concat(),
+        ["fetch", "_model"].concat(),
+        ["Fallback", "::On"].concat(),
+    ];
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources = vec![root.join("models.rs")];
+    let mut pending = vec![root.join("models")];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                sources.push(path);
+            }
+        }
+    }
+    assert!(sources.len() >= 7, "{sources:?}");
+    for path in sources {
+        let text = fs::read_to_string(&path).unwrap();
+        for (number, line) in text.lines().enumerate() {
+            let bytes = line.as_bytes();
+            for pattern in &reach {
+                for (at, _) in line.match_indices(pattern.as_str()) {
+                    let end = at + pattern.len();
+                    let starts_word = pattern.as_bytes()[0] != b':';
+                    let ends_word = !pattern.ends_with(':');
+                    let before = starts_word && at > 0 && word(bytes[at - 1]);
+                    let after = ends_word && end < bytes.len() && word(bytes[end]);
+                    assert!(
+                        before || after,
+                        "{}:{}: the model service names the mirror: {}",
+                        path.display(),
+                        number + 1,
+                        line.trim()
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The catalog source the daemon uses: the platform's pinned files, and a
 /// model whose receipt matches counts as installed without reading them.
 #[cfg(any(
@@ -925,9 +1473,66 @@ fn the_catalog_source_plans_the_pinned_files_and_trusts_a_matching_receipt() {
 
     assert_eq!(CatalogSource.verified(&config, MODEL, &weights), None);
     platform_weights::sparse_verified_fixture(&config, MODEL, &weights);
+    let canonical = weights.canonicalize().unwrap();
     assert_eq!(
         CatalogSource.verified(&config, MODEL, &weights),
-        Some(weights.canonicalize().unwrap())
+        Some(canonical.clone())
     );
     assert_eq!(CatalogSource.verified(&config, OTHER, &weights), None);
+
+    // Verifying goes through the receipts `quip model download` writes: a
+    // directory whose receipt matches is checked again without hashing,
+    // and keeps its receipt. On Linux the check also reads each GGUF
+    // header, which the sparse stand-ins do not have.
+    let verified = CatalogSource.verify(
+        &config,
+        MODEL,
+        &weights,
+        &DownloadCancellation::new(),
+        &mut |_| {},
+    );
+    if cfg!(target_os = "linux") {
+        assert!(verified.is_err(), "{verified:?}");
+    } else {
+        assert_eq!(verified, Ok(canonical.clone()));
+    }
+    assert_eq!(
+        platform_weights::verified_model_path(&config, MODEL, &weights).unwrap(),
+        canonical
+    );
+    // A file of another size fails at once, and loses its receipt's match.
+    let other = config.join("models").join(OTHER);
+    platform_weights::sparse_verified_fixture(&config, OTHER, &other);
+    let first = &plan_files(OTHER)[0];
+    fs::OpenOptions::new()
+        .write(true)
+        .open(other.join(first.path()))
+        .unwrap()
+        .set_len(first.size() - 1)
+        .unwrap();
+    let refused = CatalogSource.verify(
+        &config,
+        OTHER,
+        &other,
+        &DownloadCancellation::new(),
+        &mut |_| {},
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(CatalogSource.verified(&config, OTHER, &other), None);
+    assert!(platform_weights::verified_model_path(&config, OTHER, &other).is_err());
+}
+
+/// The pinned files of `model` on this platform.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn plan_files(model: &str) -> Vec<quip_models::download::Artifact> {
+    use super::source::CatalogSource;
+    CatalogSource
+        .plan(model)
+        .unwrap()
+        .manifest
+        .artifacts()
+        .to_vec()
 }

@@ -1,4 +1,7 @@
-use quip_types::{models::older_service_state, *};
+use quip_types::{
+    models::{older_build_state, older_service_state},
+    *,
+};
 use serde_json::json;
 
 fn round_trip<T>(value: &T, wire: serde_json::Value)
@@ -42,21 +45,8 @@ fn model_commands_have_stable_wire_forms() {
         &ModelCommand::Install(ModelInstallRequest {
             command_id: COMMAND.parse().unwrap(),
             model: "qwen4-standard".into(),
-            destination: None,
         }),
         json!({"type": "install", "data": {"command_id": COMMAND, "model": "qwen4-standard"}}),
-    );
-    round_trip(
-        &ModelCommand::Install(ModelInstallRequest {
-            command_id: COMMAND.parse().unwrap(),
-            model: "qwen4-standard".into(),
-            destination: Some("/models/qwen".into()),
-        }),
-        json!({"type": "install", "data": {
-            "command_id": COMMAND,
-            "model": "qwen4-standard",
-            "destination": "/models/qwen",
-        }}),
     );
     // The family is a client action like any other, and a newer client
     // sends it at the same protocol version.
@@ -223,9 +213,16 @@ fn progress_reads_as_one_line() {
     };
     assert_eq!(queued.progress_line(), "12.3 GB of 62.1 GB");
     let state = older_service_state(Some("qwen4-standard"));
+    assert!(state.contains("older than model installs"), "{state}");
     assert!(state.contains("quip restart"), "{state}");
     assert!(
         state.contains("quip model download qwen4-standard"),
         "{state}"
     );
+    // A protocol mismatch says only that the build is older: such a
+    // service may install models.
+    let state = older_build_state(None);
+    assert!(state.contains("older than this quip"), "{state}");
+    assert!(!state.contains("model installs"), "{state}");
+    assert!(state.contains("quip model download ID"), "{state}");
 }

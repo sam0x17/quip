@@ -7,7 +7,10 @@ use quip_models::download::{DownloadCancellation, DownloadError};
 pub(crate) use quip_runtime::models::storage::existing_location;
 use quip_runtime::models::storage::{self, model_destination};
 pub(crate) use quip_runtime::models::storage::{platform_manifest, platform_weights};
-use quip_runtime::settings::{Settings, SettingsError, SettingsStore};
+use quip_runtime::{
+    RuntimePaths,
+    settings::{Settings, SettingsError, SettingsStore},
+};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -68,7 +71,7 @@ impl ModelAction {
 pub(crate) struct ModelInstall {
     /// Curated model to install, such as qwen4-standard; quip model available lists them.
     model: String,
-    /// Save and use an override directory for this model.
+    /// Save an override directory for this model before the service installs it there.
     #[arg(long, value_name = "DIRECTORY")]
     destination: Option<PathBuf>,
     /// Start the job and return at once instead of following it.
@@ -78,7 +81,7 @@ pub(crate) struct ModelInstall {
 
 #[derive(Args)]
 pub(crate) struct ModelCancel {
-    /// The job: its ID, the start of its ID, or a model with an unfinished job.
+    /// The job: its ID, a unique start or end of its ID, or a model with an unfinished job.
     job: String,
 }
 
@@ -103,7 +106,14 @@ pub(crate) struct ModelDownload {
     destination: Option<PathBuf>,
 }
 
-pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
+/// Run a model command that works without the service. `service` names the
+/// directories of the Quip service, which `download` asks which job holds
+/// the model's lock when it cannot take it.
+pub(crate) async fn run(
+    config: &Path,
+    service: Option<&RuntimePaths>,
+    action: &ModelAction,
+) -> Result<()> {
     let args = match action {
         ModelAction::Download(args) => args,
         ModelAction::Install(_) | ModelAction::Jobs(_) | ModelAction::Cancel(_) => {
@@ -139,7 +149,7 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
     let _download_lock = match store.lock_model_download(model.id) {
         Ok(lock) => lock,
         Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
-            return Err(DownloadError::Busy.into());
+            return Err(jobs::lock_holder(service, model).await.into());
         }
         Err(error) => return Err(error.into()),
     };
@@ -194,6 +204,42 @@ fn destination(
         model,
         override_path.as_deref(),
     )?)
+}
+
+/// Save `destination` as `model`'s location for `quip model install`,
+/// under the model's lock, as `quip model download --destination` saves
+/// it. The service never writes the settings, so its job takes the saved
+/// location when it runs. A location saved already is left as it is, so
+/// naming it again follows a running job instead of waiting for its lock.
+pub(crate) async fn save_location(
+    paths: &RuntimePaths,
+    model: &CatalogEntry,
+    destination: &Path,
+) -> Result<()> {
+    let config = absolute(&paths.config)?;
+    let store = SettingsStore::open(&config)?;
+    let saved = match store.load() {
+        Ok(snapshot) => Some(snapshot.settings),
+        Err(SettingsError::Missing) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(settings) = &saved
+        && let Ok(current) = settings.model_storage.destination(&config, model.id)
+        && let (Ok(current), Ok(wanted)) =
+            (existing_location(&current), existing_location(destination))
+        && current == wanted
+    {
+        return Ok(());
+    }
+    let _lock = match store.lock_model_download(model.id) {
+        Ok(lock) => lock,
+        Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(jobs::lock_holder(Some(paths), model).await.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    model_destination(&store, &config, model, Some(destination))?;
+    Ok(())
 }
 
 /// Verify `model` in `directory`, which the progress line names as `shown`.
@@ -343,6 +389,41 @@ mod tests {
         } else {
             assert_eq!(*platform_source(model), model.mac_artifact);
         }
+    }
+
+    /// `quip model install --destination` saves the location itself,
+    /// under the model's lock, before it asks the service, which never
+    /// writes the settings. Naming the saved location again needs no lock,
+    /// so it follows a running job; another one waits for nobody and says
+    /// who holds the lock.
+    #[tokio::test]
+    async fn an_install_saves_its_location_first_and_a_saved_one_needs_no_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let paths = RuntimePaths::new(home.join("state"), home.join(".quip")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+        let wanted = home.join("models here");
+        save_location(&paths, model, &wanted).await.unwrap();
+        assert!(wanted.is_dir());
+        let saved = store.load().unwrap().settings;
+        assert_eq!(saved.model_storage.locations.get(model.id), Some(&wanted));
+
+        // A running job holds the lock.
+        let held = store.lock_model_download(model.id).unwrap();
+        save_location(&paths, model, &wanted).await.unwrap();
+        let elsewhere = home.join("elsewhere");
+        let error = save_location(&paths, model, &elsewhere).await.unwrap_err();
+        let exit = error.downcast_ref::<crate::exit::CliExit>().unwrap();
+        assert_eq!(exit.code(), crate::exit::ExitCode::Blocked);
+        assert!(
+            exit.to_string()
+                .starts_with("Another Quip process is downloading "),
+            "{exit}"
+        );
+        assert!(!elsewhere.exists());
+        assert!(store.load().unwrap().settings == saved, "nothing is saved");
+        drop(held);
     }
 
     #[test]

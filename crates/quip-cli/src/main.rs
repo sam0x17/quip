@@ -694,11 +694,14 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             let paths = runtime_paths(arguments.state_dir, arguments.config_dir)?;
             return model_cli::jobs::run(&paths, command).await;
         }
+        // `download` asks the service which job holds a model's lock it
+        // cannot take, when the service's directories are known.
+        let service = runtime_paths(arguments.state_dir, arguments.config_dir.clone()).ok();
         let config = match arguments.config_dir {
             Some(config) => config,
             None => RuntimePaths::from_environment()?.config,
         };
-        return model_cli::run(&config, command).await;
+        return model_cli::run(&config, service.as_ref(), command).await;
     }
     let paths = runtime_paths(arguments.state_dir, arguments.config_dir)?;
     // The models are listed before piped input is read or a chat opens, and
