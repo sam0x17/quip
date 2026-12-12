@@ -1465,8 +1465,8 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 `[thinking.models]` map of model IDs to levels), `[goals]`
 (`resume_after_restart`), `[ui]` (`tui_mode`, `double_escape_action`,
 `tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
-`autocomplete_max_visible`, `skill_commands`, and the `[ui.terminal]` table,
-with the values listed under "Terminal preferences") and `[images]` (`auto_resize`,
+`autocomplete_max_visible`, `skill_commands`, `copy_on_select`, and the
+`[ui.terminal]` table, with the values listed under "Terminal preferences") and `[images]` (`auto_resize`,
 `block_images`). The daemon applies `[context]` at the next turn, as the
 compaction section above describes, and `[thinking]` at the next turn, as the
 chat model section below describes. It reads `[goals]` when it starts, as
@@ -1483,9 +1483,9 @@ table and ignores it, and reports its apply class as `unused`. A build from
 before `[ui.terminal]` refuses a file that has it, even an empty one, and
 names `terminal`, so remove the table before rolling back to one. A save that
 returns its last key to the default removes the table unless a comment sits on
-its header. A build from before `skill_commands` likewise refuses a file that
-sets it, which only `false` does, and names the key, so remove the line before
-rolling back to one.
+its header. A build from before `skill_commands` and `copy_on_select` likewise
+refuses a file that sets either, which only `false` does, and names the key,
+so remove the line before rolling back to one.
 `[thinking].default` takes any of seven levels, `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
 whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
@@ -6983,7 +6983,7 @@ reports.
 | Alt-Enter | Queue a follow-up during a turn |
 | Ctrl-G | Edit the draft in your external editor |
 | Ctrl-Z | Suspend the terminal client. Use `fg` to return to the same draft while the daemon continues working |
-| Ctrl-X | Copy the last assistant reply on the active branch. In fullscreen, ` Copied! ` flashes at the top right instead of a transcript notice |
+| Ctrl-X | Copy the last assistant reply on the active branch. In fullscreen, ` Copied! ` flashes at the top right instead of a transcript notice. In fullscreen with `[ui] copy_on_select = false`, a transcript or editor selection is copied instead, with the selection's flash, and stays selected |
 | Shift-Ctrl-D | Write the debug log, as `/debug` does, from anywhere in the chat |
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
@@ -6995,11 +6995,11 @@ reports.
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Click | Fullscreen only: show one more level of one item. A row of several calls opens into collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A click toggles a settled tool box, thinking block, or skill, compaction or branch-summary card between its collapsed and expanded forms. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. A click on a row of the startup listing expands or collapses it as Ctrl-O does. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
 | Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
-| Mouse drag | Fullscreen only: select transcript or editor text and copy it, joined into its logical lines, when the button comes up |
-| Double / triple click | Fullscreen only: select a word or a whole wrapped line, in the transcript or the editor, and copy it. Keep the button down and drag to extend by words or lines |
+| Mouse drag | Fullscreen only: select transcript or editor text and copy it, joined into its logical lines, when the button comes up, unless `[ui] copy_on_select` is `false` |
+| Double / triple click | Fullscreen only: select a word or a whole wrapped line, in the transcript or the editor, and copy it as a drag does. Keep the button down and drag to extend by words or lines |
 | Click in the editor | Fullscreen only: move the editor's cursor to the clicked character, or past a row's text to the end of that row, and close the completion menu |
 | Shift-click | Fullscreen only: extend the transcript selection from its anchor, in terminals that pass Shift-click on, such as iTerm2 and Terminal.app |
-| Right-click, Cmd-C, Ctrl-Shift-C, Ctrl-Insert | Fullscreen only: copy the selection again. Plain Ctrl-C does too while a selection shows, and Esc clears it, while the editor takes keys |
+| Right-click, Cmd-C, Ctrl-Shift-C, Ctrl-Insert | Fullscreen only: copy the selection, again when its release copied it. Plain Ctrl-C does too while a selection shows, and Esc clears it, while the editor takes keys |
 | Esc | Interrupt an active turn, bringing its queued messages back to the editor in a chat where Enter can start the turn over, or return from the picker to an attached chat |
 | Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
@@ -8263,7 +8263,8 @@ start. The **Terminal interface** page of `/settings` changes it at once in
 the terminal that uses it. `quip settings set`, as in `quip settings set
 ui.quiet_startup true`, or an edit of the file changes them for terminals
 started afterward; an open chat keeps the values it started with, except
-`skill_commands` and `[ui.terminal]`, which `/reload` reads again. If the
+`skill_commands`, `copy_on_select` and `[ui.terminal]`, which `/reload` reads
+again. If the
 settings cannot be read, the terminal uses the defaults and says why once a
 chat opens.
 
@@ -8276,6 +8277,7 @@ chat opens.
 | `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
 | `skill_commands` | `true` (default), `false` | Whether the slash menu lists each skill as `skill:name`. Off, a typed `/skill:name` still sends the skill |
+| `copy_on_select` | `true` (default), `false` | Whether releasing a fullscreen mouse selection, in the transcript or the editor, copies it. Off, the selection stays without a copy, and Ctrl-X copies it instead of the last assistant reply |
 
 `[ui.terminal]` says what the terminal can show, over what Quip detects:
 

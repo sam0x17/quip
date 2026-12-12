@@ -727,6 +727,106 @@ fn ctrl_x_flashes_copied_in_fullscreen_while_copy_and_regular_mode_add_a_notice(
 }
 
 #[test]
+fn with_copy_on_select_off_a_release_copies_nothing_and_ctrl_x_copies_the_selection() {
+    const NOTICE: &str = "Copied last agent message to clipboard";
+    let ctrl_x = key(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
+    app.apply_ui(UiPreferences {
+        copy_on_select: false,
+        ..UiPreferences::default()
+    });
+    let (tx, mut rx) = mpsc::channel(4);
+    // Without a selection, Ctrl+X copies the last assistant message.
+    app.key(ctrl_x, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyLastAssistant(_))));
+    app.update(Update::Clipboard {
+        message: NOTICE.into(),
+        copied: true,
+    });
+    assert_eq!(flash_texts(&app), ["Copied!"]);
+    app.flashes.clear();
+
+    // A drag selects without copying, and the highlight shows what Ctrl+X takes.
+    let row = find_row(&terminal, "Reply 02 line one");
+    let column = screen(&terminal)[usize::from(row)]
+        .find("Reply 02")
+        .unwrap() as u16;
+    app.event(mouse(DOWN, column, row), &tx);
+    app.event(mouse(DRAG, column + 7, row), &tx);
+    app.event(mouse(UP, column + 7, row), &tx);
+    assert!(rx.try_recv().is_err());
+    redraw(&mut app, &mut terminal);
+    assert_eq!(reversed(&terminal, row).trim_end(), "Reply 02");
+    // Ctrl+X copies the selection through the worker and keeps it, with the selection's
+    // flash.
+    app.key(ctrl_x, &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02"));
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    assert_eq!(flash_texts(&app), ["Copied 8 chars"]);
+    assert!(app.selection.bounds().is_some());
+    redraw(&mut app, &mut terminal);
+    assert_eq!(reversed(&terminal, row).trim_end(), "Reply 02");
+    // A double and a triple click select a word and a line without copying either.
+    app.event(mouse(DOWN, column + 1, row), &tx);
+    app.event(mouse(UP, column + 1, row), &tx);
+    app.event(mouse(DOWN, column + 1, row), &tx);
+    app.event(mouse(UP, column + 1, row), &tx);
+    assert_eq!(
+        app.selection.text(&app.selection_rows()).as_deref(),
+        Some("Reply")
+    );
+    app.event(mouse(DOWN, column + 1, row), &tx);
+    app.event(mouse(UP, column + 1, row), &tx);
+    assert_eq!(
+        app.selection.text(&app.selection_rows()).as_deref(),
+        Some("Reply 02 line one")
+    );
+    assert!(rx.try_recv().is_err());
+    // A second Ctrl+X while the copy runs only says so.
+    app.key(ctrl_x, &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02 line one"));
+    app.key(ctrl_x, &tx);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        flash_texts(&app),
+        ["Copied 8 chars", "Copy already in progress"]
+    );
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    app.flashes.clear();
+
+    // Turned back on, a release copies, and Ctrl+X copies the last assistant message even
+    // with a selection, as before.
+    app.apply_ui(UiPreferences::default());
+    app.event(mouse(DOWN, column, row), &tx);
+    app.event(mouse(DRAG, column + 4, row), &tx);
+    app.event(mouse(UP, column + 4, row), &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply"));
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    app.key(ctrl_x, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyLastAssistant(_))));
+    app.update(Update::Clipboard {
+        message: NOTICE.into(),
+        copied: true,
+    });
+
+    // Regular mode has no selection, so Ctrl+X copies the last assistant message there.
+    let (mut app, _terminal) = fullscreen_chat(1, 60, 20);
+    app.apply_ui(UiPreferences {
+        copy_on_select: false,
+        ..UiPreferences::default()
+    });
+    app.fullscreen = false;
+    app.key(ctrl_x, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyLastAssistant(_))));
+    app.update(Update::Clipboard {
+        message: NOTICE.into(),
+        copied: true,
+    });
+    assert!(app.flashes.is_empty());
+    assert!(transcript_text(&mut app).contains(NOTICE));
+}
+
+#[test]
 fn focus_loss_ends_a_drag_and_keeps_what_it_selected_without_copying() {
     use crossterm::event::Event;
     let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);

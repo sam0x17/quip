@@ -83,6 +83,28 @@ fn a_click_in_the_editor_moves_its_cursor_over_wraps_wide_characters_and_padding
 }
 
 #[test]
+fn with_copy_on_select_off_an_editor_selection_is_copied_by_ctrl_x_and_kept() {
+    let (mut app, terminal) = chat("one two/three four", 60, 0);
+    app.preferences.ui.copy_on_select = false;
+    let (tx, mut rx) = mpsc::channel(4);
+    let at = cell(&terminal, "two/three");
+    click(&mut app, &tx, (at.0 + 1, at.1));
+    click(&mut app, &tx, (at.0 + 1, at.1));
+    assert_eq!(app.editor.selected_text(), Some("two/three"));
+    assert!(rx.try_recv().is_err());
+    app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "two/three"));
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    // The copy keeps the selection and the draft, so the next key still replaces it.
+    assert_eq!(app.editor.selected_text(), Some("two/three"));
+    assert_eq!(app.editor.text(), "one two/three four");
+    // A right click still copies it.
+    let right = MouseEventKind::Down(MouseButton::Right);
+    app.event(mouse(right, at.0, at.1), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "two/three"));
+}
+
+#[test]
 fn double_and_triple_clicks_and_drags_select_in_the_editor_and_copy_on_release() {
     let (mut app, mut terminal) = chat("one two/three four\nsecond line", 60, 0);
     let (tx, mut rx) = mpsc::channel(4);

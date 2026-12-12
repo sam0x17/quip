@@ -383,9 +383,9 @@ impl App {
             // The keybinding file read again. A file that cannot be read
             // keeps the keymap in use.
             self.apply_keybindings(client.keybindings);
-            // The saved skill switch, and what the terminal can show with
-            // the saved `[ui.terminal]`, so the theme below draws with its
-            // 24-bit color.
+            // The saved skill switch and copy on select, and what the
+            // terminal can show with the saved `[ui.terminal]`, so the theme
+            // below draws with its 24-bit color.
             if let Some(ui) = client.ui {
                 self.reload_ui(ui);
             }

@@ -148,9 +148,9 @@ impl App {
         }
     }
 
-    /// Applies a `[ui]` table. The tree filter and the double-Escape action
-    /// are read when they are used, the editor padding at each frame, and
-    /// the skill switch when the slash menu next opens. A changed
+    /// Applies a `[ui]` table. The tree filter, the double-Escape action and
+    /// copy on select are read when they are used, the editor padding at
+    /// each frame, and the skill switch when the slash menu next opens. A changed
     /// `[ui.terminal]` resolves what the terminal can show again, and a
     /// change of 24-bit color draws the theme again.
     pub(super) fn apply_ui(&mut self, ui: UiPreferences) {
@@ -167,12 +167,13 @@ impl App {
     }
 
     /// Applies what `/reload` reads again of a saved `[ui]` table, as the
-    /// reference agent's reload reads its settings again: the skill switch
-    /// and `[ui.terminal]`. The rest keeps the values the terminal started
-    /// with, or that `/settings` gave it. The theme is installed after this,
-    /// so a change of 24-bit color is drawn then.
+    /// reference agent's reload reads its settings again: the skill switch,
+    /// copy on select and `[ui.terminal]`. The rest keeps the values the
+    /// terminal started with, or that `/settings` gave it. The theme is
+    /// installed after this, so a change of 24-bit color is drawn then.
     pub(super) fn reload_ui(&mut self, ui: UiPreferences) {
         self.preferences.ui.skill_commands = ui.skill_commands;
+        self.preferences.ui.copy_on_select = ui.copy_on_select;
         self.input.menu.skill_commands = ui.skill_commands;
         self.apply_terminal_preferences(ui.terminal);
     }

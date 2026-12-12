@@ -1222,7 +1222,7 @@ fn a_reload_applies_the_saved_terminal_table_before_the_theme() {
 }
 
 #[test]
-fn a_reload_reads_the_skill_switch_again_and_keeps_the_rest_of_the_ui_table() {
+fn a_reload_reads_the_skill_switch_and_copy_on_select_again_and_keeps_the_rest_of_ui() {
     let config = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = themed_chat(config.path());
@@ -1257,25 +1257,29 @@ fn a_reload_reads_the_skill_switch_again_and_keeps_the_rest_of_the_ui_table() {
         ["→ skill:fix-slop  [u] Use fix-slop"]
     );
 
-    // A file saved elsewhere turns the menu's skills off at the next
-    // reload; the keys read only at startup keep their values.
+    // A file saved elsewhere turns the menu's skills and copy on select off
+    // at the next reload; the keys read only at startup keep their values.
     reload(
         &mut app,
         Some(UiPreferences {
             skill_commands: false,
+            copy_on_select: false,
             editor_padding_x: 3,
             ..UiPreferences::default()
         }),
     );
     assert!(!app.preferences.ui.skill_commands);
+    assert!(!app.preferences.ui.copy_on_select);
     assert_eq!(app.preferences.ui.editor_padding_x, 0);
     assert!(menu_rows(&mut app, "/skill:").is_empty());
 
-    // Settings that cannot be read keep the switch in use, and a saved one
-    // turns the skills back on.
+    // Settings that cannot be read keep both switches in use, and saved ones
+    // turn them back on.
     reload(&mut app, None);
     assert!(menu_rows(&mut app, "/skill:").is_empty());
+    assert!(!app.preferences.ui.copy_on_select);
     reload(&mut app, Some(UiPreferences::default()));
+    assert!(app.preferences.ui.copy_on_select);
     assert_eq!(
         menu_rows(&mut app, "/skill:"),
         ["→ skill:fix-slop  [u] Use fix-slop"]

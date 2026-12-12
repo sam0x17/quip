@@ -3,7 +3,8 @@
 //! A left drag selects transcript text cell by cell, a double click selects a word and a triple
 //! click a line; a drag after either extends the selection by whole words or lines. Dragging
 //! onto the transcript's first or last row scrolls it. Releasing the button copies the
-//! selection, and a flash at the top right of the screen reports the copy. Points are document
+//! selection while `[ui] copy_on_select` is on, as by default, and a flash at the top right of
+//! the screen reports the copy; with it off, Ctrl+X copies the selection. Points are document
 //! rows and display columns, so a selection stays on its text while the view scrolls or output
 //! arrives below it. When a frame moves the selected text to other rows, as rows added above it
 //! do, the selection finds it there; when the text is gone, or the width changed, the selection
@@ -132,7 +133,8 @@ struct Held {
 }
 
 /// Where an explicit copy came from: the selection a confirmed copy clears,
-/// or a command `/model` copies, which clears nothing.
+/// or a command, such as `/model`'s copy or Ctrl+X's copy of a selection,
+/// which clears nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CopySource {
     Transcript,
@@ -1074,7 +1076,9 @@ impl App {
                 if released? {
                     self.click(mouse.column, mouse.row);
                     self.selection.clear();
-                } else if let Some(text) = self.selection.text(&rows) {
+                } else if self.preferences.ui.copy_on_select
+                    && let Some(text) = self.selection.text(&rows)
+                {
                     // Copy on release, as Codex and upstream do by default. The worker copies, so
                     // a slow clipboard tool never holds the screen.
                     self.copy_text(text, None, actions);
@@ -1176,6 +1180,25 @@ impl App {
                 self.screen_flash(COPY_FAILED, ERROR_FLASH_DURATION);
             }
         }
+    }
+
+    /// Ctrl+X's upstream rule: in fullscreen, with `[ui] copy_on_select` off, it copies the
+    /// selection, the transcript's or else the editor's, and keeps it. Returns `false` when
+    /// that does not apply, and Ctrl+X copies the last assistant message instead.
+    pub(super) fn copy_selection_key(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        if !self.fullscreen || self.preferences.ui.copy_on_select {
+            return false;
+        }
+        let rows = self.selection_rows();
+        let text = self
+            .selection
+            .text(&rows)
+            .or_else(|| self.editor.selected_text().map(str::to_owned));
+        let Some(text) = text else {
+            return false;
+        };
+        self.copy_text(text, Some(CopySource::Command), actions);
+        true
     }
 
     /// Send the selection copy that waited for the last one, once that one is reported.

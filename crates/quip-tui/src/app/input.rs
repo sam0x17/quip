@@ -335,7 +335,9 @@ impl App {
                 );
             }
             KeyCode::Char('x') if control && !alt => {
-                self.copy_last_assistant(actions, self.fullscreen);
+                if !self.copy_selection_key(actions) {
+                    self.copy_last_assistant(actions, self.fullscreen);
+                }
             }
             KeyCode::Char('g') if control && !alt => {
                 self.input.menu.close();

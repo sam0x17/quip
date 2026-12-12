@@ -29,6 +29,7 @@ quiet_startup = "header"
 editor_padding_x = 2
 autocomplete_max_visible = 10
 skill_commands = false # Type /skill: commands by hand.
+copy_on_select = false
 
 # What this terminal can show.
 [ui.terminal]

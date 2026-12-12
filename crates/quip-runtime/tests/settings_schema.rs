@@ -57,7 +57,7 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
     assert_eq!(settings.ui.quiet_startup, QuietStartup::Header);
     assert_eq!(settings.ui.editor_padding_x, 2);
     assert_eq!(settings.ui.autocomplete_max_visible, 10);
-    assert!(!settings.ui.skill_commands);
+    assert!(!settings.ui.skill_commands && !settings.ui.copy_on_select);
     assert_eq!(
         settings.ui.terminal,
         TerminalPreferences {
@@ -138,6 +138,7 @@ fn invalid_preference_values_are_refused_without_quoting_them() {
         "[ui]\nquiet_startup = \"on\"\n",
         "[ui]\ntui_mode = \"private-mode\"\n",
         "[ui]\nskill_commands = \"private\"\n",
+        "[ui]\ncopy_on_select = \"private\"\n",
         "[ui.terminal]\nimage_width_cells = 0\n",
         "[ui.terminal]\nimage_width_cells = 513\n",
         "[ui.terminal]\nimages = true\n",

@@ -2,8 +2,9 @@
 //!
 //! A left click moves the cursor to the grapheme drawn under the pointer, a drag selects from
 //! the press, and a double or triple click selects a word or the logical line, a drag after
-//! either extending by words or lines. Releasing the button copies the selection, which stays
-//! so the next key replaces it. A right click copies it too.
+//! either extending by words or lines. Releasing the button copies the selection while
+//! `[ui] copy_on_select` is on, and the selection stays so the next key replaces it. A right
+//! click copies it too.
 
 use super::{CLICK_INTERVAL, CopySource, Unit, word_bytes};
 use crate::{app::App, editor::Hit, network::Action};
@@ -155,7 +156,9 @@ impl App {
                 self.composer_pointer.pressed = false;
                 // Codex copies an editor selection on release too, and keeps it so the next
                 // key replaces it.
-                if let Some(text) = self.editor.selected_text().map(str::to_owned) {
+                if self.preferences.ui.copy_on_select
+                    && let Some(text) = self.editor.selected_text().map(str::to_owned)
+                {
                     self.copy_text(text, None, actions);
                 }
                 Some(true)

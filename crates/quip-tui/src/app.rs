@@ -4915,6 +4915,9 @@ mod tests {
             .join("\n");
         assert!(table.contains("Keyboard Shortcuts") && table.contains("Slash commands"));
         assert!(!table.contains("Fullscreen") && !table.contains("Search transcript"));
+        // The upstream wording for Ctrl+X, which copies a fullscreen selection
+        // while copy on select is off.
+        assert!(table.contains("Copy selection or last assistant message"));
         let alt_o = if cfg!(target_os = "macos") {
             "Option+O"
         } else {
@@ -4943,6 +4946,7 @@ mod tests {
                 assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
                 // A click on the startup listing toggles it, as Ctrl+O does.
                 assert!(table.contains("listing, expand or collapse it as Ctrl+O does"));
+                assert!(table.contains("copy it on release, unless copy on select is off"));
             }
             assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
         }

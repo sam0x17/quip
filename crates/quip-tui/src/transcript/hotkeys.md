@@ -37,7 +37,7 @@
 | `Alt+O` | Inspect items: Up/Down select one, Enter/Space show more of it, Escape leaves |
 | `Ctrl+T` | Toggle thinking block visibility |
 | `Ctrl+G` | Edit message in external editor |
-| `Ctrl+X` | Copy last assistant message |
+| `Ctrl+X` | Copy selection or last assistant message |
 | `Alt+Enter` | Queue follow-up message |
 | `Alt+Up` | Restore queued messages |
 | `/` | Slash commands |

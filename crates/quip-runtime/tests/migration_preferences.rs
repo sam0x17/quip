@@ -387,6 +387,7 @@ fn agent_preferences_map_onto_quip_settings_by_the_import_table() {
             editor_padding_x: 3,
             autocomplete_max_visible: 20,
             skill_commands: true,
+            copy_on_select: true,
             terminal: TerminalPreferences::default(),
         }
     );

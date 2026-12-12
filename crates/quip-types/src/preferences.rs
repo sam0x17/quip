@@ -351,6 +351,10 @@ pub struct UiPreferences {
     /// A typed `/skill:<name>` works either way.
     #[serde(skip_serializing_if = "is_true")]
     pub skill_commands: bool,
+    /// Whether releasing a fullscreen mouse selection copies it. Off, Ctrl+X
+    /// copies the selection instead of the last assistant message.
+    #[serde(skip_serializing_if = "is_true")]
+    pub copy_on_select: bool,
     /// `[ui.terminal]`: what the terminal can show, over what Quip detects.
     #[serde(skip_serializing_if = "is_default")]
     pub terminal: TerminalPreferences,
@@ -366,6 +370,7 @@ impl Default for UiPreferences {
             editor_padding_x: 0,
             autocomplete_max_visible: Self::DEFAULT_AUTOCOMPLETE_MAX_VISIBLE,
             skill_commands: true,
+            copy_on_select: true,
             terminal: TerminalPreferences::default(),
         }
     }

@@ -34,7 +34,7 @@ fn default_tables_serialize_empty_and_missing_keys_take_defaults() {
     let ui: UiPreferences = decode(json!({"editor_padding_x": 2})).unwrap();
     assert_eq!(ui.autocomplete_max_visible, 5);
     assert_eq!(ui.tui_mode, TuiMode::Fullscreen);
-    assert!(ui.skill_commands);
+    assert!(ui.skill_commands && ui.copy_on_select);
     let images: ImagePreferences = decode(json!({"block_images": true})).unwrap();
     assert!(images.auto_resize && images.block_images);
 }
@@ -49,6 +49,7 @@ fn non_default_values_round_trip_with_their_spellings() {
         editor_padding_x: 3,
         autocomplete_max_visible: 20,
         skill_commands: false,
+        copy_on_select: false,
         terminal: TerminalPreferences {
             show_images: false,
             image_width_cells: 120,
@@ -68,6 +69,7 @@ fn non_default_values_round_trip_with_their_spellings() {
             "editor_padding_x": 3,
             "autocomplete_max_visible": 20,
             "skill_commands": false,
+            "copy_on_select": false,
             "terminal": {
                 "show_images": false,
                 "image_width_cells": 120,
@@ -255,6 +257,7 @@ fn each_table_rejects_unknown_keys() {
     assert!(decode::<UiPreferences>(json!({"tui_mode": "Regular"})).is_err());
     // A switch takes a boolean only.
     assert!(decode::<UiPreferences>(json!({"skill_commands": "false"})).is_err());
+    assert!(decode::<UiPreferences>(json!({"copy_on_select": 0})).is_err());
     assert!(decode::<ThinkingPreferences>(json!({"default": "medium"})).is_ok());
     assert!(decode::<ThinkingPreferences>(json!({"default": "private-level"})).is_err());
 }
