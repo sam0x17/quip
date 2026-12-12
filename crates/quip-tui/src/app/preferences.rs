@@ -154,6 +154,21 @@ impl App {
     /// `[ui.terminal]` resolves what the terminal can show again, and a
     /// change of 24-bit color draws the theme again.
     pub(super) fn apply_ui(&mut self, ui: UiPreferences) {
+        if self.reload_ui(ui) {
+            self.apply_theme();
+        }
+    }
+
+    /// Applies a saved `[ui]` table as `/reload` does, after the reference
+    /// agent's reload, which reads its settings again and applies the editor
+    /// padding, the menu's rows, copy on select and the terminal overrides,
+    /// rebuilds the slash menu with its skill switch and reads the
+    /// double-Escape action and the tree filter when they are next used.
+    /// `tui_mode` and `quiet_startup` are stored, but only a terminal's start
+    /// reads them, so the layout and the header stay. Returns whether 24-bit
+    /// color changed: `/reload` installs the theme after this, which draws
+    /// the change, and [`App::apply_ui`] draws it at once.
+    pub(super) fn reload_ui(&mut self, ui: UiPreferences) -> bool {
         let terminal = ui.terminal;
         self.preferences.ui = UiPreferences {
             terminal: self.preferences.ui.terminal,
@@ -161,21 +176,7 @@ impl App {
         };
         self.input.menu.max_visible = MaxVisible::new(ui.autocomplete_max_visible);
         self.input.menu.skill_commands = ui.skill_commands;
-        if self.apply_terminal_preferences(terminal) {
-            self.apply_theme();
-        }
-    }
-
-    /// Applies what `/reload` reads again of a saved `[ui]` table, as the
-    /// reference agent's reload reads its settings again: the skill switch,
-    /// copy on select and `[ui.terminal]`. The rest keeps the values the
-    /// terminal started with, or that `/settings` gave it. The theme is
-    /// installed after this, so a change of 24-bit color is drawn then.
-    pub(super) fn reload_ui(&mut self, ui: UiPreferences) {
-        self.preferences.ui.skill_commands = ui.skill_commands;
-        self.preferences.ui.copy_on_select = ui.copy_on_select;
-        self.input.menu.skill_commands = ui.skill_commands;
-        self.apply_terminal_preferences(ui.terminal);
+        self.apply_terminal_preferences(terminal)
     }
 
     /// Detects what the terminal can show, with the `[ui.terminal]` read at

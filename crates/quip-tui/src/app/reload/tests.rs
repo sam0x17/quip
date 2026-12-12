@@ -1222,11 +1222,14 @@ fn a_reload_applies_the_saved_terminal_table_before_the_theme() {
 }
 
 #[test]
-fn a_reload_reads_the_skill_switch_and_copy_on_select_again_and_keeps_the_rest_of_ui() {
+fn a_reload_reads_ui_again_but_keeps_the_layout_and_the_header() {
+    use quip_types::{DoubleEscapeAction, QuietStartup, TreeFilterMode, TuiMode};
     let config = tempfile::tempdir().unwrap();
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = themed_chat(config.path());
     let id = app.session.as_ref().unwrap().id;
+    let fullscreen = app.fullscreen;
+    let quiet = app.preferences.quiet_startup;
     let inventory = ResourceInventory {
         skills: vec![quip_types::SkillInfo {
             name: "fix-slop".into(),
@@ -1256,30 +1259,42 @@ fn a_reload_reads_the_skill_switch_and_copy_on_select_again_and_keeps_the_rest_o
         menu_rows(&mut app, "/skill:"),
         ["→ skill:fix-slop  [u] Use fix-slop"]
     );
+    // Five commands and the menu's position line.
+    assert_eq!(menu_rows(&mut app, "/").len(), 6);
 
-    // A file saved elsewhere turns the menu's skills and copy on select off
-    // at the next reload; the keys read only at startup keep their values.
-    reload(
-        &mut app,
-        Some(UiPreferences {
-            skill_commands: false,
-            copy_on_select: false,
-            editor_padding_x: 3,
-            ..UiPreferences::default()
-        }),
-    );
-    assert!(!app.preferences.ui.skill_commands);
-    assert!(!app.preferences.ui.copy_on_select);
-    assert_eq!(app.preferences.ui.editor_padding_x, 0);
+    // A file saved elsewhere applies at the next reload, as the reference
+    // agent's reload applies its settings again: the menu's skills and rows,
+    // the editor padding, copy on select, the double-Escape action and the
+    // tree filter. The layout and the startup header stay as they started.
+    let saved_ui = UiPreferences {
+        tui_mode: TuiMode::Regular,
+        double_escape_action: DoubleEscapeAction::Fork,
+        tree_filter_mode: TreeFilterMode::UserOnly,
+        quiet_startup: QuietStartup::On,
+        editor_padding_x: 3,
+        autocomplete_max_visible: 3,
+        skill_commands: false,
+        copy_on_select: false,
+        ..UiPreferences::default()
+    };
+    reload(&mut app, Some(saved_ui));
+    assert_eq!(app.preferences.ui, saved_ui);
+    assert_eq!(app.editor_columns(80).padding, 3);
+    assert_eq!(app.input.menu.max_visible.rows(), 3);
     assert!(menu_rows(&mut app, "/skill:").is_empty());
+    assert_eq!(menu_rows(&mut app, "/").len(), 4);
+    assert_eq!(app.fullscreen, fullscreen);
+    assert_eq!(app.preferences.quiet_startup, quiet);
 
-    // Settings that cannot be read keep both switches in use, and saved ones
-    // turn them back on.
+    // Settings that cannot be read keep the table in use, and saved defaults
+    // apply again.
     reload(&mut app, None);
+    assert_eq!(app.preferences.ui, saved_ui);
     assert!(menu_rows(&mut app, "/skill:").is_empty());
-    assert!(!app.preferences.ui.copy_on_select);
     reload(&mut app, Some(UiPreferences::default()));
-    assert!(app.preferences.ui.copy_on_select);
+    assert_eq!(app.preferences.ui, UiPreferences::default());
+    assert_eq!(app.editor_columns(80).padding, 0);
+    assert_eq!(app.input.menu.max_visible.rows(), 5);
     assert_eq!(
         menu_rows(&mut app, "/skill:"),
         ["→ skill:fix-slop  [u] Use fix-slop"]

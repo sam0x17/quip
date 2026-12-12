@@ -490,7 +490,8 @@ journal format or the library APIs.
   `[images] block_images` sends `Image reading is disabled.` in place of
   images from the next model request, `[goals] resume_after_restart = false`
   pauses running and waiting goals when the daemon next starts, and terminals
-  read `[ui]` when they start. Save receipts and `quip settings show --json`
+  read `[ui]` when they start and, except `tui_mode` and `quiet_startup`, at
+  `/reload`. Save receipts and `quip settings show --json`
   report these as the apply classes `next_turn`, `next_use` and `client`.
   [Saved settings and user services](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
 - Some `/settings` rows save at once instead of with the draft: Automatic

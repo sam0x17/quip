@@ -339,7 +339,7 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` except `ui.terminal.show_images` and `ui.terminal.image_width_cells`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui.terminal]` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` except `ui.terminal.show_images` and `ui.terminal.image_width_cells`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui]` except `ui.tui_mode` and `ui.quiet_startup` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
@@ -1472,8 +1472,9 @@ compaction section above describes, and `[thinking]` at the next turn, as the
 chat model section below describes. It reads `[goals]` when it starts, as
 "Persistent goals" below describes, and `[images] block_images` before each
 model request, as the image section above describes. Chat terminals read
-`[ui]` when they start, and the **Terminal interface** page of `/settings`
-changes it at once, as "Terminal preferences" below describes.
+`[ui]` when they start and again at `/reload`, and the **Terminal interface**
+page of `/settings` changes it at once, as "Terminal preferences" below
+describes.
 `images.auto_resize` is validated and saved, but no behavior reads it yet, and
 its apply class is `unused` until one does. Defaults are never written. The
 same rollback limit applies: a build from before these tables refuses a file
@@ -8224,8 +8225,9 @@ rebuilt: earlier status, warning and error lines leave the transcript, a Show
 thinking choice changed in the settings file since this terminal last applied
 or saved one takes effect, while a Ctrl+T choice whose save was refused (for
 example without a settings file) and the Ctrl+O state stay, the keymap and
-the theme files are replaced, the saved `[ui.terminal]` applies and then the
-saved theme, with `--use-theme`
+the theme files are replaced, the saved `[ui]` applies, all but `tui_mode`
+and `quiet_startup`, with its `[ui.terminal]`, and then the saved theme, with
+`--use-theme`
 kept and the fallback notice for a theme that cannot load, the terminal asks
 for its colors again and keeps the earlier value of any it does not report,
 and the startup listing, with its `[Theme conflicts]`, and the slash menu
@@ -8262,11 +8264,11 @@ Chat terminals read the `[ui]` table of `~/.quip/settings.toml` when they
 start. The **Terminal interface** page of `/settings` changes it at once in
 the terminal that uses it. `quip settings set`, as in `quip settings set
 ui.quiet_startup true`, or an edit of the file changes them for terminals
-started afterward; an open chat keeps the values it started with, except
-`skill_commands`, `copy_on_select` and `[ui.terminal]`, which `/reload` reads
-again. If the
-settings cannot be read, the terminal uses the defaults and says why once a
-chat opens.
+started afterward, and in an open chat at `/reload`, which applies every key
+but `tui_mode` and `quiet_startup`: the layout and the header keep what the
+terminal started with. If the settings cannot be read, the terminal uses the
+defaults and says why once a chat opens, and `/reload` keeps the values in
+use.
 
 | Key | Values | Effect |
 |---|---|---|

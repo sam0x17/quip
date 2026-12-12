@@ -54,8 +54,8 @@ pub(crate) struct ClientLoad {
     /// settings could not be read, which keeps the current one.
     pub(crate) appearance: Option<Appearance>,
     /// The saved `[ui]`, or `None` when the settings could not be read,
-    /// which keeps the values in use. `/reload` applies the part
-    /// [`App::reload_ui`] names.
+    /// which keeps the values in use. `/reload` applies it with
+    /// [`App::reload_ui`].
     pub(crate) ui: Option<UiPreferences>,
     /// The keybinding file read again.
     pub(crate) keybindings: Keybindings,
@@ -383,9 +383,9 @@ impl App {
             // The keybinding file read again. A file that cannot be read
             // keeps the keymap in use.
             self.apply_keybindings(client.keybindings);
-            // The saved skill switch and copy on select, and what the
-            // terminal can show with the saved `[ui.terminal]`, so the theme
-            // below draws with its 24-bit color.
+            // The saved `[ui]`, with what the terminal can show under its
+            // `[ui.terminal]`, so the theme below draws with its 24-bit
+            // color.
             if let Some(ui) = client.ui {
                 self.reload_ui(ui);
             }
