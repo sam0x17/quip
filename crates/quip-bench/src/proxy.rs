@@ -242,7 +242,10 @@ impl LlamaTimings {
 /// How an exchange through the proxy ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The whole reply reached the client.
+    /// The whole reply reached the client. For an event stream, its
+    /// `[DONE]` event reaching the client is enough: a client that reads
+    /// `[DONE]` may close before the final chunk of the HTTP framing
+    /// arrives.
     Complete,
     /// The client left before the reply ended; the upstream connection was
     /// closed, which cancels the engine's work.
@@ -796,7 +799,7 @@ async fn forward(
                 }
                 Ok(read) => {
                     if client_write.write_all(&chunk[..read]).await.is_err() {
-                        return Outcome::ClientClosed;
+                        return left(record);
                     }
                     forwarded += read as u64;
                     observer.feed(&chunk[..read], record);
@@ -804,7 +807,7 @@ async fn forward(
             },
             read = client_read.read(&mut probe) => {
                 if matches!(read, Ok(0) | Err(_)) {
-                    return Outcome::ClientClosed;
+                    return left(record);
                 }
             }
         }
@@ -912,6 +915,17 @@ impl ChunkDecoder {
     /// Bytes fed that belonged to the message.
     fn consumed(&self) -> usize {
         self.consumed
+    }
+}
+
+/// How an exchange ends when the client leaves while its reply is being
+/// forwarded: complete once the client had the event stream's `[DONE]`,
+/// which ends the reply for it, and otherwise closed by the client.
+fn left(record: &ProxyRecord) -> Outcome {
+    if record.done.is_some() {
+        Outcome::Complete
+    } else {
+        Outcome::ClientClosed
     }
 }
 
@@ -1076,7 +1090,7 @@ mod tests {
         StreamLimits,
     };
     use quip_test_support::{
-        http::{Exchange, FakeHttp, Reply, refused_endpoint},
+        http::{Exchange, FakeHttp, Reply, WireFault, refused_endpoint},
         sse,
     };
     use serde_json::json;
@@ -1413,6 +1427,42 @@ mod tests {
         let timing = &upstream.wait_for_replies(1).await[0];
         assert_eq!(timing.completed, None);
         assert!(timing.pieces.len() < 8);
+        upstream.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_after_done_completes_the_exchange() {
+        // The upstream sends `[DONE]` and then holds the message open, so the
+        // final chunk never comes; the client leaves once it has `[DONE]`,
+        // as a model client may.
+        let upstream = FakeHttp::start(vec![Exchange::post(
+            "/v1/chat/completions",
+            Reply::sse(vec![sse::text("hi"), sse::done()]).with_fault(WireFault::HoldOpen),
+        )])
+        .await;
+        let proxy = RecordingProxy::start(vec![
+            ProxyRoute::to(&upstream.url("/v1/chat/completions")).unwrap(),
+        ])
+        .await
+        .unwrap();
+        let mut stream = TcpStream::connect(proxy.address()).await.unwrap();
+        stream
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: proxy\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let mut piece = [0; 1024];
+        while find(&reply, b"[DONE]").is_none() {
+            let read = stream.read(&mut piece).await.unwrap();
+            assert!(read > 0, "{:?}", String::from_utf8_lossy(&reply));
+            reply.extend_from_slice(&piece[..read]);
+        }
+        drop(stream);
+        let records = proxy.wait_for_records(1, WAIT).await.unwrap();
+        assert_eq!(records[0].outcome, Outcome::Complete);
+        assert!(records[0].done.is_some());
         upstream.finish().await;
     }
 
