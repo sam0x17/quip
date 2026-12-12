@@ -419,12 +419,13 @@ impl ManagedOmlxPlan {
         let mut execution =
             self.execution_serving(first.endpoint_config().map_err(engine_error)?, &others)?;
         execution.capacity = capacity;
-        execution.launched = launched.map(|mut applied| {
-            applied.models = others
-                .iter()
-                .filter_map(|other| other.applied.clone())
-                .collect();
-            applied
+        execution.launched = launched.map(|applied| {
+            applied.serving(
+                others
+                    .iter()
+                    .filter_map(|other| other.applied.clone())
+                    .collect(),
+            )
         });
         // One slot per staged alias, and one model loaded at a time.
         let idle = NonZeroU32::new(self.managed.idle_timeout_seconds)
@@ -1347,6 +1348,10 @@ mod tests {
         // The configured model has no receipt and uses the fallback.
         assert!(execution.capacity.limit < 1_048_576);
         let applied = execution.launched.as_ref().unwrap();
+        assert_eq!(
+            applied.schema_version,
+            crate::capacity::APPLIED_CAPACITY_SCHEMA_VERSION
+        );
         assert_eq!(applied.models.len(), 1);
         assert_eq!(applied.models[0].model, "qwen4-standard");
         assert_eq!(applied.models[0].context_tokens, 131_072);
@@ -1509,7 +1514,13 @@ mod tests {
         let (execution, mut engine) = plan.start(&paths).await.unwrap();
         assert_eq!(execution.chat_models.len(), 1);
         assert!(execution.other_capacity.is_empty());
-        assert!(execution.launched.unwrap().models.is_empty());
+        // A generation with one model keeps the record earlier builds read.
+        let applied = execution.launched.unwrap();
+        assert!(applied.models.is_empty());
+        assert_eq!(
+            applied.schema_version,
+            crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION
+        );
         assert_eq!(engine.admission().aliases(), ["local-qwen4"]);
         engine.stop(true).await.unwrap();
     }

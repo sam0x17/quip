@@ -83,8 +83,9 @@ journal format or the library APIs.
   requests keeps it for ten seconds, so two chats on two models take turns
   in bursts. Each local model row says whether a measurement sets its
   ceiling and whether the engine has it loaded (`local`, additive; the
-  protocol stays at 11), and `capacity/applied.json` records each model's
-  limits in its schema version 2.
+  protocol stays at 11), and `capacity/applied.json` records each other
+  model's limits, in schema version 2 only while the engine serves more than
+  one model.
 - Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
   or `"all"`, every GPU that can run the model, including one added later;
   otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set

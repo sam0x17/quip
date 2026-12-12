@@ -29,8 +29,10 @@ use std::{
 };
 
 pub const CAPACITY_RECORD_SCHEMA_VERSION: u32 = 1;
-/// `applied.json`'s schema: 2 adds [`AppliedCapacity::models`]. A record of
-/// schema 1 still reads, as one without other models.
+/// `applied.json`'s schema when the generation served other models: 2 adds
+/// [`AppliedCapacity::models`]. A record without them keeps schema 1, which
+/// earlier builds read, and a record of schema 1 reads as one without
+/// other models.
 pub const APPLIED_CAPACITY_SCHEMA_VERSION: u32 = 2;
 /// The other models one `applied.json` records at most.
 pub const MAX_APPLIED_MODELS: usize = 32;
@@ -805,7 +807,7 @@ impl AppliedCapacity {
         applied_at_ms: TimestampMs,
     ) -> Self {
         Self {
-            schema_version: APPLIED_CAPACITY_SCHEMA_VERSION,
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
             applied_at_ms,
             backend: profile.backend.clone(),
             model: profile.model.clone(),
@@ -815,6 +817,22 @@ impl AppliedCapacity {
             automatic: capacity.automatic,
             reason: capacity.reason(),
             models: Vec::new(),
+        }
+    }
+
+    /// This record with `models`, the other models the generation served.
+    /// Only a record that names some takes schema 2, so a generation with
+    /// one model stays readable by builds from before the field.
+    pub fn serving(self, models: Vec<AppliedModel>) -> Self {
+        let schema_version = if models.is_empty() {
+            CAPACITY_RECORD_SCHEMA_VERSION
+        } else {
+            APPLIED_CAPACITY_SCHEMA_VERSION
+        };
+        Self {
+            schema_version,
+            models,
+            ..self
         }
     }
 
@@ -1659,8 +1677,9 @@ mod tests {
     #[test]
     fn applied_capacity_records_each_other_model_and_still_reads_schema_one() {
         let (_root, state) = super::super::tests::state();
-        let mut record = applied();
-        assert_eq!(record.schema_version, APPLIED_CAPACITY_SCHEMA_VERSION);
+        // A single model's record keeps the schema earlier builds read.
+        let single = applied();
+        assert_eq!(single.schema_version, CAPACITY_RECORD_SCHEMA_VERSION);
         let target = super::super::tests::omlx_target(None, None, 1);
         let mut profile = target.profile.clone();
         profile.model = "qwen4-standard".into();
@@ -1678,24 +1697,68 @@ mod tests {
             1,
         );
         assert_eq!(unmeasured.receipt_digest, None);
-        record.models = vec![other.clone()];
+        let record = applied().serving(vec![other.clone()]);
+        assert_eq!(record.schema_version, APPLIED_CAPACITY_SCHEMA_VERSION);
         write_applied(&state, &record).unwrap();
         let path = state.join("capacity/applied.json");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"schema_version\": 2"), "{text}");
         assert_eq!(read_applied(&state).unwrap(), Some(record.clone()));
 
-        // A single model's record names no other models.
-        let single = applied();
+        // A single model's record names no other models, and its bytes are
+        // those an earlier build wrote and reads.
+        assert_eq!(single.clone().serving(Vec::new()), single);
         write_applied(&state, &single).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("\"models\""), "{text}");
-
-        // A record an earlier build wrote reads as one without other models.
-        let mut earlier = applied();
-        earlier.schema_version = CAPACITY_RECORD_SCHEMA_VERSION;
-        write_applied(&state, &earlier).unwrap();
-        assert_eq!(read_applied(&state).unwrap(), Some(earlier.clone()));
+        assert!(text.contains("\"schema_version\": 1"), "{text}");
+        assert_eq!(read_applied(&state).unwrap(), Some(single.clone()));
+        // A build from before schema 2 rejects unknown fields and any schema
+        // but 1.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BeforeModels {
+            schema_version: u32,
+            applied_at_ms: TimestampMs,
+            backend: String,
+            model: String,
+            receipt_digest: Option<String>,
+            context_tokens: u64,
+            instances: u32,
+            automatic: bool,
+            reason: String,
+        }
+        let earlier: BeforeModels = serde_json::from_str(&text).unwrap();
+        assert_eq!(earlier.schema_version, CAPACITY_RECORD_SCHEMA_VERSION);
+        assert_eq!(
+            (
+                earlier.applied_at_ms,
+                earlier.backend,
+                earlier.model,
+                earlier.receipt_digest,
+                earlier.context_tokens,
+                earlier.instances,
+                earlier.automatic,
+                earlier.reason,
+            ),
+            (
+                single.applied_at_ms,
+                single.backend.clone(),
+                single.model.clone(),
+                single.receipt_digest.clone(),
+                single.context_tokens,
+                single.instances,
+                single.automatic,
+                single.reason.clone(),
+            )
+        );
+        // A schema 2 record without other models, as an earlier build of
+        // this branch wrote, still reads.
+        let mut unnamed = single.clone();
+        unnamed.schema_version = APPLIED_CAPACITY_SCHEMA_VERSION;
+        write_applied(&state, &unnamed).unwrap();
+        assert_eq!(read_applied(&state).unwrap(), Some(unnamed));
+        let earlier = single;
 
         // Other models need schema 2, and each is a distinct, valid record.
         let mut refused = earlier;

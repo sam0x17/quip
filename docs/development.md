@@ -3640,11 +3640,14 @@ clamped to that model's limit. Capacity health covers the configured model
 only: its record counts capacity errors on that model's requests against
 that model's ceiling, and the temporary cap they set lowers only that
 model's routes. Errors on another model are not recorded and set no cap.
-`capacity/applied.json` has schema version 2:
-`models` records each other model's `model`, `receipt_digest`,
-`context_tokens`, `instances`, `automatic` and `reason`, and is left out for a
-single model. A record of schema 1 still reads. A build from before schema 2
-reports such a record as unreadable until a launch of its own rewrites it.
+A generation that serves other models writes
+`capacity/applied.json` with schema version 2, whose `models` records each
+other model's `model`, `receipt_digest`, `context_tokens`, `instances`,
+`automatic` and `reason`. A generation with one model writes schema 1
+without `models`, the record earlier builds write and read, and a record of
+schema 1 reads as one without other models. A build from before schema 2
+reports a record of schema 2 as unreadable until a launch of its own
+rewrites it.
 The generation's SSD cache stays `managed-omlx/cache-VERSION-ID-REVISION` of
 the configured model, shared by every model in the generation under its one
 64 GB cap; oMLX keys its entries by each model's path in the generation, so
