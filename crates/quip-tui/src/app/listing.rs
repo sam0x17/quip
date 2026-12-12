@@ -102,8 +102,8 @@ pub(crate) struct ClientResources {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TrustListing {
     /// Expanded, under `[Resource diagnostics]`: a line for each project
-    /// resource that does not start, then the folder's own problems and why
-    /// saved decisions cannot be read.
+    /// resource that does not start, how many the trust view left out, then
+    /// the folder's own problems and why saved decisions cannot be read.
     pub(super) lines: Vec<String>,
     /// The valid project resources that do not start until a trust decision
     /// admits them, by kind: the kind's name, such as `MCP server`, and how
@@ -112,6 +112,10 @@ pub(super) struct TrustListing {
     /// The project resources that can never start, the folder's own problems
     /// and saved decisions that cannot be read.
     pub(super) problems: usize,
+    /// The project resources past the most one trust view holds, which
+    /// neither the lines nor the counts include, since the terminal does not
+    /// know whether they start.
+    pub(super) omitted: usize,
 }
 
 /// No project trust to show, as outside a chat.
@@ -119,6 +123,7 @@ pub(super) static NO_TRUST: TrustListing = TrustListing {
     lines: Vec::new(),
     ignored: Vec::new(),
     problems: 0,
+    omitted: 0,
 };
 
 impl App {
@@ -494,7 +499,9 @@ impl Listing<'_> {
     /// The project trust's collapsed row, or `None` when it has nothing to
     /// report, in the warning color: how many project resources of each
     /// kind do not start until a trust decision admits them, with the
-    /// command that makes one, and how many trust problems there are.
+    /// command that makes one, how many trust problems there are and, since
+    /// those counts leave them out, how many resources the trust view did
+    /// not list.
     fn trust_counts(&self) -> Option<Vec<Unit>> {
         let trust = self.trust;
         let style = role("warning");
@@ -519,6 +526,13 @@ impl Listing<'_> {
             let joint = if units.is_empty() { "" } else { " · " };
             let text = counted(trust.problems, "project trust problem");
             units.push((joint, Span::styled(text, style)));
+        }
+        if trust.omitted > 0 && !units.is_empty() {
+            let text = format!(
+                "{} not listed",
+                counted(trust.omitted, "more project resource")
+            );
+            units.push((" · ", Span::styled(text, style)));
         }
         (!units.is_empty()).then_some(units)
     }

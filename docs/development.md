@@ -2452,7 +2452,11 @@ as `Project resources ignored until trusted: 2 MCP servers, 1 extension
 `[Resource diagnostics]`, after the context files' warnings, as
 `.quip/mcp.json notes: ignored until trusted (/trust)` or with the reason it
 can never start, then the folder's scan diagnostics and why saved decisions
-cannot be read, which the row counts as problems.
+cannot be read, which the row counts as problems. A trust view holds at most
+64 resources, so for a folder with more, the row counts only those and, when
+it shows, adds how many more there are, such as `· 3 more project resources
+not listed`; Ctrl+O adds a line that says the same, and `quip trust status`
+lists them all.
 
 #### What project trust does not protect
 
