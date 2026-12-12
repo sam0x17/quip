@@ -1131,6 +1131,7 @@ async fn a_saved_trust_fallback_reads_the_trust_the_inventory_and_the_commands()
             .unwrap();
         let updates = drain(&mut rx);
         assert!(questions(&updates).is_empty());
+        assert!(statuses(&updates).is_empty());
         assert_eq!(reads(&updates), [(Read::Saved, false)]);
         assert!(!worker.trust.holds_attach());
         let (_stream, actions) = server.await.unwrap();
@@ -1138,6 +1139,48 @@ async fn a_saved_trust_fallback_reads_the_trust_the_inventory_and_the_commands()
     })
     .await
     .expect("the reads must answer within the timeout");
+}
+
+/// A saved fallback's read that fails says nothing, whether the daemon
+/// refuses it or is away while it updates.
+#[tokio::test]
+async fn a_saved_trust_fallback_whose_read_fails_says_nothing() {
+    let (session, branch) = session();
+    let id = session.id;
+    let saved = || Action::ReadTrust {
+        session_id: id,
+        read: Read::Saved,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let read = expect_read(&mut stream, id).await;
+            reply_result(
+                &mut stream,
+                &read,
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "unknown variant `get_project_trust`",
+                )),
+            )
+            .await;
+            listener
+        });
+        let (mut worker, mut rx) = trust_worker(paths);
+        worker.attached = Some(session.clone());
+        worker.handle(saved()).await.unwrap();
+        let _listener = server.await.unwrap();
+        assert!(drain(&mut rx).is_empty());
+    })
+    .await
+    .expect("the read must answer within the timeout");
+    let (_directory, paths, listener) = fixture();
+    drop(listener);
+    let (updates, _) = during_an_update(paths, session, branch, vec![saved()]).await;
+    assert!(statuses(&updates).is_empty());
+    assert!(reads(&updates).is_empty());
 }
 
 #[tokio::test]
