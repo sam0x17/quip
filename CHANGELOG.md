@@ -838,12 +838,13 @@ journal format or the library APIs.
   process that other parts of Quip start, such as a model engine, can still
   inherit a pipe in that moment. Linux makes a pipe that closes on `exec` in
   one step.
-- `quip goal SESSION_ID pause` and `quip goal SESSION_ID cancel` no longer
-  fail with "conflict: goal changed; refresh its status and retry" when the
-  goal starts or ends an attempt between the command's own status read and
-  its request. The command reads the goal again and sends the pause or
-  cancel to the same goal at its new revision, up to four more times. Other
-  goal commands still refuse a goal that changed.
+- `quip goal SESSION_ID pause` and `quip goal SESSION_ID cancel`, and the
+  terminal's `/goal pause` and `/goal cancel`, no longer fail with
+  "conflict: goal changed; refresh its status and retry" when the goal starts
+  or ends an attempt between their own status read and their request. They
+  read the goal again and send the pause or cancel to the same goal at its
+  new revision, up to four more times. Other goal commands still refuse a
+  goal that changed.
 
 ## [0.1.0] - 2026-12-10
 
