@@ -265,51 +265,168 @@ fn link(start: u16, end: u16, target: &str) -> LinkSpan {
     }
 }
 
-fn wrapped(symbol: &str) -> String {
-    format!("\x1b]8;;https://x.example\x1b\\{symbol}\x1b]8;;\x1b\\")
+fn wrapped(text: &str) -> String {
+    format!("\x1b]8;;https://x.example\x1b\\{text}\x1b]8;;\x1b\\")
+}
+
+/// Find the link cells of `area` in `buffer`, let `overlay` draw, then wrap the runs.
+fn wrap<'a>(
+    buffer: &mut Buffer,
+    area: Rect,
+    rows: impl IntoIterator<Item = Option<&'a [LinkSpan]>>,
+    overlay: impl FnOnce(&mut Buffer),
+) {
+    let cells = link_cells(buffer, area, rows);
+    overlay(buffer);
+    wrap_runs(buffer, &cells);
+}
+
+fn forced(width: u16) -> CellDiffOption {
+    CellDiffOption::ForcedWidth(NonZeroU16::new(width).unwrap())
 }
 
 #[test]
-fn cells_of_a_link_are_wrapped_with_their_width_forced() {
+fn a_run_of_link_cells_is_one_cell_with_its_width_forced() {
     let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 2));
     buffer.set_string(0, 0, "a界bcd", Style::default());
     buffer.set_string(0, 1, "efgh", Style::default());
     let links = [link(1, 5, "https://x.example")];
-    let positions = wrap_cells(
+    wrap(
         &mut buffer,
         Rect::new(0, 0, 8, 2),
         [Some(links.as_slice()), None],
-    );
-    assert_eq!(
-        positions,
-        [
-            Position::new(1, 0),
-            Position::new(3, 0),
-            Position::new(4, 0)
-        ]
+        |_| {},
     );
     assert_eq!(buffer[(0, 0)].symbol(), "a");
-    assert_eq!(buffer[(1, 0)].symbol(), wrapped("界"));
-    assert_eq!(
-        buffer[(1, 0)].diff_option,
-        CellDiffOption::ForcedWidth(NonZeroU16::new(2).unwrap())
-    );
-    assert_eq!(cell_width(&buffer[(1, 0)]), 2);
-    assert_eq!(buffer[(3, 0)].symbol(), wrapped("b"));
-    assert_eq!(cell_width(&buffer[(3, 0)]), 1);
-    assert_eq!(buffer[(4, 0)].symbol(), wrapped("c"));
+    assert_eq!(buffer[(0, 0)].diff_option, CellDiffOption::None);
+    assert_eq!(buffer[(1, 0)].symbol(), wrapped("界bc"));
+    assert_eq!(buffer[(1, 0)].diff_option, forced(4));
+    // The cells the run covers are skipped.
+    for x in 2..5 {
+        assert_eq!(buffer[(x, 0)].diff_option, CellDiffOption::Skip, "{x}");
+    }
     assert_eq!(buffer[(5, 0)].symbol(), "d");
-    assert_eq!(cell_width(&buffer[(5, 0)]), 1);
+    assert_eq!(buffer[(5, 0)].diff_option, CellDiffOption::None);
     assert!((0..8).all(|x| !buffer[(x, 1)].symbol().contains('\x1b')));
 
-    // An overlay that replaces a cell's text takes the link with it.
-    buffer[(3, 0)].set_symbol("x");
-    settle(&mut buffer, &positions);
-    assert_eq!(buffer[(3, 0)].diff_option, CellDiffOption::None);
-    assert_eq!(
-        buffer[(1, 0)].diff_option,
-        CellDiffOption::ForcedWidth(NonZeroU16::new(2).unwrap())
+    // Two links side by side make two runs.
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 1));
+    buffer.set_string(0, 0, "abcdef", Style::default());
+    let links = [
+        link(0, 2, "https://x.example"),
+        link(2, 4, "https://y.example"),
+    ];
+    wrap(
+        &mut buffer,
+        Rect::new(0, 0, 8, 1),
+        [Some(links.as_slice())],
+        |_| {},
     );
+    assert_eq!(buffer[(0, 0)].symbol(), wrapped("ab"));
+    assert_eq!(
+        buffer[(2, 0)].symbol(),
+        "\x1b]8;;https://y.example\x1b\\cd\x1b]8;;\x1b\\"
+    );
+    assert_eq!(buffer[(2, 0)].diff_option, forced(2));
+}
+
+/// The escapes that reset the terminal's style and set `style`.
+fn sgr(style: Style) -> String {
+    let mut text = String::new();
+    push_style(&mut text, style);
+    text
+}
+
+#[test]
+fn a_run_keeps_the_styles_of_its_cells_and_ends_in_its_first() {
+    use ratatui::style::{Color, Modifier};
+    let blue = Style::new().fg(Color::Blue);
+    let draw = |selected: std::ops::Range<u16>| {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
+        buffer.set_string(0, 0, "abcd", blue);
+        let links = [link(0, 4, "https://x.example")];
+        wrap(
+            &mut buffer,
+            Rect::new(0, 0, 6, 1),
+            [Some(links.as_slice())],
+            |buffer| {
+                // A selection reverses some of the link.
+                for x in selected {
+                    buffer[(x, 0)].modifier.insert(Modifier::REVERSED);
+                }
+            },
+        );
+        buffer
+    };
+    let first = Cell::default().set_style(blue).style();
+    let reversed = first.add_modifier(Modifier::REVERSED);
+    // The style changes where the cells' styles do, and the run ends in its first cell's.
+    let buffer = draw(1..3);
+    assert_eq!(
+        buffer[(0, 0)].symbol(),
+        format!(
+            "\x1b]8;;https://x.example\x1b\\a{}bc{}d\x1b]8;;\x1b\\",
+            sgr(reversed),
+            sgr(first)
+        )
+    );
+    assert_eq!(buffer[(0, 0)].style(), first);
+    // A run whose last cells differ from its first sets its first cell's style again after it.
+    let buffer = draw(2..4);
+    assert_eq!(
+        buffer[(0, 0)].symbol(),
+        format!(
+            "\x1b]8;;https://x.example\x1b\\ab{}cd\x1b]8;;\x1b\\{}",
+            sgr(reversed),
+            sgr(first)
+        )
+    );
+    // The style the backend sets before the run is that of its first cell.
+    assert_eq!(draw(0..4)[(0, 0)].style(), reversed);
+    assert_eq!(
+        draw(0..4)[(0, 0)].symbol(),
+        wrapped("abcd"),
+        "one style throughout needs no change"
+    );
+}
+
+#[test]
+fn a_cell_an_overlay_drew_over_leaves_its_link() {
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 1));
+    buffer.set_string(0, 0, "a界bcd", Style::default());
+    let links = [link(1, 5, "https://x.example")];
+    wrap(
+        &mut buffer,
+        Rect::new(0, 0, 8, 1),
+        [Some(links.as_slice())],
+        |buffer| {
+            buffer[(3, 0)].set_symbol("x");
+        },
+    );
+    assert_eq!(buffer[(1, 0)].symbol(), wrapped("界"));
+    assert_eq!(buffer[(1, 0)].diff_option, forced(2));
+    assert_eq!(buffer[(3, 0)].symbol(), "x");
+    assert_eq!(buffer[(3, 0)].diff_option, CellDiffOption::None);
+    assert_eq!(buffer[(4, 0)].symbol(), wrapped("c"));
+    assert_eq!(buffer[(4, 0)].diff_option, forced(1));
+
+    // So does one an overlay drew on afresh, even with the same text.
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 1));
+    buffer.set_string(0, 0, "abc", Style::default());
+    let links = [link(0, 3, "https://x.example")];
+    wrap(
+        &mut buffer,
+        Rect::new(0, 0, 8, 1),
+        [Some(links.as_slice())],
+        |buffer| {
+            buffer[(1, 0)].reset();
+            buffer[(1, 0)].set_symbol("b");
+        },
+    );
+    assert_eq!(buffer[(0, 0)].symbol(), wrapped("a"));
+    assert_eq!(buffer[(1, 0)].symbol(), "b");
+    assert_eq!(buffer[(1, 0)].diff_option, CellDiffOption::None);
+    assert_eq!(buffer[(2, 0)].symbol(), wrapped("c"));
 }
 
 #[test]
@@ -318,34 +435,93 @@ fn links_stop_at_the_area_edge_and_skip_covered_cells() {
     buffer.set_string(0, 0, "ab界cd", Style::default());
     // The link starts on the cell the wide character covers, and runs past the area.
     let links = [link(3, 9, "https://x.example")];
-    let positions = wrap_cells(&mut buffer, Rect::new(0, 0, 5, 1), [Some(links.as_slice())]);
-    assert_eq!(positions, [Position::new(4, 0)]);
+    wrap(
+        &mut buffer,
+        Rect::new(0, 0, 5, 1),
+        [Some(links.as_slice())],
+        |_| {},
+    );
     assert_eq!(buffer[(2, 0)].symbol(), "界");
     assert_eq!(buffer[(3, 0)].symbol(), " ");
     assert_eq!(buffer[(4, 0)].symbol(), wrapped("c"));
+    assert_eq!(buffer[(4, 0)].diff_option, forced(1));
     assert_eq!(buffer[(5, 0)].symbol(), "d");
 }
 
-#[test]
-fn the_terminal_gets_each_link_cell_where_it_stands() {
-    let previous = Buffer::empty(Rect::new(0, 0, 6, 1));
-    let mut next = previous.clone();
-    next.set_string(0, 0, "a界bc", Style::default());
-    let links = [link(1, 4, "https://x.example")];
-    wrap_cells(&mut next, Rect::new(0, 0, 6, 1), [Some(links.as_slice())]);
+/// What ratatui's crossterm backend writes to go from `previous` to `next`.
+fn written(previous: &Buffer, next: &Buffer) -> String {
     let mut bytes = Vec::new();
     CrosstermBackend::new(&mut bytes)
-        .draw(previous.diff(&next).into_iter())
+        .draw(previous.diff(next).into_iter())
         .unwrap();
-    let output = String::from_utf8(bytes).unwrap();
-    // The wide character's link is written once, and the cursor is moved past the cell it
-    // covers before the next link cell, since the escapes leave the backend unsure where the
-    // cursor is.
-    let first = output.find(&wrapped("界")).expect(&output);
-    let second = output.find(&wrapped("b")).expect(&output);
-    assert!(first < second);
-    assert!(output[first..second].ends_with("\x1b[1;4H"), "{output:?}");
-    assert_eq!(output.matches("\x1b]8;;https").count(), 2);
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn the_terminal_gets_each_run_whole_where_it_stands() {
+    let area = Rect::new(0, 0, 8, 1);
+    let previous = Buffer::empty(area);
+    let mut next = previous.clone();
+    next.set_string(0, 0, "a界bc d", Style::default());
+    let links = [link(1, 5, "https://x.example")];
+    let draw = |buffer: &mut Buffer, overlay: &dyn Fn(&mut Buffer)| {
+        wrap(buffer, area, [Some(links.as_slice())], overlay);
+    };
+    draw(&mut next, &|_| {});
+    let output = written(&previous, &next);
+    // The run is written once, and the cursor is moved past the cells it covers before the next
+    // cell, since the escapes leave the backend unsure where the cursor is.
+    let run = output.find(&wrapped("界bc")).expect(&output);
+    assert!(output[run..].contains("\x1b[1;7Hd"), "{output:?}");
+    assert_eq!(output.matches("\x1b]8;;https").count(), 1);
+
+    // A frame that changes nothing writes nothing; one that restyles a cell of the run writes the
+    // whole run again.
+    let mut same = Buffer::empty(area);
+    same.set_string(0, 0, "a界bc d", Style::default());
+    draw(&mut same, &|_| {});
+    assert!(next.diff(&same).is_empty());
+    let mut selected = Buffer::empty(area);
+    selected.set_string(0, 0, "a界bc d", Style::default());
+    draw(&mut selected, &|buffer| {
+        buffer[(4, 0)]
+            .modifier
+            .insert(ratatui::style::Modifier::REVERSED);
+    });
+    let output = written(&next, &selected);
+    assert!(
+        output.contains("\x1b]8;;https://x.example\x1b\\界b"),
+        "{output:?}"
+    );
+    assert!(output.contains("c\x1b]8;;\x1b\\"), "{output:?}");
+
+    // Once the link is gone, every cell it covered is written again without it.
+    let mut plain = Buffer::empty(area);
+    plain.set_string(0, 0, "a界bc d", Style::default());
+    let output = written(&next, &plain);
+    assert!(!output.contains("\x1b]8"), "{output:?}");
+    assert!(output.contains('界') && output.contains('b') && output.contains('c'));
+}
+
+#[test]
+fn a_long_target_is_written_once_per_row() {
+    // An 8,000-byte target whose text fills 41 rows of 200 columns.
+    let target = format!("https://x.example/{}", "a".repeat(8000 - 18));
+    let area = Rect::new(0, 0, 200, 41);
+    let mut buffer = Buffer::empty(area);
+    for y in 0..41 {
+        buffer.set_string(0, y, "a".repeat(200), Style::default());
+    }
+    let links = [link(0, 200, &target)];
+    wrap(
+        &mut buffer,
+        area,
+        std::iter::repeat_n(Some(links.as_slice()), 41),
+        |_| {},
+    );
+    let output = written(&Buffer::empty(area), &buffer);
+    assert_eq!(output.matches(&*target).count(), 41);
+    assert!(output.len() < 41 * (8000 + 200 + 64), "{}", output.len());
 }
 
 #[test]

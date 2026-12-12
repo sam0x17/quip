@@ -59,8 +59,9 @@ fn drawn(app: &mut App) -> Terminal<TestBackend> {
     terminal
 }
 
-/// The text of the cells of `row` that link to `target`, each with its forced width.
-fn linked_cells(terminal: &Terminal<TestBackend>, row: u16, target: &str) -> Vec<(String, u16)> {
+/// The text of each run of cells of `row` that links to `target`, without its style escapes,
+/// with the width the run's cell is forced to.
+fn linked_runs(terminal: &Terminal<TestBackend>, row: u16, target: &str) -> Vec<(String, u16)> {
     let buffer = terminal.backend().buffer();
     let open = format!("\x1b]8;;{target}\x1b\\");
     (0..buffer.area.width)
@@ -69,25 +70,35 @@ fn linked_cells(terminal: &Terminal<TestBackend>, row: u16, target: &str) -> Vec
             let text = cell
                 .symbol()
                 .strip_prefix(&open)?
-                .strip_suffix("\x1b]8;;\x1b\\")?;
+                .split("\x1b]8;;\x1b\\")
+                .next()?;
             let CellDiffOption::ForcedWidth(width) = cell.diff_option else {
-                panic!("a link cell keeps its width: {cell:?}");
+                panic!("a link's run keeps its width: {cell:?}");
             };
-            Some((text.to_owned(), width.get()))
+            let mut plain = String::new();
+            let mut rest = text;
+            while let Some(escape) = rest.find('\x1b') {
+                plain.push_str(&rest[..escape]);
+                let after = &rest[escape..];
+                rest = &after[after.find('m').map_or(after.len(), |end| end + 1)..];
+            }
+            plain.push_str(rest);
+            Some((plain, width.get()))
         })
         .collect()
 }
 
 #[test]
-fn fullscreen_draws_each_cell_of_a_link_inside_osc_8() {
+fn fullscreen_draws_a_link_on_a_row_inside_one_osc_8_pair() {
     let mut app = chat(true, true);
     let terminal = drawn(&mut app);
     let rows = screen(&terminal);
     let row = rows.iter().position(|row| row.contains("Read ")).unwrap();
-    let cells = linked_cells(&terminal, row as u16, TARGET);
-    let text: String = cells.iter().map(|(text, _)| text.as_str()).collect();
-    assert_eq!(text, "the docs");
-    assert!(cells.iter().all(|&(_, width)| width == 1));
+    assert_eq!(
+        linked_runs(&terminal, row as u16, TARGET),
+        [("the docs".to_owned(), 8)]
+    );
+    assert_eq!(rows.concat().matches("\x1b]8;;https").count(), 1);
     assert!(!rows.concat().contains("(https://"));
 }
 
@@ -200,7 +211,10 @@ fn inside_tmux_links_ask_it_once_the_chat_shows_something() {
     assert_eq!(TMUX_ASKED.load(Ordering::SeqCst), 1);
     let rows = screen(&terminal);
     let row = rows.iter().position(|row| row.contains("Read ")).unwrap();
-    assert_eq!(linked_cells(&terminal, row as u16, TARGET).len(), 8);
+    assert_eq!(
+        linked_runs(&terminal, row as u16, TARGET),
+        [("the docs".to_owned(), 8)]
+    );
 }
 
 /// A fullscreen chat whose only call reads `src/lib.rs`, drawn where the terminal shows links.
@@ -241,9 +255,10 @@ fn a_file_tool_links_its_path_from_the_chat_directory() {
         .iter()
         .position(|row| row.contains("Read "))
         .unwrap_or_else(|| panic!("{rows:#?}"));
-    let cells = linked_cells(&terminal, row as u16, LIB);
-    let text: String = cells.iter().map(|(text, _)| text.as_str()).collect();
-    assert_eq!(text, "src/lib.rs");
+    assert_eq!(
+        linked_runs(&terminal, row as u16, LIB),
+        [("src/lib.rs".to_owned(), 10)]
+    );
 }
 
 /// The screen row that shows `text` and the column of the first cell that links to `target`.
@@ -464,6 +479,8 @@ struct PlayedTerminal {
     terminal: Terminal<CrosstermBackend<Written>>,
     written: Written,
     screen: Played,
+    /// What the last frame wrote.
+    last: String,
 }
 
 impl PlayedTerminal {
@@ -480,6 +497,7 @@ impl PlayedTerminal {
             terminal,
             written,
             screen: Played::new(width, height),
+            last: String::new(),
         }
     }
 
@@ -487,7 +505,8 @@ impl PlayedTerminal {
     fn draw(&mut self, app: &mut App) -> &Played {
         self.terminal.draw(|frame| app.draw(frame)).unwrap();
         let bytes = std::mem::take(&mut *self.written.0.borrow_mut());
-        self.screen.play(&String::from_utf8(bytes).unwrap());
+        self.last = String::from_utf8(bytes).unwrap();
+        self.screen.play(&self.last);
         &self.screen
     }
 }
@@ -657,4 +676,39 @@ fn a_narrow_character_beside_an_overlay_keeps_its_text_and_link() {
         assert!(linked(&screen.row(row)[1..28]), "row {row}");
         assert!(screen.row(row)[28].1.is_none());
     }
+}
+
+#[test]
+fn a_long_link_writes_its_target_once_per_row() {
+    // An 8,018-byte bare URL, wrapped over 41 rows of a 200-column terminal.
+    let target = format!("https://x.example/{}", "a".repeat(8000));
+    let mut app = attached();
+    app.fullscreen = true;
+    app.capabilities.hyperlinks = true;
+    show(&mut app, &target);
+    let mut terminal = PlayedTerminal::new(200, 50);
+    let screen = terminal.draw(&mut app).clone();
+    let rows: Vec<u16> = (0..50)
+        .filter(|&row| {
+            screen
+                .row(row)
+                .iter()
+                .any(|(_, link)| link.as_deref() == Some(target.as_str()))
+        })
+        .collect();
+    assert_eq!(rows.len(), 41);
+    // Every character of the URL is on screen under its link.
+    let shown: String = rows
+        .iter()
+        .flat_map(|&row| screen.row(row))
+        .filter(|(_, link)| link.is_some())
+        .map(|(text, _)| text.as_str())
+        .collect();
+    assert_eq!(shown, target);
+    // The frame writes the target once per row, not once per cell.
+    assert_eq!(terminal.last.matches(target.as_str()).count(), 41);
+    assert!(terminal.last.len() < 41 * (target.len() + 512) + 64 * 1024);
+    // A frame that changes nothing writes no link again.
+    terminal.draw(&mut app);
+    assert!(!terminal.last.contains("\x1b]8"));
 }

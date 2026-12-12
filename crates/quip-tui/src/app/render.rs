@@ -178,8 +178,8 @@ impl App {
             self.composer_pointer.release();
         }
         render_rows(frame, area, 0, document);
-        // Links wrap their text's cells before overlays draw over some of them.
-        let linked = links::wrap_cells(
+        // The cells of links, as drawn before overlays draw over some of them.
+        let linked = links::link_cells(
             frame.buffer_mut(),
             Rect::new(
                 area.x,
@@ -240,7 +240,8 @@ impl App {
         }
         self.draw_selection(frame.buffer_mut(), top);
         self.draw_flashes(frame.buffer_mut(), area);
-        links::settle(frame.buffer_mut(), &linked);
+        // Links wrap what the overlays left of them.
+        links::wrap_runs(frame.buffer_mut(), &linked);
     }
 
     /// Place the editor's text on screen, now that the dock starts at screen row `dock_y` with
@@ -1671,7 +1672,7 @@ fn jump_button(
     if end == column {
         return None;
     }
-    if column > area.x && crate::links::cell_width(&buffer[(column - 1, row)]) > 1 {
+    if column > area.x && buffer[(column - 1, row)].symbol().width() > 1 {
         buffer[(column - 1, row)].set_symbol(" ");
     }
     for x in column..end {

@@ -2,19 +2,20 @@
 //! GFM finds in Markdown text, and drawing links.
 //!
 //! A link is drawn as `ESC ] 8 ; ; target ESC \`, its text, then `ESC ] 8 ; ; ESC \`. Fullscreen
-//! frames wrap each cell of a link's text that way, with the cell's width forced so ratatui's
-//! diff and cursor stay where the text is. Regular mode wraps the text of each row as it writes
-//! it. Nothing is wrapped while the terminal does not show links.
+//! frames draw each run of a link's cells on a row as one cell wrapped that way, with the cell's
+//! width forced so ratatui's diff and cursor stay where the text is. Regular mode wraps the text
+//! of each row as it writes it. Nothing is wrapped while the terminal does not show links.
 
 use ratatui::{
     buffer::{Buffer, Cell, CellDiffOption},
     layout::{Position, Rect},
+    style::Style,
 };
 use std::{num::NonZeroU16, ops::Range, sync::Arc};
 use unicode_width::UnicodeWidthStr;
 
 /// The longest target a link carries, the reference agent's `MAX_HYPERLINK_URL_LENGTH`. A longer
-/// one would be repeated on every wrapped row and every cell.
+/// one would be repeated on every row the link's text wraps to.
 pub(crate) const MAX_TARGET: usize = 8192;
 
 /// The program that opens a link a click chose, as the reference agent's `openBrowser` picks it.
@@ -528,17 +529,41 @@ fn file_url_path(url: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-/// Wrap each cell of the links on the rows of `area` in OSC 8, `rows` giving each screen row's
-/// links from the top, cut at the area's right edge. A wide character's cell is wrapped whole and
-/// keeps its width, which the cell's forced width tells the frame's diff; the cells it covers,
-/// and cells without text, are left alone. Returns the cells wrapped, which [`settle`] checks once
-/// overlays have drawn.
-pub(crate) fn wrap_cells<'a>(
+/// A cell of a link's text as the transcript drew it, before overlays draw over some.
+pub(crate) struct LinkCell {
+    position: Position,
+    width: u16,
+    /// The cell as the transcript drew it: an overlay may replace its text.
+    drawn: Cell,
+    target: Arc<str>,
+}
+
+/// What [`link_cells`] marks the cells of links with until [`wrap_runs`] draws them. An overlay
+/// resets the cells it draws on, which clears the mark, while one that only restyles cells, as
+/// a selection or a search highlight does, keeps it. Were it ever left, the cell would only be
+/// written on every frame.
+const MARK: CellDiffOption = CellDiffOption::AlwaysUpdate;
+
+impl LinkCell {
+    /// Whether the cell still shows the text the transcript drew in it: no overlay reset it or
+    /// replaced its text.
+    fn shown(&self, buffer: &Buffer) -> bool {
+        buffer
+            .cell(self.position)
+            .is_some_and(|cell| cell.diff_option == MARK && cell.symbol() == self.drawn.symbol())
+    }
+}
+
+/// The cells of the links on the rows of `area`, `rows` giving each screen row's links from the
+/// top, cut at the area's right edge, in reading order, which are marked until [`wrap_runs`]
+/// draws them once overlays have drawn. A wide character's cell is one cell of its link; the
+/// cell it covers, and cells without text, are none.
+pub(crate) fn link_cells<'a>(
     buffer: &mut Buffer,
     area: Rect,
     rows: impl IntoIterator<Item = Option<&'a [LinkSpan]>>,
-) -> Vec<Position> {
-    let mut wrapped = Vec::new();
+) -> Vec<LinkCell> {
+    let mut cells = Vec::new();
     for (y, links) in (area.y..area.bottom()).zip(rows) {
         let Some(last) = links.and_then(|links| links.iter().map(|link| link.end).max()) else {
             continue;
@@ -551,42 +576,105 @@ pub(crate) fn wrap_cells<'a>(
                 break;
             };
             let column = x - area.x;
-            let symbol = cell.symbol().to_owned();
-            let width = u16::try_from(symbol.width()).unwrap_or(u16::MAX);
-            if let Some(link) = links
-                .iter()
-                .find(|link| (link.start..link.end).contains(&column))
-                && let Some(forced) = NonZeroU16::new(width)
+            let width = u16::try_from(cell.symbol().width()).unwrap_or(u16::MAX);
+            if width > 0
+                && let Some(link) = links
+                    .iter()
+                    .find(|link| (link.start..link.end).contains(&column))
             {
-                cell.set_symbol(&format!("{}{symbol}{OSC8_CLOSE}", osc8_open(&link.target)));
-                cell.set_diff_option(CellDiffOption::ForcedWidth(forced));
-                wrapped.push(Position::new(x, y));
+                cell.set_diff_option(MARK);
+                cells.push(LinkCell {
+                    position: Position::new(x, y),
+                    width,
+                    drawn: cell.clone(),
+                    target: link.target.clone(),
+                });
             }
             x = x.saturating_add(width.max(1));
         }
     }
-    wrapped
+    cells
 }
 
-/// The columns `cell`'s text takes: a cell of a link takes its forced width, not that of the
-/// escapes around its text.
-pub(crate) fn cell_width(cell: &Cell) -> usize {
-    match cell.diff_option {
-        CellDiffOption::ForcedWidth(width) => usize::from(width.get()),
-        _ => cell.symbol().width(),
-    }
-}
-
-/// After overlays drew over some `wrapped` cells, give those back their own width: a search
-/// panel, a flash or the jump button replaced their text, and with it the link.
-pub(crate) fn settle(buffer: &mut Buffer, wrapped: &[Position]) {
-    for &position in wrapped {
-        if let Some(cell) = buffer.cell_mut(position)
-            && !cell.symbol().starts_with(OPEN)
-        {
-            cell.set_diff_option(CellDiffOption::None);
+/// Draw each run of adjacent `cells` of one link on a row as one cell: the run's text inside
+/// OSC 8, with the style of each cell whose style differs from the one before it, and the first
+/// cell's style again at the end, so the terminal is left as ratatui expects. The run's width
+/// is forced, so ratatui's diff writes the whole run whenever any of it changed and moves the
+/// cursor past it. The cells it covers are marked skipped, so a later frame writes each of them
+/// again unless a run covers it there too. A cell whose text an overlay replaced is no longer
+/// part of its link.
+///
+/// Each run carries its target once, as the reference agent writes one link per line, so a
+/// frame writes a link's target once per row it shows on, however long the link's text is.
+pub(crate) fn wrap_runs(buffer: &mut Buffer, cells: &[LinkCell]) {
+    let mut start = 0;
+    while start < cells.len() {
+        let first = &cells[start];
+        let mut end = start + 1;
+        if !first.shown(buffer) {
+            // An overlay replaced the cell's text but kept the mark.
+            if let Some(cell) = buffer.cell_mut(first.position)
+                && cell.diff_option == MARK
+            {
+                cell.set_diff_option(CellDiffOption::None);
+            }
+            start = end;
+            continue;
         }
+        let mut right = first.position.x.saturating_add(first.width);
+        while let Some(next) = cells.get(end)
+            && next.position.y == first.position.y
+            && next.position.x == right
+            && next.target == first.target
+            && next.shown(buffer)
+        {
+            right = right.saturating_add(next.width);
+            end += 1;
+        }
+        wrap_run(buffer, &cells[start..end], right);
+        start = end;
     }
+}
+
+/// Draw `run`, whose cells end before column `right`, as one cell.
+fn wrap_run(buffer: &mut Buffer, run: &[LinkCell], right: u16) {
+    let Position { x, y } = run[0].position;
+    let Some(width) = NonZeroU16::new(right - x) else {
+        return;
+    };
+    let first = buffer[(x, y)].style();
+    let mut symbol = osc8_open(&run[0].target);
+    let mut style = first;
+    for cell in run {
+        let drawn = &buffer[cell.position];
+        if drawn.style() != style {
+            style = drawn.style();
+            push_style(&mut symbol, style);
+        }
+        symbol.push_str(drawn.symbol());
+    }
+    symbol.push_str(OSC8_CLOSE);
+    if style != first {
+        push_style(&mut symbol, first);
+    }
+    for covered in x + 1..right {
+        buffer[(covered, y)].set_diff_option(CellDiffOption::Skip);
+    }
+    buffer[(x, y)]
+        .set_symbol(&symbol)
+        .set_diff_option(CellDiffOption::ForcedWidth(width));
+}
+
+/// The SGR escapes that set exactly `style`, after a reset.
+fn push_style(symbol: &mut String, style: Style) {
+    use crossterm::{
+        Command,
+        style::{Attribute, SetAttribute, SetStyle},
+    };
+    use ratatui::prelude::IntoCrossterm;
+    // Writing to a string cannot fail.
+    let _ = SetAttribute(Attribute::Reset).write_ansi(symbol);
+    let _ = SetStyle(style.into_crossterm()).write_ansi(symbol);
 }
 
 #[cfg(test)]
