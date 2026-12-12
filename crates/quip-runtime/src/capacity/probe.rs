@@ -66,7 +66,7 @@ pub use recall::{
     RecallPrompt, RecallSpec, SIZING_WINDOW_TOKENS,
 };
 pub use recovery::{RecoveryPlan, recover, recovery_plan};
-pub use sample::{LinuxSample, LinuxSampler, MacSample, MacSampler, Sampler};
+pub use sample::{LinuxSample, LinuxSampler, MacSample, MacSampler, SampledGpu, Sampler};
 
 use quip_models::{ErrorKind, FinishReason, ModelError, ModelEvent, OpenAiProvider};
 use std::{
@@ -171,41 +171,55 @@ pub struct GuardRejection {
 }
 
 /// Why a probe did not use the GPU. Like every production load, a probe
-/// never loads beside another compute job, never with less than 16 GiB of
-/// system memory available, and never when the GPU visibly cannot hold the
-/// model before any context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// never loads beside another compute job, never with less system memory
+/// available than llama.cpp needs, and never when a GPU visibly cannot hold
+/// its share of the model before any context. A split names the GPU by its
+/// label, which is `None` on one GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GpuRefusal {
-    /// Compute processes outside the probe engine are on the GPU: the first
-    /// one listed, with its GPU memory when the driver reports it, and how
-    /// many there are.
+    /// Compute processes outside the probe engine are on a GPU of the
+    /// probe: the first one listed, in CUDA order, with its GPU memory when
+    /// the driver reports it, how many there are, and its GPU.
     ForeignCompute {
         pid: u32,
         used_mib: Option<u64>,
         processes: usize,
+        gpu: Option<String>,
     },
-    /// The GPU's free memory is below the weights, the projector, a fixed
-    /// overhead and the reserve. The context's own size is the probe's to
-    /// measure, so it is not part of the need.
-    InsufficientVram { free_mib: u64, need_mib: u64 },
-    /// `MemAvailable` is below 16 GiB.
-    HostMemory { available_mib: u64 },
+    /// A GPU's free memory is below its share of the weights, the
+    /// projector or output layer it holds, a fixed overhead and the
+    /// reserve. The context's own size is the probe's to measure, so it is
+    /// not part of the need.
+    InsufficientVram {
+        free_mib: u64,
+        need_mib: u64,
+        gpu: Option<String>,
+    },
+    /// `MemAvailable` is below what llama.cpp needs: 16 GiB, and for a
+    /// split also its pinned graph inputs.
+    HostMemory { available_mib: u64, need_kib: u64 },
     /// The GPU's memory and compute processes could not be read.
     Unreadable,
 }
 
 impl std::fmt::Display for GpuRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use super::grouped;
-        match *self {
+        use super::{grouped, ram_gib};
+        use sample::gpu_name;
+        match self {
             Self::ForeignCompute {
                 pid,
                 used_mib,
                 processes,
+                gpu,
             } => {
-                write!(formatter, "process {pid} is using the GPU")?;
+                write!(
+                    formatter,
+                    "process {pid} is using {}",
+                    gpu_name(gpu.as_deref())
+                )?;
                 if let Some(used) = used_mib {
-                    write!(formatter, " ({} MiB)", grouped(used))?;
+                    write!(formatter, " ({} MiB)", grouped(*used))?;
                 }
                 match processes.saturating_sub(1) {
                     0 => {}
@@ -214,16 +228,35 @@ impl std::fmt::Display for GpuRefusal {
                 }
                 Ok(())
             }
-            Self::InsufficientVram { free_mib, need_mib } => write!(
+            Self::InsufficientVram {
+                free_mib,
+                need_mib,
+                gpu: None,
+            } => write!(
                 formatter,
                 "the GPU has {} MiB free; the model needs at least {} MiB before its context",
-                grouped(free_mib),
-                grouped(need_mib)
+                grouped(*free_mib),
+                grouped(*need_mib)
             ),
-            Self::HostMemory { available_mib } => write!(
+            Self::InsufficientVram {
+                free_mib,
+                need_mib,
+                gpu: Some(gpu),
+            } => write!(
                 formatter,
-                "{} MiB of system memory is available; llama.cpp needs 16 GiB",
-                grouped(available_mib)
+                "{gpu} has {} MiB free; its share of the model needs at least {} MiB before \
+                 its context",
+                grouped(*free_mib),
+                grouped(*need_mib)
+            ),
+            Self::HostMemory {
+                available_mib,
+                need_kib,
+            } => write!(
+                formatter,
+                "{} MiB of system memory is available; llama.cpp needs {}",
+                grouped(*available_mib),
+                ram_gib(*need_kib)
             ),
             Self::Unreadable => {
                 formatter.write_str("Quip could not read the GPU's memory and compute processes")

@@ -54,7 +54,7 @@
 mod tests;
 
 use super::{
-    GpuRead, LlamaError, ModelState, Router,
+    GpuRead, LlamaError, ModelState, Router, WeightPlacement,
     gpu::{
         Admission, GpuState, LoadNeed, MINIMUM_AVAILABLE_RAM_KIB, NeedSource, Refusal, admission,
         gone_while_waiting,
@@ -309,6 +309,35 @@ pub(super) struct SplitLoad {
     /// launch's context, which a load needs available beside the 16 GiB
     /// floor.
     pub host_bytes: u64,
+}
+
+/// The free memory a load needs at least on each GPU, in MiB and CUDA
+/// order, when nothing better is known: what `weights` puts on the GPU, or
+/// for a split each GPU's blocks with the projector on the first and the
+/// output layer on the last, plus a fixed overhead and the reserve. The
+/// context is left out, so this only catches clear shortfalls.
+pub(super) fn lower_bound_mib(weights: WeightPlacement, split: Option<&SplitLoad>) -> Vec<u64> {
+    let Some(split) = split else {
+        return vec![weights.gpu_mib() + FALLBACK_OVERHEAD_MIB + RESERVE_MIB];
+    };
+    split
+        .devices
+        .iter()
+        .map(|load| {
+            let bytes = load.block_bytes
+                + if load.projector {
+                    weights.projector_bytes
+                } else {
+                    0
+                }
+                + if load.output {
+                    split.layout.output_bytes
+                } else {
+                    0
+                };
+            bytes.div_ceil(MIB) + FALLBACK_OVERHEAD_MIB + RESERVE_MIB
+        })
+        .collect()
 }
 
 pub(super) struct Loader {
@@ -614,32 +643,8 @@ impl Loader {
                     .collect(),
                 NeedSource::Estimated,
             ),
-            (_, None, None) => (
-                vec![weights.gpu_mib() + FALLBACK_OVERHEAD_MIB + RESERVE_MIB],
-                NeedSource::LowerBound,
-            ),
-            // Each GPU's blocks, the projector on the first and the output
-            // layer on the last, with the same overhead and reserve as one
-            // GPU's.
-            (_, None, Some(split)) => (
-                split
-                    .devices
-                    .iter()
-                    .map(|load| {
-                        let bytes = load.block_bytes
-                            + if load.projector {
-                                weights.projector_bytes
-                            } else {
-                                0
-                            }
-                            + if load.output {
-                                split.layout.output_bytes
-                            } else {
-                                0
-                            };
-                        bytes.div_ceil(MIB) + FALLBACK_OVERHEAD_MIB + RESERVE_MIB
-                    })
-                    .collect(),
+            (_, None, split) => (
+                lower_bound_mib(weights, split.as_ref()),
                 NeedSource::LowerBound,
             ),
         };

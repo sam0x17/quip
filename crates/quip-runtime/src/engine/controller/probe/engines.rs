@@ -20,8 +20,8 @@ use crate::{
         probe::{
             EngineSpec, LinuxMeasurement, LinuxProbeInputs, LinuxSampler, LoadPrediction,
             MacMeasurement, MacProbeInputs, MacSampler, MeasureContext, Measured, Measurement,
-            OracleError, ProbeEngines, ProbeImage, RecallSession, RecallSpec, StartedEngine,
-            SystemClock, Watched,
+            OracleError, ProbeEngines, ProbeImage, RecallSession, RecallSpec, SampledGpu,
+            StartedEngine, SystemClock, Watched,
         },
         read_report,
     },
@@ -144,8 +144,18 @@ impl DaemonMeasurement {
                         VramModel::for_tier(quant, ProjectorPlacement::Pinned, overhead)
                     })
                     .ok_or("the installed quantization has no GPU memory model")?;
-                let (gpu, qualified_gpu) =
-                    llama::probe_gpu(gpus.as_deref()).map_err(|error| error.to_string())?;
+                let launched =
+                    llama::probe_gpus(gpus.as_deref()).map_err(|error| error.to_string())?;
+                let qualified_gpu = launched.iter().all(|gpu| gpu.qualified);
+                let gpu = launched[0].uuid.clone();
+                // A split names each GPU by its label; one GPU is `the GPU`.
+                let sampled = launched
+                    .iter()
+                    .map(|gpu| SampledGpu {
+                        uuid: gpu.uuid.clone(),
+                        label: (launched.len() > 1).then(|| gpu.label.clone()),
+                    })
+                    .collect();
                 let model_limit = target.model_limit.unwrap_or(target.configured);
                 let free_bytes = tokio::task::spawn_blocking({
                     let gpu = gpu.clone();
@@ -233,7 +243,7 @@ impl DaemonMeasurement {
                 };
                 Ok(Self::Linux(Box::new(LinuxMeasurement::new(
                     engines,
-                    LinuxSampler::system(gpu, Arc::new(SystemClock::new())),
+                    LinuxSampler::system(sampled, Arc::new(SystemClock::new())),
                     Arc::new(SystemClock::new()),
                     inputs,
                 ))))

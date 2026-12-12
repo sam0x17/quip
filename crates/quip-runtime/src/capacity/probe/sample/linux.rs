@@ -14,13 +14,13 @@ use std::{sync::Arc, time::Duration};
 /// twice, which takes about 100 ms each time.
 pub const LINUX_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// One reading of a Linux host and its selected GPU.
+/// One reading of a Linux host and the GPUs a probe measures on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinuxSample {
     pub at: Duration,
-    /// The selected GPU, or `None` when its compute processes could not be
-    /// read.
-    pub gpu: Option<GpuSample>,
+    /// Each GPU the probe measures on, in CUDA order, or `None` when their
+    /// compute processes could not be read.
+    pub gpus: Option<Vec<GpuSample>>,
     /// `/proc/meminfo`.
     pub memory: Option<MemInfo>,
     /// `/proc/pressure/memory`; `None` also on kernels without pressure
@@ -43,11 +43,50 @@ impl LinuxSample {
     pub fn available_kib(&self) -> Option<u64> {
         self.memory?.available_kib
     }
+
+    /// The GPUs of the sample, in CUDA order; none when their compute
+    /// processes could not be read.
+    pub fn gpu_samples(&self) -> &[GpuSample] {
+        self.gpus.as_deref().unwrap_or_default()
+    }
+
+    /// The first compute process outside the probe on any of its GPUs, in
+    /// CUDA order.
+    pub fn foreign(&self) -> Option<&GpuProcess> {
+        self.gpu_samples()
+            .iter()
+            .find_map(|gpu| gpu.foreign.first())
+    }
+
+    /// The free memory of every GPU together, in MiB, when each was read.
+    pub fn free_mib(&self) -> Option<u64> {
+        self.gpus.as_ref()?.iter().try_fold(0_u64, |total, gpu| {
+            Some(total.saturating_add(gpu.free_mib?))
+        })
+    }
+
+    /// The GPU memory the probe's own processes hold on every GPU together,
+    /// when the driver reports all of it.
+    pub fn owned_mib(&self) -> Option<u64> {
+        self.gpus.as_ref()?.iter().try_fold(0_u64, |total, gpu| {
+            Some(total.saturating_add(gpu.owned_mib()?))
+        })
+    }
 }
 
-/// The selected GPU in one sample.
+/// How a text names a GPU of the probe: its label, such as
+/// `GPU 1 (GPU-f3a81c52…)`, when the probe measures on several, and
+/// `the GPU` when it measures on one.
+pub fn gpu_name(label: Option<&str>) -> &str {
+    label.unwrap_or("the GPU")
+}
+
+/// One GPU of the probe in one sample.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GpuSample {
+    /// Such as `GPU 1 (GPU-f3a81c52…)` when the probe measures on several
+    /// GPUs; `None` on one, which texts call `the GPU`.
+    pub label: Option<String>,
     /// `memory.free`, which already leaves out the driver's reservation.
     pub free_mib: Option<u64>,
     /// `utilization.gpu`.
@@ -69,7 +108,7 @@ impl GpuSample {
     }
 }
 
-/// A compute process on the selected GPU.
+/// A compute process on a GPU of the probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuProcess {
     pub pid: u32,
@@ -78,6 +117,16 @@ pub struct GpuProcess {
     pub name: Option<String>,
     /// Its GPU memory, when the driver attributes memory to it.
     pub used_mib: Option<u64>,
+    /// The label of the GPU it computes on, when the probe measures on
+    /// several GPUs; `None` on one.
+    pub gpu: Option<String>,
+}
+
+impl GpuProcess {
+    /// How a text names the GPU it computes on.
+    pub fn gpu_name(&self) -> &str {
+        gpu_name(self.gpu.as_deref())
+    }
 }
 
 impl std::fmt::Display for GpuProcess {
@@ -120,48 +169,80 @@ struct Known {
     start_time: Option<u64>,
 }
 
-/// Samples a Linux host, the GPU a probe measures and, once told, the probe
-/// router's processes.
+/// A GPU the sampler reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SampledGpu {
+    pub uuid: String,
+    /// Such as `GPU 1 (GPU-f3a81c52…)` when the probe measures on several
+    /// GPUs; `None` on one.
+    pub label: Option<String>,
+}
+
+/// Samples a Linux host, the GPUs a probe measures on and, once told, the
+/// probe router's processes.
 pub struct LinuxSampler {
     gpus: Arc<dyn GpuInventory>,
     root: LinuxRoot,
     clock: Arc<dyn Clock>,
-    gpu_uuid: String,
+    /// The GPUs of the probe, in CUDA order.
+    watched: Vec<SampledGpu>,
     /// The probe router's process group, known by its leader.
     group: Option<Known>,
     worker: Option<Known>,
 }
 
 impl LinuxSampler {
-    /// Sample GPU `gpu_uuid` through `gpus` and the `/proc` tree at `root`.
+    /// Sample GPU `gpu_uuid`, the probe's only one, through `gpus` and the
+    /// `/proc` tree at `root`.
     pub fn new(
         gpus: Arc<dyn GpuInventory>,
         root: LinuxRoot,
         clock: Arc<dyn Clock>,
         gpu_uuid: impl Into<String>,
     ) -> Self {
+        Self::watching(
+            gpus,
+            root,
+            clock,
+            vec![SampledGpu {
+                uuid: gpu_uuid.into(),
+                label: None,
+            }],
+        )
+    }
+
+    /// Sample each of `watched`, the probe's GPUs in CUDA order, through
+    /// `gpus` and the `/proc` tree at `root`. One query of each kind reads
+    /// them all.
+    pub fn watching(
+        gpus: Arc<dyn GpuInventory>,
+        root: LinuxRoot,
+        clock: Arc<dyn Clock>,
+        watched: Vec<SampledGpu>,
+    ) -> Self {
         Self {
             gpus,
             root,
             clock,
-            gpu_uuid: gpu_uuid.into(),
+            watched,
             group: None,
             worker: None,
         }
     }
 
-    /// This host's GPU `gpu_uuid` through the system's `nvidia-smi`.
-    pub fn system(gpu_uuid: impl Into<String>, clock: Arc<dyn Clock>) -> Self {
-        Self::new(
+    /// This host's GPUs `watched` through the system's `nvidia-smi`.
+    pub fn system(watched: Vec<SampledGpu>, clock: Arc<dyn Clock>) -> Self {
+        Self::watching(
             Arc::new(NvidiaSmi::system()),
             LinuxRoot::system(),
             clock,
-            gpu_uuid,
+            watched,
         )
     }
 
-    pub fn gpu_uuid(&self) -> &str {
-        &self.gpu_uuid
+    /// The UUIDs of the GPUs it samples, in CUDA order.
+    pub fn gpu_uuids(&self) -> Vec<&str> {
+        self.watched.iter().map(|gpu| gpu.uuid.as_str()).collect()
     }
 
     /// Count compute processes in process group `group` as the probe's own:
@@ -204,38 +285,44 @@ impl LinuxSampler {
         }
     }
 
-    fn gpu(&self) -> Option<GpuSample> {
+    fn gpus(&self) -> Option<Vec<GpuSample>> {
         let apps = self.gpus.compute_apps().ok()?;
         let usage = self.gpus.usage().ok();
-        let usage = usage.iter().flatten().find(|row| row.uuid == self.gpu_uuid);
-        let mut sample = GpuSample {
-            free_mib: usage.and_then(|row| row.free_mib),
-            utilization_percent: usage.and_then(|row| row.utilization_percent),
-            ..GpuSample::default()
-        };
         let group = self.own_group_now();
-        for app in apps.into_iter().filter(|app| app.gpu_uuid == self.gpu_uuid) {
-            // A process whose group cannot be read counts as foreign.
-            let owned = group.is_some_and(|group| {
-                self.root
-                    .process_stat(app.pid)
-                    .is_ok_and(|stat| stat.process_group == group)
-            });
-            if owned {
-                sample.owned.push(GpuProcess {
-                    pid: app.pid,
-                    name: None,
-                    used_mib: app.used_mib,
+        let sample = |watched: &SampledGpu| {
+            let usage = usage.iter().flatten().find(|row| row.uuid == watched.uuid);
+            let mut sample = GpuSample {
+                label: watched.label.clone(),
+                free_mib: usage.and_then(|row| row.free_mib),
+                utilization_percent: usage.and_then(|row| row.utilization_percent),
+                ..GpuSample::default()
+            };
+            for app in apps.iter().filter(|app| app.gpu_uuid == watched.uuid) {
+                // A process whose group cannot be read counts as foreign.
+                let owned = group.is_some_and(|group| {
+                    self.root
+                        .process_stat(app.pid)
+                        .is_ok_and(|stat| stat.process_group == group)
                 });
-            } else {
-                sample.foreign.push(GpuProcess {
-                    pid: app.pid,
-                    name: self.root.process_name(app.pid),
-                    used_mib: app.used_mib,
-                });
+                if owned {
+                    sample.owned.push(GpuProcess {
+                        pid: app.pid,
+                        name: None,
+                        used_mib: app.used_mib,
+                        gpu: watched.label.clone(),
+                    });
+                } else {
+                    sample.foreign.push(GpuProcess {
+                        pid: app.pid,
+                        name: self.root.process_name(app.pid),
+                        used_mib: app.used_mib,
+                        gpu: watched.label.clone(),
+                    });
+                }
             }
-        }
-        Some(sample)
+            sample
+        };
+        Some(self.watched.iter().map(sample).collect())
     }
 
     fn worker(&self) -> Option<WorkerSample> {
@@ -269,7 +356,7 @@ impl Sampler for LinuxSampler {
         let at = self.clock.now();
         LinuxSample {
             at,
-            gpu: self.gpu(),
+            gpus: self.gpus(),
             memory: self.root.meminfo().ok(),
             pressure: self.root.pressure(PressureResource::Memory).ok(),
             vmstat: self.root.vmstat().ok(),

@@ -1274,6 +1274,17 @@ pub fn grouped(value: u64) -> String {
     text
 }
 
+/// KiB of system memory as GiB: whole GiB as `16 GiB`, otherwise one
+/// decimal rounded up, so a need never reads as less than it is.
+pub fn ram_gib(kib: u64) -> String {
+    const GIB_KIB: u64 = 1024 * 1024;
+    if kib.is_multiple_of(GIB_KIB) {
+        return format!("{} GiB", kib / GIB_KIB);
+    }
+    let tenths = (kib * 10).div_ceil(GIB_KIB);
+    format!("{}.{} GiB", tenths / 10, tenths % 10)
+}
+
 /// The UTC calendar date of a Unix timestamp in milliseconds.
 pub fn utc_date(ms: TimestampMs) -> String {
     // Howard Hinnant's days-to-civil conversion.

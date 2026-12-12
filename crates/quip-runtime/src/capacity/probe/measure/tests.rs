@@ -481,7 +481,8 @@ impl Sampler for LinuxSampler {
         let used = world.worker_vram.unwrap_or(0);
         LinuxSample {
             at: world.clock.now(),
-            gpu: Some(GpuSample {
+            gpus: Some(vec![GpuSample {
+                label: None,
                 free_mib: Some(idle.saturating_sub(used) / MIB),
                 utilization_percent: Some(0),
                 owned: world
@@ -491,6 +492,7 @@ impl Sampler for LinuxSampler {
                             pid: WORKER_PID,
                             name: None,
                             used_mib: Some(vram.div_ceil(MIB)),
+                            gpu: None,
                         }]
                     })
                     .unwrap_or_default(),
@@ -499,11 +501,12 @@ impl Sampler for LinuxSampler {
                         pid: 48_213,
                         name: Some("python3".into()),
                         used_mib: Some(9_216),
+                        gpu: None,
                     }]
                 } else {
                     Vec::new()
                 },
-            }),
+            }]),
             memory: Some(MemInfo {
                 total_kib: Some(64 * 1024 * 1024),
                 available_kib: Some(48 * 1024 * 1024),

@@ -348,14 +348,14 @@ type GpuList = Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>;
 
 /// One GPU of a launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct LaunchedGpu {
-    uuid: String,
+pub(crate) struct LaunchedGpu {
+    pub(crate) uuid: String,
     /// Such as `GPU 0 (GPU-e97ced9a…)`.
-    label: String,
+    pub(crate) label: String,
     /// `memory.total`, which a split is planned from.
-    memory_total_mib: Option<u64>,
+    pub(crate) memory_total_mib: Option<u64>,
     /// A qualified model, not one the settings accept as unqualified.
-    qualified: bool,
+    pub(crate) qualified: bool,
 }
 
 /// The GPUs that full offload uses, in CUDA order.
@@ -478,13 +478,10 @@ impl GpuSet {
 }
 
 /// The GPUs a probe router loads on from `reading`, the inventory the probe
-/// read at its start: the first GPU's UUID, which the probe's sampler
-/// watches, and whether every GPU is a qualified model, which the
-/// receipt's method records.
-pub(crate) fn probe_gpu(reading: Option<&DetectedGpus>) -> Result<(String, bool), LlamaError> {
-    let set = GpuSet::launched_on(reading)?;
-    let qualified = set.gpus.iter().all(|gpu| gpu.qualified);
-    Ok((set.gpus[0].uuid.clone(), qualified))
+/// read at its start, in CUDA order: the probe's sampler watches each, and
+/// whether each is a qualified model goes into the receipt's method.
+pub(crate) fn probe_gpus(reading: Option<&DetectedGpus>) -> Result<Vec<LaunchedGpu>, LlamaError> {
+    Ok(GpuSet::launched_on(reading)?.gpus)
 }
 
 /// A staged generation, ready to start.

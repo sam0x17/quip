@@ -411,7 +411,7 @@ pub(super) fn admission(
     if state.available_ram_kib < minimum_ram_kib {
         return Admission::Refuse(Refusal::HostMemory(format!(
             "llama.cpp needs {} of available system memory",
-            ram(minimum_ram_kib)
+            crate::capacity::ram_gib(minimum_ram_kib)
         )));
     }
     match state.devices.as_slice() {
@@ -421,17 +421,6 @@ pub(super) fn admission(
         ),
         devices => split(devices, need),
     }
-}
-
-/// KiB of system memory as GiB: whole GiB as `16 GiB`, otherwise one
-/// decimal rounded up, so a need never reads as less than it is.
-fn ram(kib: u64) -> String {
-    const GIB_KIB: u64 = 1024 * 1024;
-    if kib.is_multiple_of(GIB_KIB) {
-        return format!("{} GiB", kib / GIB_KIB);
-    }
-    let tenths = (kib * 10).div_ceil(GIB_KIB);
-    format!("{}.{} GiB", tenths / 10, tenths % 10)
 }
 
 /// [`admission`] on the launch's only GPU, which `need` asks `mib` of.
@@ -1550,9 +1539,15 @@ mod tests {
         use crate::capacity::plan::split::PipelineMode;
         let floor = MINIMUM_AVAILABLE_RAM_KIB + PipelineMode::On.host_bytes(765_952) / 1024;
         assert_eq!(floor, 19_841_024);
-        assert_eq!(ram(MINIMUM_AVAILABLE_RAM_KIB), "16 GiB");
-        assert_eq!(ram(floor), "19.0 GiB");
-        assert_eq!(ram(MINIMUM_AVAILABLE_RAM_KIB + 1), "16.1 GiB");
+        assert_eq!(
+            crate::capacity::ram_gib(MINIMUM_AVAILABLE_RAM_KIB),
+            "16 GiB"
+        );
+        assert_eq!(crate::capacity::ram_gib(floor), "19.0 GiB");
+        assert_eq!(
+            crate::capacity::ram_gib(MINIMUM_AVAILABLE_RAM_KIB + 1),
+            "16.1 GiB"
+        );
         let mut state = split_reading(&[24_066, 24_210]);
         state.available_ram_kib = floor - 1;
         assert_eq!(

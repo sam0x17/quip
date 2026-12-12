@@ -234,7 +234,7 @@ where
                 let cost = meter.finish(&after);
                 cost.record(&mut step);
                 self.state.costs.record(&cost);
-                let gpu = after.gpu.as_ref();
+                let gpu = after.gpu_samples().first();
                 let free = gpu
                     .and_then(|gpu| gpu.free_mib)
                     .map(|mib| mib.saturating_mul(MIB));
@@ -574,7 +574,7 @@ where
             .map_err(|refusal| End::gate(&refusal))?;
         let Some(free_mib) = gate
             .iter()
-            .filter_map(|sample| sample.gpu.as_ref()?.free_mib)
+            .filter_map(|sample| sample.gpu_samples().first()?.free_mib)
             .min()
         else {
             return Err(End::Failed(
