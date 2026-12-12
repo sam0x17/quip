@@ -919,11 +919,11 @@ Eligibility
 
 Predicted decision
   Quantization: Q3_K_M
-  Context: 765,952 tokens, limited by GPU 0's memory
-  GPU memory per GPU, at 765,952 tokens:
-  - GPU 0: 24,066 MiB free, 23,010 MiB available to the worker, 22,953 MiB predicted
-  - GPU 1: 24,210 MiB free, 23,154 MiB available to the worker, 22,214 MiB predicted
-  Tensor split: 20, 22 of 42 llama.cpp layer slots; pipeline parallelism on
+  Context: 933,888 tokens, limited by GPU 0's memory
+  GPU memory per GPU, at 933,888 tokens:
+  - GPU 0: 24,066 MiB free, 23,010 MiB available to the worker, 22,964 MiB predicted
+  - GPU 1: 24,210 MiB free, 23,154 MiB available to the worker, 21,962 MiB predicted
+  Tensor split: 20, 22 of 42 llama.cpp layer slots; pipeline parallelism off
 ```
 
 An unused GPU reads `not used, compute 6.1, needs 8.9` or `not used, it is
@@ -1137,8 +1137,9 @@ never prompts or replies:
 - A load split across several GPUs that llama.cpp ran without pipeline
   parallelism, because its compute buffers did not fit with it on. The model
   is still entirely on the GPUs, so the load is kept, and status and the TUI
-  carry its notice until a later load keeps parallelism. No load reads this
-  way until the two-GPU qualification measures how the `Host` row shows it
+  carry its notice until a later load keeps parallelism. Quip splits with
+  pipeline parallelism off, so its own launches never read this way; a split
+  with it on reads it from the `Host` row's compute bytes
   ([GPU placement](linux-feasibility.md#gpu-placement)). The notice lives in
   memory, and the load never counts toward a suspect receipt.
 
@@ -1360,25 +1361,28 @@ action (below), as `quip probe` and `quip setup` do:
   the probe as `gpu busy`, and one refused for system memory as `memory
   pressure`, as the start gate does. The search keeps
   a track per GPU with its own `A`: the first load is at the largest context
-  every GPU's share fits, 765,952 tokens on two RTX 4090s with 24,066 and
+  every GPU's share fits, 933,888 tokens on two RTX 4090s with 24,066 and
   24,210 MiB free, a load passes only with 1,056 MiB free on every GPU, each
   load's worker VRAM on a GPU corrects that GPU's line, a step up takes the
   fewest steps any GPU has room for, and the limit names the GPU that binds,
-  `GPU memory: GPU 0 (GPU-e97ced9a…) has 1,113 MiB free at 765,952 tokens,
-  and 4,096 more tokens need about 67 MiB on it beyond the 1,056 MiB
-  reserve`. A load whose pipeline parallelism fell back fails like one out
-  of memory and adds no point. Each VRAM point keeps its GPU's
+  `GPU memory: GPU 0 (GPU-e97ced9a…) has 1,102 MiB free at 933,888 tokens,
+  and 4,096 more tokens need about 55 MiB on it beyond the 1,056 MiB
+  reserve`. A load whose pipeline parallelism fell back, which only a split
+  with it on can have, fails like one out of memory and adds no point. Each VRAM point keeps its GPU's
   `cuda_index`, so a later run refits each GPU from its own. The method
   reads `llama Q3_K_M on 2 GPUs` (`… with an unqualified GPU`) and lists
-  each GPU's worker and free memory in CUDA order, `worker 22,953 and
-  22,214 MiB, 1,113 and 1,996 MiB free`; the report adds `devices`,
+  each GPU's worker and free memory in CUDA order, `worker 22,964 and
+  21,962 MiB, 1,102 and 2,248 MiB free`; the report adds `devices`,
   `tensor_split`, `pipeline` and, for each load, `device_memory`,
   `host_compute` and `pipeline_fell_back`. One GPU's report leaves them
   out, and its method and texts are unchanged. The instance reasons start
   `One copy is split by layers across 2 GPUs; a copy per GPU is not
   supported yet.`, and `probe_duration_on` says `about 5 minutes, 80 seconds
-  more if the weights are read from disk, at most 40 minutes`. The budgets
-  and the duration are provisional until a two-GPU host qualifies them.
+  more if the weights are read from disk, at most 40 minutes`. The two-GPU
+  qualification of 2026-12-12 put a probe at about 300 seconds with
+  pipeline parallelism and about 420 at the ceiling without it, from its
+  loads and prefills; the budgets and the duration hold until a probe on
+  two GPUs is timed.
   A build from before the split probe reads a split's report as
   unreadable, and its run record, `probe-run.json`, until the next probe
   rewrites it: rolled back, it loses that run's deferral backoff, and if
@@ -1701,8 +1705,9 @@ how to run without it: `quip settings set capacity.gpus` with the remaining
 GPUs, then `quip engine restart --force`, which ends the turn. Quip never
 drops a GPU by itself, since the capacity receipt belongs to the set. Loading
 a split also needs the pinned copies of its graph inputs in available system
-memory beside the 16 GiB, 4 × 1,024 bytes per context token with pipeline
-parallelism on, 19.0 GiB in all at 765,952 tokens. If the NVIDIA driver no
+memory beside the 16 GiB: one copy, 21,105,984 bytes and 271 bytes per
+context token, 16.3 GiB in all at 933,888 tokens, or four with partial
+offload, whose preset cannot keep pipeline parallelism off. If the NVIDIA driver no
 longer lists a GPU of the split, the dispatch is refused with the advice to
 run `quip engine restart`, which continues on the remaining GPUs. A turn
 already waiting keeps waiting and names `quip engine restart --force`
@@ -2488,14 +2493,14 @@ says so in the plan line:
 GPUs: 2 of 2 used for one copy of the model, split by layers
   GPU 0 (GPU-e97ced9a…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,066 MiB free; layers 0–19 and the vision projector
   GPU 1 (GPU-f3a81c52…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,210 MiB free; layers 20–39 and the output layer
-Plan: Q3_K_M, predicted ceiling 765,952 tokens across 2 GPUs; Q4_K_M would fit 622,592 tokens on 2 GPUs but is not available for download in this release
+Plan: Q3_K_M, predicted ceiling 933,888 tokens across 2 GPUs; Q4_K_M would fit 757,760 tokens on 2 GPUs but is not available for download in this release
 ```
 
 A GPU the model does not use reads `not used, compute 6.1, needs 8.9` or
 `not used, it is not chosen in capacity.gpus`, and the lines name no layers
 when no tier fits. A GPU too busy for its share is a notice, not a refusal:
 `GPU 1 (GPU-f3a81c52…) cannot hold its share of the model now: Q3_K_M needs
-10,862 MiB of free memory on it for a 32,768-token context. Setup continues,
+10,393 MiB of free memory on it for a 32,768-token context. Setup continues,
 and the capacity probe waits until that memory is free.` Setup reads
 `capacity.gpus` from an existing settings file; a first setup uses every GPU
 and saves nothing.
