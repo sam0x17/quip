@@ -1,0 +1,1171 @@
+//! The daemon's model install jobs (model-install MIA2; design sections
+//! 2.6, 4.1 and 4.2 for curated models).
+//!
+//! A job downloads one curated model from Hugging Face, verifies it and
+//! writes its receipt, the way `quip model download` does, with the same
+//! destination, lock and receipt code ([`storage`]). It runs in the daemon,
+//! so it keeps going when the client that started it goes away, and its
+//! record under `<state>/model-registry/jobs` lets a restarted daemon resume
+//! it from the verified partial files, never downloading a file twice. One
+//! model downloads at a time; later requests wait as `queued`.
+//!
+//! Daemon jobs download from Hugging Face only, through the plain
+//! [`Downloader`]. A failure the in-terminal download may get around by
+//! continuing from the Pirate Face mirror ends the job as `needs_terminal`,
+//! whose next step is that download: the daemon cannot show the mirror's
+//! privacy notice or take its answer, so it never uses the mirror. CI fails
+//! if daemon code names the mirror's module or its fetch.
+//!
+//! Clients reach the service through [`quip_types::ClientAction::Models`]
+//! and poll it; a later removal (MIA5) runs through the engine's transition
+//! queue instead.
+
+mod disk;
+mod records;
+mod source;
+pub mod storage;
+#[cfg(test)]
+mod tests;
+
+pub use records::{JOB_SCHEMA_VERSION, jobs_directory, read_jobs};
+
+use crate::{
+    RuntimePaths, now_ms,
+    settings::{SettingsError, SettingsStore},
+};
+use disk::{DiskSpace, RECHECK_BYTES, Shortfall, SystemDisk, shortfall};
+use quip_models::download::{
+    DownloadCancellation, DownloadError, DownloadOptions, DownloadProgress, Downloader,
+};
+use quip_types::{
+    ErrorCode, ModelCommand, ModelFailureKind, ModelInstallRequest, ModelJob, ModelJobFailure,
+    ModelJobId, ModelJobList, ModelJobPhase, ModelJobProgress, ModelReply, ProtocolError,
+    ServerResult, models::human_bytes,
+};
+use records::{JobRecord, JobStore, MAX_COMMAND_IDS};
+use source::{CatalogSource, ModelPlan, ModelSource, PlanError};
+use std::{
+    any::Any,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Notify, watch};
+
+/// How long a job waits before it asks again for a model lock another Quip
+/// process holds.
+const LOCK_RETRY: Duration = Duration::from_secs(30);
+/// How often a running download's progress is written to its record.
+const SAVE_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a cancel waits for a running job to stop before answering.
+const CANCEL_WAIT: Duration = Duration::from_secs(10);
+/// How long a stopping daemon waits for a running job to checkpoint.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
+/// Finished jobs kept for `quip model jobs`; older ones are removed.
+const KEPT_FINISHED_JOBS: usize = 32;
+
+/// What the service downloads from, and how. Production uses the catalog,
+/// `statvfs` and the downloader's defaults (four workers per download).
+pub(crate) struct ModelEnvironment {
+    pub(crate) source: Arc<dyn ModelSource>,
+    pub(crate) disk: Arc<dyn DiskSpace>,
+    pub(crate) download: DownloadOptions,
+    pub(crate) lock_retry: Duration,
+    /// Bytes written between free-space checks during a download.
+    pub(crate) recheck_bytes: u64,
+}
+
+impl ModelEnvironment {
+    pub(crate) fn system() -> Self {
+        Self {
+            source: Arc::new(CatalogSource),
+            disk: Arc::new(SystemDisk),
+            download: DownloadOptions::default(),
+            lock_retry: LOCK_RETRY,
+            recheck_bytes: RECHECK_BYTES,
+        }
+    }
+}
+
+/// The daemon's model jobs. Clones share one service.
+#[derive(Clone)]
+pub(crate) struct ModelService(Arc<Inner>);
+
+struct Inner {
+    config: PathBuf,
+    environment: ModelEnvironment,
+    /// The jobs directory, or why it cannot be used; installs are refused
+    /// then, since their jobs would not survive a restart.
+    store: Result<Arc<JobStore>, String>,
+    state: Mutex<State>,
+    /// Held while a record is written, so the newest state of a job is
+    /// written last.
+    saving: Mutex<()>,
+    /// Wakes the worker for a new job or a cancel.
+    wake: Notify,
+    /// The revision, for clients that wait for a change.
+    changed: watch::Sender<u64>,
+    /// Cancelled when the daemon stops.
+    stopping: DownloadCancellation,
+    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+struct State {
+    /// Oldest first.
+    jobs: Vec<Entry>,
+    /// The high bits of every revision: the daemon's start time, so a
+    /// revision from an earlier daemon does not match.
+    salt: u64,
+    counter: u64,
+    running: Option<Running>,
+}
+
+struct Entry {
+    record: JobRecord,
+    /// A queued job waits until then for a lock another process holds.
+    retry_at: Option<Instant>,
+}
+
+struct Running {
+    id: ModelJobId,
+    token: DownloadCancellation,
+    /// Why the token was cancelled; the first reason wins.
+    stop: Option<Stop>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    User,
+    Daemon,
+    Disk(Shortfall),
+}
+
+impl State {
+    fn revision(&self) -> u64 {
+        self.salt | self.counter
+    }
+
+    fn entry(&self, id: ModelJobId) -> Option<&Entry> {
+        self.jobs.iter().find(|entry| entry.record.job.id == id)
+    }
+
+    fn entry_mut(&mut self, id: ModelJobId) -> Option<&mut Entry> {
+        self.jobs.iter_mut().find(|entry| entry.record.job.id == id)
+    }
+}
+
+/// How one run of a job ended.
+enum Outcome {
+    Installed(PathBuf),
+    /// Another process holds the model's lock or its directory.
+    Busy,
+    Failed {
+        failure: ModelJobFailure,
+        message: String,
+        next_step: Option<String>,
+    },
+    /// Hugging Face failed in a way the in-terminal download may get
+    /// around; the sentence says how it failed.
+    NeedsTerminal(String),
+    Cancelled,
+    /// The daemon stopped; the job continues at its next start.
+    Interrupted,
+}
+
+fn failed(
+    kind: ModelFailureKind,
+    resumable: bool,
+    message: String,
+    next_step: Option<String>,
+) -> Outcome {
+    Outcome::Failed {
+        failure: ModelJobFailure {
+            kind,
+            resumable,
+            needed_bytes: None,
+            free_bytes: None,
+        },
+        message,
+        next_step,
+    }
+}
+
+fn disk_failure(name: &str, model: &str, place: &str, short: Shortfall) -> Outcome {
+    let missing = human_bytes(short.needed.saturating_sub(short.free));
+    Outcome::Failed {
+        failure: ModelJobFailure {
+            kind: ModelFailureKind::DiskSpace,
+            resumable: true,
+            needed_bytes: Some(short.needed),
+            free_bytes: Some(short.free),
+        },
+        message: format!(
+            "Not enough disk space for {name}: it needs {missing} more free in {place} ({} \
+             needed with the safety margin, {} free).",
+            human_bytes(short.needed),
+            human_bytes(short.free)
+        ),
+        next_step: Some(format!(
+            "Free {missing} there and run quip model install {model} again; the files already \
+             downloaded are kept."
+        )),
+    }
+}
+
+enum Next {
+    Run(ModelJobId),
+    At(Instant),
+    Idle,
+}
+
+/// Run `operation` on a blocking thread; `None` if it panicked.
+async fn blocking<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(operation).await.ok()
+}
+
+fn stopped_unexpectedly() -> Outcome {
+    failed(
+        ModelFailureKind::Unknown,
+        true,
+        "The job stopped unexpectedly inside the Quip service.".into(),
+        Some("Run the same quip model install command again to continue.".into()),
+    )
+}
+
+impl ModelService {
+    /// Load the jobs under `paths.state`, put those a stopped daemon left
+    /// unfinished back in the queue, and start the worker.
+    pub(crate) async fn start(paths: &RuntimePaths, environment: ModelEnvironment) -> Self {
+        let state_directory = paths.state.clone();
+        let loaded = blocking(move || {
+            JobStore::open(&state_directory).map(|store| {
+                let (records, problems) = store.load();
+                (store, records, problems)
+            })
+        })
+        .await;
+        let (store, mut records) = match loaded {
+            Some(Ok((store, records, problems))) => {
+                for problem in problems {
+                    eprintln!("quip: model jobs: {problem}");
+                }
+                (Ok(Arc::new(store)), records)
+            }
+            Some(Err(error)) => {
+                let reason = format!("the jobs directory cannot be used: {error}");
+                eprintln!("quip: model jobs: {reason}");
+                (Err(reason), Vec::new())
+            }
+            None => (
+                Err("the jobs directory could not be read".into()),
+                Vec::new(),
+            ),
+        };
+        records.sort_by_key(|record| record.job.created_at);
+        let now = now_ms();
+        let mut resumed = Vec::new();
+        for record in &mut records {
+            let job = &mut record.job;
+            if matches!(
+                job.phase,
+                ModelJobPhase::Queued
+                    | ModelJobPhase::Checking
+                    | ModelJobPhase::Downloading
+                    | ModelJobPhase::Verifying
+            ) {
+                job.phase = ModelJobPhase::Queued;
+                job.message = "Resuming after the Quip service restarted.".into();
+                job.next_step = None;
+                job.progress.bytes_per_second = 0;
+                job.progress.eta_seconds = None;
+                job.updated_at = now;
+                resumed.push(job.id);
+            }
+        }
+        let salt = (now / 1000) << 32;
+        let service = Self(Arc::new(Inner {
+            config: paths.config.clone(),
+            environment,
+            store,
+            state: Mutex::new(State {
+                jobs: records
+                    .into_iter()
+                    .map(|record| Entry {
+                        record,
+                        retry_at: None,
+                    })
+                    .collect(),
+                salt,
+                counter: 0,
+                running: None,
+            }),
+            saving: Mutex::new(()),
+            wake: Notify::new(),
+            changed: watch::Sender::new(salt),
+            stopping: DownloadCancellation::new(),
+            worker: Mutex::new(None),
+        }));
+        for id in resumed {
+            let _ = service.save(id).await;
+        }
+        let worker = tokio::spawn(service.clone().work());
+        *lock(&service.0.worker) = Some(worker);
+        service
+    }
+
+    /// Answer a client's request.
+    pub(crate) async fn handle(
+        &self,
+        command: ModelCommand,
+    ) -> Result<ServerResult, ProtocolError> {
+        let reply = match command {
+            ModelCommand::Jobs { since_revision } => {
+                let state = self.state();
+                let revision = state.revision();
+                if since_revision == Some(revision) {
+                    ModelReply::Unchanged { revision }
+                } else {
+                    ModelReply::Jobs(ModelJobList {
+                        revision,
+                        jobs: state
+                            .jobs
+                            .iter()
+                            .rev()
+                            .map(|entry| entry.record.job.clone())
+                            .collect(),
+                    })
+                }
+            }
+            ModelCommand::Job { job } => {
+                ModelReply::Job(Box::new(self.job(job).ok_or_else(|| not_found(job))?))
+            }
+            ModelCommand::Install(request) => {
+                ModelReply::Job(Box::new(self.install(request).await?))
+            }
+            ModelCommand::Cancel { job } => ModelReply::Job(Box::new(self.cancel(job).await?)),
+        };
+        Ok(ServerResult::Models(Box::new(reply)))
+    }
+
+    /// Stop the worker. A running job checkpoints its partial files and is
+    /// left queued, so the next daemon resumes it.
+    pub(crate) async fn shutdown(&self) {
+        if let Some(running) = &mut self.state().running {
+            running.stop.get_or_insert(Stop::Daemon);
+        }
+        self.0.stopping.cancel();
+        let worker = lock(&self.0.worker).take();
+        if let Some(worker) = worker {
+            let _ = tokio::time::timeout(SHUTDOWN_WAIT, worker).await;
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.0.state)
+    }
+
+    fn job(&self, id: ModelJobId) -> Option<ModelJob> {
+        self.state().entry(id).map(|entry| entry.record.job.clone())
+    }
+
+    /// Change a job, stamp it and move the revision on.
+    fn update(&self, id: ModelJobId, change: impl FnOnce(&mut Entry)) -> Option<ModelJob> {
+        let mut state = self.state();
+        let entry = state.entry_mut(id)?;
+        change(entry);
+        entry.record.job.updated_at = now_ms();
+        let job = entry.record.job.clone();
+        state.counter += 1;
+        self.0.changed.send_replace(state.revision());
+        Some(job)
+    }
+
+    /// Write the job's newest state to its record. A failure is reported
+    /// on the daemon's standard error and returned.
+    async fn save(&self, id: ModelJobId) -> Result<(), String> {
+        let store = match &self.0.store {
+            Ok(store) => Arc::clone(store),
+            Err(reason) => return Err(reason.clone()),
+        };
+        let service = self.clone();
+        let result = blocking(move || {
+            let _saving = lock(&service.0.saving);
+            let Some(record) = service.state().entry(id).map(|entry| entry.record.clone()) else {
+                return Ok(());
+            };
+            store.save(&record).map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap_or_else(|| Err("the write stopped unexpectedly".into()));
+        if let Err(reason) = &result {
+            eprintln!("quip: could not save model job {id}: {reason}");
+        }
+        result
+    }
+
+    async fn install(&self, request: ModelInstallRequest) -> Result<ModelJob, ProtocolError> {
+        if self.0.stopping.is_cancelled() {
+            return Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "the Quip service is stopping; install the model once it is back",
+            ));
+        }
+        if let Err(reason) = &self.0.store {
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                format!("the Quip service cannot keep model jobs: {reason}"),
+            ));
+        }
+        if request
+            .destination
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "the model directory must be an absolute path",
+            ));
+        }
+        let plan = self
+            .0
+            .environment
+            .source
+            .plan(&request.model)
+            .map_err(|error| match error {
+                PlanError::UnknownModel => ProtocolError::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "{} is not a curated model; quip model available lists them",
+                        request.model
+                    ),
+                ),
+                PlanError::Unsupported(reason) => {
+                    ProtocolError::new(ErrorCode::InvalidRequest, reason)
+                }
+            })?;
+        let (id, existing) = {
+            let mut state = self.state();
+            if let Some(entry) = state
+                .jobs
+                .iter()
+                .find(|entry| entry.record.command_ids.contains(&request.command_id))
+            {
+                return Ok(entry.record.job.clone());
+            }
+            if let Some(entry) = state.jobs.iter_mut().rev().find(|entry| {
+                entry.record.job.model == request.model && !finished(entry.record.job.phase)
+            }) {
+                if request.destination.is_some()
+                    && request.destination != entry.record.requested_destination
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "{} is already being installed (job {}); cancel that job first to \
+                             choose another directory",
+                            plan.name, entry.record.job.id
+                        ),
+                    ));
+                }
+                let ids = &mut entry.record.command_ids;
+                ids.push(request.command_id);
+                if ids.len() > MAX_COMMAND_IDS {
+                    ids.remove(0);
+                }
+                (entry.record.job.id, true)
+            } else {
+                let ahead = state
+                    .jobs
+                    .iter()
+                    .find(|entry| !finished(entry.record.job.phase))
+                    .map(|entry| entry.record.job.name.clone());
+                let now = now_ms();
+                let job = ModelJob {
+                    id: ModelJobId::new(),
+                    model: request.model.clone(),
+                    name: plan.name.clone(),
+                    phase: ModelJobPhase::Queued,
+                    message: match ahead {
+                        Some(other) => {
+                            format!("Waiting for {other} to finish; one model downloads at a time.")
+                        }
+                        None => "Starting.".into(),
+                    },
+                    next_step: None,
+                    failure: None,
+                    progress: ModelJobProgress {
+                        total_bytes: plan.manifest.total_bytes(),
+                        total_files: plan.manifest.artifacts().len() as u32,
+                        ..ModelJobProgress::default()
+                    },
+                    destination: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let id = job.id;
+                state.jobs.push(Entry {
+                    record: JobRecord::new(job, request.command_id, request.destination),
+                    retry_at: None,
+                });
+                state.counter += 1;
+                self.0.changed.send_replace(state.revision());
+                (id, false)
+            }
+        };
+        let saved = self.save(id).await;
+        if let Err(reason) = saved
+            && !existing
+        {
+            // A job whose record cannot be written would not survive a
+            // restart, so it does not start.
+            let mut state = self.state();
+            state.jobs.retain(|entry| entry.record.job.id != id);
+            state.counter += 1;
+            self.0.changed.send_replace(state.revision());
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                format!("the model job could not be saved: {reason}"),
+            ));
+        }
+        self.0.wake.notify_one();
+        self.prune().await;
+        self.job(id).ok_or_else(|| not_found(id))
+    }
+
+    async fn cancel(&self, id: ModelJobId) -> Result<ModelJob, ProtocolError> {
+        let deadline = tokio::time::Instant::now() + CANCEL_WAIT;
+        loop {
+            let mut changes = self.0.changed.subscribe();
+            let running = {
+                let mut state = self.state();
+                let entry = state.entry_mut(id).ok_or_else(|| not_found(id))?;
+                if finished(entry.record.job.phase) {
+                    return Ok(entry.record.job.clone());
+                }
+                match &mut state.running {
+                    Some(running) if running.id == id => {
+                        running.stop.get_or_insert(Stop::User);
+                        running.token.cancel();
+                        true
+                    }
+                    _ => {
+                        // Settled at once, under the lock, so the worker
+                        // cannot start it meanwhile.
+                        let entry = state.entry_mut(id).expect("found above");
+                        entry.record.job.phase = ModelJobPhase::Cancelled;
+                        false
+                    }
+                }
+            };
+            if !running {
+                self.finish(id, Outcome::Cancelled).await;
+                break;
+            }
+            // The worker settles it; a run that ends queued, as one whose
+            // lock was busy, is settled here on the next pass.
+            let settled = tokio::time::timeout_at(deadline, async {
+                loop {
+                    {
+                        let state = self.state();
+                        let still_running = state
+                            .running
+                            .as_ref()
+                            .is_some_and(|running| running.id == id);
+                        let done = state
+                            .entry(id)
+                            .is_none_or(|entry| finished(entry.record.job.phase));
+                        if done || !still_running {
+                            return;
+                        }
+                    }
+                    if changes.changed().await.is_err() {
+                        return;
+                    }
+                }
+            })
+            .await;
+            if settled.is_err() {
+                break;
+            }
+        }
+        self.0.wake.notify_one();
+        self.job(id).ok_or_else(|| not_found(id))
+    }
+
+    /// Remove the oldest finished jobs beyond [`KEPT_FINISHED_JOBS`].
+    async fn prune(&self) {
+        let removed: Vec<ModelJobId> = {
+            let mut state = self.state();
+            let finished_jobs: Vec<ModelJobId> = state
+                .jobs
+                .iter()
+                .filter(|entry| finished(entry.record.job.phase))
+                .map(|entry| entry.record.job.id)
+                .collect();
+            let excess = finished_jobs.len().saturating_sub(KEPT_FINISHED_JOBS);
+            let removed = finished_jobs[..excess].to_vec();
+            if !removed.is_empty() {
+                state
+                    .jobs
+                    .retain(|entry| !removed.contains(&entry.record.job.id));
+                state.counter += 1;
+                self.0.changed.send_replace(state.revision());
+            }
+            removed
+        };
+        if let (false, Ok(store)) = (removed.is_empty(), &self.0.store) {
+            let store = Arc::clone(store);
+            let service = self.clone();
+            blocking(move || {
+                let _saving = lock(&service.0.saving);
+                for id in removed {
+                    if let Err(error) = store.remove(id) {
+                        eprintln!("quip: could not remove model job {id}: {error}");
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    async fn work(self) {
+        loop {
+            if self.0.stopping.is_cancelled() {
+                return;
+            }
+            let wait = match self.next() {
+                Next::Run(id) => {
+                    self.run(id).await;
+                    continue;
+                }
+                Next::At(deadline) => Some(deadline),
+                Next::Idle => None,
+            };
+            tokio::select! {
+                () = self.0.stopping.cancelled() => return,
+                () = self.0.wake.notified() => {}
+                () = async {
+                    match wait {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
+        }
+    }
+
+    /// The oldest queued job that may start now, or when the next one may.
+    fn next(&self) -> Next {
+        let state = self.state();
+        let now = Instant::now();
+        let mut earliest: Option<Instant> = None;
+        for entry in &state.jobs {
+            if entry.record.job.phase != ModelJobPhase::Queued {
+                continue;
+            }
+            match entry.retry_at {
+                Some(at) if at > now => {
+                    earliest = Some(earliest.map_or(at, |earliest| earliest.min(at)));
+                }
+                _ => return Next::Run(entry.record.job.id),
+            }
+        }
+        earliest.map_or(Next::Idle, Next::At)
+    }
+
+    async fn run(&self, id: ModelJobId) {
+        let token = self.0.stopping.child_token();
+        self.state().running = Some(Running {
+            id,
+            token: token.clone(),
+            stop: None,
+        });
+        let outcome = self.attempt(id, &token).await;
+        self.finish(id, outcome).await;
+        {
+            let mut state = self.state();
+            state.running = None;
+            // A cancel waiting for this run looks again.
+            self.0.changed.send_replace(state.revision());
+        }
+        self.prune().await;
+    }
+
+    /// Why the running job's token was cancelled, as its outcome.
+    fn stopped(&self, name: &str, model: &str, place: &str) -> Outcome {
+        let stop = self
+            .state()
+            .running
+            .as_ref()
+            .and_then(|running| running.stop);
+        match stop {
+            Some(Stop::User) => Outcome::Cancelled,
+            Some(Stop::Disk(short)) => disk_failure(name, model, place, short),
+            Some(Stop::Daemon) | None => Outcome::Interrupted,
+        }
+    }
+
+    /// Stop the running job `id` for `stop`, unless it has a reason already.
+    fn stop_running(&self, id: ModelJobId, stop: Stop) {
+        if let Some(running) = &mut self.state().running
+            && running.id == id
+        {
+            running.stop.get_or_insert(stop);
+            running.token.cancel();
+        }
+    }
+
+    fn record_progress(&self, id: ModelJobId, sample: DownloadProgress, verifying: bool) {
+        self.update(id, |entry| {
+            let progress = &mut entry.record.job.progress;
+            progress.total_bytes = sample.total_bytes;
+            progress.total_files = sample.total_files as u32;
+            if verifying {
+                progress.present_bytes = sample.total_bytes;
+                progress.verified_bytes = sample.available_bytes;
+            } else {
+                progress.present_bytes = sample.available_bytes;
+                progress.verified_bytes = sample.verified_bytes;
+                progress.verified_files = sample.verified_files as u32;
+            }
+            progress.bytes_per_second = if sample.bytes_per_second.is_finite() {
+                sample.bytes_per_second.max(0.0) as u64
+            } else {
+                0
+            };
+            progress.eta_seconds = sample.eta.map(|eta| eta.as_secs());
+        });
+    }
+
+    /// One run of a job: lock, place, check, download and verify.
+    async fn attempt(&self, id: ModelJobId, token: &DownloadCancellation) -> Outcome {
+        let Some((model, requested)) = self.state().entry(id).map(|entry| {
+            (
+                entry.record.job.model.clone(),
+                entry.record.requested_destination.clone(),
+            )
+        }) else {
+            return Outcome::Cancelled;
+        };
+        let environment = &self.0.environment;
+        let plan = match environment.source.plan(&model) {
+            Ok(plan) => Arc::new(plan),
+            Err(PlanError::UnknownModel) => {
+                return failed(
+                    ModelFailureKind::Unsupported,
+                    false,
+                    format!("{model} is not a curated model in this build of Quip."),
+                    None,
+                );
+            }
+            Err(PlanError::Unsupported(reason)) => {
+                return failed(ModelFailureKind::Unsupported, false, reason, None);
+            }
+        };
+        let name = plan.name.clone();
+        self.update(id, |entry| {
+            let job = &mut entry.record.job;
+            job.phase = ModelJobPhase::Checking;
+            job.message = format!("Checking {name}'s files and the free disk space.");
+            job.next_step = None;
+            job.failure = None;
+        });
+        let _ = self.save(id).await;
+
+        // The lock `quip model download` takes, held to the end of the run.
+        let config = self.0.config.clone();
+        let placed = {
+            let (plan, config) = (Arc::clone(&plan), config.clone());
+            blocking(move || take_directory(&config, &plan, requested.as_deref())).await
+        };
+        let (_lock, destination) = match placed {
+            Some(Ok(placed)) => placed,
+            Some(Err(Placement::Busy)) => return Outcome::Busy,
+            Some(Err(Placement::Unusable(reason))) => {
+                return failed(
+                    ModelFailureKind::Storage,
+                    true,
+                    format!("The directory for {name} cannot be used: {reason}."),
+                    Some("quip doctor shows what to fix; then install the model again.".into()),
+                );
+            }
+            None => return stopped_unexpectedly(),
+        };
+        let place = destination.display().to_string();
+        self.update(id, |entry| {
+            entry.record.job.destination = Some(destination.clone());
+        });
+
+        let source = Arc::clone(&environment.source);
+        let verified = {
+            let (config, model, destination) = (config.clone(), model.clone(), destination.clone());
+            blocking(move || source.verified(&config, &model, &destination)).await
+        };
+        if let Some(Some(location)) = verified {
+            return Outcome::Installed(location);
+        }
+
+        // Disk preflight: what the download still writes, plus the margin.
+        let preflight = {
+            let (plan, destination, token) =
+                (Arc::clone(&plan), destination.clone(), token.clone());
+            let disk = Arc::clone(&environment.disk);
+            blocking(move || {
+                let needed = plan.manifest.additional_disk_bytes(&destination, &token)?;
+                let present = plan.manifest.present_bytes(&destination).unwrap_or(0);
+                Ok::<_, DownloadError>((needed, present, disk.space(&destination)))
+            })
+            .await
+        };
+        let (needed, present, space) = match preflight {
+            Some(Ok(checked)) => checked,
+            Some(Err(DownloadError::Busy)) => return Outcome::Busy,
+            Some(Err(DownloadError::Cancelled)) => return self.stopped(&name, &model, &place),
+            Some(Err(error)) => return self.download_failure(&name, &model, &place, &error),
+            None => return stopped_unexpectedly(),
+        };
+        let space = match space {
+            Ok(space) => space,
+            Err(error) => {
+                return failed(
+                    ModelFailureKind::Storage,
+                    true,
+                    format!("The free disk space in {place} cannot be read: {error}."),
+                    None,
+                );
+            }
+        };
+        if let Some(short) = shortfall(needed, space) {
+            return disk_failure(&name, &model, &place, short);
+        }
+
+        self.update(id, |entry| {
+            let job = &mut entry.record.job;
+            job.phase = ModelJobPhase::Downloading;
+            job.message = format!("Downloading {name} from Hugging Face.");
+            job.progress.present_bytes = present;
+        });
+        let _ = self.save(id).await;
+        let downloader = match Downloader::new(environment.download.clone()) {
+            Ok(downloader) => downloader,
+            Err(error) => return self.download_failure(&name, &model, &place, &error),
+        };
+        let mut checked_at = present;
+        let on_progress = {
+            let (service, disk, destination) = (
+                self.clone(),
+                Arc::clone(&environment.disk),
+                destination.clone(),
+            );
+            let recheck = environment.recheck_bytes;
+            move |sample: DownloadProgress| {
+                service.record_progress(id, sample, false);
+                if sample.available_bytes >= checked_at.saturating_add(recheck) {
+                    checked_at = sample.available_bytes;
+                    let remaining = sample.total_bytes.saturating_sub(sample.available_bytes);
+                    if let Ok(space) = disk.space(&destination)
+                        && let Some(short) = shortfall(remaining, space)
+                    {
+                        service.stop_running(id, Stop::Disk(short));
+                    }
+                }
+            }
+        };
+        let download = downloader.download(&plan.manifest, &destination, token, on_progress);
+        tokio::pin!(download);
+        let mut saving =
+            tokio::time::interval_at(tokio::time::Instant::now() + SAVE_INTERVAL, SAVE_INTERVAL);
+        let downloaded = loop {
+            tokio::select! {
+                result = &mut download => break result,
+                _ = saving.tick() => { let _ = self.save(id).await; }
+            }
+        };
+        if let Err(error) = downloaded {
+            if token.is_cancelled() {
+                return self.stopped(&name, &model, &place);
+            }
+            return self.download_failure(&name, &model, &place, &error);
+        }
+
+        self.update(id, |entry| {
+            let job = &mut entry.record.job;
+            job.phase = ModelJobPhase::Verifying;
+            job.message = format!("Verifying {name}'s files against their pinned SHA-256.");
+            job.progress.verified_bytes = 0;
+            job.progress.bytes_per_second = 0;
+            job.progress.eta_seconds = None;
+        });
+        let _ = self.save(id).await;
+        let verified = {
+            let source = Arc::clone(&environment.source);
+            let (service, token) = (self.clone(), token.clone());
+            let (model, destination) = (model.clone(), destination.clone());
+            blocking(move || {
+                source.verify(&config, &model, &destination, &token, &mut |sample| {
+                    service.record_progress(id, sample, true);
+                })
+            })
+            .await
+        };
+        match verified {
+            Some(Ok(location)) => Outcome::Installed(location),
+            _ if token.is_cancelled() => self.stopped(&name, &model, &place),
+            Some(Err(reason)) => failed(
+                ModelFailureKind::Verification,
+                false,
+                format!("{name}'s files in {place} did not verify: {reason}."),
+                Some(format!(
+                    "Run quip model install {model} again to download the files that differ."
+                )),
+            ),
+            None => stopped_unexpectedly(),
+        }
+    }
+
+    /// The outcome of a download that failed for `error`.
+    fn download_failure(
+        &self,
+        name: &str,
+        model: &str,
+        place: &str,
+        error: &DownloadError,
+    ) -> Outcome {
+        if let Some(reason) = error.fallback_reason() {
+            return Outcome::NeedsTerminal(format!("Hugging Face {reason}."));
+        }
+        if matches!(error, DownloadError::Busy) {
+            return Outcome::Busy;
+        }
+        if storage_full(error) {
+            let space = self.0.environment.disk.space(std::path::Path::new(place));
+            let short = Shortfall {
+                needed: 0,
+                free: space.map_or(0, |space| space.free),
+            };
+            return Outcome::Failed {
+                failure: ModelJobFailure {
+                    kind: ModelFailureKind::DiskSpace,
+                    resumable: true,
+                    needed_bytes: None,
+                    free_bytes: Some(short.free),
+                },
+                message: format!(
+                    "The disk holding {place} filled up while {name} downloaded ({} free).",
+                    human_bytes(short.free)
+                ),
+                next_step: Some(format!(
+                    "Free space there and run quip model install {model} again; the files \
+                     already downloaded are kept."
+                )),
+            };
+        }
+        if error.is_integrity_failure() {
+            return failed(
+                ModelFailureKind::Integrity,
+                true,
+                format!(
+                    "A file of {name} from Hugging Face did not match its pinned size or SHA-256, \
+                     so it was discarded: {error}."
+                ),
+                Some(format!(
+                    "Run quip model install {model} again later; the files that verified are \
+                     kept."
+                )),
+            );
+        }
+        failed(
+            ModelFailureKind::Download,
+            true,
+            format!("Downloading {name} failed: {error}."),
+            Some(format!(
+                "Run quip model install {model} again; the files already downloaded are kept."
+            )),
+        )
+    }
+
+    /// Settle job `id` with `outcome`, and write it.
+    async fn finish(&self, id: ModelJobId, outcome: Outcome) {
+        let Some(job) = self.job(id) else {
+            return;
+        };
+        let (model, name) = (job.model.clone(), job.name.clone());
+        let lock_retry = self.0.environment.lock_retry;
+        match outcome {
+            Outcome::Installed(location) => {
+                self.update(id, |entry| {
+                    let job = &mut entry.record.job;
+                    job.phase = ModelJobPhase::Installed;
+                    job.message = format!("{name} is installed in {}.", location.display());
+                    job.next_step = Some(
+                        "To use it for all agents, choose it in /settings on the Model row; the \
+                         Quip service restarts to load it."
+                            .into(),
+                    );
+                    job.failure = None;
+                    job.destination = Some(location);
+                    let progress = &mut job.progress;
+                    progress.present_bytes = progress.total_bytes;
+                    progress.verified_bytes = progress.total_bytes;
+                    progress.verified_files = progress.total_files;
+                    progress.bytes_per_second = 0;
+                    progress.eta_seconds = Some(0);
+                });
+            }
+            Outcome::Busy => {
+                let seconds = lock_retry.as_secs().max(1);
+                self.update(id, |entry| {
+                    entry.retry_at = Some(Instant::now() + lock_retry);
+                    let job = &mut entry.record.job;
+                    job.phase = ModelJobPhase::Queued;
+                    job.message = format!(
+                        "Another Quip process is downloading {name}; the service tries again \
+                         every {seconds} s."
+                    );
+                    job.progress.bytes_per_second = 0;
+                    job.progress.eta_seconds = None;
+                });
+            }
+            Outcome::Failed {
+                failure,
+                message,
+                next_step,
+            } => {
+                self.update(id, |entry| {
+                    let job = &mut entry.record.job;
+                    job.phase = ModelJobPhase::Failed;
+                    job.message = message;
+                    job.next_step = next_step;
+                    job.failure = Some(failure);
+                    job.progress.bytes_per_second = 0;
+                    job.progress.eta_seconds = None;
+                });
+            }
+            Outcome::NeedsTerminal(reason) => {
+                self.update(id, |entry| {
+                    let job = &mut entry.record.job;
+                    job.phase = ModelJobPhase::NeedsTerminal;
+                    job.message = format!(
+                        "{reason} The Quip service downloads models from Hugging Face only."
+                    );
+                    job.next_step = Some(format!(
+                        "Download in this terminal with quip model download {model}, which can \
+                         continue from the Pirate Face mirror after a privacy notice; the files \
+                         already downloaded are kept."
+                    ));
+                    job.failure = Some(ModelJobFailure {
+                        kind: ModelFailureKind::Source,
+                        resumable: true,
+                        needed_bytes: None,
+                        free_bytes: None,
+                    });
+                    job.progress.bytes_per_second = 0;
+                    job.progress.eta_seconds = None;
+                });
+            }
+            Outcome::Cancelled => {
+                let source = Arc::clone(&self.0.environment.source);
+                let destination = job.destination.clone();
+                let present = blocking(move || {
+                    let destination = destination?;
+                    let plan = source.plan(&model).ok()?;
+                    plan.manifest.present_bytes(&destination).ok()
+                })
+                .await
+                .flatten();
+                self.update(id, |entry| {
+                    let job = &mut entry.record.job;
+                    job.phase = ModelJobPhase::Cancelled;
+                    if let Some(present) = present {
+                        job.progress.present_bytes = present;
+                    }
+                    let kept = job.progress.present_bytes;
+                    job.message = match (&job.destination, kept) {
+                        (Some(place), 1..) => format!(
+                            "Cancelled. {} of {name} is kept in {}.",
+                            human_bytes(kept),
+                            place.display()
+                        ),
+                        _ => "Cancelled.".into(),
+                    };
+                    job.next_step = (kept > 0).then(|| {
+                        format!(
+                            "quip model install {} continues from the files already downloaded.",
+                            job.model
+                        )
+                    });
+                    job.failure = None;
+                    job.progress.bytes_per_second = 0;
+                    job.progress.eta_seconds = None;
+                });
+            }
+            Outcome::Interrupted => {
+                self.update(id, |entry| {
+                    let job = &mut entry.record.job;
+                    job.phase = ModelJobPhase::Queued;
+                    job.message = "The Quip service stopped during this job; it continues when \
+                                   the service starts again."
+                        .into();
+                    job.progress.bytes_per_second = 0;
+                    job.progress.eta_seconds = None;
+                });
+            }
+        }
+        let _ = self.save(id).await;
+    }
+}
+
+/// Why a job cannot take its model's directory.
+enum Placement {
+    /// Another process holds the model's lock.
+    Busy,
+    Unusable(String),
+}
+
+/// Take the model's lock and choose its directory, as `quip model download`
+/// does. Blocking.
+fn take_directory(
+    config: &std::path::Path,
+    plan: &ModelPlan,
+    requested: Option<&std::path::Path>,
+) -> Result<(Box<dyn Any + Send>, PathBuf), Placement> {
+    let store =
+        SettingsStore::open(config).map_err(|error| Placement::Unusable(error.to_string()))?;
+    let lock: Box<dyn Any + Send> = match store.lock_model_download(plan.entry.id) {
+        Ok(lock) => Box::new(lock),
+        Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(Placement::Busy);
+        }
+        Err(error) => return Err(Placement::Unusable(error.to_string())),
+    };
+    let (destination, _) = storage::model_destination(&store, config, plan.entry, requested)
+        .map_err(|error| Placement::Unusable(error.to_string()))?;
+    Ok((lock, destination))
+}
+
+/// Whether a job in `phase` will not run again on its own. A phase from a
+/// later daemon counts as finished, so this one leaves it alone.
+fn finished(phase: ModelJobPhase) -> bool {
+    phase.is_finished() || phase == ModelJobPhase::Unknown
+}
+
+/// Whether a download failed because the disk is full.
+fn storage_full(error: &DownloadError) -> bool {
+    match error {
+        DownloadError::Io(error) => {
+            error.kind() == io::ErrorKind::StorageFull
+                || error.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error())
+        }
+        DownloadError::Artifact { source, .. } => storage_full(source),
+        _ => false,
+    }
+}
+
+fn not_found(id: ModelJobId) -> ProtocolError {
+    ProtocolError::new(ErrorCode::NotFound, format!("no model job {id}"))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

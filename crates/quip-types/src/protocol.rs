@@ -809,6 +809,11 @@ pub enum ClientAction {
     GetTurnPhase {
         run_id: RunId,
     },
+    // model-install
+    /// Install curated models as daemon jobs, and list, watch or cancel
+    /// them. Daemons from before it answer `invalid_request`, which a client
+    /// shows as [`crate::models::older_service_state`].
+    Models(Box<ModelCommand>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -931,6 +936,8 @@ pub enum ServerResult {
     // external-providers
     /// `None` when the daemon holds no preview of the run.
     TurnPhase(Option<TurnPhase>),
+    // model-install
+    Models(Box<ModelReply>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

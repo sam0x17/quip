@@ -1,0 +1,231 @@
+use quip_types::{models::older_service_state, *};
+use serde_json::json;
+
+fn round_trip<T>(value: &T, wire: serde_json::Value)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    assert_eq!(serde_json::to_value(value).unwrap(), wire);
+    assert_eq!(&serde_json::from_value::<T>(wire).unwrap(), value);
+}
+
+const JOB: &str = "01938a3e-9a4b-7cc0-8000-0000000000aa";
+const COMMAND: &str = "01938a3e-9a4b-7cc0-8000-0000000000bb";
+
+fn job_id() -> ModelJobId {
+    JOB.parse().unwrap()
+}
+
+#[test]
+fn model_commands_have_stable_wire_forms() {
+    round_trip(
+        &ModelCommand::Jobs {
+            since_revision: None,
+        },
+        json!({"type": "jobs", "data": {}}),
+    );
+    round_trip(
+        &ModelCommand::Jobs {
+            since_revision: Some(7),
+        },
+        json!({"type": "jobs", "data": {"since_revision": 7}}),
+    );
+    round_trip(
+        &ModelCommand::Job { job: job_id() },
+        json!({"type": "job", "data": {"job": JOB}}),
+    );
+    round_trip(
+        &ModelCommand::Cancel { job: job_id() },
+        json!({"type": "cancel", "data": {"job": JOB}}),
+    );
+    round_trip(
+        &ModelCommand::Install(ModelInstallRequest {
+            command_id: COMMAND.parse().unwrap(),
+            model: "qwen4-standard".into(),
+            destination: None,
+        }),
+        json!({"type": "install", "data": {"command_id": COMMAND, "model": "qwen4-standard"}}),
+    );
+    round_trip(
+        &ModelCommand::Install(ModelInstallRequest {
+            command_id: COMMAND.parse().unwrap(),
+            model: "qwen4-standard".into(),
+            destination: Some("/models/qwen".into()),
+        }),
+        json!({"type": "install", "data": {
+            "command_id": COMMAND,
+            "model": "qwen4-standard",
+            "destination": "/models/qwen",
+        }}),
+    );
+    // The family is a client action like any other, and a newer client
+    // sends it at the same protocol version.
+    let action = serde_json::to_value(ClientAction::Models(Box::new(ModelCommand::Jobs {
+        since_revision: None,
+    })))
+    .unwrap();
+    assert_eq!(
+        action,
+        json!({"type": "models", "data": {"type": "jobs", "data": {}}})
+    );
+    assert_eq!(PROTOCOL_VERSION, 10);
+}
+
+fn downloading() -> ModelJob {
+    ModelJob {
+        id: job_id(),
+        model: "qwen4-standard".into(),
+        name: "Qwen4 35B A3B Standard".into(),
+        phase: ModelJobPhase::Downloading,
+        message: "Downloading Qwen4 35B A3B Standard from Hugging Face.".into(),
+        next_step: None,
+        failure: None,
+        progress: ModelJobProgress {
+            total_bytes: 62_100_000_000,
+            present_bytes: 12_300_000_000,
+            verified_bytes: 10_000_000_000,
+            total_files: 12,
+            verified_files: 2,
+            bytes_per_second: 85_200_000,
+            eta_seconds: Some(590),
+        },
+        destination: Some("/models/qwen4-standard".into()),
+        created_at: 1_796_774_400_000,
+        updated_at: 1_796_774_460_000,
+    }
+}
+
+#[test]
+fn model_replies_have_stable_wire_forms() {
+    let job = downloading();
+    round_trip(
+        &ModelReply::Job(Box::new(job.clone())),
+        json!({"type": "job", "data": {
+            "id": JOB,
+            "model": "qwen4-standard",
+            "name": "Qwen4 35B A3B Standard",
+            "phase": "downloading",
+            "message": "Downloading Qwen4 35B A3B Standard from Hugging Face.",
+            "progress": {
+                "total_bytes": 62_100_000_000_u64,
+                "present_bytes": 12_300_000_000_u64,
+                "verified_bytes": 10_000_000_000_u64,
+                "total_files": 12,
+                "verified_files": 2,
+                "bytes_per_second": 85_200_000,
+                "eta_seconds": 590,
+            },
+            "destination": "/models/qwen4-standard",
+            "created_at": 1_796_774_400_000_u64,
+            "updated_at": 1_796_774_460_000_u64,
+        }}),
+    );
+    round_trip(
+        &ModelReply::Unchanged { revision: 9 },
+        json!({"type": "unchanged", "data": {"revision": 9}}),
+    );
+    let needs_terminal = ModelJob {
+        phase: ModelJobPhase::NeedsTerminal,
+        message: "Hugging Face refused access to this model (HTTP 403 from huggingface.co). \
+                  The Quip service downloads models from Hugging Face only."
+            .into(),
+        next_step: Some(
+            "Download in this terminal with quip model download qwen4-standard.".into(),
+        ),
+        failure: Some(ModelJobFailure {
+            kind: ModelFailureKind::Source,
+            resumable: true,
+            needed_bytes: None,
+            free_bytes: None,
+        }),
+        ..job
+    };
+    let wire = serde_json::to_value(ModelReply::Jobs(ModelJobList {
+        revision: 3,
+        jobs: vec![needs_terminal.clone()],
+    }))
+    .unwrap();
+    assert_eq!(wire["data"]["jobs"][0]["phase"], "needs_terminal");
+    assert_eq!(
+        wire["data"]["jobs"][0]["failure"],
+        json!({"kind": "source", "resumable": true})
+    );
+    let disk = ModelJobFailure {
+        kind: ModelFailureKind::DiskSpace,
+        resumable: true,
+        needed_bytes: Some(64 << 30),
+        free_bytes: Some(10 << 30),
+    };
+    round_trip(
+        &disk,
+        json!({"kind": "disk_space", "resumable": true, "needed_bytes": 64_u64 << 30, "free_bytes": 10_u64 << 30}),
+    );
+}
+
+/// What a later daemon may add decodes here: unknown phases and failures as
+/// `Unknown`, missing progress as zeros.
+#[test]
+fn a_later_daemons_jobs_decode() {
+    let job: ModelJob = serde_json::from_value(json!({
+        "id": JOB,
+        "model": "qwen5-huge",
+        "name": "Qwen5",
+        "phase": "unpacking",
+        "message": "Unpacking.",
+        "failure": {"kind": "quota"},
+        "created_at": 1,
+        "updated_at": 2,
+    }))
+    .unwrap();
+    assert_eq!(job.phase, ModelJobPhase::Unknown);
+    assert!(!job.phase.is_finished());
+    assert_eq!(job.failure.unwrap().kind, ModelFailureKind::Unknown);
+    assert_eq!(job.progress, ModelJobProgress::default());
+    let list: ModelJobList = serde_json::from_value(json!({"revision": 4})).unwrap();
+    assert!(list.jobs.is_empty());
+}
+
+#[test]
+fn every_phase_has_its_wire_name_and_the_finished_ones_are_marked() {
+    for (phase, finished) in [
+        (ModelJobPhase::Queued, false),
+        (ModelJobPhase::Checking, false),
+        (ModelJobPhase::Downloading, false),
+        (ModelJobPhase::Verifying, false),
+        (ModelJobPhase::Installed, true),
+        (ModelJobPhase::Failed, true),
+        (ModelJobPhase::Cancelled, true),
+        (ModelJobPhase::NeedsTerminal, true),
+    ] {
+        assert_eq!(serde_json::to_value(phase).unwrap(), json!(phase.as_str()));
+        assert_eq!(phase.is_finished(), finished, "{phase:?}");
+    }
+}
+
+#[test]
+fn progress_reads_as_one_line() {
+    let job = downloading();
+    assert_eq!(
+        job.progress_line(),
+        "12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s"
+    );
+    let verifying = ModelJob {
+        phase: ModelJobPhase::Verifying,
+        ..job.clone()
+    };
+    assert_eq!(
+        verifying.progress_line(),
+        "10.0 GB of 62.1 GB verified · 85.2 MB/s · ETA 9m 50s"
+    );
+    let queued = ModelJob {
+        phase: ModelJobPhase::Queued,
+        ..job
+    };
+    assert_eq!(queued.progress_line(), "12.3 GB of 62.1 GB");
+    let state = older_service_state(Some("qwen4-standard"));
+    assert!(state.contains("quip restart"), "{state}");
+    assert!(
+        state.contains("quip model download qwen4-standard"),
+        "{state}"
+    );
+}

@@ -1,20 +1,15 @@
 use crate::asset_download::{self, ModelFetch, ProgressDisplay};
 use clap::{Args, Subcommand, builder::PossibleValuesParser};
-#[cfg(target_os = "linux")]
-pub(crate) use quip_models::catalog::linux_download_manifest as platform_manifest;
-#[cfg(not(target_os = "linux"))]
-pub(crate) use quip_models::catalog::mac_download_manifest as platform_manifest;
 use quip_models::catalog::{
     CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, PinnedArtifact, catalog_entry,
 };
 use quip_models::download::{DownloadCancellation, DownloadError};
-#[cfg(target_os = "linux")]
-pub(crate) use quip_runtime::engine::llama_weights as platform_weights;
-#[cfg(not(target_os = "linux"))]
-pub(crate) use quip_runtime::engine::omlx as platform_weights;
+pub(crate) use quip_runtime::models::storage::existing_location;
+use quip_runtime::models::storage::{self, model_destination};
+pub(crate) use quip_runtime::models::storage::{platform_manifest, platform_weights};
 use quip_runtime::settings::{Settings, SettingsError, SettingsStore};
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -26,11 +21,7 @@ pub(crate) use inventory::{Host, Platform, inventory};
 pub(crate) use settings_transfer::{Stage, stage_settings_model};
 
 pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
-    if cfg!(target_os = "linux") {
-        Platform::LinuxGguf.model_name(entry)
-    } else {
-        Platform::MacMlx.model_name(entry)
-    }
+    storage::model_name(entry)
 }
 
 /// The catalog pin of `entry` on this platform. Pirate Face is asked for its
@@ -151,7 +142,8 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
 /// The directory `model` downloads into, and the settings it was chosen
 /// under: the settings file as it is when the download starts, with any
 /// override saved into it, or the defaults without one. The download follows
-/// these settings, `pirate_face_fallback` included.
+/// these settings, `pirate_face_fallback` included. The daemon's install jobs
+/// choose theirs with the same function.
 fn destination(
     store: &SettingsStore,
     config: &Path,
@@ -159,48 +151,12 @@ fn destination(
     override_path: Option<&Path>,
 ) -> Result<(PathBuf, Settings)> {
     let override_path = override_path.map(absolute).transpose()?;
-    // An unrelated settings edit may win the first write. Re-read its fields
-    // and validate the destination against the new snapshot before saving.
-    for _ in 0..4 {
-        let snapshot = match store.load() {
-            Ok(snapshot) => Some(snapshot),
-            Err(SettingsError::Missing) => None,
-            Err(error) => return Err(error.into()),
-        };
-        let mut settings = snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.settings.clone())
-            .unwrap_or_default();
-        let selected = match &override_path {
-            Some(path) => path.clone(),
-            None => settings.model_storage.destination(config, model.id)?,
-        };
-        check_model_destination(&settings, config, model.id, &selected)?;
-
-        let selected = match platform_weights::verified_model_path(config, model.id, &selected) {
-            Ok(verified) => verified,
-            Err(_) => asset_download::prepare_destination(&selected)?,
-        };
-        if override_path.is_none()
-            || settings.model_storage.locations.get(model.id) == Some(&selected)
-        {
-            return Ok((selected, settings));
-        }
-        settings
-            .model_storage
-            .locations
-            .insert(model.id.into(), selected.clone());
-        let result = match snapshot {
-            Some(snapshot) => store.update(&snapshot.stamp, settings),
-            None => store.initialize(settings),
-        };
-        match result {
-            Ok(saved) => return Ok((selected, saved.settings)),
-            Err(SettingsError::AlreadyExists | SettingsError::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(SettingsError::Conflict.into())
+    Ok(model_destination(
+        store,
+        config,
+        model,
+        override_path.as_deref(),
+    )?)
 }
 
 /// Verify `model` in `directory`, which the progress line names as `shown`.
@@ -243,15 +199,12 @@ pub(crate) fn check_model_destination(
     model: &str,
     destination: &Path,
 ) -> Result<()> {
-    let selected_location = existing_location(destination)?;
-    for other in MODEL_CATALOG.iter().filter(|entry| entry.id != model) {
-        let other_path = existing_location(&settings.model_storage.destination(config, other.id)?)?;
-        if selected_location.starts_with(&other_path) || other_path.starts_with(&selected_location)
-        {
-            return Err(format!("model destination overlaps the location for {}", other.id).into());
-        }
-    }
-    Ok(())
+    Ok(storage::check_model_destination(
+        settings,
+        config,
+        model,
+        destination,
+    )?)
 }
 
 fn absolute(path: &Path) -> io::Result<PathBuf> {
@@ -265,26 +218,6 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
         Ok(path.to_owned())
     } else {
         Ok(std::env::current_dir()?.join(path))
-    }
-}
-
-fn existing_location(path: &Path) -> io::Result<PathBuf> {
-    let mut existing = path;
-    let mut missing = Vec::new();
-    loop {
-        match fs::canonicalize(existing) {
-            Ok(mut canonical) => {
-                canonical.extend(missing.into_iter().rev());
-                return Ok(canonical);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                missing.push(existing.file_name().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "unusable model directory path")
-                })?);
-                existing = existing.parent().ok_or(error)?;
-            }
-            Err(error) => return Err(error),
-        }
     }
 }
 

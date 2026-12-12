@@ -37,5 +37,6 @@ id_type!(
     MailId,
     EnvironmentId,
     GoalId,
-    JobId
+    JobId,
+    ModelJobId
 );

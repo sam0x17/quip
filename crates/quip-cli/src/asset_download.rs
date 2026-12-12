@@ -11,12 +11,11 @@ use quip_models::{
         SwarmNotice,
     },
 };
+pub(crate) use quip_runtime::models::storage::prepare_destination;
 use quip_runtime::settings::Settings;
 use std::{
-    fs::{self, DirBuilder, File},
     io::{self, IsTerminal},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::{Component, Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -244,33 +243,6 @@ async fn announce(
         }
     }
     NoticeDecision::Proceed
-}
-
-pub(crate) fn prepare_destination(path: &Path) -> Result<PathBuf, DownloadError> {
-    if path.as_os_str().is_empty() || path.components().any(|part| part == Component::ParentDir) {
-        return Err(DownloadError::UnsafeDestination(
-            "expected a nonempty directory path without parent traversal",
-        ));
-    }
-    let path: PathBuf = path.components().collect();
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&path)?;
-    let metadata = fs::symlink_metadata(&path)?;
-    if !metadata.is_dir()
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(DownloadError::UnsafeDestination(
-            "download destination must be a private directory owned by the current user",
-        ));
-    }
-    let path = fs::canonicalize(path)?;
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(path)
 }
 
 const LOG_INTERVAL: Duration = Duration::from_secs(10);

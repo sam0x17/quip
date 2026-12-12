@@ -56,6 +56,8 @@ mod mcp;
 pub mod migration;
 #[cfg(feature = "client")]
 pub mod model_select;
+#[cfg(feature = "server")]
+pub mod models;
 #[cfg(feature = "client")]
 pub mod perf_trace;
 #[cfg(feature = "server")]

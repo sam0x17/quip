@@ -7,9 +7,7 @@
 //! model's state, not an error.
 
 use quip_models::{
-    catalog::{
-        CatalogEntry, MODEL_CATALOG, ModelVariant, linux_download_manifest, mac_download_manifest,
-    },
+    catalog::{CatalogEntry, MODEL_CATALOG, linux_download_manifest, mac_download_manifest},
     download::ArtifactManifest,
     mirror::fetch::human_bytes,
 };
@@ -17,6 +15,7 @@ use quip_runtime::{
     RuntimePaths,
     engine::{llama_weights, omlx},
     migration::LegacySource,
+    models::storage::linux_model_name,
     settings::{ExecutionSettings, Settings, SettingsError, SettingsStore},
 };
 use quip_tui::settings::{
@@ -85,10 +84,9 @@ impl Platform {
     }
 
     pub(crate) fn model_name(self, entry: &CatalogEntry) -> &'static str {
-        match (self, entry.variant) {
-            (Self::MacMlx, _) => entry.name,
-            (Self::LinuxGguf, ModelVariant::Abliterated) => "Qwen4 35B A3B Uncensored (Q3_K_M)",
-            (Self::LinuxGguf, ModelVariant::Standard) => "Qwen4 35B A3B Standard (Q3_K_M)",
+        match self {
+            Self::MacMlx => entry.name,
+            Self::LinuxGguf => linux_model_name(entry),
         }
     }
 }

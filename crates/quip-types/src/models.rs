@@ -1,0 +1,314 @@
+//! Model install jobs between clients and the daemon (model-install MIA2).
+//!
+//! The daemon downloads and verifies a curated model as a durable job.
+//! Clients start, watch and cancel jobs through [`crate::ClientAction::Models`]
+//! and poll for progress: [`ModelCommand::Jobs`] with the revision of the
+//! last answer is answered [`ModelReply::Unchanged`] while nothing changed.
+//!
+//! The family is additive, so it did not change
+//! [`crate::PROTOCOL_VERSION`]: a daemon from before it answers with a
+//! decodable `invalid_request` that a client shows as the state
+//! [`older_service_state`], and older clients never send it. Every field a
+//! later daemon may add has a default, and a phase or failure this client
+//! does not know decodes as `Unknown`.
+
+use crate::{CommandId, ModelJobId, TimestampMs};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// A model request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ModelCommand {
+    /// Every job the daemon keeps, newest first. With `since_revision` equal
+    /// to the daemon's current revision the answer is
+    /// [`ModelReply::Unchanged`], so a client can poll cheaply.
+    Jobs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_revision: Option<u64>,
+    },
+    /// One job, answered [`ModelReply::Job`], or `not_found`.
+    Job { job: ModelJobId },
+    /// Download and verify a curated model. A model with an unfinished job
+    /// gets that job back, whichever client started it, and so does a
+    /// repeated `command_id`. One model downloads at a time; the others wait
+    /// as `queued`.
+    Install(ModelInstallRequest),
+    /// Stop a job that has not finished. Its partial files are kept, and a
+    /// later install continues from them. Answered with the job once it has
+    /// stopped, or as it is after a few seconds.
+    Cancel { job: ModelJobId },
+}
+
+/// One install request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInstallRequest {
+    /// Sending the same ID again returns the job the first request started.
+    pub command_id: CommandId,
+    /// A catalog ID, such as `qwen4-standard`.
+    pub model: String,
+    /// An absolute directory to save as the model's location before the
+    /// download, as `quip model download --destination` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<PathBuf>,
+}
+
+/// The answer to a [`ModelCommand`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ModelReply {
+    Jobs(ModelJobList),
+    /// Nothing changed since the revision the client named.
+    Unchanged {
+        revision: u64,
+    },
+    Job(Box<ModelJob>),
+}
+
+/// The daemon's jobs at one revision.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelJobList {
+    /// Changes whenever any job changes, progress included, and differs
+    /// across daemon starts. Only compare it for equality.
+    pub revision: u64,
+    /// Newest first.
+    #[serde(default)]
+    pub jobs: Vec<ModelJob>,
+}
+
+/// A model install job.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelJob {
+    pub id: ModelJobId,
+    /// The catalog ID.
+    pub model: String,
+    /// The model's name on this platform.
+    pub name: String,
+    pub phase: ModelJobPhase,
+    /// One line that says what the job is doing or why it stopped, with the
+    /// numbers a person needs. Clients show it as is.
+    pub message: String,
+    /// What the user can do next, when the job needs them, as one line that
+    /// may name a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    /// Why a `failed` or `needs_terminal` job stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ModelJobFailure>,
+    #[serde(default)]
+    pub progress: ModelJobProgress,
+    /// Where the files go, once the job has resolved it: the model's saved
+    /// location, and after verification the canonical directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<PathBuf>,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
+}
+
+impl ModelJob {
+    /// The progress as one line: `12.3 GB of 62.1 GB · 85.2 MB/s · ETA
+    /// 9m 50s`, or `… verified` while verifying, without the rate or ETA
+    /// while they are unknown.
+    pub fn progress_line(&self) -> String {
+        let progress = &self.progress;
+        let verifying = self.phase == ModelJobPhase::Verifying;
+        let done = if verifying {
+            progress.verified_bytes
+        } else {
+            progress.present_bytes
+        };
+        let mut line = format!(
+            "{} of {}",
+            human_bytes(done.min(progress.total_bytes)),
+            human_bytes(progress.total_bytes)
+        );
+        if verifying {
+            line.push_str(" verified");
+        }
+        if matches!(
+            self.phase,
+            ModelJobPhase::Downloading | ModelJobPhase::Verifying
+        ) {
+            if progress.bytes_per_second > 0 {
+                line.push_str(&format!(" · {}/s", human_bytes(progress.bytes_per_second)));
+            }
+            if let Some(eta) = progress.eta_seconds {
+                line.push_str(&format!(" · ETA {}", human_duration(eta)));
+            }
+        }
+        line
+    }
+}
+
+/// Byte counts of a job, from its last progress sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelJobProgress {
+    /// Every file of the model on this platform.
+    pub total_bytes: u64,
+    /// Bytes at the destination, verified files and partial ones counted
+    /// once.
+    pub present_bytes: u64,
+    /// Bytes whose SHA-256 matched their pin: files the download verified,
+    /// and while verifying, the bytes hashed so far.
+    pub verified_bytes: u64,
+    pub total_files: u32,
+    pub verified_files: u32,
+    /// Bytes per second so far, transferred while downloading and hashed
+    /// while verifying; 0 when unknown.
+    pub bytes_per_second: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+}
+
+/// Where a job is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelJobPhase {
+    /// Waiting to start: behind another model's download, for the lock
+    /// another Quip process holds, or for the service to resume it. The
+    /// message says which.
+    Queued,
+    /// Taking the model's lock, choosing the directory and checking the
+    /// files already there and the free disk space.
+    Checking,
+    /// Downloading from Hugging Face.
+    Downloading,
+    /// Hashing every file against its pin and writing the receipt.
+    Verifying,
+    /// Every file matches its pin and the receipt is written.
+    Installed,
+    /// Stopped by a failure; [`ModelJob::failure`] says which.
+    Failed,
+    /// Stopped by a user. Partial files are kept.
+    Cancelled,
+    /// Hugging Face could not serve the files in a way the in-terminal
+    /// download (`quip model download`) may get around, by continuing from
+    /// the Pirate Face mirror after its privacy notice. The service never
+    /// uses the mirror itself.
+    NeedsTerminal,
+    /// A phase from a later daemon.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ModelJobPhase {
+    /// Whether the job has stopped and will not continue on its own.
+    pub fn is_finished(self) -> bool {
+        matches!(
+            self,
+            Self::Installed | Self::Failed | Self::Cancelled | Self::NeedsTerminal
+        )
+    }
+
+    /// The phase as `quip model jobs` and its JSON name it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Checking => "checking",
+            Self::Downloading => "downloading",
+            Self::Verifying => "verifying",
+            Self::Installed => "installed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::NeedsTerminal => "needs_terminal",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why a job stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelJobFailure {
+    pub kind: ModelFailureKind,
+    /// Installing again continues from the files already verified and the
+    /// partial ones.
+    #[serde(default)]
+    pub resumable: bool,
+    /// For `disk_space`: the bytes the download still needs, the safety
+    /// margin included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needed_bytes: Option<u64>,
+    /// For `disk_space`: the bytes free where the files go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFailureKind {
+    /// Not enough free space where the files go.
+    DiskSpace,
+    /// Hugging Face was unreachable or refused the files (a
+    /// `needs_terminal` job).
+    Source,
+    /// Hugging Face answered in a way no other source would change, such
+    /// as HTTP 404.
+    Download,
+    /// A file did not match its pinned size or SHA-256.
+    Integrity,
+    /// The downloaded files did not verify.
+    Verification,
+    /// The model's directory or the config directory cannot be used.
+    Storage,
+    /// This host or build cannot install the model.
+    Unsupported,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a client shows instead of an error when the daemon cannot read a
+/// model request because it is older than model installs.
+pub fn older_service_state(model: Option<&str>) -> String {
+    let here = match model {
+        Some(model) => format!("quip model download {model}"),
+        None => "quip model download ID".to_owned(),
+    };
+    format!(
+        "This Quip service is older than model installs; it updates at its next restart. Run \
+         quip restart, or {here} to download in this terminal."
+    )
+}
+
+/// Decimal bytes with one decimal place, as `12.3 GB`. Downloads use decimal
+/// units throughout.
+pub fn human_bytes(bytes: u64) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["kB", "MB", "GB", "TB", "PB", "EB"] {
+        if value < 999.95 {
+            break;
+        }
+        value /= 1000.0;
+        unit = next;
+    }
+    format!("{value:.1} {unit}")
+}
+
+/// A duration as `9m 50s`, `1h 05m` or `42s`.
+pub fn human_duration(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_durations_read_as_people_say_them() {
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(12_300_000_000), "12.3 GB");
+        assert_eq!(human_bytes(62_060_000_000), "62.1 GB");
+        assert_eq!(human_bytes(85_200_000), "85.2 MB");
+        assert_eq!(human_duration(42), "42s");
+        assert_eq!(human_duration(590), "9m 50s");
+        assert_eq!(human_duration(3_900), "1h 05m");
+    }
+}
