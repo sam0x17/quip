@@ -118,6 +118,13 @@ pub(super) fn settle(
                 None,
             ));
         }
+        // A model request that kept failing transiently, after the retries
+        // the policy allowed, is an attempt without progress rather than a
+        // dependency the user must resolve, so the goal backs off and tries
+        // again, and blocks only after three such attempts.
+        if let Some(error) = transient_failure(run) {
+            return Ok((progress, AttemptDirective::TransientFailure { error }, None));
+        }
         return Ok((
             progress,
             AttemptDirective::ObserveBlocked(dependency(
@@ -201,6 +208,33 @@ pub(super) fn settle(
     let directive =
         permissions.instead_of_charge(goal, attempt.lease, &progress, directive, &refused, now)?;
     Ok((progress, directive, proof))
+}
+
+/// The model failure that blocked `run` after its retries, when the last
+/// failure was transient: the diagnostic, then ` (after 1 retry)` or
+/// ` (after N retries)` when any were made, within
+/// [`MAX_RETRY_ERROR_BYTES`]. `None` for any other block.
+fn transient_failure(run: &Run) -> Option<String> {
+    let retry = run.model_retry.as_ref().filter(|retry| {
+        retry.status
+            == ModelRetryStatus::Failed {
+                final_transient: true,
+            }
+    })?;
+    let retries = match retry.attempt {
+        0 => String::new(),
+        1 => " (after 1 retry)".to_owned(),
+        attempts => format!(" (after {attempts} retries)"),
+    };
+    // The diagnostic gives way to the count, which says what was tried.
+    let mut end = retry
+        .error
+        .len()
+        .min(MAX_RETRY_ERROR_BYTES.saturating_sub(retries.len()));
+    while !retry.error.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}{retries}", &retry.error[..end]))
 }
 
 fn observe_tools(
@@ -637,4 +671,74 @@ pub(super) fn instructions() -> &'static str {
         "For file changes, run the relevant checks after the last change and cite the exact commands. ",
         "Keep working when the evidence does not satisfy a criterion."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocked(model_retry: Option<ModelRetry>) -> Run {
+        Run {
+            id: RunId::new(),
+            session_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            epoch: 2,
+            state: RunState::Blocked,
+            reason: Some("Backend: Service Unavailable".into()),
+            pause_requested: false,
+            pause_reason: None,
+            final_response: None,
+            model_retry,
+        }
+    }
+
+    fn retry(attempt: u32, error: &str, final_transient: bool) -> Option<ModelRetry> {
+        Some(ModelRetry {
+            attempt,
+            max_attempts: 2,
+            cause: final_transient.then_some(TransientCause::ServerError),
+            error: error.into(),
+            status: ModelRetryStatus::Failed { final_transient },
+        })
+    }
+
+    /// The failure a goal keeps says how many retries came before it, and
+    /// the count survives a diagnostic at the record's limit.
+    #[test]
+    fn a_transient_failure_names_the_retries_before_it() {
+        let failure = |attempt| transient_failure(&blocked(retry(attempt, "Bad Gateway", true)));
+        assert_eq!(failure(0).as_deref(), Some("Bad Gateway"));
+        assert_eq!(failure(1).as_deref(), Some("Bad Gateway (after 1 retry)"));
+        assert_eq!(failure(2).as_deref(), Some("Bad Gateway (after 2 retries)"));
+        assert_eq!(
+            failure(10).as_deref(),
+            Some("Bad Gateway (after 10 retries)")
+        );
+
+        let long = "é".repeat(MAX_RETRY_ERROR_BYTES / 2);
+        let kept = transient_failure(&blocked(retry(2, &long, true))).unwrap();
+        assert!(kept.len() <= MAX_RETRY_ERROR_BYTES, "{}", kept.len());
+        assert!(kept.ends_with("é (after 2 retries)"), "{kept}");
+    }
+
+    /// Only a final transient failure is one: a lasting failure, a
+    /// cancelled or interrupted retry, and a block without a record are
+    /// not.
+    #[test]
+    fn other_blocks_are_not_transient_failures() {
+        assert_eq!(transient_failure(&blocked(None)), None);
+        assert_eq!(
+            transient_failure(&blocked(retry(1, "Unauthorized", false))),
+            None
+        );
+        for status in [
+            ModelRetryStatus::Cancelled,
+            ModelRetryStatus::Interrupted,
+            ModelRetryStatus::Unknown,
+        ] {
+            let mut record = retry(1, "Bad Gateway", true);
+            record.as_mut().unwrap().status = status;
+            assert_eq!(transient_failure(&blocked(record)), None);
+        }
+    }
 }

@@ -167,4 +167,10 @@ pub struct GoalWorkView {
     pub label: String,
     pub consecutive_unchanged: u8,
     pub eligible_at: Option<TimestampMs>,
+    /// The model failure that ended the item's latest attempt without
+    /// progress, such as `Service Unavailable (after 2 retries)`, at most
+    /// [`MAX_RETRY_ERROR_BYTES`](crate::MAX_RETRY_ERROR_BYTES). An older
+    /// client ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<String>,
 }

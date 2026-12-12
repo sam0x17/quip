@@ -928,3 +928,207 @@ fn a_wake_readies_work_the_settings_allow_or_no_grant_could_and_leaves_a_pause()
         GoalStatusKind::Running
     );
 }
+
+impl Fixture {
+    /// Records `update` for the run under `lease`, as its executor would.
+    fn record(&mut self, lease: RunLease, update: ModelRetryUpdate) {
+        self.store
+            .execute(
+                &CommandRequest::new(Command::RecordModelRetry { lease, update }),
+                crate::now_ms(),
+            )
+            .unwrap();
+    }
+
+    /// Blocks the run under `lease` on a final model failure after
+    /// `retries` scheduled retries, as its executor does.
+    fn fail(&mut self, lease: RunLease, retries: u32, cause: Option<TransientCause>, error: &str) {
+        for attempt in 1..=retries {
+            self.record(
+                lease,
+                ModelRetryUpdate::Schedule {
+                    attempt,
+                    max_attempts: retries,
+                    delay_ms: 10,
+                    cause: TransientCause::ServerError,
+                    error: "Service Unavailable".into(),
+                },
+            );
+            self.record(lease, ModelRetryUpdate::Begin);
+        }
+        self.record(
+            lease,
+            ModelRetryUpdate::Fail {
+                attempt: retries,
+                max_attempts: retries,
+                cause,
+                error: error.into(),
+                reason: format!("Backend: {error}"),
+            },
+        );
+    }
+
+    fn settle(&mut self, run: &Run, engine_available: bool) {
+        settle(
+            &mut self.store,
+            &self.blobs,
+            self.goal,
+            run.lease(),
+            engine_available,
+            FULL,
+        )
+        .unwrap();
+    }
+
+    /// Waits until the goal's backoff has passed.
+    fn wait_for_backoff(&self) {
+        let wake = self.store.next_goal_wake().unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(
+            wake.saturating_sub(crate::now_ms()) + 5,
+        ));
+    }
+}
+
+/// A model request that failed transiently after its retries leaves the
+/// goal waiting out its backoff, not blocked, and the work item names the
+/// failure and the retries before it.
+#[test]
+fn a_transient_model_failure_backs_off_and_names_the_failure() {
+    let mut fixture = Fixture::new();
+    let run = fixture.claim();
+    fixture.fail(
+        run.lease(),
+        2,
+        Some(TransientCause::ServerError),
+        "Bad Gateway",
+    );
+    fixture.settle(&run, true);
+    let view = fixture.view();
+    assert_eq!(view.record.checkpoint.status, GoalStatusKind::Waiting);
+    assert!(view.reason.as_deref().unwrap().contains("Backoff"));
+    let item = &view.work_items[0];
+    assert_eq!(item.consecutive_unchanged, 1);
+    assert_eq!(
+        item.last_failure.as_deref(),
+        Some("Bad Gateway (after 2 retries)")
+    );
+    assert!(item.eligible_at.is_some());
+
+    // The next attempt resumes the blocked run with a fresh retry budget.
+    fixture.wait_for_backoff();
+    let resumed = fixture.claim();
+    assert_eq!(resumed.id, run.id);
+    assert_eq!(resumed.model_retry, None);
+}
+
+/// A deliberate engine stop is never charged, before or after a transient
+/// failure, and leaves the failure the item keeps as it was.
+#[test]
+fn an_engine_stop_during_the_attempt_leaves_the_count_unchanged() {
+    let mut fixture = Fixture::new();
+    let run = fixture.revoke(false);
+    assert_eq!(fixture.view().work_items[0].consecutive_unchanged, 0);
+    let record = fixture.store.get_goal(fixture.goal).unwrap();
+    wake_engine_goal(&mut fixture.store, &fixture.blobs, &record).unwrap();
+
+    let resumed = fixture.claim();
+    assert_eq!(resumed.id, run.id);
+    fixture.fail(
+        resumed.lease(),
+        0,
+        Some(TransientCause::Connect),
+        "connection refused",
+    );
+    fixture.settle(&resumed, true);
+    let failed = fixture.view();
+    assert_eq!(failed.work_items[0].consecutive_unchanged, 1);
+
+    fixture.wait_for_backoff();
+    fixture.revoke(false);
+    let waiting = fixture.view();
+    assert_eq!(waiting.record.checkpoint.status, GoalStatusKind::Waiting);
+    assert_eq!(waiting.reason.as_deref(), Some(ENGINE_DISABLED_RUN_REASON));
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 1);
+    assert_eq!(
+        waiting.work_items[0].last_failure.as_deref(),
+        Some("connection refused")
+    );
+}
+
+/// A lasting model failure, such as a refused credential, still blocks the
+/// goal at once on the run's reason, even after a transient one was
+/// retried, and charges nothing.
+#[test]
+fn a_lasting_model_failure_still_blocks_the_goal_at_once() {
+    let mut fixture = Fixture::new();
+    let run = fixture.claim();
+    fixture.fail(run.lease(), 1, None, "Unauthorized");
+    fixture.settle(&run, true);
+    let view = fixture.view();
+    assert_eq!(view.record.checkpoint.status, GoalStatusKind::Blocked);
+    let reason = view.reason.unwrap();
+    assert!(reason.contains("Dependency"), "{reason}");
+    assert!(reason.contains("Backend: Unauthorized"), "{reason}");
+    assert!(!reason.contains("last model failure"), "{reason}");
+    assert_eq!(view.work_items[0].consecutive_unchanged, 0);
+    assert_eq!(view.work_items[0].last_failure, None);
+}
+
+/// A goal that made no progress names the model failure that ended its
+/// last attempt in its reason.
+#[test]
+fn a_no_progress_block_names_the_last_model_failure() {
+    use quip_agent::goals::GoalBlock;
+    let record = Fixture::new();
+    let mut goal = read_goal(&record.blobs, &record.store.get_goal(record.goal).unwrap()).unwrap();
+    let mut no_progress = None;
+    for (attempt, now) in [(1u64, 0), (2, 1_000), (3, 6_000)] {
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: attempt,
+        };
+        let revision = goal.revision();
+        goal.apply(
+            Authority::Controller,
+            revision,
+            GoalCommand::Claim {
+                item: WorkItemId(1),
+                lease,
+                mail: false,
+            },
+            now,
+        )
+        .unwrap();
+        let progress = goal.work()[&WorkItemId(1)].progress.clone();
+        let revision = goal.revision();
+        no_progress = Some(
+            goal.apply(
+                Authority::Controller,
+                revision,
+                GoalCommand::Settle {
+                    lease,
+                    progress,
+                    directive: AttemptDirective::TransientFailure {
+                        error: "Service Unavailable (after 2 retries)".into(),
+                    },
+                },
+                now,
+            )
+            .unwrap()
+            .status,
+        );
+    }
+    let Some(GoalStatus::Blocked { block }) = no_progress else {
+        panic!("expected a block, got {no_progress:?}");
+    };
+    assert_eq!(
+        blocked_reason(&goal, &block),
+        "NoProgress { item: WorkItemId(1) }; last model failure: Service Unavailable (after 2 \
+         retries)"
+    );
+    // Any other block keeps its plain reason.
+    assert_eq!(
+        blocked_reason(&goal, &GoalBlock::MissingCompletionEvidence),
+        "MissingCompletionEvidence"
+    );
+}
