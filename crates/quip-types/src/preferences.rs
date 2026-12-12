@@ -414,6 +414,33 @@ impl ImagePreferences {
     }
 }
 
+/// How queued messages of one kind reach a running turn. Upstream
+/// `steeringMode` and `followUpMode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueMode {
+    /// One message at each delivery point; the turn answers it before the
+    /// next one is delivered.
+    #[default]
+    OneAtATime,
+    /// Every queued message of the kind at once, each its own user message.
+    All,
+}
+
+impl QueueMode {
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+}
+
+/// The top-level `steering_mode` and `follow_up_mode` settings: how queued
+/// steering messages and queued follow-ups reach a running turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct QueueModes {
+    pub steering: QueueMode,
+    pub follow_up: QueueMode,
+}
+
 /// A saved settings revision and the SHA-256 digest of its exact document, as
 /// it crosses the client protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
