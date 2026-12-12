@@ -2042,9 +2042,21 @@ impl Worker {
         self.ask(pending.action.clone()).await
     }
 
+    /// Sends the pending command and handles its reply. A refused directory
+    /// choice or environment refresh that is tried again stages its next
+    /// command, which this loop sends instead of a nested call, so a retry
+    /// adds no stack: in a debug build a nested retry under `handle`
+    /// overflowed the 2 MiB thread stack.
     async fn finish_pending(&mut self) -> Result<(), TuiError> {
+        while self.finish_pending_once().await? {}
+        Ok(())
+    }
+
+    /// One command and its reply. True when a retry is staged in
+    /// `self.pending` to go at once.
+    async fn finish_pending_once(&mut self) -> Result<bool, TuiError> {
         let Some(mut pending) = self.pending.take() else {
-            return Ok(());
+            return Ok(false);
         };
         let reply = match self.send_pending(&pending).await {
             Ok(reply) => reply,
@@ -2067,11 +2079,11 @@ impl Worker {
                         && !transient_busy(&error)) =>
             {
                 if let After::Directory(step) = pending.after {
-                    // A retry commits again through this function.
-                    return Box::pin(self.directory_refused(*step, error)).await;
+                    // A retry stages its next command for the loop above.
+                    return self.directory_refused(*step, error).await;
                 }
                 if let After::Refresh(refresh) = pending.after {
-                    return Box::pin(self.refresh_refused(*refresh, error)).await;
+                    return self.refresh_refused(*refresh, error).await;
                 }
                 let refused = match (&pending.after, &pending.action) {
                     (After::Submit { draft }, _) => Some(Refused::Turn(draft.clone())),
@@ -2084,13 +2096,13 @@ impl Worker {
                 {
                     self.emit(Update::DirectoryMissing(Box::new(question)))
                         .await;
-                    return Ok(());
+                    return Ok(false);
                 }
                 if let Some(update) = supersede::refused(&pending, &error)
                     .or_else(|| interrupt::refused(&pending, &error))
                 {
                     self.emit(update).await;
-                    return Ok(());
+                    return Ok(false);
                 }
                 if let After::Delete { session, .. } = pending.after {
                     // An ephemeral chat refuses rebinding once deleted, so a
@@ -2100,7 +2112,7 @@ impl Worker {
                     {
                         let mut session = *session;
                         session.archived = true;
-                        return self.deleted(session).await;
+                        return self.deleted(session).await.map(|()| false);
                     }
                     // An archive refusal is final: show the daemon's advice
                     // without codes. Transient queue replies retry below.
@@ -2109,14 +2121,14 @@ impl Worker {
                         draft: None,
                     })
                     .await;
-                    return Ok(());
+                    return Ok(false);
                 }
                 let draft = pending.rejected_draft();
                 match environment::unavailable(&error) {
                     Some(message) => self.emit(Update::Error { message, draft }).await,
                     None => self.error(error.into(), draft).await,
                 }
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => {
                 if let After::Goal { uncertain, .. }
@@ -2136,7 +2148,7 @@ impl Worker {
                 if self.is_outage(&error) {
                     self.connection_failed(&error).await;
                     self.pending = Some(pending);
-                    return Ok(());
+                    return Ok(false);
                 }
                 let status = match (&pending.after, &error) {
                     (After::Delete { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
@@ -2161,7 +2173,7 @@ impl Worker {
                 };
                 self.pending = Some(pending);
                 self.emit(Update::Status(status)).await;
-                return Ok(());
+                return Ok(false);
             }
         };
         if let ClientAction::GoalCommand(request) = &pending.action {
@@ -2183,7 +2195,7 @@ impl Worker {
                 ))
                 .await;
             }
-            return Ok(());
+            return Ok(false);
         }
         if let ClientAction::AgentCommand(request) = &pending.action {
             if let ServerResult::AgentCommand(receipt) = reply
@@ -2210,7 +2222,7 @@ impl Worker {
                 self.pending = Some(pending);
                 self.emit(Update::Status("Agent receipt did not match the request. Reconnecting to retry the same command.".into())).await;
             }
-            return Ok(());
+            return Ok(false);
         }
         if let After::Upload {
             expected,
@@ -2227,7 +2239,7 @@ impl Worker {
                 )
                 .await;
             }
-            return Ok(());
+            return Ok(false);
         }
         let ServerResult::Command(receipt) = reply else {
             return Err(TuiError::Message(
@@ -2312,7 +2324,7 @@ impl Worker {
                 ));
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn session(&mut self, id: SessionId) -> Result<Session, TuiError> {

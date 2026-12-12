@@ -452,7 +452,16 @@ impl Worker {
         .await
     }
 
-    async fn commit_directory(&mut self, mut step: Step) -> Result<(), TuiError> {
+    async fn commit_directory(&mut self, step: Step) -> Result<(), TuiError> {
+        if self.stage_directory(step).await {
+            self.finish_pending().await?;
+        }
+        Ok(())
+    }
+
+    /// Makes the step's command pending. False when the step failed before
+    /// it had one, and said so.
+    async fn stage_directory(&mut self, mut step: Step) -> bool {
         // Each call sends a new command.
         step.unanswered = false;
         let fallback = step.question.fallback.clone();
@@ -481,7 +490,7 @@ impl Worker {
                         };
                         self.discard_snapshot(snapshot);
                         self.directory_failed(&step.question, message).await;
-                        return Ok(());
+                        return false;
                     }
                 };
                 ClientAction::Execute(Box::new(CommandRequest::new(Command::ForkSession {
@@ -514,7 +523,7 @@ impl Worker {
                         };
                         self.discard_snapshot(snapshot);
                         self.directory_failed(&step.question, message).await;
-                        return Ok(());
+                        return false;
                     }
                 };
                 ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
@@ -532,24 +541,25 @@ impl Worker {
             action,
             after: After::Directory(Box::new(step)),
         });
-        self.finish_pending().await
+        true
     }
 
     /// The daemon refused the choice. A chat changed by another client is
     /// read again and tried once more; a chat with nothing to copy becomes a
     /// new empty chat; any other refusal is final and deletes the snapshot
-    /// captured for it, unless the fork may have committed after all.
+    /// captured for it, unless the fork may have committed after all. True
+    /// when a new attempt is pending, for the caller to send.
     pub(super) async fn directory_refused(
         &mut self,
         mut step: Step,
         error: ProtocolError,
-    ) -> Result<(), TuiError> {
+    ) -> Result<bool, TuiError> {
         if stale_revision(&error) && !step.retried && !matches!(step.kind, StepKind::Empty { .. }) {
             match self.durable_session(step.source.id).await {
                 Ok(source) => {
                     step.source = source;
                     step.retried = true;
-                    return self.commit_directory(step).await;
+                    return Ok(self.stage_directory(step).await);
                 }
                 Err(error) => {
                     if let Some(snapshot) = step.kind.snapshot() {
@@ -557,7 +567,7 @@ impl Worker {
                     }
                     let message = self.said(&error).await;
                     self.directory_failed(&step.question, message).await;
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -566,7 +576,7 @@ impl Worker {
             && refusal(&error) == "nothing to clone yet"
         {
             step.kind = StepKind::Empty { snapshot };
-            return self.commit_directory(step).await;
+            return Ok(self.stage_directory(step).await);
         }
         let mut message = refusal(&error);
         if let Some(snapshot) = step.kind.snapshot() {
@@ -582,7 +592,7 @@ impl Worker {
             }
         }
         self.directory_failed(&step.question, message).await;
-        Ok(())
+        Ok(false)
     }
 
     /// A snapshot captured for a fork or refresh the daemon definitely
