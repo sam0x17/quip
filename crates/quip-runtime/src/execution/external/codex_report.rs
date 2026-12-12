@@ -17,7 +17,7 @@ use quip_external_config::{
     EnvView, ExplicitQuery, Notice, Platform, RealFs, Spawner,
     claude::credentials::Reason,
     codex::{
-        self as codex_config, MIN_CODEX_VERSION, TESTED_CODEX_VERSION,
+        self as codex_config, MIN_CODEX_VERSION, NEWEST_TESTED_CODEX_VERSION,
         catalog::CatalogSource,
         credentials::{self as resolver, CodexConfig, CodexCredentials, CodexOverrides, Verdict},
         layers::CodexInput,
@@ -61,9 +61,9 @@ impl CodexCli {
     /// the oldest one Quip expects (EP §4.7).
     pub fn drift(&self) -> Option<String> {
         let version = self.version.as_deref()?;
-        if compare_versions(version, TESTED_CODEX_VERSION).is_gt() {
+        if compare_versions(version, NEWEST_TESTED_CODEX_VERSION).is_gt() {
             Some(format!(
-                "{version} is newer than the tested {TESTED_CODEX_VERSION}"
+                "{version} is newer than the tested {NEWEST_TESTED_CODEX_VERSION}"
             ))
         } else if compare_versions(version, MIN_CODEX_VERSION).is_lt() {
             Some(format!(
@@ -1260,10 +1260,14 @@ mod tests {
             path: PathBuf::from("/bin/codex"),
             version: Some(version.into()),
         };
-        assert_eq!(cli(TESTED_CODEX_VERSION).drift(), None);
+        for tested in codex_config::TESTED_CODEX_VERSIONS {
+            assert_eq!(cli(tested).drift(), None, "{tested}");
+        }
+        // Between two tested versions is not newer than the tested ones.
+        assert_eq!(cli("0.176.2").drift(), None);
         assert_eq!(
-            cli("0.176.2").drift().as_deref(),
-            Some("0.176.2 is newer than the tested 0.175.0")
+            cli("0.177.4").drift().as_deref(),
+            Some("0.177.4 is newer than the tested 0.177.3")
         );
         assert_eq!(
             cli("0.169.0").drift().as_deref(),

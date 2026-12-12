@@ -410,7 +410,7 @@ fn the_rules_match_the_tested_cli_versions() {
     assert!(
         FAKE_CODEX.contains(&format!(
             "FAKE_CODEX_VERSION:-{}}}",
-            quip_external_config::codex::TESTED_CODEX_VERSION
+            quip_external_config::codex::FIXTURE_CODEX_VERSION
         )),
         "fixtures/fake-cli/codex reports another version; review the Codex rules"
     );

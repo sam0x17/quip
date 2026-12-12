@@ -110,7 +110,7 @@ fn every_0_175_provider_fixture_resolves_as_codex_would() {
         "../../../fixtures/codex-0.175.0/providers.json"
     ))
     .unwrap();
-    assert_eq!(fixture["codex_version"], codex::TESTED_CODEX_VERSION);
+    assert_eq!(fixture["codex_version"], codex::FIXTURE_CODEX_VERSION);
     let cases = fixture["cases"].as_array().unwrap();
     assert!(cases.len() >= 40, "{}", cases.len());
     for case in cases {
@@ -405,10 +405,82 @@ fn the_q19_profile_fixture_matches_quips_resolver() {
     }
 }
 
+/// `0.177.3` as numbers; `None` for anything else.
+fn version_numbers(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+    let numbers = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(numbers)
+}
+
+/// How the profiles gate takes a Codex version.
+#[derive(Debug, PartialEq, Eq)]
+enum GateVersion {
+    /// A version the gate passed on: `checked_with`.
+    Checked,
+    /// A newer patch of a checked version: the cases run with a note.
+    Untested,
+    /// Anything else: the gate needs re-pinning first.
+    Unpinned,
+}
+
+fn gate_version(version: &str, checked: &[&str]) -> GateVersion {
+    if checked.contains(&version) {
+        return GateVersion::Checked;
+    }
+    let Some((major, minor, patch)) = version_numbers(version) else {
+        return GateVersion::Unpinned;
+    };
+    let newer_patch = checked
+        .iter()
+        .filter_map(|known| version_numbers(known))
+        .any(|(known_major, known_minor, known_patch)| {
+            (known_major, known_minor) == (major, minor) && patch > known_patch
+        });
+    if newer_patch {
+        GateVersion::Untested
+    } else {
+        GateVersion::Unpinned
+    }
+}
+
+/// The fixture's `checked_with` is the list of versions whose configuration
+/// reading Quip calls tested ([`codex::TESTED_CODEX_VERSIONS`]), and the
+/// gate runs a newer patch of a checked version with a note instead of
+/// failing on the pin.
+#[test]
+fn the_profiles_gate_takes_a_newer_patch_with_a_note() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/codex-0.175.0/profiles.json"
+    ))
+    .unwrap();
+    let checked: Vec<&str> = fixture["checked_with"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|version| version.as_str().unwrap())
+        .collect();
+    assert_eq!(checked, codex::TESTED_CODEX_VERSIONS);
+    assert_eq!(fixture["codex_version"], codex::FIXTURE_CODEX_VERSION);
+    assert_eq!(gate_version("0.177.3", &checked), GateVersion::Checked);
+    assert_eq!(gate_version("0.175.0", &checked), GateVersion::Checked);
+    assert_eq!(gate_version("0.177.9", &checked), GateVersion::Untested);
+    assert_eq!(gate_version("0.175.4", &checked), GateVersion::Untested);
+    for unpinned in ["0.177.1", "0.178.0", "1.177.3", "0.177", "0.177.4-alpha.1"] {
+        assert_eq!(
+            gate_version(unpinned, &checked),
+            GateVersion::Unpinned,
+            "{unpinned}"
+        );
+    }
+}
+
 /// Q19 against a real Codex: set `QUIP_TEST_REAL_CODEX` to its path. Each
 /// case runs in a throwaway `HOME` and `CODEX_HOME` with a cleared
 /// environment and proxies pointing at a closed port, and on macOS inside a
-/// sandbox that denies outbound network.
+/// sandbox that denies outbound network. A version the gate passed on runs
+/// as it is; a newer patch of one, as an auto-updated Codex brings, runs
+/// with an "untested version" note on stderr; anything else fails until
+/// the gate is re-pinned.
 #[test]
 #[ignore = "runs the real codex named by QUIP_TEST_REAL_CODEX in a throwaway CODEX_HOME"]
 fn real_codex_reads_profiles_as_the_fixture_records() {
@@ -425,12 +497,27 @@ fn real_codex_reads_profiles_as_the_fixture_records() {
         .output()
         .unwrap();
     let version = String::from_utf8_lossy(&version.stdout);
-    assert!(
-        version
-            .trim()
-            .ends_with(fixture["codex_version"].as_str().unwrap()),
-        "{version}"
-    );
+    let version = version.split_whitespace().last().unwrap_or_default();
+    let checked: Vec<&str> = fixture["checked_with"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    match gate_version(version, &checked) {
+        GateVersion::Checked => {}
+        GateVersion::Untested => eprintln!(
+            "note: Codex {version} is an untested version: this gate passed on {}; \
+             running the cases anyway",
+            checked.join(", ")
+        ),
+        GateVersion::Unpinned => panic!(
+            "Codex {version:?} is neither a version this gate passed on ({}) nor a newer \
+             patch of one. Once every case passes on it, add it to checked_with in \
+             fixtures/codex-0.175.0/profiles.json and to codex::TESTED_CODEX_VERSIONS.",
+            checked.join(", ")
+        ),
+    }
     for case in fixture["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let root = tempfile::tempdir().unwrap();

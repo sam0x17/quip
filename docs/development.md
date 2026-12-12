@@ -5150,10 +5150,30 @@ under `sandbox-exec` with every outbound connection denied but loopback and
 Unix sockets (`QUIP_CODEX_PIPE_REAL_UNSANDBOXED=1` turns that off), which
 checks that calibration needs nothing else. It never touches the real
 `CODEX_HOME`, daemon or account. Without the variable it passes at once.
+The versions it passed on are `TESTED_CODEX_PIPE` (0.175.0); a newer Codex
+calibrates once in the daemon and runs with the untested-version notice. On
+Codex 0.177.3 the gate fails: an unreachable provider takes longer than the
+2 seconds calibration allows, which the pipe counts as a calibration it
+could not finish, so 0.177.3 is not on the list.
 
 ```sh
 QUIP_CODEX_PIPE_REAL_CODEX="$(command -v codex)" \
     cargo test -p quip-models --all-features --test codex_pipe_real -- --nocapture
+```
+
+The configuration side has its own opt-in gate:
+`real_codex_reads_profiles_as_the_fixture_records` in
+`quip-external-config`'s `tests/codex_credentials.rs` runs the profile cases
+of `fixtures/codex-0.175.0/profiles.json` against the `codex` that
+`QUIP_TEST_REAL_CODEX` names, in throwaway homes and, on macOS, without
+network. It passed on 0.175.0 and 0.177.3 (`codex::TESTED_CODEX_VERSIONS`,
+the versions `quip provider check codex` calls tested). A newer patch of
+either runs with a note on standard error that the version is untested;
+any other version fails until the gate passes on it and it joins the list.
+
+```sh
+QUIP_TEST_REAL_CODEX="$(command -v codex)" cargo test -p quip-external-config \
+    --all-features --test codex_credentials real_codex -- --ignored --nocapture
 ```
 
 ### The Codex pipe
@@ -5385,7 +5405,7 @@ left (`providers.codex.release`).
   (untested ones marked), and a `not yet` line for each model hidden as not
   drivable. It exits 3 when a chat started there would not list Codex,
   including `[providers.codex] enabled = "off"`.
-- `check codex` prints `providers.codex.cli`, `.version` (tested 0.175.0),
+- `check codex` prints `providers.codex.cli`, `.version` (tested 0.175.0 and 0.177.3),
   `.credential` (or `.guard` for a refused destination or token), `.login`,
   `.reachable` and the `.project`, `.managed`, `.tls`, `.guard` and `.config`
   notices. `.login` runs `codex login status` with the user's `CODEX_HOME`,
