@@ -31,9 +31,10 @@ pub(super) fn branch(cwd: &Path) -> Option<String> {
 /// Walks up from `cwd` to the first `.git` that is a directory, or a file
 /// whose content starts with `gitdir: `. A `.git` file without that prefix,
 /// or an entry that is neither, is passed over. The search ends with `None`
-/// when the repository it finds has no `HEAD` or its `.git` file cannot be
-/// read. The walk follows `cwd` as written, so a symbolic link in it leads
-/// up through the link's parent, not its target's.
+/// when the repository it finds has no `HEAD`, its `.git` file cannot be
+/// read, or the `gitdir:` directory has a `commondir` that cannot be read
+/// (see `commondir_readable`). The walk follows `cwd` as written, so a
+/// symbolic link in it leads up through the link's parent, not its target's.
 fn find_git_paths(cwd: &Path) -> Option<GitPaths> {
     let mut dir = cwd;
     loop {
@@ -43,8 +44,12 @@ fn find_git_paths(cwd: &Path) -> Option<GitPaths> {
                 let content = fs::read(&git).ok()?;
                 let content = String::from_utf8_lossy(&content);
                 if let Some(target) = trim(&content).strip_prefix("gitdir: ") {
-                    let head = resolve(dir, trim(target)).join("HEAD");
-                    return head.exists().then(|| GitPaths {
+                    let gitdir = resolve(dir, trim(target));
+                    let head = gitdir.join("HEAD");
+                    if !head.exists() || !commondir_readable(&gitdir) {
+                        return None;
+                    }
+                    return Some(GitPaths {
                         repo_dir: dir.to_owned(),
                         head,
                     });
@@ -58,6 +63,21 @@ fn find_git_paths(cwd: &Path) -> Option<GitPaths> {
             }
         }
         dir = dir.parent()?;
+    }
+}
+
+/// Whether the `commondir` file in a worktree's `gitdir`, which names the
+/// main repository's directory, is absent or can be read. Its content is not
+/// used, since the branch comes from the worktree's own `HEAD`, but a
+/// `commondir` that is a directory or cannot be read ends the search with no
+/// branch. Only a regular file is read, so a pipe named `commondir` shows no
+/// branch instead of blocking the client's thread. A symbolic link that
+/// leads nowhere counts as absent.
+fn commondir_readable(gitdir: &Path) -> bool {
+    let commondir = gitdir.join("commondir");
+    match fs::metadata(&commondir) {
+        Err(_) => true,
+        Ok(metadata) => metadata.is_file() && fs::read(&commondir).is_ok(),
     }
 }
 
@@ -221,6 +241,47 @@ mod tests {
         assert_eq!(paths.head, admin.join("HEAD"));
         assert_eq!(branch(&side.join("src")).as_deref(), Some("side"));
         assert_eq!(branch(&main).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_worktree_whose_commondir_cannot_be_read_shows_no_branch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        repository(&main, "ref: refs/heads/main\n");
+        let admin = main.join(".git/worktrees/side");
+        write(&admin.join("HEAD"), "ref: refs/heads/side\n");
+        let side = root.path().join("side");
+        write(
+            &side.join(".git"),
+            &format!("gitdir: {}\n", admin.display()),
+        );
+        let commondir = admin.join("commondir");
+
+        // Its content is not used: a path to nowhere, bytes that are not
+        // UTF-8 and a symbolic link that leads nowhere still show the branch.
+        for content in [&b"../..\n"[..], b"nowhere\n", b"\xff\xfe"] {
+            fs::write(&commondir, content).unwrap();
+            assert_eq!(branch(&side).as_deref(), Some("side"), "{content:?}");
+        }
+        fs::remove_file(&commondir).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), &commondir).unwrap();
+        assert_eq!(branch(&side).as_deref(), Some("side"));
+        fs::remove_file(&commondir).unwrap();
+
+        fs::create_dir(&commondir).unwrap();
+        assert_eq!(find_git_paths(&side), None);
+        assert_eq!(branch(&side), None);
+        fs::remove_dir(&commondir).unwrap();
+
+        write(&commondir, "../..\n");
+        fs::set_permissions(&commondir, fs::Permissions::from_mode(0o000)).unwrap();
+        // A user who may read any file, such as root, still reads this one.
+        if fs::read(&commondir).is_err() {
+            assert_eq!(find_git_paths(&side), None);
+            assert_eq!(branch(&side), None);
+        }
     }
 
     #[test]

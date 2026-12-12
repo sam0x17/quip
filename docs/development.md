@@ -11258,12 +11258,15 @@ walks up to the first `.git`. A directory is a repository; a file whose
 content starts with `gitdir: ` names a worktree's or submodule's directory,
 resolved from the file's directory by its path text, so `..` is not taken out
 of a symbolic link's target. A `.git` file without that prefix is passed over,
-and a repository whose `HEAD` is missing ends the walk with no branch. A
-`HEAD` reading `ref: refs/heads/NAME` shows `(NAME)`; any other `HEAD`, a
-commit ID or a ref outside `refs/heads/`, shows `(detached)`. A reftable
-repository's `HEAD` always names `.invalid`, so for it alone the terminal runs
-`git --no-optional-locks symbolic-ref --quiet --short HEAD` in the
-repository's directory, showing `(detached)` when git names no branch. The
+and a repository whose `HEAD` is missing ends the walk with no branch. So does
+a `commondir` file in the `gitdir:` directory that is a directory or cannot be
+read; its content, the main repository's directory, is not used, and a
+`commondir` that is missing or a symbolic link that leads nowhere changes
+nothing. A `HEAD` reading `ref: refs/heads/NAME` shows `(NAME)`; any other
+`HEAD`, a commit ID or a ref outside `refs/heads/`, shows `(detached)`. A
+reftable repository's `HEAD` always names `.invalid`, so for it alone the
+terminal runs `git --no-optional-locks symbolic-ref --quiet --short HEAD` in
+the repository's directory, showing `(detached)` when git names no branch. The
 walk follows the directory as written, so a chat whose directory is gone shows
 the branch of the repository around it. Before this, every attach ran `git
 symbolic-ref` and a detached `HEAD` showed no branch. On the M5 Max,
