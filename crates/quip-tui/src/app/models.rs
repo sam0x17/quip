@@ -1272,7 +1272,7 @@ impl Modal {
                 })
                 .unwrap_or(0)
         } else {
-            best_match(&items)
+            best_match(&items, &self.search.text().trim().to_lowercase())
         };
     }
 
@@ -1281,7 +1281,7 @@ impl Modal {
         if self.search.is_empty() {
             self.selected = self.selected.min(items.len().saturating_sub(1));
         } else {
-            self.selected = best_match(&items);
+            self.selected = best_match(&items, &self.search.text().trim().to_lowercase());
         }
     }
 
@@ -2556,12 +2556,35 @@ fn sectioned_items(state: &ChatModelState, catalog: &ModelCatalog) -> Vec<Item> 
 
 /// The index of the best search match, the first of equals in the order
 /// shown: sections keep their order, so the best match need not come first.
-fn best_match(items: &[Item]) -> usize {
-    items
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, item)| item.score)
-        .map_or(0, |(index, _)| index)
+///
+/// A model the chat can use wins over a curated model it would first have
+/// to download, unless only the curated row holds every word of `query` as
+/// written: `qwen4` stays on the served model, while `standard` or
+/// `qwen4-standard` finds the download.
+fn best_match(items: &[Item], query: &str) -> usize {
+    let best = |usable: bool| {
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.catalog().is_none() == usable)
+            .min_by_key(|(_, item)| item.score)
+    };
+    let literal = |item: &Item| {
+        query
+            .split_whitespace()
+            .all(|word| item.search.contains(word))
+    };
+    match (best(true), best(false)) {
+        (Some((index, usable)), Some((other, catalog))) => {
+            if literal(catalog) && !literal(usable) {
+                other
+            } else {
+                index
+            }
+        }
+        (Some((index, _)), None) | (None, Some((index, _))) => index,
+        (None, None) => 0,
+    }
 }
 
 fn catalog_item(row: CatalogRow, section: Section) -> Item {

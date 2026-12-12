@@ -667,18 +667,26 @@ fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
 fn the_search_filters_every_section() {
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
     let (actions, mut messages) = mpsc::channel(4);
+    // Both rows hold "qwen4", so the selection stays on the model the chat
+    // can use rather than the one it would first have to download.
     app.command("/model qwen4", &actions);
     let text = panel_text(&app, 110);
     assert_in_order(
         &text,
         &[
             "  Installed",
-            "  ✓ qwen4-abliterated",
+            "→ ✓ qwen4-abliterated",
             "  Available",
-            "→   qwen4-standard",
+            "    qwen4-standard",
         ],
     );
     assert!(!text.contains("Claude"), "{text}");
+
+    // Only the curated row holds "standard" as written, so the search finds
+    // the download even though the served model also matches in order.
+    app.command("/model standard", &actions);
+    let text = panel_text(&app, 110);
+    assert!(text.contains("→   qwen4-standard"), "{text}");
 
     app.command("/model opus", &actions);
     let text = panel_text(&app, 110);
