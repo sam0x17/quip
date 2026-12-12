@@ -8289,7 +8289,9 @@ order:
 
 - Inside tmux (`TMUX` set, or a `TERM` that starts with `tmux`): no images,
   and links only when `tmux display-message -p '#{client_termfeatures}'` lists
-  `hyperlinks`. tmux is asked once, for at most 250 ms, and not at all when
+  `hyperlinks`. tmux is asked when links are first needed, which today is
+  `/debug`, not before the first frame, since the theme needs only 24-bit
+  color. It is asked once, for at most 250 ms, and not at all when
   `QUIP_HYPERLINKS` or `hyperlinks` decides.
 - Under screen (a `TERM` that starts with `screen`): neither images nor links,
   and 24-bit color only with a `TERM` that ends in `-direct`, because screen

@@ -210,6 +210,7 @@ impl App {
             .filter(|(width, _)| *width > 0)
             .unwrap_or((80, 24));
         let lines = self.composed_lines(width, height);
+        let capabilities = self.capabilities();
         let report = Report {
             at: OffsetDateTime::now_utc(),
             size: (width, height),
@@ -221,7 +222,7 @@ impl App {
                 fullscreen: self.fullscreen,
                 term: environment("TERM"),
                 term_program: environment("TERM_PROGRAM"),
-                capabilities: self.capabilities,
+                capabilities,
                 session: self.session.as_ref().map(|session| session.id),
                 branch: self.branch.as_ref().map(|branch| branch.id),
                 run: self.run.as_ref().map(|run| (run.id, run.state)),

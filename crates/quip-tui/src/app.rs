@@ -192,7 +192,8 @@ pub(crate) async fn run(
     // `/reload` reads the theme files again with the same flags.
     app.presentation = presentation;
     // What the terminal can show, from its environment and `[ui.terminal]`, before the first
-    // frame and the first theme.
+    // frame and the first theme. tmux is not asked here: only links depend on its answer, and
+    // `App::capabilities` asks it when they are first needed.
     app.detect_terminal(terminal_caps::Detector::current());
     let mut probe = Probe::query();
     app.apply_theme();
@@ -674,7 +675,8 @@ struct App {
     /// Opening a chat clears the transcript's notices, so these are shown after that, ahead of
     /// the chat's history, where upstream shows them after its own picker.
     held_errors: Vec<String>,
-    /// What the terminal can show: inline images, OSC 8 links and 24-bit color.
+    /// What the terminal can show: inline images, OSC 8 links and 24-bit color. Inside tmux,
+    /// links here stay off until `App::capabilities` has asked tmux, so read them through it.
     capabilities: TerminalCapabilities,
     /// Resolves `capabilities` again when `[ui.terminal]` changes. `run` sets it; without it,
     /// as in tests, the capabilities stay as they are.

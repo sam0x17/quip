@@ -6,7 +6,7 @@ use crate::{
     TerminalMode,
     editor::{Editor, EditorView},
     settings::Snapshot,
-    terminal_caps::Detector,
+    terminal_caps::{Detector, TerminalCapabilities},
 };
 use quip_types::{QuietStartup, TerminalPreferences, UiPreferences};
 use ratatui::text::{Line, Span};
@@ -184,11 +184,22 @@ impl App {
         self.capabilities.true_color != true_color
     }
 
+    /// Resolves what the terminal can show without asking tmux, which only
+    /// links need.
     fn resolve_capabilities(&mut self) {
-        if let Some(detector) = &mut self.detector {
+        if let Some(detector) = &self.detector {
             self.capabilities = detector.resolve(&self.preferences.ui.terminal);
             self.theme.set_truecolor(self.capabilities.true_color);
         }
+    }
+
+    /// What the terminal can show, with links settled: inside tmux, the
+    /// first call that needs its answer asks whether it forwards them.
+    pub(super) fn capabilities(&mut self) -> TerminalCapabilities {
+        if let Some(detector) = &mut self.detector {
+            self.capabilities.hyperlinks = detector.hyperlinks(&self.preferences.ui.terminal);
+        }
+        self.capabilities
     }
 
     /// The status line takes a startup settings error once a chat opens.
@@ -345,6 +356,15 @@ mod tests {
     /// A chat drawn with the built-in `dark` theme, whose terminal is
     /// recognized from `environment`, with tmux never asked.
     fn chat_in(environment: &[(&'static str, &str)]) -> (tempfile::TempDir, App) {
+        chat_asking(environment, || panic!("tmux is asked only inside tmux"))
+    }
+
+    /// A chat drawn with the built-in `dark` theme, whose terminal is
+    /// recognized from `environment` and whose tmux answers with `ask_tmux`.
+    fn chat_asking(
+        environment: &[(&'static str, &str)],
+        ask_tmux: fn() -> Option<String>,
+    ) -> (tempfile::TempDir, App) {
         use crate::{
             terminal_caps::Environment,
             theme::{
@@ -364,9 +384,7 @@ mod tests {
         });
         let mut app = super::super::tests::attached();
         app.theme = ThemeController::new(registry, Some("dark".into()), None, None);
-        app.detect_terminal(Detector::new(Environment::of(environment), || {
-            panic!("tmux is asked only inside tmux")
-        }));
+        app.detect_terminal(Detector::new(Environment::of(environment), ask_tmux));
         app.apply_theme();
         (root, app)
     }
@@ -436,6 +454,45 @@ mod tests {
         app.apply_ui(UiPreferences::default());
         assert!(app.capabilities.true_color && app.capabilities.hyperlinks);
         assert_eq!(accent(), truecolor);
+    }
+
+    static TMUX_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn tmux_forwarding_links() -> Option<String> {
+        TMUX_ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some("256,RGB,hyperlinks\n".into())
+    }
+
+    #[test]
+    fn inside_tmux_the_theme_is_drawn_without_asking_it_and_links_ask_it_once() {
+        use quip_types::AutoBool;
+        use ratatui::style::Color;
+        use std::sync::atomic::Ordering;
+
+        let inside = [("TMUX", "/tmp/tmux"), ("COLORTERM", "truecolor")];
+        let (_root, mut app) = chat_asking(&inside, tmux_forwarding_links);
+        assert!(app.capabilities.true_color);
+        assert!(matches!(accent(), Some(Color::Rgb(..))), "{:?}", accent());
+        // A changed table, as `/reload` and `/settings` apply it, resolves
+        // again and draws the theme without asking tmux either.
+        app.apply_ui(UiPreferences {
+            terminal: TerminalPreferences {
+                true_color: AutoBool::Off,
+                ..TerminalPreferences::default()
+            },
+            ..UiPreferences::default()
+        });
+        assert!(!app.capabilities.true_color);
+        assert_eq!(TMUX_ASKED.load(Ordering::SeqCst), 0);
+
+        // Links ask tmux when they are first needed, and only then.
+        assert!(app.capabilities().hyperlinks);
+        assert!(app.capabilities().hyperlinks);
+        assert_eq!(TMUX_ASKED.load(Ordering::SeqCst), 1);
+        // Its answer holds when the table changes again.
+        app.apply_ui(UiPreferences::default());
+        assert!(app.capabilities.true_color && app.capabilities.hyperlinks);
+        assert_eq!(TMUX_ASKED.load(Ordering::SeqCst), 1);
     }
 
     #[test]

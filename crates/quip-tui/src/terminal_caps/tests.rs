@@ -241,24 +241,35 @@ fn counting_tmux() -> Option<String> {
 }
 
 #[test]
-fn tmux_is_asked_at_most_once_and_only_when_its_answer_counts() {
+fn tmux_is_asked_at_most_once_and_only_when_links_need_its_answer() {
     let links_on = TerminalPreferences {
         hyperlinks: AutoBool::On,
         ..TerminalPreferences::default()
     };
     let auto = TerminalPreferences::default();
-    let mut detector = Detector::new(Environment::of(&[("TMUX", "/tmp/tmux")]), counting_tmux);
-    // A setting for links leaves tmux alone.
+    let inside = Environment::of(&[("TMUX", "/tmp/tmux"), ("COLORTERM", "truecolor")]);
+    let mut detector = Detector::new(inside, counting_tmux);
+    // Resolving, as the theme does before the first frame, leaves tmux
+    // alone, with links off until it has answered.
+    assert_eq!(
+        detector.resolve(&auto),
+        TerminalCapabilities::new(None, true, false)
+    );
+    // A setting for links decides them without tmux.
     assert!(detector.resolve(&links_on).hyperlinks);
+    assert!(detector.hyperlinks(&links_on));
     assert_eq!(ASKED.load(Ordering::SeqCst), 0);
-    // Once the setting is `auto`, tmux is asked, and only once.
-    assert!(detector.resolve(&auto).hyperlinks);
-    assert!(detector.resolve(&auto).hyperlinks);
+    // Once links are needed with `auto`, tmux is asked, and only once.
+    assert!(detector.hyperlinks(&auto));
+    assert!(detector.hyperlinks(&auto));
     assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+    // Its answer then holds for every later resolve.
+    assert_eq!(detector.resolve(&auto), LINKS);
     let off = TerminalPreferences {
         hyperlinks: AutoBool::Off,
         ..TerminalPreferences::default()
     };
+    assert!(!detector.hyperlinks(&off));
     assert!(!detector.resolve(&off).hyperlinks);
     assert_eq!(ASKED.load(Ordering::SeqCst), 1);
 
@@ -267,6 +278,7 @@ fn tmux_is_asked_at_most_once_and_only_when_its_answer_counts() {
         panic!("tmux is asked only inside tmux")
     });
     assert_eq!(outside.resolve(&auto), KITTY);
+    assert!(outside.hyperlinks(&auto));
 }
 
 #[test]

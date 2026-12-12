@@ -509,6 +509,37 @@ fn the_debug_command_records_the_screen_and_adds_the_upstream_notice() {
     );
 }
 
+static TMUX_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn tmux_forwarding_links() -> Option<String> {
+    TMUX_ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Some("RGB,hyperlinks".into())
+}
+
+/// Inside tmux, links depend on tmux's answer, which `/debug` is the first
+/// to need, so it asks tmux once and records what it said.
+#[test]
+fn the_debug_command_asks_tmux_for_links_once() {
+    use crate::terminal_caps::{Detector, Environment};
+    use std::sync::atomic::Ordering;
+
+    let (mut app, state) = chat_with_state();
+    app.detect_terminal(Detector::new(
+        Environment::of(&[("TMUX", "/tmp/tmux")]),
+        tmux_forwarding_links,
+    ));
+    assert_eq!(TMUX_ASKED.load(Ordering::SeqCst), 0);
+    let (tx, _rx) = mpsc::channel(4);
+    for _ in 0..2 {
+        submit_debug(&mut app, &tx);
+        assert!(
+            read_log(&state)
+                .contains("  capabilities: images=none hyperlinks=true truecolor=false\n")
+        );
+    }
+    assert_eq!(TMUX_ASKED.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn debug_with_arguments_stays_with_a_template_named_debug() {
     let (mut app, state) = chat_with_state();

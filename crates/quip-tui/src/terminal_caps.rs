@@ -286,7 +286,9 @@ fn forwards_hyperlinks(features: Option<&str>) -> bool {
 }
 
 /// Resolves the capabilities again when the settings change, with the
-/// environment read once and tmux asked at most once.
+/// environment read once. Inside tmux only links depend on tmux's answer, so
+/// it is asked when links are first needed rather than before the first
+/// frame, and at most once.
 pub(crate) struct Detector {
     environment: Environment,
     /// tmux's answer, once it has been asked.
@@ -308,7 +310,18 @@ impl Detector {
         Self::new(Environment::current(), tmux_client_features)
     }
 
-    pub(crate) fn resolve(&mut self, preferences: &TerminalPreferences) -> TerminalCapabilities {
+    /// What the terminal can show with `preferences`, without asking tmux.
+    /// Until [`Self::hyperlinks`] has asked it, links inside tmux are off
+    /// unless an override turns them on.
+    pub(crate) fn resolve(&self, preferences: &TerminalPreferences) -> TerminalCapabilities {
+        resolve(&self.environment, preferences, || {
+            self.tmux_features.clone().flatten()
+        })
+    }
+
+    /// Whether the terminal shows links with `preferences`. Inside tmux the
+    /// first call that needs its answer asks it, for at most 250 ms.
+    pub(crate) fn hyperlinks(&mut self, preferences: &TerminalPreferences) -> bool {
         let Self {
             environment,
             tmux_features,
@@ -317,6 +330,7 @@ impl Detector {
         resolve(environment, preferences, || {
             tmux_features.get_or_insert_with(*ask_tmux).clone()
         })
+        .hyperlinks
     }
 }
 
