@@ -574,7 +574,7 @@ fn manual_torrent_layout_check() {
     let directory = std::env::var_os("QUIP_MIRROR_TORRENTS")
         .expect("set QUIP_MIRROR_TORRENTS to a directory of .torrent files");
     let mut pins = Vec::new();
-    for entry in &MODEL_CATALOG {
+    for entry in MODEL_CATALOG {
         for manifest in [
             mac_download_manifest(entry).unwrap(),
             linux_download_manifest(entry).unwrap(),

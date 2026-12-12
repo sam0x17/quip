@@ -95,11 +95,11 @@ pub(crate) struct ModelListing {
 #[derive(Args)]
 pub(crate) struct ModelDownload {
     /// Model variant to download. Defaults to qwen4-abliterated.
-    #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
+    #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
     model: Option<String>,
     /// Select the model by name instead of the positional argument.
     #[arg(long = "model", value_name = "MODEL", conflicts_with = "model",
-          value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
+          value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
     model_flag: Option<String>,
     /// Save and use an override directory for this model.
     #[arg(long, value_name = "DIRECTORY")]

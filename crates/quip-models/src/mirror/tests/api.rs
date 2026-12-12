@@ -355,11 +355,11 @@ async fn live_pirate_face_catalog_listings() {
         for (repository, manifest) in [
             (
                 entry.mac_artifact.repository,
-                mac_download_manifest(&entry).unwrap(),
+                mac_download_manifest(entry).unwrap(),
             ),
             (
                 entry.linux_candidate.model_artifact.repository,
-                linux_download_manifest(&entry).unwrap(),
+                linux_download_manifest(entry).unwrap(),
             ),
         ] {
             let answer = api.listing(repository, None).await.unwrap();

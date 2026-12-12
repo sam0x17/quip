@@ -1006,7 +1006,7 @@ fn serialize_paths<S: serde::Serializer>(
 
 fn existing_models(root: &Path) -> Result<Vec<ExistingModel>, InventoryError> {
     let mut models = Vec::new();
-    for entry in &MODEL_CATALOG {
+    for entry in MODEL_CATALOG {
         let Some(directory) = entry.mac_artifact.directory else {
             continue;
         };

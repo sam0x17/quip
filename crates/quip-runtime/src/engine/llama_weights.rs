@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn the_catalog_pins_match_their_golden_layouts() {
         for entry in quip_models::catalog::MODEL_CATALOG {
-            let files = linux_model_files(&entry);
+            let files = linux_model_files(entry);
             assert!(files.weights_bytes.gpu_resident > files.weights_bytes.mtp);
             let pinned = files.weights_bytes.layer_layout.unwrap();
             let layout = GgufLayout {

@@ -13,7 +13,7 @@ pub use linux_download::{
     linux_download_manifest, linux_ladder, linux_model_files, linux_setup_tier,
     linux_tier_manifest,
 };
-pub use mac_download::{mac_download_manifest, mac_ladder};
+pub use mac_download::{RemoteCodePin, mac_download_manifest, mac_ladder, mac_remote_code_pins};
 pub use quant::{
     InvalidQuantFormat, LayerLayout, QuantEngine, QuantFormat, QuantTier, TierFile, TierFileRole,
     find_tier, sort_ladder,
@@ -81,12 +81,42 @@ pub struct LinuxCandidate {
     pub source_tensor_equivalence_established: bool,
 }
 
+/// The license a curated model is published under, recorded from its
+/// pinned repository card, or from the card of the model it was converted
+/// from when its own names none, at review time. Quip does not interpret
+/// license terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogLicense {
+    /// The SPDX identifier, when the license has one.
+    pub spdx: Option<&'static str>,
+    pub name: &'static str,
+    /// The license text, at a pinned revision.
+    pub url: &'static str,
+}
+
+impl CatalogLicense {
+    /// How the license is shown: its SPDX identifier, or else its name.
+    pub fn label(&self) -> &'static str {
+        self.spdx.unwrap_or(self.name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogEntry {
     pub id: &'static str,
     pub name: &'static str,
     pub variant: ModelVariant,
     pub source_family: &'static str,
+    /// The model family whose request profile drives the model. Both Qwen4
+    /// entries are [`QWEN4_FAMILY`].
+    pub family: &'static str,
+    pub license: CatalogLicense,
+    /// The repository Python that oMLX may run for this entry, reviewed
+    /// with its Mac snapshot. Each path is pinned by SHA-256 in that
+    /// snapshot ([`mac_remote_code_pins`]), and staging lets oMLX run it only
+    /// while every file still hashes to its pin. No other repository code
+    /// ever runs.
+    pub mac_remote_code: &'static [&'static str],
     pub mac_artifact: PinnedArtifact,
     pub mac_profile: MacProfile,
     pub linux_candidate: LinuxCandidate,
@@ -122,6 +152,19 @@ pub const MAC_QWEN_PROFILE: MacProfile = MacProfile {
     mtp_enabled: false,
 };
 
+/// The family of both Qwen4 entries.
+pub const QWEN4_FAMILY: &str = "qwen4";
+
+/// The Python both Qwen4 MLX snapshots ship. Their tokenizer and chat
+/// rendering run it: `tokenizer_config.json`'s `auto_map` names
+/// `tokenization_qwen4.Qwen4Tokenizer`.
+pub const QWEN4_REMOTE_CODE: &[&str] = &[
+    "encoding_qwen4.py",
+    "tokenization_qwen4.py",
+    "processing_qwen4.py",
+    "qwen4_detector.py",
+];
+
 pub const LLAMA_CPP_CANDIDATE_REVISION: &str = "aa16847d7c49c1094d076dc8e1cdd2413b485a98";
 
 /// The GGUF architecture of both Qwen4 variants' weights.
@@ -139,56 +182,78 @@ const STANDARD_GGUF: PinnedArtifact = PinnedArtifact {
     directory: None,
 };
 
-pub const MODEL_CATALOG: [CatalogEntry; 2] = [
-    CatalogEntry {
-        id: "qwen4-abliterated",
-        name: "Qwen4 35B A3B Uncensored (8-bit)",
-        variant: ModelVariant::Abliterated,
-        source_family: "OpenUncensored/Qwen4-35B-A3B-Uncensored",
-        mac_artifact: PinnedArtifact {
-            repository: "zviratko/Qwen4-35B-A3B-Uncensored-oQ8e-mtp",
-            revision: "8bc9462d38ad77ac86149115145712cccc5f51d3",
-            directory: Some("Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
-        },
-        mac_profile: MAC_QWEN_PROFILE,
-        linux_candidate: LinuxCandidate {
-            backend: "llama.cpp",
-            backend_source_revision: LLAMA_CPP_CANDIDATE_REVISION,
-            model_artifact: ABLITERATED_GGUF,
-            gguf_architecture: QWEN4_GGUF_ARCHITECTURE,
-            candidate_quantizations: &["Q3_K_M", "Q4_K_M"],
-            selected_quantization: None,
-            runtime_qualified: false,
-            measured_context_tokens: None,
-            measured_max_output_tokens: None,
-            source_tensor_equivalence_established: false,
-        },
+const ABLITERATED: CatalogEntry = CatalogEntry {
+    id: "qwen4-abliterated",
+    name: "Qwen4 35B A3B Uncensored (8-bit)",
+    variant: ModelVariant::Abliterated,
+    source_family: "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+    family: QWEN4_FAMILY,
+    // The pinned MLX card names no license. It and the GGUF card name this
+    // base model, whose card at this revision names Apache-2.0, as the GGUF
+    // card does.
+    license: CatalogLicense {
+        spdx: Some("Apache-2.0"),
+        name: "Apache License 2.0",
+        url: "https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/blob/0b86787a3396095bc19ab2746ac58040ee53cc01/LICENSE",
     },
-    CatalogEntry {
-        id: "qwen4-standard",
-        name: "Qwen4 35B A3B Standard (8-bit)",
-        variant: ModelVariant::Standard,
-        source_family: "Qwen/Qwen4-35B-A3B",
-        mac_artifact: PinnedArtifact {
-            repository: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
-            revision: "a6ecad024f2202ba0f0969d5f98d2e4498494619",
-            directory: Some("Qwen4-35B-A3B-oQ8e-mtp"),
-        },
-        mac_profile: MAC_QWEN_PROFILE,
-        linux_candidate: LinuxCandidate {
-            backend: "llama.cpp",
-            backend_source_revision: LLAMA_CPP_CANDIDATE_REVISION,
-            model_artifact: STANDARD_GGUF,
-            gguf_architecture: QWEN4_GGUF_ARCHITECTURE,
-            candidate_quantizations: &["Q3_K_M", "Q4_K_M"],
-            selected_quantization: None,
-            runtime_qualified: false,
-            measured_context_tokens: None,
-            measured_max_output_tokens: None,
-            source_tensor_equivalence_established: false,
-        },
+    mac_remote_code: QWEN4_REMOTE_CODE,
+    mac_artifact: PinnedArtifact {
+        repository: "zviratko/Qwen4-35B-A3B-Uncensored-oQ8e-mtp",
+        revision: "8bc9462d38ad77ac86149115145712cccc5f51d3",
+        directory: Some("Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
     },
-];
+    mac_profile: MAC_QWEN_PROFILE,
+    linux_candidate: LinuxCandidate {
+        backend: "llama.cpp",
+        backend_source_revision: LLAMA_CPP_CANDIDATE_REVISION,
+        model_artifact: ABLITERATED_GGUF,
+        gguf_architecture: QWEN4_GGUF_ARCHITECTURE,
+        candidate_quantizations: &["Q3_K_M", "Q4_K_M"],
+        selected_quantization: None,
+        runtime_qualified: false,
+        measured_context_tokens: None,
+        measured_max_output_tokens: None,
+        source_tensor_equivalence_established: false,
+    },
+};
+
+const STANDARD: CatalogEntry = CatalogEntry {
+    id: "qwen4-standard",
+    name: "Qwen4 35B A3B Standard (8-bit)",
+    variant: ModelVariant::Standard,
+    source_family: "Qwen/Qwen4-35B-A3B",
+    family: QWEN4_FAMILY,
+    // The pinned MLX and GGUF cards name Apache-2.0, as this base model's
+    // card does at this revision.
+    license: CatalogLicense {
+        spdx: Some("Apache-2.0"),
+        name: "Apache License 2.0",
+        url: "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/LICENSE",
+    },
+    mac_remote_code: QWEN4_REMOTE_CODE,
+    mac_artifact: PinnedArtifact {
+        repository: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+        revision: "a6ecad024f2202ba0f0969d5f98d2e4498494619",
+        directory: Some("Qwen4-35B-A3B-oQ8e-mtp"),
+    },
+    mac_profile: MAC_QWEN_PROFILE,
+    linux_candidate: LinuxCandidate {
+        backend: "llama.cpp",
+        backend_source_revision: LLAMA_CPP_CANDIDATE_REVISION,
+        model_artifact: STANDARD_GGUF,
+        gguf_architecture: QWEN4_GGUF_ARCHITECTURE,
+        candidate_quantizations: &["Q3_K_M", "Q4_K_M"],
+        selected_quantization: None,
+        runtime_qualified: false,
+        measured_context_tokens: None,
+        measured_max_output_tokens: None,
+        source_tensor_equivalence_established: false,
+    },
+};
+
+/// Every curated model. A new entry needs a reviewed snapshot, pinned
+/// ladder tiers, a family, a license and its reviewed remote code.
+pub static MODEL_CATALOG: &[CatalogEntry] = &[ABLITERATED, STANDARD];
 
 pub fn catalog_entry(id: &str) -> Option<&'static CatalogEntry> {
     MODEL_CATALOG.iter().find(|entry| entry.id == id)
@@ -228,6 +293,63 @@ mod tests {
         }
     }
 
+    /// Each entry names its family, a license with the URL of its text and
+    /// the reviewed remote code its Mac snapshot pins; curated IDs leave
+    /// the `hf-` prefix to models added from Hugging Face.
+    #[test]
+    fn entries_name_their_family_license_and_pinned_remote_code() {
+        for entry in MODEL_CATALOG {
+            assert_eq!(entry.family, QWEN4_FAMILY, "{}", entry.id);
+            assert!(!entry.id.starts_with("hf-"), "{}", entry.id);
+            let license = entry.license;
+            assert_eq!(license.label(), "Apache-2.0", "{}", entry.id);
+            assert!(
+                license.url.starts_with("https://huggingface.co/")
+                    && license.url.ends_with("/LICENSE"),
+                "{}",
+                entry.id
+            );
+            assert!(!license.name.is_empty(), "{}", entry.id);
+
+            assert_eq!(
+                entry.mac_remote_code,
+                [
+                    "encoding_qwen4.py",
+                    "tokenization_qwen4.py",
+                    "processing_qwen4.py",
+                    "qwen4_detector.py"
+                ]
+            );
+            let pins = mac_remote_code_pins(entry).unwrap();
+            let manifest = mac_download_manifest(entry).unwrap();
+            assert_eq!(pins.len(), entry.mac_remote_code.len());
+            for (pin, path) in pins.iter().zip(entry.mac_remote_code) {
+                assert_eq!(pin.path, *path);
+                let artifact = manifest
+                    .artifacts()
+                    .iter()
+                    .find(|artifact| artifact.path() == pin.path)
+                    .unwrap();
+                assert_eq!(pin.size, artifact.size(), "{path}");
+                assert_eq!(pin.sha256, artifact.sha256(), "{path}");
+            }
+        }
+        // Both snapshots ship the same reviewed code.
+        assert_eq!(
+            mac_remote_code_pins(&MODEL_CATALOG[0]).unwrap(),
+            mac_remote_code_pins(&MODEL_CATALOG[1]).unwrap()
+        );
+        assert_eq!(
+            CatalogLicense {
+                spdx: None,
+                name: "Custom terms",
+                url: "https://example.com/LICENSE",
+            }
+            .label(),
+            "Custom terms"
+        );
+    }
+
     #[test]
     fn reasoning_wire_names_and_sampling_match_the_reference_configuration() {
         assert_eq!(ReasoningLevel::default(), ReasoningLevel::High);
@@ -263,7 +385,7 @@ mod tests {
     /// and refuses a pin set with repeated content, so no manifest may have one.
     #[test]
     fn every_manifest_pins_distinct_content() {
-        for entry in &MODEL_CATALOG {
+        for entry in MODEL_CATALOG {
             for manifest in [
                 mac_download_manifest(entry).unwrap(),
                 linux_download_manifest(entry).unwrap(),
@@ -295,7 +417,7 @@ mod tests {
     #[test]
     fn ladders_offer_only_pinned_tiers_and_list_every_candidate() {
         for entry in MODEL_CATALOG {
-            let ladder = linux_ladder(&entry);
+            let ladder = linux_ladder(entry);
             let mut sorted = ladder.to_vec();
             sort_ladder(&mut sorted);
             assert_eq!(sorted, ladder, "ladders are written best quality first");
@@ -308,14 +430,14 @@ mod tests {
                 .map(|tier| tier.id)
                 .collect();
             assert_eq!(downloadable, [LINUX_WEIGHTS_QUANTIZATION]);
-            assert_eq!(linux_setup_tier(&entry).id, LINUX_WEIGHTS_QUANTIZATION);
+            assert_eq!(linux_setup_tier(entry).id, LINUX_WEIGHTS_QUANTIZATION);
             let q4 = find_tier(ladder, "Q4_K_M").unwrap();
             assert_eq!(q4.format, QuantFormat::GgufType("Q4_K_M"));
-            assert!(q4.quality_rank > linux_setup_tier(&entry).quality_rank);
+            assert!(q4.quality_rank > linux_setup_tier(entry).quality_rank);
             assert!(q4.pins.is_none());
             assert!(q4.file(TierFileRole::Weights).unwrap().sha256.is_none());
             assert!(matches!(
-                linux_tier_manifest(&entry, q4),
+                linux_tier_manifest(entry, q4),
                 Err(crate::download::DownloadError::InvalidManifest(_))
             ));
             for tier in ladder {
@@ -323,7 +445,7 @@ mod tests {
                 assert!(tier.linux_files().is_some());
             }
 
-            let mac = mac_ladder(&entry);
+            let mac = mac_ladder(entry);
             assert_eq!(mac.len(), 1, "the 8-bit MLX snapshot is the only Mac tier");
             assert!(mac[0].downloadable());
             assert_eq!(mac[0].pins, Some(entry.mac_artifact));
