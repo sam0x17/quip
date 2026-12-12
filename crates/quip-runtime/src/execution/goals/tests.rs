@@ -1021,6 +1021,76 @@ fn a_transient_model_failure_backs_off_and_names_the_failure() {
     assert_eq!(resumed.model_retry, None);
 }
 
+/// A command the attempt left running in the background decides what the
+/// attempt did, so a transient model failure after it waits for the
+/// command's exit, as any other ending of the attempt would, and is not
+/// charged.
+#[test]
+fn a_transient_failure_waits_for_a_command_the_attempt_left_running() {
+    let mut fixture = Fixture::new();
+    let run = fixture.claim();
+    let lease = run.lease();
+    let tool = ToolInvocationId::new();
+    fixture.execute(Command::PrepareTool {
+        lease,
+        id: tool,
+        call_id: tool.to_string(),
+        name: "bash".into(),
+        arguments: serde_json::json!({"command": "cargo build"}),
+        effect: EffectKind::Unknown,
+    });
+    fixture.execute(Command::StartTool { lease, id: tool });
+    let job = JobId::new();
+    let now = crate::now_ms();
+    assert!(
+        fixture
+            .store
+            .record_job(
+                &quip_store::NewJob {
+                    id: job,
+                    session_id: fixture.session,
+                    run_id: run.id,
+                    tool_id: tool,
+                    command: "cargo build".into(),
+                    process: ProcessIdentity {
+                        pid: 4123,
+                        start_identity: "start".into(),
+                        boot_identity: "boot".into(),
+                        process_group: Some(4123),
+                    },
+                    started_at: now,
+                    timeout_at: now + 120_000,
+                },
+                quip_store::JobLimits::default(),
+                now,
+            )
+            .unwrap()
+    );
+    fixture.execute(Command::SettleTool {
+        lease,
+        id: tool,
+        outcome: ToolOutcome {
+            content: vec![ContentBlock::text("Running in the background.")],
+            is_error: false,
+            structured_content: serde_json::json!({"job_id": job}),
+        },
+    });
+    fixture.fail(lease, 2, Some(TransientCause::ServerError), "Bad Gateway");
+    fixture.settle(&run, true);
+
+    let view = fixture.view();
+    assert_eq!(view.record.checkpoint.status, GoalStatusKind::Waiting);
+    let reason = view.reason.unwrap();
+    assert!(
+        reason.contains(&format!("Job {{ job: {job:?} }}")),
+        "{reason}"
+    );
+    let item = &view.work_items[0];
+    assert_eq!(item.consecutive_unchanged, 0);
+    assert_eq!(item.last_failure, None);
+    assert_eq!(item.eligible_at, None);
+}
+
 /// A deliberate engine stop is never charged, before or after a transient
 /// failure, and leaves the failure the item keeps as it was.
 #[test]

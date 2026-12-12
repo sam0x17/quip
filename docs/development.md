@@ -6196,17 +6196,19 @@ nothing: the goal waits 1 second, then 5 seconds, and blocks after the third
 such attempt in a row, each attempt a fresh request with a fresh retry budget.
 The retries inside an attempt are not attempts, and an attempt that made
 progress, such as writing a file, before its request failed starts the count
-again. The attempt counts even while the settings keep a permission from the
-goal, because the backend stopped it, not the permission, so the third one
-blocks on the failure rather than on the permission. A blocked goal's reason
-then ends with `; last model failure: <diagnostic>`, followed by
-` (after 1 retry)` or ` (after N retries)` when the request was retried, and
-each work item carries the failure that ended its latest attempt without
-progress as `last_failure` in `quip goal SESSION_ID status`, which
-`/goal status` prints after the item's unchanged attempts. `/goal resume`
-retries the work. A lasting failure, such as a refused credential or an
-invalid request, still blocks the goal at once, and an engine you stop is
-never charged: the goal waits for the engine.
+again. An attempt that left a command running in the background, or that waits
+for a child agent or an answer, is not charged either: the goal waits for that
+first, as after any other attempt. The attempt counts even while the settings
+keep a permission from the goal, because the backend stopped it, not the
+permission, so the third one blocks on the failure rather than on the
+permission. A blocked goal's reason then ends with
+`; last model failure: <diagnostic>`, followed by ` (after 1 retry)` or
+` (after N retries)` when the request was retried, and each work item carries
+the failure that ended its latest attempt without progress as `last_failure`
+in `quip goal SESSION_ID status`, which `/goal status` prints after the item's
+unchanged attempts. `/goal resume` retries the work. A lasting failure, such
+as a refused credential or an invalid request, still blocks the goal at once,
+and an engine you stop is never charged: the goal waits for the engine.
 
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling

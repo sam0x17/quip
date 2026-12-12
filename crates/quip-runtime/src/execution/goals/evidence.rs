@@ -121,8 +121,13 @@ pub(super) fn settle(
         // A model request that kept failing transiently, after the retries
         // the policy allowed, is an attempt without progress rather than a
         // dependency the user must resolve, so the goal backs off and tries
-        // again, and blocks only after three such attempts.
+        // again, and blocks only after three such attempts. Work the attempt
+        // left pending still decides what it did first, as for any other
+        // ending.
         if let Some(error) = transient_failure(run) {
+            if let Some(reason) = pending(tx, run.session_id)? {
+                return Ok((progress, AttemptDirective::Wait(reason), None));
+            }
             return Ok((progress, AttemptDirective::TransientFailure { error }, None));
         }
         return Ok((
@@ -135,21 +140,8 @@ pub(super) fn settle(
             None,
         ));
     }
-    if let Some(wait) = tx.agent_wait(run.session_id)? {
-        let reason = match wait {
-            AgentWait::Child { agent_id, .. } => WaitReason::Child { session: agent_id },
-            AgentWait::Answer { correlation_id, .. } => WaitReason::AgentAnswer { correlation_id },
-        };
+    if let Some(reason) = pending(tx, run.session_id)? {
         return Ok((progress, AttemptDirective::Wait(reason), None));
-    }
-    // A command the attempt left running in the background decides what the
-    // attempt did, so the goal waits for its exit, which arrives as mail.
-    if let Some(job) = tx.running_job(run.session_id)? {
-        return Ok((
-            progress,
-            AttemptDirective::Wait(WaitReason::Job { job }),
-            None,
-        ));
     }
     if run.state == RunState::Interrupted && !engine_available {
         return Ok((
@@ -208,6 +200,19 @@ pub(super) fn settle(
     let directive =
         permissions.instead_of_charge(goal, attempt.lease, &progress, directive, &refused, now)?;
     Ok((progress, directive, proof))
+}
+
+/// What the attempt's chat still waits for, which decides what the attempt
+/// did before anything is charged: an agent wait it registered, then a
+/// command it left running in the background, whose exit arrives as mail.
+fn pending(tx: &GoalTransaction<'_>, session: SessionId) -> StoreResult<Option<WaitReason>> {
+    if let Some(wait) = tx.agent_wait(session)? {
+        return Ok(Some(match wait {
+            AgentWait::Child { agent_id, .. } => WaitReason::Child { session: agent_id },
+            AgentWait::Answer { correlation_id, .. } => WaitReason::AgentAnswer { correlation_id },
+        }));
+    }
+    Ok(tx.running_job(session)?.map(|job| WaitReason::Job { job }))
 }
 
 /// The model failure that blocked `run` after its retries, when the last
