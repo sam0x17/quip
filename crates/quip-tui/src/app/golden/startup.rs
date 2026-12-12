@@ -268,7 +268,7 @@ fn many_skills_keep_the_startup_header_on_screen() {
         assert_eq!(
             rows[listing + 1..listing + 3],
             [
-                " 2 skills have differing copies; first copies used · ctrl+o for details",
+                " 2 skills have differing copies; first copies used · ctrl+o or click for details",
                 ""
             ],
             "{rows:#?}"
@@ -290,7 +290,8 @@ fn many_skills_keep_the_startup_header_on_screen() {
 
 /// A daemon that still reports the identical copies, as one before this
 /// change does, adds nothing but a larger count: the header stays on screen
-/// at both sizes.
+/// at both sizes. At 80 columns the hint no longer fits after the count and
+/// starts the next row.
 #[test]
 fn every_collision_still_fits_below_the_header() {
     let _palette = TestPalette::Dark.install();
@@ -302,11 +303,17 @@ fn every_collision_still_fits_below_the_header() {
             "{width}x{height}"
         );
         let rows = screen(&mut app, width, height);
-        assert!(
-            rows.iter().any(|row| row
-                == " 14 skills have differing copies; first copies used · ctrl+o for details"),
-            "{rows:#?}"
-        );
+        let count = " 14 skills have differing copies; first copies used";
+        let row = rows
+            .iter()
+            .position(|row| row.starts_with(count))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        let expected: &[&str] = if width == 80 {
+            &[count, " ctrl+o or click for details"]
+        } else {
+            &[" 14 skills have differing copies; first copies used · ctrl+o or click for details"]
+        };
+        assert_eq!(rows[row..row + expected.len()], *expected, "{rows:#?}");
     }
 }
 
@@ -538,13 +545,13 @@ fn project_resources_waiting_for_trust_take_one_row_below_the_header() {
         let expected: &[&str] = if width == 80 {
             &[
                 " Project resources ignored until trusted: 2 MCP servers, 1 extension (/trust)",
-                " 1 project trust problem · ctrl+o for details",
+                " 1 project trust problem · ctrl+o or click for details",
             ]
         } else {
             &[
                 " Project resources ignored until trusted: 2 MCP servers, 1 extension (/trust) · \
                  1 project trust problem",
-                " ctrl+o for details",
+                " ctrl+o or click for details",
             ]
         };
         assert_eq!(rows[row..row + expected.len()], *expected, "{rows:#?}");

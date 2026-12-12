@@ -1280,14 +1280,31 @@ impl App {
     /// Show one more level of the transcript item at a fullscreen cell: a
     /// row opens into its boxes, and a settled tool box, thinking run, or
     /// skill, compaction or branch-summary card toggles as the upstream click does.
-    /// Returns whether one was there.
+    /// A row of the startup listing, collapsed or expanded, expands or
+    /// collapses it as Ctrl+O does. Returns whether one was there.
     fn click(&mut self, column: u16, row: u16) -> bool {
         let clickable = self.view.width - u16::from(self.view.scrollbar);
         if self.screen != Screen::Chat || !self.fullscreen || column >= clickable {
             return false;
         }
         let row = self.view.shown.start + usize::from(row);
-        if row >= self.view.shown.end || !self.view.transcript.contains(&row) {
+        if row >= self.view.shown.end {
+            return false;
+        }
+        if self.view.listing.contains(&row) {
+            // The rows as this frame drew them, so a blank row between the
+            // expanded sections, or after the collapsed rows, is not one.
+            let text = self.view.document.get(row).is_some_and(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| !span.content.trim().is_empty())
+            });
+            if text {
+                self.toggle_tool_output();
+            }
+            return text;
+        }
+        if !self.view.transcript.contains(&row) {
             return false;
         }
         self.transcript

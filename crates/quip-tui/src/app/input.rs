@@ -450,10 +450,10 @@ impl App {
     }
 
     /// Ctrl+O, which the upstream agent's questions in a chat and its extension
-    /// selector pass on too. It expands or collapses the startup header and
-    /// listing, and sets the tool output to match, so with
-    /// `expand_tool_output` on, the first press expands the header and
-    /// leaves the tool output expanded.
+    /// selector pass on too, and in fullscreen a click on a startup listing
+    /// row. It expands or collapses the startup header and listing, and sets
+    /// the tool output to match, so with `expand_tool_output` on, the first
+    /// press expands the header and leaves the tool output expanded.
     pub(super) fn toggle_tool_output(&mut self) {
         // A second Ctrl+O while the first waits for patches leaves the
         // transcript as it is.
