@@ -341,7 +341,7 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `[retry]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
@@ -370,8 +370,8 @@ the newest valid saved revision whose other settings are in effect.
 restart: only `next_daemon_start` paths, so a permission or other live change
 saved since the daemon started never makes it look out of date. If the saved
 file becomes invalid or is removed, the daemon keeps its last valid
-`system_prompt`, `[skills]`, `[security]` and `[retry]` and reports the error,
-which names keys but never values.
+`system_prompt`, `[skills]`, `[security]`, `[retry]`, `steering_mode` and
+`follow_up_mode` and reports the error, which names keys but never values.
 `[agents]`, the `lightpanda` switch, `[mcp]`, `[extensions]` and `[tools]` are
 read on their own. A removed file means their defaults: full access, the
 switch on, no MCP servers or extensions, and every tool. An invalid one follows
@@ -1456,7 +1456,9 @@ and project skill roots, remove `user = false` and `project = false` from
 `[skills]`; Quip writes them only while a source is off. Before rolling back to
 a build without [saved tool selections](#saved-tool-selections), remove
 `[tools]`, even an empty one; unsetting its last key with `quip settings set`
-removes the table unless a comment sits on its header. A settings document
+removes the table unless a comment sits on its header. Before rolling back to
+a build without queue delivery modes, remove `steering_mode` and
+`follow_up_mode`; Quip writes each only while it is `all`. A settings document
 may be up to 8 MiB. Builds before the preference tables refuse a document over
 256 KiB, and their daemon will not start, so shrink the file below that before
 rolling back to one.
@@ -7604,6 +7606,21 @@ chat keeps pending input across terminal closure and daemon restart.
 An ephemeral chat keeps it in memory for the lifetime of the chat.
 Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
+
+By default a turn takes one queued message at a time: one steering message
+after each response and tool group, and one follow-up where the turn would
+otherwise finish, and the model answers each before the next is taken. The
+top-level settings `steering_mode = "all"` and `follow_up_mode = "all"` take
+every queued message of that kind at once instead, oldest first, each as its
+own user message. When both kinds are queued, the steering goes first, and the
+follow-ups wait for a later point where the turn would finish. One delivery
+takes at most as much text as compaction keeps as the recent tail (`[context]
+keep_recent_tokens`, or its automatic value, at a token per byte plus one per
+eight bytes), and always at least one message, so compaction can still make
+room for the next request; the rest stay queued for the next point. A turn
+reads both settings at each of these points, so `quip settings set
+steering_mode all` applies at the next one, also in a running turn, with no
+restart. Neither is written while it is `one-at-a-time`, the default.
 
 Escape during a turn, or `/pause`, pauses it first, so it takes no more
 queued input. Once the daemon accepts the pause, the client takes the

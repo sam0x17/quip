@@ -1207,6 +1207,13 @@ impl Supervisor {
         }
     }
 
+    /// `steering_mode` and `follow_up_mode` as each input boundary reads
+    /// them. Without live settings a run delivers one input at a time.
+    fn queue_sampler(&self) -> Option<Arc<dyn Fn() -> QueueModes + Send + Sync>> {
+        let live = self.live_settings.clone()?;
+        Some(Arc::new(move || live.current().queue))
+    }
+
     /// `[security]` as each model request reads it.
     fn security_sampler(&self) -> Arc<dyn Fn() -> quip_types::SecurityPreferences + Send + Sync> {
         match &self.live_settings {
@@ -1565,7 +1572,7 @@ impl Supervisor {
             image_policy: self.image_policy(),
             retry_policy: Some(self.retry_sampler()),
             retry_clock: None,
-            queue_modes: None,
+            queue_modes: self.queue_sampler(),
             system_tokens: self.config.system_tokens.clone(),
             secrets: Some(secrets),
             security: Some(self.security_sampler()),

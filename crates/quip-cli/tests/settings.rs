@@ -83,6 +83,8 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("images", "next_use"),
         ("images.auto_resize", "unused"),
         ("retry", "next_use"),
+        ("steering_mode", "next_use"),
+        ("follow_up_mode", "next_use"),
     ] {
         assert!(
             classes.contains(&serde_json::json!({"path": path, "class": class})),

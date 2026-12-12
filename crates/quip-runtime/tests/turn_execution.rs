@@ -66,6 +66,8 @@ mod permissions_live;
 mod project_trust;
 #[path = "turn_execution/provider_checks.rs"]
 mod provider_checks;
+#[path = "turn_execution/queue_modes.rs"]
+mod queue_modes;
 #[path = "turn_execution/quip_paths.rs"]
 mod quip_paths;
 #[path = "turn_execution/refusals.rs"]

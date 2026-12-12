@@ -512,6 +512,15 @@ journal format or the library APIs.
   checkbox reports `Retry setting saved.`
 - A failed model request shows as a failed reply, with a red `Error:`
   line, and a scheduled retry counts down in the dock.
+- The top-level settings `steering_mode` and `follow_up_mode` take
+  `one-at-a-time`, the default and the behavior so far, or `all`, which
+  delivers every queued steering message, or every queued follow-up, to the
+  turn at once, each as its own user message. Steering still goes first,
+  and one delivery takes no more text than the recent tail compaction keeps,
+  leaving the rest queued for the next point. A turn reads both at each
+  point where it takes queued input, so a change applies there without a
+  restart. Neither is written at its default; a build from before them
+  refuses a file that sets one.
 - With automatic compaction off, a run that outgrows the model's context
   blocks instead of compacting, and `/compact` still works.
 - The terminal chat takes color themes in the reference agent's theme

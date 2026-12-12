@@ -96,6 +96,10 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("images", ApplyClass::NextUse),
     // A run reads it at each failed model request.
     ("retry", ApplyClass::NextUse),
+    // A run reads them at each point where it takes queued input, also
+    // within a turn.
+    ("steering_mode", ApplyClass::NextUse),
+    ("follow_up_mode", ApplyClass::NextUse),
     // Quip has no image resizer, so nothing reads it.
     ("images.auto_resize", ApplyClass::Unused),
 ];
@@ -159,6 +163,8 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         ui: _,
         images: _,
         retry: _,
+        steering_mode: _,
+        follow_up_mode: _,
         providers: _,
         security: _,
         lightpanda: _,
@@ -458,6 +464,8 @@ lightpanda_executable = "/bin/lightpanda"
 lightpanda_idle_timeout_seconds = 120
 pirate_face_fallback = false
 default_project_trust = "never"
+steering_mode = "all"
+follow_up_mode = "all"
 "#,
         ) + r#"
 [appearance]
@@ -568,6 +576,8 @@ untrusted_content = "prompt"
         ("ui", ApplyClass::Client),
         ("images", ApplyClass::NextUse),
         ("retry", ApplyClass::NextUse),
+        ("steering_mode", ApplyClass::NextUse),
+        ("follow_up_mode", ApplyClass::NextUse),
     ];
 
     /// Keys inside a field that have a row of their own, with the class
@@ -661,6 +671,8 @@ untrusted_content = "prompt"
         assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Client);
         assert_eq!(class_of(&path("images.block_images")), ApplyClass::NextUse);
         assert_eq!(class_of(&path("images.auto_resize")), ApplyClass::Unused);
+        assert_eq!(class_of(&path("steering_mode")), ApplyClass::NextUse);
+        assert_eq!(class_of(&path("follow_up_mode")), ApplyClass::NextUse);
         assert_eq!(
             class_of(&path("context.reserve_tokens")),
             ApplyClass::NextTurn

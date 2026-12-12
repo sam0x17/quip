@@ -15,15 +15,17 @@
 //! again before each model request, on its own task, as it samples the agent
 //! permissions before each tool call. `[goals]` is read once, by goal
 //! recovery when the daemon starts. A run reads `[retry]` at each failed
-//! model request, through [`LiveSettings::retry_policy`], on its own task.
+//! model request, through [`LiveSettings::retry_policy`], on its own task,
+//! and `steering_mode` and `follow_up_mode` at each point where it takes
+//! queued input, through [`HotSettings::queue`].
 
 use super::{
     RetrySettings, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
     SkillPreferences, apply::restart_pending,
 };
 use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, LiveSettingsStatus, SecurityPreferences,
-    ThinkingPreferences,
+    ContextPreferences, GoalPreferences, ImagePreferences, LiveSettingsStatus, QueueModes,
+    SecurityPreferences, ThinkingPreferences,
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -73,6 +75,11 @@ pub struct HotSettings {
     pub providers: super::ProvidersSettings,
     /// Read before each model request, so a change applies mid-turn.
     pub security: SecurityPreferences,
+    /// `steering_mode` and `follow_up_mode`, read wherever a run takes
+    /// queued input, so a change applies at the next such point, also
+    /// mid-turn. A change to them alone leaves `generation` as it was:
+    /// nothing a turn prepares or caches depends on them.
+    pub queue: QueueModes,
 }
 
 pub struct LiveSettings {
@@ -107,6 +114,7 @@ impl LiveSettings {
         let structural = captured.as_ref().map(|snapshot| snapshot.stamp.clone());
         let goals = effective.goals;
         let retry = effective.retry;
+        let queue = effective.queue_modes();
         let current = HotSettings {
             generation: 0,
             stamp: structural.clone(),
@@ -115,6 +123,7 @@ impl LiveSettings {
             context: effective.context,
             thinking: effective.thinking,
             images: effective.images,
+            queue,
             providers: effective.providers,
             security: effective.security,
         };
@@ -214,6 +223,7 @@ impl LiveState {
                 images: settings.images,
                 providers: settings.providers.clone(),
                 security: settings.security,
+                queue: settings.queue_modes(),
             });
             self.seen = Some(snapshot.stamp.clone());
         }
@@ -373,6 +383,44 @@ mod tests {
             }
         );
         assert_eq!(live.current().generation, 0);
+    }
+
+    #[test]
+    fn a_saved_queue_mode_applies_at_once_without_a_new_generation() {
+        let (_root, store) = store();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = started(&store);
+        assert_eq!(live.current().queue, QueueModes::default());
+
+        let mut settings = first.settings.clone();
+        settings.steering_mode = quip_types::QueueMode::All;
+        let second = store.update(&first.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.queue.steering, quip_types::QueueMode::All);
+        assert_eq!(hot.queue.follow_up, quip_types::QueueMode::OneAtATime);
+        assert_eq!(hot.generation, 0, "nothing a turn caches depends on it");
+        assert_eq!(hot.stamp, Some(second.stamp.clone()));
+        assert!(live.status().restart_pending.is_empty());
+
+        settings.follow_up_mode = quip_types::QueueMode::All;
+        let third = store.update(&second.stamp, settings).unwrap();
+        assert_eq!(
+            live.current().queue,
+            QueueModes {
+                steering: quip_types::QueueMode::All,
+                follow_up: quip_types::QueueMode::All,
+            }
+        );
+
+        // An invalid file keeps the last valid modes.
+        let path = third.origin.join("settings.toml");
+        let invalid = third
+            .toml
+            .replace("follow_up_mode = \"all\"", "follow_up_mode = 2");
+        assert_ne!(invalid, third.toml);
+        std::fs::write(&path, invalid).unwrap();
+        assert!(live.status().error.is_some());
+        assert_eq!(live.current().queue.follow_up, quip_types::QueueMode::All);
     }
 
     #[test]

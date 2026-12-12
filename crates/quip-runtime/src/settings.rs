@@ -27,8 +27,8 @@ pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, Agen
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, SecurityPreferences,
-    ThinkingPreferences, ToolSettings, UiPreferences, UntrustedContent,
+    ContextPreferences, GoalPreferences, ImagePreferences, QueueMode, QueueModes,
+    SecurityPreferences, ThinkingPreferences, ToolSettings, UiPreferences, UntrustedContent,
 };
 use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -141,6 +141,16 @@ pub struct Settings {
     /// transiently. A run reads it again at each failed request.
     #[serde(default, skip_serializing_if = "RetrySettings::is_default")]
     pub retry: RetrySettings,
+    /// How queued steering messages reach a running turn: `one-at-a-time`
+    /// (the default, never written) or `all`. A run reads it at each point
+    /// where it takes queued input: after each tool group and where the turn
+    /// would end.
+    #[serde(default, skip_serializing_if = "QueueMode::is_default")]
+    pub steering_mode: QueueMode,
+    /// How queued follow-ups reach a turn where it would end, as
+    /// `steering_mode` says for steering.
+    #[serde(default, skip_serializing_if = "QueueMode::is_default")]
+    pub follow_up_mode: QueueMode,
     /// `[providers]`: external providers whose models chats can use.
     #[serde(default, skip_serializing_if = "ProvidersSettings::is_default")]
     pub providers: ProvidersSettings,
@@ -196,6 +206,8 @@ impl Default for Settings {
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
             retry: RetrySettings::default(),
+            steering_mode: QueueMode::default(),
+            follow_up_mode: QueueMode::default(),
             providers: ProvidersSettings::default(),
             security: SecurityPreferences::default(),
             lightpanda: enabled_by_default(),
@@ -936,6 +948,14 @@ impl AppliedSettings {
 }
 
 impl Settings {
+    /// `steering_mode` and `follow_up_mode`.
+    pub fn queue_modes(&self) -> QueueModes {
+        QueueModes {
+            steering: self.steering_mode,
+            follow_up: self.follow_up_mode,
+        }
+    }
+
     pub fn from_toml(document: &str) -> SettingsResult<Self> {
         if document.len() > MAX_SETTINGS_BYTES {
             return Err(SettingsError::Invalid("document exceeds the byte limit"));

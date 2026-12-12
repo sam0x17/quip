@@ -8,8 +8,8 @@ use quip_runtime::{
     Settings, SettingsError, SettingsSnapshot, SettingsStore, settings::apply::changes,
 };
 use quip_types::{
-    CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction, QuietStartup, ThinkingLevel,
-    TreeFilterMode, TuiMode,
+    CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction, QueueMode, QueueModes,
+    QuietStartup, ThinkingLevel, TreeFilterMode, TuiMode,
 };
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
@@ -386,6 +386,91 @@ fn the_retry_table_writes_only_changed_keys_and_bounds_its_values() {
         error.to_string(),
         "invalid settings: retry.max_retries must be at most 10"
     );
+    assert_eq!(fs::read(settings_file(root.path())).unwrap(), before);
+}
+
+/// `steering_mode` and `follow_up_mode` join schema 1 as top-level keys:
+/// `one-at-a-time` is the default, never written and no change when written
+/// by hand; `all` is written among the top-level keys, set and unset by
+/// key with the user's comments kept; and any other value is refused with
+/// the file unchanged.
+#[test]
+fn the_queue_modes_are_top_level_keys_written_only_when_all() {
+    let plain = Settings::from_toml(COMMENTED).unwrap();
+    assert_eq!(plain.queue_modes(), QueueModes::default());
+    let explicit = Settings::from_toml(&COMMENTED.replace(
+        "revision = 0\n",
+        "revision = 0\nsteering_mode = \"one-at-a-time\"\nfollow_up_mode = \"one-at-a-time\"\n",
+    ))
+    .unwrap();
+    assert_eq!(explicit, plain);
+    assert!(changes(&plain, &explicit).unwrap().is_empty());
+    assert!(!explicit.to_toml().unwrap().contains("_mode"));
+
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), COMMENTED);
+    let steering = store
+        .set(&saved.stamp, "steering_mode", Some("all"))
+        .unwrap();
+    assert_eq!(steering.settings.steering_mode, QueueMode::All);
+    assert_eq!(steering.settings.follow_up_mode, QueueMode::OneAtATime);
+    let (top, _) = steering.toml.split_once("[execution]").unwrap();
+    assert!(
+        top.contains("steering_mode = \"all\"\n"),
+        "{}",
+        steering.toml
+    );
+    assert!(steering.toml.contains("# End of local settings."));
+    let change = changes(&saved.settings, &steering.settings).unwrap();
+    assert_eq!(
+        change
+            .iter()
+            .map(|change| (change.path.as_str(), change.class))
+            .collect::<Vec<_>>(),
+        [("steering_mode", ApplyClass::NextUse)]
+    );
+
+    let mut settings = steering.settings.clone();
+    settings.follow_up_mode = QueueMode::All;
+    let both = store.update(&steering.stamp, settings.clone()).unwrap();
+    assert_eq!(
+        both.settings.queue_modes(),
+        QueueModes {
+            steering: QueueMode::All,
+            follow_up: QueueMode::All,
+        }
+    );
+    assert!(
+        both.toml.contains("follow_up_mode = \"all\"\n"),
+        "{}",
+        both.toml
+    );
+    assert_eq!(Settings::from_toml(&both.toml).unwrap(), both.settings);
+
+    // Setting the default removes the key; so does unsetting it.
+    let reset = store
+        .set(&both.stamp, "steering_mode", Some("one-at-a-time"))
+        .unwrap();
+    assert!(!reset.toml.contains("steering_mode"), "{}", reset.toml);
+    let unset = store.set(&reset.stamp, "follow_up_mode", None).unwrap();
+    assert!(!unset.toml.contains("_mode"), "{}", unset.toml);
+    assert_eq!(unset.settings.queue_modes(), QueueModes::default());
+    assert!(unset.toml.contains("# End of local settings."));
+
+    let before = fs::read(settings_file(root.path())).unwrap();
+    for value in ["both", "one_at_a_time", "All"] {
+        assert!(
+            store
+                .set(&unset.stamp, "steering_mode", Some(value))
+                .is_err()
+        );
+    }
+    for document in [
+        COMMENTED.replace("revision = 0\n", "revision = 0\nfollow_up_mode = true\n"),
+        COMMENTED.replace("revision = 0\n", "revision = 0\nsteering_mode = \"each\"\n"),
+    ] {
+        assert!(store.update_document(&unset.stamp, &document).is_err());
+    }
     assert_eq!(fs::read(settings_file(root.path())).unwrap(), before);
 }
 
