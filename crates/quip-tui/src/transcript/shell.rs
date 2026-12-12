@@ -134,7 +134,7 @@ impl Card {
                 rows.blank(base);
                 rows.padded(&self.output, width, muted, base, true);
             } else {
-                let mut preview = Rows::new(rows.theme);
+                let mut preview = rows.nested();
                 preview.blank(base);
                 for line in self.output.split('\n').skip(hidden) {
                     preview.padded(line, width, muted, base, true);

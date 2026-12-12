@@ -15,6 +15,7 @@ mod editor;
 pub mod external_editor;
 mod goal;
 mod keymap;
+mod links;
 mod markdown;
 mod network;
 mod palette;

@@ -8,9 +8,10 @@ use super::{App, Screen};
 use crate::{
     agents,
     goal::{card_status, status_label},
+    links::{self, RowLinks},
     palette::{editor_border, logo, role},
     row_source::RowSource,
-    transcript::{Live, safe_text, wrap_preview},
+    transcript::{Links, Live, safe_text, wrap_preview},
 };
 use quip_types::{QueuedInputKind, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
@@ -177,6 +178,21 @@ impl App {
             self.composer_pointer.release();
         }
         render_rows(frame, area, 0, document);
+        // Links wrap their text's cells before overlays draw over some of them.
+        let linked = links::wrap_cells(
+            frame.buffer_mut(),
+            Rect::new(
+                area.x,
+                area.y,
+                area.width - u16::from(scrollbar),
+                document_height,
+            ),
+            self.view
+                .sources
+                .iter()
+                .skip(top)
+                .map(|source| source.links.as_deref()),
+        );
         // Upstream highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
         if let Some(search) = &self.search
@@ -224,6 +240,7 @@ impl App {
         }
         self.draw_selection(frame.buffer_mut(), top);
         self.draw_flashes(frame.buffer_mut(), area);
+        links::settle(frame.buffer_mut(), &linked);
     }
 
     /// Place the editor's text on screen, now that the dock starts at screen row `dock_y` with
@@ -655,6 +672,14 @@ impl App {
         lines.extend_from_slice(self.loaded_resources(width));
         let offset = lines.len();
         self.view.listing = listing..offset;
+        // Inside tmux, whether it forwards links is asked once the chat shows something that may
+        // link, not before the first frame.
+        let hyperlinks = if self.transcript.is_empty() && self.preview.is_none() {
+            self.capabilities.hyperlinks
+        } else {
+            self.capabilities().hyperlinks
+        };
+        self.transcript.set_links(&Links { hyperlinks });
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
         self.transcript.set_live(self.is_working() && !self.older);
@@ -881,6 +906,24 @@ impl App {
     pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
         let surface = self.surface(width, height);
         compose(self.dock_only(), surface)
+    }
+
+    /// The links on the first rows [`App::composed_lines`] or [`App::inline_document`] returned:
+    /// the document's, as the surface just drew them. The dock under it has none.
+    pub(super) fn composed_links(&self) -> Vec<RowLinks> {
+        if self.dock_only() {
+            return Vec::new();
+        }
+        let linked = self
+            .view
+            .sources
+            .iter()
+            .rposition(|source| source.links.is_some())
+            .map_or(0, |last| last + 1);
+        self.view.sources[..linked]
+            .iter()
+            .map(|source| source.links.clone())
+            .collect()
     }
 
     /// Whether the surface is its dock alone: the standalone picker, the
@@ -1626,7 +1669,7 @@ fn jump_button(
     if end == column {
         return None;
     }
-    if column > area.x && buffer[(column - 1, row)].symbol().width() > 1 {
+    if column > area.x && crate::links::cell_width(&buffer[(column - 1, row)]) > 1 {
         buffer[(column - 1, row)].set_symbol(" ");
     }
     for x in column..end {

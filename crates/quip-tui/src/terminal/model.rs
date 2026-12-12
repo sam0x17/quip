@@ -472,7 +472,7 @@ impl Replay {
 /// that nothing scrolls.
 fn printed(width: u16, lines: &[Line<'static>]) -> Vec<Row> {
     let mut output = Vec::new();
-    write_rows(&mut output, width, lines).expect("writing to memory");
+    write_rows(&mut output, width, lines, &[]).expect("writing to memory");
     let height = u16::try_from(lines.len() + 1).expect("test documents fit in u16 rows");
     let mut screen = Screen::new(width, height);
     screen.feed(&output);

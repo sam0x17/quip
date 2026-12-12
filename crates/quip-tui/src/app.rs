@@ -22,6 +22,8 @@ mod golden;
 mod input;
 mod interrupt;
 mod keys;
+#[cfg(test)]
+mod links_tests;
 pub(crate) mod listing;
 mod login;
 mod mcp;
@@ -332,8 +334,8 @@ pub(crate) async fn run(
                 app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
-                        frames.draw_inline(app, size, dirty, |lines| {
-                            terminal.draw_inline(size.width, size.height, lines)
+                        frames.draw_inline(app, size, dirty, |lines, links| {
+                            terminal.draw_inline_linked(size.width, size.height, lines, links)
                         })
                     } else {
                         Ok(frames.draw(&mut terminal.terminal, app, dirty)?)
@@ -417,11 +419,9 @@ pub(crate) async fn run(
     }
     app.finish_preference_writes(&actions).await;
     let size = terminal.terminal.size()?;
-    terminal.finish(
-        size.width,
-        size.height,
-        app.exit_document(size.width, size.height),
-    )
+    let lines = app.exit_document(size.width, size.height);
+    let links = app.composed_links();
+    terminal.finish(size.width, size.height, lines, links)
 }
 
 /// Sleep until `deadline`, or forever without one.

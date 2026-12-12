@@ -314,7 +314,7 @@ fn render_tool_body(
         return;
     }
     if keep_end {
-        let mut wrapped = Rows::new(rows.theme);
+        let mut wrapped = rows.nested();
         wrapped.padded(text, width, style, base, true);
         let hidden = wrapped.rows.len().saturating_sub(limit) + usize::from(wrapped.omitted);
         if hidden > 0 {

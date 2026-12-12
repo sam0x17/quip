@@ -6977,6 +6977,19 @@ headings, quotes and code in their Markdown do not. The Q logo keeps its own
 colors under every theme, and picks them from the background the terminal
 reports.
 
+Links in Markdown are drawn in `mdLink`, underlined: `[text](target)`,
+`<target>`, and the bare `http://`, `https://` and `ftp://` URLs, `www.`
+addresses and e-mail addresses that GitHub-flavored Markdown links, less the
+punctuation that ends a sentence and anything from the first CJK punctuation.
+Where the terminal shows links (see [Terminal preferences](#terminal-preferences)),
+each is an OSC 8 link to its target, in both layouts, in the rows left on the
+screen at exit and in the rows `/debug` records. A `www.` address links to
+`http://` and the address, and an e-mail address to `mailto:` and the address.
+Otherwise the target follows the text in parentheses, in `mdLinkUrl`, unless
+the text already shows it. A target is drawn that way too when it cannot be a
+link: one without a scheme, such as a relative path, one longer than 8192
+bytes, or one with whitespace or a control character.
+
 | Control | Behavior |
 | --- | --- |
 | Enter | Submit the draft or select a picker row |
@@ -8293,7 +8306,7 @@ there.
 | Key | Values | Effect |
 |---|---|---|
 | `true_color` | `"auto"` (default), `true`, `false` | 24-bit color. Off, the theme's colors are drawn from the 256-color palette |
-| `hyperlinks` | `"auto"` (default), `true`, `false` | OSC 8 hyperlinks. The terminal draws no links yet; `/debug` reports the value |
+| `hyperlinks` | `"auto"` (default), `true`, `false` | OSC 8 hyperlinks. On, links in the chat are drawn as links the terminal opens; off, a link's target follows its text in parentheses. `/debug` reports the value |
 | `images` | `"auto"` (default), `"kitty"`, `"iterm2"`, `false` | The inline image protocol. Images are not drawn inline yet; `/debug` reports the value |
 | `show_images` | `true` (default), `false` | Whether tool results show their images inline. Saved for inline images; nothing reads it yet, so its apply class is `unused` |
 | `image_width_cells` | 1 to 512, default 60 | The widest an inline image is drawn, in cells. Saved likewise, apply class `unused` |
@@ -8303,10 +8316,11 @@ order:
 
 - Inside tmux (`TMUX` set, or a `TERM` that starts with `tmux`): no images,
   and links only when `tmux display-message -p '#{client_termfeatures}'` lists
-  `hyperlinks`. tmux is asked when links are first needed, which today is
-  `/debug`, not before the first frame, since the theme needs only 24-bit
-  color. It is asked once, for at most 250 ms, and not at all when
-  `QUIP_HYPERLINKS` or `hyperlinks` decides.
+  `hyperlinks`. tmux is asked when links are first needed: once the chat
+  shows an entry or a streaming reply, or at `/debug`. It is not asked before
+  the first frame, since the theme needs only 24-bit color. It is asked once,
+  for at most 250 ms, and not at all when `QUIP_HYPERLINKS` or `hyperlinks`
+  decides.
 - Under screen (a `TERM` that starts with `screen`): neither images nor links,
   and 24-bit color only with a `TERM` that ends in `-direct`, because screen
   draws it only with its own `truecolor` option.

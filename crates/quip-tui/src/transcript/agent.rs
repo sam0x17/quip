@@ -1620,7 +1620,7 @@ pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &Age
         .collect();
     let shown = lines.len().min(limit);
     let style = crate::palette::role("text");
-    let mut wrapped = Rows::new(rows.theme);
+    let mut wrapped = rows.nested();
     let inner = width.saturating_sub(2).max(1);
     for line in &lines[..shown] {
         wrapped.padded(line, inner, style, Style::default(), true);

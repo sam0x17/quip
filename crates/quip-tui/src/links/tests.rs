@@ -1,0 +1,361 @@
+use super::*;
+use ratatui::{
+    backend::{Backend, CrosstermBackend},
+    style::Style,
+};
+
+/// The text and target of each bare link in `text`.
+fn found(text: &str) -> Vec<(&str, String)> {
+    autolinks(text)
+        .into_iter()
+        .map(|link| (&text[link.range], link.target))
+        .collect()
+}
+
+fn same(text: &str) -> Vec<(&str, String)> {
+    vec![(text, text.to_owned())]
+}
+
+#[test]
+fn targets_need_a_scheme_and_no_whitespace_or_controls() {
+    for valid in [
+        "https://example.com/a?b=c#d",
+        "http://example.com",
+        "mailto:someone@example.com",
+        "file:///tmp/a%20b",
+        "x-custom+1.2:anything",
+        "HTTPS://EXAMPLE.COM",
+    ] {
+        assert!(valid_target(valid), "{valid}");
+    }
+    for invalid in [
+        "",
+        "example.com",
+        "/tmp/file",
+        "./relative",
+        ":nothing",
+        "1http://example.com",
+        "-x:y",
+        "+x:y",
+        "ht tp://example.com",
+        "https://example.com/a b",
+        "https://example.com/\ta",
+        "https://example.com/\n",
+        "https://example.com/\x1b\\",
+        "https://example.com/\x07",
+        "https://example.com/\u{85}",
+        "https://example.com/\u{a0}",
+        "https://example.com/\u{2028}",
+        "https://example.com/\u{feff}",
+    ] {
+        assert!(!valid_target(invalid), "{invalid:?}");
+    }
+    // At most 8192 bytes, the reference agent's limit.
+    let longest = format!("https://example.com/{}", "a".repeat(MAX_TARGET - 20));
+    assert_eq!(longest.len(), MAX_TARGET);
+    assert!(valid_target(&longest));
+    assert!(!valid_target(&format!("{longest}a")));
+}
+
+#[test]
+fn a_link_is_its_text_between_osc_8_escapes() {
+    assert_eq!(
+        osc8_open("https://x.example"),
+        "\x1b]8;;https://x.example\x1b\\"
+    );
+    assert_eq!(OSC8_CLOSE, "\x1b]8;;\x1b\\");
+}
+
+#[test]
+fn bare_urls_link_less_their_trailing_punctuation() {
+    assert_eq!(
+        found("see https://example.com/a."),
+        same("https://example.com/a")
+    );
+    assert_eq!(
+        found("http://example.com, then"),
+        same("http://example.com")
+    );
+    assert_eq!(
+        found("ftp://files.example/x!?"),
+        same("ftp://files.example/x")
+    );
+    assert_eq!(
+        found("HTTPS://EXAMPLE.COM/A"),
+        same("HTTPS://EXAMPLE.COM/A")
+    );
+    // Punctuation inside the URL stays.
+    assert_eq!(
+        found("https://example.com/a.b,c:d?e=f;g"),
+        same("https://example.com/a.b,c:d?e=f;g")
+    );
+    // A URL ends at whitespace or `<`, and may start inside a word.
+    assert_eq!(
+        found("xhttps://example.com/a<b>"),
+        same("https://example.com/a")
+    );
+    // A scheme alone, or one followed by punctuation, is not a link.
+    assert_eq!(found("http:// and https://."), []);
+    assert_eq!(found("https://-x.example"), same("https://-x.example"));
+}
+
+#[test]
+fn parentheses_and_entities_end_urls_as_upstream() {
+    // A balanced pair stays; a closing parenthesis without its opener goes, however many
+    // trail.
+    assert_eq!(
+        found("(see https://example.com/a_(b)))."),
+        same("https://example.com/a_(b)")
+    );
+    assert_eq!(
+        found("(https://example.com/a)"),
+        same("https://example.com/a")
+    );
+    // An opening parenthesis without its closer ends the URL.
+    assert_eq!(
+        found("https://example.com/a(b"),
+        same("https://example.com/a")
+    );
+    // An entity that ends the text is not part of the URL; an `&` that starts no entity is.
+    assert_eq!(
+        found("https://example.com/?a=1&b=2"),
+        same("https://example.com/?a=1&b=2")
+    );
+    assert_eq!(
+        found("https://example.com/?a=1&amp;"),
+        same("https://example.com/?a=1")
+    );
+}
+
+#[test]
+fn www_addresses_link_to_http() {
+    assert_eq!(
+        found("visit www.example.com."),
+        [("www.example.com", "http://www.example.com".to_owned())]
+    );
+    // Unlike a scheme, `www.` links only in lowercase.
+    assert_eq!(found("WWW.example.com"), []);
+    assert_eq!(
+        found("x www.Example.com"),
+        [("www.Example.com", "http://www.Example.com".to_owned())]
+    );
+    assert_eq!(found("www."), []);
+    assert_eq!(
+        found("awww.example.com"),
+        [("www.example.com", "http://www.example.com".to_owned())]
+    );
+}
+
+#[test]
+fn cjk_punctuation_ends_a_url() {
+    assert_eq!(
+        found("看 https://example.com/路径，然后"),
+        same("https://example.com/路径")
+    );
+    assert_eq!(
+        found("（https://example.com）"),
+        same("https://example.com")
+    );
+    assert_eq!(found("https://example.com。"), same("https://example.com"));
+}
+
+#[test]
+fn email_addresses_link_to_mailto() {
+    assert_eq!(
+        found("write to a.b+c@example.co.uk."),
+        [(
+            "a.b+c@example.co.uk",
+            "mailto:a.b+c@example.co.uk".to_owned()
+        )]
+    );
+    assert_eq!(
+        found("(x@y.example)"),
+        [("x@y.example", "mailto:x@y.example".to_owned())]
+    );
+    // The last label ends at a letter or digit not followed by `-` or `_`.
+    assert_eq!(found("a@b.c-d"), [("a@b.c-d", "mailto:a@b.c-d".to_owned())]);
+    assert_eq!(found("a@b.c-"), []);
+    assert_eq!(found("a@b.c_"), []);
+    assert_eq!(found("a@b"), []);
+    assert_eq!(found("@b.example"), []);
+    // An address starts where the parser starts a token: after a character that cannot start
+    // one, or at a character such as `!` that ends a text token, or just after it.
+    assert_eq!(
+        found("foo!a@b.example"),
+        [("a@b.example", "mailto:a@b.example".to_owned())]
+    );
+    assert_eq!(
+        found("a.b!c@d.example"),
+        [("c@d.example", "mailto:c@d.example".to_owned())]
+    );
+    assert_eq!(
+        found("éa@b.example"),
+        [("a@b.example", "mailto:a@b.example".to_owned())]
+    );
+    assert_eq!(
+        found("x_a@b.example"),
+        [("x_a@b.example", "mailto:x_a@b.example".to_owned())]
+    );
+    assert_eq!(
+        found("foo-a@b.example"),
+        [("foo-a@b.example", "mailto:foo-a@b.example".to_owned())]
+    );
+    // Inside a word, an address may start where the parser stops for a URL.
+    assert_eq!(
+        found("x/httpa@b.example"),
+        [("httpa@b.example", "mailto:httpa@b.example".to_owned())]
+    );
+    // An address inside a URL is part of the URL.
+    assert_eq!(
+        found("https://example.com/a@b.example"),
+        same("https://example.com/a@b.example")
+    );
+    assert_eq!(
+        found("https://a.example and b@c.example"),
+        [
+            ("https://a.example", "https://a.example".to_owned()),
+            ("b@c.example", "mailto:b@c.example".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn row_links_merge_adjacent_pieces_with_one_target() {
+    let a: Arc<str> = Arc::from("https://a.example");
+    let b: Arc<str> = Arc::from("https://b.example");
+    let links = row_links([
+        (3, None),
+        (2, Some(&a)),
+        (1, Some(&a)),
+        (0, Some(&b)),
+        (2, Some(&b)),
+        (1, None),
+        (1, Some(&a)),
+    ])
+    .unwrap();
+    assert_eq!(
+        links.as_ref(),
+        [
+            LinkSpan {
+                start: 3,
+                end: 6,
+                target: a.clone(),
+            },
+            LinkSpan {
+                start: 6,
+                end: 8,
+                target: b.clone(),
+            },
+            LinkSpan {
+                start: 9,
+                end: 10,
+                target: a.clone(),
+            },
+        ]
+    );
+    assert_eq!(links[1].shifted(4).start, 10);
+    assert_eq!(row_links([(3, None), (0, Some(&a))]), None);
+}
+
+fn link(start: u16, end: u16, target: &str) -> LinkSpan {
+    LinkSpan {
+        start,
+        end,
+        target: Arc::from(target),
+    }
+}
+
+fn wrapped(symbol: &str) -> String {
+    format!("\x1b]8;;https://x.example\x1b\\{symbol}\x1b]8;;\x1b\\")
+}
+
+#[test]
+fn cells_of_a_link_are_wrapped_with_their_width_forced() {
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 2));
+    buffer.set_string(0, 0, "a界bcd", Style::default());
+    buffer.set_string(0, 1, "efgh", Style::default());
+    let links = [link(1, 5, "https://x.example")];
+    let positions = wrap_cells(
+        &mut buffer,
+        Rect::new(0, 0, 8, 2),
+        [Some(links.as_slice()), None],
+    );
+    assert_eq!(
+        positions,
+        [
+            Position::new(1, 0),
+            Position::new(3, 0),
+            Position::new(4, 0)
+        ]
+    );
+    assert_eq!(buffer[(0, 0)].symbol(), "a");
+    assert_eq!(buffer[(1, 0)].symbol(), wrapped("界"));
+    assert_eq!(
+        buffer[(1, 0)].diff_option,
+        CellDiffOption::ForcedWidth(NonZeroU16::new(2).unwrap())
+    );
+    assert_eq!(cell_width(&buffer[(1, 0)]), 2);
+    assert_eq!(buffer[(3, 0)].symbol(), wrapped("b"));
+    assert_eq!(cell_width(&buffer[(3, 0)]), 1);
+    assert_eq!(buffer[(4, 0)].symbol(), wrapped("c"));
+    assert_eq!(buffer[(5, 0)].symbol(), "d");
+    assert_eq!(cell_width(&buffer[(5, 0)]), 1);
+    assert!((0..8).all(|x| !buffer[(x, 1)].symbol().contains('\x1b')));
+
+    // An overlay that replaces a cell's text takes the link with it.
+    buffer[(3, 0)].set_symbol("x");
+    settle(&mut buffer, &positions);
+    assert_eq!(buffer[(3, 0)].diff_option, CellDiffOption::None);
+    assert_eq!(
+        buffer[(1, 0)].diff_option,
+        CellDiffOption::ForcedWidth(NonZeroU16::new(2).unwrap())
+    );
+}
+
+#[test]
+fn links_stop_at_the_area_edge_and_skip_covered_cells() {
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
+    buffer.set_string(0, 0, "ab界cd", Style::default());
+    // The link starts on the cell the wide character covers, and runs past the area.
+    let links = [link(3, 9, "https://x.example")];
+    let positions = wrap_cells(&mut buffer, Rect::new(0, 0, 5, 1), [Some(links.as_slice())]);
+    assert_eq!(positions, [Position::new(4, 0)]);
+    assert_eq!(buffer[(2, 0)].symbol(), "界");
+    assert_eq!(buffer[(3, 0)].symbol(), " ");
+    assert_eq!(buffer[(4, 0)].symbol(), wrapped("c"));
+    assert_eq!(buffer[(5, 0)].symbol(), "d");
+}
+
+#[test]
+fn the_terminal_gets_each_link_cell_where_it_stands() {
+    let previous = Buffer::empty(Rect::new(0, 0, 6, 1));
+    let mut next = previous.clone();
+    next.set_string(0, 0, "a界bc", Style::default());
+    let links = [link(1, 4, "https://x.example")];
+    wrap_cells(&mut next, Rect::new(0, 0, 6, 1), [Some(links.as_slice())]);
+    let mut bytes = Vec::new();
+    CrosstermBackend::new(&mut bytes)
+        .draw(previous.diff(&next).into_iter())
+        .unwrap();
+    let output = String::from_utf8(bytes).unwrap();
+    // The wide character's link is written once, and the cursor is moved past the cell it
+    // covers before the next link cell, since the escapes leave the backend unsure where the
+    // cursor is.
+    let first = output.find(&wrapped("界")).expect(&output);
+    let second = output.find(&wrapped("b")).expect(&output);
+    assert!(first < second);
+    assert!(output[first..second].ends_with("\x1b[1;4H"), "{output:?}");
+    assert_eq!(output.matches("\x1b]8;;https").count(), 2);
+}
+
+#[test]
+fn long_runs_are_scanned_once() {
+    // A run that an address could start anywhere in, with no domain after its `@`: every start
+    // in it reaches the same `@`, which is measured once, so this takes no noticeable time.
+    let text = format!("{}@", "a/".repeat(200_000));
+    let started = std::time::Instant::now();
+    assert_eq!(found(&text), []);
+    let text = format!("{}@b.example", "a".repeat(200_000));
+    assert_eq!(found(&text).len(), 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

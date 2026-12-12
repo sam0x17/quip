@@ -1385,7 +1385,7 @@ impl App {
             }
             let x = area.right() - width;
             // A wide character cut by the flash's left edge leaves a blank cell.
-            if x > area.x && buffer[(x - 1, y)].symbol().width() > 1 {
+            if x > area.x && crate::links::cell_width(&buffer[(x - 1, y)]) > 1 {
                 buffer[(x - 1, y)].set_symbol(" ");
             }
             for column in x..area.right() {

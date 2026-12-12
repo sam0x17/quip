@@ -195,6 +195,7 @@ fn the_log_holds_the_upstream_three_parts_then_the_client_state() {
         at: at(),
         size: (100, 32),
         lines: &lines,
+        links: &[],
         messages: &messages,
         ephemeral: false,
         lists_ephemeral: false,
@@ -218,8 +219,8 @@ fn the_log_holds_the_upstream_three_parts_then_the_client_state() {
          term: TERM=xterm-kitty TERM_PROGRAM=  capabilities: images=kitty hyperlinks=true truecolor=true\n\
          session: {session}  branch: {branch}  run: {run} running  scroll: 7  ephemeral: false\n",
         lines[0].width(),
-        serde_json::to_string(&line_to_ansi(&lines[0], 100).0).unwrap(),
-        serde_json::to_string(&line_to_ansi(&lines[1], 100).0).unwrap(),
+        serde_json::to_string(&line_to_ansi(&lines[0], 100, None).0).unwrap(),
+        serde_json::to_string(&line_to_ansi(&lines[1], 100, None).0).unwrap(),
         serde_json::to_string(&messages[0]).unwrap(),
         serde_json::to_string(&messages[1]).unwrap(),
         env!("CARGO_PKG_VERSION"),
@@ -232,6 +233,36 @@ fn the_log_holds_the_upstream_three_parts_then_the_client_state() {
 }
 
 #[test]
+fn rows_are_logged_with_their_links_as_drawn() {
+    let (session, branch, run) = (SessionId::new(), BranchId::new(), RunId::new());
+    let lines = [Line::raw("see docs"), Line::raw("plain")];
+    let links = [Some(std::sync::Arc::from([crate::links::LinkSpan {
+        start: 4,
+        end: 8,
+        target: std::sync::Arc::from("https://e.example"),
+    }]))];
+    let report = Report {
+        at: at(),
+        size: (100, 32),
+        lines: &lines,
+        links: &links,
+        messages: &[],
+        ephemeral: false,
+        lists_ephemeral: false,
+        client: client(session, branch, run),
+    };
+    let log = written(&report, MAX_LOG_BYTES);
+    assert!(
+        log.contains(r#"[0] (w=8) "\u001b[0msee \u001b]8;;https://e.example\u001b\\docs\u001b]8;;\u001b\\\u001b[0m""#),
+        "{log}"
+    );
+    assert!(
+        log.contains(r#"[1] (w=5) "\u001b[0mplain\u001b[0m""#),
+        "{log}"
+    );
+}
+
+#[test]
 fn rows_are_cut_at_the_terminal_width_as_they_are_drawn() {
     let (session, branch, run) = (SessionId::new(), BranchId::new(), RunId::new());
     let lines = [Line::raw("abcdefghijklmnop"), Line::raw("界界界界界界")];
@@ -239,6 +270,7 @@ fn rows_are_cut_at_the_terminal_width_as_they_are_drawn() {
         at: at(),
         size: (11, 5),
         lines: &lines,
+        links: &[],
         messages: &[],
         ephemeral: false,
         lists_ephemeral: false,
@@ -265,6 +297,7 @@ fn a_detached_client_names_no_session_and_escapes_its_terminal_variables() {
         at: at(),
         size: (80, 24),
         lines: &[],
+        links: &[],
         messages: &[],
         ephemeral: false,
         lists_ephemeral: false,
@@ -312,6 +345,7 @@ fn a_message_line_over_a_mebibyte_keeps_only_its_id_and_size() {
         at: at(),
         size: (80, 24),
         lines: &[],
+        links: &[],
         messages: &messages,
         ephemeral: false,
         lists_ephemeral: false,
@@ -343,6 +377,7 @@ fn messages_stop_with_a_truncation_line_at_the_size_limit() {
         at: at(),
         size: (80, 24),
         lines: &[],
+        links: &[],
         messages: &messages,
         ephemeral: false,
         lists_ephemeral: false,
@@ -375,6 +410,7 @@ fn an_ephemeral_chat_keeps_only_row_widths() {
         at: at(),
         size: (80, 24),
         lines: &lines,
+        links: &[],
         messages: &messages,
         ephemeral: true,
         lists_ephemeral: false,
@@ -403,6 +439,7 @@ fn saving_replaces_the_log_with_a_private_file_in_a_private_directory() {
         at: at(),
         size: (80, 24),
         lines: &[],
+        links: &[],
         messages: &[],
         ephemeral: false,
         lists_ephemeral: false,
@@ -447,7 +484,7 @@ fn the_debug_command_records_the_screen_and_adds_the_upstream_notice() {
     )));
     // The rows are those of the screen before the notice, with the editor already cleared.
     for (index, line) in expected.iter().enumerate() {
-        let (text, width) = line_to_ansi(line, 60);
+        let (text, width) = line_to_ansi(line, 60, None);
         let row = format!(
             "[{index}] (w={width}) {}\n",
             serde_json::to_string(&text).unwrap()

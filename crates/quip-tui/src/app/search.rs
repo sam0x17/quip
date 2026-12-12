@@ -372,7 +372,7 @@ impl Search {
                 break;
             }
             // A wide grapheme straddling the left edge would otherwise hide the border.
-            if rect.x > area.x && buffer[(rect.x - 1, y)].symbol().width() > 1 {
+            if rect.x > area.x && crate::links::cell_width(&buffer[(rect.x - 1, y)]) > 1 {
                 buffer[(rect.x - 1, y)].set_symbol(" ");
             }
             for x in rect.x..rect.right() {

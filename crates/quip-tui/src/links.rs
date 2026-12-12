@@ -1,0 +1,463 @@
+//! OSC 8 hyperlinks: the targets a link may carry, the escapes around its text, the bare links
+//! GFM finds in Markdown text, and drawing links.
+//!
+//! A link is drawn as `ESC ] 8 ; ; target ESC \`, its text, then `ESC ] 8 ; ; ESC \`. Fullscreen
+//! frames wrap each cell of a link's text that way, with the cell's width forced so ratatui's
+//! diff and cursor stay where the text is. Regular mode wraps the text of each row as it writes
+//! it. Nothing is wrapped while the terminal does not show links.
+
+use ratatui::{
+    buffer::{Buffer, Cell, CellDiffOption},
+    layout::{Position, Rect},
+};
+use std::{num::NonZeroU16, ops::Range, sync::Arc};
+use unicode_width::UnicodeWidthStr;
+
+/// The longest target a link carries, the reference agent's `MAX_HYPERLINK_URL_LENGTH`. A longer
+/// one would be repeated on every wrapped row and every cell.
+pub(crate) const MAX_TARGET: usize = 8192;
+
+/// What starts a link's escape, before its target.
+const OPEN: &str = "\x1b]8;;";
+
+/// The escape that ends a link.
+pub(crate) const OSC8_CLOSE: &str = "\x1b]8;;\x1b\\";
+
+/// A link drawn on a row: the display columns of its text and its target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkSpan {
+    pub(crate) start: u16,
+    pub(crate) end: u16,
+    pub(crate) target: Arc<str>,
+}
+
+impl LinkSpan {
+    /// The same link drawn `by` columns further right.
+    pub(crate) fn shifted(&self, by: u16) -> Self {
+        Self {
+            start: self.start.saturating_add(by),
+            end: self.end.saturating_add(by),
+            target: self.target.clone(),
+        }
+    }
+}
+
+/// The links drawn on one row, in column order, or `None` for a row without any.
+pub(crate) type RowLinks = Option<Arc<[LinkSpan]>>;
+
+/// The links on a row whose text is laid out as `pieces`: each piece's display width and the
+/// target its text links to. Adjacent pieces with the same target make one link.
+pub(crate) fn row_links<'a>(
+    pieces: impl IntoIterator<Item = (usize, Option<&'a Arc<str>>)>,
+) -> RowLinks {
+    let mut links: Vec<LinkSpan> = Vec::new();
+    let mut column = 0usize;
+    for (width, target) in pieces {
+        let start = column;
+        column += width;
+        let Some(target) = target else {
+            continue;
+        };
+        if width == 0 {
+            continue;
+        }
+        let (start, end) = (clamp(start), clamp(column));
+        match links.last_mut() {
+            Some(last) if last.end == start && last.target == *target => last.end = end,
+            _ => links.push(LinkSpan {
+                start,
+                end,
+                target: target.clone(),
+            }),
+        }
+    }
+    (!links.is_empty()).then(|| links.into())
+}
+
+fn clamp(column: usize) -> u16 {
+    u16::try_from(column).unwrap_or(u16::MAX)
+}
+
+/// Whether `url` may be a link's target: a scheme of an ASCII letter then letters, digits,
+/// `+`, `.` or `-`, then `:`, at most [`MAX_TARGET`] bytes, and no control character or
+/// whitespace, which could end the escape early or hide what the link opens. A target
+/// therefore never starts with `-`, so a program that opens it never reads it as an option.
+pub(crate) fn valid_target(url: &str) -> bool {
+    if url.len() > MAX_TARGET {
+        return false;
+    }
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    let mut letters = scheme.chars();
+    let starts = letters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic());
+    starts
+        && letters.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '.' | '-'))
+        && !url
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\u{feff}')
+}
+
+/// The escape that starts a link to `url`, which must be a [`valid_target`].
+pub(crate) fn osc8_open(url: &str) -> String {
+    format!("{OPEN}{url}\x1b\\")
+}
+
+/// A bare link GFM finds in text: the bytes it covers and its target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Autolink {
+    pub(crate) range: Range<usize>,
+    pub(crate) target: String,
+}
+
+/// The bare links in `text`, as the reference agent's Markdown parser finds them with GFM on:
+/// `http://`, `https://` and `ftp://` URLs, in any case, and `www.` addresses, which link to
+/// `http://` and the address, up to whitespace or `<`, less trailing punctuation that is not part
+/// of a balanced parenthesis or of an entity and less anything from the first CJK punctuation;
+/// and e-mail addresses, which link to `mailto:` and the address.
+///
+/// The parser looks for a link only where one of its text tokens ends, so the text is split as
+/// it splits it: a token takes its first character, then runs to the next `\`, `<`, `!`, `[`,
+/// `` ` ``, `*`, `~`, `_`, `http`, `ftp://` or `www.`, or past the next character that cannot
+/// start an address when one follows it, or stops at once when an address follows its first
+/// character.
+pub(crate) fn autolinks(text: &str) -> Vec<Autolink> {
+    let mut found = Vec::new();
+    let mut scan = Scan::new(text);
+    let mut start = 0;
+    while start < text.len() {
+        if let Some(link) = url_at(text, start).or_else(|| scan.email_at(start)) {
+            start = link.range.end;
+            found.push(link);
+        } else {
+            start = scan.text_end(start);
+        }
+    }
+    found
+}
+
+/// The URL that starts at byte `start` of `text`, if one does.
+fn url_at(text: &str, start: usize) -> Option<Autolink> {
+    let rest = url_shape(&text[start..])?;
+    let end = rest
+        .find(|ch: char| ch.is_whitespace() || ch == '\u{feff}' || ch == '<')
+        .unwrap_or(rest.len());
+    let mut url = backpedal(url_shape(&rest[..end])?);
+    if let Some(cut) = url.find(cjk_punctuation) {
+        url = backpedal(url_shape(&url[..cut])?);
+    }
+    let target = if url.starts_with("www.") {
+        format!("http://{url}")
+    } else {
+        url.to_owned()
+    };
+    Some(Autolink {
+        range: start..start + url.len(),
+        target,
+    })
+}
+
+/// `candidate` when it has a URL's shape: `http://`, `https://` or `ftp://` in any case, or
+/// `www.`, then a letter, digit or `-`.
+fn url_shape(candidate: &str) -> Option<&str> {
+    let prefix = ["https://", "http://", "ftp://"]
+        .into_iter()
+        .find(|scheme| starts_with_ignore_case(candidate, scheme))
+        .map(str::len)
+        .or_else(|| candidate.starts_with("www.").then_some(4))?;
+    let first = candidate[prefix..].chars().next()?;
+    (first.is_ascii_alphanumeric() || first == '-').then_some(candidate)
+}
+
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// marked's `_backpedal`, applied until it changes nothing: the longest start of `url` made of
+/// runs without `?!.,:;*_'"~()&`, balanced parentheses, an `&` that does not start an entity
+/// ending the URL, and runs of `?!.,:;*_'"~)` that do not end it.
+fn backpedal(url: &str) -> &str {
+    let mut current = url;
+    loop {
+        let next = backpedal_once(current);
+        if next.len() == current.len() {
+            return current;
+        }
+        current = next;
+    }
+}
+
+fn backpedal_once(url: &str) -> &str {
+    const TRAILING: &[char] = &['?', '!', '.', ',', ':', ';', '*', '_', '\'', '"', '~', ')'];
+    let special = |ch: char| TRAILING.contains(&ch) || matches!(ch, '(' | '&');
+    let mut position = 0;
+    while let Some(ch) = url[position..].chars().next() {
+        let rest = &url[position..];
+        if !special(ch) {
+            position += rest.find(special).unwrap_or(rest.len());
+        } else if ch == '(' {
+            match rest[1..].find(')') {
+                Some(close) => position += close + 2,
+                None => break,
+            }
+        } else if ch == '&' {
+            let after = &rest[1..];
+            let entity = after.strip_suffix(';').is_some_and(|name| {
+                !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric())
+            });
+            if entity {
+                break;
+            }
+            position += 1;
+        } else {
+            let run = rest
+                .find(|ch: char| !TRAILING.contains(&ch))
+                .unwrap_or(rest.len());
+            if run < rest.len() {
+                position += run;
+            } else {
+                // A run that ends the URL is dropped, but for its first character when there are
+                // more: the reference agent's lookahead takes all of it but the last.
+                position += run - 1;
+                break;
+            }
+        }
+    }
+    &url[..position]
+}
+
+/// Punctuation of the CJK scripts, where a bare URL stops: the reference agent's
+/// `cjkPunctuationRegex`, punctuation whose scripts include Han, Hiragana, Katakana, Hangul or
+/// Bopomofo, and the fullwidth and typographic marks it lists.
+fn cjk_punctuation(ch: char) -> bool {
+    matches!(ch,
+        '，' | '．' | '：' | '；' | '！' | '？' | '（' | '）' | '［' | '］' | '｛' | '｝'
+        | '“' | '”' | '‘' | '’' | '…' | '—'
+        | '\u{3001}'..='\u{3003}' | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301f}'
+        | '\u{00b7}' | '\u{3030}' | '\u{303d}' | '\u{30a0}' | '\u{30fb}' | '\u{fe45}'
+        | '\u{fe46}' | '\u{ff61}'..='\u{ff65}' | '\u{16fe2}')
+}
+
+/// A character of the run before an `@` that marked takes for the start of an e-mail address.
+fn email_run(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b".!#$%&'*+/=?_`{|}~-".contains(&byte)
+}
+
+/// A character of an e-mail address before its `@`.
+fn local_part(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
+}
+
+/// A character of a label of an e-mail address's domain.
+fn label(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+/// Text being split as the reference agent's parser splits it, with the runs it has measured,
+/// which every later start inside a run shares, so a long run is measured once.
+struct Scan<'a> {
+    text: &'a str,
+    /// The last run of [`email_run`] characters measured.
+    wide: Range<usize>,
+    /// The last run of [`local_part`] characters measured.
+    local: Range<usize>,
+    /// The `@` after `local`, when no domain follows it.
+    no_domain: Option<usize>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            wide: 0..0,
+            local: 0..0,
+            no_domain: None,
+        }
+    }
+
+    /// The end of the run of `accept` characters from `from`, which `cache` holds when `from`
+    /// is inside the last run measured.
+    fn run(&self, cache: &mut Range<usize>, from: usize, accept: fn(u8) -> bool) -> usize {
+        if !cache.contains(&from) {
+            let bytes = &self.text.as_bytes()[from..];
+            let length = bytes.iter().position(|&byte| !accept(byte));
+            *cache = from..from + length.unwrap_or(bytes.len());
+        }
+        cache.end
+    }
+
+    /// Whether an e-mail address's start, a run then `@`, begins at byte `from`.
+    fn address_ahead(&mut self, from: usize) -> bool {
+        let mut wide = self.wide.clone();
+        let end = self.run(&mut wide, from, email_run);
+        self.wide = wide;
+        end > from && self.text.as_bytes().get(end) == Some(&b'@')
+    }
+
+    /// Where the text token that starts at byte `start` ends.
+    fn text_end(&mut self, start: usize) -> usize {
+        let text = self.text;
+        let rest = &text[start..];
+        let Some(first) = rest.chars().next() else {
+            return start;
+        };
+        let mut end = start
+            + if matches!(first, '`' | '~') {
+                rest.find(|ch| ch != first).unwrap_or(rest.len())
+            } else {
+                first.len_utf8()
+            };
+        if text[end..].starts_with(['`', '~']) || self.address_ahead(end) {
+            return end;
+        }
+        while let Some(ch) = text[end..].chars().next() {
+            let rest = &text[end..];
+            if rest.starts_with(['\\', '<', '!', '[', '`', '*', '~', '_'])
+                || starts_with_ignore_case(rest, "http")
+                || starts_with_ignore_case(rest, "ftp://")
+                || rest.starts_with("www.")
+            {
+                return end;
+            }
+            end += ch.len_utf8();
+            if !(ch.is_ascii() && email_run(ch as u8)) && self.address_ahead(end) {
+                return end;
+            }
+        }
+        end
+    }
+
+    /// The e-mail address that starts at byte `start`, as marked's GFM rule
+    /// `[A-Za-z0-9._+-]+@[a-zA-Z0-9-_]+(\.[a-zA-Z0-9-_]*[a-zA-Z0-9])+` not followed by `-` or `_`
+    /// finds it.
+    fn email_at(&mut self, start: usize) -> Option<Autolink> {
+        let mut local = self.local.clone();
+        let at = self.run(&mut local, start, local_part);
+        if local != self.local {
+            self.local = local;
+            self.no_domain = None;
+        }
+        let bytes = self.text.as_bytes();
+        if at == start || bytes.get(at) != Some(&b'@') || self.no_domain == Some(at) {
+            return None;
+        }
+        let found = domain_end(bytes, at + 1);
+        if found.is_none() {
+            // Every later start in this run reaches the same `@`.
+            self.no_domain = Some(at);
+        }
+        let end = found?;
+        let address = &self.text[start..end];
+        Some(Autolink {
+            range: start..end,
+            target: format!("mailto:{address}"),
+        })
+    }
+}
+
+/// The end of the domain of an e-mail address that starts at byte `from`, after its `@`.
+fn domain_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let run = |from: usize| {
+        bytes[from..]
+            .iter()
+            .position(|&byte| !label(byte))
+            .map_or(bytes.len(), |offset| from + offset)
+    };
+    let host = run(from);
+    if host == from {
+        return None;
+    }
+    // Each further label after a dot. All but the last must end in a letter or digit; the last
+    // may end early at one, which the regex's backtracking does when `-` or `_` follows it.
+    let mut labels = Vec::new();
+    let mut end = host;
+    while bytes.get(end) == Some(&b'.') {
+        let next = run(end + 1);
+        labels.push(end + 1..next);
+        end = next;
+    }
+    let ends_well = |position: usize| !matches!(bytes.get(position), Some(b'-' | b'_'));
+    for count in (1..=labels.len()).rev() {
+        let full = labels[..count - 1]
+            .iter()
+            .all(|label| label.end > label.start && bytes[label.end - 1].is_ascii_alphanumeric());
+        if !full {
+            continue;
+        }
+        let last = &labels[count - 1];
+        let found = (last.start + 1..=last.end)
+            .rev()
+            .find(|&end| bytes[end - 1].is_ascii_alphanumeric() && ends_well(end));
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Wrap each cell of the links on the rows of `area` in OSC 8, `rows` giving each screen row's
+/// links from the top, cut at the area's right edge. A wide character's cell is wrapped whole and
+/// keeps its width, which the cell's forced width tells the frame's diff; the cells it covers,
+/// and cells without text, are left alone. Returns the cells wrapped, which [`settle`] checks once
+/// overlays have drawn.
+pub(crate) fn wrap_cells<'a>(
+    buffer: &mut Buffer,
+    area: Rect,
+    rows: impl IntoIterator<Item = Option<&'a [LinkSpan]>>,
+) -> Vec<Position> {
+    let mut wrapped = Vec::new();
+    for (y, links) in (area.y..area.bottom()).zip(rows) {
+        let Some(last) = links.and_then(|links| links.iter().map(|link| link.end).max()) else {
+            continue;
+        };
+        let links = links.unwrap_or_default();
+        let end = area.right().min(area.x.saturating_add(last));
+        let mut x = area.x;
+        while x < end {
+            let Some(cell) = buffer.cell_mut((x, y)) else {
+                break;
+            };
+            let column = x - area.x;
+            let symbol = cell.symbol().to_owned();
+            let width = u16::try_from(symbol.width()).unwrap_or(u16::MAX);
+            if let Some(link) = links
+                .iter()
+                .find(|link| (link.start..link.end).contains(&column))
+                && let Some(forced) = NonZeroU16::new(width)
+            {
+                cell.set_symbol(&format!("{}{symbol}{OSC8_CLOSE}", osc8_open(&link.target)));
+                cell.set_diff_option(CellDiffOption::ForcedWidth(forced));
+                wrapped.push(Position::new(x, y));
+            }
+            x = x.saturating_add(width.max(1));
+        }
+    }
+    wrapped
+}
+
+/// The columns `cell`'s text takes: a cell of a link takes its forced width, not that of the
+/// escapes around its text.
+pub(crate) fn cell_width(cell: &Cell) -> usize {
+    match cell.diff_option {
+        CellDiffOption::ForcedWidth(width) => usize::from(width.get()),
+        _ => cell.symbol().width(),
+    }
+}
+
+/// After overlays drew over some `wrapped` cells, give those back their own width: a search
+/// panel, a flash or the jump button replaced their text, and with it the link.
+pub(crate) fn settle(buffer: &mut Buffer, wrapped: &[Position]) {
+    for &position in wrapped {
+        if let Some(cell) = buffer.cell_mut(position)
+            && !cell.symbol().starts_with(OPEN)
+        {
+            cell.set_diff_option(CellDiffOption::None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

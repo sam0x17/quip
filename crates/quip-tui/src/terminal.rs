@@ -1,4 +1,8 @@
-use crate::{TerminalMode, TuiError, app::render::truncate};
+use crate::{
+    TerminalMode, TuiError,
+    app::render::truncate,
+    links::{self, LinkSpan, OSC8_CLOSE, RowLinks},
+};
 use base64::Engine;
 use crossterm::{
     cursor::{Hide, MoveDown, MoveTo, MoveToColumn, MoveUp, Show},
@@ -16,6 +20,7 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend, prelude::IntoCrossterm, text::Line};
 use std::io::{self, IsTerminal, Write};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[cfg(test)]
@@ -112,12 +117,13 @@ pub(crate) enum InlinePlan {
     Full,
 }
 
-/// The document regular mode last printed, the terminal size it printed it
-/// at, and how many of its last rows are still on the screen above the
-/// cursor.
+/// The document regular mode last printed with the links on its rows, the terminal size it
+/// printed it at, and how many of its last rows are still on the screen above the cursor.
 #[derive(Default)]
 pub(crate) struct Inline {
     previous: Vec<Line<'static>>,
+    /// The links on the first rows of `previous`; rows past its end have none.
+    previous_links: Vec<RowLinks>,
     width: u16,
     height: u16,
     on_screen: usize,
@@ -158,23 +164,37 @@ impl Inline {
         }
     }
 
-    /// Plan the update to `lines` on a `width` x `height` terminal. Rows
-    /// inside the window are rewritten where they stand. As upstream does's
-    /// `doRender`, a change above the window, or a new terminal size, takes
-    /// a full render, since rows in scrollback cannot be rewritten. Clearing
-    /// to an empty document, as before suspending, only rewinds.
+    /// Plan the update to `lines` without links.
+    #[cfg(test)]
     pub(crate) fn plan(&self, width: u16, height: u16, lines: &[Line<'static>]) -> InlinePlan {
+        self.plan_linked(width, height, lines, &[])
+    }
+
+    /// Plan the update to `lines`, with `links` on their first rows, on a `width` x `height`
+    /// terminal. Rows inside the window are rewritten where they stand. As upstream does's
+    /// `doRender`, a change above the window, or a new terminal size, takes a full render, since
+    /// rows in scrollback cannot be rewritten. A row whose links change is written again, as one
+    /// whose text changes is. Clearing to an empty document, as before suspending, only rewinds.
+    pub(crate) fn plan_linked(
+        &self,
+        width: u16,
+        height: u16,
+        lines: &[Line<'static>],
+        links: &[RowLinks],
+    ) -> InlinePlan {
+        let same = |index: usize| {
+            self.previous[index] == lines[index]
+                && row_links(&self.previous_links, index) == row_links(links, index)
+        };
         let resized = !self.previous.is_empty() && (width != self.width || height != self.height);
-        if !resized && lines == self.previous.as_slice() {
+        if !resized && lines.len() == self.previous.len() && (0..lines.len()).all(same) {
             return InlinePlan::Unchanged;
         }
         let prefix = if resized {
             0
         } else {
-            self.previous
-                .iter()
-                .zip(lines)
-                .take_while(|(old, new)| old == new)
+            (0..self.previous.len().min(lines.len()))
+                .take_while(|&index| same(index))
                 .count()
         };
         let window = self.window(height);
@@ -189,7 +209,7 @@ impl Inline {
             // changed rows. Leave the shell cursor below the document.
             InlinePlan::InPlace(
                 (prefix..lines.len())
-                    .filter(|&index| self.previous[index] != lines[index])
+                    .filter(|&index| !same(index))
                     .collect(),
             )
         } else {
@@ -199,7 +219,8 @@ impl Inline {
         }
     }
 
-    /// Plan and write the update to `lines`, then remember them.
+    /// Plan and write the update to `lines` without links, then remember them.
+    #[cfg(test)]
     pub(crate) fn draw(
         &mut self,
         output: &mut impl Write,
@@ -207,11 +228,25 @@ impl Inline {
         height: u16,
         lines: Vec<Line<'static>>,
     ) -> io::Result<InlinePlan> {
-        let plan = self.plan(width, height, &lines);
-        write_plan(output, &plan, width, &lines)?;
+        self.draw_linked(output, width, height, lines, Vec::new())
+    }
+
+    /// Plan and write the update to `lines`, with `links` on their first rows, then remember
+    /// them.
+    pub(crate) fn draw_linked(
+        &mut self,
+        output: &mut impl Write,
+        width: u16,
+        height: u16,
+        lines: Vec<Line<'static>>,
+        links: Vec<RowLinks>,
+    ) -> io::Result<InlinePlan> {
+        let plan = self.plan_linked(width, height, &lines, &links);
+        write_plan(output, &plan, width, &lines, &links)?;
         self.on_screen = self.on_screen_after(&plan, height, lines.len());
         if plan != InlinePlan::Unchanged {
             self.previous = lines;
+            self.previous_links = links;
             self.width = width;
             self.height = height;
         }
@@ -219,11 +254,17 @@ impl Inline {
     }
 }
 
+/// The links on row `index` of a document whose first rows have `links`.
+fn row_links(links: &[RowLinks], index: usize) -> Option<&[LinkSpan]> {
+    links.get(index).and_then(Option::as_deref)
+}
+
 fn write_plan(
     output: &mut impl Write,
     plan: &InlinePlan,
     width: u16,
     lines: &[Line<'static>],
+    links: &[RowLinks],
 ) -> io::Result<()> {
     match plan {
         InlinePlan::Unchanged => Ok(()),
@@ -231,7 +272,7 @@ fn write_plan(
             for &index in rows {
                 let distance = (lines.len() - index) as u16;
                 queue!(output, MoveUp(distance), MoveToColumn(0))?;
-                write_row(output, width, &lines[index])?;
+                write_row(output, width, &lines[index], row_links(links, index))?;
                 queue!(output, MoveToColumn(0), MoveDown(distance))?;
             }
             output.flush()
@@ -241,7 +282,12 @@ fn write_plan(
                 queue!(output, MoveUp(rewind as u16))?;
             }
             queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
-            write_rows(output, width, &lines[from..])
+            write_rows(
+                output,
+                width,
+                &lines[from..],
+                links.get(from..).unwrap_or_default(),
+            )
         }
         InlinePlan::Full => {
             // The upstream order: clear the screen, home, then clear the scrollback.
@@ -252,8 +298,8 @@ fn write_plan(
                 MoveTo(0, 0),
                 Clear(ClearType::Purge)
             )?;
-            for line in lines {
-                write_row(output, width, line)?;
+            for (index, line) in lines.iter().enumerate() {
+                write_row(output, width, line, row_links(links, index))?;
                 queue!(output, Print("\r\n"))?;
             }
             queue!(output, EndSynchronizedUpdate)?;
@@ -388,16 +434,30 @@ impl TerminalGuard {
         height: u16,
         lines: Vec<Line<'static>>,
     ) -> Result<usize, TuiError> {
+        self.draw_inline_linked(width, height, lines, Vec::new())
+    }
+
+    /// [`TerminalGuard::draw_inline`] for `lines` with `links` on their first rows.
+    pub(crate) fn draw_inline_linked(
+        &mut self,
+        width: u16,
+        height: u16,
+        lines: Vec<Line<'static>>,
+        links: Vec<RowLinks>,
+    ) -> Result<usize, TuiError> {
         self.inline
-            .draw(&mut io::stdout().lock(), width, height, lines)?;
+            .draw_linked(&mut io::stdout().lock(), width, height, lines, links)?;
         Ok(self.inline.on_screen())
     }
 
+    /// Leave the terminal with `lines`, which have `links` on their first rows, under the
+    /// shell's prompt.
     pub fn finish(
         mut self,
         width: u16,
         height: u16,
         lines: Vec<Line<'static>>,
+        links: Vec<RowLinks>,
     ) -> Result<(), TuiError> {
         // `switch_layout` kept a regular document on the main screen. The
         // exit lines replace it there, as the upstream `stopInteractiveTui` returns
@@ -406,18 +466,18 @@ impl TerminalGuard {
         if kept {
             self.activate_regular()?;
         }
-        let lines = if self.mode == TerminalMode::Regular {
+        let (lines, links) = if self.mode == TerminalMode::Regular {
             if kept || !lines.is_empty() {
-                self.draw_inline(width, height, lines)?;
+                self.draw_inline_linked(width, height, lines, links)?;
             }
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else {
-            lines
+            (lines, links)
         };
         let result = restore(self.mode, &mut self.keyboard);
         self.active = result.is_err();
         result?;
-        write_rows(&mut io::stdout().lock(), width, &lines)?;
+        write_rows(&mut io::stdout().lock(), width, &lines, &links)?;
         Ok(())
     }
 
@@ -458,16 +518,29 @@ pub(crate) async fn stop_job() -> io::Result<()> {
     }
 }
 
-fn write_rows(output: &mut impl Write, width: u16, lines: &[Line<'_>]) -> io::Result<()> {
-    for line in lines {
-        write_row(output, width, line)?;
+/// Write `lines`, which have `links` on their first rows, each followed by a new line.
+fn write_rows(
+    output: &mut impl Write,
+    width: u16,
+    lines: &[Line<'_>],
+    links: &[RowLinks],
+) -> io::Result<()> {
+    for (index, line) in lines.iter().enumerate() {
+        write_row(output, width, line, row_links(links, index))?;
         queue!(output, Print("\r\n"))?;
     }
     output.flush()
 }
 
-fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result<()> {
-    let remaining = write_spans(output, usize::from(width), line)?;
+/// Write `line` with `links` on its columns, cut at `width` columns, and clear the rest of the
+/// row in the line's style.
+fn write_row(
+    output: &mut impl Write,
+    width: u16,
+    line: &Line<'_>,
+    links: Option<&[LinkSpan]>,
+) -> io::Result<()> {
+    let remaining = write_spans(output, usize::from(width), line, links)?;
     if remaining > 0 {
         queue!(
             output,
@@ -479,36 +552,91 @@ fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result
     queue!(output, SetAttribute(Attribute::Reset))
 }
 
-/// A line as the styled text [`write_row`] sends for it in a row of `width` columns, ending with a
-/// reset but without the clear to the end of the row, and the columns that text covers. Like the
-/// row, it is cut at `width`. `/debug` records rows this way.
-pub(crate) fn line_to_ansi(line: &Line<'_>, width: u16) -> (String, usize) {
+/// A line with `links` on its columns as the styled text [`write_row`] sends for it in a row of
+/// `width` columns, ending with a reset but without the clear to the end of the row, and the
+/// columns that text covers. Like the row, it is cut at `width`. `/debug` records rows this way.
+pub(crate) fn line_to_ansi(
+    line: &Line<'_>,
+    width: u16,
+    links: Option<&[LinkSpan]>,
+) -> (String, usize) {
     let mut bytes = Vec::new();
-    let remaining = write_spans(&mut bytes, usize::from(width), line)
+    let remaining = write_spans(&mut bytes, usize::from(width), line, links)
         .and_then(|remaining| queue!(bytes, SetAttribute(Attribute::Reset)).map(|()| remaining))
         .expect("writing to memory cannot fail");
     let text = String::from_utf8(bytes).expect("styled text stays UTF-8");
     (text, usize::from(width) - remaining)
 }
 
-/// Write a line's spans, each after a reset and its SGR style, up to `width` columns. Returns
-/// the columns left over.
-fn write_spans(output: &mut impl Write, width: usize, line: &Line<'_>) -> io::Result<usize> {
+/// Write a line's spans, each after a reset and its SGR style, up to `width` columns, with the
+/// text in the columns of `links` inside their OSC 8 escapes. Returns the columns left over.
+fn write_spans(
+    output: &mut impl Write,
+    width: usize,
+    line: &Line<'_>,
+    links: Option<&[LinkSpan]>,
+) -> io::Result<usize> {
     let mut remaining = width;
+    let mut linked = Linked {
+        links: links.unwrap_or_default(),
+        column: 0,
+        open: None,
+    };
     for span in &line.spans {
         let text = truncate(&span.content, remaining, "");
         remaining -= text.width();
         queue!(
             output,
             SetAttribute(Attribute::Reset),
-            SetStyle(line.style.patch(span.style).into_crossterm()),
-            Print(text)
+            SetStyle(line.style.patch(span.style).into_crossterm())
         )?;
+        linked.print(output, &text)?;
         if remaining == 0 {
             break;
         }
     }
+    if linked.open.is_some() {
+        queue!(output, Print(OSC8_CLOSE))?;
+    }
     Ok(remaining)
+}
+
+/// Text being written along a row with links on some of its columns.
+struct Linked<'a> {
+    links: &'a [LinkSpan],
+    /// The row's column the next text starts at.
+    column: usize,
+    /// The link the text written last is inside.
+    open: Option<usize>,
+}
+
+impl Linked<'_> {
+    /// Print `text`, opening and closing links where its graphemes enter and leave them.
+    fn print(&mut self, output: &mut impl Write, text: &str) -> io::Result<()> {
+        if self.links.is_empty() {
+            return queue!(output, Print(text));
+        }
+        let mut from = 0;
+        for (index, grapheme) in text.grapheme_indices(true) {
+            let column = self.column;
+            let link = self.links.iter().position(|link| {
+                (usize::from(link.start)..usize::from(link.end)).contains(&column)
+            });
+            if link != self.open {
+                queue!(output, Print(&text[from..index]))?;
+                from = index;
+                if self.open.is_some() {
+                    queue!(output, Print(OSC8_CLOSE))?;
+                }
+                if let Some(link) = link {
+                    queue!(output, Print(links::osc8_open(&self.links[link].target)))?;
+                }
+                self.open = link;
+            }
+            self.column += grapheme.width();
+        }
+        queue!(output, Print(&text[from..]))
+    }
 }
 
 /// Ask the terminal to report the mouse in fullscreen, unless tmux says its own mouse support
@@ -613,7 +741,7 @@ mod tests {
             Span::raw("界"),
         ])
         .style(Style::new().bg(Color::Indexed(1)));
-        let (ansi, width) = line_to_ansi(&line, 4);
+        let (ansi, width) = line_to_ansi(&line, 4, None);
         assert_eq!(
             ansi,
             "\x1b[0m\x1b[48;5;1m\x1b[38;5;4m\x1b[1mab\x1b[0m\x1b[48;5;1m界\x1b[0m"
@@ -621,26 +749,106 @@ mod tests {
         assert_eq!(width, 4);
         // A row exactly as wide as the line sends the same bytes.
         let mut row = Vec::new();
-        write_row(&mut row, 4, &line).unwrap();
+        write_row(&mut row, 4, &line, None).unwrap();
         assert_eq!(String::from_utf8(row).unwrap(), ansi);
         // A wider row also clears to its end in the line's style.
-        assert_eq!(line_to_ansi(&line, 10), (ansi.clone(), 4));
+        assert_eq!(line_to_ansi(&line, 10, None), (ansi.clone(), 4));
         let mut row = Vec::new();
-        write_row(&mut row, 10, &line).unwrap();
+        write_row(&mut row, 10, &line, None).unwrap();
         let row = String::from_utf8(row).unwrap();
         assert!(row.starts_with(ansi.strip_suffix("\x1b[0m").unwrap()));
         assert!(row.ends_with("\x1b[0m\x1b[48;5;1m\x1b[K\x1b[0m"));
         // A narrower row is cut as the row is, here before the wide character that would not fit.
-        let (cut, width) = line_to_ansi(&line, 3);
+        let (cut, width) = line_to_ansi(&line, 3, None);
         assert_eq!(
             cut,
             "\x1b[0m\x1b[48;5;1m\x1b[38;5;4m\x1b[1mab\x1b[0m\x1b[48;5;1m\x1b[0m"
         );
         assert_eq!(width, 2);
         let mut row = Vec::new();
-        write_row(&mut row, 3, &line).unwrap();
+        write_row(&mut row, 3, &line, None).unwrap();
         let row = String::from_utf8(row).unwrap();
         assert!(row.starts_with(cut.strip_suffix("\x1b[0m").unwrap()));
         assert!(row.ends_with("\x1b[K\x1b[0m"));
+    }
+
+    fn link(start: u16, end: u16, target: &str) -> LinkSpan {
+        LinkSpan {
+            start,
+            end,
+            target: std::sync::Arc::from(target),
+        }
+    }
+
+    #[test]
+    fn rows_wrap_the_text_of_their_links_in_osc_8() {
+        let line = Line::from(vec![
+            Span::raw("see "),
+            Span::styled("th", Style::new().fg(Color::Indexed(4))),
+            Span::raw("e 界 docs"),
+        ]);
+        let links = [
+            link(4, 6, "https://a.example"),
+            link(6, 9, "https://b.example"),
+        ];
+        let (ansi, width) = line_to_ansi(&line, 20, Some(&links));
+        assert_eq!(width, 15);
+        assert_eq!(
+            ansi,
+            "\x1b[0msee \x1b[0m\x1b[38;5;4m\x1b]8;;https://a.example\x1b\\th\x1b[0m\
+             \x1b]8;;\x1b\\\x1b]8;;https://b.example\x1b\\e 界\x1b]8;;\x1b\\ docs\x1b[0m"
+        );
+        // A link that runs past the row's end closes where the row is cut.
+        let (cut, _) = line_to_ansi(&line, 7, Some(&links));
+        assert!(
+            cut.ends_with("\x1b]8;;https://b.example\x1b\\e\x1b]8;;\x1b\\\x1b[0m"),
+            "{cut:?}"
+        );
+        // A written row closes its links before clearing to its end.
+        let mut row = Vec::new();
+        write_row(&mut row, 20, &line, Some(&links)).unwrap();
+        let row = String::from_utf8(row).unwrap();
+        assert!(row.starts_with(ansi.strip_suffix("\x1b[0m").unwrap()));
+        assert!(row.ends_with("\x1b[K\x1b[0m"));
+        // Without links, no escape is written.
+        let (plain, _) = line_to_ansi(&line, 20, None);
+        assert!(!plain.contains("\x1b]8"));
+    }
+
+    #[test]
+    fn a_row_whose_links_change_is_written_again() {
+        let lines: Vec<Line<'static>> = ["one", "two", "three"].map(Line::raw).into();
+        let links = vec![
+            None,
+            Some(std::sync::Arc::from([link(0, 3, "https://a.example")])),
+        ];
+        let mut inline = Inline::default();
+        let mut output = Vec::new();
+        inline
+            .draw_linked(&mut output, 20, 10, lines.clone(), links.clone())
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("\x1b]8;;https://a.example\x1b\\two\x1b]8;;\x1b\\"));
+        assert_eq!(
+            inline.plan_linked(20, 10, &lines, &links),
+            InlinePlan::Unchanged
+        );
+        // Rows past the end of the links have none.
+        let mut longer = links.clone();
+        longer.push(None);
+        assert_eq!(
+            inline.plan_linked(20, 10, &lines, &longer),
+            InlinePlan::Unchanged
+        );
+        assert_eq!(
+            inline.plan_linked(20, 10, &lines, &links[..1]),
+            InlinePlan::InPlace(vec![1])
+        );
+        let mut moved = links.clone();
+        moved[1] = Some(std::sync::Arc::from([link(0, 2, "https://a.example")]));
+        assert_eq!(
+            inline.plan_linked(20, 10, &lines, &moved),
+            InlinePlan::InPlace(vec![1])
+        );
     }
 }

@@ -5,6 +5,7 @@
 use super::{App, Screen};
 use crate::{
     keymap::{KeyId, Platform},
+    links::RowLinks,
     terminal::line_to_ansi,
     terminal_caps::TerminalCapabilities,
     transcript::safe_text,
@@ -60,6 +61,8 @@ struct Report<'a> {
     /// Every composed row at the terminal's width: the transcript, then the editor and footer.
     /// The log cuts each one at that width, as drawing does.
     lines: &'a [Line<'static>],
+    /// The links on the first of `lines`, which the log records as drawing writes them.
+    links: &'a [RowLinks],
     /// The history page the client holds, oldest first.
     messages: &'a [ConversationNode],
     /// The attached chat is ephemeral, so its rows and messages are left out of the file.
@@ -107,7 +110,8 @@ fn write_limited(out: &mut impl Write, report: &Report<'_>, limit: usize) -> io:
     for (index, line) in report.lines.iter().enumerate() {
         // Rows are recorded as drawn, cut at the terminal's width, so none is wider than the
         // terminal, as the upstream rows never are.
-        let (text, columns) = line_to_ansi(line, width);
+        let links = report.links.get(index).and_then(Option::as_deref);
+        let (text, columns) = line_to_ansi(line, width, links);
         let text: &str = if private_rows { OMITTED } else { &text };
         writeln!(out, "[{index}] (w={columns}) {}", json(text))?;
     }
@@ -210,11 +214,13 @@ impl App {
             .filter(|(width, _)| *width > 0)
             .unwrap_or((80, 24));
         let lines = self.composed_lines(width, height);
+        let links = self.composed_links();
         let capabilities = self.capabilities();
         let report = Report {
             at: OffsetDateTime::now_utc(),
             size: (width, height),
             lines: &lines,
+            links: &links,
             messages: &self.nodes,
             ephemeral: self.ephemeral,
             lists_ephemeral: self.picker_names_ephemeral(),

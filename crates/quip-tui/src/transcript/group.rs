@@ -387,6 +387,7 @@ impl Rows {
 pub(super) struct Cache {
     width: u16,
     theme: Option<TranscriptTheme>,
+    links: super::Links,
     pieces: HashMap<Key, (Piece, Rendered)>,
     /// The pieces of the last `rows` call, in order. They are the window's
     /// pieces until something changes, which clears `cached_width`.
@@ -1049,10 +1050,14 @@ impl Transcript {
     /// more than `MAX_ROWS` rows: `rows` would drop every row of the pieces
     /// before those, so they are neither drawn nor kept.
     pub(super) fn assemble(&mut self, pieces: &[Piece], width: u16, rows: &mut Rows) {
-        if self.cache.width != width || self.cache.theme != Some(self.theme) {
+        if self.cache.width != width
+            || self.cache.theme != Some(self.theme)
+            || self.cache.links != self.links
+        {
             self.cache.pieces.clear();
             self.cache.width = width;
             self.cache.theme = Some(self.theme);
+            self.cache.links = self.links.clone();
         }
         let index = self.entry_index();
         let mut cache = std::mem::take(&mut self.cache.pieces);
@@ -1072,7 +1077,7 @@ impl Transcript {
             }
             let rendered = match piece.key() {
                 None => {
-                    let mut notices = Rows::new(self.theme);
+                    let mut notices = self.new_rows();
                     match piece {
                         Piece::Notices(after, place) => {
                             self.render_notices(&mut notices, width, |notice| {
@@ -1190,7 +1195,7 @@ impl Transcript {
     }
 
     fn render_piece(&self, piece: &Piece, width: u16, index: &HashMap<NodeId, usize>) -> Rendered {
-        let mut rows = Rows::new(self.theme);
+        let mut rows = self.new_rows();
         let display = self.display();
         match piece {
             Piece::Entry { node, absorb, .. } => {
@@ -1363,7 +1368,7 @@ impl Transcript {
             .chain(calls.iter().filter_map(|call| call.result))
             .filter_map(position)
             .collect();
-        let mut rows = Rows::new(self.theme);
+        let mut rows = self.new_rows();
         let (mut spaced, mut ends_with_row) = (*spaced, false);
         let mut starts = Vec::new();
         for call in calls {

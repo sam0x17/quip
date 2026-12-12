@@ -169,6 +169,12 @@ journal format or the library APIs.
   24-bit color are on. Earlier builds refuse a settings file with the table,
   so remove it before rolling back.
   [Terminal preferences](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-preferences)
+- Links in the chat are OSC 8 links where the terminal shows them, in both
+  layouts: Markdown links, and the bare URLs, `www.` addresses and e-mail
+  addresses that GitHub-flavored Markdown links. Where it does not, or for a
+  target that cannot be a link, such as a relative path, the target follows
+  the text in parentheses unless the text shows it. Inside tmux, the first
+  chat with something in it asks tmux whether it forwards links.
 - `[ui] skill_commands = false` leaves skills out of the slash menu; a typed
   `/skill:name` still sends the skill. A terminal reads it when it starts and
   at `/reload`. Earlier builds refuse a settings file with the key, even set

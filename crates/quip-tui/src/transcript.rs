@@ -56,6 +56,14 @@ const ROW_NOTICE: &str = "[Earlier display rows omitted; saved history is unchan
 /// Expand hints draw in the terminal's faint text.
 const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
 
+/// What the transcript's rows link, which the terminal draws as OSC 8 links and a fullscreen
+/// click opens. Nothing links while the terminal does not show links.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Links {
+    /// The terminal shows OSC 8 links.
+    pub(crate) hyperlinks: bool,
+}
+
 /// Styles shared by journal entries and the live preview, from the installed theme's tokens.
 /// Before the terminal reports its colors, they are the ANSI palette fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,6 +552,8 @@ pub(crate) struct Transcript {
     thinking: bool,
     tools: bool,
     theme: TranscriptTheme,
+    /// What the rows link.
+    links: Links,
     cached_width: Option<u16>,
     cached_rows: Vec<Line<'static>>,
     /// Where the text of each cached row comes from.
@@ -612,6 +622,7 @@ impl Default for Transcript {
             thinking: true,
             tools: false,
             theme: TranscriptTheme::default(),
+            links: Links::default(),
             cached_width: None,
             cached_rows: Vec::new(),
             cached_sources: Vec::new(),
@@ -1020,7 +1031,7 @@ impl Transcript {
         show_thinking: bool,
         width: u16,
     ) -> (Vec<Line<'static>>, Vec<RowSource>) {
-        let mut rows = Rows::new(self.theme);
+        let mut rows = self.new_rows();
         let mut builder = Builder::new();
         builder.reasoning("", thinking, 2048, 0);
         builder.section("", text, Kind::Markdown, Tone::Default);
@@ -1048,7 +1059,7 @@ impl Transcript {
         live: &Live<'_>,
         call_id: &str,
     ) -> (Vec<Line<'static>>, Vec<RowSource>, bool) {
-        let mut rows = Rows::new(self.theme);
+        let mut rows = self.new_rows();
         let name = fragment(name);
         let arguments = safe_text(arguments);
         let parsed = serde_json::from_str(&arguments).ok();
@@ -1146,10 +1157,27 @@ impl Transcript {
         spinner: char,
         width: u16,
     ) -> (Vec<Line<'static>>, Vec<RowSource>) {
-        let mut rows = Rows::new(self.theme);
+        let mut rows = self.new_rows();
         shell::Card::live(record).render(&mut rows, width, self.tools, spinner);
         let finished = rows.finish_with_marks(width);
         (finished.rows, finished.sources)
+    }
+
+    /// Draw links as `links` says: a change draws every row again.
+    pub(crate) fn set_links(&mut self, links: &Links) {
+        if self.links != *links {
+            self.links = links.clone();
+            self.cached_width = None;
+        }
+    }
+
+    /// Rows drawn with the transcript's theme and links.
+    fn new_rows(&self) -> Rows {
+        Rows {
+            theme: self.theme,
+            links: self.links.clone(),
+            ..Rows::default()
+        }
     }
 
     /// Redraw cached rows when the styles or their generation change. The terminal may report
@@ -1384,7 +1412,7 @@ impl Transcript {
     pub(crate) fn rows(&mut self, width: u16) -> &[Line<'static>] {
         let width = width.max(1);
         if self.cached_width != Some(width) {
-            let mut rows = Rows::new(self.theme);
+            let mut rows = self.new_rows();
             if self.earlier_history {
                 let dim = rows.theme.dim;
                 rows.wrapped(HISTORY_NOTICE, width, dim);
@@ -1842,6 +1870,8 @@ struct Rows {
     sources: VecDeque<RowSource>,
     omitted: bool,
     theme: TranscriptTheme,
+    /// What the rows link.
+    links: Links,
     /// Rows pushed so far, including any dropped from the front.
     pushed: usize,
     /// Pushed-row positions where a prompt starts.
@@ -1862,9 +1892,11 @@ struct Finished {
 }
 
 impl Rows {
-    fn new(theme: TranscriptTheme) -> Self {
+    /// Rows drawn with these rows' theme and links, for a part that is placed among them.
+    fn nested(&self) -> Self {
         Self {
-            theme,
+            theme: self.theme,
+            links: self.links.clone(),
             ..Self::default()
         }
     }
@@ -1994,6 +2026,7 @@ impl Rows {
     fn markdown_with(&mut self, text: &str, width: u16, style: Style, options: MarkdownOptions) {
         let pad = width >= 4;
         let content_width = if pad { width - 2 } else { width };
+        let options = options.hyperlinks(self.links.hyperlinks);
         let (lines, sources) = render_markdown_sourced(text, content_width, style, options);
         for (mut line, source) in lines.into_iter().zip(sources) {
             line.style = style.patch(line.style);

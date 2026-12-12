@@ -1,9 +1,13 @@
-//! Where the text of a drawn transcript row comes from, which fullscreen selections copy.
+//! Where the text of a drawn transcript row comes from, which fullscreen selections copy, and the
+//! links drawn on it.
 //!
 //! Renderers that wrap or decorate text record, beside each row, which of its columns hold
 //! source text and whether the next row continues the same line after a soft wrap. A copy then
-//! joins wrapped rows into their line and leaves out padding, borders, gutters and markers.
+//! joins wrapped rows into their line and leaves out padding, borders, gutters and markers. They
+//! also record the columns of each link on the row, which the terminal draws as an OSC 8 link
+//! and a fullscreen click opens.
 
+use crate::links::{LinkSpan, RowLinks};
 use std::sync::Arc;
 
 /// One drawn row's source. The default is a row without provenance, which a copy takes whole,
@@ -37,6 +41,9 @@ pub(crate) struct RowSource {
     /// row. A copy joins a cell's rows and puts a tab between cells, without the borders and
     /// the padding.
     pub(crate) cells: Option<Arc<[TableCell]>>,
+    /// The links on the row, by display column. Rows get them only while the terminal shows
+    /// links.
+    pub(crate) links: RowLinks,
 }
 
 /// One cell of a drawn table row.
@@ -60,6 +67,7 @@ impl RowSource {
         quote: 0,
         nest: None,
         cells: None,
+        links: None,
     };
 
     /// A row whose source text starts at `start`.
@@ -73,6 +81,7 @@ impl RowSource {
             quote: 0,
             nest: None,
             cells: None,
+            links: None,
         }
     }
 
@@ -90,6 +99,7 @@ impl RowSource {
                 })
                 .collect()
         });
+        let links = shifted_links(self.links.as_deref(), by);
         Self {
             start: self.start.saturating_add(by),
             hole: (
@@ -97,7 +107,13 @@ impl RowSource {
                 self.hole.1.saturating_add(by),
             ),
             cells,
+            links,
             ..self
         }
     }
+}
+
+/// `links` drawn `by` columns further right.
+fn shifted_links(links: Option<&[LinkSpan]>, by: u16) -> RowLinks {
+    links.map(|links| links.iter().map(|link| link.shifted(by)).collect())
 }
