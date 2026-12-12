@@ -437,15 +437,40 @@ async fn a_daemon_restart_mid_stream_loses_and_restores_the_connection_without_l
         record["assistantMessageEvent"]["type"] == "text_delta"
     })
     .await;
+    // The user service says it is restarting the daemon, as `quip restart`
+    // does while the old daemon stops.
+    let service = fixture.paths.config.join("service");
+    std::fs::create_dir_all(&service).unwrap();
+    let owner = |pending: &str| {
+        json!({
+            "current": {"installed": true, "enabled": true, "inhibited": false},
+            "pending": pending,
+        })
+        .to_string()
+    };
+    std::fs::write(service.join("owner.json"), owner("stopping")).unwrap();
     drop(client);
     daemon.stop().await;
     drop(stream);
     let (lost, _) = until(&mut host, |record| record["type"] == "connection_state").await;
     assert_eq!(
         lost.last().unwrap(),
-        &json!({"type": "connection_state", "state": "lost"})
+        &json!({"type": "connection_state", "state": "lost", "daemon": "restarting"})
     );
     records.extend(lost);
+    // The update that follows is written as it begins.
+    std::fs::write(
+        service.join("update.json"),
+        json!({"candidate": {"executable": service.join("bin/digest/quip")}}).to_string(),
+    )
+    .unwrap();
+    let (updating, _) = until(&mut host, |record| record["type"] == "connection_state").await;
+    assert_eq!(
+        updating.last().unwrap(),
+        &json!({"type": "connection_state", "state": "lost", "daemon": "updating"})
+    );
+    records.extend(updating);
+    std::fs::remove_dir_all(&service).unwrap();
 
     let (daemon, mut client) = fixture.start(&endpoint, None).await;
     let (back, _) = until(&mut host, settled).await;

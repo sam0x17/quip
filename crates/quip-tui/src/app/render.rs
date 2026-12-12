@@ -431,9 +431,13 @@ impl App {
         // The upstream status indicator: manual compaction, a retry's backoff, then
         // automatic compaction or plain work.
         let progress = self
-            .compaction
-            .as_ref()
-            .map(|state| ("accent", Cow::Borrowed(state.progress())))
+            .connection_progress()
+            .map(|(spinner, message)| (spinner, Cow::Owned(message)))
+            .or_else(|| {
+                self.compaction
+                    .as_ref()
+                    .map(|state| ("accent", Cow::Borrowed(state.progress())))
+            })
             .or_else(|| {
                 self.retry_progress()
                     .map(|message| ("warning", Cow::Owned(message)))
@@ -458,7 +462,10 @@ impl App {
                             preview.settings_keys.as_deref().unwrap_or_default()
                         )),
                     ),
-                    _ => ("accent", Cow::Borrowed("Working")),
+                    _ => match self.wait_progress() {
+                        Some(message) => ("accent", Cow::Owned(message)),
+                        None => ("accent", Cow::Borrowed("Working")),
+                    },
                 })
             });
         if let Some((spinner, message)) = progress {
@@ -820,6 +827,9 @@ impl App {
         }
         if let Some(probe) = self.probe.footer() {
             cwd.push_str(&format!(" • {probe}"));
+        }
+        if let Some(notice) = &self.service_notice {
+            cwd.push_str(&format!(" • {notice}"));
         }
 
         let mut parts = Vec::new();

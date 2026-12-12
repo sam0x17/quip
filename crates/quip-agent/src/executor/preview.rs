@@ -51,6 +51,7 @@ impl Progress {
                     text_offset: 0,
                     thinking_offset: 0,
                     settings_keys: None,
+                    wait: None,
                 },
                 published: None,
                 dirty: false,
@@ -90,7 +91,22 @@ impl Progress {
         if phase != TurnPhase::WaitingForSettings {
             state.preview.settings_keys.clone_from(&state.unread);
         }
+        // A wait is named only while the turn waits for its model request.
+        state.preview.wait = None;
         state.preview.phase = phase;
+        self.publish(true);
+    }
+
+    /// What the turn waits for before its model request goes out, or
+    /// `None`. Publishes only a change.
+    pub(super) fn wait(&mut self, wait: Option<TurnWait>) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        if state.preview.wait == wait {
+            return;
+        }
+        state.preview.wait = wait;
         self.publish(true);
     }
 

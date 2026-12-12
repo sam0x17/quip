@@ -6,6 +6,7 @@ pub mod bench;
 mod collate;
 mod compaction;
 pub(crate) mod completion;
+mod connection;
 mod debug;
 mod delete;
 mod dialog;
@@ -86,18 +87,14 @@ pub(crate) async fn run(
 ) -> Result<(), TuiError> {
     // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
     let _trace = quip_runtime::perf_trace::start("tui");
-    let mut client = tokio::time::timeout(
-        Duration::from_secs(2),
-        quip_runtime::Client::connect(&paths),
-    )
+    // An update or restart of the user service leaves no daemon for a
+    // while; the chat waits for the next one, saying what it waits for,
+    // before the terminal changes.
+    let mut client = quip_runtime::daemon_state::connect_waiting(&paths, |state| {
+        eprintln!("quip: {}…", state.label());
+    })
     .await
-    .map_err(|_| {
-        TuiError::Unreachable(
-            "daemon connection timed out; start quip daemon run --endpoint URL in another terminal"
-                .into(),
-        )
-    })?
-    .map_err(|error| network::binding::daemon_unavailable(&paths, error))?;
+    .map_err(|error| network::binding::launch_unavailable(&paths, *error))?;
     let profile = match tokio::time::timeout(
         Duration::from_millis(250),
         client.request(ClientAction::GetDisplayProfile),
@@ -553,6 +550,12 @@ struct App {
     preview: Option<TurnPreview>,
     /// Why the run's model dispatch waits for the GPU.
     gpu_wait: Option<String>,
+    /// When the attached run's current wait began.
+    wait_seen: connection::WaitSeen,
+    /// The daemon stopped answering, and what its service is doing.
+    connection: Option<network::ConnectionView>,
+    /// The footer's note on the user service's update queue.
+    service_notice: Option<String>,
     /// The conservative context ceiling and reason this process last
     /// announced, so each is said once.
     conservative_context: Option<(u64, String)>,
@@ -721,6 +724,9 @@ impl Default for App {
             mailbox: None,
             preview: None,
             gpu_wait: None,
+            wait_seen: connection::WaitSeen::default(),
+            connection: None,
+            service_notice: None,
             conservative_context: None,
             probe: probe::Probe::default(),
             rows: Vec::new(),
@@ -1569,6 +1575,7 @@ impl App {
                     run.lease() == preview.lease
                         && matches!(run.state, RunState::Running | RunState::Waiting)
                 }) {
+                    self.note_wait(&preview);
                     self.preview = Some(preview);
                 }
             }
@@ -1848,6 +1855,8 @@ impl App {
                 }
             }
             Update::Status(status) => self.status = safe_text(&status),
+            Update::Connection(view) => self.connection = view,
+            Update::ServiceNotice(notice) => self.service_notice = notice,
             Update::SkillLoadFailed(message) => self.transcript.add_error(message),
             Update::Transferred(message) => {
                 self.pending = false;
@@ -5913,6 +5922,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: Some("invalid TOML at line 3".into()),
+            wait: None,
         });
         redraw(&mut app, &mut terminal);
         assert!(
@@ -5959,6 +5969,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         };
         app.preview = Some(preview.clone());
         redraw(&mut app, &mut terminal);
@@ -6138,6 +6149,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         }));
         assert!(app.preview.is_none());
     }
@@ -6262,6 +6274,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         };
         let count = |app: &mut App, terminal: &mut Terminal<TestBackend>, text: &str| {
             redraw(app, terminal);

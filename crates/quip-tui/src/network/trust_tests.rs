@@ -741,6 +741,34 @@ async fn a_daemon_without_project_trust_shows_the_chat_without_warnings() {
     .expect("the chat must open within the timeout");
 }
 
+/// `/trust` and a choice made while the daemon updates name the update, as
+/// the other requests the user makes do, instead of the connection error.
+#[tokio::test]
+async fn trust_requests_during_an_update_name_the_update() {
+    let (_directory, paths, listener) = fixture();
+    drop(listener);
+    let (session, branch) = session();
+    let id = session.id;
+    let (updates, _) = during_an_update(
+        paths,
+        session,
+        branch,
+        vec![
+            Action::OpenTrust(id),
+            choice(id, ProjectTrustChoice::Trust, "sha256:one"),
+        ],
+    )
+    .await;
+    let away = "Updating Quip to 1e0240e8… Try again when the daemon is back.";
+    assert_eq!(statuses(&updates), [away, away]);
+    assert!(
+        !updates
+            .iter()
+            .any(|update| matches!(update, Update::Error { .. })),
+        "no error line"
+    );
+}
+
 #[tokio::test]
 async fn trust_reads_saves_and_shows_a_changed_folder_again() {
     tokio::time::timeout(Duration::from_secs(5), async {

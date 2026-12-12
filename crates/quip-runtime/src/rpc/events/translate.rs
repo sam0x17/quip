@@ -20,6 +20,10 @@
 //! stored content and `message_end`; a stream it finished takes no more
 //! previews. Records that come from a journal event carry its `seq`.
 //!
+//! While the live run waits before its model request, a `run_wait` record
+//! names each change of what it waits for, as its previews say, and
+//! `wait: null` when that ends before the reply streams.
+//!
 //! A compaction this process started writes `compaction_start` and
 //! `compaction_end` with reason `manual`: the start when the job starts,
 //! the end with its checkpoint node, or when the job ends without one.
@@ -33,7 +37,7 @@ use quip_types::{
     BranchId, ChatModel, ContentBlock, ConversationNode, DisplayProfile, Event, EventSequence,
     GoalId, GoalSlot, GoalStatusKind, JournalEvent, Message, ModelRetryStatus, NodeId, NodePayload,
     QueuedInputKind, Role, Run, RunId, RunState, SessionId, ThinkingLevel, TimestampMs,
-    ToolInvocation, ToolState, TurnPhase, TurnPreview,
+    ToolInvocation, ToolState, TurnPhase, TurnPreview, TurnWait,
     rpc::{RPC_AGENT_END_MESSAGES_BYTES, Resync, ResyncReason, RpcEvent},
 };
 use serde_json::{Map, Value, json};
@@ -148,6 +152,9 @@ struct Agent {
     bytes: usize,
     omitted: usize,
     tools: HashMap<String, ToolTrack>,
+    /// What the last `run_wait` record said the run waits for. `agent_end`
+    /// ends a wait without one.
+    wait: Option<TurnWait>,
 }
 
 /// A turn between `turn_start` and `turn_end`.
@@ -463,7 +470,22 @@ impl Translator {
     pub fn preview(&mut self, preview: &TurnPreview, cursor: EventSequence) -> Vec<Out> {
         self.seq = None;
         self.cursor = cursor;
-        if self.live_run() == Some(preview.lease.run_id) {
+        if let Some(agent) = self
+            .agent
+            .as_mut()
+            .filter(|agent| agent.run_id == preview.lease.run_id)
+        {
+            // A wait a newer daemon names is not written: it has no name here.
+            let wait = preview.wait.filter(|wait| {
+                preview.phase == TurnPhase::WaitingForModel && *wait != TurnWait::Unknown
+            });
+            if agent.wait != wait {
+                agent.wait = wait;
+                self.quip(RpcEvent::RunWait {
+                    run_id: preview.lease.run_id,
+                    wait,
+                });
+            }
             match preview.phase {
                 TurnPhase::Compacting if !self.compacting => {
                     self.compacting = true;
@@ -562,6 +584,7 @@ impl Translator {
             bytes: 0,
             omitted: 0,
             tools: HashMap::new(),
+            wait: None,
         });
         self.unsettled = true;
         self.retrying = false;
