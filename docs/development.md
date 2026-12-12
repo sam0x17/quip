@@ -6588,7 +6588,8 @@ lines. A copy over several lines spells each Markdown quote as `> ` and indents
 a nested list item as its source nests it, both less what every selected line
 shares, so a selection inside one quote has no `>`. A table row copies as its
 cells, a tab apart, with a wrapped cell's rows joined. Rows without a recorded
-source, such as the startup header and notices, are copied as drawn.
+source, such as the startup header, the startup listing and notices, are
+copied as drawn.
 
 A right click, Cmd-C (where the terminal sends it), Ctrl-Shift-C, Ctrl-Insert,
 or plain Ctrl-C while a selection shows copy it again, and once the clipboard
