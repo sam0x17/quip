@@ -92,11 +92,6 @@ fn a_flag_quip_does_not_implement_says_so_and_exits_1() {
             &["continue", "--api-key", "sk-test"],
             "Error: --api-key is not supported; configure the endpoint's auth in settings\n",
         ),
-        // `-na` is a flag of its own, not `-n a`.
-        (
-            &["--print", "-na", "hello"],
-            "Error: --no-approve is not supported yet\n",
-        ),
         (
             &["-nc", "-np", "-ns"],
             "Error: --no-context-files is not supported yet\n\

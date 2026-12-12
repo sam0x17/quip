@@ -79,6 +79,7 @@ async fn project_chat(fixture: &Fixture, client: &mut Client, cwd: &Path) -> Ses
             cwd: cwd.to_str().unwrap().into(),
             name: "project trust fixture".into(),
             environment: Some(environment),
+            tools: None,
         }))),
     )
     .await;
@@ -157,6 +158,7 @@ fn open_ephemeral(cwd: &Path, id: SessionId) -> ClientAction {
             cwd: cwd.to_str().unwrap().into(),
             name: String::new(),
             environment: None,
+            tools: None,
         })),
         environment: InlineEnvironment(String::new()),
     }

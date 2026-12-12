@@ -16,6 +16,7 @@ fn flags(tools: Option<ToolFlags>, name: Option<&str>) -> PreparedSetup {
         },
         name: name.map(Into::into),
         tools,
+        approve: None,
     }
 }
 

@@ -260,12 +260,12 @@ fn model_scopes_resolve_as_the_reference_resolves_them() {
     assert!(fixture.scopes.len() >= 30, "{}", fixture.scopes.len());
     for case in &fixture.scopes {
         let scope = resolve_scope(&case.patterns, &models);
-        let found: Vec<(String, Option<PiThinkingLevel>)> = scope
+        let found: Vec<(String, Option<ThinkingLevel>)> = scope
             .models
             .iter()
             .map(|scoped| (name(scoped.model), scoped.thinking))
             .collect();
-        let expected: Vec<(String, Option<PiThinkingLevel>)> = case
+        let expected: Vec<(String, Option<ThinkingLevel>)> = case
             .scoped
             .iter()
             .map(|scoped| (scoped.model.clone(), level(&scoped.thinking)))

@@ -52,6 +52,7 @@ fn create(name: &str, cwd: &str, parent: Option<SessionId>) -> (SessionId, Comma
         cwd: cwd.into(),
         name: name.into(),
         environment: None,
+        tools: None,
     };
     (id, command)
 }

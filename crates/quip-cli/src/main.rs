@@ -2065,7 +2065,7 @@ mod tests {
         .unwrap();
         assert!(arguments.print && arguments.json);
         assert_eq!(arguments.session, Some(last.to_string()));
-        assert_eq!(arguments.tui_mode, TuiMode::Fullscreen);
+        assert_eq!(arguments.tui_mode, Some(TuiMode::Fullscreen));
         for argv in [
             ["quip", "-r", "--resume"],
             ["quip", "-c", "--continue"],
@@ -2075,7 +2075,7 @@ mod tests {
             assert!(chat_target(&arguments).unwrap().is_some(), "{argv:?}");
         }
         let regular = Arguments::try_parse_from(["quip", "status", "--tui-mode=regular"]).unwrap();
-        assert_eq!(regular.tui_mode, TuiMode::Regular);
+        assert_eq!(regular.tui_mode, Some(TuiMode::Regular));
     }
 
     /// `--fork` refuses every other way to choose the chat, in the reference

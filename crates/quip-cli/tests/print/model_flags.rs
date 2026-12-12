@@ -220,7 +220,7 @@ fn a_model_scope_warns_on_stderr_and_reaches_the_chat_before_its_turn() {
             ChatModelChange::Batch(vec![
                 ChatModelChange::Scope(vec!["qwen4-standard".into()]),
                 ChatModelChange::ScopedThinking(
-                    [("qwen4-standard".to_owned(), PiThinkingLevel::Low)].into(),
+                    [("qwen4-standard".to_owned(), ThinkingLevel::Low)].into(),
                 ),
                 ChatModelChange::Model("qwen4-standard".into()),
                 ChatModelChange::Thinking(ReasoningLevel::Low),

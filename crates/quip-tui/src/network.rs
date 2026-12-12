@@ -669,7 +669,7 @@ pub(crate) async fn work(
     // `--approve` and `--no-approve` apply through the trust state, once to
     // each chat the client opens; the other flags through `chat_flags`.
     let approve = setup.approve;
-    let setup = PreparedSetup {
+    let setup = quip_runtime::chat_setup::PreparedSetup {
         approve: None,
         ..setup
     };

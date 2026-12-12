@@ -26,6 +26,7 @@ fn model_and_no_tools() -> PreparedSetup {
         },
         name: None,
         tools: Some(no_tools()),
+        approve: None,
     }
 }
 

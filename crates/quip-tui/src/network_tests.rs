@@ -444,8 +444,14 @@ async fn a_prompt_held_by_a_capacity_probe_says_so_and_retries_the_same_command(
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
         let pending =
-            prompt_pending(session.clone(), branch.clone(), &"after the probe".into(), None)
-                .unwrap();
+            prompt_pending(
+                session.clone(),
+                branch.clone(),
+                &"after the probe".into(),
+                None,
+                None,
+            )
+            .unwrap();
         let ClientAction::StartTurn(request) = &pending.action else {
             panic!()
         };
@@ -4186,6 +4192,7 @@ fn submit(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
         branch,
         text: typed.into(),
         attachments: Vec::new(),
+        supersede: None,
     }
 }
 
@@ -6917,6 +6924,7 @@ async fn a_replaced_selection_is_named_when_a_later_launch_flag_is_refused() {
                 )),
             )
             .await;
+            answer_trust(&mut stream, id).await;
             for _ in 0..3 {
                 let request = read_request(&mut stream).await;
                 let result = match &request.action {
@@ -6980,6 +6988,7 @@ async fn a_replaced_selection_is_named_after_a_retried_bind() {
             .await;
             answer_saved_tools(&mut stream, id, exclude_foo()).await;
             answer_tools_write(&mut stream, id, 1, no_tools()).await;
+            answer_trust(&mut stream, id).await;
             // The connection closes while the history is read.
             let request = read_request(&mut stream).await;
             assert!(matches!(request.action, ClientAction::GetBranch { .. }));

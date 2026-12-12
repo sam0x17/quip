@@ -482,7 +482,7 @@ mod tests {
         let refusal = |settings: &ToolSettings, chain: &[Option<ToolFlags>], tool: &str| {
             tool_selection_refusal(tool, &ToolFilter::resolve(settings, chain)).map(|result| {
                 assert!(result.is_error);
-                let [ContentBlock::Text { text }] = result.content.as_slice() else {
+                let [ContentBlock::Text { text, .. }] = result.content.as_slice() else {
                     panic!("one text block");
                 };
                 assert_eq!(

@@ -227,12 +227,17 @@ fn chat_models(session_id: SessionId) -> ChatModelState {
             thinking: "off".into(),
             context_tokens: 4_096,
             automatic_compaction: false,
+            context_policy: None,
         },
         context_limit: 4_096,
         context_choices: vec![4_096],
         context_reason: String::new(),
         context_hint: String::new(),
+        context_conservative: false,
         default_thinking: None,
+        thinking_default: None,
+        switch_thinking: Default::default(),
+        providers: Vec::new(),
     }
 }
 

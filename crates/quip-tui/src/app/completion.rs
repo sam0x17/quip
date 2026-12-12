@@ -1357,12 +1357,14 @@ mod tests {
         menu
     }
 
-    /// The extension commands the menu offers, in its order.
+    /// The extension commands the menu offers, in its order, without the
+    /// built-in extension commands and skills that follow them.
     fn offered_extensions(menu: &Menu) -> Vec<&str> {
         menu.matches
             .iter()
             .filter_map(|index| index.checked_sub(COMMANDS.len() + menu.templates.len()))
-            .map(|index| menu.extensions[index].0.as_str())
+            .filter_map(|index| menu.extensions.get(index))
+            .map(|(name, _)| name.as_str())
             .collect()
     }
 
@@ -1494,6 +1496,62 @@ mod tests {
         assert!(!menu.open());
     }
 
+    /// Every built-in, `mcp` and the inventory's skills rank together:
+    /// for `/s` and `/se` the names that start with the letters come first,
+    /// in the menu's order when they score alike, then the skills ranked
+    /// by the rest of their names, then the names that hold the letters
+    /// later. The built-ins the trust, effort and permissions batches added
+    /// take their places among them.
+    #[test]
+    fn the_merged_built_ins_and_skills_rank_together_for_s_and_se() {
+        use quip_types::ResourceScope::User;
+        let mut menu = Menu::default();
+        menu.set_inventory(&quip_types::ResourceInventory {
+            skills: vec![
+                skill("fix-slop", "", User),
+                skill("security-review", "", User),
+                skill("simplify", "", User),
+            ],
+            ..Default::default()
+        });
+        let mut offered = |draft: &str| -> Vec<String> {
+            menu.refresh(draft);
+            menu.matches
+                .iter()
+                .map(|&index| menu.command(index).0.to_owned())
+                .collect()
+        };
+        assert_eq!(
+            offered("/s"),
+            [
+                "settings",
+                "scoped-models",
+                "share",
+                "session",
+                "skill:security-review",
+                "skill:simplify",
+                "skill:fix-slop",
+                "resume",
+                "trust",
+                "jobs",
+                "agents",
+                "permissions",
+                "hotkeys",
+            ]
+        );
+        assert_eq!(
+            offered("/se"),
+            [
+                "settings",
+                "session",
+                "skill:security-review",
+                "scoped-models",
+                "share",
+                "resume",
+            ]
+        );
+    }
+
     /// A `skill:` name ranks by the rest of the name, and the ones that
     /// match only with the prefix follow every other match. The orders are
     /// the ones the reference agent's 1.8 autocomplete gives for these names
@@ -1505,6 +1563,7 @@ mod tests {
             description: String::new(),
             argument_hint: None,
             path: "fixture.md".into(),
+            scope: None,
         };
         let mut menu = Menu::default();
         menu.set_templates(
@@ -1546,7 +1605,8 @@ mod tests {
             ["skill:fix-slop", "skill:security-review", "skill:simplify"]
         );
         assert_eq!(offered("/fix"), ["skill:fix-slop"]);
-        // An empty query keeps the menu's order.
+        // An empty query keeps the menu's order, with the built-in
+        // extension command after the templates.
         assert_eq!(
             offered("/")[COMMANDS.len()..],
             [
@@ -1554,6 +1614,7 @@ mod tests {
                 "skill:security-review",
                 "skill:simplify",
                 "skillful",
+                "mcp",
             ]
         );
         let rows = offered("/s");

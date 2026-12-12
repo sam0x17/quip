@@ -1175,9 +1175,10 @@ mod tests {
         let choice = ModelChoice {
             model: Some("claude/opus".into()),
             thinking: Some(ThinkingLevel::Off),
+            scope: None,
         };
         assert_eq!(
-            choice.change(&chat),
+            choice.change(&chat, false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("claude/opus".into()),
                 ChatModelChange::Effort(Some("low".into())),
@@ -1343,7 +1344,7 @@ mod tests {
         // saved for the new model does not replace it.
         assert_eq!(
             choice(Some("qwen4-abliterated"), Some(ThinkingLevel::High))
-                .change(&state(saved.clone())),
+                .change(&state(saved.clone()), false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-abliterated".into()),
                 ChatModelChange::Thinking(ReasoningLevel::High),

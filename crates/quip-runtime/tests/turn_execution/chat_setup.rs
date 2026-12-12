@@ -414,7 +414,7 @@ async fn a_model_scope_starts_a_new_chat_and_leaves_a_used_chat_on_its_model() {
     );
     assert_eq!(
         applied.preferences.scoped_thinking,
-        [("primary".to_owned(), PiThinkingLevel::Low)].into()
+        [("primary".to_owned(), ThinkingLevel::Low)].into()
     );
     assert_eq!(applied.preferences.model.as_deref(), Some("primary"));
     assert_eq!(applied.display.thinking, "low");
@@ -461,7 +461,7 @@ async fn a_model_scope_starts_a_new_chat_and_leaves_a_used_chat_on_its_model() {
     assert_eq!(rescoped.preferences.scoped_models, ["alternate".to_owned()]);
     assert_eq!(
         rescoped.preferences.scoped_thinking,
-        [("alternate".to_owned(), PiThinkingLevel::Xhigh)].into()
+        [("alternate".to_owned(), ThinkingLevel::Xhigh)].into()
     );
     assert_eq!(
         (

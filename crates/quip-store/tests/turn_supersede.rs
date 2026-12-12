@@ -100,6 +100,7 @@ fn calls(ids: &[&str]) -> Message {
             call_id: (*id).into(),
             name: "read".into(),
             arguments: json!({"path": format!("{id}.txt")}),
+            item: None,
         }));
     message
 }
@@ -139,7 +140,7 @@ fn message_text(node: &ConversationNode) -> (Role, Option<&str>, String) {
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -411,6 +412,8 @@ fn the_replaced_turns_open_calls_get_results_before_the_new_turn() {
                 truncated: false,
                 artifact: None,
                 output_offset: 0,
+                printed_bytes: None,
+                output_raw_end: None,
             },
             11,
         )
@@ -495,6 +498,7 @@ fn a_reused_call_id_is_not_answered_with_an_earlier_calls_result() {
             call_id: "c1".into(),
             name: "read".into(),
             arguments: json!({ "path": path }),
+            item: None,
         });
         append(&mut store, &session, &run, reused);
         let paused = set_state(&mut store, &run, RunState::Paused);

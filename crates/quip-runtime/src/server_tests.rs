@@ -343,7 +343,7 @@ async fn a_chats_tool_selection_is_read_by_the_journal_worker_without_admission(
     let admission = Admission::new();
     admission.set_open(false);
     let services = ConnectionServices {
-        resources: crate::resources::SessionResources::new(&paths),
+        resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle::new(sender),
         display_profile: None,
@@ -356,6 +356,7 @@ async fn a_chats_tool_selection_is_read_by_the_journal_worker_without_admission(
         admission: admission.clone(),
         lifecycle,
         engine: mpsc::channel(1).0,
+        idle_limit: None,
         transfer: TransferServices {
             database: guard.paths.database(),
             state: guard.paths.state.clone(),
@@ -447,7 +448,7 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
     let admission = Admission::new();
     admission.set_open(false);
     let services = ConnectionServices {
-        resources: crate::resources::SessionResources::new(&paths),
+        resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle::new(sender),
         display_profile: None,
@@ -460,6 +461,7 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
         admission: admission.clone(),
         lifecycle,
         engine: mpsc::channel(1).0,
+        idle_limit: None,
         transfer: TransferServices {
             database: guard.paths.database(),
             state: guard.paths.state.clone(),

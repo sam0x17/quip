@@ -910,6 +910,7 @@ async fn a_journal_only_daemon_serves_project_trust_and_saves_choices() {
                 cwd: chat.cwd.clone(),
                 name: "child".into(),
                 environment: None,
+                tools: None,
             }),
         )
         .await,

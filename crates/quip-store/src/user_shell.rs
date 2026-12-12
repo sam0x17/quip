@@ -359,6 +359,7 @@ pub(super) fn open_tool_calls(c: &Connection, mut cursor: Option<NodeId>) -> Res
                                     call_id,
                                     name,
                                     arguments,
+                                    ..
                                 } if !responses.contains(&call_id) => {
                                     Some((call_id, name, arguments))
                                 }

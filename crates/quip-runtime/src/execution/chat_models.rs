@@ -2495,6 +2495,7 @@ mod tests {
                 cwd: "/".into(),
                 name: "generation test".into(),
                 environment: None,
+                tools: None,
             };
             journal
                 .call(move |store| {

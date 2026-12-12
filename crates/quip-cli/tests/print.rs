@@ -459,7 +459,7 @@ fn print_mode_sends_the_same_turn_again_while_a_capacity_probe_holds_new_turns()
     let mut command = fixture.command(false);
     let server = std::thread::spawn(move || {
         let (mut stream, run, first) = fixture.prepare(
-            accept(&fixture.listener),
+            fixture.open(),
             Message::text(Role::User, "test input"),
             true,
         );
@@ -1626,8 +1626,17 @@ fn skill_commands_send_the_block_the_template_or_the_typed_text_after_a_skill_th
             }
             let answers = answers.clone();
             let server = std::thread::spawn(move || {
-                let mut stream = accept(&fixture.listener);
+                // Print mode finds the chat `--session` names first, and
+                // reads its tool selection after binding it.
+                let mut stream = if print {
+                    fixture.open()
+                } else {
+                    accept(&fixture.listener)
+                };
                 fixture.bind(&mut stream);
+                if print {
+                    fixture.tools(&mut stream);
+                }
                 fixture.branch(&mut stream);
                 for (index, answer) in answers.into_iter().enumerate() {
                     let request = read(&mut stream);

@@ -986,6 +986,7 @@ async fn extensions_are_listed_only_in_chats_where_they_may_launch() {
             cwd: f.cwd.to_str().unwrap().into(),
             name: "child".into(),
             environment: root.environment,
+            tools: None,
         }))),
     )
     .await;

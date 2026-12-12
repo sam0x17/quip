@@ -563,6 +563,7 @@ async fn recovery_releases_the_engine_wait_of_a_goal_it_paused() {
                     cwd,
                     name: "Goal recovery test".into(),
                     environment: None,
+                    tools: None,
                 }),
                 crate::now_ms(),
             )

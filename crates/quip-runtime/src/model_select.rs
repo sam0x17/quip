@@ -172,7 +172,7 @@ pub fn resolve_model_reference<'m>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopedModel<'m> {
     pub model: &'m ChatModel,
-    pub thinking: Option<PiThinkingLevel>,
+    pub thinking: Option<ThinkingLevel>,
 }
 
 /// The models `--models` selected, in the order its patterns found them,
@@ -287,7 +287,7 @@ pub fn resolve_scope<'m>(patterns: &[String], models: &'m [ChatModel]) -> Scope<
 }
 
 impl<'m> Scope<'m> {
-    fn add(&mut self, model: &'m ChatModel, thinking: Option<PiThinkingLevel>) {
+    fn add(&mut self, model: &'m ChatModel, thinking: Option<ThinkingLevel>) {
         if !self
             .models
             .iter()
