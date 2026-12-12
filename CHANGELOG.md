@@ -10,6 +10,20 @@ journal format or the library APIs.
 
 ### Added
 
+- `quip model install ID [--destination DIR] [--detach]` installs a curated
+  model through the Quip service, which downloads it from Hugging Face,
+  verifies it and keeps going after the command stops or the service
+  restarts, continuing from the files already downloaded. The command shows
+  the download progress and each state; Ctrl-C stops following, not the job.
+  `quip model jobs [--json]` lists the jobs with their state and next step,
+  and `quip model cancel JOB` stops one and keeps its files. One model
+  downloads at a time, and a job shares its lock, directory and receipt with
+  `quip model download`. Not enough disk space, including a 2 GiB margin,
+  stops a job before or during the download with the numbers. The service
+  never uses the Pirate Face mirror: where it would apply, the job stops as
+  `needs_terminal` and names `quip model download ID`. Without a running
+  service, `quip model install` downloads in the terminal. An installed model
+  is used by choosing it in `/settings` on the Model row.
 - `/model` lists the curated models for this platform: the daemon's model
   under **Installed**, each external provider's models under its name, and
   under **Available** the models not installed, with their download size and

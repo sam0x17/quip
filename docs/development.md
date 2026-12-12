@@ -2942,6 +2942,88 @@ read) and `in_use`. `list` adds `verification` (`verified` or `unknown`, with a
 both exit 0. `/model` shows the same models in its **Available** section
 ([Terminal controls](#terminal-controls)).
 
+### Model install jobs
+
+`quip model install ID` installs a curated model through the Quip service:
+the service downloads its files from Hugging Face, verifies them and writes
+the receipt as a job, which keeps running when the command stops. It uses
+the directory, lock (`model-ID.lock` in the config directory) and receipt of
+`quip model download`, through the same code
+(`quip_runtime::models::storage`), so a job and a download in a terminal
+never write the same model at once: whichever comes second waits, the job
+as `queued` and retrying every 30 seconds. `--destination DIRECTORY` saves an
+override first, as for a download. The command follows the job with the
+download progress display and prints each new state on its own line.
+Ctrl-C stops following, not the job, prints how to follow or cancel it and
+exits 130; `--detach` returns as soon as the job starts. When no service is
+running, the model downloads in this terminal as `quip model download ID`
+would, Pirate Face fallback included. An installed model is used like a
+downloaded one: choose it in `/settings` on the Model row, which restarts
+the service to load it; the job's last line says so.
+
+The service downloads one model at a time, with the downloader's four
+workers; later installs wait as `queued`. An install of a model with an
+unfinished job gets that job, whichever client started it, and so does a
+repeated request; one that names another directory is refused until that
+job is cancelled. Each job is a file in `STATE/model-registry/jobs`,
+`ID.json`: schema version 1, private to the user and replaced atomically.
+Records of another schema are left alone and not listed. A job that a
+stopped or crashed service left unfinished is queued again when the service
+starts and continues from the verified and partial files, so no byte is
+downloaded twice where the server gives a strong validator. The newest 32
+finished jobs are kept.
+
+| State | Meaning |
+| --- | --- |
+| `queued` | Waiting for another model's download, for the lock another Quip process holds, or for the service to start again. The message says which. |
+| `checking` | Taking the lock, choosing the directory and checking the files already there and the free space. |
+| `downloading` | Downloading from Hugging Face, with bytes, rate and ETA in `progress`. |
+| `verifying` | Hashing every file against its pinned SHA-256 and writing the receipt. |
+| `installed` | Every file matches its pin. |
+| `failed` | Stopped, with a `failure.kind`: `disk_space`, `download` (such as HTTP 404), `integrity`, `verification`, `storage` or `unsupported`, a message and a next step. |
+| `cancelled` | Stopped by `quip model cancel`. The message says how much is kept and where; the next install continues from it. |
+| `needs_terminal` | Hugging Face failed in a way the Pirate Face fallback could get around (`fallback_reason` above). The next step is `quip model download ID`, which keeps the files already downloaded. |
+
+Before downloading, a job needs room for what it still writes plus a
+margin of 2 GiB or 1% of the file system, whichever is more. It checks the
+free space again after every 1 GiB written, and a disk that fills stops it
+as `failed` with `disk_space`, the bytes needed and free, and the partial
+files kept.
+
+The service never uses the Pirate Face mirror. The fallback first shows a
+privacy notice, and on a terminal waits five seconds for Ctrl-C before any
+swarm contact; a job in the background has nobody to show it to. So a job
+stops as `needs_terminal` instead, and the download in a terminal shows the
+notice. CI fails if daemon code names the mirror's module or its fetch
+([Feature boundaries](#feature-boundaries)).
+
+`quip model jobs` lists the jobs newest first: ID, model, state and
+progress, then the message and next step. `--json` prints
+`{"service": "running", "jobs": [...]}`, with each job as the protocol sends
+it. Without a running service it reads the records instead (`service` is
+`not_running`), and a service from before model jobs gives `older`; both add
+a `message`. `quip model cancel JOB` takes the ID, a unique start of it of at
+least four characters, or a model ID with an unfinished job, and prints how
+the job ended.
+
+Clients reach the jobs through the additive `Models` family:
+`ClientAction::Models(ModelCommand)` with `jobs` (and `since_revision` for
+cheap polling), `job`, `install` and `cancel`, answered by
+`ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. It
+left `PROTOCOL_VERSION` at 10. A service from before it answers
+`invalid_request` ("the daemon cannot read this request"), which clients
+show as the state "This Quip service is older than model installs; it
+updates at its next restart." with `quip restart` and `quip model download
+ID` as next steps.
+
+`quip model install` exits 0 once the model is installed or the job started
+with `--detach`; 7 for an ID that is not a curated model or a job that is
+gone; 3 when the job cannot run (not enough disk space, an unusable
+directory, a platform where Quip manages no engine, another directory for a
+model already being installed) or the service is older; 8 for
+`needs_terminal`, or a service that stopped and did not come back; 1 for
+other failures and a job another client cancelled; and 130 for Ctrl-C.
+
 ### Download retries and transport failures
 
 Every verified download retries failures that are likely to clear: model
@@ -3005,11 +3087,11 @@ Hugging Face stays the only source unless it fails in one of the ways
 `fallback_reason` lists above. Lightpanda, the oMLX environment and Linux
 backend files keep the plain downloader and never fall back. The daemon
 (`quip daemon run`) is the same binary, so `mirror` is built into it too,
-but no daemon code calls `mirror::fetch_model` today. When daemon jobs
-download models (model-install MIA2), they must pass `Fallback::Off` until
-the protocol can carry the notice to a client and its answer back. Until
-then CI fails if daemon code names the fallback
-([Feature boundaries](#feature-boundaries)).
+but no daemon code calls `mirror::fetch_model`: its model install jobs
+download from Hugging Face only, through the plain downloader, and stop as
+`needs_terminal` where the fallback would apply
+([Model install jobs](#model-install-jobs)). CI fails if daemon code names
+the fallback ([Feature boundaries](#feature-boundaries)).
 
 When the fallback applies, the CLI prints on their own lines, above the
 progress bar:
