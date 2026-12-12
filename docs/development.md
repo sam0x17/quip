@@ -6982,12 +6982,14 @@ In fullscreen, the images in view are placed after each frame, in the same
 synchronized update, and cut where the view cuts them. A frame that moves an
 image, or draws over its cells, deletes the placements and places the images
 again. The search box hides an image it overlaps; flashes, the selection and
-the jump button are drawn under images. The terminal keeps the images out of
-view, at most 16 of them with 32 MiB of data and 64 MiB decoded, so scrolling
-back places them without sending them again; a new window size sends them
-again. Leaving fullscreen, for the shell, an external editor, a suspend or the
-regular layout, deletes them all; the rows an exit leaves in the terminal
-print the images the client holds, as the reference agent's do.
+the jump button are drawn under images. The client keeps every image within a
+screen of the view, however large, so it reads each of them once while the
+view stays. The client and the terminal also keep at most 16 other images,
+with 32 MiB of data and 64 MiB decoded, so scrolling back places them without
+sending them again; a new window size sends them again. Leaving fullscreen,
+for the shell, an external editor, a suspend or the regular layout, deletes
+them all; the rows an exit leaves in the terminal print the images the client
+holds, as the reference agent's do.
 
 In the regular layout, an image is printed over the rows kept for it once the
 client has read it while its first row is still on the screen. Rows in

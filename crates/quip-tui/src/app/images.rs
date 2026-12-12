@@ -5,8 +5,10 @@
 //! reference agent's fullscreen renderer does, a frame whose images moved, changed or were drawn
 //! over deletes every placement and places each image in view again; an image the terminal does
 //! not hold yet is sent first. A new terminal size clears the screen, after which kitty may have
-//! freed the images, so they are sent again. Images out of view stay in the terminal within the
-//! cache's bounds, and an image the cache drops is deleted there too.
+//! freed the images, so they are sent again. The client reads the images within a screen of the
+//! view and keeps them while the view wants them, whatever the cache's bounds, so that it never
+//! drops an image only to read it again; the bounds apply to the others, which stay in the
+//! terminal too, and an image the cache drops is deleted there.
 //!
 //! In the regular layout an image is printed with its rows, as the reference agent prints it,
 //! once the client holds it while its rows are still on the screen. Rows in scrollback cannot
@@ -33,6 +35,7 @@ use ratatui::{buffer::Buffer, layout::Rect, text::Line};
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
     sync::Arc,
 };
 use tokio::sync::mpsc;
@@ -113,6 +116,18 @@ impl App {
         }
     }
 
+    /// The document rows whose images the client reads and keeps: those in view, and in
+    /// fullscreen those within a screen of it, which scrolling soon shows.
+    fn image_window(&self) -> Range<usize> {
+        let shown = &self.view.shown;
+        let margin = if self.fullscreen { shown.len() } else { 0 };
+        let end = shown
+            .end
+            .saturating_add(margin)
+            .min(self.view.sources.len());
+        shown.start.saturating_sub(margin).min(end)..end
+    }
+
     /// Read the next image in or near the view that the client neither holds nor knows it
     /// cannot draw, nearest the view first, when the worker's queue has room.
     pub(super) fn fetch_images(&mut self, actions: &mpsc::Sender<Action>) {
@@ -120,10 +135,7 @@ impl App {
             return;
         }
         let shown = self.view.shown.clone();
-        let margin = if self.fullscreen { shown.len() } else { 0 };
-        let wanted =
-            |row: &usize| *row + margin >= shown.start && *row < shown.end.saturating_add(margin);
-        let mut rows: Vec<usize> = (0..self.view.sources.len()).filter(wanted).collect();
+        let mut rows: Vec<usize> = self.image_window().collect();
         // Rows in view first, then those nearest it.
         rows.sort_by_key(|&row| {
             if row < shown.start {
@@ -238,6 +250,7 @@ impl App {
         size: (u16, u16),
         covered: Option<Rect>,
     ) {
+        let window = self.image_window();
         let mut placements = std::mem::take(&mut self.images.candidates);
         placements.retain_mut(|placement| {
             let area = Rect::new(
@@ -295,12 +308,8 @@ impl App {
             }
             images.placed = placements;
         }
-        let in_view: HashSet<Arc<str>> = images
-            .placed
-            .iter()
-            .map(|placement| placement.key.clone())
-            .collect();
-        for id in images.cache.trim(|key| in_view.contains(key)) {
+        let wanted = wanted(&self.view.sources, window);
+        for id in images.cache.trim(|key| wanted.contains(key)) {
             if images.uploaded.remove(&id) {
                 images.commands.push_str(&kitty::delete(id));
             }
@@ -405,17 +414,8 @@ impl App {
             kept.extend(printed);
         } else {
             // The cache keeps the images on the screen; the printed ones keep their own data.
-            let shown = self.view.shown.clone();
-            let in_view: HashSet<&str> = self
-                .view
-                .sources
-                .get(shown)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|source| source.image.as_ref())
-                .map(|image| image.source.sha256.as_str())
-                .collect();
-            self.images.cache.trim(|key| in_view.contains(key));
+            let wanted = wanted(&self.view.sources, self.image_window());
+            self.images.cache.trim(|key| wanted.contains(key));
         }
         self.images.printed = kept;
         rows
@@ -425,6 +425,18 @@ impl App {
     pub(super) fn measure_cells(&mut self) {
         self.images.cell = CellSize::current();
     }
+}
+
+/// The images with rows in `window` of the document whose rows come from `sources`, which the
+/// cache keeps whatever its bounds.
+fn wanted(sources: &[RowSource], window: Range<usize>) -> HashSet<&str> {
+    sources
+        .get(window)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|source| source.image.as_ref())
+        .map(|image| image.source.sha256.as_str())
+        .collect()
 }
 
 #[cfg(test)]

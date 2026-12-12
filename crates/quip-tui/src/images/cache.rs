@@ -1,15 +1,16 @@
 //! The images the client has made ready, least recently used first, each with the ID the
-//! terminal knows it by. Images out of view are kept within the reference agent's bounds for
-//! the images a terminal holds: 16 images, 32 MiB of transmission and 64 MiB decoded.
+//! terminal knows it by. The images the view wants stay; the others are kept within the
+//! reference agent's bounds for the images a terminal holds: 16 images, 32 MiB of transmission
+//! and 64 MiB decoded.
 
 use super::Prepared;
 use std::sync::Arc;
 
-/// The most images kept out of view.
+/// The most images kept that the view does not want.
 pub(crate) const MAX_IMAGES: usize = 16;
-/// The most base64 bytes kept out of view.
+/// The most base64 bytes kept of images the view does not want.
 pub(crate) const MAX_TRANSMISSION_BYTES: u64 = 32 * 1024 * 1024;
-/// The most decoded bytes, four a pixel, kept out of view.
+/// The most decoded bytes, four a pixel, kept of images the view does not want.
 pub(crate) const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The largest image ID: Konsole reads IDs as signed 32-bit integers.
@@ -63,14 +64,14 @@ impl Cache {
         id
     }
 
-    /// Drop the least recently used images that `in_view` does not name until those out of
-    /// view are within the bounds. Returns the IDs dropped.
-    pub(crate) fn trim(&mut self, in_view: impl Fn(&str) -> bool) -> Vec<u32> {
-        let out_of_view = |entry: &Entry| !in_view(&entry.key);
+    /// Drop the least recently used images that `wanted` does not name until the others are
+    /// within the bounds. Returns the IDs dropped.
+    pub(crate) fn trim(&mut self, wanted: impl Fn(&str) -> bool) -> Vec<u32> {
+        let unwanted = |entry: &Entry| !wanted(&entry.key);
         let mut count = 0;
         let mut transmission = 0;
         let mut decoded = 0;
-        for entry in self.entries.iter().filter(|entry| out_of_view(entry)) {
+        for entry in self.entries.iter().filter(|entry| unwanted(entry)) {
             count += 1;
             transmission += entry.image.base64.len() as u64;
             decoded += entry.image.decoded_bytes();
@@ -82,7 +83,7 @@ impl Cache {
                 || transmission > MAX_TRANSMISSION_BYTES
                 || decoded > MAX_DECODED_BYTES)
         {
-            if !out_of_view(&self.entries[index]) {
+            if !unwanted(&self.entries[index]) {
                 index += 1;
                 continue;
             }

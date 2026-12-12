@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     app::tests::{attached, redraw},
-    images::prepare,
+    images::{
+        cache::{MAX_IMAGES, MAX_TRANSMISSION_BYTES},
+        prepare,
+    },
     network::Update,
 };
 use quip_types::{
@@ -552,4 +555,127 @@ fn the_rows_left_at_exit_print_the_images_the_client_holds() {
         app.images.cache.get(&image.sha256).unwrap().1.base64
     );
     assert_eq!(lines[first].width(), 0);
+}
+
+/// Images of `dimensions` under hashes of their own, each made ready as `base64` bytes of data.
+fn fakes(
+    count: usize,
+    dimensions: ImageDimensions,
+    base64: usize,
+) -> Vec<(BlobRef, ImageDimensions, Arc<Prepared>)> {
+    let data: Arc<str> = "A".repeat(base64).into();
+    (0..count)
+        .map(|index| {
+            let source = BlobRef {
+                sha256: format!("{index:064}"),
+                byte_length: 100,
+                media_type: "image/png".into(),
+            };
+            let prepared = Arc::new(Prepared {
+                base64: data.clone(),
+                dimensions,
+            });
+            (source, dimensions, prepared)
+        })
+        .collect()
+}
+
+/// In fullscreen the client reads the images within a screen of the view once each, and keeps
+/// them while the view stays, however many there are and however large: the cache's bounds
+/// apply to the images the view does not want, so it does not drop the nearest image to make
+/// room for the next one and read it again in turn.
+#[test]
+fn images_read_for_the_view_are_read_once_while_it_stays() {
+    let wide = ImageDimensions {
+        width: 2000,
+        height: 100,
+    };
+    // 32 MB decoded, in four rows.
+    let large = ImageDimensions {
+        width: 8000,
+        height: 1000,
+    };
+    let half = (MAX_TRANSMISSION_BYTES / 2) as usize;
+    // The images, and how many the cache keeps once the view leaves them.
+    let cases = [
+        // More images than the cache keeps out of view.
+        (fakes(MAX_IMAGES + 2, wide, 4), MAX_IMAGES),
+        // More data than it keeps: 36 MiB.
+        (fakes(3, wide, half - half / 4), 2),
+        // More decoded pixels than it keeps: 96 MB.
+        (fakes(3, large, 4), 2),
+        // One image larger decoded than the bound alone: 72 MB.
+        (
+            fakes(
+                1,
+                ImageDimensions {
+                    width: 6000,
+                    height: 3000,
+                },
+                4,
+            ),
+            0,
+        ),
+    ];
+    for (images, kept) in cases {
+        let sources: Vec<_> = images
+            .iter()
+            .map(|(source, size, _)| (source.clone(), *size))
+            .collect();
+        let mut app = chat(&sources, 60);
+        let mut terminal = Terminal::new(TestBackend::new(80, 120)).unwrap();
+        redraw(&mut app, &mut terminal);
+        app.scroll.scroll_to(0, true);
+        redraw(&mut app, &mut terminal);
+        // Every image is below the view, within a screen of it.
+        let shown = app.view.shown.clone();
+        let anchors: Vec<usize> = app
+            .view
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| source.image.as_ref().is_some_and(|image| image.row == 0))
+            .map(|(row, _)| row)
+            .collect();
+        assert_eq!(anchors.len(), images.len());
+        assert!(
+            anchors
+                .iter()
+                .all(|&row| row >= shown.end && row < shown.end + shown.len()),
+            "{anchors:?} {shown:?}"
+        );
+        let mut reads = Vec::new();
+        for _ in 0..3 * images.len() {
+            let Some(source) = fetched(&mut app) else {
+                break;
+            };
+            let (_, _, prepared) = images
+                .iter()
+                .find(|(image, _, _)| *image == source)
+                .unwrap();
+            reads.push(source.sha256.clone());
+            app.update(Update::ImageFetched(source.sha256, Ok(prepared.clone())));
+            redraw(&mut app, &mut terminal);
+        }
+        assert_eq!(reads.len(), images.len(), "{reads:?}");
+        assert_eq!(
+            reads.iter().collect::<HashSet<_>>().len(),
+            images.len(),
+            "{reads:?}"
+        );
+        assert_eq!(fetched(&mut app), None);
+        // A short window at the end of the chat no longer wants them, and the cache drops
+        // them to its bounds.
+        terminal.backend_mut().resize(80, 20);
+        redraw(&mut app, &mut terminal);
+        let end = app.view.sources.len();
+        app.scroll.scroll_to(end, true);
+        redraw(&mut app, &mut terminal);
+        let view = app.view.shown.clone();
+        assert!(
+            anchors.iter().all(|&row| row + view.len() < view.start),
+            "{anchors:?} {view:?}"
+        );
+        assert_eq!(app.images.cache.len(), kept);
+    }
 }
