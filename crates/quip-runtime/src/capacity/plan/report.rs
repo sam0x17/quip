@@ -2,9 +2,10 @@
 //! without a daemon or an engine.
 
 use super::{
-    DeviceFree, FallbackHost, InstanceCost, MacInstanceInputs, PIPELINE_MODE, ProjectorPlacement,
-    QWEN4_MAC_INSTANCE_ESTIMATE, QuantizationInputs, conservative_fallback, instance_context,
-    mib_floor, plan_linux_instances, plan_mac_instances, plan_quantization,
+    DeviceFree, FallbackHost, GpuHolding, InstanceCost, MacInstanceInputs, PIPELINE_MODE,
+    PipelineMode, ProjectorPlacement, QWEN4_MAC_INSTANCE_ESTIMATE, QuantizationInputs,
+    conservative_fallback, instance_context, mib_floor, plan_linux_instances, plan_mac_instances,
+    plan_quantization,
     vram::{OverheadEstimate, available_vram},
 };
 use crate::{
@@ -12,12 +13,13 @@ use crate::{
         CapacityProbeReport, CapacityTarget, HostFact, ProbeAlternative, QuantizationCandidate,
         ReceiptLookup, VramFit, fingerprint, grouped,
         host::{
-            DetectedGpus, Eligibility, EligibilityOptions, GpuChoice, GpuFacts, GpuInventory,
-            GpuSetFacts, HostFacts, SelectedGpu, gpu::GpuComputeApp,
+            DetectedGpus, Eligibility, EligibilityOptions, Exclusion, GpuChoice, GpuFacts,
+            GpuInventory, GpuSetFacts, HostFacts, SelectedGpu, gpu::GpuComputeApp,
         },
         join_labels, read_report,
         stale::{short, staleness_with_facts},
         utc_date,
+        validations::{self, Earlier},
     },
     engine::{llama_weights::GgufTier, omlx::maximum_instances_for_memory},
     settings::{
@@ -151,6 +153,44 @@ pub struct PlanEligibility {
     pub unmet: Vec<String>,
     pub notices: Vec<String>,
     pub gpu: Option<PlanGpu>,
+    /// Every GPU the driver lists, in the order it lists them, on a host
+    /// that lists more than one; empty otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<PlanListedGpu>,
+}
+
+/// One GPU of a host that lists several.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanListedGpu {
+    /// The `nvidia-smi` index, when the detail query gave it.
+    pub index: Option<u32>,
+    /// Such as `GPU 0 (GPU-e97ced9a…)`.
+    pub label: String,
+    pub name: String,
+    pub memory_total_mib: Option<u64>,
+    /// `memory.free` now.
+    pub free_mib: Option<u64>,
+    /// It can run the model, whether or not `capacity.gpus` chooses it.
+    pub eligible: bool,
+    /// Why the model does not use it, such as `compute 6.1, needs 8.9`;
+    /// absent for a used GPU.
+    pub reason: Option<String>,
+    pub used: bool,
+    /// Its CUDA index when used: its place in the launch's order.
+    pub cuda_index: Option<u32>,
+    /// The first and last layer it holds of a split; absent on one GPU,
+    /// which holds every layer, and when no tier is chosen.
+    pub layers: Option<[u32; 2]>,
+    /// It holds the vision projector.
+    pub projector: bool,
+    /// It holds the output layer.
+    pub output: bool,
+    /// What it holds, for the text; `None` when unused or unknown.
+    #[serde(skip)]
+    pub holding: Option<GpuHolding>,
+    /// It is used but is not a qualified model.
+    #[serde(skip)]
+    pub unqualified: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -278,6 +318,37 @@ pub struct PlanPrediction {
     pub vram: Option<PlanVram>,
     /// Where the planning estimates come from.
     pub estimate: Option<String>,
+    /// Each GPU of a split across several, in CUDA order, at
+    /// `context_tokens`; empty on one GPU.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<PlanDevice>,
+    /// The split's `tensor-split` counts; empty on one GPU.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tensor_split: Vec<u32>,
+    /// The split's pipeline parallelism, `on` or `off`; absent on one GPU.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<PipelineMode>,
+}
+
+/// One GPU's memory in a split's prediction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanDevice {
+    pub cuda_index: u32,
+    pub label: String,
+    /// `memory.free` with Quip's own worker unloaded.
+    pub free_bytes: u64,
+    /// The memory Quip's own worker holds on the GPU, which `free_bytes`
+    /// counts as free.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub quip_worker_bytes: u64,
+    /// Free memory less the 1,024 MiB reserve and 32 MiB creep allowance.
+    pub available_bytes: u64,
+    /// The GPU's predicted share at the plan's context.
+    pub predicted_bytes: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -412,7 +483,22 @@ impl ProbePlan {
                 line(format!("  - {unmet}"));
             }
         }
-        if let Some(gpu) = &self.eligibility.gpu {
+        for gpu in &self.eligibility.gpus {
+            line(format!(
+                "  {}: {}, {} total, {} free; {}",
+                gpu.label,
+                gpu.name,
+                optional_mib(gpu.memory_total_mib),
+                optional_mib(gpu.free_mib),
+                gpu.role()
+            ));
+        }
+        if let Some(gpu) = self
+            .eligibility
+            .gpu
+            .as_ref()
+            .filter(|_| self.eligibility.gpus.is_empty())
+        {
             line(format!(
                 "  GPU: {}, {} total, {} free{}",
                 gpu.name,
@@ -512,18 +598,35 @@ impl ProbePlan {
         if let Some(tokens) = prediction.output_tokens {
             line(format!("  Output: {} tokens", grouped(u64::from(tokens))));
         }
-        if let Some(vram) = &prediction.vram {
-            let free = if vram.quip_worker_bytes > 0 {
-                format!(
-                    "{} MiB free with Quip's worker unloaded ({} MiB free now)",
-                    grouped(mib_floor(vram.free_bytes)),
-                    grouped(mib_floor(
-                        vram.free_bytes.saturating_sub(vram.quip_worker_bytes)
-                    ))
-                )
-            } else {
-                format!("{} MiB free", grouped(mib_floor(vram.free_bytes)))
-            };
+        if !prediction.devices.is_empty() {
+            line(format!(
+                "  GPU memory per GPU, at {} tokens:",
+                grouped(prediction.context_tokens.unwrap_or(0))
+            ));
+            for device in &prediction.devices {
+                line(format!(
+                    "  - {}: {}, {} MiB available to the worker, {} MiB predicted",
+                    short_label(&device.label),
+                    free_text(device.free_bytes, device.quip_worker_bytes),
+                    grouped(mib_floor(device.available_bytes)),
+                    grouped(device.predicted_bytes.div_ceil(1 << 20))
+                ));
+            }
+            if !prediction.tensor_split.is_empty() {
+                let counts: Vec<String> = prediction
+                    .tensor_split
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                line(format!(
+                    "  Tensor split: {} of {} llama.cpp layer slots; pipeline parallelism {}",
+                    counts.join(", "),
+                    prediction.tensor_split.iter().sum::<u32>(),
+                    prediction.pipeline.unwrap_or(PIPELINE_MODE).as_str()
+                ));
+            }
+        } else if let Some(vram) = &prediction.vram {
+            let free = free_text(vram.free_bytes, vram.quip_worker_bytes);
             let mut text = format!(
                 "  GPU memory: {free}, {} MiB available to the worker",
                 grouped(mib_floor(vram.available_bytes))
@@ -580,7 +683,12 @@ impl ProbePlan {
         }
         if let Some(estimate) = &prediction.estimate {
             line(format!(
-                "  Coefficients: {estimate}; a probe measures them."
+                "  Coefficients: {estimate}{}; a probe measures them.",
+                if prediction.devices.is_empty() {
+                    ""
+                } else {
+                    ", with per-GPU shares from the GGUF layer sizes"
+                }
             ));
         }
         line(String::new());
@@ -619,11 +727,57 @@ fn optional_mib(mib: Option<u64>) -> String {
     mib.map_or("unknown".into(), |mib| format!("{} MiB", grouped(mib)))
 }
 
+/// `24,066 MiB free`, or with Quip's worker on the GPU, `24,066 MiB free
+/// with Quip's worker unloaded (5,041 MiB free now)`.
+fn free_text(free_bytes: u64, quip_worker_bytes: u64) -> String {
+    if quip_worker_bytes > 0 {
+        format!(
+            "{} MiB free with Quip's worker unloaded ({} MiB free now)",
+            grouped(mib_floor(free_bytes)),
+            grouped(mib_floor(free_bytes.saturating_sub(quip_worker_bytes)))
+        )
+    } else {
+        format!("{} MiB free", grouped(mib_floor(free_bytes)))
+    }
+}
+
+/// `GPU 0` of `GPU 0 (GPU-e97ced9a…)`; a label without an index stays
+/// whole.
+fn short_label(label: &str) -> &str {
+    label
+        .split_once(" (")
+        .filter(|(short, _)| short.starts_with("GPU "))
+        .map_or(label, |(short, _)| short)
+}
+
+impl PlanListedGpu {
+    /// What the GPU does for the model: `CUDA0, layers 0–19 and the vision
+    /// projector`, or why the model does not use it.
+    fn role(&self) -> String {
+        match (self.cuda_index, &self.reason) {
+            (Some(cuda), _) => {
+                let mut role = format!("CUDA{cuda}");
+                if let Some(holding) = &self.holding {
+                    role.push_str(", ");
+                    role.push_str(&holding.text());
+                }
+                if self.unqualified {
+                    role.push_str("; not a qualified model");
+                }
+                role
+            }
+            (None, Some(reason)) => format!("not used, {reason}"),
+            (None, None) => "not used".into(),
+        }
+    }
+}
+
 fn eligibility_section(eligibility: &Eligibility, free_mib: Option<u64>) -> PlanEligibility {
     PlanEligibility {
         eligible: eligibility.unmet.is_empty(),
         unmet: eligibility.unmet.iter().map(|unmet| unmet.line()).collect(),
         notices: eligibility.notices.clone(),
+        gpus: Vec::new(),
         gpu: eligibility.gpu.as_ref().map(|gpu| PlanGpu {
             name: gpu.device.name.clone(),
             memory_total_mib: gpu.device.memory_total_mib,
@@ -633,14 +787,17 @@ fn eligibility_section(eligibility: &Eligibility, free_mib: Option<u64>) -> Plan
     }
 }
 
-/// The receipt section and whether the profile has a matching receipt.
-/// `facts` are the plan's host facts, which a stale receipt's report is
-/// compared with.
+/// The receipt section and whether a measurement sets the profile's
+/// ceiling: a matching receipt or, with `earlier`, what the earlier
+/// measurements give a launch for a missing or stale one (a restored or
+/// carried-over receipt, or a provisional floor). `facts` are the plan's
+/// host facts, which a stale receipt's report is compared with.
 fn receipt_section(
     target: &CapacityTarget,
     lookup: ReceiptLookup,
     report: Option<&CapacityProbeReport>,
     facts: &[HostFact],
+    earlier: Option<Earlier>,
 ) -> (PlanReceipt, bool) {
     let mut section = PlanReceipt {
         state: "missing",
@@ -709,7 +866,33 @@ fn receipt_section(
         section.instances = Some(receipt.profile.instances);
         section.measured_on = Some(utc_date(receipt.measured_at_ms));
     }
-    let capacity = target.resolve_lookup(lookup);
+    let capacity = match earlier {
+        Some(earlier) => {
+            if let Some(restored) = earlier.restored() {
+                matched = true;
+                let _ = write!(
+                    section.explanation,
+                    " An earlier measurement of {} tokens from {} matches this host and \
+                     profile; the next engine start restores it.",
+                    grouped(restored.context_tokens),
+                    utc_date(restored.measured_at_ms)
+                );
+            } else if let Some(floor) = earlier.floor {
+                matched = true;
+                let _ = write!(
+                    section.explanation,
+                    " The measurement of {} tokens on {} GPU{} from {} sets a provisional \
+                     ceiling until a probe measures the GPUs this profile uses.",
+                    grouped(floor.tokens),
+                    floor.gpus,
+                    if floor.gpus == 1 { "" } else { "s" },
+                    utc_date(floor.measured_at_ms)
+                );
+            }
+            target.resolve_with_floor(earlier.lookup, earlier.floor)
+        }
+        None => target.resolve_lookup(lookup),
+    };
     section.effective_context_tokens = Some(capacity.limit);
     section.effective_cause = Some(capacity.cause());
     (section, matched)
@@ -730,6 +913,9 @@ fn empty_prediction() -> PlanPrediction {
         reasons: Vec::new(),
         vram: None,
         estimate: None,
+        devices: Vec::new(),
+        tensor_split: Vec::new(),
+        pipeline: None,
     }
 }
 
@@ -757,6 +943,7 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
         target.lookup(context.state_dir),
         report.as_ref(),
         &context.facts.fingerprint_facts(),
+        None,
     );
     let model_limit = u64::from(entry.mac_profile.context_tokens);
     let cost = report
@@ -912,77 +1099,129 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()
         .flatten();
-    let (receipt, matched) = receipt_section(
-        &target,
-        target.lookup(context.state_dir),
-        report.as_ref(),
-        &context.facts.fingerprint_facts(),
-    );
+    let host_facts = context.facts.fingerprint_facts();
+    let lookup = target.lookup(context.state_dir);
+    // A launch restores, carries over or floors from earlier measurements,
+    // so the plan's effective ceiling does too, without writing.
+    let earlier = validations::resolve(context.state_dir, &target, &host_facts, lookup.clone());
+    let (receipt, matched) =
+        receipt_section(&target, lookup, report.as_ref(), &host_facts, Some(earlier));
     let eligibility = Eligibility::llama(
         context.facts,
         context.gpus,
         context.options,
         &context.settings.capacity.gpus,
     );
-    let mut notes = Vec::new();
-    let uuid = eligibility.gpu.as_ref().map(|gpu| gpu.device.uuid.clone());
-    let free_mib = uuid
+    let used: Vec<&SelectedGpu> = eligibility
+        .gpus
         .as_ref()
-        .and_then(|uuid| match context.gpus.free_memory() {
-            Ok(rows) => rows
-                .into_iter()
-                .find(|row| &row.uuid == uuid)
-                .and_then(|row| row.free_mib),
+        .map(|selection| selection.launched().iter().collect())
+        .unwrap_or_default();
+    let split = used.len() > 1;
+    // `the GPU` or `the GPUs` in notes.
+    let the_gpus = if split { "the GPUs" } else { "the GPU" };
+    let mut notes = Vec::new();
+    let free_rows = if used.is_empty() {
+        Vec::new()
+    } else {
+        match context.gpus.free_memory() {
+            Ok(rows) => rows,
             Err(error) => {
-                notes.push(format!("Could not read the GPU's free memory: {error}."));
-                None
+                notes.push(format!(
+                    "Could not read {} free memory: {error}.",
+                    if split { "the GPUs'" } else { "the GPU's" }
+                ));
+                Vec::new()
             }
-        });
+        }
+    };
+    let free_of = |uuid: &str| {
+        free_rows
+            .iter()
+            .find(|row| row.uuid == uuid)
+            .and_then(|row| row.free_mib)
+    };
+    let free_mib = eligibility
+        .gpu
+        .as_ref()
+        .and_then(|gpu| free_of(&gpu.device.uuid));
     // A probe stops Quip's own worker before it measures, so the plan
-    // counts the worker's memory as free. Other compute processes stay.
-    let mut quip_worker_mib = 0;
-    if let Some(uuid) = &uuid {
+    // counts the worker's memory as free on each GPU. Other compute
+    // processes stay.
+    let mut quip_worker_mib = vec![0; used.len()];
+    if !used.is_empty() {
         match context.gpus.compute_apps() {
             Ok(apps) => {
                 let (quip, others): (Vec<_>, Vec<_>) = apps
                     .iter()
-                    .filter(|app| &app.gpu_uuid == uuid)
+                    .filter(|app| used.iter().any(|gpu| gpu.device.uuid == app.gpu_uuid))
                     .partition(|app| (context.quip_process)(app.pid));
-                let used = |apps: &[&GpuComputeApp]| -> u64 {
+                let used_mib = |apps: &[&GpuComputeApp]| -> u64 {
                     apps.iter().filter_map(|app| app.used_mib).sum()
                 };
                 if quip.iter().any(|app| app.used_mib.is_none()) {
-                    notes.push(
-                        "Quip's own llama.cpp worker is on the GPU, but the driver does not \
+                    notes.push(format!(
+                        "Quip's own llama.cpp worker is on {the_gpus}, but the driver does not \
                          report its memory, so the prediction uses the memory free now; more \
                          is free once the worker unloads."
-                            .into(),
-                    );
+                    ));
                 } else if !quip.is_empty() {
-                    quip_worker_mib = used(&quip);
+                    for (slot, gpu) in used.iter().enumerate() {
+                        let on: Vec<&GpuComputeApp> = quip
+                            .iter()
+                            .copied()
+                            .filter(|app| app.gpu_uuid == gpu.device.uuid)
+                            .collect();
+                        quip_worker_mib[slot] = used_mib(&on);
+                    }
                     notes.push(format!(
                         "Quip's own llama.cpp worker uses {} MiB of GPU memory. A probe stops it \
                          before measuring, so the prediction counts that memory as free.",
-                        grouped(quip_worker_mib)
+                        grouped(quip_worker_mib.iter().sum())
                     ));
                 }
                 if !others.is_empty() {
-                    let one = others.len() == 1;
+                    let mut pids: Vec<u32> = others.iter().map(|app| app.pid).collect();
+                    pids.sort_unstable();
+                    pids.dedup();
+                    let one = pids.len() == 1;
                     notes.push(format!(
                         "{} compute process{} outside Quip use{} {} MiB of GPU memory; the \
                          prediction uses the memory free beside {}.",
-                        others.len(),
+                        pids.len(),
                         if one { "" } else { "es" },
                         if one { "s" } else { "" },
-                        grouped(used(&others)),
+                        grouped(used_mib(&others)),
                         if one { "it" } else { "them" },
                     ));
                 }
             }
-            Err(error) => notes.push(format!("Could not list the GPU's processes: {error}.")),
+            Err(error) => notes.push(format!(
+                "Could not list {} processes: {error}.",
+                if split { "the GPUs'" } else { "the GPU's" }
+            )),
         }
     }
-    let plan_free_mib = free_mib.map(|mib| mib.saturating_add(quip_worker_mib));
+    // Each used GPU's free memory with Quip's worker unloaded, in CUDA
+    // order; `None` when any is unknown.
+    let devices: Option<Vec<DeviceFree>> = used
+        .iter()
+        .zip(&quip_worker_mib)
+        .map(|(gpu, worker)| {
+            Some(DeviceFree {
+                uuid: gpu.device.uuid.clone(),
+                label: gpu.label(),
+                memory_total_mib: gpu.device.memory_total_mib,
+                free_bytes: free_of(&gpu.device.uuid)?
+                    .saturating_add(*worker)
+                    .saturating_mul(super::MIB),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|devices| !devices.is_empty());
+    let plan_free_bytes = devices
+        .as_ref()
+        .map(|devices| devices.iter().map(|device| device.free_bytes).sum::<u64>());
 
     // The model's own limit, never the pin, which a split's counts would
     // follow.
@@ -995,19 +1234,18 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         candidate.backend_source_revision,
     );
     let mut chosen_model = None;
-    match (plan_free_mib, overhead) {
-        (Some(free_mib), Some(overhead)) => {
-            let free_bytes = free_mib.saturating_mul(super::MIB);
-            let gpu = eligibility.gpu.as_ref();
+    // What each used GPU holds of the chosen tier, in CUDA order.
+    let mut holdings: Vec<GpuHolding> = if split {
+        Vec::new()
+    } else {
+        vec![GpuHolding::whole()]
+    };
+    match (devices, overhead) {
+        (Some(devices), Some(overhead)) => {
             let plan = plan_quantization(
                 linux_ladder(entry),
                 &QuantizationInputs {
-                    devices: vec![DeviceFree {
-                        uuid: uuid.clone().unwrap_or_default(),
-                        label: gpu.map(SelectedGpu::label).unwrap_or_default(),
-                        memory_total_mib: gpu.and_then(|gpu| gpu.device.memory_total_mib),
-                        free_bytes,
-                    }],
+                    devices: devices.clone(),
                     model_limit,
                     projector: ProjectorPlacement::Pinned,
                     overhead,
@@ -1017,22 +1255,57 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
             prediction.quantizations = plan.candidates;
             prediction.estimate = Some(overhead.source.into());
             let mut vram = PlanVram {
-                free_bytes,
-                quip_worker_bytes: quip_worker_mib.saturating_mul(super::MIB),
+                free_bytes: plan.free_bytes,
+                quip_worker_bytes: quip_worker_mib
+                    .iter()
+                    .sum::<u64>()
+                    .saturating_mul(super::MIB),
                 available_bytes: plan.available_bytes,
                 predicted_bytes: None,
                 fit: None,
             };
             match plan.chosen {
                 Ok(choice) => {
-                    let (tokens, limited_by) = limit(
-                        choice.context_tokens,
-                        pin,
-                        model_limit,
-                        "predicted GPU memory at full offload",
-                    );
-                    vram.predicted_bytes = Some(choice.model.predict(tokens));
-                    vram.fit = Some(choice.model.fit());
+                    // The GPU whose memory binds a split.
+                    let predicted_by = choice
+                        .split
+                        .as_ref()
+                        .and_then(|split| split.limited_by)
+                        .and_then(|cuda| used.get(cuda))
+                        .map_or_else(
+                            || "predicted GPU memory at full offload".to_owned(),
+                            |gpu| format!("{}'s memory", short_label(&gpu.label())),
+                        );
+                    let (tokens, limited_by) =
+                        limit(choice.context_tokens, pin, model_limit, &predicted_by);
+                    match &choice.split {
+                        Some(tier_split) => {
+                            let shares = tier_split.predict_at(&choice.model, tokens);
+                            vram.predicted_bytes = Some(shares.iter().sum());
+                            prediction.devices = tier_split
+                                .devices
+                                .iter()
+                                .zip(&shares)
+                                .zip(&quip_worker_mib)
+                                .enumerate()
+                                .map(|(cuda, ((device, &share), &worker))| PlanDevice {
+                                    cuda_index: u32::try_from(cuda).unwrap_or(u32::MAX),
+                                    label: device.label.clone(),
+                                    free_bytes: device.free_bytes,
+                                    quip_worker_bytes: worker.saturating_mul(super::MIB),
+                                    available_bytes: device.available_bytes,
+                                    predicted_bytes: share,
+                                })
+                                .collect();
+                            prediction.tensor_split = tier_split.plan.counts.clone();
+                            prediction.pipeline = Some(PIPELINE_MODE);
+                            holdings = tier_split.plan.devices.iter().map(GpuHolding::of).collect();
+                        }
+                        None => {
+                            vram.predicted_bytes = Some(choice.model.predict(tokens));
+                            vram.fit = Some(choice.model.fit());
+                        }
+                    }
                     chosen_model = Some(choice.model);
                     prediction.quantization = Some(choice.tier);
                     prediction.context_tokens = Some(tokens);
@@ -1048,12 +1321,25 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
                 Err(no_tier) => prediction.error = Some(no_tier.to_string()),
             }
             prediction.vram = Some(vram);
+            for device in &devices {
+                if available_vram(device.free_bytes) == 0 {
+                    notes.push(if split {
+                        format!(
+                            "{} has less free memory than the 1,056 MiB reserve.",
+                            device.label
+                        )
+                    } else {
+                        "The GPU has less free memory than the 1,056 MiB reserve.".into()
+                    });
+                }
+            }
         }
         (None, _) => {
-            prediction.error = Some(if eligibility.gpu.is_none() {
-                "no NVIDIA GPU meets the requirements".into()
-            } else {
-                "the GPU's free memory is unknown".into()
+            let unknown = used.iter().find(|gpu| free_of(&gpu.device.uuid).is_none());
+            prediction.error = Some(match unknown {
+                None => "no NVIDIA GPU meets the requirements".into(),
+                Some(gpu) if split => format!("the free memory of {} is unknown", gpu.label()),
+                Some(_) => "the GPU's free memory is unknown".into(),
             });
         }
         (_, None) => {
@@ -1063,25 +1349,36 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     }
     // The output limit follows the context a launch would stage: the
     // predicted ceiling, or the fallback without a prediction.
-    let context = prediction.context_tokens.map_or_else(
+    let staged = prediction.context_tokens.map_or_else(
         || managed.configured_context_tokens(),
         |tokens| u32::try_from(tokens).unwrap_or(u32::MAX),
     );
-    prediction.output_tokens = Some(managed.output_tokens_for(context));
+    prediction.output_tokens = Some(managed.output_tokens_for(staged));
+    // A second copy's shortfall is a one-GPU figure; a split names none.
     let instances = plan_linux_instances(
         chosen_model.as_ref(),
-        plan_free_mib.map(|mib| mib.saturating_mul(super::MIB)),
+        plan_free_bytes.filter(|_| !split),
         prediction.context_tokens,
-        1,
+        used.len().max(1),
     );
     prediction.instances = instances.instances;
     prediction.parallel = instances.parallel;
     prediction.instance_options = instances.alternatives;
     prediction.reasons = instances.reasons;
-    let available = plan_free_mib.map(|mib| available_vram(mib.saturating_mul(super::MIB)));
-    if available == Some(0) {
-        notes.push("The GPU has less free memory than the 1,056 MiB reserve.".into());
+
+    let mut eligibility_view = eligibility_section(&eligibility, free_mib);
+    if let Some(selection) = eligibility
+        .gpus
+        .as_ref()
+        .filter(|selection| selection.listed > 1)
+    {
+        eligibility_view.gpus = listed_gpus(selection, &holdings, &free_of);
     }
+    let (expected_seconds, worst_seconds) = if split {
+        (LINUX_SPLIT_EXPECTED_SECONDS, LINUX_SPLIT_WORST_SECONDS)
+    } else {
+        (LINUX_EXPECTED_SECONDS, LINUX_WORST_SECONDS)
+    };
 
     Some(ProbePlan {
         schema: PROBE_PLAN_SCHEMA,
@@ -1089,7 +1386,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         backend: Some(target.profile.backend.clone()),
         model: Some(entry.id.into()),
         host: placeholder_host(),
-        eligibility: eligibility_section(&eligibility, free_mib),
+        eligibility: eligibility_view,
         receipt,
         pins: PlanPins {
             context_tokens: pin,
@@ -1106,15 +1403,69 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
             applies: target.automatic && !matched,
         },
         duration: PlanDuration {
-            expected_seconds: LINUX_EXPECTED_SECONDS,
-            worst_seconds: LINUX_WORST_SECONDS,
+            expected_seconds,
+            worst_seconds,
             disruption: format!(
                 "a probe stops the model for {}; --plan stops nothing",
-                probe_duration("llama.cpp")
+                probe_duration_on("llama.cpp", used.len())
             ),
         },
         notes,
     })
+}
+
+/// Every GPU `selection` lists, in the driver's index order, with what
+/// each used one holds (`holdings`, in CUDA order, empty when no tier is
+/// chosen) and its free memory now from `free_of`.
+fn listed_gpus(
+    selection: &crate::capacity::host::GpuSelection,
+    holdings: &[GpuHolding],
+    free_of: &dyn Fn(&str) -> Option<u64>,
+) -> Vec<PlanListedGpu> {
+    let mut rows: Vec<PlanListedGpu> = selection
+        .used
+        .iter()
+        .enumerate()
+        .map(|(cuda, gpu)| {
+            let holding = holdings.get(cuda).cloned();
+            PlanListedGpu {
+                index: gpu.details.as_ref().and_then(|details| details.index),
+                label: gpu.label(),
+                name: gpu.device.name.clone(),
+                memory_total_mib: gpu.device.memory_total_mib,
+                free_mib: free_of(&gpu.device.uuid),
+                eligible: true,
+                reason: None,
+                used: true,
+                cuda_index: u32::try_from(cuda).ok(),
+                layers: holding.as_ref().and_then(GpuHolding::layers),
+                projector: holding.as_ref().is_some_and(|holding| holding.projector),
+                output: holding.as_ref().is_some_and(|holding| holding.output),
+                holding,
+                unqualified: gpu.unqualified,
+            }
+        })
+        .chain(selection.excluded.iter().map(|gpu| PlanListedGpu {
+            index: gpu.details.as_ref().and_then(|details| details.index),
+            label: gpu.label(),
+            name: gpu.device.name.clone(),
+            memory_total_mib: gpu.device.memory_total_mib,
+            free_mib: free_of(&gpu.device.uuid),
+            eligible: !matches!(gpu.reason, Exclusion::Ineligible(_)),
+            reason: Some(gpu.reason.text().to_owned()),
+            used: false,
+            cuda_index: None,
+            layers: None,
+            projector: false,
+            output: false,
+            holding: None,
+            unqualified: false,
+        }))
+        .collect();
+    // The driver's order; a GPU without an index keeps its place after
+    // those with one.
+    rows.sort_by_key(|row| row.index.unwrap_or(u32::MAX));
+    rows
 }
 
 fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> Option<ProbePlan> {
@@ -1124,6 +1475,7 @@ fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> 
         target.lookup(context.state_dir),
         None,
         &context.facts.fingerprint_facts(),
+        None,
     );
     let mut prediction = empty_prediction();
     prediction.context_tokens = Some(target.configured);
@@ -1140,6 +1492,7 @@ fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> 
             unmet: Vec::new(),
             notices: Vec::new(),
             gpu: None,
+            gpus: Vec::new(),
         },
         receipt,
         pins: PlanPins {
@@ -1182,6 +1535,7 @@ fn unsupported(facts: &HostFacts) -> ProbePlan {
             )],
             notices: Vec::new(),
             gpu: None,
+            gpus: Vec::new(),
         },
         receipt: PlanReceipt {
             state: "not_applicable",

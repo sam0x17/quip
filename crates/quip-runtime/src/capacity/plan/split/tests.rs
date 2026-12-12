@@ -515,3 +515,49 @@ fn the_pipeline_copies_grow_with_the_context() {
     );
     assert_eq!(PIPELINE_MODE, PipelineMode::On);
 }
+
+/// Each GPU's part of a split as the plan, setup and the doctor name it.
+#[test]
+fn a_split_names_each_gpus_layers_projector_and_output() {
+    let two = plan("Q3_K_M", &[RTX_4090, RTX_4090], PipelineMode::On);
+    let texts: Vec<String> = two
+        .devices
+        .iter()
+        .map(|share| GpuHolding::of(share).text())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "layers 0–19 and the vision projector",
+            "layers 20–39 and the output layer"
+        ]
+    );
+    assert_eq!(GpuHolding::of(&two.devices[0]).layers(), Some([0, 19]));
+    assert_eq!(GpuHolding::of(&two.devices[1]).layers(), Some([20, 39]));
+
+    // A middle GPU holds layers alone.
+    let three = plan("Q3_K_M", &[RTX_4090, RTX_4090, RTX_4090], PipelineMode::On);
+    let middle = GpuHolding::of(&three.devices[1]);
+    assert!(!middle.projector && !middle.output);
+    let [first, last] = middle.layers().unwrap();
+    assert_eq!(middle.text(), format!("layers {first}–{last}"));
+
+    assert_eq!(
+        GpuHolding::whole().text(),
+        "every layer, the vision projector and the output layer"
+    );
+    assert_eq!(GpuHolding::whole().layers(), None);
+    let load = two.devices[0].load;
+    assert_eq!(
+        GpuHolding::split(7..8, &load).text(),
+        "layer 7 and the vision projector"
+    );
+    let both = DeviceLoad {
+        output: true,
+        ..load
+    };
+    assert_eq!(
+        GpuHolding::split(0..40, &both).text(),
+        "layers 0–39, the vision projector and the output layer"
+    );
+}

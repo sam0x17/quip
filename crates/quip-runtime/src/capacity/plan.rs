@@ -45,8 +45,8 @@ pub use report::{
     PROBE_PLAN_SCHEMA, PlanContext, PlanGpus, ProbePlan, probe_duration, probe_duration_on,
 };
 pub use split::{
-    DeviceShare, LayerLayout, PIPELINE_MODE, PipelineMode, SPLIT_DRIVER_ALLOWANCE_BYTES,
-    SplitDevice, SplitPlan, plan_split,
+    DeviceShare, GpuHolding, LayerLayout, PIPELINE_MODE, PipelineMode,
+    SPLIT_DRIVER_ALLOWANCE_BYTES, SplitDevice, SplitPlan, plan_split,
 };
 pub use vram::{
     DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, ProjectorPlacement,

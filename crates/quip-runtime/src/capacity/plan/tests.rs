@@ -6,7 +6,7 @@ use crate::{
         host::{
             EligibilityOptions, HostFacts, LinuxFacts, MacFacts, PlatformFacts,
             gpu::{
-                GpuComputeApp, GpuFreeMemory,
+                GpuComputeApp, GpuDetails, GpuFreeMemory,
                 tests::{FIRST, FakeGpus, device},
             },
             linux::KernelGpu,
@@ -1707,4 +1707,402 @@ fn three_rtx_4090s_reach_the_model_limit_without_a_binding_gpu() {
             .iter()
             .all(|device| device.predicted_bytes <= device.available_bytes)
     );
+}
+
+/// Two idle RTX 4090s as `nvidia-smi` lists them, GPU 0 driving a display,
+/// and with `third` a GTX 1080 that cannot run the model.
+fn listed_4090s(third: bool) -> FakeGpus {
+    use crate::capacity::host::gpu::{
+        ComputeMode,
+        tests::{SECOND, THIRD, indexed},
+    };
+    let rtx_4090 = |uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+    let free = |uuid: &str, mib| GpuFreeMemory {
+        uuid: uuid.into(),
+        free_mib: Some(mib),
+    };
+    let mut gpus = FakeGpus {
+        devices: vec![rtx_4090(FIRST), rtx_4090(SECOND)],
+        details: Some(vec![
+            GpuDetails {
+                display_active: Some(true),
+                compute_mode: Some(ComputeMode::Default),
+                ..indexed(FIRST, 0)
+            },
+            indexed(SECOND, 1),
+        ]),
+        free: vec![free(FIRST, 24_066), free(SECOND, 24_210)],
+        ..FakeGpus::default()
+    };
+    if third {
+        gpus.devices.push(device(
+            THIRD,
+            "NVIDIA GeForce GTX 1080",
+            "6.1",
+            8_192,
+            "595.91.07",
+        ));
+        gpus.details.as_mut().unwrap().push(indexed(THIRD, 2));
+        gpus.free.push(free(THIRD, 8_000));
+    }
+    gpus
+}
+
+fn llama_settings() -> Settings {
+    Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    }
+}
+
+/// Asserts that `text` holds every line of `expected`.
+fn assert_lines(text: &str, expected: &[&str]) {
+    for line in expected {
+        assert!(
+            text.contains(&format!("\n{line}\n")),
+            "{line:?} missing from:\n{text}"
+        );
+    }
+}
+
+/// Two RTX 4090s split the model by layers: the plan names each GPU's
+/// layers, the GPU whose memory binds, each GPU's memory, the tensor split
+/// and the longer probe, and its JSON carries the same per GPU.
+#[test]
+fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = build(
+        &llama_settings(),
+        &linux_facts(),
+        &listed_4090s(false),
+        directory.path(),
+    );
+    assert_eq!(plan.prediction.context_tokens, Some(765_952));
+    assert_eq!(
+        plan.prediction.limited_by.as_deref(),
+        Some("GPU 0's memory")
+    );
+    assert_eq!(
+        (plan.duration.expected_seconds, plan.duration.worst_seconds),
+        (300, 2_400)
+    );
+    let text = plan.render();
+    assert_lines(
+        &text,
+        &[
+            "  GPU 0 (GPU-00000001…): NVIDIA GeForce RTX 4090, 24,564 MiB total, 24,066 MiB \
+             free; CUDA0, layers 0–19 and the vision projector",
+            "  GPU 1 (GPU-00000002…): NVIDIA GeForce RTX 4090, 24,564 MiB total, 24,210 MiB \
+             free; CUDA1, layers 20–39 and the output layer",
+            "  Notice: Quip splits the model across 2 GPUs: GPU 0 (GPU-00000001…) and GPU 1 \
+             (GPU-00000002…).",
+            "  GPUs: all",
+            "  Context: 765,952 tokens, limited by GPU 0's memory",
+            "  GPU memory per GPU, at 765,952 tokens:",
+            "  - GPU 0: 24,066 MiB free, 23,010 MiB available to the worker, 22,953 MiB \
+             predicted",
+            "  - GPU 1: 24,210 MiB free, 23,154 MiB available to the worker, 22,214 MiB \
+             predicted",
+            "  Tensor split: 20, 22 of 42 llama.cpp layer slots; pipeline parallelism on",
+            "  - Q3_K_M (rank 1): chosen, 765,952 tokens",
+            "  One copy is split by layers across 2 GPUs; a copy per GPU is not supported yet.",
+            "  Coefficients: planning estimate from the RTX 4090 qualification of 2026-12-09, \
+             with per-GPU shares from the GGUF layer sizes; a probe measures them.",
+            "Duration: a probe stops the model for about 5 minutes, 80 seconds more if the \
+             weights are read from disk, at most 40 minutes; --plan stops nothing",
+        ],
+    );
+    // The one-GPU lines give way to the per-GPU ones.
+    assert!(!text.contains("\n  GPU: "), "{text}");
+    assert!(!text.contains("\n  GPU memory: "), "{text}");
+
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(
+        json["eligibility"]["gpus"][0],
+        serde_json::json!({
+            "index": 0,
+            "label": "GPU 0 (GPU-00000001…)",
+            "name": "NVIDIA GeForce RTX 4090",
+            "memory_total_mib": 24_564,
+            "free_mib": 24_066,
+            "eligible": true,
+            "reason": null,
+            "used": true,
+            "cuda_index": 0,
+            "layers": [0, 19],
+            "projector": true,
+            "output": false,
+        })
+    );
+    assert_eq!(
+        json["eligibility"]["gpus"][1]["layers"],
+        serde_json::json!([20, 39])
+    );
+    assert_eq!(json["eligibility"]["gpus"][1]["output"], true);
+    let prediction = &json["prediction"];
+    assert_eq!(prediction["tensor_split"], serde_json::json!([20, 22]));
+    assert_eq!(prediction["pipeline"], "on");
+    assert_eq!(
+        prediction["devices"][1],
+        serde_json::json!({
+            "cuda_index": 1,
+            "label": "GPU 1 (GPU-00000002…)",
+            "free_bytes": 24_210 * MIB,
+            "available_bytes": 23_154 * MIB,
+            "predicted_bytes": plan.prediction.devices[1].predicted_bytes,
+        })
+    );
+    assert_eq!(
+        plan.prediction.vram.as_ref().unwrap().predicted_bytes,
+        Some(
+            plan.prediction
+                .devices
+                .iter()
+                .map(|device| device.predicted_bytes)
+                .sum()
+        )
+    );
+
+    // A context pin below the ceiling predicts each GPU's share there.
+    let mut pinned = llama_settings();
+    if let ExecutionSettings::ManagedLlamaCpp(managed) = &mut pinned.execution {
+        managed.context_tokens = Some(262_144);
+    }
+    let plan = build(
+        &pinned,
+        &linux_facts(),
+        &listed_4090s(false),
+        directory.path(),
+    );
+    assert_eq!(
+        plan.prediction.limited_by.as_deref(),
+        Some("the context pin")
+    );
+    assert!(
+        plan.render()
+            .contains("\n  GPU memory per GPU, at 262,144 tokens:\n")
+    );
+    assert!(
+        plan.prediction
+            .devices
+            .iter()
+            .all(|device| device.predicted_bytes < device.available_bytes - 4_000 * MIB)
+    );
+}
+
+/// A third GPU that cannot run the model is listed with its reason; one
+/// left out of `capacity.gpus` is listed as not chosen, and the GPU the
+/// model uses alone holds every layer in the one-GPU prediction.
+#[test]
+fn a_plan_lists_every_gpu_and_why_each_unused_one_is_not_used() {
+    use crate::capacity::host::{GpuChoice, gpu::tests::SECOND};
+    let directory = tempfile::tempdir().unwrap();
+    let plan = build(
+        &llama_settings(),
+        &linux_facts(),
+        &listed_4090s(true),
+        directory.path(),
+    );
+    assert_eq!(plan.prediction.context_tokens, Some(765_952));
+    assert_lines(
+        &plan.render(),
+        &[
+            "  GPU 2 (GPU-00000003…): NVIDIA GeForce GTX 1080, 8,192 MiB total, 8,000 MiB free; \
+           not used, compute 6.1, needs 8.9",
+        ],
+    );
+    let json = serde_json::to_value(&plan).unwrap();
+    let third = &json["eligibility"]["gpus"][2];
+    assert_eq!(third["eligible"], false);
+    assert_eq!(third["used"], false);
+    assert_eq!(third["reason"], "compute 6.1, needs 8.9");
+    assert_eq!(third["cuda_index"], serde_json::Value::Null);
+
+    let mut settings = llama_settings();
+    settings.capacity.gpus = GpuChoice::listed([SECOND]);
+    let plan = build(
+        &settings,
+        &linux_facts(),
+        &listed_4090s(false),
+        directory.path(),
+    );
+    let text = plan.render();
+    assert_lines(
+        &text,
+        &[
+            "  GPU 0 (GPU-00000001…): NVIDIA GeForce RTX 4090, 24,564 MiB total, 24,066 MiB \
+             free; not used, it is not chosen in capacity.gpus",
+            "  GPU 1 (GPU-00000002…): NVIDIA GeForce RTX 4090, 24,564 MiB total, 24,210 MiB \
+             free; CUDA0, every layer, the vision projector and the output layer",
+            "  GPUs: GPU 1 (GPU-00000002…)",
+            "  Context: 188,416 tokens, limited by predicted GPU memory at full offload",
+            "Duration: a probe stops the model for about 2 minutes, 80 seconds more if the \
+             weights are read from disk, at most 20 minutes; --plan stops nothing",
+        ],
+    );
+    assert!(text.contains("\n  GPU memory: 24,210 MiB free, "), "{text}");
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(json["eligibility"]["gpus"][0]["eligible"], true);
+    assert_eq!(
+        json["eligibility"]["gpus"][1]["layers"],
+        serde_json::Value::Null
+    );
+    assert_eq!(json["eligibility"]["gpus"][1]["projector"], true);
+    for field in ["devices", "tensor_split", "pipeline"] {
+        assert!(json["prediction"].get(field).is_none(), "{field}");
+    }
+}
+
+/// One listed GPU keeps the one-GPU plan: no per-GPU lines or fields.
+#[test]
+fn a_plan_on_one_gpu_has_no_per_gpu_lines_or_fields() {
+    let directory = tempfile::tempdir().unwrap();
+    let plan = build(
+        &llama_settings(),
+        &linux_facts(),
+        &qualified_gpu(24_066),
+        directory.path(),
+    );
+    let text = plan.render();
+    assert!(text.contains("\n  GPU: NVIDIA GeForce RTX 4090, 24,564 MiB total, 24,066 MiB free\n"));
+    assert!(!text.contains("GPU memory per GPU"), "{text}");
+    assert!(!text.contains("Tensor split"), "{text}");
+    assert!(!text.contains("per-GPU shares"), "{text}");
+    let json = serde_json::to_value(&plan).unwrap();
+    assert!(json["eligibility"].get("gpus").is_none());
+    for field in ["devices", "tensor_split", "pipeline"] {
+        assert!(json["prediction"].get(field).is_none(), "{field}");
+    }
+}
+
+/// Quip's worker on both GPUs counts as free on each, and a GPU too busy
+/// for its share is named, with no layers until a tier fits.
+#[test]
+fn a_split_plan_frees_quips_worker_on_each_gpu_and_names_a_busy_one() {
+    use crate::capacity::host::gpu::tests::SECOND;
+    let directory = tempfile::tempdir().unwrap();
+    let mut gpus = listed_4090s(false);
+    gpus.free = vec![
+        GpuFreeMemory {
+            uuid: FIRST.into(),
+            free_mib: Some(4_066),
+        },
+        GpuFreeMemory {
+            uuid: SECOND.into(),
+            free_mib: Some(4_210),
+        },
+    ];
+    gpus.apps = [FIRST, SECOND]
+        .into_iter()
+        .map(|uuid| GpuComputeApp {
+            gpu_uuid: uuid.into(),
+            pid: QUIP_WORKER,
+            used_mib: Some(20_000),
+        })
+        .collect();
+    let quip = |pid: u32| pid == QUIP_WORKER;
+    let plan = build_beside(
+        &llama_settings(),
+        &linux_facts(),
+        &gpus,
+        directory.path(),
+        &quip,
+    );
+    assert_eq!(plan.prediction.context_tokens, Some(765_952));
+    assert_eq!(
+        plan.notes,
+        [
+            "Quip's own llama.cpp worker uses 40,000 MiB of GPU memory. A probe stops it before \
+          measuring, so the prediction counts that memory as free."
+        ]
+    );
+    assert_lines(
+        &plan.render(),
+        &[
+            "  - GPU 1: 24,210 MiB free with Quip's worker unloaded (4,210 MiB free now), 23,154 \
+           MiB available to the worker, 22,214 MiB predicted",
+        ],
+    );
+    assert_eq!(plan.prediction.devices[0].quip_worker_bytes, 20_000 * MIB);
+
+    // Another job on GPU 1 leaves too little for its share.
+    let mut busy = listed_4090s(false);
+    busy.free[1].free_mib = Some(9_872);
+    busy.apps = vec![GpuComputeApp {
+        gpu_uuid: SECOND.into(),
+        pid: 4_242,
+        used_mib: Some(14_000),
+    }];
+    let plan = build(&llama_settings(), &linux_facts(), &busy, directory.path());
+    assert_eq!(
+        plan.prediction.error.as_deref(),
+        Some(
+            "needs 10,862 MiB of free memory on GPU 1 (GPU-00000002…) for its share of a \
+             32,768-token context with Q3_K_M; it has 9,872 MiB free"
+        )
+    );
+    assert_eq!(
+        plan.notes,
+        [
+            "1 compute process outside Quip uses 14,000 MiB of GPU memory; the prediction uses \
+          the memory free beside it."
+        ]
+    );
+    assert_lines(
+        &plan.render(),
+        &[
+            "  GPU 1 (GPU-00000002…): NVIDIA GeForce RTX 4090, 24,564 MiB total, 9,872 MiB free; \
+           CUDA1",
+        ],
+    );
+}
+
+/// The plan's effective ceiling follows what a launch makes of earlier
+/// measurements: one of this very profile is restored.
+#[test]
+fn a_plan_restores_an_earlier_measurement_of_its_profile() {
+    use crate::capacity::{
+        host::{GpuChoice, GpuFacts, GpuSetFacts},
+        validations::record_validation,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let settings = llama_settings();
+    let facts = linux_facts();
+    let gpus = listed_4090s(false);
+    let detected = GpuSetFacts::detect(
+        directory.path(),
+        &facts,
+        &gpus,
+        EligibilityOptions::default(),
+        &GpuChoice::All,
+    )
+    .unwrap();
+    let target = CapacityTarget::for_installation_on(
+        &settings,
+        directory.path(),
+        &facts,
+        &GpuFacts::Known(detected.facts()),
+    )
+    .unwrap();
+    let receipt = CapacityReceipt::new(target.profile.clone(), 741_376, 1_765_324_800_000, "test");
+    let host_facts = facts.fingerprint_facts();
+    record_validation(
+        directory.path(),
+        &host_facts,
+        &receipt,
+        &host_facts,
+        Some(&detected.facts().used),
+        true,
+    )
+    .unwrap();
+    let plan = build(&settings, &facts, &gpus, directory.path());
+    assert_eq!(plan.receipt.state, "missing");
+    assert_eq!(plan.receipt.effective_context_tokens, Some(741_376));
+    assert_eq!(
+        plan.receipt.explanation,
+        "No capacity measurement for this host and profile. An earlier measurement of 741,376 \
+         tokens from 2025-12-10 matches this host and profile; the next engine start restores \
+         it."
+    );
+    assert!(!plan.fallback.applies);
 }

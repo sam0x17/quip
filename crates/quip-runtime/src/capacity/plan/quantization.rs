@@ -66,6 +66,21 @@ pub struct TierSplit {
     /// The CUDA index of the GPU whose memory stops the context from
     /// growing by another 4,096 tokens; `None` when the model limit does.
     pub limited_by: Option<usize>,
+    /// The tier's layer layout the split divides.
+    pub layout: &'static LayerLayout,
+}
+
+impl TierSplit {
+    /// Each GPU's predicted share at `context` tokens with `model`, the
+    /// tier's model, in CUDA order: at the chosen context, or a context
+    /// pin below it.
+    pub fn predict_at(&self, model: &VramModel, context: u64) -> Vec<u64> {
+        self.plan
+            .devices
+            .iter()
+            .map(|share| model.predict_device(self.layout, &share.load, context))
+            .collect()
+    }
 }
 
 /// One GPU's memory at a split's chosen context.
@@ -333,6 +348,7 @@ impl Gpus<'_> {
                 plan: split.plan.clone(),
                 devices,
                 limited_by,
+                layout: split.layout,
             }
         });
         TierChoice {

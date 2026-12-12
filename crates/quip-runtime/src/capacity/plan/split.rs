@@ -130,6 +130,76 @@ pub struct DeviceShare {
     pub predicted_bytes: Option<u64>,
 }
 
+/// What one GPU holds of the model, as the plan, setup and the doctor name
+/// it: `layers 0–19 and the vision projector` on the first GPU of a split,
+/// `every layer, the vision projector and the output layer` on one GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuHolding {
+    /// The allocated blocks, such as `0..20`; `None` when the GPU holds
+    /// every layer.
+    pub blocks: Option<Range<u32>>,
+    pub projector: bool,
+    pub output: bool,
+}
+
+impl GpuHolding {
+    /// The whole model on one GPU.
+    pub fn whole() -> Self {
+        Self {
+            blocks: None,
+            projector: true,
+            output: true,
+        }
+    }
+
+    /// The share `share` of a split.
+    pub fn of(share: &DeviceShare) -> Self {
+        Self::split(share.blocks.clone(), &share.load)
+    }
+
+    /// The blocks `blocks` of a split with what `load` puts beside them.
+    pub fn split(blocks: Range<u32>, load: &DeviceLoad) -> Self {
+        Self {
+            blocks: Some(blocks),
+            projector: load.projector,
+            output: load.output,
+        }
+    }
+
+    /// The first and last block of a split's share, as reports and the
+    /// plan's JSON give them; `None` for the whole model or an empty run.
+    pub fn layers(&self) -> Option<[u32; 2]> {
+        self.blocks
+            .as_ref()
+            .filter(|blocks| !blocks.is_empty())
+            .map(|blocks| [blocks.start, blocks.end - 1])
+    }
+
+    /// Such as `layers 0–19 and the vision projector`, `layers 20–39 and
+    /// the output layer` or `every layer, the vision projector and the
+    /// output layer`.
+    pub fn text(&self) -> String {
+        let mut parts = Vec::new();
+        match (&self.blocks, self.layers()) {
+            (None, _) => parts.push("every layer".to_owned()),
+            (Some(_), Some([first, last])) if first == last => parts.push(format!("layer {first}")),
+            (Some(_), Some([first, last])) => parts.push(format!("layers {first}–{last}")),
+            (Some(_), None) => {}
+        }
+        if self.projector {
+            parts.push("the vision projector".to_owned());
+        }
+        if self.output {
+            parts.push("the output layer".to_owned());
+        }
+        match parts.as_slice() {
+            [] => "no layer".to_owned(),
+            [only] => only.clone(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        }
+    }
+}
+
 /// A layer split and the context it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitPlan {
