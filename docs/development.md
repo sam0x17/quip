@@ -10398,9 +10398,7 @@ the screen, homes the cursor, clears the scrollback and prints the whole
 document. On a short terminal, so does a call that settles into an activity row
 already in scrollback, as when `Ran 1 command, read 1 file` becomes `Ran 2
 commands, read 1 file`. Clearing the document before
-a suspend only rewinds over the rows on screen. Every update that writes,
-in place, from a changed row or in full, is one synchronized update, and an
-unchanged document writes nothing. A randomized test applies
+a suspend only rewinds over the rows on screen. A randomized test applies
 appends, edits, insertions, removals, truncations and resizes to a document
 printed below a shell prompt. The logo animates in regular mode only while all
 of it is on screen, since a frame that changed a row in scrollback would take a
@@ -11335,9 +11333,10 @@ frame whole or not at all, and one that does not ignores the two sequences.
 A fullscreen frame begins the update before ratatui writes the changed cells
 and ends it after the cursor, also when the write fails or the drawing
 panics, so the terminal does not hold the screen waiting for it. In the
-regular layout every update that writes is bracketed (see [Terminal screen
-tests](#terminal-screen-tests)), and an unchanged document still writes
-nothing. Restoring the terminal, on exit, on a suspend or while a panic
+regular layout (see [Terminal screen tests](#terminal-screen-tests)) every
+update that writes, in place, from a changed row or in full, is one
+synchronized update, and an unchanged document still writes nothing.
+Restoring the terminal, on exit, on a suspend or while a panic
 unwinds, ends any update first, before it pops the keyboard flags or leaves
 the alternate screen, so a regular-mode write that failed partway leaves no
 update open either. Byte tests check a fullscreen frame, an unchanged one, a
