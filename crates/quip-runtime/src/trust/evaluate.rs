@@ -10,8 +10,8 @@ use super::{
     identity::IdentityCache,
     scan::scan_directory,
     store::{
-        ApprovedEntry, ApprovedManifest, Change, ChatPresence, DecidedBy, Decider, Grant, Record,
-        Snapshot, StoreFile, TrustError, TrustStore, grant,
+        ApprovedEntry, ApprovedManifest, Change, ChatPresence, DecidedBy, Decider, Eviction, Grant,
+        Record, Snapshot, StoreFile, TrustError, TrustStore, grant,
     },
 };
 use quip_types::{
@@ -608,12 +608,16 @@ pub enum ChoiceOutcome {
 /// - Trust (this session only): the chat's grant with its current resources.
 /// - Do not trust: the folder's record, untrusted.
 /// - Do not trust (this session only): the chat's grant, untrusted.
+///
+/// `eviction` is what the write may evict to stay within the store's limits
+/// ([`TrustStore::update`]).
 pub fn apply_choice(
     store: &TrustStore,
     chat: &ChoiceChat<'_>,
     update: &ProjectTrustUpdate,
     decider: Decider,
     chats: &dyn Fn(SessionId) -> ChatPresence,
+    eviction: Eviction,
 ) -> Result<ChoiceOutcome, TrustError> {
     if update.session_id != chat.session_id {
         return Err(TrustError::OtherChat);
@@ -651,7 +655,7 @@ pub fn apply_choice(
             crate::now_ms(),
         )));
     }
-    store.update(chats, |change| {
+    store.update(chats, eviction, |change| {
         check()?;
         let manifest = || Some(ApprovedManifest::of(chat.scan));
         match update.choice {
@@ -753,14 +757,16 @@ pub struct FolderOutcome {
 /// are newer than every grant, so they apply to its chats at once, as a
 /// choice saved in the terminal does. An approval of more than 64 resources
 /// is refused, and revoking a record that does not exist is
-/// [`TrustError::NoDecision`].
+/// [`TrustError::NoDecision`]. `eviction` is what the write may evict to
+/// stay within the store's limits ([`TrustStore::update`]).
 pub fn save_folder_choice(
     store: &TrustStore,
     choice: FolderChoice<'_>,
     decider: Decider,
     chats: &dyn Fn(SessionId) -> ChatPresence,
+    eviction: Eviction,
 ) -> Result<FolderOutcome, TrustError> {
-    store.update(chats, |change| {
+    store.update(chats, eviction, |change| {
         let before = change.file().clone();
         let mut saved = Vec::new();
         let mut removed = None;
@@ -830,12 +836,14 @@ pub fn save_folder_choice(
 /// Removes a persistent chat's grant under the store lock, returning it and
 /// the store revision written; a chat without one is
 /// [`TrustError::NoDecision`]. The chat then follows its folder's decision.
+/// The write only removes, so it never has to evict, and it keeps every
+/// other grant without reading the policy.
 pub fn revoke_grant(
     store: &TrustStore,
     session_id: SessionId,
     chats: &dyn Fn(SessionId) -> ChatPresence,
 ) -> Result<(Grant, u64), TrustError> {
-    store.update(chats, |change| {
+    store.update(chats, Eviction::KeepGrants, |change| {
         let grant = change
             .remove_grant(session_id)
             .ok_or_else(|| TrustError::NoDecision(format!("chat {session_id}")))?;
@@ -874,11 +882,14 @@ pub enum BaselineOutcome {
 /// turn that waits for the baseline does not prevent it. The conditions are
 /// checked again under the store lock, `has_acted` included. It never runs
 /// for a fork, clone, transfer, import, attach, reload or model request.
+/// `eviction` is what the write may evict to stay within the store's limits
+/// ([`TrustStore::update`]).
 pub fn baseline_new_chat(
     store: &TrustStore,
     chat: &BaselineChat<'_>,
     has_acted: &dyn Fn() -> bool,
     chats: &dyn Fn(SessionId) -> ChatPresence,
+    eviction: Eviction,
 ) -> Result<BaselineOutcome, TrustError> {
     let root = root_text(chat.scan);
     let applies = |grant: &Grant| grant.root == root;
@@ -902,7 +913,7 @@ pub fn baseline_new_chat(
     if eligible(&store.snapshot().file).is_none() {
         return Ok(BaselineOutcome::Skipped);
     }
-    store.update(chats, |change| {
+    store.update(chats, eviction, |change| {
         let Some(parent) = eligible(change.file()) else {
             return Ok(BaselineOutcome::Skipped);
         };

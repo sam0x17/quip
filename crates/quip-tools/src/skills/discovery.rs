@@ -185,7 +185,10 @@ pub fn discover_with_cancellation(
     Ok(walker.catalog)
 }
 
-/// How a root's tree is collected.
+/// How a root's tree is collected. The high-risk classifier in
+/// `quip_types::untrusted::risk` mirrors the [`Collection::Direct`] and
+/// [`Collection::Agents`] roots and rules to tell which writes add a skill;
+/// `tests/skill_roots.rs` checks that the two agree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Collection {
     /// Quip's walker: each `SKILL.md`, skipping hidden directories other than

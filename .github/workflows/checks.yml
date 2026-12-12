@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Also run the macOS jobs
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -28,13 +33,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - name: macOS ARM64
-            runner: macos-15
-            architecture: arm64
-          - name: Linux x86_64
-            runner: ubuntu-24.04
-            architecture: x86_64
+        # Hosted macOS runners are costly, so the macOS jobs run only when the
+        # workflow is started by hand (workflow_dispatch with macos true).
+        # Pushes and pull requests run Linux alone.
+        platform: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.macos && '[{"name":"macOS ARM64","runner":"macos-15","architecture":"arm64"},{"name":"Linux x86_64","runner":"ubuntu-24.04","architecture":"x86_64"}]' || '[{"name":"Linux x86_64","runner":"ubuntu-24.04","architecture":"x86_64"}]') }}
         toolchain: ["1.100.0", "1.89.0"]
     defaults:
       run:
@@ -480,13 +482,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - name: macOS ARM64
-            runner: macos-15
-            architecture: arm64
-          - name: Linux x86_64
-            runner: ubuntu-24.04
-            architecture: x86_64
+        # Hosted macOS runners are costly, so the macOS jobs run only when the
+        # workflow is started by hand (workflow_dispatch with macos true).
+        # Pushes and pull requests run Linux alone.
+        platform: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.macos && '[{"name":"macOS ARM64","runner":"macos-15","architecture":"arm64"},{"name":"Linux x86_64","runner":"ubuntu-24.04","architecture":"x86_64"}]' || '[{"name":"Linux x86_64","runner":"ubuntu-24.04","architecture":"x86_64"}]') }}
     defaults:
       run:
         shell: bash

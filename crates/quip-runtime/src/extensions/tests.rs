@@ -3,7 +3,7 @@ use crate::{
     RuntimePaths, Settings,
     test_support::write_executable,
     trust::{
-        ApprovedManifest, ChatPresence, DecidedBy, IdentityCache, ScanInput, TrustStore,
+        ApprovedManifest, ChatPresence, DecidedBy, Eviction, IdentityCache, ScanInput, TrustStore,
         scan_directory,
     },
 };
@@ -169,10 +169,14 @@ impl Fixture {
         let root = scan.discovery_root.to_str().unwrap().to_owned();
         let approved = trusted.then(|| ApprovedManifest::of(&scan));
         TrustStore::new(&self.directory.path().join("state"))
-            .update(&|_| ChatPresence::Unknown, |change| {
-                change.set_record(&root, trusted, DecidedBy::Cli, approved);
-                Ok(())
-            })
+            .update(
+                &|_| ChatPresence::Unknown,
+                Eviction::UntrustedGrants,
+                |change| {
+                    change.set_record(&root, trusted, DecidedBy::Cli, approved);
+                    Ok(())
+                },
+            )
             .unwrap();
     }
 

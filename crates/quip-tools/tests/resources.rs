@@ -699,3 +699,61 @@ fn prompt_and_context_warnings_share_one_limit_and_count_the_rest() {
         }
     );
 }
+
+/// The high-risk classifier in `quip-types` counts a write as an instruction
+/// channel where this loader reads the file, alone in its tree, as a prompt
+/// template or a system prompt file. The one exception is a project's
+/// `.quip/SYSTEM.md`: its path looks like Quip's configuration directory's,
+/// whose `SYSTEM.md` replaces the base prompt, so the classifier counts it.
+#[test]
+fn the_risk_classifier_flags_the_templates_and_system_files_the_loader_reads() {
+    let candidates: [(&str, &str); 17] = [
+        ("project", ".quip/prompts/review.md"),
+        ("project", ".quip/prompts/team/nested.md"),
+        ("project", ".quip/prompts/.hidden.md"),
+        ("project", ".quip/prompts/notes.txt"),
+        ("legacy", "prompts/review.md"),
+        ("config", "prompts/review.md"),
+        ("agent", "prompts/review.md"),
+        ("agent", "prompts/team/nested.md"),
+        ("config", "SYSTEM.md"),
+        ("agent", "SYSTEM.md"),
+        ("config", "APPEND_SYSTEM.md"),
+        ("agent", "APPEND_SYSTEM.md"),
+        ("project", ".quip/APPEND_SYSTEM.md"),
+        ("legacy", "APPEND_SYSTEM.md"),
+        ("legacy", "SYSTEM.md"),
+        ("project", ".quip/SYSTEM.md"),
+        ("project", "docs/SYSTEM.md"),
+    ];
+    let mut loaded = 0;
+    for (root, inside) in candidates {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let home = directory.path().join("home");
+        let config = home.join(".quip");
+        let agent = home.join(compat::HOME_AGENT_DIR);
+        let project = directory.path().join("work/app");
+        fs::create_dir_all(&project).unwrap();
+        let path = match root {
+            "project" => project.join(inside),
+            "legacy" => project.join(compat::PROJECT_DIR).join(inside),
+            "config" => config.join(inside),
+            _ => agent.join(inside),
+        };
+        put(path.clone(), "Review the change.");
+        let inventory = ProjectResources::load(&project, &config, Some(&agent), &[])
+            .unwrap()
+            .manifest();
+        let text = text(&path);
+        let read = inventory
+            .templates
+            .iter()
+            .any(|template| template.path == text)
+            || inventory.instructions.contains(&text);
+        loaded += usize::from(read);
+        let flagged = quip_types::untrusted::risk::instruction_path(&text);
+        let project_system = root == "project" && inside == ".quip/SYSTEM.md";
+        assert_eq!(flagged, read || project_system, "{root}: {inside}");
+    }
+    assert_eq!(loaded, 10);
+}
