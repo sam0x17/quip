@@ -11417,6 +11417,37 @@ possible for a very large chat whose journal is not in the page cache.
 Serving the statistics from a read-only connection of their own, off the
 journal worker, would remove the wait and is left for the owner.
 
+**Incremental history refresh** (`quip-tui/src/network/window.rs`,
+`Transcript::follow` in `quip-tui/src/transcript.rs`). The network worker
+keeps the newest page of the attached chat's active branch while the client
+shows it. When a poll finds that the branch's `context_revision` moved, the
+worker asks for the nodes after that page's newest one
+(`ClientAction::ReadBranchAfter`, protocol 12) instead of reading the whole
+page again (`ReadBranch`). The daemon walks back from the branch's head and
+stops before that node (`read_history_page`'s `stop_before`), within the
+bounds of a `ReadBranch` page: 100 nodes and 2 MiB of record JSON, the
+first node always included. The worker adds the reply to its page and
+drops the oldest nodes while the page holds more than 100 or its records
+more than 2 MiB, so the page it sends (`Update::History`) is the one a full
+read would return, and the tool summaries, agent names and footer totals
+that it reads for the page are unchanged. It measures a record as this
+build writes it, so at the 2 MiB bound a page of records an older build
+wrote can start at another node than a full read's. A reply whose oldest node does not
+follow the shown one, because more nodes arrived between two polls than a
+page holds, is itself the branch's newest page and replaces the shown one.
+A node no longer on the branch's path, which the daemon answers with
+`Conflict`, and a request the daemon cannot read, answered `invalid_request`,
+make the same refresh read the page in full. A branch switch, an older page
+(`/older`) and `/latest` read the page in full, as before. The worker keeps
+a new page only once it has sent it, so a refresh that fails after its read
+asks again after the page the client still shows. The client hands a page
+of the branch it follows to `Transcript::follow`, which shows what
+`Transcript::replace` would: entries before the page's first node leave,
+the nodes after the old page's newest are prepared and added, and the
+entries in between keep what was prepared for them, where `replace`
+prepared every node of the page again. A page that does not continue the
+shown one replaces it.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,

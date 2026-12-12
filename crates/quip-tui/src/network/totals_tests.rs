@@ -6,7 +6,7 @@
 
 use super::summaries::{
     Reply, Step, active_run, attached_worker, drain, finished, get_session, mailbox, queued_inputs,
-    read_branch, refused, serve, step,
+    read_branch, read_newer, refused, serve, step,
 };
 use super::*;
 use quip_types::{ImportedMetadata, SHUTDOWN_ADMISSION_CLOSED};
@@ -342,7 +342,10 @@ async fn another_chats_totals_wait_for_its_attach_to_succeed() {
                 .any(|update| matches!(update, Update::Totals { .. } | Update::Attached { .. })),
             "the failed attach sent the totals or the chat"
         );
+        // Nor does the worker take the page it read as shown.
+        assert_eq!(worker.window.newest(branch.id), None);
         worker.attach(id).await.unwrap();
+        assert_eq!(worker.window.newest(branch.id), head(&nodes));
         let updates = drain(&mut rx);
         let sent = updates
             .iter()
@@ -382,7 +385,7 @@ async fn new_replies_extend_the_totals_without_reading_the_chat_again() {
             // One more reply: the window still holds the last node counted.
             get_session(&session),
             branch_at(&branch, head(&second), 3),
-            read_branch(&second),
+            read_newer(&second),
             active_run(None),
             mailbox(),
             // Nothing new reads nothing and sends nothing.
@@ -434,7 +437,7 @@ async fn a_window_past_the_last_node_counted_reads_the_chat_again() {
             mailbox(),
             get_session(&session),
             branch_at(&branch, head(&later), 3),
-            read_branch(&later),
+            read_newer(&later),
             stats(id, counting(usage(5_000, 400, 0, 0))),
             branch_at(&branch, head(&later), 3),
             active_run(None),
@@ -489,7 +492,7 @@ async fn a_chat_that_grows_while_it_is_counted_is_read_again() {
             mailbox(),
             get_session(&session),
             branch_at(&branch, at(3), 4),
-            read_branch(&nodes),
+            read_newer(&nodes),
             active_run(None),
             mailbox(),
         ];
@@ -539,7 +542,7 @@ async fn a_chat_that_keeps_growing_is_read_at_most_twice() {
             // The next window counts from the end that reading stood with.
             get_session(&session),
             branch_at(&branch, at(6), 4),
-            read_branch(&nodes),
+            read_newer(&nodes),
             active_run(None),
             mailbox(),
         ];
@@ -634,7 +637,7 @@ async fn totals_the_daemon_cannot_count_are_not_asked_for_again() {
             mailbox(),
             get_session(&session),
             branch_at(&branch, head(&second), 3),
-            read_branch(&second),
+            read_newer(&second),
             active_run(None),
             mailbox(),
         ];

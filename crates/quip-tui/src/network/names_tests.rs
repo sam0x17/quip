@@ -5,7 +5,7 @@
 
 use super::summaries::{
     Reply, Step, active_run, answer, attached_worker, drain, finished, get_branch, get_session,
-    mailbox, queued_inputs, read_branch, refused, serve, step, summaries,
+    mailbox, queued_inputs, read_branch, read_newer, refused, serve, step, summaries,
 };
 use super::*;
 use crate::transcript::AgentNames;
@@ -207,7 +207,11 @@ async fn a_window_carries_the_names_of_the_agents_it_refers_to() {
         let family = family();
         let nodes = window(&family);
         let mut longer = nodes.clone();
-        longer.push(node(&family.branch, mail(family.grandchild)));
+        // A reply after the window, which the next read brings.
+        longer.push(ConversationNode {
+            parent: nodes.last().map(|node| node.id),
+            ..node(&family.branch, mail(family.grandchild))
+        });
         let grandchild = Session {
             id: family.grandchild,
             parent_id: Some(family.chat.id),
@@ -238,7 +242,7 @@ async fn a_window_carries_the_names_of_the_agents_it_refers_to() {
             // The next window asks about no agent again.
             get_session(&family.chat),
             get_branch(&family.branch, 3),
-            read_branch(&longer),
+            read_newer(&longer),
             active_run(None),
             mailbox(),
         ];
@@ -275,7 +279,11 @@ async fn names_the_daemon_cannot_give_are_quiet_and_asked_for_again() {
         let family = family();
         let nodes = window(&family);
         let mut longer = nodes.clone();
-        longer.push(node(&family.branch, mail(family.grandchild)));
+        // A reply after the window, which the next read brings.
+        longer.push(ConversationNode {
+            parent: nodes.last().map(|node| node.id),
+            ..node(&family.branch, mail(family.grandchild))
+        });
         let middle = Session {
             parent_id: Some(SessionId::new()),
             name: "Planner".into(),
@@ -295,7 +303,7 @@ async fn names_the_daemon_cannot_give_are_quiet_and_asked_for_again() {
             // goes by its name, and an agent that is no child goes unnamed.
             get_session(&family.chat),
             get_branch(&family.branch, 3),
-            read_branch(&longer),
+            read_newer(&longer),
             get_named(family.main.id, Ok(ServerResult::Session(middle))),
             list_children(
                 family.chat.id,

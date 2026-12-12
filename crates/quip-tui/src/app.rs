@@ -1486,7 +1486,11 @@ impl App {
                 });
                 self.branch = Some(branch);
                 self.transcript.set_agent_names(&names);
-                self.transcript.replace(&nodes);
+                if live {
+                    self.transcript.follow(&self.nodes, &nodes);
+                } else {
+                    self.transcript.replace(&nodes);
+                }
                 self.place_retry_end(&nodes, older);
                 self.replace_tool_summaries(summaries);
                 self.nodes = nodes;

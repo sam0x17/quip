@@ -82,6 +82,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         trust: Default::default(),
         link: Default::default(),
         totals: Default::default(),
+        window: Default::default(),
     }
 }
 
@@ -7471,6 +7472,9 @@ mod summaries;
 
 #[path = "network/totals_tests.rs"]
 mod totals_tests;
+
+#[path = "network/window_tests.rs"]
+mod window_tests;
 
 #[path = "network/names_tests.rs"]
 mod names;

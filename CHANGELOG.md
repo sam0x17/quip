@@ -800,6 +800,12 @@ journal format or the library APIs.
 
 ### Fixed
 
+- A terminal following a chat reads only the messages added since its last
+  read and prepares only those for display, where every new reply, tool
+  result or other message made it read and prepare the chat's whole newest
+  page of up to 100 messages again. A branch switch and `/latest` still read
+  the whole page.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
 - The footer's `↑`, `↓`, `R` and `W` count the whole chat, every branch and
   the history above the newest page included, from the same totals as
   `/session`, and the first frame that shows a chat already has them. Before,
