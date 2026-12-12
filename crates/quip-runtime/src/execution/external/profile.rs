@@ -9,8 +9,9 @@
 //! [`RETRY_FAILURE_AFTER`]. Concurrent first asks for one key wait for one
 //! run, which happens on its own thread. A listing or a request for a local
 //! model waits at most [`RESOLVE_WAIT`] for it ([`ProfileChecks::ask_within`])
-//! and goes on without the answer, which a later look then finds; only a
-//! request for a Claude model waits for the run to end. The Claude-session
+//! and goes on without the answer, which a later look then finds, or with
+//! the expired answer while a run refreshes it; only a request for a Claude
+//! model waits for the run to end. The Claude-session
 //! transport refines `claude.no_usable_credential` with the same answers
 //! (CT §3.1), and forgets a config dir's once a step there was refused for
 //! its login.
@@ -149,6 +150,12 @@ impl ProfileChecks {
         if let Some((outcome, _)) = state.answer.as_ref().filter(|answer| self.stands(answer)) {
             return Some(outcome.clone());
         }
+        // A bounded ask is answered from an expired answer while a run
+        // refreshes it, so a listing never loses Claude's rows to a
+        // refresh.
+        let stale = wait
+            .and_then(|_| state.answer.as_ref())
+            .map(|(outcome, _)| outcome.clone());
         let seen = state.runs;
         if !state.running {
             state.running = true;
@@ -173,6 +180,9 @@ impl ProfileChecks {
                 state.running = false;
                 return Some(Err(AuthStatusError::Spawn(SpawnError::Start(error.kind()))));
             }
+        }
+        if stale.is_some() {
+            return stale;
         }
         // A concurrent first ask waits for the same run.
         off_the_worker(|| {
@@ -420,5 +430,24 @@ mod tests {
         let later = checks.ask_within(slow.clone(), &config, &view, &dir, Some(Duration::ZERO));
         assert_eq!(later.unwrap().unwrap().auth_method, "claude.ai");
         assert_eq!(slow.runs.load(SeqCst), 1);
+    }
+
+    /// Once an answer expires, a bounded ask gets it at once while a run
+    /// refreshes it in the background; an unbounded one waits for the run.
+    #[test]
+    fn an_expired_answer_is_served_while_a_run_refreshes_it() {
+        let (root, view, config) = setup();
+        let dir = root.path().join("home/.claude");
+        let checks = ProfileChecks::with_times(Duration::from_millis(100), RETRY_FAILURE_AFTER);
+        let slow = Counting::slow(Some(CLAUDE_AI), Duration::from_millis(400));
+        checks.ask(slow.clone(), &config, &view, &dir).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let started = Instant::now();
+        let stale = checks.ask_within(slow.clone(), &config, &view, &dir, Some(Duration::ZERO));
+        assert_eq!(stale.unwrap().unwrap().auth_method, "claude.ai");
+        assert!(started.elapsed() < Duration::from_millis(300));
+        // The refresh is under way: an unbounded ask waits for it.
+        checks.ask(slow.clone(), &config, &view, &dir).unwrap();
+        assert_eq!(slow.runs.load(SeqCst), 2);
     }
 }

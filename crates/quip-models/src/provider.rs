@@ -484,6 +484,13 @@ pub struct CompletionStream {
     answered: Option<Answered>,
     trailing: VecDeque<ModelEvent>,
     ended: bool,
+    /// The error a fallback stream fails with when it fails before any
+    /// event ([`Self::instead_of`]).
+    original: Option<ModelError>,
+    /// Whether an event other than a notice came through.
+    started: bool,
+    /// A permit the stream holds until it is dropped.
+    _held: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// What [`CompletionStream::on_answer`] runs.
@@ -546,7 +553,24 @@ impl CompletionStream {
             answered: None,
             trailing: VecDeque::new(),
             ended: false,
+            original: None,
+            started: false,
+            _held: None,
         }
+    }
+
+    /// The stream of a request another route refused with `original`: it
+    /// fails with `original` instead of its own error when it fails before
+    /// any event but a notice, so a failed fallback reads as the refusal did, and it
+    /// holds `held` until it is dropped.
+    pub(crate) fn instead_of(
+        mut self,
+        original: ModelError,
+        held: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Self {
+        self.original = Some(original);
+        self._held = held;
+        self
     }
 
     /// Runs `answered` once the stream ends with a response, and shows the
@@ -633,7 +657,14 @@ impl CompletionStream {
             StreamInner::Responses(stream) => stream.next_event().await,
             StreamInner::CodexPipe(stream) => stream.next_event().await,
             StreamInner::ClaudeSession(stream) => stream.next_event().await,
-        }?;
+        };
+        let event = match event {
+            Err(error) if !self.started => return Err(self.original.take().unwrap_or(error)),
+            event => event?,
+        };
+        if !matches!(event, None | Some(ModelEvent::Notice(_))) {
+            self.started = true;
+        }
         if event.is_some() || self.answered.is_none() {
             return Ok(event);
         }

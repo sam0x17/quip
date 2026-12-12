@@ -111,15 +111,28 @@ impl AnthropicSettings {
 /// claude-session route for the same Claude Code configuration (the gateway
 /// fallback).
 pub trait RefusalFallback: Send + Sync {
-    /// `host` answered a Messages request with a 503 that reads as a
-    /// refusal of Quip's direct requests ([`AnthropicProvider::with_fallback`]).
-    /// Returns where this request goes instead, or `None` to fail as before.
+    /// Whether the endpoint has served one of Quip's direct requests
+    /// before, as the runtime remembers across restarts: its 503 is then an
+    /// outage, never a refusal.
+    fn served_before(&self) -> bool;
+
+    /// The endpoint served a direct request, its first since this provider
+    /// started: the runtime remembers it ([`Self::served_before`]).
+    fn served(&self);
+
+    /// `host` answered a Messages request twice in a row with a 503 that
+    /// reads as a refusal of Quip's direct requests, or once with a body
+    /// that says so ([`AnthropicProvider::with_fallback`]). Returns where
+    /// this request goes instead, or `None` to fail as before.
     fn refused(&self, host: &str) -> Option<RefusalRoute>;
 }
 
 /// Where a refused request goes, and what runs once it is answered there.
 pub struct RefusalRoute {
     pub provider: ModelProvider,
+    /// The other route's own concurrency permit, held while its request
+    /// runs; `None` to take none.
+    pub permit: Option<Arc<tokio::sync::Semaphore>>,
     /// Runs when the other provider's stream ends with a response: the
     /// fallback worked. Returns the notices the stream shows last.
     pub answered: Answered,
@@ -139,13 +152,18 @@ pub(crate) enum Opened {
     },
 }
 
-/// Whether a 503's body says the endpoint serves only Claude Code. A body
-/// that doesn't is a refusal only before the endpoint answered anything.
+/// Whether a 503's body says the endpoint serves only Claude Code: a
+/// refusal on its own, without a second 503.
 fn says_claude_code_only(body: &[u8]) -> bool {
     String::from_utf8_lossy(body)
         .to_ascii_lowercase()
         .contains("claude code")
 }
+
+/// How long a first 503 that may be a refusal waits before the direct
+/// request is sent once more: a refusal answers it the same way, while a
+/// brief outage, such as a cold start, often has cleared.
+const REFUSAL_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
 
 struct Shared {
     client: HttpClient,
@@ -234,10 +252,13 @@ impl AnthropicProvider {
     }
 
     /// Sends a request this custom endpoint refuses to `fallback`, before
-    /// anything of it was streamed: a 503 while the endpoint has served no
-    /// response stream since the daemon started, or one whose body says it
-    /// serves only Claude Code. A 503 after the endpoint answered is an
-    /// outage, which fails as before. The first-party API never falls back.
+    /// anything of it was streamed. A refusal is a 503 without `retry-after`
+    /// or `x-should-retry: true` from an endpoint that has never served
+    /// Quip's direct requests (in this daemon or, as `fallback` remembers,
+    /// before), sent again once after `REFUSAL_RECHECK` (500 ms) and
+    /// answered the same way; a 503 whose body says the endpoint serves
+    /// only Claude Code is one at once. Any other 503 is an outage, which fails as before for
+    /// the executor to retry. The first-party API never falls back.
     pub fn with_fallback(self, fallback: Arc<dyn RefusalFallback>) -> Self {
         Self {
             fallback: Some(fallback),
@@ -259,17 +280,28 @@ impl AnthropicProvider {
         }
     }
 
-    /// The refused request's route, when `failure` is a refusal and the
-    /// fallback takes it.
-    fn refusal(&self, failure: &ErrorResponse) -> Option<RefusalRoute> {
+    /// Whether `failure` may be a refusal of Quip's direct requests:
+    /// `Some(true)` when its body says so, `Some(false)` when only a second
+    /// 503 in a row would make it one, `None` when it is not one.
+    fn refusal_shape(&self, failure: &ErrorResponse) -> Option<bool> {
         let fallback = self.fallback.as_ref()?;
-        let base = self.shared.client.plan().base();
         if failure.status != 503
-            || base.is_first_party()
-            || (self.shared.memory.has_answered() && !says_claude_code_only(&failure.body))
+            || self.shared.client.plan().base().is_first_party()
+            || failure.signals.retry_after_ms.is_some()
+            || failure.signals.should_retry == Some(true)
         {
             return None;
         }
+        if says_claude_code_only(&failure.body) {
+            return Some(true);
+        }
+        (!self.shared.memory.has_answered() && !fallback.served_before()).then_some(false)
+    }
+
+    /// The refused request's route, when the fallback takes it.
+    fn refusal(&self) -> Option<RefusalRoute> {
+        let fallback = self.fallback.as_ref()?;
+        let base = self.shared.client.plan().base();
         let mut route = fallback.refused(&base.host)?;
         if !self.fallback_notices {
             route.provider = route.provider.without_notices();
@@ -288,6 +320,11 @@ impl AnthropicProvider {
 
     pub fn model(&self) -> &str {
         &self.settings.model
+    }
+
+    /// The endpoint's base URL.
+    pub fn base_url(&self) -> &quip_external_config::claude::credentials::BaseUrl {
+        self.shared.client.plan().base()
     }
 
     pub fn endpoint_key(&self) -> &EndpointKey {
@@ -470,6 +507,7 @@ impl AnthropicProvider {
     ) -> Result<Opened> {
         let thinking = self.thinking();
         let mut strip = false;
+        let mut rechecked = false;
         loop {
             let built = self.build(request, &thinking, strip)?;
             let body = built.encode(&self.settings.limits)?;
@@ -483,7 +521,12 @@ impl AnthropicProvider {
                 .await?;
             let failure = match sent {
                 Sent::Success(response) => {
-                    return self.open(response, strip).await.map(Opened::Stream);
+                    let first = !self.shared.memory.has_answered();
+                    let stream = self.open(response, strip).await?;
+                    if first && let Some(fallback) = &self.fallback {
+                        fallback.served();
+                    }
+                    return Ok(Opened::Stream(stream));
                 }
                 Sent::Failure(failure) => failure,
             };
@@ -497,8 +540,20 @@ impl AnthropicProvider {
                 continue;
             }
             let error = self.api_error(&api, &failure);
-            if fallback && let Some(route) = self.refusal(&failure) {
-                return Ok(Opened::Refused { error, route });
+            match self.refusal_shape(&failure).filter(|_| fallback) {
+                // One 503 could be a brief outage: the same request goes
+                // once more before it counts as a refusal.
+                Some(false) if !rechecked => {
+                    rechecked = true;
+                    tokio::time::sleep(REFUSAL_RECHECK).await;
+                    continue;
+                }
+                Some(_) => {
+                    if let Some(route) = self.refusal() {
+                        return Ok(Opened::Refused { error, route });
+                    }
+                }
+                None => {}
             }
             return Err(error);
         }

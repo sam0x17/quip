@@ -856,16 +856,29 @@ impl ExternalModel<'_> {
 /// Codex models its configurations list.
 struct ChatView {
     models: Vec<ChatModel>,
+    /// The ids of the daemon's rows among `models`: a row with one of them
+    /// routes locally, even when a provider lists the same id.
+    local: Vec<String>,
     claude: Option<Arc<ClaudeResolution>>,
     codex: Option<Arc<CodexResolution>>,
 }
 
 impl ChatView {
+    fn is_local(&self, id: &str) -> bool {
+        self.local.iter().any(|local| local == id)
+    }
+
     fn claude_model(&self, id: &str) -> Option<&ClaudeModel> {
+        if self.is_local(id) {
+            return None;
+        }
         self.claude.as_deref()?.model(id)
     }
 
     fn codex_model(&self, id: &str) -> Option<&CodexModel> {
+        if self.is_local(id) {
+            return None;
+        }
         self.codex.as_deref()?.model(id)
     }
 
@@ -971,14 +984,31 @@ impl ChatInference {
                 ..model.clone()
             })
             .collect();
+        let local: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+        // A kept local row hides a provider row with its id: one id, one
+        // route, and that is the local one.
+        let external = |row: &ChatModel| !local.contains(&row.id);
         if let Some(claude) = &claude {
-            models.extend(claude.models().iter().map(|model| model.row.clone()));
+            models.extend(
+                claude
+                    .models()
+                    .iter()
+                    .map(|model| model.row.clone())
+                    .filter(external),
+            );
         }
         if let Some(codex) = &codex {
-            models.extend(codex.models().iter().map(|model| model.row.clone()));
+            models.extend(
+                codex
+                    .models()
+                    .iter()
+                    .map(|model| model.row.clone())
+                    .filter(external),
+            );
         }
         ChatView {
             models,
+            local,
             claude,
             codex,
         }
@@ -999,11 +1029,7 @@ impl ChatInference {
             .model
             .as_ref()
             .and_then(|id| view.models.iter().find(|model| model.id == *id))
-            .or_else(|| {
-                view.models
-                    .iter()
-                    .find(|model| view.external(&model.id).is_none())
-            })
+            .or_else(|| view.models.iter().find(|model| view.is_local(&model.id)))
             .unwrap_or(&view.models[0]);
         (model, self.level_on(model, preferences.thinking))
     }
@@ -1378,13 +1404,15 @@ impl InferenceRouter for ChatInference {
                 Some(saved) => saved,
                 None => &self.selection(&view, &preferences).0.id,
             };
-            if model.starts_with(CODEX_PREFIX) {
+            // A local row never waits for a provider, whatever its id.
+            let local = view.is_local(model);
+            if model.starts_with(CODEX_PREFIX) && !local {
                 self.prepare().await;
                 view = self.view();
             } else if let Some(external) = self
                 .external
                 .as_ref()
-                .filter(|_| model.starts_with(CLAUDE_PREFIX))
+                .filter(|_| model.starts_with(CLAUDE_PREFIX) && !local)
             {
                 external.prepare_claude();
                 view = self.view();
@@ -1397,7 +1425,7 @@ impl InferenceRouter for ChatInference {
             if let (Some(external), Some(claude), Some(resolution)) = (
                 &self.external,
                 view.claude_model(&model.id),
-                view.claude.as_deref(),
+                view.claude.as_ref(),
             ) {
                 return Ok(external.providers.route(
                     &external.environment,
@@ -2645,7 +2673,7 @@ mod tests {
             };
             inference(vec![chat_model(local, "oMLX", true)]).with_external(Some(external))
         };
-        let (_, session) = journal_with_chat().await;
+        let (journal, session) = journal_with_chat().await;
 
         let inference = chat(configured.clone(), "qwen");
         let state = inference.state(session, ChatModelPreferences::default());
@@ -2660,7 +2688,7 @@ mod tests {
 
         // A detected provider's prefix never hides the only local model,
         // which stays the chat's default.
-        let reserved = chat(configured, "claude/local");
+        let reserved = chat(configured.clone(), "claude/local");
         let state = reserved.state(session, ChatModelPreferences::default());
         let ids: Vec<&str> = state.models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids[0], "claude/local", "{ids:?}");
@@ -2680,6 +2708,164 @@ mod tests {
         let ids: Vec<&str> = state.models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["claude/local"]);
         assert_eq!(state.display.model, "claude/local");
+
+        // A kept local row named exactly like a listed Claude row: one row,
+        // the local one, which the chat selects and routes locally.
+        let listed = chat(configured.clone(), "qwen")
+            .state(session, ChatModelPreferences::default())
+            .models
+            .into_iter()
+            .find(|model| model.id.starts_with(CLAUDE_PREFIX))
+            .unwrap()
+            .id;
+        let colliding = ChatInference {
+            journal,
+            ..chat(configured, &listed)
+        };
+        let state = colliding.state(session, ChatModelPreferences::default());
+        let same: Vec<&ChatModel> = state
+            .models
+            .iter()
+            .filter(|model| model.id == listed)
+            .collect();
+        assert_eq!(same.len(), 1, "{:?}", state.models);
+        assert!(same[0].external.is_none(), "{:?}", same[0]);
+        assert_eq!(state.display.model, listed);
+        match colliding.route(session, None, false).await.unwrap() {
+            Routing::Ready(route) => {
+                assert!(
+                    !matches!(route.provider, quip_models::ModelProvider::Anthropic(_)),
+                    "{:?}",
+                    route.provider
+                );
+                assert_eq!(route.provider.model(), listed);
+            }
+            Routing::Blocked(reason) => panic!("{reason}"),
+        }
+    }
+
+    /// A chat whose saved model is a Claude one waits for Claude Code's
+    /// answer about its login when a listing went on without it, and
+    /// routes; the listing itself waited at most a second and showed no
+    /// Claude row meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claude_chat_routes_after_a_slow_login_answer() {
+        const FAKE_CLAUDE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/fake-cli/claude"
+        );
+        const AUTH: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/claude-2.1.341/auth-status/claude-ai.json"
+        );
+        if !std::path::Path::new(FAKE_CLAUDE).exists() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["fast", "slow", "home", "config", "state"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::copy(FAKE_CLAUDE, root.path().join("fast/claude")).unwrap();
+        std::fs::write(
+            root.path().join("slow/claude"),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = auth ]; then sleep 2; fi\nexec {FAKE_CLAUDE:?} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(root.path().join("slow/claude"), executable).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("qrs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let environment = |bin: &str| {
+            ChatEnvironment::stored(
+                EnvironmentId::new(),
+                root.path().join("home"),
+                [
+                    (
+                        "PATH",
+                        format!("{}:/usr/bin:/bin", root.path().join(bin).display()),
+                    ),
+                    ("HOME", root.path().join("home").display().to_string()),
+                    (
+                        "CLAUDE_CONFIG_DIR",
+                        root.path().join("config").display().to_string(),
+                    ),
+                    (
+                        "CODEX_HOME",
+                        root.path().join("missing").display().to_string(),
+                    ),
+                    ("FAKE_CLAUDE_AUTH", AUTH.to_owned()),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+            )
+        };
+        let chat = |bin: &str, journal: Option<JournalHandle>| {
+            let external = ExternalChat {
+                providers: Arc::new(ExternalProviders::with_state_and_scratch(
+                    &root.path().join("state"),
+                    std::fs::canonicalize(scratch.path()).unwrap().join(bin),
+                )),
+                environment: environment(bin),
+                settings: ProvidersSource::Fixed(Arc::new(ProvidersSettings::default())),
+            };
+            let base = inference(vec![chat_model("qwen", "oMLX", true)]);
+            ChatInference {
+                journal: journal.unwrap_or_else(|| base.journal.clone()),
+                ..base
+            }
+            .with_external(Some(external))
+        };
+        let (journal, session) = journal_with_chat().await;
+        // The subscription's first row, as a fast `claude` lists it.
+        let id = chat("fast", None)
+            .state(session, ChatModelPreferences::default())
+            .models
+            .into_iter()
+            .find(|model| model.id.starts_with(CLAUDE_PREFIX))
+            .expect("a Claude row")
+            .id;
+
+        let slow = chat("slow", Some(journal.clone()));
+        let started = std::time::Instant::now();
+        let state = slow.state(session, ChatModelPreferences::default());
+        assert!(started.elapsed() < std::time::Duration::from_millis(1_800));
+        assert!(
+            !state
+                .models
+                .iter()
+                .any(|model| model.id.starts_with(CLAUDE_PREFIX)),
+            "{:?}",
+            state.models
+        );
+        let saved = id.clone();
+        journal
+            .call(move |store| {
+                store.set_chat_model_preferences(
+                    session,
+                    ChatModelPreferences {
+                        model: Some(saved),
+                        ..ChatModelPreferences::default()
+                    },
+                    2,
+                )
+            })
+            .await
+            .unwrap();
+        match slow.route(session, None, false).await.unwrap() {
+            Routing::Ready(route) => {
+                assert!(matches!(
+                    route.provider,
+                    quip_models::ModelProvider::ClaudeSession(_)
+                ));
+            }
+            Routing::Blocked(reason) => panic!("{reason}"),
+        }
     }
 
     /// A managed chat sees the capacity of the engine generation that is

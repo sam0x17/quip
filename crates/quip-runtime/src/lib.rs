@@ -76,8 +76,9 @@ pub mod providers {
     pub use crate::execution::external::checks::*;
     pub use crate::execution::external::codex_report::*;
     pub use crate::execution::external::gateway::{
-        ROUTES_FILE as CLAUDE_GATEWAY_ROUTES_FILE, RememberedRoute as ClaudeGatewayRoute,
-        RouteKey as ClaudeGatewayRouteKey, date_of, take_routes as take_claude_gateway_routes,
+        ROUTE_TTL as CLAUDE_GATEWAY_ROUTE_TTL, ROUTES_FILE as CLAUDE_GATEWAY_ROUTES_FILE,
+        RememberedRoute as ClaudeGatewayRoute, RouteKey as ClaudeGatewayRouteKey,
+        claude_gateway_lines, claude_gateway_route, date_of,
     };
     pub use crate::execution::external::report::*;
     pub use quip_external_config::claude::transport::{

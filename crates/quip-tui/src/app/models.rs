@@ -1592,6 +1592,19 @@ impl Modal {
             if status.state != ProviderState::Unavailable {
                 continue;
             }
+            // A CLI query still running: a short muted line, no advice.
+            if status.is_checking() {
+                rows.push(Line::raw(""));
+                let line = format!(
+                    "{}{}",
+                    status.provider_id.label(),
+                    super::login::checking_label(&status.code)
+                );
+                for line in wrap(&safe_text(&line), width.saturating_sub(4).max(16)) {
+                    rows.push(Line::styled(format!("  {line}"), muted));
+                }
+                continue;
+            }
             let mut line = format!(
                 "{} unavailable: {}",
                 status.provider_id.label(),

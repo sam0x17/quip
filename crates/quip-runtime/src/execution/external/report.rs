@@ -599,6 +599,50 @@ impl ClaudeReport {
         self.config = Some(config);
     }
 
+    /// The gateway fallback's key for a ready custom endpoint, as the daemon
+    /// builds it for a chat started here, with the endpoint's host; `None`
+    /// for Anthropic's API or an endpoint that isn't ready.
+    pub fn gateway_key(&self) -> Option<(super::gateway::RouteKey, String)> {
+        let provider = self.provider.as_ref()?;
+        let base = provider.base_url();
+        if base.is_first_party() {
+            return None;
+        }
+        Some((
+            super::gateway::RouteKey {
+                endpoint: provider.endpoint_key().as_str().to_owned(),
+                credential: super::gateway::RouteKey::credential_of(&self.credentials),
+                config: self.config_dir.clone().unwrap_or_default(),
+            },
+            base.host.clone(),
+        ))
+    }
+
+    /// Why a ready custom endpoint's refusal could not go to the claude
+    /// CLI session, as the daemon's gateway fallback decides it; `None`
+    /// when it could, or for Anthropic's API.
+    pub fn gateway_fallback_missing(&self) -> Option<&'static str> {
+        self.gateway_key()?;
+        let policy = claude_session::policy(&self.settings);
+        if policy.transport == claude_transport::TransportSetting::Direct {
+            return Some("`[providers.claude] transport = \"direct\"`");
+        }
+        let forced = claude_transport::TransportPolicy {
+            transport: claude_transport::TransportSetting::ClaudeSession,
+            ..policy
+        };
+        if !matches!(
+            claude_transport::choose(LoginKind::Direct, &forced, self.user_settings),
+            TransportChoice::Session(_)
+        ) {
+            return Some("the claude-session transport is off");
+        }
+        if quip_models::wire::claude_session::find_claude(&self.env).is_none() {
+            return Some("`claude` is not on PATH");
+        }
+        None
+    }
+
     /// Whether the Claude-session transport serves the login.
     pub fn session_serves(&self) -> bool {
         self.session.as_ref().is_some_and(SessionReport::serves)

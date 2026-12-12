@@ -18,6 +18,7 @@ use quip_external_config::{
     claude::credentials::Reason,
     codex::{
         self as codex_config, MIN_CODEX_VERSION, NEWEST_TESTED_CODEX_VERSION,
+        TESTED_CODEX_VERSIONS,
         catalog::CatalogSource,
         credentials::{self as resolver, CodexConfig, CodexCredentials, CodexOverrides, Verdict},
         layers::CodexInput,
@@ -57,11 +58,17 @@ pub struct CodexCli {
 }
 
 impl CodexCli {
-    /// A notice when the version is newer than the tested one or older than
-    /// the oldest one Quip expects (EP §4.7).
+    /// A notice when the version is not one Quip tested: newer than the
+    /// newest tested, between tested ones, or older than the oldest one
+    /// Quip expects (EP §4.7). The two paths keep their own lists: reading
+    /// Codex's configuration ([`TESTED_CODEX_VERSIONS`]) and the Codex pipe
+    /// (`TESTED_CODEX_PIPE`, CP §12.3), and the line names each that
+    /// doesn't cover the version.
     pub fn drift(&self) -> Option<String> {
+        use quip_models::wire::codex_pipe::TESTED_CODEX_PIPE;
         let version = self.version.as_deref()?;
-        if compare_versions(version, NEWEST_TESTED_CODEX_VERSION).is_gt() {
+        let tested = TESTED_CODEX_VERSIONS.join(", ");
+        let configuration = if compare_versions(version, NEWEST_TESTED_CODEX_VERSION).is_gt() {
             Some(format!(
                 "{version} is newer than the tested {NEWEST_TESTED_CODEX_VERSION}"
             ))
@@ -69,8 +76,26 @@ impl CodexCli {
             Some(format!(
                 "{version} is older than {MIN_CODEX_VERSION}, the oldest version Quip expects"
             ))
+        } else if !TESTED_CODEX_VERSIONS.contains(&version) {
+            Some(format!(
+                "{version} is untested (configuration reading tested on {tested})"
+            ))
         } else {
             None
+        };
+        let pipe = (!TESTED_CODEX_PIPE.contains(&version)).then(|| {
+            format!(
+                "the Codex pipe was tested on {} and calibrates {version} before its first step",
+                TESTED_CODEX_PIPE.join(", ")
+            )
+        });
+        match (configuration, pipe) {
+            (None, None) => None,
+            (Some(configuration), None) => Some(configuration),
+            (None, Some(pipe)) => Some(format!(
+                "{version}: configuration reading tested on {tested}; {pipe}"
+            )),
+            (Some(configuration), Some(pipe)) => Some(format!("{configuration}; {pipe}")),
         }
     }
 }
@@ -1260,17 +1285,35 @@ mod tests {
             path: PathBuf::from("/bin/codex"),
             version: Some(version.into()),
         };
-        for tested in codex_config::TESTED_CODEX_VERSIONS {
-            assert_eq!(cli(tested).drift(), None, "{tested}");
-        }
-        // Between two tested versions is not newer than the tested ones.
-        assert_eq!(cli("0.176.2").drift(), None);
+        // Tested for both paths: no line.
+        assert_eq!(cli("0.175.0").drift(), None);
+        // Tested for the configuration, not the pipe.
         assert_eq!(
-            cli("0.177.4").drift().as_deref(),
-            Some("0.177.4 is newer than the tested 0.177.3")
+            cli("0.177.3").drift().as_deref(),
+            Some(
+                "0.177.3: configuration reading tested on 0.175.0, 0.177.3; the Codex pipe \
+                 was tested on 0.175.0 and calibrates 0.177.3 before its first step"
+            )
+        );
+        // Between two tested versions is untested too.
+        assert_eq!(
+            cli("0.176.2").drift().as_deref(),
+            Some(
+                "0.176.2 is untested (configuration reading tested on 0.175.0, 0.177.3); the \
+                 Codex pipe was tested on 0.175.0 and calibrates 0.176.2 before its first step"
+            )
+        );
+        assert!(
+            cli("0.177.4")
+                .drift()
+                .unwrap()
+                .starts_with("0.177.4 is newer than the tested 0.177.3; ")
         );
         assert_eq!(
-            cli("0.169.0").drift().as_deref(),
+            cli("0.169.0")
+                .drift()
+                .as_deref()
+                .map(|line| line.split("; ").next().unwrap()),
             Some("0.169.0 is older than 0.170.0, the oldest version Quip expects")
         );
     }

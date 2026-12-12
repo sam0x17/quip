@@ -16,8 +16,8 @@ use quip_runtime::{
     providers::{
         CLAUDE_SESSION_STATE_DIR, ClaudeReport, ClaudeSessionEnabled, ClaudeTransportChoice,
         ClaudeVerdict, CodexReport, CodexVerdict, EnvView, ProcessSpawner, SessionHint, Spawner,
-        claude_session_lines, codex_credential, credential_label, date_of, session_profile,
-        take_claude_gateway_routes, wire_label,
+        claude_gateway_lines, claude_gateway_route, claude_session_lines, codex_credential,
+        credential_label, date_of, session_profile, wire_label,
     },
     settings::{ProviderEnabled, ProvidersSettings, SettingsError, SettingsStore},
 };
@@ -217,7 +217,8 @@ async fn doctor(
             }
             let mut report = resolve(&settings, cwd)?;
             report.set_session_state(session_state(paths));
-            let (lines, _) = claude_checks(&mut report, &spawner, Mode::Doctor).await;
+            let (mut lines, _) = claude_checks(&mut report, &spawner, Mode::Doctor).await;
+            lines.extend(claude_gateway_lines(&report, &paths.state, false));
             for line in &lines {
                 text.push_str(&check_line(line));
             }
@@ -519,6 +520,9 @@ fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
         .endpoint
         .as_ref()
         .map(|endpoint| endpoint.host.clone());
+    // A gateway that refuses Quip's direct requests sends a chat started
+    // here through the claude CLI session.
+    let route = claude_gateway_route(&report, &paths.state);
     if json {
         return print_json(&json!({"providers": [
             {
@@ -529,6 +533,7 @@ fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
                 "code": report.code,
                 "credential": credential_kind(&report.credentials),
                 "endpoint": host,
+                "gateway_refused_since": route.as_ref().map(|route| date_of(route.since_ms)),
             },
             {
                 "provider": "codex",
@@ -547,6 +552,9 @@ fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
         _ => codex_phrase(&codex),
     };
     let claude_detail = match (&host, report.verdict) {
+        (Some(host), ClaudeVerdict::Ready) if route.is_some() => {
+            format!("claude CLI session via {host} (gateway refuses direct requests)")
+        }
         (_, ClaudeVerdict::Ready) if report.session_serves() && report.credentials.is_empty() => {
             let kind = report.session.as_ref().map(|session| session.kind.label());
             format!("{} via Claude session", kind.unwrap_or_default())
@@ -753,6 +761,11 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
     let mut report = resolve(&settings, cwd)?;
     let cli = report.cli(&spawner());
     gate_session(&mut report, paths, cli.as_ref());
+    // The gateway route a chat started here takes, read only.
+    let routes: Vec<String> = claude_gateway_lines(&report, &paths.state, false)
+        .into_iter()
+        .map(|line| line.detail)
+        .collect();
     let models: Vec<ModelLine<'_>> = report
         .models
         .iter()
@@ -789,6 +802,7 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
             "models": models.iter().map(ModelLine::json).collect::<Vec<_>>(),
             "notices": report.notices.iter().map(|notice| &notice.text).collect::<Vec<_>>(),
             "session": session_json(&report),
+            "route": routes,
         }))?;
     } else {
         let mut text = heading(cli.as_ref());
@@ -801,6 +815,9 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
         }
         for line in report.provenance() {
             text.push_str(&field(&line.name, &line.value));
+        }
+        for route in &routes {
+            text.push_str(&field("route", route));
         }
         if report.verdict == ClaudeVerdict::Ready {
             text.push_str(&model_lines(&models));
@@ -1328,26 +1345,6 @@ async fn check(
     }
 }
 
-/// The gateway fallback's memory, reported and reset: a gateway that
-/// refused Quip's direct requests is tried directly again at the next
-/// request, which goes to the claude CLI session again if it still refuses.
-fn gateway_routes(state: &std::path::Path) -> Vec<ProviderCheck> {
-    take_claude_gateway_routes(state)
-        .into_iter()
-        .map(|route| ProviderCheck {
-            name: "providers.claude.route",
-            level: Level::Notice,
-            detail: format!(
-                "Claude gateway {host} refused Quip's direct requests, so its requests have \
-                 gone through the claude CLI session since {since}; this check reset that, and \
-                 the next request tries {host} directly again",
-                host = route.host,
-                since = date_of(route.since_ms),
-            ),
-        })
-        .collect()
-}
-
 /// The off-in-settings notice, and whether to check anyway.
 fn off_notice(key: &str, named: bool) -> ProviderCheck {
     ProviderCheck {
@@ -1415,7 +1412,11 @@ async fn check_claude(
     }
     let (more, outcome) = claude_checks(&mut report, spawner, Mode::Check).await;
     lines.extend(more);
-    lines.extend(gateway_routes(state));
+    // The configuration's gateway route, reported and reset: a gateway
+    // that refused Quip's direct requests is tried directly again at the
+    // next request, which goes to the claude CLI session again if it still
+    // refuses.
+    lines.extend(claude_gateway_lines(&report, state, true));
     let ready = report.state() == ProviderState::Ready;
     Ok(Checked {
         lines,

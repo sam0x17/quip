@@ -338,7 +338,7 @@ fn provider_check_reports_and_resets_a_remembered_gateway_route() {
     std::fs::write(
         &routes,
         json!({"version": 1, "routes": [{
-            "endpoint": "0011223344556677",
+            "endpoint": anthropic_endpoint_key(&base),
             "credential": "ANTHROPIC_AUTH_TOKEN (user settings env)",
             "config": "~/.claude",
             "host": "127.0.0.1",
@@ -363,6 +363,20 @@ fn provider_check_reports_and_resets_a_remembered_gateway_route() {
         "{}",
         stdout(&again)
     );
+}
+
+/// The endpoint key (EP §5.4.1) of `base`, an `http://host:port` origin
+/// on the Anthropic family, as a remembered route names it.
+fn anthropic_endpoint_key(base: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"quip-endpoint-v1\nanthropic\n")
+        .chain_update(base.as_bytes())
+        .finalize();
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[test]

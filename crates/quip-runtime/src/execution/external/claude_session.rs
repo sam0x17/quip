@@ -358,7 +358,9 @@ fn started(session: SessionId) -> Option<String> {
 impl ExternalProviders {
     /// A usable session endpoint for `kind` under `plan`, or why there is
     /// none (CT §3.1, §3.4), a binary the gate blocks included (CT §12.3).
-    /// Nothing runs but `claude --version`, once per binary.
+    /// Nothing runs but `claude --version`, once per binary, which a
+    /// listing waits for at most `wait` (the short `claude.checking_cli`
+    /// state meanwhile).
     #[expect(clippy::too_many_arguments, reason = "one resolution's parts")]
     pub(super) fn session_endpoint(
         &self,
@@ -370,6 +372,7 @@ impl ExternalProviders {
         kind: LoginKind,
         plan: SessionPlan,
         direct: Billing,
+        wait: Option<Duration>,
     ) -> ClaudeState {
         let Some(root) = self.sessions.root() else {
             return ClaudeState::Unavailable {
@@ -399,11 +402,17 @@ impl ExternalProviders {
                 gateway.as_deref(),
             ),
         };
-        let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir());
-        let version = quip_external_config::spawn::claude_version(
-            &codex::CachingSpawner::new(&spawner, &self.codex_statics),
-            view,
+        let spawner = codex::CachingSpawner::bounded(
+            Arc::new(quip_external_config::ProcessSpawner::new(
+                std::env::temp_dir(),
+            )),
+            &self.codex_statics,
+            wait,
         );
+        let version = quip_external_config::spawn::claude_version(&spawner, view);
+        if spawner.pending() {
+            return checking_cli(settings.enabled);
+        }
         // A binary whose every step the gate would refuse, too old or with
         // a failed calibration that its version doesn't replace (CT §12.3).
         if let Some((code, text)) = self
@@ -557,7 +566,7 @@ mod tests {
     struct Rig {
         root: tempfile::TempDir,
         _scratch: tempfile::TempDir,
-        providers: ExternalProviders,
+        providers: Arc<ExternalProviders>,
     }
 
     impl Rig {
@@ -584,10 +593,10 @@ mod tests {
                 .prefix("qrs")
                 .tempdir_in("/tmp")
                 .unwrap();
-            let providers = ExternalProviders::with_state_and_scratch(
+            let providers = Arc::new(ExternalProviders::with_state_and_scratch(
                 &root.path().join("state"),
                 std::fs::canonicalize(scratch.path()).unwrap().join("root"),
-            );
+            ));
             Some(Self {
                 root,
                 _scratch: scratch,
@@ -887,10 +896,10 @@ mod tests {
 
     /// Routes a chat on `resolution`'s first model.
     fn route(
-        providers: &ExternalProviders,
+        providers: &Arc<ExternalProviders>,
         environment: &ChatEnvironment,
         session: SessionId,
-        resolution: &ClaudeResolution,
+        resolution: &Arc<ClaudeResolution>,
     ) -> InferenceRoute {
         let model = &resolution.models()[0];
         match providers.route(
@@ -1100,6 +1109,48 @@ mod tests {
         assert_eq!(rig.auth_runs(), 2);
     }
 
+    /// A listing waits at most [`profile::RESOLVE_WAIT`] for a slow `claude
+    /// auth status`: meanwhile Claude is a short checking state, hidden
+    /// under `auto` and shown as unavailable under `on`, never cached as
+    /// final; a request for a Claude model waits for the answer and routes.
+    #[test]
+    fn a_slow_login_answer_leaves_a_listing_checking_and_a_request_waits() {
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        std::fs::write(
+            rig.path("bin/claude"),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = auth ]; then sleep 2; fi\nexec {FAKE_CLAUDE:?} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        let environment = rig.environment("config", &[]);
+        let started = std::time::Instant::now();
+        let listed = rig.providers.claude(&environment, &defaults(), 0);
+        assert!(started.elapsed() < Duration::from_millis(1_800));
+        assert!(listed.pending && listed.is_disabled());
+        assert_eq!(listed.status().code, CLAUDE_CHECKING_LOGIN);
+        assert!(listed.status().is_checking());
+        let mut on = defaults();
+        on.claude.enabled = ProviderEnabled::On;
+        let shown = rig.providers.claude(&environment, &on, 1);
+        assert_eq!(shown.status().state, ProviderState::Unavailable);
+        assert!(shown.status().is_checking());
+        // The pending resolution is not served from the cache: a request
+        // waits for the answer.
+        rig.providers.prepare_claude(&environment, &defaults(), 0);
+        let settled = rig.providers.claude(&environment, &defaults(), 0);
+        assert!(!settled.pending);
+        assert_eq!(
+            outcome(&settled),
+            Outcome::Session("subscription", SessionProfile::UserConfig)
+        );
+        assert_eq!(rig.auth_runs(), 1);
+        let session = SessionId::new();
+        route(&rig.providers, &environment, session, &settled);
+    }
+
     /// A binary whose every step the gate would refuse makes the chat's
     /// Claude unavailable with the gate's code, as `quip provider` says it
     /// (CT §12.3): a version older than the minimum, or a failed
@@ -1217,23 +1268,39 @@ mod tests {
         );
     }
 
-    /// Answers every request with the 503 a gateway that serves only
-    /// Claude Code gives Quip.
-    async fn refusing_gateway() -> String {
+    /// A loopback Messages endpoint that answers each request with the
+    /// next of `statuses`: a 503 refusal, or with 200 a one-text reply.
+    /// Returns its base URL and a count of the requests it took.
+    async fn scripted_gateway(statuses: Vec<u16>) -> (String, Arc<AtomicU64>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicU64::new(0));
+        let taken = Arc::clone(&count);
+        let statuses = Arc::new(Mutex::new(std::collections::VecDeque::from(statuses)));
         tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             while let Ok((mut stream, _)) = listener.accept().await {
+                let status = lock(&statuses).pop_front().unwrap_or(503);
+                taken.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buffer = vec![0; 64 * 1024];
                     let _ = stream.read(&mut buffer).await;
-                    let body = "Service temporarily unavailable";
+                    let (head, body) = if status == 200 {
+                        (
+                            "200 OK\r\ncontent-type: text/event-stream",
+                            messages_reply("answered"),
+                        )
+                    } else {
+                        (
+                            "503 Service Unavailable\r\ncontent-type: text/plain",
+                            "Service temporarily unavailable".to_owned(),
+                        )
+                    };
                     let _ = stream
                         .write_all(
                             format!(
-                                "HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\n\
-                                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                "HTTP/1.1 {head}\r\ncontent-length: {}\r\nconnection: close\
+                                 \r\n\r\n{body}",
                                 body.len()
                             )
                             .as_bytes(),
@@ -1242,25 +1309,130 @@ mod tests {
                 });
             }
         });
-        format!("http://{address}")
+        (format!("http://{address}"), count)
     }
 
+    /// A Messages stream that says `text`.
+    fn messages_reply(text: &str) -> String {
+        let frames = [
+            (
+                "message_start",
+                serde_json::json!({"type": "message_start", "message": {
+                    "id": "msg_1", "type": "message", "role": "assistant",
+                    "model": "claude-opus-5-5", "content": [], "stop_reason": null,
+                    "usage": {"input_tokens": 3, "output_tokens": 1}}}),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""}}),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "text_delta", "text": text}}),
+            ),
+            (
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            (
+                "message_delta",
+                serde_json::json!({"type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+            ),
+            ("message_stop", serde_json::json!({"type": "message_stop"})),
+        ];
+        frames
+            .iter()
+            .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
+            .collect()
+    }
+
+    /// The session step a refused request takes in these tests: Messages
+    /// through `base`, standing in for `claude -p`.
+    fn stand_in_step(base: &str) -> ModelProvider {
+        let config = ClaudeConfig::load(
+            &RealFs,
+            Path::new("/nonexistent"),
+            Platform::current(),
+            &EnvView::from_vars([("ANTHROPIC_BASE_URL", base), ("ANTHROPIC_API_KEY", KEY)]),
+        );
+        let view = EnvView::from_vars([("ANTHROPIC_BASE_URL", base), ("ANTHROPIC_API_KEY", KEY)]);
+        let Verdict::Ready(endpoint) = credentials::resolve(&config, &view, &RealFs).verdict else {
+            panic!("the stand-in endpoint resolves");
+        };
+        let model = ResolvedClaudeModel {
+            id: "claude-opus-5-5".into(),
+            alias_of: None,
+            one_m: false,
+            source: models::ModelSource::Requested,
+        };
+        ModelProvider::from(
+            AnthropicProvider::new(
+                *endpoint,
+                AnthropicSettings::new(
+                    "claude-opus-5-5",
+                    quip_models::wire::anthropic::model::ModelTraits::from_table(&model),
+                ),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn hello() -> quip_models::CompletionRequest {
+        quip_models::CompletionRequest {
+            messages: vec![quip_models::RequestMessage::user("hi")],
+            ..quip_models::CompletionRequest::default()
+        }
+    }
+
+    /// Streams `provider` to its end: the reply's text and the notices.
+    async fn reply(provider: &ModelProvider) -> (String, Vec<String>) {
+        let mut stream = provider.stream(hello()).await.unwrap();
+        let mut notices = Vec::new();
+        while let Some(event) = stream.next_event().await.unwrap() {
+            if let quip_models::ModelEvent::Notice(text) = event {
+                notices.push(text);
+            }
+        }
+        (stream.into_result().unwrap().text, notices)
+    }
+
+    /// Whether a resolution's gateway fallback is there, and remembered.
+    fn fallback_of(resolution: &ClaudeResolution) -> Option<(gateway::RouteKey, bool)> {
+        match &resolution.state {
+            ClaudeState::Ready(ready) => {
+                assert!(matches!(ready.transport, ClaudeTransport::Direct(_)));
+                ready
+                    .fallback
+                    .as_deref()
+                    .map(|fallback| (fallback.key.clone(), fallback.remembered.is_some()))
+            }
+            _ => panic!("{:?}", resolution.status()),
+        }
+    }
+
+    const GATEWAY_NOTICE: &str = "Claude gateway 127.0.0.1 refuses Quip's direct requests; using \
+                                  the claude CLI session instead.";
+
     /// A custom endpoint's chats keep the claude-session route for the same
-    /// configuration in reserve (the gateway fallback). Once a refused
-    /// request was answered there, the choice is kept in Quip's state, the
-    /// chat's requests go through the session with the one-time notice
-    /// until a client has it, and the status says why; `quip provider check
-    /// claude` takes it back. With `transport = "direct"` or the session
-    /// transport off there is no fallback, and a refused request whose
-    /// session can't start fails as the gateway answered it, remembering
-    /// nothing.
-    #[tokio::test]
+    /// configuration in reserve, built only when the endpoint refuses (the
+    /// gateway fallback). Two refusals in a row send the request through
+    /// the session step, whose reply the turn gets with the one-time notice
+    /// last; the choice is kept in Quip's state, the chat's later requests
+    /// go through the session with the notice until a client has it, and
+    /// the status says why. A refused session login and `quip provider
+    /// check claude` take it back. With `transport = "direct"` or the
+    /// session transport off there is no fallback.
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_gateway_that_refuses_quip_is_remembered_and_served_through_the_session() {
-        use quip_models::wire::anthropic::RefusalFallback;
         let Some(rig) = Rig::new() else {
             return;
         };
-        let gateway = refusing_gateway().await;
+        let (gateway, requests) = scripted_gateway(Vec::new()).await;
+        let (session_base, session_requests) = scripted_gateway(vec![200, 200]).await;
+        *lock(&rig.providers.refusal_step) = Some(stand_in_step(&session_base));
         let environment = rig.environment(
             "config",
             &[
@@ -1268,28 +1440,24 @@ mod tests {
                 ("ANTHROPIC_AUTH_TOKEN", KEY),
             ],
         );
-        let routes_file = rig.path("state").join(super::super::gateway::ROUTES_FILE);
-        let fallback_of = |resolution: &ClaudeResolution| match &resolution.state {
-            ClaudeState::Ready(ready) => {
-                assert!(matches!(ready.transport, ClaudeTransport::Direct(_)));
-                ready
-                    .fallback
-                    .as_deref()
-                    .map(|fallback| (fallback.key.clone(), fallback.remembered))
-            }
-            _ => panic!("{:?}", resolution.status()),
-        };
+        let routes_file = rig.path("state").join(gateway::ROUTES_FILE);
         let resolution = rig.providers.claude(&environment, &defaults(), 0);
         let (key, remembered) = fallback_of(&resolution).expect("a session in reserve");
         assert!(!remembered);
         assert_eq!(key.credential, "ANTHROPIC_AUTH_TOKEN (environment)");
         assert!(!format!("{key:?}").contains(KEY));
         assert!(resolution.status().transport.is_none());
+        // Nothing of the session was prepared, and `claude --version` did
+        // not run.
+        assert!(lock(&rig.providers.sessions.host).is_none());
+        let cli_log = std::fs::read_to_string(rig.path("cli.log")).unwrap_or_default();
+        assert!(!cli_log.contains("--version"), "{cli_log}");
         let session = SessionId::new();
         let direct = route(&rig.providers, &environment, session, &resolution);
         assert!(
             matches!(&direct.provider, ModelProvider::Anthropic(provider) if provider.has_fallback())
         );
+        assert!(direct.notices.is_empty());
 
         // Neither `transport = "direct"` nor the session switched off keeps
         // one.
@@ -1301,57 +1469,167 @@ mod tests {
             assert_eq!(fallback_of(&resolution), None);
         }
 
-        // The refused request was answered through the session: the route
-        // is remembered, and the notice comes with it once.
-        let refused = super::super::RefusedGateway {
-            provider: direct.provider.clone(),
-            routes: Arc::clone(&rig.providers.gateway),
-            key: key.clone(),
-            notices: Arc::clone(&rig.providers.notices),
-        };
-        let fallback = refused.refused("127.0.0.1").unwrap();
-        let notice = "Claude gateway 127.0.0.1 refuses Quip's direct requests; using the claude CLI session instead.";
-        assert_eq!((fallback.answered)(), vec![notice.to_owned()]);
+        // Refused twice: the session step answers, the notice comes last,
+        // and the route is remembered, as labels only.
+        let (text, notices) = reply(&direct.provider).await;
+        assert_eq!(text, "answered");
+        assert_eq!(notices.last().map(String::as_str), Some(GATEWAY_NOTICE));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(session_requests.load(Ordering::SeqCst), 1);
         let text = std::fs::read_to_string(&routes_file).unwrap();
         assert!(!text.contains(KEY), "{text}");
+        assert!(text.contains("127.0.0.1"), "{text}");
 
         let resolution = rig.providers.claude(&environment, &defaults(), 0);
         assert_eq!(fallback_of(&resolution), Some((key.clone(), true)));
         let transport = resolution.status().transport.unwrap();
-        assert_eq!(transport.kind, "gateway_refused");
+        assert_eq!(transport.kind, GATEWAY_REFUSED);
         assert_eq!(
             transport.login,
-            "the claude CLI session, since 127.0.0.1 refuses Quip's direct requests"
+            "claude CLI session (gateway refuses direct requests)"
         );
         let first = route(&rig.providers, &environment, session, &resolution);
         assert!(matches!(first.provider, ModelProvider::ClaudeSession(_)));
-        assert_eq!(first.notices, [notice]);
+        // The turn that fell back showed the notice, but no client has had
+        // it yet: the next route carries it once.
+        assert_eq!(
+            first.notices.last().map(String::as_str),
+            Some(GATEWAY_NOTICE)
+        );
         rig.providers.notices_delivered(&first.notices);
         let again = route(&rig.providers, &environment, session, &resolution);
         assert!(matches!(again.provider, ModelProvider::ClaudeSession(_)));
         assert!(again.notices.is_empty(), "{:?}", again.notices);
 
-        // `quip provider check claude` takes it back: the gateway is tried
-        // directly again.
-        let taken = super::super::gateway::take_routes(&rig.path("state"));
-        assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].host, "127.0.0.1");
+        // A session step refused for its login takes it back.
+        rig.providers
+            .sessions
+            .observer(&rig.path("config"))
+            .signed_out();
+        let resolution = rig.providers.claude(&environment, &defaults(), 0);
+        assert_eq!(fallback_of(&resolution), Some((key.clone(), false)));
+
+        // So does `quip provider check claude`, for this configuration.
+        rig.providers.gateway.remember(&key, "127.0.0.1");
+        let resolution = rig.providers.claude(&environment, &defaults(), 0);
+        assert_eq!(fallback_of(&resolution), Some((key.clone(), true)));
+        let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir())
+            .allow_explicit_queries();
+        let report = report::ClaudeReport::resolve(
+            environment.view(),
+            &rig.path("home"),
+            &defaults(),
+            &spawner,
+        );
+        let lines = gateway::claude_gateway_lines(&report, &rig.path("state"), false);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0]
+                .detail
+                .contains("go through the claude CLI session")
+        );
+        assert!(routes_file.exists());
+        let lines = gateway::claude_gateway_lines(&report, &rig.path("state"), true);
+        assert!(
+            lines[0].detail.contains("this check reset that"),
+            "{lines:?}"
+        );
         let resolution = rig.providers.claude(&environment, &defaults(), 0);
         assert_eq!(fallback_of(&resolution), Some((key, false)));
+    }
 
-        // The gateway refuses, and the fake `claude`, which runs no steps,
-        // can't serve the request: it fails as the gateway answered it.
-        let direct = route(&rig.providers, &environment, session, &resolution);
-        let request = quip_models::CompletionRequest {
-            messages: vec![quip_models::RequestMessage::user("hi")],
-            ..quip_models::CompletionRequest::default()
+    /// A gateway that has served Quip directly is remembered across a
+    /// restart: its first 503 in the new daemon is an outage, which fails
+    /// for the executor to retry, never a refusal that pins the session.
+    /// A refusal that the session can't serve either fails with the
+    /// gateway's error and remembers nothing; and a refused request takes
+    /// the session transport's own permit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gateway_that_served_quip_stays_direct_after_a_restart() {
+        use quip_models::wire::anthropic::RefusalFallback;
+        let Some(rig) = Rig::new() else {
+            return;
         };
-        let error = direct.provider.stream(request).await.unwrap_err();
+        let (gateway, requests) = scripted_gateway(vec![200, 503, 200]).await;
+        let environment = rig.environment(
+            "config",
+            &[
+                ("ANTHROPIC_BASE_URL", &gateway),
+                ("ANTHROPIC_AUTH_TOKEN", KEY),
+            ],
+        );
+        let routes_file = rig.path("state").join(gateway::ROUTES_FILE);
+        let session = SessionId::new();
+        let resolution = rig.providers.claude(&environment, &defaults(), 0);
+        let direct = route(&rig.providers, &environment, session, &resolution);
+        assert_eq!(reply(&direct.provider).await.0, "answered");
+        assert!(
+            std::fs::read_to_string(&routes_file)
+                .unwrap()
+                .contains("served")
+        );
+
+        // A new daemon over the same state.
+        let restarted = Arc::new(ExternalProviders::with_state_and_scratch(
+            &rig.path("state"),
+            rig.path("restarted-scratch"),
+        ));
+        let resolution = restarted.claude(&environment, &defaults(), 0);
+        let direct = route(&restarted, &environment, session, &resolution);
+        let error = direct.provider.stream(hello()).await.unwrap_err();
         assert_eq!(
             error.transient,
             Some(quip_models::TransientCause::ServerError),
             "{error:?}"
         );
-        assert!(!routes_file.exists());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let resolution = restarted.claude(&environment, &defaults(), 0);
+        assert_eq!(
+            fallback_of(&resolution).map(|(_, remembered)| remembered),
+            Some(false)
+        );
+        // The executor's retry finds the gateway back.
+        assert_eq!(reply(&direct.provider).await.0, "answered");
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+        // A gateway that never served Quip and refuses, where the fake
+        // `claude` can't run the session step: the gateway's own 503, and
+        // nothing remembered.
+        let (refusing, _) = scripted_gateway(Vec::new()).await;
+        let environment = rig.environment(
+            "other-config",
+            &[
+                ("ANTHROPIC_BASE_URL", &refusing),
+                ("ANTHROPIC_AUTH_TOKEN", KEY),
+            ],
+        );
+        let resolution = rig.providers.claude(&environment, &defaults(), 0);
+        let direct = route(&rig.providers, &environment, session, &resolution);
+        let error = direct.provider.stream(hello()).await.unwrap_err();
+        assert_eq!(
+            error.transient,
+            Some(quip_models::TransientCause::ServerError),
+            "{error:?}"
+        );
+        let (key, _) = fallback_of(&resolution).unwrap();
+        assert!(rig.providers.gateway.remembered(&key).is_none());
+
+        // The refused request's step takes the transport's permit, not the
+        // direct path's.
+        let refused = super::super::RefusedGateway {
+            providers: Arc::clone(&rig.providers),
+            resolution: Arc::clone(&resolution),
+            session,
+            model: resolution.models()[0].row.id.clone(),
+            preferences: ChatModelPreferences::default(),
+            state: rig.providers.chat_state(&environment, session),
+        };
+        let fallback = refused.refused("127.0.0.1").unwrap();
+        let expected = rig.providers.sessions.permit(
+            resolution.settings.session.max_concurrent,
+            LoginKind::Direct,
+        );
+        assert!(Arc::ptr_eq(fallback.permit.as_ref().unwrap(), &expected));
+        assert!(!refused.served_before());
     }
 }

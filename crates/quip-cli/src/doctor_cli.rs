@@ -638,8 +638,13 @@ async fn check_claude(
         }
     };
     claude.set_session_state(provider_cli::session_state(paths));
-    let (checks, _) =
+    let (mut checks, _) =
         provider_cli::claude_checks(&mut claude, spawner, provider_cli::Mode::Doctor).await;
+    checks.extend(quip_runtime::providers::claude_gateway_lines(
+        &claude,
+        &paths.state,
+        false,
+    ));
     record_checks(
         report,
         checks,

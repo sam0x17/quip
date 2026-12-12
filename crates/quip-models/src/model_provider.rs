@@ -178,11 +178,24 @@ impl ModelProvider {
                 match provider.open_messages(&request, true).await? {
                     Opened::Stream(stream) => Ok(stream.into()),
                     // Nothing of the request was streamed. When the other
-                    // route can't start, the request fails as the endpoint
-                    // answered it.
+                    // route can't start, or fails before it streams
+                    // anything, the request fails as the endpoint answered
+                    // it, for the executor's retries to treat as before.
+                    // The other route's own permit bounds how many refused
+                    // requests run there at once; a cancelled request drops
+                    // this future, and its wait with it.
                     Opened::Refused { error, route } => {
+                        let held = match route.permit {
+                            Some(permit) => match permit.acquire_owned().await {
+                                Ok(held) => Some(held),
+                                Err(_) => return Err(error),
+                            },
+                            None => None,
+                        };
                         match Box::pin(route.provider.stream(request)).await {
-                            Ok(stream) => Ok(stream.on_answer(route.answered)),
+                            Ok(stream) => {
+                                Ok(stream.on_answer(route.answered).instead_of(error, held))
+                            }
                             Err(_) => Err(error),
                         }
                     }
