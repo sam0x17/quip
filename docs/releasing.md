@@ -136,6 +136,19 @@ packages the crate; CI refuses any other dependency on one.
    exception is Cargo's "ignoring test ... is not included in the published
    package" for each test that a crate's `include` list leaves out.
 
+   On macOS a debug build of `quip`, such as the rehearsal's tests or
+   `cargo test`, also prints a known, harmless linker warning: "ld:
+   __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in
+   compact unwind table, performance of exception handling might be
+   affected". The debug binary's `__eh_frame` is about 17.7 MB, past the
+   16 MB that compact unwind entries can point into, so for some functions
+   the unwinder searches `__eh_frame` instead. Only the speed of a panic's
+   unwinding or a backtrace in a debug build can suffer; nothing is
+   miscompiled. The release binary's `__eh_frame` is about 3.6 MB and its
+   build prints no such warning (checked with ld-27106.1 on 2026-12-12), so no
+   linker flag is changed for it. A release build that prints it is a
+   change to look into.
+
    The dry run unpacks the packages under `~/.cargo/registry/src/`, in a
    directory whose name Cargo derives from the target directory's path, and a
    later dry run in the same target directory reuses those sources even when
