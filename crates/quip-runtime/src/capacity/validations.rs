@@ -1,0 +1,709 @@
+//! Earlier capacity measurements of a managed llama.cpp profile, so that
+//! choosing GPUs again costs no probe and adding a GPU does not drop an
+//! automatic context to the conservative fallback.
+//!
+//! `<state>/capacity/<backend>-<model>.validations.json` keeps up to
+//! [`VALIDATION_ENTRIES`] receipts, most recently recorded first, one per
+//! profile digest, each with the host facts its profile's fingerprint
+//! digests and the GPUs it used. A probe that applies a receipt records it,
+//! and the receipt it replaces if that is not there yet, on a host that
+//! lists more than one GPU or for a receipt with a GPU-set token; a host
+//! that lists one GPU writes nothing new. A launch records a stale receipt
+//! it carries over or floors from.
+//!
+//! When a launch finds no receipt for its profile, or a stale one, the first
+//! of these that applies wins:
+//!
+//! 1. **Exact.** An entry for the profile is written back as its receipt,
+//!    with ` (restored from the measurement of {date})` after its method.
+//! 2. **Carry-over.** The stale receipt, or an entry, measured on the GPUs
+//!    the launch uses while the host listed fewer, with the same binaries,
+//!    preset, weights and every other host fact, is rewritten for the
+//!    profile, with ` (carried over from the measurement of {date}; the
+//!    host now lists more GPUs)`: another card in the machine does not
+//!    change a measurement of the others.
+//! 3. **Provisional floor.** As a carry-over, but measured on some of the
+//!    GPUs the launch uses, with the preset this build writes for them. No
+//!    receipt is written: an automatic context runs at that measurement, at
+//!    most the static ceiling of the split across all of them, while it is
+//!    above the fallback, until a probe measures them all.
+//!
+//! The file is owner-only, bounded and rejects unknown fields. A reader that
+//! finds a higher `schema_version` neither uses nor rewrites it, so an older
+//! build never overwrites a later format; earlier builds never open it.
+
+use super::{
+    CapacityProbeReport, CapacityProfile, CapacityReceipt, CapacityTarget, HostFact,
+    MINIMUM_RECEIPT_TOKENS, RECEIPT_DIRECTORY, ReceiptLookup, SubsetFloor, bounded_text,
+    fingerprint,
+    fingerprint::valid_facts,
+    host::{
+        GpuSetFacts, LLAMA_GPU,
+        choice::lowercase_uuid,
+        gpu::valid_uuid,
+        inventory::{set_token, split_gpu_token},
+    },
+    profile_file_stem, read_report,
+    records::{read_record, write_record},
+    stale::{legacy_fact, listed_gpus},
+    utc_date, write_receipt,
+};
+use quip_types::TimestampMs;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::BTreeSet, io, path::Path};
+
+/// The validations file's format version.
+pub const VALIDATIONS_SCHEMA_VERSION: u32 = 1;
+/// The validations file is never larger than this.
+pub const MAX_VALIDATIONS_BYTES: usize = 32 * 1024;
+/// Entries the validations file keeps; the least recently recorded go
+/// first.
+pub const VALIDATION_ENTRIES: usize = 8;
+/// A GPU set names at most this many GPUs, as `capacity.gpus` does.
+const MAX_SET_GPUS: usize = 16;
+const RESTORED: &str = " (restored from the measurement of ";
+const CARRIED_OVER: &str = " (carried over from the measurement of ";
+
+/// One earlier measurement: a receipt with the host facts behind its
+/// profile's fingerprint and the GPUs it used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Validation {
+    /// [`CapacityProfile::digest`] of `profile`.
+    pub profile_digest: String,
+    pub profile: CapacityProfile,
+    /// The facts `profile.host` digests.
+    pub host_facts: Vec<HostFact>,
+    /// The GPUs the measurement used, in CUDA order; empty for a profile
+    /// without a GPU-set token, which used the legacy GPU of `host_facts`.
+    pub used_gpus: Vec<String>,
+    pub context_tokens: u64,
+    pub measured_at_ms: TimestampMs,
+    pub method: String,
+    /// [`CapacityReceipt::digest`] of the receipt the entry holds.
+    pub receipt_digest: String,
+}
+
+impl Validation {
+    /// The entry for `receipt`, measured on a host with `host_facts` and
+    /// on the GPUs `used`.
+    fn new(receipt: &CapacityReceipt, host_facts: &[HostFact], used: Vec<String>) -> Self {
+        Self {
+            profile_digest: receipt.profile.digest(),
+            profile: receipt.profile.clone(),
+            host_facts: host_facts.to_vec(),
+            used_gpus: used,
+            context_tokens: receipt.context_tokens,
+            measured_at_ms: receipt.measured_at_ms,
+            method: receipt.method.clone(),
+            receipt_digest: receipt.digest(),
+        }
+    }
+
+    /// The receipt the entry holds.
+    pub fn receipt(&self) -> CapacityReceipt {
+        CapacityReceipt::new(
+            self.profile.clone(),
+            self.context_tokens,
+            self.measured_at_ms,
+            self.method.clone(),
+        )
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        let receipt = self.receipt();
+        receipt.validate()?;
+        let unique: BTreeSet<String> = self.used_gpus.iter().map(|u| lowercase_uuid(u)).collect();
+        if self.profile_digest != self.profile.digest()
+            || self.receipt_digest != receipt.digest()
+            || self.context_tokens < MINIMUM_RECEIPT_TOKENS
+            || !valid_facts(&self.host_facts)
+            || fingerprint(&self.host_facts) != self.profile.host
+            || self.used_gpus.len() > MAX_SET_GPUS
+            || unique.len() != self.used_gpus.len()
+            || !self.used_gpus.iter().all(|uuid| valid_uuid(uuid))
+            || !bounded_text(&self.method)
+        {
+            return Err("capacity validation entry is malformed");
+        }
+        Ok(())
+    }
+}
+
+/// `<state>/capacity/<backend>-<model>.validations.json`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValidationsFile {
+    schema_version: u32,
+    entries: Vec<Validation>,
+}
+
+impl ValidationsFile {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != VALIDATIONS_SCHEMA_VERSION {
+            return Err("unsupported capacity validations schema");
+        }
+        if self.entries.len() > VALIDATION_ENTRIES {
+            return Err("capacity validations have too many entries");
+        }
+        let digests: BTreeSet<&str> = self
+            .entries
+            .iter()
+            .map(|entry| entry.profile_digest.as_str())
+            .collect();
+        if digests.len() != self.entries.len() {
+            return Err("capacity validations name a profile twice");
+        }
+        self.entries.iter().try_for_each(Validation::validate)
+    }
+}
+
+/// What the validations file holds for one backend and model.
+#[derive(Debug)]
+pub enum Stored {
+    Missing,
+    /// A later build's format, which this build neither uses nor rewrites.
+    Newer(u32),
+    /// A file this build cannot read, which the next record replaces.
+    Unreadable(io::Error),
+    Read(Vec<Validation>),
+}
+
+impl Stored {
+    fn entries(self) -> Vec<Validation> {
+        match self {
+            Self::Read(entries) => entries,
+            Self::Missing | Self::Newer(_) | Self::Unreadable(_) => Vec::new(),
+        }
+    }
+}
+
+fn file_name(backend: &str, model: &str) -> String {
+    format!("{}.validations.json", profile_file_stem(backend, model))
+}
+
+/// Read the validations of `backend` and `model` under `state_dir`.
+pub fn read_validations(state_dir: &Path, backend: &str, model: &str) -> Stored {
+    let value = match read_record::<Value>(
+        &state_dir.join(RECEIPT_DIRECTORY),
+        &file_name(backend, model),
+        MAX_VALIDATIONS_BYTES,
+        |_| Ok(()),
+    ) {
+        Ok(Some(value)) => value,
+        Ok(None) => return Stored::Missing,
+        Err(error) => return Stored::Unreadable(error),
+    };
+    if let Some(version) = value
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .filter(|version| *version > u64::from(VALIDATIONS_SCHEMA_VERSION))
+    {
+        return Stored::Newer(u32::try_from(version).unwrap_or(u32::MAX));
+    }
+    let file: ValidationsFile = match serde_json::from_value(value) {
+        Ok(file) => file,
+        Err(_) => {
+            return Stored::Unreadable(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "capacity validations have missing, unknown or invalid fields",
+            ));
+        }
+    };
+    if file
+        .entries
+        .iter()
+        .any(|entry| entry.profile.backend != backend || entry.profile.model != model)
+    {
+        return Stored::Unreadable(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "capacity validations name another backend or model",
+        ));
+    }
+    match file.validate() {
+        Ok(()) => Stored::Read(file.entries),
+        Err(error) => Stored::Unreadable(io::Error::new(io::ErrorKind::InvalidData, error)),
+    }
+}
+
+/// Replace the validations of `backend` and `model` with `entries`,
+/// dropping the least recently recorded while they exceed the size limit.
+fn write_validations(
+    state_dir: &Path,
+    backend: &str,
+    model: &str,
+    mut entries: Vec<Validation>,
+) -> io::Result<()> {
+    entries.truncate(VALIDATION_ENTRIES);
+    loop {
+        let file = ValidationsFile {
+            schema_version: VALIDATIONS_SCHEMA_VERSION,
+            entries,
+        };
+        match write_record(
+            &state_dir.join(RECEIPT_DIRECTORY),
+            &file_name(backend, model),
+            &file,
+            MAX_VALIDATIONS_BYTES,
+            ValidationsFile::validate,
+        ) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput && file.entries.len() > 1 => {
+                entries = file.entries;
+                entries.pop();
+            }
+            result => return result,
+        }
+    }
+}
+
+/// On a host whose facts are `current`, record `receipt`, measured on a
+/// host with `host_facts`, as the most recent earlier measurement of its
+/// profile, or with `newest` false keep an entry already recorded for its
+/// profile, as for a receipt being replaced. `used` names the GPUs a
+/// receipt with a set token used, in CUDA order; without them, or when they
+/// do not match the token, they are found among the GPUs `host_facts` list.
+/// Nothing is written when `current` lists at most one GPU and the receipt
+/// has no token, for facts that are not the ones its fingerprint digests,
+/// for a receipt below the minimum, for a token whose GPUs cannot be found,
+/// or over a later build's file.
+pub fn record_validation(
+    state_dir: &Path,
+    current: &[HostFact],
+    receipt: &CapacityReceipt,
+    host_facts: &[HostFact],
+    used: Option<&[String]>,
+    newest: bool,
+) -> io::Result<()> {
+    let (_, token) = split_gpu_token(&receipt.profile.backend_revision);
+    if listed_gpus(current).len() <= 1 && token.is_none() {
+        return Ok(());
+    }
+    if receipt.validate().is_err()
+        || receipt.context_tokens < MINIMUM_RECEIPT_TOKENS
+        || !valid_facts(host_facts)
+        || fingerprint(host_facts) != receipt.profile.host
+    {
+        return Ok(());
+    }
+    let used = match token {
+        None => Vec::new(),
+        Some(token) => {
+            let given = used
+                .map(|used| used.iter().map(|uuid| lowercase_uuid(uuid)).collect())
+                .filter(|used: &Vec<String>| set_token(used) == token);
+            match given.or_else(|| token_gpus(token, host_facts)) {
+                Some(used) => used,
+                None => return Ok(()),
+            }
+        }
+    };
+    let (backend, model) = (&receipt.profile.backend, &receipt.profile.model);
+    let mut entries = match read_validations(state_dir, backend, model) {
+        Stored::Newer(_) => return Ok(()),
+        stored => stored.entries(),
+    };
+    let entry = Validation::new(receipt, host_facts, used);
+    if let Some(index) = entries
+        .iter()
+        .position(|stored| stored.profile_digest == entry.profile_digest)
+    {
+        if !newest {
+            return Ok(());
+        }
+        entries.remove(index);
+    }
+    entries.insert(0, entry);
+    write_validations(state_dir, backend, model, entries)
+}
+
+/// The facts the report beside `receipt` holds for its host, when the
+/// report was measured on that host.
+pub fn report_facts(state_dir: &Path, receipt: &CapacityReceipt) -> Option<Vec<HostFact>> {
+    let report = read_report(state_dir, &receipt.profile.backend, &receipt.profile.model)
+        .ok()
+        .flatten()?;
+    facts_for(&report, &receipt.profile)
+}
+
+fn facts_for(report: &CapacityProbeReport, profile: &CapacityProfile) -> Option<Vec<HostFact>> {
+    (report.profile.host == profile.host && report.facts_match_profile())
+        .then(|| report.host_facts.clone())
+}
+
+/// What a launch uses in place of a missing or stale receipt, from
+/// [`resolve`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Earlier {
+    /// The receipt lookup to resolve the limits with: a receipt restored or
+    /// carried over reads as matched; otherwise the lookup as it was.
+    pub lookup: ReceiptLookup,
+    /// The provisional floor of a measurement on fewer of the launch's
+    /// GPUs.
+    pub floor: Option<SubsetFloor>,
+    /// The receipt a launch writes for its profile.
+    restored: Option<CapacityReceipt>,
+    /// The stale receipt a launch records, with its host facts and GPUs:
+    /// the one a restored receipt replaces, or the one a floor comes from.
+    keep: Option<(CapacityReceipt, Vec<HostFact>, Vec<String>)>,
+}
+
+impl Earlier {
+    fn unchanged(lookup: ReceiptLookup) -> Self {
+        Self {
+            lookup,
+            floor: None,
+            restored: None,
+            keep: None,
+        }
+    }
+
+    /// Whether a receipt was restored or carried over.
+    pub fn restored(&self) -> Option<&CapacityReceipt> {
+        self.restored.as_ref()
+    }
+}
+
+/// An earlier measurement as the rules compare it.
+struct Candidate {
+    profile: CapacityProfile,
+    facts: Vec<HostFact>,
+    /// The GPUs it used, in CUDA order, by lowercase UUID; never empty.
+    used: Vec<String>,
+    context_tokens: u64,
+    measured_at_ms: TimestampMs,
+    method: String,
+    /// It is the stale receipt rather than an entry.
+    stale: bool,
+}
+
+impl Candidate {
+    fn of_entry(entry: &Validation) -> Option<Self> {
+        let used = if entry.used_gpus.is_empty() {
+            vec![lowercase_uuid(&legacy_fact(&entry.host_facts)?)]
+        } else {
+            entry
+                .used_gpus
+                .iter()
+                .map(|uuid| lowercase_uuid(uuid))
+                .collect()
+        };
+        Some(Self {
+            profile: entry.profile.clone(),
+            facts: entry.host_facts.clone(),
+            used,
+            context_tokens: entry.context_tokens,
+            measured_at_ms: entry.measured_at_ms,
+            method: entry.method.clone(),
+            stale: false,
+        })
+    }
+
+    fn of_stale(receipt: &CapacityReceipt, facts: Vec<HostFact>) -> Option<Self> {
+        let (_, token) = split_gpu_token(&receipt.profile.backend_revision);
+        let used = match token {
+            None => vec![lowercase_uuid(&legacy_fact(&facts)?)],
+            Some(token) => token_gpus(token, &facts)?,
+        };
+        Some(Self {
+            profile: receipt.profile.clone(),
+            facts,
+            used,
+            context_tokens: receipt.context_tokens,
+            measured_at_ms: receipt.measured_at_ms,
+            method: receipt.method.clone(),
+            stale: true,
+        })
+    }
+
+    fn receipt(&self) -> CapacityReceipt {
+        CapacityReceipt::new(
+            self.profile.clone(),
+            self.context_tokens,
+            self.measured_at_ms,
+            self.method.clone(),
+        )
+    }
+}
+
+/// The launch the rules compare candidates with.
+struct Current<'a> {
+    target: &'a CapacityTarget,
+    facts: &'a [HostFact],
+    /// The GPUs the launch uses, in CUDA order, by lowercase UUID; `None`
+    /// when they are not known.
+    used: Option<Vec<String>>,
+}
+
+impl Current<'_> {
+    /// Whether `candidate` differs from the launch only in the GPUs the host
+    /// lists, the GPUs it used and the backend revision's GPU words, and
+    /// every GPU it listed is still listed. `more` also requires the host to
+    /// list more GPUs now.
+    fn same_but_gpus(&self, candidate: &Candidate, more: bool) -> bool {
+        let profile = &self.target.profile;
+        let listed = |facts: &[HostFact]| -> Option<BTreeSet<String>> {
+            listed_gpus(facts)
+                .into_iter()
+                .map(|(uuid, _)| uuid.as_deref().map(lowercase_uuid))
+                .collect()
+        };
+        let (Some(before), Some(now)) = (listed(&candidate.facts), listed(self.facts)) else {
+            return false;
+        };
+        candidate.profile.backend == profile.backend
+            && candidate.profile.model == profile.model
+            && candidate.profile.weights == profile.weights
+            && candidate.profile.ple_ssd_offload == profile.ple_ssd_offload
+            && self.target.instances.accepts(candidate.profile.instances)
+            && candidate.context_tokens >= MINIMUM_RECEIPT_TOKENS
+            && other_facts(&candidate.facts) == other_facts(self.facts)
+            && before.is_subset(&now)
+            && (!more || before.len() < now.len())
+    }
+
+    /// Rule 2: the same GPUs as the launch, while the host listed fewer.
+    fn carries_over(&self, candidate: &Candidate) -> bool {
+        let without_token = |revision: &str| split_gpu_token(revision).0;
+        self.used.as_ref() == Some(&candidate.used)
+            && self.same_but_gpus(candidate, true)
+            && without_token(&candidate.profile.backend_revision)
+                == without_token(&self.target.profile.backend_revision)
+    }
+
+    /// Rule 3: some of the launch's GPUs, with the preset this build writes
+    /// for them, for an automatic context.
+    fn floor(&self, candidate: &Candidate) -> Option<SubsetFloor> {
+        let target = self.target;
+        let set = target.gpus.known()?;
+        let used = self.used.as_ref()?;
+        let subset: BTreeSet<&String> = candidate.used.iter().collect();
+        if !target.automatic
+            || subset.len() >= used.len()
+            || !subset.iter().all(|uuid| used.contains(uuid))
+            || !self.same_but_gpus(candidate, false)
+        {
+            return None;
+        }
+        // The subset in the launch's CUDA order, with each GPU's total.
+        let (used, memory_total_mib) = set
+            .used
+            .iter()
+            .zip(&set.memory_total_mib)
+            .filter(|(uuid, _)| subset.contains(&lowercase_uuid(uuid)))
+            .map(|(uuid, total)| (uuid.clone(), *total))
+            .unzip();
+        let subset_set = GpuSetFacts {
+            listed: set.listed,
+            legacy: set.legacy.clone(),
+            used,
+            memory_total_mib,
+        };
+        let revision = target.llama_set(&subset_set)?.backend_revision;
+        if split_gpu_token(&revision).0 != split_gpu_token(&candidate.profile.backend_revision).0 {
+            return None;
+        }
+        let ceiling = target.llama_set(set)?.static_ceiling?;
+        let tokens = candidate.context_tokens.min(ceiling);
+        (tokens > target.fallback).then(|| SubsetFloor {
+            tokens,
+            measured_at_ms: candidate.measured_at_ms,
+            gpus: u32::try_from(candidate.used.len()).unwrap_or(u32::MAX),
+        })
+    }
+}
+
+/// The host facts that are not about the GPUs, by name.
+fn other_facts(facts: &[HostFact]) -> BTreeSet<(&str, &str)> {
+    facts
+        .iter()
+        .filter(|fact| !fact.name.starts_with("gpu."))
+        .map(|fact| (fact.name.as_str(), fact.value.as_str()))
+        .collect()
+}
+
+/// The GPUs among those `facts` list whose set the backend revision word
+/// `token` names, in CUDA order: qualified models first, then by UUID.
+/// The word holds only a digest, so each set of its size is tried.
+fn token_gpus(token: &str, facts: &[HostFact]) -> Option<Vec<String>> {
+    let count: usize = token
+        .strip_prefix("gpus:")?
+        .split_once('-')?
+        .0
+        .parse()
+        .ok()?;
+    let mut listed: Vec<(bool, String)> = listed_gpus(facts)
+        .into_iter()
+        .filter_map(|(uuid, model)| {
+            Some((
+                !LLAMA_GPU.is_qualified_model(&model),
+                lowercase_uuid(&uuid?),
+            ))
+        })
+        .collect();
+    listed.sort();
+    if count == 0 || count > listed.len() || listed.len() > MAX_SET_GPUS {
+        return None;
+    }
+    let uuids: Vec<String> = listed.into_iter().map(|(_, uuid)| uuid).collect();
+    // Each set of `count` GPUs, by the positions it takes, in order.
+    let mut positions: Vec<usize> = (0..count).collect();
+    loop {
+        let used: Vec<String> = positions.iter().map(|&at| uuids[at].clone()).collect();
+        if set_token(&used) == token {
+            return Some(used);
+        }
+        let last = (0..count)
+            .rev()
+            .find(|&slot| positions[slot] < uuids.len() - count + slot)?;
+        positions[last] += 1;
+        for slot in last + 1..count {
+            positions[slot] = positions[slot - 1] + 1;
+        }
+    }
+}
+
+/// `method` with `suffix` in place of any suffix an earlier restore or
+/// carry-over added, cut so the whole fits a receipt's method.
+fn method_with(method: &str, suffix: &str) -> String {
+    let base = [RESTORED, CARRIED_OVER]
+        .iter()
+        .filter_map(|marker| method.find(marker))
+        .min()
+        .map_or(method, |end| &method[..end]);
+    let room = super::MAX_FIELD_BYTES.saturating_sub(suffix.len());
+    let mut end = base.len().min(room);
+    while !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &base[..end])
+}
+
+/// What a launch of `target` on a host with `host_facts` uses in place of
+/// `lookup` when that is missing or stale (module docs). Reads only; a
+/// launch writes what it uses with [`apply`]. The GPUs of a set that is
+/// not known are never compared, so `lookup` is kept.
+pub fn resolve(
+    state_dir: &Path,
+    target: &CapacityTarget,
+    host_facts: &[HostFact],
+    lookup: ReceiptLookup,
+) -> Earlier {
+    if !matches!(lookup, ReceiptLookup::Missing | ReceiptLookup::Stale { .. }) {
+        return Earlier::unchanged(lookup);
+    }
+    let Some(set) = target.gpus.known() else {
+        return Earlier::unchanged(lookup);
+    };
+    let profile = &target.profile;
+    let entries = read_validations(state_dir, &profile.backend, &profile.model).entries();
+    let stale = match &lookup {
+        ReceiptLookup::Stale { receipt, .. } => {
+            report_facts(state_dir, receipt).and_then(|facts| Candidate::of_stale(receipt, facts))
+        }
+        _ => None,
+    };
+    let keep = stale
+        .as_ref()
+        .map(|stale| (stale.receipt(), stale.facts.clone(), stale.used.clone()));
+    let restore = |receipt: CapacityReceipt, keep| Earlier {
+        lookup: ReceiptLookup::Matched(receipt.clone()),
+        floor: None,
+        restored: Some(receipt),
+        keep,
+    };
+
+    // 1. Exact.
+    let digest = profile.digest();
+    if let Some(entry) = entries.iter().find(|entry| entry.profile_digest == digest) {
+        let method = method_with(
+            &entry.method,
+            &format!("{RESTORED}{})", utc_date(entry.measured_at_ms)),
+        );
+        let receipt = CapacityReceipt::new(
+            profile.clone(),
+            entry.context_tokens,
+            entry.measured_at_ms,
+            method,
+        );
+        return restore(receipt, keep);
+    }
+
+    let current = Current {
+        target,
+        facts: host_facts,
+        used: (!set.used.is_empty())
+            .then(|| set.used.iter().map(|uuid| lowercase_uuid(uuid)).collect()),
+    };
+    let candidates: Vec<Candidate> = stale
+        .into_iter()
+        .chain(entries.iter().filter_map(Candidate::of_entry))
+        .collect();
+
+    // 2. Carry-over.
+    if let Some(candidate) = candidates.iter().find(|c| current.carries_over(c)) {
+        let method = method_with(
+            &candidate.method,
+            &format!(
+                "{CARRIED_OVER}{}; the host now lists more GPUs)",
+                utc_date(candidate.measured_at_ms)
+            ),
+        );
+        let receipt = CapacityReceipt::new(
+            profile.clone(),
+            candidate.context_tokens,
+            candidate.measured_at_ms,
+            method,
+        );
+        return restore(receipt, keep);
+    }
+
+    // 3. Provisional floor.
+    for candidate in &candidates {
+        if let Some(floor) = current.floor(candidate) {
+            return Earlier {
+                lookup,
+                floor: Some(floor),
+                restored: None,
+                keep: keep.filter(|_| candidate.stale),
+            };
+        }
+    }
+    Earlier::unchanged(lookup)
+}
+
+/// Write what a launch of `target` on a host with `host_facts` uses from
+/// `earlier`: the restored or carried-over receipt, recorded as the most
+/// recent measurement, and the stale receipt it replaces or floors from.
+/// A launch goes on with what it resolved whatever fails here, which the
+/// daemon's log names.
+pub fn apply(
+    state_dir: &Path,
+    target: &CapacityTarget,
+    host_facts: &[HostFact],
+    earlier: &Earlier,
+) {
+    let log = |what: &str, error: io::Error| {
+        eprintln!("quip: could not {what}: {error}");
+    };
+    if let Some((receipt, facts, used)) = &earlier.keep
+        && let Err(error) =
+            record_validation(state_dir, host_facts, receipt, facts, Some(used), false)
+    {
+        log("record the earlier capacity measurement", error);
+    }
+    let Some(receipt) = &earlier.restored else {
+        return;
+    };
+    if let Err(error) = write_receipt(state_dir, receipt) {
+        log("restore the earlier capacity measurement", error);
+        return;
+    }
+    let used = target.gpus.known().map(|set| set.used.as_slice());
+    if let Err(error) = record_validation(state_dir, host_facts, receipt, host_facts, used, true) {
+        log("record the restored capacity measurement", error);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

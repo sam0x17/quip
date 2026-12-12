@@ -434,6 +434,84 @@ fn partial_offload_lets_a_pin_exceed_the_full_offload_measurement() {
     assert_eq!(full.resolve_lookup(matched(&full, 184_320)).limit, 184_320);
 }
 
+/// A measurement across several GPUs says how many; one on fewer of them
+/// than the launch uses is a provisional floor that says so, for an
+/// automatic context only and only above the fallback.
+#[test]
+fn a_measurement_names_the_gpus_it_spans_and_a_floor_says_it_is_provisional() {
+    use host::gpu::tests::{FIRST, SECOND};
+    let split = |context: Option<u32>| {
+        let managed = ManagedLlamaSettings {
+            context_tokens: context,
+            ..ManagedLlamaSettings::default()
+        };
+        let set = GpuSetFacts {
+            listed: 2,
+            legacy: Some(FIRST.into()),
+            used: vec![FIRST.into(), SECOND.into()],
+            memory_total_mib: vec![Some(24_564); 2],
+        };
+        CapacityTarget::llama(
+            &managed,
+            setup_tier(),
+            &HostFacts::detect(),
+            true,
+            &GpuFacts::Known(set),
+        )
+        .unwrap()
+    };
+    let automatic = split(None);
+    let measured = automatic.resolve_lookup(matched(&automatic, 765_952));
+    assert_eq!((measured.limit, measured.gpus), (765_952, 2));
+    assert_eq!(measured.cause(), "measured on 2026-12-09 across 2 GPUs");
+    let pinned = split(Some(1_000_000));
+    assert_eq!(
+        pinned.resolve_lookup(matched(&pinned, 765_952)).cause(),
+        "context pin with partial offload; measured 765,952 on 2026-12-09 across 2 GPUs with \
+         the model entirely on the GPUs"
+    );
+    // One GPU is not named.
+    let single = llama_target(None);
+    let measured = single.resolve_lookup(matched(&single, 184_320));
+    assert_eq!(
+        (measured.gpus, measured.cause().as_str()),
+        (1, "measured on 2026-12-09")
+    );
+
+    let floor = SubsetFloor {
+        tokens: 184_320,
+        measured_at_ms: MEASURED_AT,
+        gpus: 1,
+    };
+    let floored = automatic.resolve_with_floor(ReceiptLookup::Missing, Some(floor));
+    assert_eq!((floored.limit, floored.floor), (184_320, Some(floor)));
+    assert!(!floored.conservative());
+    assert_eq!(
+        floored.reason(),
+        "measured on 2026-12-09 on 1 GPU; provisional across 2 GPUs until a probe measures \
+         them; configured 1,048,576"
+    );
+    assert_eq!(
+        floored.raise_hint(),
+        "Raising it requires a capacity measurement or a context_tokens pin in the backend \
+         settings."
+    );
+    // Without a measurement a floor drops back to the fallback; it never
+    // lowers a ceiling, outlasts a measurement or moves a pin.
+    let without = floored.without_measurement();
+    assert_eq!((without.limit, without.floor), (32_768, None));
+    let low = SubsetFloor {
+        tokens: 32_768,
+        ..floor
+    };
+    let fallback = automatic.resolve_with_floor(ReceiptLookup::Missing, Some(low));
+    assert_eq!((fallback.limit, fallback.floor), (32_768, None));
+    let receipt = automatic.resolve_with_floor(matched(&automatic, 765_952), Some(floor));
+    assert_eq!((receipt.limit, receipt.floor), (765_952, None));
+    let pin = pinned.resolve_with_floor(ReceiptLookup::Missing, Some(floor));
+    assert_eq!((pin.limit, pin.floor), (1_000_000, None));
+}
+
 #[test]
 fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_limit() {
     let (_root, state) = state();

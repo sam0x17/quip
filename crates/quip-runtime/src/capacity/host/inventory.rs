@@ -105,17 +105,7 @@ impl GpuSetFacts {
         if self.used.is_empty() || legacy_alone {
             return None;
         }
-        let mut digest = Sha256::new();
-        digest.update(GPU_SET_DIGEST.as_bytes());
-        for uuid in &self.used {
-            digest.update(lowercase_uuid(uuid).as_bytes());
-            digest.update(b"\n");
-        }
-        let mut hex = String::with_capacity(8);
-        for byte in &digest.finalize()[..4] {
-            let _ = write!(hex, "{byte:02x}");
-        }
-        Some(format!("{GPU_TOKEN_PREFIX}{}-{hex}", self.used.len()))
+        Some(set_token(&self.used))
     }
 
     /// Read the inventory with `nvidia-smi` through `inventory`, sort the
@@ -282,6 +272,24 @@ impl DetectedGpus {
     pub fn facts(&self) -> GpuSetFacts {
         GpuSetFacts::of(&self.selection)
     }
+}
+
+/// The backend revision word that names the GPUs `used`, in CUDA order,
+/// whether or not a launch on them needs one: the count and the first 8
+/// hexadecimal digits of SHA-256 over `quip-gpu-set-v1\n` and `uuid\n` for
+/// each GPU, its UUID in lowercase.
+pub(crate) fn set_token(used: &[String]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(GPU_SET_DIGEST.as_bytes());
+    for uuid in used {
+        digest.update(lowercase_uuid(uuid).as_bytes());
+        digest.update(b"\n");
+    }
+    let mut hex = String::with_capacity(8);
+    for byte in &digest.finalize()[..4] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("{GPU_TOKEN_PREFIX}{}-{hex}", used.len())
 }
 
 /// `backend_revision` without its ` gpus:` word, and that word. Words are

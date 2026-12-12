@@ -203,9 +203,12 @@ pub(crate) fn engine_note(paths: &RuntimePaths, settings: &Settings, engine: &st
     let mut note =
         format!("{KEY}: the engine uses {engine} from its next start or quip engine restart");
     if let Some(target) = CapacityTarget::for_installation(settings, paths) {
-        let lookup = target.lookup(&paths.state);
+        // An earlier measurement can restore a receipt for the choice, or
+        // give it a provisional floor.
+        let (lookup, capacity) =
+            target.resolve_earlier(&paths.state, &quip_runtime::capacity::host_facts());
         if !matches!(lookup, ReceiptLookup::Matched(_)) {
-            let limit = target.resolve_lookup(lookup).limit;
+            let limit = capacity.limit;
             note.push_str(&format!(
                 "; until a probe measures this choice the context is {} tokens",
                 grouped(limit)

@@ -1488,6 +1488,82 @@ async fn a_linux_probe_on_the_qualification_coefficients_loads_once_at_184_320()
     assert_eq!(load.decode_tokens_per_second, Some(120));
 }
 
+/// A probe on a host that lists two GPUs records the receipt it applies as
+/// an earlier measurement, and the receipt it replaced, measured before the
+/// second GPU arrived, so a later choice of GPUs can restore either.
+#[tokio::test]
+async fn a_probe_records_the_receipt_it_applies_and_the_one_it_replaces() {
+    use crate::capacity::{
+        host::{
+            GpuFacts, GpuSetFacts,
+            gpu::tests::{FIRST, SECOND},
+            inventory::set_token,
+        },
+        validations::{Stored, read_validations, tests::report},
+        write_report,
+    };
+    let listing = |uuids: &[&str]| {
+        let mut listed = facts("linux");
+        for (index, uuid) in uuids.iter().enumerate() {
+            listed.push(HostFact::new(
+                format!("gpu.{index}.model"),
+                "NVIDIA GeForce RTX 4090",
+            ));
+            listed.push(HostFact::new(format!("gpu.{index}.uuid"), *uuid));
+        }
+        listed.push(HostFact::new("driver", "595.91.07"));
+        listed
+    };
+    let (one, two) = (listing(&[FIRST]), listing(&[FIRST, SECOND]));
+    let (_root, state) = state();
+    let mut before = linux_target();
+    before.profile.host = fingerprint(&one);
+    let replaced = previous_receipt(&state, &before);
+    write_report(&state, &report(&replaced, &one)).unwrap();
+
+    let used = vec![FIRST.to_owned(), SECOND.to_owned()];
+    let mut target = linux_target();
+    target.profile.host = fingerprint(&two);
+    target.profile.backend_revision =
+        format!("{} {}", target.profile.backend_revision, set_token(&used));
+    target.gpus = GpuFacts::Known(GpuSetFacts {
+        listed: 2,
+        legacy: Some(FIRST.into()),
+        used: used.clone(),
+        memory_total_mib: vec![Some(24_564); 2],
+    });
+    let mut request = request("linux-gpus", target.clone());
+    request.host_facts = two.clone();
+    let mut probe = linux_probe(LinuxScript::default());
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let applied = applied_receipt(&state, &target, 1);
+    let Stored::Read(entries) = read_validations(&state, "llama", "qwen4-abliterated") else {
+        panic!("no validations");
+    };
+    let recorded: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.receipt(),
+                entry.host_facts.clone(),
+                entry.used_gpus.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [(applied, two, used), (replaced, one, Vec::new())]
+    );
+}
+
 #[tokio::test]
 async fn a_linux_probe_on_an_unqualified_gpu_says_so_in_the_receipt() {
     let (_root, state) = state();

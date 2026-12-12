@@ -9,6 +9,9 @@
 //!   launch.
 //! - `capacity/history.json`: an audit of the receipts probes applied, with
 //!   the limits before and after, newest last.
+//! - `capacity/<backend>-<model>.validations.json`: earlier measurements a
+//!   change of GPUs restores, carries over or floors from, kept by
+//!   [`validations`](super::validations).
 //!
 //! Every record is owner-only, versioned, bounded and rejects unknown
 //! fields. Older builds ignore these files, so none of them affects a

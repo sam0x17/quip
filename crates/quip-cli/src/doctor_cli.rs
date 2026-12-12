@@ -1738,6 +1738,7 @@ mod tests {
                 health: Some(health),
                 auto_probe: quip_types::AutoProbe::Off,
                 unreadable: Vec::new(),
+                floor: None,
             },
         );
         let (status, detail) = capacity_detail(&view, Applies::EngineStart, None);

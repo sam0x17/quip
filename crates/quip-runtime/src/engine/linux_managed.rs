@@ -18,6 +18,7 @@ use crate::{
             GpuSetFacts, HostFacts, NvidiaSmi, ReadHostFacts,
         },
         plan::OverheadEstimate,
+        validations,
     },
     execution::BackendModels,
     settings::{
@@ -341,41 +342,53 @@ impl ManagedLlamaPlan {
     }
 
     /// The capacity the next launch with the weights verified at preflight
-    /// resolves from the receipts saved under `state`, for the GPUs it
-    /// uses, read now.
+    /// resolves from the receipts and earlier measurements saved under
+    /// `state`, for the GPUs it uses, read now. Nothing is written.
     pub(crate) async fn next_capacity(&self, state: &Path) -> ContextCapacity {
         let gpus = self.read_gpus().await;
-        self.resolve_launch(state, self.tier, &gpus.host, &gpus.facts())
-            .0
+        self.resolve_launch(state, self.tier, &gpus, false).0
     }
 
     /// [`Self::next_capacity`] on this thread.
     #[cfg(test)]
     pub(crate) fn resolve(&self, state: &Path) -> ContextCapacity {
         let gpus = self.read_gpus_now();
-        self.resolve_launch(state, self.tier, &gpus.host, &gpus.facts())
-            .0
+        self.resolve_launch(state, self.tier, &gpus, false).0
     }
 
-    /// The capacity a launch of `tier` on `host` that uses `gpus` resolves
-    /// from the receipts saved under `state`, with the record of applying
-    /// it from one reading of the receipt. A router runs one instance.
+    /// The capacity a launch of `tier` on the host and GPUs of `gpus`
+    /// resolves from the receipts saved under `state`, with the record of
+    /// applying it from one reading of the receipt. A router runs one
+    /// instance. Without a matching receipt, an earlier measurement
+    /// restores or carries one over, or sets a provisional floor
+    /// ([`validations`]); with `launch`, the restored receipt is written
+    /// and the measurements are recorded, as the launch that uses them.
     fn resolve_launch(
         &self,
         state: &Path,
         tier: GgufTier,
-        host: &HostFacts,
-        gpus: &GpuFacts,
+        gpus: &LaunchGpus,
+        launch: bool,
     ) -> (ContextCapacity, Option<AppliedCapacity>) {
-        let Some(target) = self.capacity_target_on(tier, host, gpus) else {
+        let Some(target) = self.capacity_target_on(tier, &gpus.host, &gpus.facts()) else {
             return (
                 ContextCapacity::configured(u64::from(self.managed.configured_context_tokens())),
                 None,
             );
         };
-        let lookup = target.lookup(state);
-        let capacity = target.resolve_lookup(lookup.clone());
-        let applied = AppliedCapacity::new(&target.profile, &lookup, &capacity, 1, crate::now_ms());
+        let host_facts = gpus.host.fingerprint_facts();
+        let earlier = validations::resolve(state, &target, &host_facts, target.lookup(state));
+        if launch {
+            validations::apply(state, &target, &host_facts, &earlier);
+        }
+        let capacity = target.resolve_with_floor(earlier.lookup.clone(), earlier.floor);
+        let applied = AppliedCapacity::new(
+            &target.profile,
+            &earlier.lookup,
+            &capacity,
+            1,
+            crate::now_ms(),
+        );
         (capacity, Some(applied))
     }
 
@@ -463,8 +476,7 @@ impl ManagedLlamaPlan {
         // files do, and the GPUs of one inventory reading, on every used
         // GPU of which the router loads.
         let gpus = self.read_gpus().await;
-        let (capacity, launched) =
-            self.resolve_launch(&paths.state, weights.tier, &gpus.host, &gpus.facts());
+        let (capacity, launched) = self.resolve_launch(&paths.state, weights.tier, &gpus, true);
         let engine = launch(self.launch_config(
             (environment.executable(), environment.library_directory()),
             &weights,
@@ -1165,6 +1177,189 @@ mod tests {
         assert_eq!(
             target.lookup(&plan.state_dir),
             crate::capacity::ReceiptLookup::Missing
+        );
+    }
+
+    /// Adding a GPU to a host with a one-GPU measurement keeps its
+    /// context: while both are checked the measurement is a provisional
+    /// floor across them, which writes no receipt, and with the new GPU
+    /// unchecked it carries over. Unchecking a GPU and checking it again
+    /// then restores each measurement without a probe.
+    #[test]
+    fn a_launch_restores_carries_over_or_floors_earlier_measurements() {
+        use crate::capacity::{
+            CapacityReceipt, ReceiptLookup, SubsetFloor,
+            host::{
+                LinuxFacts, PlatformFacts,
+                gpu::tests::{FIRST, FakeGpus, SECOND, device, indexed},
+                linux::KernelGpu,
+            },
+            read_receipt,
+            validations::{Stored, read_validations, record_validation, tests::report},
+            write_receipt, write_report,
+        };
+        // 2026-12-09T00:00:00Z
+        const MEASURED_AT: u64 = 1_796_774_400_000;
+        let inventory = |uuids: &[&str]| FakeGpus {
+            devices: uuids
+                .iter()
+                .map(|uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07"))
+                .collect(),
+            details: Some(
+                uuids
+                    .iter()
+                    .zip(0..)
+                    .map(|(uuid, index)| indexed(uuid, index))
+                    .collect(),
+            ),
+            ..FakeGpus::default()
+        };
+        let host = |uuids: &[&str]| HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                memory_total_kib: Some(65_520_244),
+                cpu: None,
+                gpus: uuids
+                    .iter()
+                    .map(|uuid| KernelGpu {
+                        model: "NVIDIA GeForce RTX 4090".into(),
+                        uuid: Some((*uuid).into()),
+                    })
+                    .collect(),
+                driver: Some("595.91.07".into()),
+            }),
+        };
+        let on = |plan: ManagedLlamaPlan, uuids: &[&str]| {
+            let facts = host(uuids);
+            plan.with_host(Arc::new(move || facts.clone()))
+                .with_inventory(Arc::new(inventory(uuids)))
+        };
+        let launch = |plan: &ManagedLlamaPlan| {
+            let gpus = plan.read_gpus_now();
+            let (capacity, applied) = plan.resolve_launch(&plan.state_dir, plan.tier, &gpus, true);
+            (capacity, applied.unwrap())
+        };
+        // A probe's receipt and report on the plan's host and GPUs.
+        let measure_on = |plan: &ManagedLlamaPlan, tokens| {
+            let gpus = plan.read_gpus_now();
+            let facts = gpus.host.fingerprint_facts();
+            let target = plan
+                .capacity_target_on(plan.tier, &gpus.host, &gpus.facts())
+                .unwrap();
+            let receipt =
+                CapacityReceipt::new(target.profile, tokens, MEASURED_AT, "fixture probe");
+            write_report(&plan.state_dir, &report(&receipt, &facts)).unwrap();
+            write_receipt(&plan.state_dir, &receipt).unwrap();
+            let used = gpus.facts().known().map(|set| set.used.clone());
+            record_validation(
+                &plan.state_dir,
+                &facts,
+                &receipt,
+                &facts,
+                used.as_deref(),
+                true,
+            )
+            .unwrap();
+            receipt
+        };
+        let current = |plan: &ManagedLlamaPlan| {
+            let gpus = plan.read_gpus_now();
+            let profile = plan
+                .capacity_target_on(plan.tier, &gpus.host, &gpus.facts())
+                .unwrap()
+                .profile;
+            match read_receipt(&plan.state_dir, &profile) {
+                ReceiptLookup::Matched(receipt) => receipt.method,
+                other => panic!("{other:?}"),
+            }
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
+        let state = plan.state_dir.clone();
+        let validations = state.join("capacity/llama.cpp-qwen4-abliterated.validations.json");
+
+        // One GPU, measured: nothing else is written.
+        let plan = on(plan, &[FIRST]);
+        let single = measure_on(&plan, 184_320);
+        let (capacity, _) = launch(&plan);
+        assert_eq!(capacity.limit, 184_320);
+        assert!(!validations.exists());
+
+        // The second card, both checked: a floor, and the receipt stays.
+        let plan = on(plan, &[FIRST, SECOND]);
+        let (capacity, applied) = launch(&plan);
+        assert_eq!(capacity.limit, 184_320);
+        assert_eq!(
+            capacity.floor,
+            Some(SubsetFloor {
+                tokens: 184_320,
+                measured_at_ms: MEASURED_AT,
+                gpus: 1
+            })
+        );
+        assert_eq!(
+            capacity.cause(),
+            "measured on 2026-12-09 on 1 GPU; provisional across 2 GPUs until a probe measures \
+             them"
+        );
+        assert_eq!(
+            (applied.reason.clone(), applied.receipt_digest),
+            (capacity.reason(), None)
+        );
+        assert_eq!(
+            read_receipt(&state, &single.profile),
+            ReceiptLookup::Matched(single.clone())
+        );
+        let Stored::Read(entries) = read_validations(&state, "llama.cpp", "qwen4-abliterated")
+        else {
+            panic!("no validations");
+        };
+        assert_eq!(entries[0].receipt(), single);
+
+        // The new card unchecked: the measurement carries over, which the
+        // daemon's resolution without a launch shows but does not write.
+        choose(&store, Some(&format!("[\"{FIRST}\"]")));
+        assert_eq!(plan.resolve(&state).limit, 184_320);
+        assert_eq!(
+            read_receipt(&state, &single.profile),
+            ReceiptLookup::Matched(single.clone())
+        );
+        let (capacity, applied) = launch(&plan);
+        assert_eq!(capacity.limit, 184_320);
+        assert_eq!(capacity.cause(), "measured on 2026-12-09");
+        assert!(applied.receipt_digest.is_some());
+        assert_eq!(
+            current(&plan),
+            "fixture probe (carried over from the measurement of 2026-12-09; the host now lists \
+             more GPUs)"
+        );
+
+        // Checked again: the floor, until a probe measures both.
+        choose(&store, None);
+        assert_eq!(
+            launch(&plan).0.floor.map(|floor| floor.tokens),
+            Some(184_320)
+        );
+        measure_on(&plan, 765_952);
+        let (capacity, _) = launch(&plan);
+        assert_eq!(capacity.limit, 765_952);
+        assert_eq!(capacity.cause(), "measured on 2026-12-09 across 2 GPUs");
+
+        // Unchecked and checked again: each is restored without a probe.
+        choose(&store, Some(&format!("[\"{FIRST}\"]")));
+        assert_eq!(launch(&plan).0.limit, 184_320);
+        assert_eq!(
+            current(&plan),
+            "fixture probe (restored from the measurement of 2026-12-09)"
+        );
+        choose(&store, None);
+        let (capacity, applied) = launch(&plan);
+        assert_eq!((capacity.limit, capacity.floor), (765_952, None));
+        assert!(applied.receipt_digest.is_some());
+        assert_eq!(
+            current(&plan),
+            "fixture probe (restored from the measurement of 2026-12-09)"
         );
     }
 

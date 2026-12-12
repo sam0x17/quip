@@ -191,6 +191,10 @@ pub(crate) struct GpuLayout {
     /// The weights' layer layout the split divides; `None` for one GPU.
     layer_layout: Option<LayerLayout>,
     pipeline: PipelineMode,
+    /// The largest context the split fits on every GPU's total memory,
+    /// from [`plan_split`]; `None` for one GPU, or when no context of at
+    /// least 32,768 tokens fits.
+    static_ceiling: Option<u64>,
 }
 
 impl GpuLayout {
@@ -203,6 +207,7 @@ impl GpuLayout {
             loads: Vec::new(),
             layer_layout: None,
             pipeline: PIPELINE_MODE,
+            static_ceiling: None,
         }
     }
 
@@ -249,7 +254,16 @@ impl GpuLayout {
             loads: plan.devices.iter().map(|device| device.load).collect(),
             layer_layout: Some(*layout),
             pipeline: PIPELINE_MODE,
+            static_ceiling: plan.static_ceiling,
         })
+    }
+
+    /// The largest context a split fits on every GPU's total memory, which
+    /// bounds a provisional floor from a measurement on fewer of them;
+    /// `None` for one GPU, or when no context of at least 32,768 tokens
+    /// fits.
+    pub(crate) fn static_ceiling(&self) -> Option<u64> {
+        self.static_ceiling
     }
 
     /// [`Self::plan`] for the catalog model `entry` with the tier files

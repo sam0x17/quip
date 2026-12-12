@@ -18,8 +18,9 @@ use super::{
 use crate::capacity::{
     CAPACITY_RECORD_SCHEMA_VERSION, CapacityCandidate, CapacityReceipt, CapacityTarget, HostFact,
     ProbeEngine, ProbeMeasurements, ProbePhase, ProbeRun, alternative_candidate_id,
-    current_receipt, read_probe_run, restore_receipt, write_candidate, write_probe_run,
-    write_receipt, write_report,
+    current_receipt, read_probe_run, restore_receipt,
+    validations::{record_validation, report_facts},
+    write_candidate, write_probe_run, write_receipt, write_report,
 };
 use std::{
     future::Future,
@@ -236,12 +237,26 @@ impl<H: ProbeHost> ProbeController<H> {
             measurements: reusable.clone(),
         };
         write_probe_run(&self.state_dir, &run)?;
+        // The facts of the receipt the run may replace, read before the
+        // run's report replaces the report they are in.
+        let replaced_facts = run
+            .previous_receipt
+            .as_ref()
+            .and_then(|previous| report_facts(&self.state_dir, previous));
         self.progress.send_replace(ProbeProgress {
             run_id: run.run_id.clone(),
             phase: Some(ProbePhase::Pending),
             step: StepProgress::default(),
         });
-        let outcome = self.drive(&mut run, &request, reusable, measurement).await;
+        let outcome = self
+            .drive(
+                &mut run,
+                &request,
+                reusable,
+                replaced_facts.as_deref(),
+                measurement,
+            )
+            .await;
         // The drain barrier closed dispatch, whatever happened since.
         self.host.reopen().await;
         Ok(outcome)
@@ -253,6 +268,7 @@ impl<H: ProbeHost> ProbeController<H> {
         run: &mut ProbeRun,
         request: &ProbeRequest,
         reusable: Option<ProbeMeasurements>,
+        replaced_facts: Option<&[HostFact]>,
         measurement: &mut M,
     ) -> ProbeOutcome {
         let profile = &request.target.profile;
@@ -316,7 +332,9 @@ impl<H: ProbeHost> ProbeController<H> {
         if let ProbeMode::Install(receipt) = &request.mode {
             let receipt = (**receipt).clone();
             run.candidate = Some(receipt.clone());
-            return self.apply(run, request, receipt, outcome).await;
+            return self
+                .apply(run, request, receipt, replaced_facts, outcome)
+                .await;
         }
 
         // Measuring.
@@ -443,17 +461,22 @@ impl<H: ProbeHost> ProbeController<H> {
                 .await;
         }
 
-        self.apply(run, request, receipt, outcome).await
+        self.apply(run, request, receipt, replaced_facts, outcome)
+            .await
     }
 
     /// Apply `receipt` with production stopped: the previous receipt is in
     /// the run record before the new one replaces it, and a failed launch
-    /// puts it back.
+    /// puts it back. Once production launches with it, it is recorded as
+    /// the latest earlier measurement, and so is the receipt it replaced,
+    /// measured on a host with `replaced_facts`, so a later change of GPUs
+    /// can restore either.
     async fn apply(
         &mut self,
         run: &mut ProbeRun,
         request: &ProbeRequest,
         receipt: CapacityReceipt,
+        replaced_facts: Option<&[HostFact]>,
         mut outcome: Ended,
     ) -> ProbeOutcome {
         let cancel = &request.cancel;
@@ -480,6 +503,7 @@ impl<H: ProbeHost> ProbeController<H> {
         }
         match self.host.launch_production().await {
             Ok(()) => {
+                self.record_validations(request, &receipt, run, replaced_facts);
                 outcome.receipt = Some(receipt);
                 let detail = match &request.mode {
                     ProbeMode::Install(_) => {
@@ -499,6 +523,41 @@ impl<H: ProbeHost> ProbeController<H> {
                 self.finish(run, ProbePhase::Failed, outcome.detail(detail))
                     .await
             }
+        }
+    }
+
+    /// Record the applied `receipt` and the run's previous receipt, measured
+    /// on a host with `replaced_facts`, as earlier measurements. A record
+    /// that fails is only logged: the receipt applies either way.
+    fn record_validations(
+        &self,
+        request: &ProbeRequest,
+        receipt: &CapacityReceipt,
+        run: &ProbeRun,
+        replaced_facts: Option<&[HostFact]>,
+    ) {
+        if let (Some(previous), Some(facts)) = (run.previous_receipt.as_ref(), replaced_facts)
+            && let Err(error) = record_validation(
+                &self.state_dir,
+                &request.host_facts,
+                previous,
+                facts,
+                None,
+                false,
+            )
+        {
+            eprintln!("quip: could not record the replaced capacity measurement: {error}");
+        }
+        let used = request.target.gpus.known().map(|set| set.used.as_slice());
+        if let Err(error) = record_validation(
+            &self.state_dir,
+            &request.host_facts,
+            receipt,
+            &request.host_facts,
+            used,
+            true,
+        ) {
+            eprintln!("quip: could not record the capacity measurement: {error}");
         }
     }
 
