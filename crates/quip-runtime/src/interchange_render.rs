@@ -139,6 +139,7 @@ fn write(
                 version: version.clone(),
                 git_branch: git_branch.clone(),
                 entrypoint: claude::Entrypoint::Cli,
+                single_text: claude::SingleText::String,
                 title,
                 started_at_ms: created_at,
                 ids,

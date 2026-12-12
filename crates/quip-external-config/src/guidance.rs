@@ -300,6 +300,47 @@ pub const CODEX_SUBSCRIPTION_GATEWAY: Guidance = Guidance {
     text: "<host> appears to serve a subscription login upstream; Quip supports gateways that hold their own API credentials.",
 };
 
+/// The Codex pipe would serve the route, but the user's daemon isn't
+/// running for this `CODEX_HOME` (CP §3.3). Quip never starts it.
+pub const CODEX_PIPE_DAEMON_NOT_RUNNING: Guidance = Guidance {
+    code: "codex.pipe_daemon_not_running",
+    text: "Codex's app-server daemon isn't running for <CODEX_HOME>. Start it with `codex app-server daemon start`, then try again.",
+};
+
+/// The daemon's control socket failed the checks Codex's own clients make
+/// (CP §3.3, §16). `<reason>` is the failed check, a label.
+pub const CODEX_PIPE_SOCKET_UNTRUSTED: Guidance = Guidance {
+    code: "codex.pipe_socket_untrusted",
+    text: "Quip won't use the Codex daemon socket for <CODEX_HOME>: <reason>. Codex's own clients refuse such a socket too.",
+};
+
+/// The sentence after the guidance of a login the Codex pipe could serve
+/// while `[providers.codex.pipe] enabled = false` (CP §3.4).
+pub const CODEX_PIPE_AVAILABLE: Guidance = Guidance {
+    code: "codex.pipe_available",
+    text: "Quip can use your Codex login through the Codex pipe; set `[providers.codex.pipe] enabled = true` to allow it.",
+};
+
+/// `transport = "codex-pipe"` with the pipe turned off.
+pub const CODEX_PIPE_OFF: Guidance = Guidance {
+    code: "codex.pipe_off",
+    text: "[providers.codex] transport = \"codex-pipe\" asks for the Codex pipe, but [providers.codex.pipe] enabled = false turns it off.",
+};
+
+/// The sentence after the guidance of a login the Codex pipe could serve
+/// while Quip's `[providers.codex] profile` is set: Codex 0.175's
+/// `thread/start` takes no profile, so the daemon's threads would ignore it.
+pub const CODEX_PIPE_PROFILE_HINT: Guidance = Guidance {
+    code: "codex.pipe_profile",
+    text: "The Codex pipe can't apply [providers.codex] profile, since Codex's daemon takes no profile per thread; remove profile to let Quip use your Codex login through the pipe.",
+};
+
+/// `transport = "codex-pipe"` with Quip's `[providers.codex] profile` set.
+pub const CODEX_PIPE_PROFILE: Guidance = Guidance {
+    code: "codex.pipe_profile",
+    text: "[providers.codex] transport = \"codex-pipe\" asks for the Codex pipe, but the pipe can't apply [providers.codex] profile, since Codex's daemon takes no profile per thread. Remove profile to use the pipe.",
+};
+
 /// The sentence after an opt-in kind's guidance when the Claude-session
 /// transport could serve it but isn't turned on for it (CT §3.2).
 pub const CLAUDE_SESSION_AVAILABLE: Guidance = Guidance {
@@ -316,10 +357,55 @@ pub const CLAUDE_SESSION_OFF: Guidance = Guidance {
 
 /// A Claude-session transport that loads user settings, which it doesn't by
 /// default, because a credential, endpoint or transport variable comes from
-/// their env block (CT §3.1, §3.4).
+/// their env block, or their `apiKeyHelper` fills a slot (CT §3.1, §3.4).
 pub const CLAUDE_SESSION_USER_SETTINGS: Guidance = Guidance {
     code: "claude.session_user_settings",
     text: "<variable> comes from your Claude Code user settings, so the Claude-session transport loads them, with hooks and plugins turned off.",
+};
+
+/// The one-time notice of a subscription login on the Claude-session
+/// transport (CT §3.3, §16): what the transport does, whose usage it draws
+/// on, the terms consideration with its two policy links, and the switch.
+/// It never blocks the request. `<usage>` is the kind's sentence.
+pub const CLAUDE_SESSION_NOTICE: Guidance = Guidance {
+    code: "claude.session_notice",
+    text: "Quip is using your Claude Code login (<login>, <config dir>) through the Claude-session transport: each model request runs one `claude -p` with Quip's own prompt and tools, for inference only, and Claude Code runs no tools and keeps no history. <usage> Anthropic's Claude Code legal and compliance page says subscription sign-in \"is designed to support ordinary use of Claude Code and other native Anthropic applications\" and that third-party developers may not \"route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users\"; whether that covers your own use of Quip is for you to judge: https://code.claude.com/docs/en/legal-and-compliance and https://code.claude.com/docs/en/agent-sdk/overview. To turn it off, set [providers.claude.session] enabled = \"off\" (for example with `quip settings edit`); it applies from the chat's next model request.",
+};
+
+/// [`CLAUDE_SESSION_NOTICE`]'s `<usage>` for a claude.ai login.
+pub const CLAUDE_SESSION_USAGE_SUBSCRIPTION: &str =
+    "Its requests count against your Claude plan's usage limits.";
+
+/// [`CLAUDE_SESSION_NOTICE`]'s `<usage>` for `CLAUDE_CODE_OAUTH_TOKEN`.
+pub const CLAUDE_SESSION_USAGE_SETUP_TOKEN: &str = "Its requests count against the usage limits of the Claude plan CLAUDE_CODE_OAUTH_TOKEN belongs to.";
+
+/// A Claude-session step was refused for its login (CT §11.1); the daemon
+/// asks `claude auth status` again before the next route (CT §3.1).
+pub const CLAUDE_SESSION_NOT_SIGNED_IN: Guidance = Guidance {
+    code: "claude.session_not_signed_in",
+    text: "Claude Code isn't signed in for this chat's config dir. Run `claude` in a terminal and sign in, then retry. Quip doesn't sign in for you.",
+};
+
+/// A Claude-session step with `CLAUDE_CODE_OAUTH_TOKEN` was refused for its
+/// login (CT §11.1): signing in to Claude Code doesn't help, since the token
+/// comes first.
+pub const CLAUDE_SESSION_TOKEN_REFUSED: Guidance = Guidance {
+    code: "claude.session_token_refused",
+    text: "Claude refused CLAUDE_CODE_OAUTH_TOKEN, which may have expired or been revoked. Run `claude setup-token` for a new token and set it, or unset CLAUDE_CODE_OAUTH_TOKEN so Claude Code uses its own login, then retry.",
+};
+
+/// A step of a usable credential the Claude-session transport serves only
+/// because `transport = "claude-session"` forces it was refused (CT §11.1).
+pub const CLAUDE_SESSION_CREDENTIAL_REFUSED: Guidance = Guidance {
+    code: "claude.session_credential_refused",
+    text: "The endpoint refused the credential Claude Code sent for this chat, through the Claude-session transport that [providers.claude] transport = \"claude-session\" forces. Check that credential with `quip provider check claude`, then retry.",
+};
+
+/// The Claude-session transport would serve the login, but `claude` isn't
+/// on the chat's `PATH`.
+pub const CLAUDE_CLI_MISSING: Guidance = Guidance {
+    code: "claude.cli_missing",
+    text: "The Claude-session transport runs Claude Code's `claude` command, which isn't on this chat's PATH. Install Claude Code, or start Quip from a shell whose PATH finds it.",
 };
 
 /// `ANTHROPIC_BASE_URL` is not an http or https URL.

@@ -71,8 +71,12 @@ impl RuntimeDirs {
 /// state or config directory that `quip` would resolve for a live
 /// installation (`QUIP_HOME`, `QUIP_CONFIG_HOME`, their `STRAPON_*`
 /// predecessors and the home defaults).
+///
+/// Both sides are compared through the symlinks above them, including for
+/// a path that does not exist yet, so a home reached through a symlink
+/// (`/tmp` is `/private/tmp` on macOS) is still refused.
 pub fn assert_outside_live_installation(path: &Path) {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let path = resolved(path);
     for protected in protected_roots() {
         assert!(
             !path.starts_with(&protected),
@@ -88,7 +92,7 @@ fn protected_roots() -> Vec<PathBuf> {
         if path.as_os_str().is_empty() || path == Path::new("/") {
             return;
         }
-        roots.push(fs::canonicalize(&path).unwrap_or(path));
+        roots.push(resolved(&path));
     };
     for name in [
         "QUIP_HOME",
@@ -113,4 +117,52 @@ fn protected_roots() -> Vec<PathBuf> {
         add(home);
     }
     roots
+}
+
+/// `path` with its longest existing ancestor made canonical and the rest
+/// appended, so a path that does not exist yet is spelled as its existing
+/// parent is. A path with no existing ancestor, or whose missing part ends
+/// in `..`, keeps its own spelling.
+fn resolved(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(existing) {
+            return rest
+                .iter()
+                .rev()
+                .fold(canonical, |resolved, name| resolved.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_path_is_spelled_through_the_symlinks_above_it() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical = fs::canonicalize(&real).unwrap();
+        assert_eq!(
+            resolved(&link.join("missing/file")),
+            canonical.join("missing/file")
+        );
+        assert_eq!(resolved(&link), canonical);
+        assert_eq!(
+            resolved(Path::new("relative/missing")),
+            Path::new("relative/missing")
+        );
+    }
 }

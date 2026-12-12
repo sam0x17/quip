@@ -329,6 +329,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
                     tools: Vec::new(),
                     usage: Default::default(),
                     truncated: false,
+                    notices: Vec::new(),
                     text_offset: 0,
                     thinking_offset: 0,
                     settings_keys: None,

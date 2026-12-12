@@ -432,6 +432,7 @@ fn walk(
         }],
         usage: TokenUsage::default(),
         truncated: false,
+        notices: Vec::new(),
         text_offset: 0,
         thinking_offset: 0,
         settings_keys: None,

@@ -1,0 +1,107 @@
+{
+  "model": "gpt-test",
+  "modelProvider": "gw",
+  "ephemeral": true,
+  "approvalPolicy": "never",
+  "sandbox": "read-only",
+  "cwd": "<NEUTRAL>",
+  "baseInstructions": "You are Quip.",
+  "developerInstructions": "",
+  "serviceTier": null,
+  "environments": [],
+  "experimentalRawEvents": true,
+  "dynamicTools": [
+    {
+      "type": "namespace",
+      "name": "quip",
+      "description": "Quip tools",
+      "tools": [
+        {
+          "type": "function",
+          "name": "read",
+          "description": "The read tool.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ]
+          }
+        },
+        {
+          "type": "function",
+          "name": "bash",
+          "description": "The bash tool.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ]
+          }
+        },
+        {
+          "type": "function",
+          "name": "mcp-docs__search",
+          "description": "The mcp__docs__search tool.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "config": {
+    "include_permissions_instructions": false,
+    "include_apps_instructions": false,
+    "include_collaboration_mode_instructions": false,
+    "include_environment_context": false,
+    "skills.include_instructions": false,
+    "features.multi_agent": false,
+    "features.multi_agent_v2": false,
+    "features.shell_tool": false,
+    "features.unified_exec": false,
+    "features.sleep_tool": false,
+    "features.goals": false,
+    "features.apps": false,
+    "features.plugins": false,
+    "features.tool_suggest": false,
+    "features.image_generation": false,
+    "features.view_image": false,
+    "features.hooks": false,
+    "features.memories": false,
+    "features.send_message_to_user_async": false,
+    "features.current_time_reminder": false,
+    "features.unbounded_connection_retries": false,
+    "web_search": "disabled",
+    "tools.experimental_request_user_input.enabled": false,
+    "agents.enabled": false,
+    "notify": [],
+    "developer_instructions": "",
+    "project_doc_max_bytes": 0,
+    "thread_unload_delay_secs": 0,
+    "mcp_servers.docs.enabled": false,
+    "model_catalog_json": "<CATALOG>",
+    "model_reasoning_effort": "low",
+    "model_reasoning_summary": "auto",
+    "model_verbosity": "low",
+    "model_providers.gw.request_max_retries": 0,
+    "model_providers.gw.stream_max_retries": 0
+  }
+}

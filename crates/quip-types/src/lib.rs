@@ -80,14 +80,20 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// handshake to know its daemon serves them. Version 9 adds the Claude and
 /// Codex models' effort choice, `ChatModelChange::Effort`, a new variant of
 /// a change that the existing `SetChatModels` request carries, along with
-/// `/login`'s Recheck (`CheckProvider`, `ProviderCheck`).
+/// `/login`'s Recheck (`CheckProvider`, `ProviderCheck`). Version 10 adds
+/// the Claude and Codex transports' one-time notices
+/// (`TurnPreview::notices`), which the daemon counts as shown once it hands a
+/// client a preview that holds them, so it relies on the handshake: an older
+/// client would drop a notice that then never comes again. It also adds the
+/// provider's transport, login and plan usage (`ProviderStatus::transport`)
+/// and a Codex pipe item's replay record (`ItemTag::replay`).
 ///
 /// Capacity requests did not change it: an older daemon answers one with a
 /// decodable `invalid_request`, a newer client reads an older daemon's
 /// engine status without the probe, and an older client ignores it. A bump
 /// would instead refuse every request between a new client and an older
 /// daemon.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

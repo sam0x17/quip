@@ -15,6 +15,8 @@
 //!   stable hashes, so a `tool_use` and its `tool_result` always agree.
 //! - Betas are sent only with the field that needs them. Sampling is never
 //!   sent.
+//! - A tool's top-level `oneOf`, `anyOf` or `allOf`, which the API refuses,
+//!   is folded into its schema and description ([`super::tools`]).
 
 use super::memory::{SealMemory, seal_key};
 use super::model::{Thinking, ThinkingDisplay};
@@ -172,6 +174,7 @@ pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Mess
             .iter()
             .enumerate()
             .map(|(index, tool)| {
+                let tool = super::tools::api_tool(tool);
                 let mut value = json!({
                     "name": tool.name,
                     "description": tool.description,

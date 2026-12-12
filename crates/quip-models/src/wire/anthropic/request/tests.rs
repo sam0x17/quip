@@ -375,6 +375,44 @@ fn cache_breakpoints_mark_the_last_tool_the_system_block_and_the_request() {
     }
 }
 
+/// The API answers a tool with a top-level `oneOf`, `anyOf` or `allOf` with
+/// a 400 ("input_schema does not support oneOf, allOf, or anyOf at the top
+/// level"), which every request with Quip's `read` met on the live gate.
+#[test]
+fn no_tool_reaches_the_api_with_a_top_level_combinator() {
+    let mut request = simple();
+    request.tools = vec![ToolDefinition {
+        name: "read".into(),
+        description: "Read a file.".into(),
+        parameters: json!({"type": "object", "properties": {
+            "path": {"type": "string"}, "blob": {"type": "object"}},
+            "oneOf": [{"required": ["path"], "not": {"required": ["blob"]}},
+                      {"required": ["blob"], "not": {"required": ["path"]}}]}),
+    }];
+    for options in [
+        Options::default(),
+        Options {
+            cache: None,
+            ..Options::default()
+        },
+    ] {
+        let built = build_with(&request, &options);
+        let tool = &built.body["tools"][0];
+        for key in super::super::tools::TOP_LEVEL_COMBINATORS {
+            assert!(tool["input_schema"].get(key).is_none(), "{tool}");
+        }
+        assert_eq!(
+            tool["description"],
+            "Input constraint: Provide parameters for exactly one of: (path) or (blob).\n\n\
+             Read a file."
+        );
+        assert_eq!(
+            tool["input_schema"]["properties"],
+            json!({"path": {"type": "string"}, "blob": {"type": "object"}})
+        );
+    }
+}
+
 #[test]
 fn user_betas_follow_quips_without_duplicates() {
     let built = build_with(
