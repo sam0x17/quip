@@ -2134,7 +2134,7 @@ selection step, taking any earlier step it lacks on the way, and saves a
 verified backup of the previous schema; a refused, unchanged or empty
 selection takes no step. A build from before tool selections refuses the
 journal by its schema version, so roll back past them only by restoring that
-backup. Saved selections use local protocol 8, so a client or daemon from
+backup. Saved selections use local protocol 10, so a client or daemon from
 before them gets a version mismatch: an older daemon would otherwise create a
 chat without the selection it was asked to keep.
 
@@ -5340,8 +5340,8 @@ current scroll position. The search field ignores Ctrl-C, so close
 the search before pressing Ctrl-C to clear the draft or Ctrl-C twice to detach. Search also closes when the client suspends or opens
 the external editor. Ctrl-Shift-F does not open search while a question, the
 rename or delete dialog, a settings, model or permissions panel, or the tree is
-open, so Escape reaches that first. Pi opens its search over them and the
-first Escape closes the search.
+open, so Escape reaches that first. The reference agent opens its search over
+them and the first Escape closes the search.
 
 While you are scrolled up in fullscreen, or after search selects a match, new
 output and committed messages do not move the view. The scrollbar and a
@@ -7643,7 +7643,7 @@ needs a daemon restart, and none prints a variable's value.
 The environment requests, `SessionEnvironment` (refresh and override) and
 `Environments` (purge and list), and the typed details of a refusal are part
 of local protocol 7; an agent's `environment` pause cause and the
-`supersede` field of a new turn are part of protocol 8. A daemon answers a
+`supersede` field of a new turn are part of protocol 10. A daemon answers a
 client on another protocol with a version mismatch that says to upgrade both
 together, so update every `quip` that talks to the daemon and run `quip
 restart`. A client reads a detail kind it does not know as unknown and still
@@ -7657,7 +7657,8 @@ Snapshot values stay in `<state>/environments`. The daemon loads a snapshot
 to start a chat's processes and to check a refresh, and never returns, logs
 or stores a value or a variable's name; the journal holds snapshot IDs. The
 exception is the paths of the files Quip finds through the snapshot's
-`HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`, and
+`HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and the variable that names the
+compatible agent directory, and
 through the `~/` entries of the skill and prompt path settings: skills,
 global instructions and prompt templates. The chat's context names each
 skill and instruction file by its path, as the reference agent's system
@@ -7679,8 +7680,8 @@ same value, a value with a quote, a line break and a brace, a variable whose
 name holds a marker, and markers in the paths that `SHELL`, `PATH`,
 `TMPDIR`, `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` name, which the daemon
 and its tools use; the directories of the last two hold a skill each, and
-`HOME` holds global instructions, which `PI_CODING_AGENT_DIR` names as
-`~/agent`. A daemon started without them runs a chat
+`HOME` holds global instructions, which the variable that names the
+compatible agent directory names as `~/agent`. A daemon started without them runs a chat
 through a turn, a refresh, a turn after it, a goal and its continuation, and
 an agent that pauses because its snapshot is gone, which wakes its parent;
 the bash tool, run by the marked shell, an MCP server and an extension each

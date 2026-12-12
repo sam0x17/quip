@@ -35,8 +35,9 @@ journal format or the library APIs.
 - `/permissions` and `quip settings permissions` set the `full`, `no-shell` or
   `read-only` agent permission preset. They write only `[agents.permissions]`,
   so they work while a whole save refuses the file.
-- The `immediate` apply class, for `[agents.permissions]`, `lightpanda` and
-  `[tools]`, in save receipts and `quip settings show --json`.
+- The `immediate` apply class, for `[agents.permissions]`, `lightpanda`,
+  `[tools]`, `default_project_trust` and `[security]`, in save receipts and
+  `quip settings show --json`.
 - A `[tools]` table in `settings.toml` sets the built-in tools each root chat
   starts from (`tools.default`) and the tools no chat or sub-agent may use
   (`tools.exclude`, which takes `*` patterns). Running chats follow a change
