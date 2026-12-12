@@ -10,7 +10,11 @@ use crate::{
 };
 use crossterm::event::{MouseButton, MouseEventKind};
 use quip_types::{ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role};
-use ratatui::{Terminal, backend::TestBackend, buffer::CellDiffOption};
+use ratatui::{
+    Terminal,
+    backend::{CrosstermBackend, TestBackend},
+    buffer::CellDiffOption,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
@@ -373,4 +377,284 @@ fn a_link_that_does_not_open_flashes_why() {
             .iter()
             .any(|row| row.contains("Open failed · the worker's queue is full"))
     );
+}
+
+/// A terminal that plays the bytes ratatui writes: each cell's text and the link it was written
+/// under. It follows cursor moves, OSC 8 and printed text, and skips other escapes.
+#[derive(Clone)]
+struct Played {
+    width: u16,
+    cells: Vec<(String, Option<String>)>,
+    x: u16,
+    y: u16,
+    link: Option<String>,
+}
+
+impl Played {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            width,
+            cells: vec![(" ".to_owned(), None); usize::from(width) * usize::from(height)],
+            x: 0,
+            y: 0,
+            link: None,
+        }
+    }
+
+    fn play(&mut self, bytes: &str) {
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if let Some(csi) = rest.strip_prefix("\x1b[") {
+                let end = csi.find(|ch: char| ('@'..='~').contains(&ch)).unwrap();
+                if csi[end..].starts_with('H') {
+                    let (row, column) = csi[..end].split_once(';').unwrap_or(("1", "1"));
+                    self.y = row.parse::<u16>().unwrap() - 1;
+                    self.x = column.parse::<u16>().unwrap() - 1;
+                }
+                rest = &csi[end + 1..];
+            } else if let Some(osc) = rest.strip_prefix("\x1b]") {
+                let end = osc.find("\x1b\\").unwrap();
+                if let Some(target) = osc[..end].strip_prefix("8;;") {
+                    self.link = (!target.is_empty()).then(|| target.to_owned());
+                }
+                rest = &osc[end + 2..];
+            } else {
+                let grapheme = rest.graphemes(true).next().unwrap();
+                let width = grapheme.width() as u16;
+                for column in 0..width.max(1) {
+                    let x = self.x + column;
+                    if x < self.width {
+                        let text = if column == 0 { grapheme } else { "" };
+                        self.cells
+                            [usize::from(self.y) * usize::from(self.width) + usize::from(x)] =
+                            (text.to_owned(), self.link.clone());
+                    }
+                }
+                self.x += width;
+                rest = &rest[grapheme.len()..];
+            }
+        }
+    }
+
+    fn row(&self, y: u16) -> &[(String, Option<String>)] {
+        let start = usize::from(y) * usize::from(self.width);
+        &self.cells[start..start + usize::from(self.width)]
+    }
+}
+
+/// Bytes written to memory that the test reads back.
+#[derive(Clone, Default)]
+struct Written(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A fullscreen terminal whose frames are written to memory and played on a [`Played`] screen.
+struct PlayedTerminal {
+    terminal: Terminal<CrosstermBackend<Written>>,
+    written: Written,
+    screen: Played,
+}
+
+impl PlayedTerminal {
+    fn new(width: u16, height: u16) -> Self {
+        let written = Written::default();
+        let terminal = Terminal::with_options(
+            CrosstermBackend::new(written.clone()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, width, height)),
+            },
+        )
+        .unwrap();
+        Self {
+            terminal,
+            written,
+            screen: Played::new(width, height),
+        }
+    }
+
+    /// Draw a frame of `app` and play what it wrote.
+    fn draw(&mut self, app: &mut App) -> &Played {
+        self.terminal.draw(|frame| app.draw(frame)).unwrap();
+        let bytes = std::mem::take(&mut *self.written.0.borrow_mut());
+        self.screen.play(&String::from_utf8(bytes).unwrap());
+        &self.screen
+    }
+}
+
+const WIDE: &str = "https://wide.example";
+
+/// A fullscreen chat whose reply is one long link of `text` repeated, drawn where the terminal
+/// shows links on a 61 by 16 terminal whose frames are played.
+fn long_link(text: &str) -> (App, PlayedTerminal) {
+    let mut app = attached();
+    app.fullscreen = true;
+    app.capabilities.hyperlinks = true;
+    show(&mut app, &format!("[{}]({WIDE})", text.repeat(600)));
+    let mut terminal = PlayedTerminal::new(61, 16);
+    terminal.draw(&mut app);
+    (app, terminal)
+}
+
+/// The text and link of each cell of `row` from column `from` on.
+fn cells_from(screen: &Played, row: u16, from: u16) -> Vec<(String, Option<String>)> {
+    screen.row(row)[usize::from(from)..].to_vec()
+}
+
+/// What an overlay shows on rows `rows` from column `from`, drawn over the same chat on a test
+/// backend where the terminal shows no links.
+fn overlay_text(app: &mut App, rows: std::ops::Range<u16>, from: u16) -> Vec<String> {
+    app.capabilities.hyperlinks = false;
+    let mut terminal = Terminal::new(TestBackend::new(61, 16)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    app.capabilities.hyperlinks = true;
+    let rows: Vec<String> = screen(&terminal)[usize::from(rows.start)..usize::from(rows.end)]
+        .iter()
+        .map(|row| row.chars().skip(usize::from(from)).collect())
+        .collect();
+    rows
+}
+
+/// The played text of `row` from column `from`, a wide character's second column left out.
+fn text_from(screen: &Played, row: u16, from: u16) -> String {
+    cells_from(screen, row, from)
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect()
+}
+
+#[test]
+fn overlays_over_links_reach_the_terminal_whole() {
+    // The link's wide characters start on odd columns, so each overlay below, whose left edge is
+    // on an even column, cuts one.
+    let (mut app, mut terminal) = long_link("界");
+    let before = terminal.screen.row(0).to_vec();
+    assert_eq!(before[53], ("界".to_owned(), Some(WIDE.to_owned())));
+    assert!(
+        before[1..59]
+            .iter()
+            .all(|(_, link)| link.as_deref() == Some(WIDE))
+    );
+
+    // The flash's cells are written whole and link nowhere, the character its left edge cuts
+    // is blank, and the rest of the row keeps its link.
+    app.screen_flash("Flash", Duration::from_secs(60));
+    let screen = terminal.draw(&mut app);
+    assert_eq!(text_from(screen, 0, 53), "  Flash ");
+    assert!(
+        cells_from(screen, 0, 53)
+            .iter()
+            .all(|(_, link)| link.is_none())
+    );
+    assert_eq!(screen.row(0)[..53], before[..53]);
+    // Without the flash, the link is written again where it was.
+    app.flashes.clear();
+    assert_eq!(terminal.draw(&mut app).row(0), before.as_slice());
+
+    // The jump button likewise.
+    let (tx, _rx) = mpsc::channel(4);
+    app.key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::PageUp,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &tx,
+    );
+    let screen = terminal.draw(&mut app);
+    let (row, columns) = app.view.jump_button.clone().unwrap();
+    assert_eq!(columns.start, 12);
+    let label = " ↓ Jump to latest message · Ctrl+End ";
+    let text = text_from(screen, row, 11);
+    assert!(text.starts_with(&format!(" {label}界")), "{text:?}");
+    assert!(
+        cells_from(screen, row, 11)[..label.chars().count() + 1]
+            .iter()
+            .all(|(_, link)| link.is_none())
+    );
+    assert_eq!(screen.row(row)[49].1.as_deref(), Some(WIDE));
+    assert!(screen.row(row)[1..11].iter().all(|(text, link)| {
+        link.as_deref() == Some(WIDE) && matches!(text.as_str(), "界" | "")
+    }));
+
+    // And the search panel, over three rows.
+    app.key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('f'),
+            crossterm::event::KeyModifiers::CONTROL.union(crossterm::event::KeyModifiers::SHIFT),
+        ),
+        &tx,
+    );
+    let shown = terminal.draw(&mut app).clone();
+    let panel = overlay_text(&mut app, 1..4, 28);
+    for (row, panel) in (1..4).zip(panel) {
+        assert_eq!(text_from(&shown, row, 27), format!(" {panel}"), "row {row}");
+        assert!(
+            cells_from(&shown, row, 27)
+                .iter()
+                .all(|(_, link)| link.is_none())
+        );
+        assert!(shown.row(row)[1..27].iter().all(|(text, link)| {
+            link.as_deref() == Some(WIDE) && matches!(text.as_str(), "界" | "")
+        }));
+    }
+}
+
+#[test]
+fn a_narrow_character_beside_an_overlay_keeps_its_text_and_link() {
+    let (mut app, mut terminal) = long_link("aaa");
+    let before = terminal.screen.clone();
+    let linked = |cells: &[(String, Option<String>)]| {
+        cells
+            .iter()
+            .all(|(text, link)| text == "a" && link.as_deref() == Some(WIDE))
+    };
+    app.screen_flash("Flash", Duration::from_secs(60));
+    let screen = terminal.draw(&mut app);
+    assert_eq!(text_from(screen, 0, 53), "a Flash ");
+    assert_eq!(screen.row(0)[..54], before.row(0)[..54]);
+    assert!(linked(&screen.row(0)[1..54]));
+    assert!(
+        cells_from(screen, 0, 54)
+            .iter()
+            .all(|(_, link)| link.is_none())
+    );
+    app.flashes.clear();
+
+    let (tx, _rx) = mpsc::channel(4);
+    app.key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::PageUp,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &tx,
+    );
+    let screen = terminal.draw(&mut app);
+    let (row, columns) = app.view.jump_button.clone().unwrap();
+    assert_eq!(columns.start, 12);
+    assert!(text_from(screen, row, 11).starts_with("a ↓ Jump"));
+    assert!(linked(&screen.row(row)[1..12]));
+    assert!(screen.row(row)[12].1.is_none());
+
+    app.key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('f'),
+            crossterm::event::KeyModifiers::CONTROL.union(crossterm::event::KeyModifiers::SHIFT),
+        ),
+        &tx,
+    );
+    let screen = terminal.draw(&mut app);
+    for row in 1..4 {
+        assert!(linked(&screen.row(row)[1..28]), "row {row}");
+        assert!(screen.row(row)[28].1.is_none());
+    }
 }
