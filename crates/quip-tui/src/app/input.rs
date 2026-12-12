@@ -503,6 +503,7 @@ impl App {
             || self.picker_delete.is_some()
             || self.settings.is_some()
             || self.models.modal.is_some()
+            || self.models.installs.screen.is_some()
             || self.permissions.selector.is_some()
             || self.tree.is_some()
     }

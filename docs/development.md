@@ -6833,7 +6833,7 @@ the search before pressing Ctrl-C to clear the draft or Ctrl-C twice to detach. 
 the external editor. Ctrl-Shift-F does not open search while a question, the
 project trust question, the `/login` selector, the `/probe` window, the `/mcp`
 manager, the `/reload` box, the rename or delete dialog, a settings, model or
-permissions panel, or the tree is open, so Escape reaches that first. The reference agent opens its search over
+permissions panel, a `/model` install screen, or the tree is open, so Escape reaches that first. The reference agent opens its search over
 them and the first Escape closes the search.
 
 While you are scrolled up in fullscreen, or after search selects a match, new

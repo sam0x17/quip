@@ -924,6 +924,69 @@ fn model_install_opens_the_confirmation_directly() {
     assert!(screen(&app, 110).contains(" Downloading model"));
 }
 
+/// In fullscreen, transcript search does not open over an install screen
+/// that `/model install ID` opened with no `/model` under it, so Esc and
+/// Ctrl+C still reach the screen (env-robustness 4.5).
+#[test]
+fn search_does_not_open_over_an_install_screen() {
+    let search = key(
+        KeyCode::Char('f'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let (actions, mut messages) = mpsc::channel(16);
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    app.fullscreen = true;
+    app.command("/model install qwen4-standard", &actions);
+    assert!(app.models.modal.is_none());
+    app.key(search, &actions);
+    assert!(app.search.is_none());
+    assert!(screen(&app, 110).contains(" Install model"));
+    // Esc answers the confirmation, which closes it.
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(app.search.is_none());
+    assert!(app.install_rows(110, 40).is_none());
+    // With the screen gone, the same key opens search.
+    app.key(search, &actions);
+    assert!(app.search.is_some());
+    app.key(search, &actions);
+    assert!(app.search.is_none());
+
+    // A running job's progress: Esc asks before it stops, and Ctrl+C keeps
+    // the job in the background.
+    let mut app = managed_panel(CatalogModelState::Partial("12.3 GB".into()));
+    app.fullscreen = true;
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(ModelJobId::new(), ModelJobPhase::Downloading)]),
+        &actions,
+    );
+    app.command("/model install qwen4-standard", &actions);
+    assert!(app.models.modal.is_none());
+    sent(&mut messages);
+    app.key(search, &actions);
+    assert!(app.search.is_none());
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(app.search.is_none());
+    assert!(screen(&app, 110).contains(" Stop download?"));
+    app.key(search, &actions);
+    assert!(app.search.is_none());
+    assert!(!app.key(ctrl_c, &actions));
+    assert!(app.search.is_none());
+    assert!(app.install_rows(110, 40).is_none());
+    assert_eq!(
+        app.status,
+        "qwen4-standard keeps installing in the Quip service; the footer shows it."
+    );
+    assert!(
+        !sent(&mut messages)
+            .jobs
+            .iter()
+            .any(|job| matches!(job, ModelJobs::Cancel(_))),
+        "nothing stops the job"
+    );
+}
+
 /// The footer names the running job: its percentage and ETA while it
 /// downloads, then its verification, or that it checks or waits.
 #[test]
