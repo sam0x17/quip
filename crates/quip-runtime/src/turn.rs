@@ -89,11 +89,77 @@ pub async fn select_session(
     first: bool,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<SelectedSession> {
-    let origin = match selection {
+    let selection = PreparedSelection::new(paths, selection, setup, first)?;
+    select_prepared(client, paths, &selection, setup, first, warnings).await
+}
+
+/// A selection that can be sent again on a new connection. A new saved
+/// chat keeps the command that creates it, with the flags' tool selection
+/// and the name a first chat takes, so a daemon that took the command
+/// answers from its receipt rather than creating a second chat. A new
+/// ephemeral chat lives only in the daemon that opened it, and is opened
+/// afresh each time, with the same choices.
+#[derive(Clone, Debug)]
+pub struct PreparedSelection {
+    selection: SessionSelection,
+    /// What a new chat is created with.
+    creation: SessionCreation,
+    create: Option<ClientAction>,
+}
+
+impl PreparedSelection {
+    /// Builds the command that creates a new saved chat, capturing this
+    /// process's environment for it once. `setup` and `first` are the ones
+    /// later given to [`select_prepared`]: a new chat is created with the
+    /// flags' tool selection, and with their name when it is the process's
+    /// first chat.
+    pub fn new(
+        paths: &RuntimePaths,
+        selection: SessionSelection,
+        setup: &PreparedSetup,
+        first: bool,
+    ) -> Result<Self> {
+        let creation = SessionCreation {
+            tools: setup.tools.clone(),
+            name: setup.name.clone().filter(|_| first).unwrap_or_default(),
+            ..SessionCreation::default()
+        };
+        let create = match &selection {
+            SessionSelection::New {
+                cwd,
+                ephemeral: false,
+            } => Some(EnvironmentStore::create_session_with(
+                &paths.state,
+                cwd,
+                false,
+                creation.clone(),
+            )?),
+            _ => None,
+        };
+        Ok(Self {
+            selection,
+            creation,
+            create,
+        })
+    }
+}
+
+/// [`select_session`] for a selection prepared beforehand, which a client
+/// sends again after the daemon went away before it answered. A warning
+/// already given for an earlier attempt can be given again.
+pub async fn select_prepared(
+    client: &mut Client,
+    paths: &RuntimePaths,
+    selection: &PreparedSelection,
+    setup: &PreparedSetup,
+    first: bool,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<SelectedSession> {
+    let origin = match selection.selection {
         SessionSelection::New { .. } => ChatOrigin::Created,
         SessionSelection::Existing(_) | SessionSelection::Continue { .. } => ChatOrigin::Existing,
     };
-    let (mut session, ephemeral) = find_session(client, paths, selection, setup, first).await?;
+    let (mut session, ephemeral) = find_session(client, paths, selection).await?;
     if !ephemeral {
         match directory(&session) {
             Directory::Stored {
@@ -130,19 +196,20 @@ pub async fn select_session(
 async fn find_session(
     client: &mut Client,
     paths: &RuntimePaths,
-    selection: SessionSelection,
-    setup: &PreparedSetup,
-    first: bool,
+    prepared: &PreparedSelection,
 ) -> Result<(Session, bool)> {
-    match selection {
+    match &prepared.selection {
         SessionSelection::New { cwd, ephemeral } => {
-            let creation = SessionCreation {
-                tools: setup.tools.clone(),
-                name: setup.name.clone().filter(|_| first).unwrap_or_default(),
-                ..SessionCreation::default()
+            let ephemeral = *ephemeral;
+            let action = match &prepared.create {
+                Some(action) => action.clone(),
+                None => EnvironmentStore::create_session_with(
+                    &paths.state,
+                    cwd,
+                    ephemeral,
+                    prepared.creation.clone(),
+                )?,
             };
-            let action =
-                EnvironmentStore::create_session_with(&paths.state, &cwd, ephemeral, creation)?;
             let response = request(client, action).await?;
             let ServerResult::Command(receipt) = response else {
                 return Err(state("daemon returned the wrong session receipt"));
@@ -152,8 +219,8 @@ async fn find_session(
             };
             Ok((session, ephemeral))
         }
-        SessionSelection::Existing(session_id) => bind_session(client, session_id).await,
-        SessionSelection::Continue { cwd } => newest_chat(client, &cwd)
+        SessionSelection::Existing(session_id) => bind_session(client, *session_id).await,
+        SessionSelection::Continue { cwd } => newest_chat(client, cwd)
             .await?
             .map(|session| (session, false))
             .ok_or_else(|| state("no previous chat exists for this working directory")),

@@ -13,6 +13,7 @@ mod interrupt;
 mod launch_prompt;
 mod mcp;
 mod names;
+mod outage;
 mod patches;
 mod picker;
 mod providers;
@@ -30,7 +31,11 @@ pub(crate) use environment::{EnvironmentReport, SnapshotState};
 #[cfg(test)]
 pub(crate) use mcp::LOST as MCP_LOST;
 pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
+pub(crate) use outage::ConnectionView;
+use outage::{away_from, away_from_tui};
 pub(crate) use picker::PickerRow;
+#[cfg(test)]
+pub(crate) use tests::during_an_update;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
 use quip_runtime::prompt::{Attachment, PromptUpload, UserPrompt};
@@ -442,6 +447,11 @@ pub(crate) enum Update {
         draft: Option<String>,
     },
     Status(String),
+    /// The daemon stopped answering, or (`None`) answered again.
+    Connection(Option<ConnectionView>),
+    /// The footer's note on the user service's update queue: an update that
+    /// is installing or one that waits for the daemon to be free.
+    ServiceNotice(Option<String>),
     /// An export or import finished; upstream reports this as a status line.
     Transferred(String),
     /// An export or import failed; upstream reports this as an error line.
@@ -719,6 +729,7 @@ pub(crate) async fn work(
         agent_names: Default::default(),
         directory: Default::default(),
         trust: trust::State::new(approve),
+        link: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -769,7 +780,12 @@ pub(crate) async fn work(
                 .or_else(|| worker.deferred_prompt.take().map(|(_, prompt)| prompt))
                 .map(|prompt| prompt.text)
         };
-        worker.error(error, draft).await;
+        // A daemon that is away shows in the progress row. A returned prompt
+        // still comes with a status, which then says to try again once the
+        // daemon is back.
+        if draft.is_some() || !worker.connection_failed(&error).await {
+            worker.error(error, draft).await;
+        }
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -789,10 +805,13 @@ pub(crate) async fn work(
                 if result.is_ok() {
                     worker.retry_image_dimensions().await;
                 }
+                worker.poll_service().await;
                 result
             },
         };
-        if let Err(error) = result {
+        if let Err(error) = result
+            && !worker.connection_failed(&error).await
+        {
             worker.error(error, None).await;
         }
         if worker.updates.is_closed() {
@@ -849,6 +868,8 @@ struct Worker {
     agent_names: names::Names,
     directory: directory::State,
     trust: trust::State,
+    /// The daemon connection's health and the update queue's footer note.
+    link: outage::Link,
 }
 
 /// How often a running capacity probe is asked for its progress.
@@ -888,6 +909,19 @@ struct GpuWaitPoll {
     /// waits for the GPU, so other engines are not asked again on this
     /// connection.
     backend: Option<EngineBackend>,
+}
+
+/// What a chat says when the daemon was updated while it was open and no
+/// longer speaks this process's protocol. `saved` is the attached chat when
+/// it is saved, which `quip resume` opens again.
+fn updated_while_open(saved: Option<&Session>) -> String {
+    let resume = match saved {
+        Some(session) => format!("`quip resume {}`", session.id),
+        None => "`quip`".into(),
+    };
+    format!(
+        "Quip was updated while this chat was open, and this terminal cannot talk to the new daemon. Quit with Ctrl+C, then run {resume} to continue with the updated build."
+    )
 }
 
 /// The directory upstream offers for an import whose recorded one is missing.
@@ -957,6 +991,11 @@ impl Worker {
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
         );
         if self.client.is_none() {
+            // While the daemon is away, connections are tried with a
+            // growing delay rather than on every refresh.
+            if let Some(error) = self.link.hold() {
+                return Err(error);
+            }
             // A new connection may reach a daemon with another engine.
             self.gpu_wait.backend = None;
             self.capacity.generation = None;
@@ -983,6 +1022,15 @@ impl Worker {
         }) {
             self.client = None;
         }
+        // Any answer but the refusal of a draining daemon ends an outage.
+        let answered = match &result {
+            Ok(_) => true,
+            Err(TuiError::Runtime(RuntimeError::Remote(error))) => !is_shutdown_refusal(error),
+            Err(_) => false,
+        };
+        if answered {
+            self.answered().await;
+        }
         result
     }
 
@@ -990,15 +1038,27 @@ impl Worker {
     /// the background, and report the answer. A refusal is the daemon's
     /// sentence; the daemon generation is read once per connection for the
     /// banner. Every answer counts toward the poll interval, so a daemon
-    /// that keeps refusing is asked once a second at most.
+    /// that keeps refusing is asked once a second at most. While the daemon
+    /// is away, as during an update, a background read reports nothing: the
+    /// progress row already says what the service is doing, and a request
+    /// the user made says that instead of the connection error.
     async fn capacity(&mut self, command: CapacityCommand, requested: bool) {
         self.capacity.asked = true;
         let answer = self.ask(ClientAction::Capacity(Box::new(command))).await;
         let status = match answer {
             Ok(ServerResult::Capacity(status)) => Ok(status),
             Ok(_) => Err("The daemon answered the probe request with something else.".into()),
-            Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
-            Err(error) => Err(error.to_string()),
+            Err(error) => match self.away(&error).await {
+                Some(_) if !requested => {
+                    self.capacity.checked = Some(Instant::now());
+                    return;
+                }
+                Some(away) => Err(away),
+                None => Err(match error {
+                    TuiError::Runtime(RuntimeError::Remote(error)) => refusal(&error),
+                    error => error.to_string(),
+                }),
+            },
         };
         self.capacity.checked = Some(Instant::now());
         self.capacity.reconnected = false;
@@ -1055,7 +1115,7 @@ impl Worker {
             }
             result => {
                 let message = match result {
-                    Err(error) => error.to_string(),
+                    Err(error) => self.said(&error).await,
                     Ok(_) => "Unexpected chat model response.".into(),
                 };
                 // A competing client may have changed the revision, or the
@@ -1245,12 +1305,24 @@ impl Worker {
     async fn emit(&self, update: Update) {
         let _ = self.updates.send(update).await;
     }
-    async fn error(&self, error: TuiError, draft: Option<String>) {
-        self.emit(Update::Error {
-            message: error.to_string(),
-            draft,
-        })
-        .await;
+    async fn error(&mut self, error: TuiError, draft: Option<String>) {
+        // A daemon updated while this chat was open speaks a protocol this
+        // process cannot; only a new process can talk to it.
+        let message = match &error {
+            TuiError::Runtime(RuntimeError::Remote(remote))
+                if quip_runtime::refused_as_older(remote) =>
+            {
+                updated_while_open(
+                    self.attached
+                        .as_ref()
+                        .filter(|session| self.private_scope != Some(session.id)),
+                )
+            }
+            // While the daemon is away the progress row shows the service's
+            // state, and the status line says to try again.
+            _ => self.said(&error).await,
+        };
+        self.emit(Update::Error { message, draft }).await;
     }
 
     async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
@@ -2058,6 +2130,13 @@ impl Worker {
                 }
                 if let After::Refresh(refresh) = &mut pending.after {
                     refresh.went_unanswered();
+                }
+                // A daemon that is gone or draining keeps the command for
+                // the next one, and the progress row says what happens.
+                if self.is_outage(&error) {
+                    self.connection_failed(&error).await;
+                    self.pending = Some(pending);
+                    return Ok(());
                 }
                 let status = match (&pending.after, &error) {
                     (After::Delete { .. }, TuiError::Runtime(RuntimeError::Remote(error)))

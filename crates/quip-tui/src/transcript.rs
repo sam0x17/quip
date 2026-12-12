@@ -1281,7 +1281,14 @@ impl Transcript {
     /// Draws the notices `shown` picks, in the order they arrived.
     fn render_notices(&self, rows: &mut Rows, width: u16, shown: impl Fn(&Notice) -> bool) {
         for notice in self.notices.iter().filter(|notice| shown(notice)) {
-            if rows.pushed > 0 || !matches!(notice.content, NoticeContent::TrustWarning(_)) {
+            // A trust warning gets its blank row only when something comes
+            // before it. A notice that follows an entry is drawn apart from
+            // the entry and its security notices, in rows of its own, so
+            // those rows start empty although the entry is above it.
+            if rows.pushed > 0
+                || notice.after.is_some()
+                || !matches!(notice.content, NoticeContent::TrustWarning(_))
+            {
                 rows.push(Line::raw(""));
             }
             // These are drawn as a `Text` component, which wraps at word boundaries, so a
@@ -3198,6 +3205,72 @@ mod tests {
         );
         transcript.set_security(quip_types::SecurityPreferences::OFF);
         assert!(security_rows(&mut transcript).is_empty());
+    }
+
+    /// The rows of `transcript` from the one before the trust warning
+    /// `line` starts, trimmed.
+    fn rows_around_trust_warning(transcript: &mut Transcript, line: &str) -> Vec<String> {
+        let rows: Vec<String> = transcript
+            .rows(200)
+            .iter()
+            .map(|row| row.to_string().trim().to_owned())
+            .collect();
+        let at = rows
+            .iter()
+            .position(|row| row.starts_with(line))
+            .unwrap_or_else(|| panic!("no {line:?} in {rows:#?}"));
+        rows[at.saturating_sub(2)..=at].to_vec()
+    }
+
+    #[test]
+    fn a_trust_warning_after_a_reply_stands_apart_from_it() {
+        const CHANGED: &str = "Project resources changed since they were trusted.";
+        let mut transcript = Transcript::new();
+        transcript.replace(&[
+            node(NodePayload::Message(Message::text(
+                Role::User,
+                "Fix the pager.",
+            ))),
+            node(NodePayload::Message(Message::text(
+                Role::Assistant,
+                "Done.",
+            ))),
+        ]);
+        transcript.add_trust_warning(CHANGED.into());
+        assert_eq!(
+            rows_around_trust_warning(&mut transcript, CHANGED),
+            ["Done.", "", CHANGED]
+        );
+    }
+
+    #[test]
+    fn a_trust_warning_after_a_security_notice_stands_apart_from_it() {
+        const CHANGED: &str = "Project resources changed since they were trusted.";
+        let nodes = [
+            node(NodePayload::Message(Message::text(
+                Role::User,
+                "Fix the pager.",
+            ))),
+            node(NodePayload::Message(tool_call(
+                "r1",
+                "read",
+                serde_json::json!({"path": "README.md"}),
+            ))),
+            node(NodePayload::Message(text_tool_result("r1", "# pagerlib"))),
+            node(NodePayload::Message(tool_call(
+                "b1",
+                "bash",
+                serde_json::json!({"command": "quip trust allow --yes"}),
+            ))),
+            node(NodePayload::Message(text_tool_result("b1", "{}"))),
+        ];
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        transcript.add_trust_warning(CHANGED.into());
+        assert_eq!(
+            rows_around_trust_warning(&mut transcript, CHANGED),
+            ["! bash changes Quip's settings.", "", CHANGED]
+        );
     }
 
     #[test]

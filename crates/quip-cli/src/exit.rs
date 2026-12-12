@@ -7,6 +7,7 @@
 
 use crate::print::PrintExitError;
 use quip_models::{download::DownloadError, mirror::FetchError};
+use quip_runtime::daemon_state::{DaemonTransition, daemon_transition};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::{ErrorCode, ProtocolError};
 use std::{error::Error, fmt, io};
@@ -121,10 +122,17 @@ pub fn connect_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error
     if let Some(mismatch) = quip_runtime::binding::unreachable_mismatch(paths, &error) {
         return Box::new(CliExit::new(ExitCode::Unreachable, mismatch.to_string()));
     }
-    if is_no_daemon(&error) {
-        Box::new(CliExit::new(ExitCode::Unreachable, NO_DAEMON))
-    } else {
-        Box::new(error)
+    if !is_no_daemon(&error) {
+        return Box::new(error);
+    }
+    // A daemon that a user service runs is started with the service, not
+    // in the foreground.
+    match daemon_transition(paths) {
+        DaemonTransition::NoService => Box::new(CliExit::new(ExitCode::Unreachable, NO_DAEMON)),
+        transition => Box::new(CliExit::new(
+            ExitCode::Unreachable,
+            format!("{error}; {}", transition.advice()),
+        )),
     }
 }
 

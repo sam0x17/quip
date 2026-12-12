@@ -1,4 +1,4 @@
- tend Quip.
+ extend Quip.
 
 
 

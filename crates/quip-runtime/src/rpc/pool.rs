@@ -175,7 +175,7 @@ impl Binding {
 }
 
 pub(crate) struct Pool {
-    paths: RuntimePaths,
+    pub paths: RuntimePaths,
     tuning: RpcTuning,
     pub binding: Binding,
     control: Arc<tokio::sync::Mutex<Option<Client>>>,

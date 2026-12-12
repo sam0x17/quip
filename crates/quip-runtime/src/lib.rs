@@ -24,6 +24,8 @@ pub mod chat_setup;
 mod client;
 #[cfg(feature = "server")]
 mod context_page;
+#[cfg(feature = "client")]
+pub mod daemon_state;
 #[cfg(feature = "server")]
 pub mod engine;
 #[cfg(feature = "server")]
@@ -105,8 +107,8 @@ pub use browser::LightpandaConfig;
 pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
 pub use client::{
-    Client, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_rpc, reconciliation,
-    refused_unread,
+    Client, NEWER_DAEMON_HINT, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_rpc,
+    reconciliation, refused_as_older, refused_unread,
 };
 pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]

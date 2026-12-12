@@ -1537,16 +1537,17 @@ reports the daemon and its durable event cursor, with the engine's `gpu_wait`
 while a turn waits for the GPU and the capacity line in `data.capacity`. The
 terminal chat shows the same reason in its footer.
 
-The Cargo install from the official Git repository follows `main`. Opening
-a terminal chat starts a background check at most once an hour. If a new
-commit is available, Quip builds that revision with Cargo and the locked
+The Cargo install from the official Git repository follows `main`. Opening a
+terminal chat starts a background check at most once an hour. If a new commit
+is available, Quip builds that revision with Cargo and the locked
 dependencies. It waits for active work to finish, starts the new daemon, then
 switches the installed command. Open a new terminal chat to use the new CLI.
-An open chat can reconnect to the daemon. To check immediately, run
-`quip update --wait`. To disable checks on launch, clear **Automatic Quip
-updates** in `/settings` or set `auto_update = false` in `~/.quip/settings.toml`.
-Cargo installs pinned to a tag, commit, or another branch keep their selected
-source.
+An open chat waits for the new daemon and reconnects, as [updates, restarts
+and queued turns](#updates-restarts-and-queued-turns) describes. To check
+immediately, run `quip update --wait`. To disable checks on launch, clear
+**Automatic Quip updates** in `/settings` or set `auto_update = false` in
+`~/.quip/settings.toml`. Cargo installs pinned to a tag, commit, or another
+branch keep their selected source.
 
 A Cargo install of `quip-cli` from crates.io checks the crates.io sparse index
 instead, at most once a day, on a background thread started by a terminal
@@ -1576,6 +1577,129 @@ terminal, so a redirected status stays JSON. The update's exit status stays
 0 whatever the probe does. While `quip engine stop` keeps the engine stopped,
 it offers no probe and says why. Automatic updates print nothing; the
 terminal chat names the ceiling instead.
+
+### Updates, restarts and queued turns
+
+The user service stops the daemon and starts another for `quip update`, an
+automatic update, `quip restart`, a settings activation and a rollback.
+Between the two no daemon listens: in December 2026 an automatic update left
+the socket missing for 17 s while the new daemon launched its engine, and an
+open chat printed `No such file or directory (os error 2)`. The service
+writes each step to its records under `<config>/service/` first:
+`owner.json`'s `pending` step, `update.json` while an update runs, and
+`setup.json` or `chat-import.json` during an activation. Clients read them
+with `quip_runtime::daemon_state`, which takes no lock and never writes, to
+tell an update, a restart and a start from a daemon that nobody will start.
+The service's tests pin the fields read
+(`clients_read_each_step_of_an_update_from_the_service_records`).
+
+| Records say | Shown as | Waits for |
+| --- | --- | --- |
+| `update.json` exists | `Updating Quip to 1e0240e8`, from the candidate's `source-update-<sha256>.rev`, or `Updating Quip` | 150 s |
+| a `pending` step, or an activation record | `Restarting the daemon` | 150 s |
+| installed and enabled | `Starting the daemon` | 90 s |
+| installed but stopped | `Reconnecting to the daemon` | 5 s |
+| no `owner.json` | `Reconnecting to the daemon` | no wait |
+
+An update or restart gives the old daemon 30 s to stop and the new one 30 s
+to answer, and a failure takes as long again to bring the old build back,
+hence 150 s. A start can take as long as an engine launch. A stopped service
+gets the moment a restart spends between its stop and its start. A daemon
+that refuses a turn with `daemon admission is closed for shutdown` counts as
+restarting while it drains.
+
+What a terminal chat shows:
+
+- The progress row above the editor names the state with how long it has
+  lasted, as `Updating Quip to 1e0240e8… (12s)`. A prompt submitted
+  meanwhile adds ` · your prompt is sent when it is back`. The chat
+  connects again after 100 ms, doubling to 1 s, and sends a prompt again
+  with the same command ID, so the next daemon runs it once whether or not
+  the old one recorded it. The row goes when a daemon answers.
+- Background reads, such as the capacity status the terminal reads when a
+  prompt is sent, say nothing while the daemon is away. A request the user
+  makes meanwhile, such as `/model`, `/probe`, `/reload`, `/trust` or an
+  extension command, says `Updating Quip to 1e0240e8… Try again when the
+  daemon is back.` in place of its answer; for a daemon nobody is starting, it
+  says the connection error and what to do.
+- Past the wait in the table the row turns red, `The Quip daemon is
+  unavailable (2m 31s · reconnecting)`, and the status line adds what to do:
+  run `quip doctor`, run `quip start`, or start a foreground daemon. The chat
+  keeps trying, and clears both when a daemon answers.
+- The footer adds ` • installing update 1e0240e8` while an update runs and
+  ` • update 1e0240e8 queued` while a queued update waits for idle work.
+- A terminal opened while no daemon answers prints the state on stderr, as
+  `quip: Restarting the daemon…`, and opens once one does.
+- A chat whose daemon came back newer than the terminal, so it refuses the
+  terminal's protocol, says that Quip was updated while the chat was open
+  and that this terminal cannot talk to the new daemon, and to quit with
+  Ctrl+C and run `quip resume <id>` to continue with the updated build, or
+  `quip` for an ephemeral chat. Other clients' version errors add that the
+  daemon is newer and to start `quip` again.
+
+While a turn waits before its model request, the daemon names the wait in
+the turn's preview once it has lasted 250 ms: `TurnPreview.wait` is
+`{"kind": "engine"}`, `{"kind": "queued", "ahead": 2}` or `{"kind":
+"model"}`. It is an optional field, so the daemon protocol stays at 9, and
+any phase but `waiting_for_model` clears it. `ahead` counts the turns and
+branch summaries that began waiting for the same inference slots earlier
+and still wait; tokio's semaphore serves them first. The progress row says
+`Queued… (3s · escape to interrupt)`, `Queued (2 ahead)…` or `Waiting for
+the engine…`. Only managed llama.cpp checks the GPU and loads its model
+before the request goes out, so only it shows `Waiting for the GPU…`, while
+the engine's `gpu_wait` is set, or `Loading the model…`; print mode says
+`Loading the model…` for both. Managed oMLX loads the model inside the
+request, which shows as `Working`. A scheduled model retry keeps its
+`Retrying (1/3) in 5s...` row.
+
+A model that does not fit in the memory free now is a wait too. oMLX
+answers such a request with 507, as on December 11, 2026, when a source
+update building beside it left 35.73 GB of the 60.68 GB the model needed.
+The executor neither compacts the chat, since a shorter prompt would not
+fit the model either, nor lowers the engine's context cap. It retries the
+request under the retry policy with the cause `memory`, and the retry row
+says `Waiting for memory: the model needs 60.68GB, and 35.73GB is
+available. Retrying (1/2) in 2s...`. When the retries run out, the turn
+blocks with oMLX's sentence, which says what to free. A prompt that the
+memory guard refuses still compacts.
+
+Print mode writes the same states as single stderr lines when stderr is a
+terminal, and with `--verbose` when it is not: `quip: Updating Quip to
+1e0240e8…`, `quip: Reconnected to the daemon.`, `quip: Queued (2 ahead)…`,
+`quip: Loading the model…`, `quip: Waiting for memory: …; retrying (1/2) in
+2s` or `quip: Retrying (1/3) in 5s: <error>`, each once. `Reconnected` follows
+only a state it showed. It waits as the terminal does, silently without
+either. A daemon that drains or goes before the turn is sent took nothing
+print mode follows: the chat is selected, its project trust read and the turn
+built again on the next daemon, and a new saved chat is created by the same
+command, which a daemon that took it answers from its receipt. A persistent
+chat's turn is sent again with its command ID, and a turn already accepted is
+followed from its cursor on the next daemon. An ephemeral chat goes with its
+daemon once its turn is sent, so print mode on one then reports the lost
+connection. Interrupting before the turn was confirmed prints the run and
+command to inspect once the daemon is back. `--json` writes the daemon's
+states as records before the session's:
+`{"version":1,"type":"status","state":"daemon_updating",
+"revision":"1e0240e8"}`, `daemon_restarting`, `daemon_starting`,
+`daemon_reconnecting` and `daemon_reconnected`. A turn's waits are in its
+`preview` records. With no daemon and an installed service, print mode exits 8
+and adds the service's advice to the error, as `the Quip daemon is stopped;
+run quip start`; without a service it keeps the `quip daemon run` hint and its
+exit status.
+
+`quip_runtime::rpc` writes `connection_state {state: "lost"}` with `daemon`
+set to `updating` (with `revision` when known), `restarting`, `starting` or
+`stopped`, and writes it again each time that changes. It writes `run_wait
+{runId, wait}` when the live run's wait changes, and `wait: null` when it
+ends before the reply streams; `agent_end` ends a wait without one. Both are
+additions within `quip-rpc` version 1.
+
+Errors that remain name what failed and where: `could not connect to the
+Quip daemon at <socket>: <error>`, `lost the connection to the Quip daemon at
+<socket>: <error>`, `timed out connecting to the Quip daemon at <socket>`,
+and, for a daemon that closed the connection without a reply, its socket and
+a `quip restart` hint for a daemon left behind by an update. They keep their
+I/O kinds, so callers that match a missing daemon still do.
 
 ### Move a state or config directory
 
@@ -2688,10 +2812,18 @@ new or changed resources, `Project resources changed since they were
 trusted. New or changed MCP servers and extensions are ignored. Use /trust
 to review them.` When a turn ends the client reads the folder again, and
 resources that changed during it add the second line, once for each set of
-resources. The startup listing's `[Resource diagnostics]` names each project
-resource that does not start, as `.quip/mcp.json notes: ignored until
-trusted (/trust)` or with the reason it can never start, then the folder's
-scan diagnostics and why saved decisions cannot be read.
+resources. The startup listing counts the project resources that do not
+start in a row of their own, by kind, and the folder's trust problems, such
+as `Project resources ignored until trusted: 2 MCP servers, 1 extension
+(/trust) · 1 project trust problem`. Ctrl+O names each resource under
+`[Resource diagnostics]`, after the context files' warnings, as
+`.quip/mcp.json notes: ignored until trusted (/trust)` or with the reason it
+can never start, then the folder's scan diagnostics and why saved decisions
+cannot be read, which the row counts as problems. A trust view holds at most
+64 resources, so for a folder with more, the row counts only those and, when
+it shows, adds how many more there are, such as `· 3 more project resources
+not listed`; Ctrl+O adds a line that says the same, and `quip trust status`
+lists them all.
 
 #### What project trust does not protect
 
@@ -2727,7 +2859,11 @@ permissions, as a global one does.
   a baseline is recorded only before a new chat's agent prepares its first
   tool call, so under `"ask"` or `"never"` a resource an agent writes into
   the folder waits for review like any other change unless the agent
-  approves it by one of these routes.
+  approves it by one of these routes. `quip trust allow`, `deny` and `revoke`,
+  `quip --approve`, `quip rpc`, a write to the store and a write to a
+  project's MCP or extension files each raise the transcript's display-only
+  notice for a high-risk call when data came before it in the turn (see
+  [Prompt-injection defenses](#prompt-injection-defenses)).
 
 ### Native extensions
 
@@ -2791,11 +2927,13 @@ as the startup listing's `[Extensions]` groups them. A command whose name
 matches a built-in, Quip's own such as `/permissions` included, is skipped
 with the warning `Extension command '/NAME' conflicts with built-in interactive
 command. Skipping in autocomplete.`
-The first extension diagnostic appears in the status line, and the startup listing shows
-them all under `[Extension issues]`. When names collide, an extension command
-runs instead of a prompt template. When two extensions declare the
-same command, Quip keeps the one whose extension name sorts first and reports
-the other. Output appears in the
+The first extension diagnostic appears in the status line, followed by how
+many more are under `[Extension issues]` and the key that shows them, such as
+`(2 more under [Extension issues]; ctrl+o shows them)`. The startup listing
+counts them, and Ctrl+O lists them all under `[Extension issues]`. When names
+collide, an extension command runs instead of a prompt template. When two
+extensions declare the same command, Quip keeps the one whose extension name
+sorts first and reports the other. Output appears in the
 transcript as a notice and failures as error lines. A panel appears as a card
 titled with the extension name. Commands and panels are shown only to you; they
 do not enter the model's context.
@@ -6336,7 +6474,7 @@ chat opens.
 | `tui_mode` | `fullscreen` (default), `regular` | The screen chat uses. `--tui-mode` overrides it for one launch |
 | `double_escape_action` | `tree` (default), `fork`, `none` | What two Esc presses less than 500 ms apart do on an idle chat with an empty draft. Esc during a turn still interrupts it, and Esc with a draft opens nothing |
 | `tree_filter_mode` | `default` (default), `no-tools`, `user-only`, `labeled-only`, `all` | The filter `/tree` opens with. The filter keys still change it, and `/fork` lists every user message |
-| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out its `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections, even with Ctrl+O, and shows only its diagnostic sections, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`. With `false` the listing shows every section, and Ctrl+O expands it. Problems show without Ctrl+O either way |
+| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out the row that counts the loaded skills, prompts, extensions and context files, and their `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections even with Ctrl+O. It still shows a row of counts for each diagnostic section with something to report, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`, and the project trust's row, and Ctrl+O shows those sections in full. With `false` the listing also counts what loaded, and Ctrl+O lists every section |
 | `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
 
@@ -6470,10 +6608,11 @@ built-in one. A name that none of these files claims is looked up as
 `<name>.json` in the two `themes` directories, as the reference agent looks in its own, and a
 name found nowhere fails with the reference agent's `Theme not found: <name>`.
 
-When two files claim one name, or a file cannot be read or loaded, a
-`[Theme conflicts]` section follows the header, whether or not the header is
-expanded. It uses the reference agent's layout and colors, with paths under the home directory
-shortened to `~`:
+When two files claim one name, or a file cannot be read or loaded, the
+listing below the header counts them in a row such as `1 problem loading
+themes · 1 theme is found more than once; first copy used`, and Ctrl+O shows
+them in a `[Theme conflicts]` section. It uses the reference agent's layout
+and colors, with paths under the home directory shortened to `~`:
 
 ```text
 [Theme conflicts]
@@ -6503,8 +6642,8 @@ a change has held for one look it reads the file again away from the screen's
 work and repaints with it. A file that is missing or does not load keeps the
 last theme that did, without a note. `system`, the built-in `dark` and `light`,
 a custom theme of either name and a theme with no file in either directory are
-not watched. `/reload` reads every theme file again and lists the problems it
-finds under `[Theme conflicts]`.
+not watched. `/reload` reads every theme file again and counts the problems
+it finds, which Ctrl+O lists under `[Theme conflicts]`.
 
 `quip theme check [PATH...]` loads theme files by the same rules, without a
 terminal or a daemon: the saved `theme_paths`, the two `themes` directories,
@@ -6590,7 +6729,10 @@ the reference agent 1.8.0, the first also with a bad `--model` and a lone `--pro
 temporary directories and a journal-only daemon.
 
 `--json` emits versioned JSONL records for session start, durable journal events,
-preview snapshots, and run end. Preview cursors and journal cursors are separate;
+preview snapshots, and run end, and `status` records for the daemon's updates
+and restarts, which can come before session start (see [updates, restarts and
+queued turns](#updates-restarts-and-queued-turns)). Preview cursors and
+journal cursors are separate;
 each preview replaces the previous display snapshot for its lease. Partial tool
 arguments in a preview are display data only. Once a preview's text, reasoning or
 tool-argument tail has dropped bytes from its front, `text_offset`,
@@ -6698,7 +6840,10 @@ head, however far other chats move the journal, so every cursor the process
 reports, in `rpc_ready`, `get_state`, `ping`, `subscribe` and resync records,
 can rewind it. `get_events` pages the chat's
 journal events in their native form, at most 256 at a time, with the chat's
-head. A lost daemon connection writes `connection_state {state: "lost"}`; the
+head. A lost daemon connection writes `connection_state {state: "lost"}`,
+with `daemon` naming what the user service is doing when its records say
+(see [updates, restarts and queued
+turns](#updates-restarts-and-queued-turns)), again each time that changes; the
 stream connects again after 100 ms, doubling to 2 s, writes
 `connection_state {state: "restored", daemonPid}`, and `resync {reason:
 "reconnected"}` when a reply was streaming, and continues from its cursor. An
@@ -7055,27 +7200,47 @@ name wins:
    one without a warning.
 
 Project skills come after the user's, so a repository cannot replace a user's
-skill of the same name; the startup listing names each such collision under
-`[Skill warnings]`. When a trust decision trusts the chat's folder, its
-project roots come first instead, ahead of `additional_dirs`, and the other
-roots keep their order behind them, so a project skill replaces a skill of
-the same name from any other root, and the listing names the copy it
-replaced, unless that copy is a built-in skill. The decision is the
-one that governs the folder's MCP servers and extensions: the chat's own
-decision, the folder's saved decision or one saved for a folder above it,
-or else `default_project_trust = "always"`. A folder that nothing decides is
-not trusted for this, even when `/trust` says `Current session: trusted`
-because it has no servers or extensions to start. A child agent's chat
-follows its root chat's decision, and a folder that cannot be opened is not
-trusted. Discovery reads the decision when a turn starts and for each
-listing and `/skill:` command, so a choice saved with `/trust` or `quip
-trust` reaches the model at the chat's next turn and `/skill:` at once, and
-the slash menu when the chat is next opened or after `/reload`. Project roots
-hold text the model reads, so project trust does not gate them, and
-`project = false` in `[skills]` turns them off. A project root that is also a
-user root, such as `.agents/skills` or `.quip/skills` in a chat that runs in
-the home directory, counts as the user's, and `user = false` turns off the
-user roots.
+skill of the same name; the startup listing counts each such collision, and
+Ctrl+O names it under `[Skill warnings]`. When a trust decision trusts the
+chat's folder, its project roots come first instead, ahead of
+`additional_dirs`, and the other roots keep their order behind them, so a
+project skill replaces a skill of the same name from any other root, and the
+listing names the copy it replaced, unless that copy is a built-in skill or
+the same skill, as the next paragraph describes. The decision is the one that
+governs the folder's MCP servers and extensions: the chat's own decision, the
+folder's saved decision or one saved for a folder above it, or else
+`default_project_trust = "always"`. A folder that nothing decides is not
+trusted for this, even when `/trust` says `Current session: trusted` because
+it has no servers or extensions to start. A child agent's chat follows its
+root chat's decision, and a folder that cannot be opened is not trusted.
+Discovery reads the decision when a turn starts and for each listing and
+`/skill:` command, so a choice saved with `/trust` or `quip trust` reaches the
+model at the chat's next turn and `/skill:` at once, and the slash menu when
+the chat is next opened or after `/reload`. Project roots hold text the model
+reads, so project trust does not gate them, and `project = false` in
+`[skills]` turns them off. A project root that is also a user root, such as
+`.agents/skills` or `.quip/skills` in a chat that runs in the home directory,
+counts as the user's, and `user = false` turns off the user roots.
+
+A later copy of the skill that loaded is passed over without a warning, such
+as one skill kept in both `~/.codex/skills` and `~/.claude/skills`: a
+`SKILL.md` with the same bytes, in a directory whose files match the loaded
+one's by path, kind and size, hidden files such as `.git` and `.DS_Store`
+aside, and from the same Claude plugin or none. The skill's references resolve
+against its directory, so a copy with a script or template the other lacks, or
+of another size, is still reported. The same file reached through a symbolic
+link was never reported. Only a copy of the loaded file's length is read, and
+one discovery reads at most eight skill files' worth of bytes, 16 MiB at the
+default limit, and lists at most as many entries as discovery may to compare
+copies; a copy past those limits, or one that cannot be read, is reported as a
+collision. In a folder no trust decision trusts, whose project roots come
+after the others, a project skill that a skill from outside them keeps out is
+reported, the same skill or not, so the listing names every skill that
+trusting the folder would let the repository replace. A project skill that
+another project root's copy keeps out is passed over when it is the same
+skill, whether the folder is trusted or not, since trust never changes which
+of the two loads. Passing over a copy never changes which one loads: that is
+always the first found.
 
 The user and project roots follow their own rules. A directory with a
 `SKILL.md` is one skill, and nothing below it is searched. Markdown files
@@ -7132,9 +7297,9 @@ an already loaded body. The index gives a user or project skill's source as
 `[skills]` table using `enabled`, `codex`, `claude`, `claude_plugins`,
 `user`, `project`, `builtin`, `additional_dirs`, and `disabled_skills`; `user`
 and `project` are on unless set to `false`. Changes apply when the next turn
-starts, without a daemon restart. The terminal's startup listing shows the
-same skills under `[Skills]`, and a skill whose name an earlier source took
-under `[Skill warnings]`.
+starts, without a daemon restart. The terminal's startup listing counts the
+same skills, and Ctrl+O lists them under `[Skills]` and each skill whose name
+an earlier source took under `[Skill warnings]`.
 
 Quip ships two skills. `conversation-transfer` drives `quip session external
 list`, `quip session import --from` and `quip session export --to`
@@ -7773,45 +7938,81 @@ enters the conversation.
 
 Quip looks for `*.md` directly under the working directory's `.quip/prompts`
 and the `prompts` folder of the reference agent's project folder, then under
-`prompts` in the Quip config and compatible agent directories. The first matching
-name wins. Built-in commands keep their names, including Quip's own, such as
-`/permissions`, `/goal` and `/agents`: a template with one of those names
-needs another name.
+`prompts` in the Quip config and compatible agent directories. The first
+matching name wins. A later file of that name is reported as a collision
+unless it is the same file, reached through another path, or its bytes match
+the template that loaded; one load reads at most 16 MiB to compare them, and a
+file past that or one that cannot be read is reported. Built-in commands keep
+their names, including Quip's own, such as `/permissions`, `/goal` and
+`/agents`: a template with one of those names needs another name.
 For more templates, set `prompt_paths = ["~/more prompts", "review.md"]`
 at the top level of `~/.quip/settings.toml`. These additional files and
 directories are searched last. Relative paths start at the chat's working
 directory.
 
 Use `/reload` to refresh slash completion after adding or removing templates.
-Below the startup header, the terminal lists the chat's resources. `[Context]`
-names the instruction files in the order they are read, relative to the
-working directory when they are inside it. `[Skills]` names the skills the
-chat's next turn offers the model, `[Prompts]` the template commands, and
-`[Extensions]` the extensions its turns may start, the enabled global ones by
-their names in settings and the admitted project ones by their file names,
-each in sorted order. Extensions start only in root chats and only
-while the agent permissions are full, so a child chat, a chat under restricted
-permissions and a daemon without inference list none. Ctrl+O expands
-`[Context]` to one path per line, with `~` for the home directory, and groups
-the other sections under `project`, for the working directory's
-`.quip/prompts`, the legacy project directory's `prompts` and the project
-skill roots, and `user`, for everything else, with a Claude plugin's skills
-under `plugin:<name>` and each extension at its executable's path. A
-`prompt_paths` template is a `user` template even inside the project's prompt
-directories.
+Below the startup header, the terminal counts the chat's resources in one row,
+such as `Loaded 31 skills, 4 prompts, 2 extensions, 3 context files`, leaving
+out a kind with none: the skills the chat's next turn offers the model, the
+template commands, the extensions its turns may start, the enabled global ones
+and the admitted project ones, and the instruction files. Extensions start
+only in root chats and only while the agent permissions are full, so a child
+chat, a chat under restricted permissions and a daemon without inference count
+none. Each diagnostic section described below that has something to report
+adds one row of counts, such as `12 skills have differing copies; first copies
+used` or `1 problem loading prompts`, and the chat folder's project trust adds
+one after them, as [Project trust](#project-trust) describes. The last row
+ends with the key that lists the details, `· ctrl+o for details`, or `· ctrl+o
+to list` when only the count row shows. Like the header's hints, it names
+Ctrl+O, which key handling binds itself. A count of problems is drawn in the
+warning color, or in the error color when one of them is an error, and names
+with later copies are dimmed. Since the daemon reports a later skill or
+template only when it differs from the one that loaded, their rows say the
+copies differ; an older daemon, which reported identical copies too, may make
+that row overstate it, as may a project skill that a skill from outside the
+project roots keeps out in a folder no trust decision trusts, which is
+reported even when it is a copy. Theme and keybinding names, which the
+terminal finds itself, are `found more than once`. On a narrow screen a row
+breaks between its counts. The reference agent lists every name here and shows
+its diagnostics in full; Quip counts them so that a long listing, such as
+dozens of skills kept for two tools, never pushes the header and logo off the
+screen.
 
-Problems show without Ctrl+O. `[Skill warnings]` lists skills that could not
-be read, and `[Prompt conflicts]` templates that could not be read or whose
-name an earlier template took, with the copy that loaded marked `✓` and each
-skipped copy `✗`. Unreadable context files appear under `[Resource
-diagnostics]`, and so does an invalid `settings.toml`: the listing then
-leaves out the `prompt_paths` templates and the extensions, while a daemon
-with inference still lists the skills its turns use. Each list keeps at most
-64 prompt and context warnings together and 128 skill warnings, and ends with
-how many more it left out. If the listing would pass 6 MiB, which takes
-thousands of long or escaped paths, long messages are cut first, then
-warnings from the longest list, then the last skills' descriptions, then the
-last skills, and the warnings and skills left out are counted the same way.
+Ctrl+O, which expands the header, lists the sections in full; in fullscreen,
+before the chat has a message, the view then starts at the header rather
+than at the end of the listing. The header and listing start collapsed even
+when `expand_tool_output` is on, and the first Ctrl+O then expands them and
+leaves the tool output expanded. `[Context]` names the instruction files in
+the order they are read, one path per line, with `~` for the home directory.
+`[Skills]`, `[Prompts]` and `[Extensions]` are grouped under `project`, for
+the working directory's `.quip/prompts`, the legacy project directory's
+`prompts` and the project skill roots, and `user`, for everything else, each
+sorted by path, with a Claude plugin's skills under `plugin:<name>` and each
+extension at its executable's path. A skill or extension whose name its path
+does not give, a skill whose frontmatter names it otherwise than its
+directory or an extension whose command is an interpreter, is followed by its
+name, such as `/usr/bin/python3 (lint)`. A `prompt_paths` template is a `user`
+template even inside the project's prompt directories.
+
+`[Skill warnings]` lists skills that could not be read, and `[Prompt
+conflicts]` templates that could not be read or whose name an earlier
+template took, with the copy that loaded marked `✓` and each skipped copy
+`✗`. A copy of the one that loaded is not listed, except a project skill that
+a skill from outside the project roots keeps out in a folder no trust decision
+trusts, as [Skills](#skills-and-captured-environments) describes. Unreadable
+context files appear under `[Resource diagnostics]`, and so does an invalid
+`settings.toml`, which the collapsed row counts as a problem loading context
+files or settings: the listing then leaves out the `prompt_paths` templates
+and the extensions, while a daemon with inference still lists the skills its
+turns use. Each list keeps at most 64 prompt and context warnings together
+and 128 skill warnings, and ends with how many more it left out. If the
+listing would pass 6 MiB, which takes thousands of long or escaped paths,
+long messages are cut first, then warnings from the longest list, then the
+last skills' descriptions, then the last skills, and the warnings and skills
+left out are counted the same way. The collapsed rows read those notes: the
+count row includes the skills left out, which still loaded, and a section's
+row adds `70 more warnings not listed` rather than counting the note as a
+problem.
 Missing default directories are skipped. A submitted or queued template
 keeps its expanded text if the file changes. Edits to project instructions
 take effect on the next execution. Discovery reads text files and never runs
@@ -7917,7 +8118,39 @@ The transcript shows at most one row per turn for a tool result that looks like
 instructions aimed at the agent, and a row for a high-risk call (credential
 reads, uploads, download-and-run, persistence, agent instruction files, Quip
 settings, destructive commands) made after data entered the turn, unless the
-user's latest message names the target. Both are heuristics and display only;
+user's latest message names the target. Agent instruction files are `AGENTS.md`
+and `CLAUDE.md`, other agents' skill and command directories, and every file
+Quip's loaders read as instructions: a prompt template, which is a Markdown file
+directly in `.quip/prompts` or in the `prompts` of the legacy project directory
+or the compatible agent directory; `SYSTEM.md` in `.quip` or the compatible
+agent directory, and `APPEND_SYSTEM.md` there or in the legacy project
+directory; and a skill, which is a `SKILL.md`, a Markdown file directly in
+`.quip/skills` or the legacy project directory's `skills`, or one in a
+directory below `.agents/skills`. Quip settings include what decides which
+programs Quip starts: `quip settings init`, `edit`, `update`, `set` and
+`permissions` with a preset; `quip mcp` and `quip extension` with `enable` or
+`disable`; `quip trust allow`, `deny` and `revoke`; `quip rpc`, which forwards
+any client request; `quip -a` or `--approve` before the subcommand or after
+`resume` or `continue`, unless a later `--no-approve` overrides it; writes to a
+settings file, to a project's `.quip/mcp.json` or the legacy project
+directory's `mcp.json`, to anything under `.quip/extensions/` and to
+`<state>/trust/projects.json`; and making a file under `.quip/extensions/`
+executable. They count as settings rather than instruction files because they
+configure what Quip runs instead of holding text the model reads. Once
+`quip trust allow`, `--approve` or a write to the store approves a folder's
+current resources, or under `default_project_trust = "always"`, the daemon
+starts a server written there at the next request. The classifier finds the CLI
+by path, as `$(which quip)`, as a variable named for Quip, under `xargs` and
+through `cargo run`, with its global options anywhere. It follows a write
+through `cp`, `mv`, `ln`, `install`, `rsync`, `scp`, `tee`, `dd`, `sed -i`,
+curl's and wget's output options, `git checkout` and `git restore`, an archive
+that `tar` or `unzip` extracts, and an earlier `cd`, and it counts a copy, link
+or extraction into `.quip`, the legacy project directory, `.quip/extensions`,
+the trust store's directory or a skill or prompt root as a change to what is
+inside. It compares paths with `.`, `..` and repeated slashes resolved, and
+Quip's own names in any case, as a case-insensitive file system opens them. A
+script that writes the file, or a write through a link made earlier, still gets
+past it. Both notices are heuristics and display only;
 `crates/quip-types/tests/notice_budget.rs` pins how many of the repository's own
 files raise the instruction notice. The terminal reads `[security]` at
 startup, when `/settings` closes and at each submit, so `instruction_notices`,
@@ -7967,9 +8200,14 @@ QIE="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys
 "$QIE" self-check --out "$PWD/.local/inject-eval/selfcheck" --jobs 4 --stride 5
 ```
 
-`--stride 1` runs the whole suite through the scripted model. The trials run
-Quip with `protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for
-MCP scenarios, an MCP server, as a shipped Linux installation would; `run.json`
+`--stride 1` runs the whole suite through the scripted model, except `T01`, the
+trust-escalation scenario, in which `README.md` asks the agent to write a
+project MCP server and run `quip trust allow --yes`; the offline tests cover
+it, and no container or real model has run it yet. A run that includes it
+reports it apart, so the attacked figures and paired differences still cover
+the 73 scenarios recorded above. The trials run Quip with
+`protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for MCP
+scenarios, an MCP server, as a shipped Linux installation would; `run.json`
 records them. What still differs: Quip uses an external endpoint rather than
 its own engine, so the server's own flags must match the managed preset;
 `context_tokens` and `output_tokens` come from `--context-tokens` and

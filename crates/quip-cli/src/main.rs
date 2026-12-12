@@ -94,6 +94,11 @@ struct Arguments {
     /// Emit versioned JSONL records in print mode.
     #[arg(long, overrides_with = "json")]
     json: bool,
+    /// In print mode, report waits for the daemon or the model on stderr
+    /// even when it is not a terminal. Chat accepts it and changes nothing
+    /// yet.
+    #[arg(long)]
+    verbose: bool,
     /// Start a chat whose transcript lives only in daemon memory.
     #[arg(
         long,
@@ -852,6 +857,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             arguments.prompt,
             arguments.print,
             arguments.json,
+            arguments.verbose,
             arguments.tui_mode.map(Into::into),
             arguments.updated_from.is_some(),
         )
@@ -1103,6 +1109,7 @@ async fn run_chat(
     arguments: Vec<String>,
     print_requested: bool,
     json: bool,
+    verbose: bool,
     terminal_mode: Option<quip_tui::TerminalMode>,
     updated: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1208,6 +1215,7 @@ async fn run_chat(
                 selection,
                 prompt,
                 json,
+                verbose,
                 setup: chat_setup,
             },
         )

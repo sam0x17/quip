@@ -177,7 +177,7 @@ impl Executor {
             _ = wait_for_engine_revoke(revoked) => {
                 return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Err);
             }
-            slot = admission.acquire() => slot
+            slot = waits::queued(progress, admission) => slot
                 .map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
         };
         if let Some(gate) = gate {
@@ -192,7 +192,7 @@ impl Executor {
                 _ = wait_for_engine_revoke(revoked) => {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Err);
                 }
-                result = gate.check_dispatch() => result,
+                result = waits::named(progress, TurnWait::Model, gate.check_dispatch()) => result,
             };
             if let Err(reason) = dispatch {
                 return self.block(lease, reason).await.map(Err);

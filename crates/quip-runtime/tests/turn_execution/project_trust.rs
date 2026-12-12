@@ -6,6 +6,10 @@ const NOTE_TOOL: &str = "mcp__notes__write_note";
 const PROJECT: &str = "saved by project MCP";
 const GLOBAL: &str = "saved by configured MCP";
 const CHANGED: &str = "MCP tool configuration changed or access was disabled.";
+/// The `source` of the wrapper around the notes tool's results.
+const NOTE_SOURCE: &str = "mcp:notes/write_note";
+/// The `source` of the wrapper around the reporter extension's results.
+const REPORT_SOURCE: &str = "extension:reporter/report";
 
 // The project's own server, which `.quip/mcp.json` starts as `/bin/sh
 // server.sh`. It records each start in `process-ids` and each call in
@@ -199,6 +203,38 @@ fn model_saw(request: &Value, text: &str) -> bool {
         })
 }
 
+/// Whether `content` is `text` as data from `source`: it opens with an
+/// `<untrusted-ID source="…">` header naming `source`, and `text` comes
+/// before the footer with the same ID.
+fn wrapped(content: &str, source: &str, text: &str) -> bool {
+    let Some(rest) = content.strip_prefix("<untrusted-") else {
+        return false;
+    };
+    let Some((header, body)) = rest.split_once('\n') else {
+        return false;
+    };
+    let id = &header[..header.find([' ', '>']).unwrap_or(header.len())];
+    header.contains(&format!(" source=\"{source}\""))
+        && body
+            .split_once(&format!("\n</untrusted-{id}>"))
+            .is_some_and(|(data, _)| data.contains(text))
+}
+
+/// Whether the model saw `text` in a tool result wrapped as data from
+/// `source`, on the local route.
+fn model_saw_wrapped(request: &Value, source: &str, text: &str) -> bool {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| {
+            message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| wrapped(content, source, text))
+        })
+}
+
 /// Serves one turn in which the model calls the notes tool and then
 /// finishes, and returns what the model saw after the call.
 async fn call_notes(listener: &TcpListener, client: &mut Client, session: &Session) -> Value {
@@ -265,7 +301,10 @@ async fn trusting_a_project_over_the_protocol_starts_its_server() {
     assert!(notes(&trusted).admitted);
 
     let after = call_notes(&listener, &mut client, &session).await;
-    assert!(model_saw(&after, PROJECT));
+    // The admitted server's result reaches the model as data, as a global
+    // server's does.
+    assert!(model_saw_wrapped(&after, NOTE_SOURCE, PROJECT), "{after}");
+    assert!(!wrapped(PROJECT, NOTE_SOURCE, PROJECT));
     assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call"]);
     assert_eq!(super::mcp::pids(&fixture).len(), 1);
 
@@ -786,7 +825,10 @@ async fn a_project_extension_waits_for_trust_and_stops_once_its_file_changes() {
     choose(&mut client, &view, ProjectTrustChoice::Trust).await;
     let after = call_report(&listener, &mut client, &session).await;
     let cwd = format!("cwd={}", fixture.cwd.display());
-    assert!(model_saw(&after, "label=project"));
+    assert!(
+        model_saw_wrapped(&after, REPORT_SOURCE, "label=project"),
+        "{after}"
+    );
     assert!(model_saw(&after, &cwd));
     let [pid] = lines(&ids).try_into().unwrap();
     let listed = extension_commands(&mut client, &session).await;
@@ -895,5 +937,100 @@ async fn an_admitted_project_extension_replaces_the_global_one() {
     assert_eq!(global_row.running_sessions, 0);
     assert_eq!(project_row.source, ResourceSource::Project);
     assert_eq!(project_row.running_sessions, 1);
+    daemon.stop().await;
+}
+
+/// The text of each tool result in a Messages API request.
+fn claude_tool_results(request: &Value) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .filter_map(|block| block["content"].as_array())
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// On a Claude model, an admitted project server's and project extension's
+/// results reach the model as data, wrapped as on the local route.
+#[tokio::test]
+async fn admitted_project_results_reach_a_claude_model_wrapped() {
+    use super::claude::fake_providers::{FakeAnthropic, anthropic};
+    const MODEL: &str = "claude-opus-5-5";
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    write_project(&fixture.cwd);
+    write_extension(&fixture.cwd, &project_extension());
+    let mut config = super::claude::local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let home = fixture._directory.path().join("claude home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            super::claude::environment(
+                &home,
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", "quip-sentinel-project-token-0001"),
+                ],
+            ),
+        )
+        .await;
+    let view = trust_view(&mut client, session.id).await;
+    let trusted = choose(&mut client, &view, ProjectTrustChoice::Trust).await;
+    assert!(notes(&trusted).admitted);
+    assert!(resource(&trusted, "reporter").admitted);
+    let models = super::claude::state(&mut client, session.id).await;
+    super::claude::change(
+        &mut client,
+        &models,
+        ChatModelChange::Model(format!("claude/{MODEL}")),
+    )
+    .await
+    .unwrap();
+
+    claude.push(anthropic::tool_use(
+        MODEL,
+        "toolu_note",
+        NOTE_TOOL,
+        json!({}),
+    ));
+    claude.push(anthropic::tool_use(
+        MODEL,
+        "toolu_report",
+        super::extensions::REPORT,
+        json!({}),
+    ));
+    claude.push(anthropic::text(MODEL, "Done."));
+    let run = super::claude::turn(&mut client, &session, "save a note, then report").await;
+    completed(&mut client, &run).await;
+    let last = claude
+        .requests()
+        .into_iter()
+        .rfind(|request| request.path() == "/v1/messages")
+        .expect("a Messages API request")
+        .json();
+    let results = claude_tool_results(&last);
+    assert!(
+        results
+            .iter()
+            .any(|text| wrapped(text, NOTE_SOURCE, PROJECT)),
+        "{results:#?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|text| wrapped(text, REPORT_SOURCE, "label=project")),
+        "{results:#?}"
+    );
+    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call"]);
     daemon.stop().await;
 }
