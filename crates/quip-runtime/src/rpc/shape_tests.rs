@@ -30,6 +30,7 @@ fn models() -> Vec<ChatModel> {
         context: None,
         display_id: None,
         external: None,
+        local: None,
     }]
 }
 

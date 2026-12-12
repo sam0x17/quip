@@ -242,6 +242,38 @@ pub struct ChatModel {
     /// Set for a model that a Claude or Codex endpoint serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<ExternalModelInfo>,
+    /// Set for a model the daemon's managed engine serves: where its
+    /// context ceiling comes from and whether the engine has it loaded.
+    /// `None` from older daemons and for every other model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalModelInfo>,
+}
+
+/// What a row of the managed engine's model knows about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalModelInfo {
+    /// Where the model's context ceiling comes from.
+    pub receipt: LocalReceipt,
+    /// The engine has the model loaded, or is loading it, so a request on
+    /// it starts without a load. The engine loads one model at a time, and
+    /// a model loads at its first request.
+    pub resident: bool,
+}
+
+/// Where a managed model's context ceiling comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalReceipt {
+    /// A capacity measurement of the model on this host.
+    Measured,
+    /// No measurement applies: the configured ceiling, or the conservative
+    /// fallback of an automatic one, until a probe measures the model.
+    #[default]
+    Fallback,
+    /// A source from a later daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ChatModel {
@@ -1079,9 +1111,10 @@ mod tests {
         assert_eq!(older.display_id, None);
         assert_eq!(older.context, None);
         assert_eq!(older.external, None);
+        assert_eq!(older.local, None);
         assert_eq!(older.label(), "local-qwen4");
         let local = serde_json::to_value(&older).unwrap();
-        for key in ["display_id", "context", "external"] {
+        for key in ["display_id", "context", "external", "local"] {
             assert!(local.get(key).is_none(), "{key} in {local}");
         }
 
@@ -1115,6 +1148,7 @@ mod tests {
                 via: None,
                 untested: false,
             }),
+            local: None,
         };
         assert_eq!(claude.label(), "claude-opus-5-5");
         let wire = serde_json::to_value(&claude).unwrap();
@@ -1137,6 +1171,64 @@ mod tests {
         assert_eq!(decoded.context_tokens, 1_000_000);
         assert!(decoded.images);
         assert_eq!(serde_json::from_value::<ChatModel>(wire).unwrap(), claude);
+    }
+
+    #[test]
+    fn a_managed_model_says_where_its_ceiling_comes_from_and_whether_it_is_loaded() {
+        let model = ChatModel {
+            id: "qwen4-standard".into(),
+            provider: "oMLX".into(),
+            context_tokens: 262_144,
+            local: Some(LocalModelInfo {
+                receipt: LocalReceipt::Measured,
+                resident: true,
+            }),
+            ..ChatModel::default()
+        };
+        let wire = serde_json::to_value(&model).unwrap();
+        assert_eq!(
+            wire["local"],
+            serde_json::json!({"receipt": "measured", "resident": true})
+        );
+        assert_eq!(serde_json::from_value::<ChatModel>(wire).unwrap(), model);
+        let fallback = serde_json::to_value(LocalModelInfo::default()).unwrap();
+        assert_eq!(
+            fallback,
+            serde_json::json!({"receipt": "fallback", "resident": false})
+        );
+        // A later daemon's source and fields still read.
+        let later: LocalModelInfo = serde_json::from_value(serde_json::json!({
+            "receipt": "derived",
+            "resident": false,
+            "shared_with": "qwen4-abliterated",
+        }))
+        .unwrap();
+        assert_eq!(later.receipt, LocalReceipt::Unknown);
+        assert_eq!(
+            serde_json::from_value::<LocalModelInfo>(serde_json::json!({})).unwrap(),
+            LocalModelInfo::default()
+        );
+        // A client from before the field reads the row as it always did.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BeforeLocal {
+            id: String,
+            name: String,
+            provider: String,
+            thinking_levels: Vec<ReasoningLevel>,
+            context_tokens: u64,
+            output_tokens: u32,
+            images: bool,
+            #[serde(default)]
+            local: Option<serde_json::Value>,
+        }
+        let decoded: BeforeLocal =
+            serde_json::from_value(serde_json::to_value(&model).unwrap()).unwrap();
+        assert_eq!(decoded.id, "qwen4-standard");
+        assert_eq!(decoded.context_tokens, 262_144);
+        assert!(decoded.local.is_some());
+        let _ = (decoded.name, decoded.provider, decoded.thinking_levels);
+        let _ = (decoded.output_tokens, decoded.images);
     }
 
     #[test]
