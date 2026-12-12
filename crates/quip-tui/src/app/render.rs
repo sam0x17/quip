@@ -9,6 +9,7 @@ use crate::{
     agents,
     goal::{card_status, status_label},
     palette::{editor_border, logo, role},
+    row_source::RowSource,
     transcript::{Live, safe_text, wrap_preview},
 };
 use quip_types::{QueuedInputKind, RunState, SessionShellActivity, TurnPhase};
@@ -30,6 +31,16 @@ use unicode_width::UnicodeWidthStr;
 /// Upstream 1.8.0 `scrollToEndIndicator`, centered on the last transcript row while
 /// a scrolled fullscreen view is not following new output.
 const JUMP_TO_LATEST: &str = " ↓ Jump to latest message · Ctrl+End ";
+
+/// The streaming reply's rows: its prompt mark, each call's ID with the first of its rows,
+/// and where each row's text comes from.
+#[derive(Default)]
+struct Preview {
+    lines: Vec<Line<'static>>,
+    mark: Option<usize>,
+    calls: Vec<(String, usize)>,
+    sources: Vec<RowSource>,
+}
 
 struct Surface {
     document: Vec<Line<'static>>,
@@ -61,6 +72,8 @@ pub(super) struct TranscriptView {
     pub area: Rect,
     /// Every document row of the frame, which mouse selections read.
     pub document: Vec<Line<'static>>,
+    /// Where the text of each document row comes from, which mouse selections copy.
+    pub sources: Vec<RowSource>,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -577,6 +590,15 @@ impl App {
         let shift = overlay.len();
         lines.extend(overlay);
         lines.extend_from_slice(&rows[at..]);
+        // Rows without a source of their own, such as the header's and the live calls', are
+        // copied as they are drawn.
+        let mut sources = std::mem::take(&mut self.view.sources);
+        sources.clear();
+        sources.resize(offset, RowSource::default());
+        let transcript = self.transcript.row_sources();
+        sources.extend_from_slice(&transcript[..at.min(transcript.len())]);
+        sources.resize(offset + at + shift, RowSource::default());
+        sources.extend_from_slice(&transcript[at.min(transcript.len())..]);
         self.view.transcript = offset..lines.len();
         self.view.width = width;
         let mut drawn: HashMap<String, (usize, Duration)> = self
@@ -592,7 +614,14 @@ impl App {
             .map(|&row| row + offset + if row >= at { shift } else { 0 })
             .collect();
         if !self.older {
-            let (preview, mark, calls) = self.preview_rows(width, &live);
+            let Preview {
+                lines: preview,
+                mark,
+                calls,
+                sources: preview_sources,
+            } = self.preview_rows(width, &live);
+            sources.resize(lines.len(), RowSource::default());
+            sources.extend(preview_sources);
             prompts.extend(mark.map(|row| row + lines.len()));
             drawn.extend(
                 calls
@@ -666,6 +695,8 @@ impl App {
         }
         self.live_drawn = drawn;
         self.draw_focus(&mut lines, offset);
+        sources.resize(lines.len(), RowSource::default());
+        self.view.sources = sources;
         (lines, prompts)
     }
 
@@ -973,17 +1004,12 @@ impl App {
     /// each call drawn, with the first of its rows. The notices that arrived
     /// while it streamed follow its text and the tool calls it showed then,
     /// also once it stopped until it is saved.
-    fn preview_rows(
-        &self,
-        width: u16,
-        live: &Live<'_>,
-    ) -> (Vec<Line<'static>>, Option<usize>, Vec<(String, usize)>) {
+    fn preview_rows(&self, width: u16, live: &Live<'_>) -> Preview {
         let Some(preview) = &self.preview else {
-            return (
-                self.transcript.streaming_notice_rows(width, ..),
-                None,
-                Vec::new(),
-            );
+            return Preview {
+                lines: self.transcript.streaming_notice_rows(width, ..),
+                ..Preview::default()
+            };
         };
         let mut lines = Vec::new();
         let mut calls = Vec::new();
@@ -1014,7 +1040,11 @@ impl App {
                 lines.extend(rows);
             }
             lines.extend(self.transcript.streaming_notice_rows(width, ..));
-            return (lines, None, calls);
+            return Preview {
+                lines,
+                calls,
+                ..Preview::default()
+            };
         }
         if preview.truncated {
             lines.push(Line::styled(
@@ -1023,12 +1053,15 @@ impl App {
             ));
         }
         let first = lines.len();
-        lines.extend(self.transcript.assistant_preview_rows(
+        let (reply, reply_sources) = self.transcript.assistant_preview_rows(
             &preview.text,
             &preview.thinking,
             self.thinking,
             width,
-        ));
+        );
+        let mut sources = vec![RowSource::default(); first];
+        sources.extend(reply_sources);
+        lines.extend(reply);
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
         let mut spaced = !lines.is_empty() || !self.transcript.ends_with_row();
         for (call, tool) in preview.tools.iter().enumerate() {
@@ -1053,7 +1086,13 @@ impl App {
             self.transcript
                 .streaming_notice_rows(width, preview.tools.len()..),
         );
-        (lines, mark, calls)
+        sources.resize(lines.len(), RowSource::default());
+        Preview {
+            lines,
+            mark,
+            calls,
+            sources,
+        }
     }
 
     fn picker(&mut self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {

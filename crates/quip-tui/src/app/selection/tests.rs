@@ -297,7 +297,8 @@ fn a_fullscreen_drag_reverses_its_cells_and_stays_on_its_text_while_scrolling() 
         start[usize::from(column) + 6..].trim_end()
     );
     let selected = app.selection.text(&app.selection_rows()).unwrap();
-    assert!(selected.starts_with("10 line two\n"), "{selected:?}");
+    // The blank rows after the reply are spacers, which hold no text.
+    assert_eq!(selected, "10 line two");
     // The wheel moves the view, and the highlight moves with the text.
     assert_eq!(
         app.event(wheel(MouseEventKind::ScrollUp, 5, 5), &tx),
@@ -506,8 +507,8 @@ fn a_release_copies_the_selection_through_the_worker() {
     app.event(mouse(DOWN, column + 6, row), &tx);
     app.event(mouse(DRAG, column + 3, row + 2), &tx);
     app.event(mouse(UP, column + 3, row + 2), &tx);
-    // Leading spaces stay; each row's trailing ones go.
-    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "02 line one\n\n Repl"));
+    // The message's padding is not copied, its blank line between paragraphs is.
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("02 line one\n\nRepl"));
     // The highlight stays after the copy.
     redraw(&mut app, &mut terminal);
     assert_eq!(reversed(&terminal, row).trim_end(), "02 line one");
@@ -519,6 +520,14 @@ fn a_release_copies_the_selection_through_the_worker() {
     assert_eq!(app.flashes.len(), 1);
     redraw(&mut app, &mut terminal);
     assert!(screen(&terminal)[0].ends_with(" Copy failed "));
+}
+
+/// The text of the copy the worker was asked for, if any.
+fn copied_text(rx: &mut mpsc::Receiver<Action>) -> Option<String> {
+    match rx.try_recv() {
+        Ok(Action::CopyText(text)) => Some(text),
+        _ => None,
+    }
 }
 
 fn flash_rows(terminal: &Terminal<TestBackend>, rows: u16) -> Vec<String> {

@@ -19,6 +19,7 @@ mod markdown;
 mod network;
 mod palette;
 mod presentation;
+mod row_source;
 pub mod settings;
 mod terminal;
 mod theme;

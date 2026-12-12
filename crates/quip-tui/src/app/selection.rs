@@ -6,9 +6,14 @@
 //! selection, and a flash at the top right of the screen reports the copy. Points are document
 //! rows and display columns, so a selection stays on its text while the view scrolls or output
 //! arrives below it.
+//!
+//! A copy is built from logical lines, as Codex builds it: the rows of a line that soft wrap
+//! split are joined again with the spaces the wrap dropped, padding, borders, gutters and
+//! spacer rows are left out, and each line loses its trailing spaces. Rows whose renderer
+//! records no [`RowSource`] are copied as they are drawn.
 
 use super::App;
-use crate::{app::render::truncate, network::Action, transcript::safe_text};
+use crate::{app::render::truncate, network::Action, row_source::RowSource, transcript::safe_text};
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
@@ -114,18 +119,42 @@ pub(super) struct Flash {
 /// The document rows of the last frame, which selections read their text from.
 pub(super) struct Rows<'a> {
     lines: &'a [Line<'static>],
+    /// Where each row's text comes from. A row past its end has no recorded source.
+    sources: &'a [RowSource],
     width: usize,
 }
 
 impl<'a> Rows<'a> {
     pub fn new(lines: &'a [Line<'static>], width: usize) -> Self {
-        Self { lines, width }
+        Self::sourced(lines, &[], width)
+    }
+
+    pub fn sourced(lines: &'a [Line<'static>], sources: &'a [RowSource], width: usize) -> Self {
+        Self {
+            lines,
+            sources,
+            width,
+        }
+    }
+
+    fn source(&self, row: usize) -> RowSource {
+        self.sources.get(row).copied().unwrap_or_default()
     }
 
     /// A row's text as the frame laid it out, cut at the frame's width. Upstream pads text and
     /// Markdown lines to the full width with spaces, so a row with any text is padded the same
     /// way, while an empty row stays empty, as the upstream spacers do.
     pub fn text(&self, row: usize) -> String {
+        let mut text = self.content(row);
+        if !text.is_empty() {
+            let remaining = self.width.saturating_sub(columns(&text));
+            text.extend(std::iter::repeat_n(' ', remaining));
+        }
+        text
+    }
+
+    /// A row's text cut at the frame's width, without the padding.
+    fn content(&self, row: usize) -> String {
         let Some(line) = self.lines.get(row) else {
             return String::new();
         };
@@ -141,10 +170,43 @@ impl<'a> Rows<'a> {
                 text.push_str(grapheme);
             }
         }
-        if !text.is_empty() {
-            text.extend(std::iter::repeat_n(' ', remaining));
-        }
         text
+    }
+
+    /// The rows of the logical line through `row`: back over the rows a soft wrap continues
+    /// and forward while the row wraps on.
+    fn logical_line(&self, row: usize) -> (usize, usize) {
+        let mut first = row;
+        while first > 0
+            && !self.source(first).synthetic
+            && self.source(first - 1).wraps.is_some()
+            && !self.source(first - 1).synthetic
+        {
+            first -= 1;
+        }
+        let mut last = row;
+        while last + 1 < self.lines.len()
+            && self.source(last).wraps.is_some()
+            && !self.source(last).synthetic
+            && !self.source(last + 1).synthetic
+        {
+            last += 1;
+        }
+        (first, last)
+    }
+
+    /// The whole logical line through `row`, from its first row's start to its last row's end.
+    fn line_span(&self, row: usize) -> (DocPoint, DocPoint) {
+        let (first, last) = self.logical_line(row);
+        let end = columns(&self.text(last));
+        (
+            DocPoint::at(first, 0),
+            DocPoint {
+                row: last,
+                col: end,
+                boundary: true,
+            },
+        )
     }
 
     /// A row as the screen shows it, which the highlight reads. With the scrollbar, that is the upstream
@@ -173,7 +235,7 @@ impl Selection {
         let count = self.count_click(point.row, word, now);
         let range = match count {
             2 => word,
-            3 => Some(span(point.row, 0, columns(&text))),
+            3 => Some(rows.line_span(point.row)),
             _ => None,
         };
         self.unit = match (range, count) {
@@ -245,7 +307,7 @@ impl Selection {
         let text = rows.text(point.row);
         let range = match self.unit {
             Unit::Word => word_at(&text, point.col).map(|(start, end)| span(point.row, start, end)),
-            _ => Some(span(point.row, 0, columns(&text))),
+            _ => Some(rows.line_span(point.row)),
         };
         let Some(range) = range else {
             return;
@@ -271,20 +333,58 @@ impl Selection {
         }
     }
 
-    /// The upstream `getActiveSelectionText`: each row's selected cells without trailing whitespace,
-    /// joined with newlines. Wrapped rows stay separate lines. `None` when that is empty.
+    /// The selected text by logical lines: each row's selected source text, the rows of a
+    /// line joined with the spaces their soft wrap dropped, and lines joined with newlines
+    /// without their trailing whitespace. Rows without source text add nothing, so items are
+    /// one newline apart. `None` when that is empty.
     pub fn text(&self, rows: &Rows<'_>) -> Option<String> {
         let (start, end) = self.bounds()?;
         let mut text = String::new();
+        let mut line = String::new();
+        let mut started = false;
+        // The spaces a soft wrap dropped after the previous row, which this row continues.
+        let mut joins: Option<u16> = None;
         for row in start.row..=end.row {
-            if row > start.row {
-                text.push('\n');
+            let source = rows.source(row);
+            if source.synthetic {
+                joins = None;
+                continue;
             }
-            let line = rows.text(row);
-            let (from, to) = selected_columns(&line, row, (start, end), 0, usize::MAX);
-            let selected = super::search::slice_columns(&line, from, to.saturating_sub(from));
-            text.push_str(js_trim_end(selected));
+            let content = rows.content(row);
+            let (from, to) = selected_columns(&content, row, (start, end), 0, usize::MAX);
+            let from = from.max(usize::from(source.start));
+            let (hole_start, hole_end) = (usize::from(source.hole.0), usize::from(source.hole.1));
+            let mut piece = String::new();
+            let mut take = |from: usize, to: usize| {
+                if from < to {
+                    piece.push_str(super::search::slice_columns(&content, from, to - from));
+                }
+            };
+            if hole_start < hole_end {
+                take(from, to.min(hole_start));
+                take(from.max(hole_end), to);
+            } else {
+                take(from, to);
+            }
+            if started {
+                match joins {
+                    Some(gap) => line.extend(std::iter::repeat_n(' ', usize::from(gap))),
+                    None => {
+                        text.push_str(js_trim_end(&line));
+                        text.push('\n');
+                        line.clear();
+                    }
+                }
+            }
+            line.push_str(&piece);
+            started = true;
+            joins = source.wraps;
         }
+        text.push_str(js_trim_end(&line));
+        let text: String = text
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+            .collect();
         (!text.is_empty()).then_some(text)
     }
 
@@ -443,7 +543,11 @@ fn js_trim_end(text: &str) -> &str {
 impl App {
     /// The last frame's document, which selections read.
     pub(super) fn selection_rows(&self) -> Rows<'_> {
-        Rows::new(&self.view.document, usize::from(self.view.area.width))
+        Rows::sourced(
+            &self.view.document,
+            &self.view.sources,
+            usize::from(self.view.area.width),
+        )
     }
 
     /// The upstream `getScrollSelectionPoint`: the document cell under a screen cell, with the row held
@@ -488,14 +592,22 @@ impl App {
                     return Some(visible);
                 }
                 let point = self.document_point(mouse.column, mouse.row)?;
-                let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
+                let rows = Rows::sourced(
+                    &self.view.document,
+                    &self.view.sources,
+                    usize::from(self.view.area.width),
+                );
                 self.selection.press(point, &rows, now);
                 Some(true)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let point = self.document_point(mouse.column, mouse.row)?;
                 let area = self.view.area;
-                let rows = Rows::new(&self.view.document, usize::from(area.width));
+                let rows = Rows::sourced(
+                    &self.view.document,
+                    &self.view.sources,
+                    usize::from(self.view.area.width),
+                );
                 if !self.selection.drag(point, &rows) {
                     return Some(false);
                 }
@@ -512,7 +624,11 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let point = self.document_point(mouse.column, mouse.row)?;
-                let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
+                let rows = Rows::sourced(
+                    &self.view.document,
+                    &self.view.sources,
+                    usize::from(self.view.area.width),
+                );
                 let released = self.selection.release(point, &rows);
                 // The upstream order for a click, a left press and release on one cell with no drag
                 // between them: the OSC 8 link under it opens (PX13), then the item it hit
@@ -599,7 +715,11 @@ impl App {
                 next.next += AUTO_SCROLL_INTERVAL;
             }
             if let Some(point) = self.document_point(auto.pointer.0, auto.pointer.1) {
-                let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
+                let rows = Rows::sourced(
+                    &self.view.document,
+                    &self.view.sources,
+                    usize::from(self.view.area.width),
+                );
                 self.selection.extend(point, &rows);
             }
         }
@@ -679,5 +799,7 @@ impl App {
     }
 }
 
+#[cfg(test)]
+mod copy_tests;
 #[cfg(test)]
 mod tests;

@@ -7,6 +7,7 @@ use super::{
     EntryKind, Rows, TranscriptTheme, agent,
     group::{CallView, ToolKind},
 };
+use crate::row_source::RowSource;
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -502,7 +503,7 @@ impl Row {
         if pad {
             spans.insert(0, Span::raw(" "));
         }
-        rows.push(Line::from(spans));
+        rows.push_with(Line::from(spans), RowSource::from(u16::from(pad)));
     }
 
     fn width(&self, theme: TranscriptTheme) -> usize {
@@ -634,7 +635,7 @@ fn failure_line(rows: &mut Rows, width: u16, command: Option<&str>, facts: &str)
     spans.push(Span::styled(ELBOW, style));
     spans.push(Span::styled(text, style));
     let spans = clip(spans, usize::from(width.max(1)));
-    rows.push(Line::from(spans));
+    rows.push_with(Line::from(spans), RowSource::from(u16::from(pad)));
 }
 
 /// `text` in at most `columns` columns, ending with `…` when it was cut.

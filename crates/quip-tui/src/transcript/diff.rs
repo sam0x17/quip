@@ -26,6 +26,9 @@ pub(crate) struct DiffLine {
     pub(crate) role: DiffRole,
     pub(crate) text: String,
     pub(crate) inverse: Vec<Range<usize>>,
+    /// The columns after the sign that hold the line number and the space after it, which a
+    /// copy leaves out.
+    pub(crate) gutter: usize,
 }
 
 /// What an edit recorded about its file, which its patch does not carry.
@@ -294,6 +297,7 @@ fn plain((mark, number, text): &(Mark, usize, String), width: usize) -> DiffLine
         role: role(*mark),
         text,
         inverse: Vec::new(),
+        gutter: width + 1,
     }
 }
 
@@ -318,6 +322,7 @@ fn paired(
             role: role(*mark),
             text,
             inverse: Vec::new(),
+            gutter: width + 1,
         }
     });
     let mut first = [true, true];

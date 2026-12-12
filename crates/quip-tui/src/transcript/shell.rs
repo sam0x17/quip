@@ -1,7 +1,7 @@
 //! The user-entered bash command card, shared by the live view and journal.
 
 use super::{MAX_NODE_BYTES, MAX_SCAN_BYTES, Rows, sanitize};
-use crate::palette::role;
+use crate::{palette::role, row_source::RowSource};
 use quip_types::{UserShellRecord, UserShellResult, UserShellStatus};
 use ratatui::{
     style::{Modifier, Style},
@@ -115,7 +115,7 @@ impl Card {
         let base = Style::default();
         let border = Line::styled("─".repeat(usize::from(width.max(1))), color);
         rows.blank(base);
-        rows.push(border.clone());
+        rows.push_with(border.clone(), RowSource::SYNTHETIC);
         rows.padded(
             &format!("$ {}", self.command),
             width,
@@ -140,9 +140,7 @@ impl Card {
                     preview.padded(line, width, muted, base, true);
                 }
                 let skip = preview.rows.len().saturating_sub(PREVIEW_LINES);
-                for line in preview.rows.into_iter().skip(skip) {
-                    rows.push(line);
-                }
+                rows.take_rows(preview, skip, 0);
             }
         }
         if self.status == UserShellStatus::Running {
@@ -190,7 +188,7 @@ impl Card {
                 }
             }
         }
-        rows.push(border);
+        rows.push_with(border, RowSource::SYNTHETIC);
     }
 }
 

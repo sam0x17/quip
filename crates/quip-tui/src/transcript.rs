@@ -11,7 +11,10 @@ mod skill;
 mod tool;
 mod word_diff;
 
-use crate::markdown::{MarkdownOptions, render_markdown};
+use crate::{
+    markdown::{MarkdownOptions, render_markdown_sourced},
+    row_source::RowSource,
+};
 use notices::Place;
 
 use group::CallView;
@@ -132,6 +135,14 @@ pub(crate) enum EditDiff {
     /// The daemon could not send the patch.
     Failed,
     Ready(Arc<DiffView>),
+}
+
+impl EditDiff {
+    /// A diff ready to show, from a unified patch, for tests outside the transcript.
+    #[cfg(test)]
+    pub(crate) fn ready(patch: &str) -> Self {
+        Self::Ready(Arc::new(diff::DiffView::new(patch, false, None, None)))
+    }
 }
 
 impl PartialEq for EditDiff {
@@ -535,6 +546,8 @@ pub(crate) struct Transcript {
     theme: TranscriptTheme,
     cached_width: Option<u16>,
     cached_rows: Vec<Line<'static>>,
+    /// Where the text of each cached row comes from.
+    cached_sources: Vec<RowSource>,
     cached_prompts: Vec<usize>,
     cached_regions: Vec<Region>,
     /// What each edit's box shows, by call ID.
@@ -599,6 +612,7 @@ impl Default for Transcript {
             theme: TranscriptTheme::default(),
             cached_width: None,
             cached_rows: Vec::new(),
+            cached_sources: Vec::new(),
             cached_prompts: Vec::new(),
             cached_regions: Vec::new(),
             diffs: HashMap::new(),
@@ -996,13 +1010,14 @@ impl Transcript {
         })
     }
 
+    /// The streaming reply's rows, with where each one's text comes from.
     pub(crate) fn assistant_preview_rows(
         &self,
         text: &str,
         thinking: &str,
         show_thinking: bool,
         width: u16,
-    ) -> Vec<Line<'static>> {
+    ) -> (Vec<Line<'static>>, Vec<RowSource>) {
         let mut rows = Rows::new(self.theme);
         let mut builder = Builder::new();
         builder.reasoning("", thinking, 2048, 0);
@@ -1014,7 +1029,8 @@ impl Transcript {
             overrides: &HashMap::new(),
         };
         entry.render_text(&mut rows, width, &display, false);
-        rows.finish(width)
+        let finished = rows.finish_with_marks(width);
+        (finished.rows, finished.sources)
     }
 
     /// A call the model is still streaming, or one the window does not
@@ -1289,7 +1305,7 @@ impl Transcript {
                 || notice.after.is_some()
                 || !matches!(notice.content, NoticeContent::TrustWarning(_))
             {
-                rows.push(Line::raw(""));
+                rows.spacer();
             }
             // These are drawn as a `Text` component, which wraps at word boundaries, so a
             // URL or config key stays on one row when it fits.
@@ -1333,11 +1349,11 @@ impl Transcript {
                 NoticeContent::Session(info) => info.render(rows, width),
                 // A `Text` component with one row of padding above and below.
                 NoticeContent::DebugLog(path) => {
-                    rows.push(Line::raw(""));
+                    rows.spacer();
                     let (accent, muted) = (rows.theme.accent, rows.theme.muted);
                     rows.padded("✓ Debug log written", width, accent, Style::default(), true);
                     rows.padded(path, width, muted, Style::default(), true);
-                    rows.push(Line::raw(""));
+                    rows.spacer();
                 }
             }
         }
@@ -1363,6 +1379,7 @@ impl Transcript {
             self.cache.last = pieces;
             let finished = rows.finish_with_marks(width);
             self.cached_rows = finished.rows;
+            self.cached_sources = finished.sources;
             self.cached_prompts = finished.marks;
             self.cached_regions = finished.regions;
             self.cached_live = finished.live;
@@ -1448,6 +1465,11 @@ impl Transcript {
     /// frames.
     pub(crate) fn renders(&self) -> u64 {
         self.renders
+    }
+
+    /// Where the text of each row of the last `rows` call comes from.
+    pub(crate) fn row_sources(&self) -> &[RowSource] {
+        &self.cached_sources
     }
 
     /// The rows of the last `rows` call.
@@ -1793,6 +1815,8 @@ fn bounded_call_id(id: &str) -> Option<String> {
 #[derive(Default)]
 struct Rows {
     rows: VecDeque<Line<'static>>,
+    /// Where each row's text comes from, beside `rows`.
+    sources: VecDeque<RowSource>,
     omitted: bool,
     theme: TranscriptTheme,
     /// Rows pushed so far, including any dropped from the front.
@@ -1808,6 +1832,7 @@ struct Rows {
 /// Rows rendered once, with where prompts start and where items lie.
 struct Finished {
     rows: Vec<Line<'static>>,
+    sources: Vec<RowSource>,
     marks: Vec<usize>,
     regions: Vec<Region>,
     live: Option<usize>,
@@ -1821,13 +1846,45 @@ impl Rows {
         }
     }
 
+    /// A row drawn as it is, without provenance: a copy takes all of it.
+    #[cfg(test)]
     fn push(&mut self, line: Line<'static>) {
+        self.push_with(line, RowSource::default());
+    }
+
+    fn push_with(&mut self, line: Line<'static>, source: RowSource) {
         self.rows.push_back(line);
+        self.sources.push_back(source);
         self.pushed += 1;
         if self.rows.len() > MAX_ROWS {
             self.rows.pop_front();
+            self.sources.pop_front();
             self.omitted = true;
         }
+    }
+
+    /// An empty row between items, which holds no text.
+    fn spacer(&mut self) {
+        self.push_with(Line::raw(""), RowSource::SYNTHETIC);
+    }
+
+    /// The rows of `other` after its first `skip`, with their sources, each drawn after
+    /// `indent` columns of decoration that `line` already holds.
+    fn take_rows(&mut self, other: Self, skip: usize, indent: u16) {
+        for (line, source) in other.rows.into_iter().zip(other.sources).skip(skip) {
+            let source = if source.synthetic {
+                source
+            } else {
+                source.shifted(indent)
+            };
+            self.push_with(line, source);
+        }
+    }
+
+    /// The source of a row pushed when `pushed` was `row`, if it is still kept.
+    fn source_mut(&mut self, row: usize) -> Option<&mut RowSource> {
+        let dropped = self.pushed - self.sources.len();
+        self.sources.get_mut(row.checked_sub(dropped)?)
     }
 
     fn wrapped(&mut self, text: &str, width: u16, style: Style) {
@@ -1836,8 +1893,9 @@ impl Rows {
         }
     }
 
+    /// A padding row of a box, card or message, which holds no text.
     fn blank(&mut self, style: Style) {
-        self.push(Line::styled(" ", style));
+        self.push_with(Line::styled(" ", style), RowSource::SYNTHETIC);
     }
 
     fn padded(&mut self, text: &str, width: u16, style: Style, base: Style, word_wrap: bool) {
@@ -1852,7 +1910,7 @@ impl Rows {
             "─".repeat(usize::from(width)),
             crate::palette::role("border"),
         );
-        self.push(border.clone());
+        self.push_with(border.clone(), RowSource::SYNTHETIC);
         self.padded(
             "Keyboard Shortcuts",
             width,
@@ -1860,8 +1918,8 @@ impl Rows {
             Style::default(),
             false,
         );
-        self.push(Line::raw(""));
-        self.push(Line::raw(""));
+        self.spacer();
+        self.spacer();
         let mut bindings = include_str!("transcript/hotkeys.md").to_owned();
         // Upstream has no fullscreen mode. Quip adds its keys only where they work.
         if fullscreen {
@@ -1882,8 +1940,8 @@ impl Rows {
             }
         }
         self.markdown(&bindings, width, Style::default(), false);
-        self.push(Line::raw(""));
-        self.push(border);
+        self.spacer();
+        self.push_with(border, RowSource::SYNTHETIC);
     }
 
     fn markdown(&mut self, text: &str, width: u16, style: Style, user: bool) {
@@ -1898,15 +1956,17 @@ impl Rows {
     fn markdown_with(&mut self, text: &str, width: u16, style: Style, options: MarkdownOptions) {
         let pad = width >= 4;
         let content_width = if pad { width - 2 } else { width };
-        for mut line in render_markdown(text, content_width, style, options) {
+        let (lines, sources) = render_markdown_sourced(text, content_width, style, options);
+        for (mut line, source) in lines.into_iter().zip(sources) {
             line.style = style.patch(line.style);
             if line.spans.is_empty() {
-                self.blank(line.style);
+                // A blank line of the source, or a blank row the renderer added.
+                self.push_with(Line::styled(" ", line.style), source);
             } else {
                 if pad {
                     line.spans.insert(0, Span::raw(" "));
                 }
-                self.push(line);
+                self.push_with(line, source.shifted(u16::from(pad)));
             }
         }
     }
@@ -1985,10 +2045,16 @@ impl Rows {
                     line.push(Span::styled(text.to_owned(), span_style));
                 }
             }
+            // The spaces a word wrap dropped between this row and the next.
+            let source = RowSource {
+                wraps: (next < graphemes.len()).then(|| (next - end) as u16),
+                ..RowSource::from(pad as u16)
+            };
             if line.is_empty() {
-                self.blank(style);
+                // An empty line of the text.
+                self.push_with(Line::styled(" ", style), source);
             } else {
-                self.push(Line::from(line).style(style));
+                self.push_with(Line::from(line).style(style), source);
             }
             if next == graphemes.len() {
                 break;
@@ -2043,10 +2109,12 @@ impl Rows {
             // The terminal will clip the notice to its available columns.
             if self.rows.len() == MAX_ROWS {
                 self.rows.pop_front();
+                self.sources.pop_front();
                 dropped += 1;
             }
             let notice = clip_columns(ROW_NOTICE, usize::from(width));
             self.rows.push_front(Line::styled(notice, self.theme.dim));
+            self.sources.push_front(RowSource::SYNTHETIC);
             shift = 1;
         }
         let marks = self
@@ -2068,6 +2136,7 @@ impl Rows {
         let live = self.live.map(|row| row.saturating_sub(dropped) + shift);
         Finished {
             rows: self.rows.into_iter().collect(),
+            sources: self.sources.into_iter().collect(),
             marks,
             regions,
             live,
@@ -2687,7 +2756,7 @@ fn size_images(entry: &mut Entry, sizes: &HashMap<String, Option<ImageDimensions
 /// A label between entries for a turn that agent mail started or a one-turn
 /// answer run.
 fn turn_label(rows: &mut Rows, text: &str, width: u16) {
-    rows.push(Line::raw(""));
+    rows.spacer();
     let accent = rows.theme.accent;
     rows.padded(&fragment(text), width, accent, Style::default(), true);
 }

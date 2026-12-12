@@ -276,7 +276,13 @@ fn render_diff(rows: &mut Rows, width: u16, view: &DiffView, base: Style) {
         if at < line.text.len() {
             spans.push(Span::styled(&line.text[at..], style));
         }
+        let first = rows.pushed;
         rows.styled(&spans, width, base, true);
+        // The line number after the sign is not part of the line.
+        if let Some(source) = rows.source_mut(first) {
+            let gutter = (source.start + 1, source.start + 1 + line.gutter as u16);
+            source.hole = gutter;
+        }
     }
     if let Some(end) = &view.truncated {
         rows.padded(end, width, crate::palette::role("dim"), base, true);
@@ -304,9 +310,7 @@ fn render_tool_body(
             expand_hint(rows, width, &format!("... ({hidden} earlier lines,"), base);
         }
         let count = wrapped.rows.len().saturating_sub(limit);
-        for line in wrapped.rows.into_iter().skip(count) {
-            rows.push(line);
-        }
+        rows.take_rows(wrapped, count, 0);
         return;
     }
     let lines: Vec<_> = text.lines().collect();

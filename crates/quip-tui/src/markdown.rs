@@ -1,6 +1,6 @@
 //! Styled, bounded Markdown previews for the interactive transcript.
 
-use crate::{palette::role, transcript::safe_text};
+use crate::{palette::role, row_source::RowSource, transcript::safe_text};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 use ratatui::{
     style::{Modifier, Style},
@@ -35,15 +35,28 @@ impl MarkdownOptions {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render_markdown(
     text: &str,
     width: u16,
     style: Style,
     options: MarkdownOptions,
 ) -> Vec<Line<'static>> {
+    render_markdown_sourced(text, width, style, options).0
+}
+
+/// [`render_markdown`] with each row's [`RowSource`]: soft wraps join, and code fences, rules
+/// and table borders hold no source text, while a code block's indent, a quote's border and a
+/// list item's continuation indent are decoration.
+pub(crate) fn render_markdown_sourced(
+    text: &str,
+    width: u16,
+    style: Style,
+    options: MarkdownOptions,
+) -> (Vec<Line<'static>>, Vec<RowSource>) {
     let source = safe_text(text);
     if source.trim().is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let width = usize::from(width.max(1));
     let renderer = Renderer {
@@ -63,7 +76,7 @@ pub(crate) fn render_markdown(
     if lines.is_empty() {
         lines.push(Line::default());
     }
-    lines
+    (lines.lines, lines.sources)
 }
 
 struct Node<'a> {
@@ -114,11 +127,57 @@ struct Renderer<'a> {
 }
 
 type Cells = Vec<Span<'static>>;
-type Rows = Vec<Line<'static>>;
+
+/// Rendered rows and where each one's text comes from.
+#[derive(Default)]
+struct Rows {
+    lines: Vec<Line<'static>>,
+    sources: Vec<RowSource>,
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// A row of source text from its first column.
+    fn push(&mut self, line: Line<'static>) {
+        self.push_with(line, RowSource::default());
+    }
+
+    fn push_with(&mut self, line: Line<'static>, source: RowSource) {
+        self.lines.push(line);
+        self.sources.push(source);
+    }
+
+    fn truncate(&mut self, rows: usize) {
+        self.lines.truncate(rows);
+        self.sources.truncate(rows);
+    }
+
+    fn append(&mut self, other: &mut Self) {
+        self.lines.append(&mut other.lines);
+        self.sources.append(&mut other.sources);
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&mut Line<'static>, &mut RowSource)> {
+        self.lines.iter_mut().zip(&mut self.sources)
+    }
+
+    /// Every row as one without source text.
+    fn synthetic(mut self) -> Self {
+        self.sources.fill(RowSource::SYNTHETIC);
+        self
+    }
+}
 
 impl Renderer<'_> {
     fn blocks(&self, nodes: &[Node<'_>], width: usize, style: Style, outer: bool) -> Rows {
-        let mut lines = Vec::new();
+        let mut lines = Rows::default();
         let mut previous = None;
         let mut trailing_comment = false;
         let mut leading_comment = false;
@@ -214,10 +273,11 @@ impl Renderer<'_> {
                 }
                 let mut lines =
                     self.without_text(|| self.blocks(&node.children, width - 2, quote, false));
-                for line in &mut lines {
+                for (line, source) in lines.iter_mut() {
                     let border = if line.spans.is_empty() { "│" } else { "│ " };
                     line.spans
                         .insert(0, Span::styled(border, style.patch(role("mdQuoteBorder"))));
+                    *source = source.shifted(border.width() as u16);
                 }
                 lines
             }
@@ -226,7 +286,7 @@ impl Renderer<'_> {
             Event::Start(Tag::HtmlBlock) => {
                 let html = strip_comments(&self.source[node.range.clone()]);
                 if html.trim().is_empty() {
-                    Vec::new()
+                    Rows::default()
                 } else {
                     wrap(
                         vec![Span::styled(html.trim().to_owned(), self.text_style(style))],
@@ -234,10 +294,17 @@ impl Renderer<'_> {
                     )
                 }
             }
-            Event::Rule => vec![Line::styled(
-                "─".repeat(width.min(80)),
-                style.patch(role("mdCodeBlockBorder")),
-            )],
+            Event::Rule => {
+                let mut rows = Rows::default();
+                rows.push_with(
+                    Line::styled(
+                        "─".repeat(width.min(80)),
+                        style.patch(role("mdCodeBlockBorder")),
+                    ),
+                    RowSource::SYNTHETIC,
+                );
+                rows
+            }
             _ => wrap(self.inline(std::slice::from_ref(node), style), width),
         }
     }
@@ -347,7 +414,8 @@ impl Renderer<'_> {
             CodeBlockKind::Indented => String::new(),
         };
         let border = style.patch(role("mdCodeBlockBorder"));
-        let mut lines = wrap(vec![Span::styled(format!("```{language}"), border)], width);
+        let mut lines =
+            wrap(vec![Span::styled(format!("```{language}"), border)], width).synthetic();
         let content = content.strip_suffix('\n').unwrap_or(&content);
         for line in content.split('\n') {
             if lines.len() == MAX_ROWS {
@@ -360,11 +428,15 @@ impl Renderer<'_> {
                 )],
                 width,
             );
+            // The first row's two-column indent is the block's, not the code's.
+            if let Some(first) = next.sources.first_mut() {
+                first.start = 2.min(width as u16);
+            }
             next.truncate(MAX_ROWS - lines.len());
             lines.append(&mut next);
         }
         if lines.len() < MAX_ROWS {
-            let mut closing = wrap(vec![Span::styled("```", border)], width);
+            let mut closing = wrap(vec![Span::styled("```", border)], width).synthetic();
             closing.truncate(MAX_ROWS - lines.len());
             lines.append(&mut closing);
         }
@@ -373,7 +445,7 @@ impl Renderer<'_> {
 
     fn list(&self, node: &Node<'_>, width: usize, style: Style, depth: usize) -> Rows {
         let Event::Start(Tag::List(start)) = node.event else {
-            return Vec::new();
+            return Rows::default();
         };
         let loose = node
             .children
@@ -384,7 +456,7 @@ impl Renderer<'_> {
                     .windows(2)
                     .any(|parts| self.blank_between(parts[0].range.end, parts[1].range.start))
             });
-        let mut lines = Vec::new();
+        let mut lines = Rows::default();
         for (index, item) in node.children.iter().enumerate() {
             if lines.len() == MAX_ROWS {
                 break;
@@ -425,13 +497,20 @@ impl Renderer<'_> {
                     let mut body =
                         self.blocks(&item.children[from..next_list], item_width, style, false);
                     from = next_list;
-                    for line in &mut body {
+                    for (line, source) in body.iter_mut() {
+                        // The item's marker is part of its text; the indent of its later rows
+                        // is not.
                         let lead = if pending {
+                            *source = RowSource {
+                                start: 0,
+                                ..*source
+                            };
                             Span::styled(
                                 prefix[..prefix_width].to_owned(),
                                 style.patch(role("mdListBullet")),
                             )
                         } else {
+                            *source = source.shifted(prefix_width as u16);
                             Span::styled(" ".repeat(prefix_width), style)
                         };
                         line.spans.insert(0, lead);
@@ -573,16 +652,20 @@ impl Renderer<'_> {
             .collect();
         let widths = table_widths(natural, minimum, width - (3 * columns + 1));
         let table_width = widths.iter().sum::<usize>() + 3 * columns + 1;
-        let mut rows = vec![table_border(&widths, ['┌', '┬', '┐'], style)];
+        let mut rows = Rows::default();
+        rows.push_with(
+            table_border(&widths, ['┌', '┬', '┐'], style),
+            RowSource::SYNTHETIC,
+        );
         let separator = table_border(&widths, ['├', '┼', '┤'], style);
         for (row_index, row) in cells.into_iter().enumerate() {
             if row_index != 0 {
-                rows.push(separator.clone());
+                rows.push_with(separator.clone(), RowSource::SYNTHETIC);
             }
             let mut wrapped: Vec<_> = row
                 .into_iter()
                 .zip(&widths)
-                .map(|(cell, &width)| wrap(cell, width).into_iter())
+                .map(|(cell, &width)| wrap(cell, width).lines.into_iter())
                 .collect();
             let height = wrapped
                 .iter()
@@ -619,9 +702,12 @@ impl Renderer<'_> {
             }
         }
         if rows.len() == 2 {
-            rows.push(separator);
+            rows.push_with(separator, RowSource::SYNTHETIC);
         }
-        rows.push(table_border(&widths, ['└', '┴', '┘'], style));
+        rows.push_with(
+            table_border(&widths, ['└', '┴', '┘'], style),
+            RowSource::SYNTHETIC,
+        );
         rows
     }
 
@@ -713,7 +799,7 @@ impl Segment {
 }
 
 fn wrap(cells: Cells, width: usize) -> Rows {
-    let mut rows = Vec::new();
+    let mut rows = Rows::default();
     let mut tokens = Vec::new();
     let mut token = Segment::default();
     let mut spaces = false;
@@ -766,7 +852,14 @@ fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
                 continue;
             }
             if line.width + pending_space.width + token.width > width && line.width > 0 {
-                rows.push(Line::from(std::mem::take(&mut line).cells));
+                // A soft wrap: the spaces before the token are dropped between the rows.
+                rows.push_with(
+                    Line::from(std::mem::take(&mut line).cells),
+                    RowSource {
+                        wraps: Some(pending_space.width as u16),
+                        ..RowSource::default()
+                    },
+                );
             } else if pending_space.width + token.width <= width {
                 line.append(std::mem::take(&mut pending_space));
             }
@@ -782,7 +875,13 @@ fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
                             grapheme
                         };
                         if line.width + symbol.width() > width {
-                            rows.push(Line::from(std::mem::take(&mut line).cells));
+                            rows.push_with(
+                                Line::from(std::mem::take(&mut line).cells),
+                                RowSource {
+                                    wraps: Some(0),
+                                    ..RowSource::default()
+                                },
+                            );
                         }
                         if rows.len() == MAX_ROWS {
                             return;
