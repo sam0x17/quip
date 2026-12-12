@@ -214,9 +214,10 @@ pub(crate) fn hold_message(progress: Option<&ProbeProgress>) -> String {
     format!("{PROBE_HOLD_PREFIX}{doing}; retry the same command ID")
 }
 
-/// How a probe transition ended.
+/// How a probe transition ended. The run is boxed because it carries two
+/// capacity summaries.
 pub(crate) struct ProbeEnd {
-    pub run: CapacityRun,
+    pub run: Box<CapacityRun>,
 }
 
 /// A probe transition, which owns the engine controller until it ends.
@@ -439,7 +440,7 @@ impl EngineController {
 
     /// Keep the run a probe transition ended with.
     pub(crate) fn ended_probe(&mut self, end: &ProbeEnd) {
-        self.last_probe = Some(end.run.clone());
+        self.last_probe = Some(end.run.as_ref().clone());
     }
 
     /// Start production once more after a probe left it stopped for a
@@ -771,7 +772,7 @@ impl DaemonHost {
                     applies_at_next_start: false,
                     automatic: false,
                 };
-                return (self.controller, ProbeEnd { run });
+                return (self.controller, ProbeEnd { run: Box::new(run) });
             }
         };
         let applied = outcome.phase == ProbePhase::Applied;
@@ -832,7 +833,7 @@ impl DaemonHost {
             run.started_at = recorded.started_at_ms;
             run.updated_at = recorded.updated_at_ms;
         }
-        (self.controller, ProbeEnd { run })
+        (self.controller, ProbeEnd { run: Box::new(run) })
     }
 }
 
