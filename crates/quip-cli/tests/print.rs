@@ -2242,7 +2242,7 @@ fn print_across_an_update(flags: &[&str]) -> std::process::Output {
         .arg("test input");
     let server = std::thread::spawn(move || {
         let (stream, run, first) = fixture.prepare(
-            accept(&fixture.listener),
+            fixture.open(),
             Message::text(Role::User, "test input"),
             true,
         );
@@ -2367,8 +2367,9 @@ fn a_trust_read_refused_during_an_update_is_read_again_on_the_next_daemon() {
             );
             request
         };
-        let mut stream = accept(&fixture.listener);
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         let request = trust_read(&mut stream, fixture.session.id);
         refuse(
             &mut stream,
@@ -2391,6 +2392,7 @@ fn a_trust_read_refused_during_an_update_is_read_again_on_the_next_daemon() {
         };
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         let request = trust_read(&mut stream, fixture.session.id);
         reply(&mut stream, &request, untrusted_project(fixture.session.id));
         fixture.branch(&mut stream);
