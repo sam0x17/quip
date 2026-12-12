@@ -573,10 +573,11 @@ journal format or the library APIs.
 - A goal whose model request fails transiently, such as a dropped connection
   or a 503 while the engine reloads, no longer blocks at once: the attempt
   counts as one without progress, so the goal waits 1 second, then 5, and
-  blocks after the third such attempt in a row. Its reason and `/goal status`
-  then name the last model failure, and `quip goal SESSION_ID status` gives
-  it as each work item's `last_failure`. A refused credential or an invalid
-  request still blocks the goal at once.
+  blocks after the third such attempt in a row. An attempt that left a
+  command running in the background waits for its exit first, uncharged.
+  Its reason and `/goal status` then name the last model failure, and
+  `quip goal SESSION_ID status` gives it as each work item's `last_failure`.
+  A refused credential or an invalid request still blocks the goal at once.
 - Settings that lack a required field, such as a stdio MCP server without
   `cwd`, now name it: ``invalid settings: `cwd` is required but missing``.
 - A saved GPU choice none of whose GPUs can run the model, after a GPU was
