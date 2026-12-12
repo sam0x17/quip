@@ -128,7 +128,7 @@ const RESTORE_STEPS: &[&str] = &[
 /// Every fault point: its name, the actions its call site can perform and the
 /// qualifiers it passes.
 #[rustfmt::skip]
-const CATALOG: [(&str, u8, Qualifiers); 15] = {
+const CATALOG: [(&str, u8, Qualifiers); 16] = {
     use Qualifiers::{Any, None, OneOf};
     [
         ("journal.commit.before", PAUSE | EXIT | ERROR | DELAY, Any),
@@ -139,6 +139,7 @@ const CATALOG: [(&str, u8, Qualifiers); 15] = {
         ("environment.save.before_rename", PAUSE | ERROR | DELAY, None),
         ("settings.write.before_rename", PAUSE | EXIT | ERROR | DELAY, Any),
         ("settings.write.after_rename", PAUSE | EXIT | ERROR | DELAY, Any),
+        ("settings.vanished_grace_ms", PARAM, None),
         ("setup.activate", HANG | ERROR | DELAY, OneOf(ACTIVATE_STEPS)),
         ("setup.restore", HANG | ERROR | DELAY, OneOf(RESTORE_STEPS)),
         ("tool.dispatch.after_start", PAUSE | EXIT | DELAY, None),

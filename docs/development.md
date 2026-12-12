@@ -11052,9 +11052,12 @@ quip-types` without the feature and checks that the normal dependency trees of
 `quip-cli` and the workspace build `quip-types` without it.
 
 `quip_types::fault::KNOWN_POINTS` lists the points; each accepts only the
-actions its call site can perform. No production code calls them yet: the
-journal, settings, blob, environment, setup, executor and workspace sites land
-with the failure-matrix rows that use them.
+actions its call site can perform. Production code calls one so far,
+`settings.vanished_grace_ms`: a `param` there sets how long a `settings.toml`
+that disappeared keeps its last contents in force, one second otherwise, so a
+test can keep an editor's rename window open however slow the machine. The
+journal, settings write, blob, environment, setup, executor and workspace
+sites land with the failure-matrix rows that use them.
 
 A `quip` process reads its plan once, from `QUIP_FAULTS`, after the hidden
 `__exec-gate`, `__shell-guard` and clipboard helpers have returned, so those

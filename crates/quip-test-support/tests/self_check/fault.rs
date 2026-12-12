@@ -265,6 +265,6 @@ fn a_misspelled_plan_is_refused_by_the_process_that_reads_it() {
 #[test]
 fn the_re_exported_plan_types_carry_the_feature_this_package_tests_with() {
     const { assert!(fault::ENABLED) };
-    assert_eq!(fault::KNOWN_POINTS.len(), 15);
+    assert_eq!(fault::KNOWN_POINTS.len(), 16);
     assert_eq!(fault::MARKERS_VARIABLE, "QUIP_FAULT_MARKERS");
 }

@@ -254,8 +254,15 @@ async fn settings_saved_by_a_newer_quip_keep_the_permissions_last_read() {
 /// An editor that renames the file away before it writes the new one leaves
 /// the ceiling as it was. Once the file has been gone for over a second, the
 /// defaults apply: the answer a daemon started without the file gives.
+///
+/// Here the file stays away for as long as a tool call and the next request
+/// take, which on a loaded machine has been over the second, so while it is
+/// renamed away the readers' grace is a minute instead. The file then goes
+/// for good with the second of grace a daemon has.
 #[tokio::test]
 async fn a_file_renamed_away_and_rewritten_keeps_the_ceiling_and_one_gone_means_full() {
+    use quip_types::fault::{Action, FaultPlan};
+
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let store = saved(&fixture, endpoint, AgentPermissions::RESEARCH);
@@ -273,6 +280,10 @@ async fn a_file_renamed_away_and_rewritten_keeps_the_ceiling_and_one_gone_means_
     let (mut call, first) = request(&listener).await;
     assert!(!advertised(&first, "write"));
 
+    let grace = FaultPlan::new()
+        .at("settings.vanished_grace_ms", Action::Param(60_000))
+        .scoped(fixture.paths.config.clone())
+        .install();
     let backup = fixture.paths.config.join("settings.toml~");
     fs::rename(settings_file(&fixture), &backup).unwrap();
     reply(&mut call, &tool("while-gone", "ls", json!({}))).await;
@@ -288,6 +299,7 @@ async fn a_file_renamed_away_and_rewritten_keeps_the_ceiling_and_one_gone_means_
         "the ceiling never changed"
     );
 
+    drop(grace);
     fs::remove_file(&backup).unwrap();
     fs::remove_file(settings_file(&fixture)).unwrap();
     sleep(Duration::from_millis(1_100)).await;
