@@ -165,6 +165,11 @@ journal format or the library APIs.
   layout, an image is its fallback line until it is read, while that line is
   on the screen, and is then printed with its rows. `show_images = false`
   keeps the fallback lines.
+- On iTerm2, the regular layout prints tool-result images inline the same
+  way, sending the stored image with iTerm2's inline image command. In
+  fullscreen, iTerm2 images keep their fallback lines, since every frame
+  redraws the screen. A `[ui.terminal] images` change at `/reload` reads the
+  images again for the new protocol.
 - `/debug` and Shift+Ctrl+D write a debug log of the chat's rows and loaded
   messages, including the terminal client's state.
 - The `[ui.terminal]` settings table: `true_color`, `hyperlinks` and `images`

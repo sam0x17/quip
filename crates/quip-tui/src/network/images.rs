@@ -2,7 +2,7 @@
 //! stored image, and whole images for the terminal to draw.
 
 use super::{Update, Worker};
-use crate::TuiError;
+use crate::{TuiError, terminal_caps::ImageProtocol};
 use quip_runtime::RuntimeError;
 use quip_types::{
     BlobRef, ClientAction, MAX_BLOB_CHUNK_BYTES, MAX_UPLOAD_IMAGE_BYTES, ServerResult,
@@ -21,8 +21,8 @@ pub(super) struct Unread {
     /// The images of a batch whose headers are still to be read.
     sources: Vec<BlobRef>,
     lost: u8,
-    /// The image whose whole read lost its connection.
-    whole: Option<BlobRef>,
+    /// The image whose whole read lost its connection, and the protocol it is read for.
+    whole: Option<(BlobRef, ImageProtocol)>,
     /// Lost connections in a row while reading whole images.
     whole_lost: u8,
 }
@@ -68,7 +68,7 @@ impl Worker {
         }
     }
 
-    /// Read a stored image in chunks and make it ready for the terminal on a blocking thread,
+    /// Read a stored image in chunks and make it ready for `protocol` on a blocking thread,
     /// which reports it, so the worker goes on with other actions meanwhile. An image larger
     /// than an upload may be, a read the daemon refuses and bytes that do not match the stored
     /// length are reported as images that cannot be drawn. A lost connection reports nothing:
@@ -76,13 +76,13 @@ impl Worker {
     /// reached the daemon, and is reported as one that cannot be drawn after the third loss in
     /// a row. The client asks for one image at a time, so it waits for that report rather than
     /// asking again while the daemon is away.
-    pub(super) async fn fetch_image(&mut self, source: BlobRef) {
+    pub(super) async fn fetch_image(&mut self, source: BlobRef, protocol: ImageProtocol) {
         let sha256 = source.sha256.clone();
         let read = self.read_whole_blob(&source).await;
         if read.is_err() {
             self.unread_images.whole_lost += 1;
             if self.unread_images.whole_lost < LOST_CONNECTIONS {
-                self.unread_images.whole = Some(source);
+                self.unread_images.whole = Some((source, protocol));
                 return;
             }
         }
@@ -90,12 +90,13 @@ impl Worker {
         let bytes = match read {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(reason)) => {
-                self.emit(Update::ImageFetched(sha256, Err(reason))).await;
+                self.emit(Update::ImageFetched(sha256, protocol, Err(reason)))
+                    .await;
                 return;
             }
             Err(()) => {
                 let reason = "the connection to the daemon was lost while reading the image";
-                self.emit(Update::ImageFetched(sha256, Err(reason.into())))
+                self.emit(Update::ImageFetched(sha256, protocol, Err(reason.into())))
                     .await;
                 return;
             }
@@ -103,21 +104,24 @@ impl Worker {
         let updates = self.updates.clone();
         tokio::spawn(async move {
             let media_type = source.media_type.clone();
-            let prepared =
-                tokio::task::spawn_blocking(move || crate::images::prepare(&media_type, &bytes))
-                    .await
-                    .unwrap_or_else(|_| Err("the image could not be made ready".into()))
-                    .map(Arc::new);
-            let _ = updates.send(Update::ImageFetched(sha256, prepared)).await;
+            let prepared = tokio::task::spawn_blocking(move || {
+                crate::images::prepare(&media_type, &bytes, protocol)
+            })
+            .await
+            .unwrap_or_else(|_| Err("the image could not be made ready".into()))
+            .map(Arc::new);
+            let _ = updates
+                .send(Update::ImageFetched(sha256, protocol, prepared))
+                .await;
         });
     }
 
     /// Read the whole image a lost connection left, once a poll has reached the daemon again.
     pub(super) async fn retry_image_fetch(&mut self) {
         if self.client.is_some()
-            && let Some(source) = self.unread_images.whole.take()
+            && let Some((source, protocol)) = self.unread_images.whole.take()
         {
-            self.fetch_image(source).await;
+            self.fetch_image(source, protocol).await;
         }
     }
 

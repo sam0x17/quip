@@ -166,7 +166,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
         };
         if limit > 0 {
             // Images the terminal draws below the box leave their fallback lines out of it.
-            let drawn = rows.images.display.shown;
+            let drawn = rows.images.display.shown();
             let mut output = result
                 .sections
                 .iter()
@@ -234,10 +234,10 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
 /// is one whose size is not known yet, until it is, and, where the display lays out only the
 /// images the client holds, one it does not hold.
 pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>) {
-    if !rows.images.display.shown {
-        return;
-    }
     let Some(result) = result else {
+        return;
+    };
+    let Some(protocol) = rows.images.display.protocol else {
         return;
     };
     let display = rows.images.display;
@@ -276,7 +276,7 @@ pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>)
             );
             continue;
         };
-        let fit = fit_in(width, display.width_cells, size, display.cell);
+        let fit = fit_in(width, display.width_cells, size, display.cell, protocol);
         let mut line = Some(fallback);
         for row in 0..fit.rows {
             let image = ImageRow {

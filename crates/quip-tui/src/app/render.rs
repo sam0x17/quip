@@ -688,6 +688,7 @@ impl App {
         );
         let listing = lines.len();
         lines.extend_from_slice(self.loaded_resources(width));
+        self.follow_image_protocol();
         self.transcript.set_image_display(self.image_display());
         let offset = lines.len();
         self.view.listing = listing..offset;

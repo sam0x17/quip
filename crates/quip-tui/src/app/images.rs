@@ -1,5 +1,6 @@
-//! Tool-result images on the terminal: which images to read in full, and the kitty images that
-//! cover the rows the transcript reserved for them.
+//! Tool-result images on the terminal: which images to read in full, the kitty images that
+//! cover the rows the transcript reserved for them in fullscreen, and the images the regular
+//! layout prints.
 //!
 //! In fullscreen, kitty commands follow each frame inside one synchronized update. As the
 //! reference agent's fullscreen renderer does, a frame whose images moved, changed or were drawn
@@ -8,17 +9,24 @@
 //! freed the images, so they are sent again. The client reads the images within a screen of the
 //! view and keeps them while the view wants them, whatever the cache's bounds, so that it never
 //! drops an image only to read it again; the bounds apply to the others, which stay in the
-//! terminal too, and an image the cache drops is deleted there.
+//! terminal too, and an image the cache drops is deleted there. iTerm2 images are cells of the
+//! screen that a redraw erases, so the reference agent turns them off in fullscreen and its tool
+//! results show their fallback lines there, as Quip's do.
 //!
-//! In the regular layout an image is printed with its rows, as the reference agent prints it.
-//! Rows in scrollback cannot change without reprinting everything, so an image takes its rows
-//! only once the client holds it, and is printed in the frame that lays them out: an image read
-//! while its line is on the screen is printed there, and one whose line left the screen before
-//! the read finished is printed when the chat is printed again for the rows that changed above
-//! the screen. An image the client never read, such as one above the screen when a chat opens,
-//! stays its fallback line. An image once printed keeps its data, as the reference agent keeps
-//! every image it rendered, so that a reprint shows it again. The rows an exit leaves are laid
-//! out the same way, from fullscreen too, and print the images the client holds.
+//! In the regular layout an image is printed with its rows, as the reference agent prints it,
+//! with kitty's protocol or iTerm2's. Rows in scrollback cannot change without reprinting
+//! everything, so an image takes its rows only once the client holds it, and is printed in the
+//! frame that lays them out: an image read while its line is on the screen is printed there,
+//! and one whose line left the screen before the read finished is printed when the chat is
+//! printed again for the rows that changed above the screen. An image the client never read,
+//! such as one above the screen when a chat opens, stays its fallback line. An image once
+//! printed keeps its data, as the reference agent keeps every image it rendered, so that a
+//! reprint shows it again. The rows an exit leaves are laid out the same way, from fullscreen
+//! too, and print the images the client holds.
+//!
+//! The client makes each image ready for the terminal's protocol: a PNG for kitty, the stored
+//! bytes for iTerm2. When `[ui.terminal]` names another protocol, it forgets the images it made
+//! ready and reads them again.
 
 use super::App;
 use crate::{
@@ -66,6 +74,8 @@ pub(super) struct Images {
     printed: HashMap<(Arc<str>, usize), RowImage>,
     /// The client lays out the rows an exit leaves.
     leaving: bool,
+    /// The protocol the images above were made ready for, once the terminal had one.
+    protocol: Option<ImageProtocol>,
 }
 
 impl Default for Images {
@@ -82,6 +92,7 @@ impl Default for Images {
             commands: String::new(),
             printed: HashMap::new(),
             leaving: false,
+            protocol: None,
         }
     }
 }
@@ -111,17 +122,53 @@ struct Placement {
 }
 
 impl App {
-    /// How the transcript lays out tool-result images: inline while the terminal takes kitty
-    /// images and `[ui.terminal] show_images` is on, and outside fullscreen only those the
-    /// client holds.
+    /// The protocol the client reads tool-result images for: the terminal's, while
+    /// `[ui.terminal] show_images` is on.
+    fn image_protocol(&self) -> Option<ImageProtocol> {
+        self.capabilities
+            .images
+            .filter(|_| self.preferences.ui.terminal.show_images)
+    }
+
+    /// How the transcript lays out tool-result images: inline while the client reads them,
+    /// except iTerm2's in fullscreen, which only the rows an exit leaves show, and outside
+    /// fullscreen only those the client holds.
     pub(super) fn image_display(&self) -> ImageDisplay {
         let terminal = self.preferences.ui.terminal;
+        let read = self.image_protocol();
+        let drawn = |protocol: &ImageProtocol| {
+            *protocol == ImageProtocol::Kitty || !self.fullscreen || self.images.leaving
+        };
+        let protocol = read.filter(drawn);
         ImageDisplay {
-            shown: self.capabilities.images == Some(ImageProtocol::Kitty) && terminal.show_images,
+            protocol,
             held_only: !self.fullscreen || self.images.leaving,
             width_cells: terminal.image_width_cells,
             cell: self.images.cell,
         }
+    }
+
+    /// Forget the images made ready for another protocol than the terminal's, once
+    /// `[ui.terminal]` named another: the terminal's images go, and every image is laid out and
+    /// read again for the new protocol.
+    pub(super) fn follow_image_protocol(&mut self) {
+        let Some(protocol) = self.capabilities.images else {
+            return;
+        };
+        let previous = self.images.protocol.replace(protocol);
+        if previous.is_none_or(|previous| previous == protocol) {
+            return;
+        }
+        self.release_images();
+        let images = std::mem::take(&mut self.images);
+        self.images = Images {
+            cell: images.cell,
+            commands: images.commands,
+            protocol: Some(protocol),
+            ..Images::default()
+        };
+        self.transcript.forget_prepared_images();
+        self.sync_held_images();
     }
 
     /// Lay out the rows an exit leaves, which are printed once, as the regular layout lays out
@@ -157,7 +204,11 @@ impl App {
     /// Read the next image in or near the view that the client neither holds nor knows it
     /// cannot draw, nearest the view first, when the worker's queue has room.
     pub(super) fn fetch_images(&mut self, actions: &mpsc::Sender<Action>) {
-        if self.images.fetching.is_some() || !self.image_display().shown {
+        self.follow_image_protocol();
+        let Some(protocol) = self.image_protocol() else {
+            return;
+        };
+        if self.images.fetching.is_some() {
             return;
         }
         let shown = self.view.shown.clone();
@@ -183,12 +234,24 @@ impl App {
             && let Ok(permit) = actions.try_reserve()
         {
             self.images.fetching = Some(source.sha256.clone());
-            permit.send(Action::FetchImage(source));
+            permit.send(Action::FetchImage(source, protocol));
         }
     }
 
-    /// Keep an image the worker made ready, or remember that it cannot be drawn.
-    pub(super) fn image_fetched(&mut self, sha256: String, outcome: Result<Arc<Prepared>, String>) {
+    /// Keep an image the worker made ready for `protocol`, or remember that it cannot be drawn.
+    /// A read for a protocol the terminal no longer speaks was asked for before the client
+    /// forgot that protocol's images, so it is dropped, and the image is read again for the
+    /// terminal's.
+    pub(super) fn image_fetched(
+        &mut self,
+        sha256: String,
+        protocol: ImageProtocol,
+        outcome: Result<Arc<Prepared>, String>,
+    ) {
+        self.follow_image_protocol();
+        if self.images.protocol != Some(protocol) {
+            return;
+        }
         if self.images.fetching.as_deref() == Some(sha256.as_str()) {
             self.images.fetching = None;
         }
@@ -212,7 +275,7 @@ impl App {
     /// while the client holds it; until then its first row shows its fallback line.
     pub(super) fn find_images(&mut self, buffer: &mut Buffer, area: Rect, top: usize) {
         self.images.candidates.clear();
-        if !self.image_display().shown {
+        if self.image_display().protocol != Some(ImageProtocol::Kitty) {
             return;
         }
         let mut y = 0;
@@ -394,15 +457,20 @@ impl App {
         if self.dock_only() {
             return rows;
         }
+        // Rows keep an image's rows only while the display has a protocol.
+        let protocol = self.image_display().protocol;
         let mut printed = std::mem::take(&mut self.images.printed);
         let mut kept = HashMap::new();
         let mut seen: HashMap<&str, usize> = HashMap::new();
         for (index, source) in self.view.sources.iter().enumerate().take(document.len()) {
-            let Some(ImageRow {
-                source,
-                row: 0,
-                fit: Some(fit),
-            }) = &source.image
+            let (
+                Some(protocol),
+                Some(ImageRow {
+                    source,
+                    row: 0,
+                    fit: Some(fit),
+                }),
+            ) = (protocol, &source.image)
             else {
                 continue;
             };
@@ -431,6 +499,7 @@ impl App {
                         id: self.images.cache.new_id(),
                         fit: *fit,
                         image,
+                        protocol,
                     }
                 }
             };

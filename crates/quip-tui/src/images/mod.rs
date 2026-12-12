@@ -1,15 +1,18 @@
-//! Inline images in tool results, drawn with the kitty graphics protocol.
+//! Inline images in tool results, drawn with the kitty graphics protocol or iTerm2's.
 //!
 //! The terminal shows a tool result's images when it has an image protocol and
 //! `[ui.terminal] show_images` is on, whatever the expansion state, as the
-//! reference agent does. The client reads each image's blob from the daemon,
-//! makes it a PNG, since kitty takes PNG only, and keeps it in a bounded cache
+//! reference agent does. The client reads each image's blob from the daemon and
+//! makes it ready for the protocol: a PNG for kitty, which takes PNG only, and
+//! the stored bytes for iTerm2. It keeps the images in a bounded cache
 //! ([`cache`]). The transcript reserves the cells an image covers ([`fit_in`]),
-//! and the terminal draws the image over them ([`kitty`]).
+//! and the terminal draws the image over them ([`kitty`], [`iterm2`]).
 
 pub(crate) mod cache;
+pub(crate) mod iterm2;
 pub(crate) mod kitty;
 
+use crate::terminal_caps::ImageProtocol;
 use base64::Engine;
 use quip_types::image::{ImageDimensions, read_image_dimensions};
 use std::{io::Cursor, sync::Arc};
@@ -119,24 +122,34 @@ fn less_distorted(upper: f64, ideal: f64) -> f64 {
 
 /// The cells a tool result's image covers in a transcript `width` columns wide, at most
 /// `width_cells` of them (`[ui.terminal] image_width_cells`) and two fewer than the width, and
-/// at most as tall as it is wide in pixels, as the reference agent's image component sizes it.
+/// at most as tall as it is wide in pixels, as the reference agent's image component sizes it
+/// for `protocol`: only kitty's cell counts are chosen to distort the image less.
 pub(crate) fn fit_in(
     width: u16,
     width_cells: u16,
     dimensions: ImageDimensions,
     cell: CellSize,
+    protocol: ImageProtocol,
 ) -> Fit {
     let columns = width.saturating_sub(2).min(width_cells).max(1);
     let rows = (u32::from(columns) * u32::from(cell.width)).div_ceil(u32::from(cell.height.max(1)));
     let rows = u16::try_from(rows).unwrap_or(u16::MAX).max(1);
-    fit(dimensions, columns, Some(rows), cell, true)
+    fit(
+        dimensions,
+        columns,
+        Some(rows),
+        cell,
+        protocol == ImageProtocol::Kitty,
+    )
 }
 
-/// A tool-result image ready for the terminal: a PNG, in base64 as the protocol sends it.
+/// A tool-result image ready for the terminal, in base64 as the protocol sends it: a PNG for
+/// kitty, the stored image for iTerm2.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Prepared {
     pub(crate) base64: Arc<str>,
-    /// The PNG's dimensions, after any EXIF rotation.
+    /// The image's dimensions: for kitty the PNG's, after any EXIF rotation, and for iTerm2
+    /// those its header names.
     pub(crate) dimensions: ImageDimensions,
 }
 
@@ -147,11 +160,17 @@ impl Prepared {
     }
 }
 
-/// Make a stored image of `media_type` ready for the terminal. A PNG is sent as it is; a JPEG,
-/// GIF (its first frame) or WebP is decoded, turned upright as its EXIF orientation says, and
-/// encoded as a PNG. An image of another type, one whose bytes are not of its type, one larger
-/// than [`MAX_PIXELS`] and one that does not decode are refused with the reason.
-pub(crate) fn prepare(media_type: &str, bytes: &[u8]) -> Result<Prepared, String> {
+/// Make a stored image of `media_type` ready for a terminal that speaks `protocol`. iTerm2
+/// reads PNG, JPEG, GIF and WebP itself, so it gets the stored bytes, as the reference agent
+/// sends them. For kitty a PNG is sent as it is; a JPEG, GIF (its first frame) or WebP is
+/// decoded, turned upright as its EXIF orientation says, and encoded as a PNG. An image of
+/// another type, one whose bytes are not of its type, one larger than [`MAX_PIXELS`] and one
+/// that does not decode are refused with the reason.
+pub(crate) fn prepare(
+    media_type: &str,
+    bytes: &[u8],
+    protocol: ImageProtocol,
+) -> Result<Prepared, String> {
     let format = match media_type {
         "image/png" => image::ImageFormat::Png,
         "image/jpeg" => image::ImageFormat::Jpeg,
@@ -165,6 +184,14 @@ pub(crate) fn prepare(media_type: &str, bytes: &[u8]) -> Result<Prepared, String
     let dimensions = read_image_dimensions(Cursor::new(bytes))
         .ok_or_else(|| format!("the {media_type} header names no size"))?;
     check_pixels(dimensions)?;
+    if protocol == ImageProtocol::Iterm2 {
+        return Ok(Prepared {
+            base64: base64::engine::general_purpose::STANDARD
+                .encode(bytes)
+                .into(),
+            dimensions,
+        });
+    }
     let png = if format == image::ImageFormat::Png {
         bytes.to_vec()
     } else {

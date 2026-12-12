@@ -1,4 +1,5 @@
 use super::*;
+use crate::terminal_caps::ImageProtocol;
 use base64::Engine;
 use quip_runtime::chat_setup::{self, PreparedSetup};
 use std::os::unix::fs::PermissionsExt;
@@ -7412,10 +7413,12 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker
-            .handle(Action::FetchImage(whole.clone()))
+            .handle(Action::FetchImage(whole.clone(), ImageProtocol::Kitty))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, Ok(prepared))) = rx.recv().await else {
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Ok(prepared))) =
+            rx.recv().await
+        else {
             panic!("expected the image ready");
         };
         assert_eq!(sha256, whole.sha256);
@@ -7435,19 +7438,21 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
         );
         let large = source('d', quip_types::MAX_UPLOAD_IMAGE_BYTES as u64 + 1);
         worker
-            .handle(Action::FetchImage(large.clone()))
+            .handle(Action::FetchImage(large.clone(), ImageProtocol::Kitty))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, Err(reason))) = rx.recv().await else {
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Err(reason))) = rx.recv().await
+        else {
             panic!("expected an image that cannot be drawn");
         };
         assert_eq!(sha256, large.sha256);
         assert_eq!(reason, "the image is larger than 4 MiB");
         worker
-            .handle(Action::FetchImage(refused.clone()))
+            .handle(Action::FetchImage(refused.clone(), ImageProtocol::Kitty))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, Err(reason))) = rx.recv().await else {
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Err(reason))) = rx.recv().await
+        else {
             panic!("expected an image that cannot be drawn");
         };
         assert_eq!(
@@ -7486,7 +7491,7 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
         let mut away = worker(paths);
         let (updates, mut rx) = mpsc::channel(8);
         away.updates = updates;
-        away.handle(Action::FetchImage(image.clone()))
+        away.handle(Action::FetchImage(image.clone(), ImageProtocol::Iterm2))
             .await
             .unwrap();
         away.retry_image_fetch().await;
@@ -7529,7 +7534,7 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker
-            .handle(Action::FetchImage(image.clone()))
+            .handle(Action::FetchImage(image.clone(), ImageProtocol::Iterm2))
             .await
             .unwrap();
         assert!(rx.try_recv().is_err());
@@ -7538,7 +7543,10 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
         assert!(rx.try_recv().is_err());
         worker.client = Some(connect(&worker.paths).await.unwrap());
         worker.retry_image_fetch().await;
-        let Some(Update::ImageFetched(sha256, Ok(prepared))) = rx.recv().await else {
+        // The read made again keeps the protocol it was asked for.
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Iterm2, Ok(prepared))) =
+            rx.recv().await
+        else {
             panic!("expected the image ready");
         };
         assert_eq!(sha256, image.sha256);
@@ -7551,7 +7559,7 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
         );
         // The next image loses its connection three times in a row and is given up.
         worker
-            .handle(Action::FetchImage(other.clone()))
+            .handle(Action::FetchImage(other.clone(), ImageProtocol::Kitty))
             .await
             .unwrap();
         worker.client = Some(connect(&worker.paths).await.unwrap());
@@ -7559,7 +7567,8 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
         assert!(rx.try_recv().is_err());
         worker.client = Some(connect(&worker.paths).await.unwrap());
         worker.retry_image_fetch().await;
-        let Some(Update::ImageFetched(sha256, Err(reason))) = rx.recv().await else {
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Err(reason))) = rx.recv().await
+        else {
             panic!("expected an image that cannot be drawn");
         };
         assert_eq!(

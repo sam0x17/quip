@@ -69,13 +69,14 @@ pub(crate) struct Links {
     pub(crate) home: Option<Arc<str>>,
 }
 
-/// How the transcript lays out tool-result images. While `shown`, each image takes the rows it
-/// covers below its call, which the terminal draws it over; otherwise it is a fallback line in
-/// the call's output.
+/// How the transcript lays out tool-result images. While they are shown, each image takes the
+/// rows it covers below its call, which the terminal draws it over; otherwise it is a fallback
+/// line in the call's output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ImageDisplay {
-    /// The terminal draws images inline and `[ui.terminal] show_images` is on.
-    pub(crate) shown: bool,
+    /// The protocol the terminal draws images inline with, or `None` when it does not draw
+    /// them, as without a protocol or with `[ui.terminal] show_images` off.
+    pub(crate) protocol: Option<crate::terminal_caps::ImageProtocol>,
     /// An image takes its rows only once the client holds it, and is its fallback line until
     /// then. The regular layout and the rows an exit leaves print each row once, so rows kept
     /// for an image read later could stay blank for good. Fullscreen keeps an image's rows as
@@ -85,6 +86,13 @@ pub(crate) struct ImageDisplay {
     pub(crate) width_cells: u16,
     /// The pixel size of a terminal cell.
     pub(crate) cell: crate::images::CellSize,
+}
+
+impl ImageDisplay {
+    /// Whether the terminal draws images inline.
+    pub(crate) fn shown(&self) -> bool {
+        self.protocol.is_some()
+    }
 }
 
 /// What rows know of tool-result images: how they are laid out, what the client made of each
@@ -878,6 +886,27 @@ impl Transcript {
         self.cached_width = None;
     }
 
+    /// Forget what the client made of the images it read in full, as when it reads them again
+    /// for another protocol. The rows of the results that show them are drawn again.
+    pub(crate) fn forget_prepared_images(&mut self) {
+        if self.images.prepared.is_empty() {
+            return;
+        }
+        let prepared = std::mem::take(Arc::make_mut(&mut self.images.prepared));
+        let changed: HashSet<NodeId> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .images()
+                    .any(|source| prepared.contains_key(&source.sha256))
+            })
+            .map(|entry| entry.id)
+            .collect();
+        self.forget_entries(&changed);
+        self.cached_width = None;
+    }
+
     /// Record the images the client holds, by SHA-256. While the display lays out only those,
     /// the rows of the results whose images it now holds or no longer holds are drawn again.
     pub(crate) fn set_images_held(&mut self, held: &HashSet<&str>) {
@@ -886,7 +915,7 @@ impl Transcript {
             return;
         }
         let display = self.images.display;
-        if display.shown && display.held_only {
+        if display.shown() && display.held_only {
             let changed = |sha256: &str| held.contains(sha256) != current.contains(sha256);
             let entries: HashSet<NodeId> = self
                 .entries

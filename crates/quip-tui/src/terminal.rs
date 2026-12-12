@@ -1,8 +1,9 @@
 use crate::{
     TerminalMode, TuiError,
     app::render::truncate,
-    images::{Fit, Prepared, kitty},
+    images::{Fit, Prepared, iterm2, kitty},
     links::{self, LinkSpan, OSC8_CLOSE, RowLinks},
+    terminal_caps::ImageProtocol,
 };
 use base64::Engine;
 use crossterm::{
@@ -121,22 +122,25 @@ pub(crate) enum InlinePlan {
     Full,
 }
 
-/// A kitty image shown from a regular-mode row: written after the row's text, it sends the image
-/// and shows it over the rows below, which the document keeps blank, as the reference agent
-/// prints an image's line above the empty lines it reserves.
+/// An image shown from a regular-mode row over that row and the rows below, which the document
+/// keeps blank, as the reference agent prints an image with the empty lines it reserves. A
+/// kitty image is sent after the row's text and leaves the cursor there; an iTerm2 image is
+/// drawn once the rows below are written and leaves the cursor on its last row.
 #[derive(Clone, Debug)]
 pub(crate) struct RowImage {
-    /// The image's ID on the terminal, which no other row shares.
+    /// The image's ID, which no other row shares; kitty knows the image by it.
     pub(crate) id: u32,
     pub(crate) fit: Fit,
     pub(crate) image: Arc<Prepared>,
+    /// The protocol `image` is ready for and is drawn with.
+    pub(crate) protocol: ImageProtocol,
 }
 
-/// Rows show the same image when they give it the same ID and size: an ID is not used for other
-/// data.
+/// Rows show the same image when they give it the same ID, size and protocol: an ID is not used
+/// for other data.
 impl PartialEq for RowImage {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.fit == other.fit
+        self.id == other.id && self.fit == other.fit && self.protocol == other.protocol
     }
 }
 
@@ -326,7 +330,8 @@ impl Inline {
         images: Vec<Option<RowImage>>,
     ) -> io::Result<InlinePlan> {
         let plan = self.plan_linked(width, height, &lines, &links, &images);
-        // The images the update writes over go first, as the reference agent deletes them.
+        // The kitty images the update writes over go first, as the reference agent deletes them.
+        // An iTerm2 image is cells of the screen, which the update clears with the rest.
         let replaced = match plan {
             InlinePlan::Unchanged | InlinePlan::InPlace(_) => None,
             InlinePlan::From { rewind, .. } => Some(self.previous.len() - rewind),
@@ -334,7 +339,9 @@ impl Inline {
         };
         if let Some(from) = replaced {
             for image in self.previous_images.iter().skip(from).flatten() {
-                queue!(output, Print(kitty::delete(image.id)))?;
+                if image.protocol == ImageProtocol::Kitty {
+                    queue!(output, Print(kitty::delete(image.id)))?;
+                }
             }
         }
         let rows = Rows {
@@ -655,11 +662,14 @@ fn write_rows(
 }
 
 /// Write `lines`, which have `links` and `images` on their first rows, each followed by a new
-/// line, on a terminal `height` rows tall. As the reference agent does, an image's first row is
-/// written once the rows kept for it below are: the cursor goes back up to send the image,
-/// which leaves the cursor where it is, and down again. The new lines first scroll the screen
-/// enough for the whole image, which cannot happen when it is taller than the screen; then it
-/// is sent from its first row and runs down over the rows written after it.
+/// line, on a terminal `height` rows tall. As the reference agent does, an image is drawn once
+/// the rows kept for it below its first row are written, so the new lines first scroll the
+/// screen enough for the whole image: the cursor goes back up to the first row to draw it.
+/// kitty leaves the cursor there, so it comes down again; iTerm2 draws down to the image's last
+/// row and leaves the cursor on it. An image taller than the screen cannot be drawn that way:
+/// it is drawn from its first row, where a kitty image runs down over the rows written after it
+/// and an iTerm2 image moves the cursor down over its own rows. An iTerm2 image takes every row
+/// its shape needs, so it is drawn only while all of them are kept for it.
 fn write_lines(
     output: &mut impl Write,
     width: u16,
@@ -672,28 +682,59 @@ fn write_lines(
     while index < lines.len() {
         write_row(output, width, &lines[index], row_links(links, index))?;
         if let Some(image) = row_image(images, index) {
-            let command = kitty::display(image.id, &image.image.base64, image.fit);
             let reserved = reserved_rows(lines, images, index, image, lines.len());
-            if reserved > 0 && reserved < usize::from(height) {
-                for (row, line) in lines.iter().enumerate().skip(index + 1).take(reserved) {
-                    queue!(output, Print("\r\n"))?;
-                    write_row(output, width, line, row_links(links, row))?;
+            let fits = reserved > 0 && reserved < usize::from(height);
+            let distance = reserved as u16;
+            match image.protocol {
+                ImageProtocol::Kitty => {
+                    let command = kitty::display(image.id, &image.image.base64, image.fit);
+                    if fits {
+                        write_kept(output, width, lines, links, index, reserved)?;
+                        queue!(
+                            output,
+                            MoveUp(distance),
+                            MoveToColumn(0),
+                            Print(command),
+                            MoveDown(distance)
+                        )?;
+                        index += reserved;
+                    } else {
+                        queue!(output, MoveToColumn(0), Print(command))?;
+                    }
                 }
-                let distance = reserved as u16;
-                queue!(
-                    output,
-                    MoveUp(distance),
-                    MoveToColumn(0),
-                    Print(command),
-                    MoveDown(distance)
-                )?;
-                index += reserved;
-            } else {
-                queue!(output, MoveToColumn(0), Print(command))?;
+                ImageProtocol::Iterm2 if reserved + 1 == usize::from(image.fit.rows.max(1)) => {
+                    let command = iterm2::display(&image.image.base64, image.fit.columns);
+                    if fits {
+                        // The kept rows end at column 0 of a blank row, where the reference
+                        // agent's image line starts too.
+                        write_kept(output, width, lines, links, index, reserved)?;
+                        queue!(output, MoveUp(distance), Print(command))?;
+                    } else {
+                        queue!(output, MoveToColumn(0), Print(command))?;
+                    }
+                    index += reserved;
+                }
+                ImageProtocol::Iterm2 => {}
             }
         }
         queue!(output, Print("\r\n"))?;
         index += 1;
+    }
+    Ok(())
+}
+
+/// Write the `reserved` rows of `lines` after row `index`, each after a new line.
+fn write_kept(
+    output: &mut impl Write,
+    width: u16,
+    lines: &[Line<'_>],
+    links: &[RowLinks],
+    index: usize,
+    reserved: usize,
+) -> io::Result<()> {
+    for (row, line) in lines.iter().enumerate().skip(index + 1).take(reserved) {
+        queue!(output, Print("\r\n"))?;
+        write_row(output, width, line, row_links(links, row))?;
     }
     Ok(())
 }

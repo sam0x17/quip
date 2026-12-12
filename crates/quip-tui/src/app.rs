@@ -1975,7 +1975,9 @@ impl App {
                 self.ask_import_directory(recorded, fallback);
             }
             Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
-            Update::ImageFetched(sha256, outcome) => self.image_fetched(sha256, outcome),
+            Update::ImageFetched(sha256, protocol, outcome) => {
+                self.image_fetched(sha256, protocol, outcome)
+            }
             Update::Copied(result) => self.copied(result),
             Update::LinkFailed(error) => self.link_failed(error),
             Update::DirectoryMissing(question) => self.ask_directory(question),

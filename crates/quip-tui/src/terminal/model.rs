@@ -3,7 +3,8 @@
 //! does, so a test can check that the terminal shows exactly the document
 //! after every update. Rows that scroll off the top cannot be rewritten:
 //! cursor movement stops at the first screen row. It also keeps the kitty images the output
-//! shows, which scroll with their rows.
+//! shows, which scroll with their rows, and the iTerm2 images it draws into the screen's cells,
+//! which go when any of their cells is erased or written over.
 
 use super::{Inline, InlinePlan, RowImage, write_rows};
 use ratatui::text::Line;
@@ -68,6 +69,8 @@ pub(crate) struct Screen {
     images: Vec<Image>,
     /// An image whose data is still arriving in chunks.
     sending: Option<Image>,
+    /// iTerm2 images drawn into the screen's cells, with ID 0.
+    cell_images: Vec<Image>,
 }
 
 impl Screen {
@@ -86,6 +89,7 @@ impl Screen {
             pending: Vec::new(),
             images: Vec::new(),
             sending: None,
+            cell_images: Vec::new(),
         }
     }
 
@@ -109,6 +113,17 @@ impl Screen {
                         .expect("ASCII graphics commands");
                     self.graphics(body);
                     index += length + 4;
+                }
+                0x1b if input.get(index + 1) == Some(&b']') => {
+                    let Some(length) = input[index + 2..].iter().position(|&byte| byte == 0x07)
+                    else {
+                        self.pending = input[index..].to_vec();
+                        return;
+                    };
+                    let body = std::str::from_utf8(&input[index + 2..index + 2 + length])
+                        .expect("ASCII operating system commands");
+                    self.operating_system_command(body);
+                    index += length + 3;
                 }
                 0x1b => match csi(&input[index..]) {
                     Some((true, parameters, final_byte, length)) => {
@@ -210,6 +225,75 @@ impl Screen {
         }
     }
 
+    /// Apply an operating system command ended by BEL. Only iTerm2's inline images are known:
+    /// one is drawn down from the cursor, as many rows tall as its shape needs at the width it
+    /// names in 9 x 18 pixel cells, and leaves the cursor on its last row, after its columns.
+    fn operating_system_command(&mut self, body: &str) {
+        let file = body
+            .strip_prefix("1337;File=")
+            .unwrap_or_else(|| panic!("unsupported operating system command {body:?}"));
+        let (arguments, payload) = file.split_once(':').expect("File= arguments, then data");
+        let arguments: HashMap<&str, &str> = arguments
+            .split(';')
+            .map(|pair| pair.split_once('=').expect("key=value arguments"))
+            .collect();
+        assert_eq!(arguments.get("inline"), Some(&"1"), "{arguments:?}");
+        assert_eq!(arguments.get("height"), Some(&"auto"), "{arguments:?}");
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .expect("base64 image data");
+        assert_eq!(
+            arguments.get("size").map(|size| size.parse::<usize>()),
+            Some(Ok(data.len())),
+            "size names the decoded bytes: {arguments:?}"
+        );
+        let columns: usize = arguments
+            .get("width")
+            .expect("a width in cells")
+            .parse()
+            .expect("a width in cells");
+        let pixels = quip_types::image::read_image_dimensions(std::io::Cursor::new(&data))
+            .expect("an image the model can size");
+        let cell = crate::images::CellSize::default();
+        let rows = (columns as u64 * u64::from(cell.width) * u64::from(pixels.height))
+            .div_ceil(u64::from(pixels.width) * u64::from(cell.height))
+            .max(1);
+        let (row, column) = (self.scrollback.len() + self.row, self.column);
+        let columns = columns.min(self.width - column);
+        for line in 0..rows {
+            if line > 0 {
+                self.line_feed();
+            }
+            let at = self.scrollback.len() + self.row;
+            self.cell_images
+                .retain(|image| !covers(image, at, column..column + columns));
+        }
+        self.cell_images.push(Image {
+            id: 0,
+            row,
+            column,
+            columns: columns as u16,
+            rows: rows as u16,
+        });
+        self.column = (column + columns).min(self.width - 1);
+        self.wrap = false;
+    }
+
+    /// The iTerm2 images drawn into the cells, by row.
+    pub(crate) fn cell_images(&self) -> Vec<Image> {
+        let mut images = self.cell_images.clone();
+        images.sort();
+        images
+    }
+
+    /// Take the iTerm2 images out of screen row `row`'s `columns`, which are written over.
+    fn overwrite(&mut self, row: usize, columns: Range<usize>) {
+        let at = self.scrollback.len() + row;
+        self.cell_images
+            .retain(|image| !covers(image, at, columns.clone()));
+    }
+
     fn show(&mut self, image: Image) {
         self.images.retain(|shown| shown.id != image.id);
         self.images.push(image);
@@ -257,6 +341,7 @@ impl Screen {
             self.line_feed();
         }
         self.wrap = false;
+        self.overwrite(self.row, self.column..self.column + width);
         let pen = self.pen.clone();
         let cells = &mut self.rows[self.row][self.column..self.column + width];
         for (index, cell) in cells.iter_mut().enumerate() {
@@ -288,6 +373,7 @@ impl Screen {
     }
 
     fn erase(&mut self, row: usize, columns: Range<usize>) {
+        self.overwrite(row, columns.clone());
         // Erased cells keep the current background, as xterm's BCE does.
         let pen = Pen {
             bg: self.pen.bg.clone(),
@@ -357,9 +443,11 @@ impl Screen {
                 3 => {
                     // Images in scrollback go with it.
                     let gone = self.scrollback.len();
-                    self.images.retain(|image| image.row >= gone);
-                    for image in &mut self.images {
-                        image.row -= gone;
+                    for images in [&mut self.images, &mut self.cell_images] {
+                        images.retain(|image| image.row >= gone);
+                        for image in images.iter_mut() {
+                            image.row -= gone;
+                        }
                     }
                     self.scrollback.clear();
                 }
@@ -563,6 +651,19 @@ impl Replay {
             .collect()
     }
 
+    /// The iTerm2 images the terminal shows, with their rows counted from the document's
+    /// first.
+    pub(crate) fn cell_images(&self) -> Vec<Image> {
+        self.screen
+            .cell_images()
+            .into_iter()
+            .map(|image| Image {
+                row: image.row - self.prompt,
+                ..image
+            })
+            .collect()
+    }
+
     pub(crate) fn assert_shows(&self, lines: &[Line<'static>]) {
         if let Err(problem) = self.check(lines) {
             panic!("{problem}");
@@ -627,6 +728,13 @@ fn first_change(old: &[Line<'static>], new: &[Line<'static>]) -> Option<usize> {
     })
 }
 
+/// Whether `image` covers any of `columns` on row `row`, counted from the first scrollback row.
+fn covers(image: &Image, row: usize, columns: Range<usize>) -> bool {
+    (image.row..image.row + usize::from(image.rows)).contains(&row)
+        && columns.start < image.column + usize::from(image.columns)
+        && image.column < columns.end
+}
+
 fn blank_row(width: usize, pen: &Pen) -> Row {
     vec![Cell::blank(pen.clone()); width]
 }
@@ -683,6 +791,7 @@ fn utf8_length(input: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal_caps::ImageProtocol;
     use ratatui::{
         style::{Color, Modifier, Style},
         text::Span,
@@ -1116,6 +1225,7 @@ mod tests {
                     height: 18 * u32::from(rows),
                 },
             }),
+            protocol: ImageProtocol::Kitty,
         }
     }
 
@@ -1260,5 +1370,150 @@ mod tests {
             InlinePlan::Full
         );
         assert_eq!(replay.images(), anchors(&images));
+    }
+
+    /// An iTerm2 image of `rows` rows at 4 columns: a PNG as many 9 x 18 pixel cells tall.
+    fn iterm2_image(id: u32, rows: u16) -> RowImage {
+        let mut png = Vec::new();
+        ::image::DynamicImage::ImageRgb8(::image::RgbImage::new(36, 18 * u32::from(rows)))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        let prepared = crate::images::prepare("image/png", &png, ImageProtocol::Iterm2).unwrap();
+        RowImage {
+            id,
+            fit: crate::images::Fit { columns: 4, rows },
+            image: std::sync::Arc::new(prepared),
+            protocol: ImageProtocol::Iterm2,
+        }
+    }
+
+    /// [`with_image`] with an iTerm2 image.
+    fn with_iterm2_image(
+        before: usize,
+        id: u32,
+        rows: u16,
+        after: usize,
+    ) -> (Vec<Line<'static>>, Vec<Option<RowImage>>) {
+        let (lines, mut images) = with_image(before, id, rows, after);
+        images[before] = Some(iterm2_image(id, rows));
+        (lines, images)
+    }
+
+    /// Where the terminal should draw each iTerm2 image of `images`.
+    fn cell_anchors(images: &[Option<RowImage>]) -> Vec<Image> {
+        anchors(images)
+            .into_iter()
+            .map(|image| Image { id: 0, ..image })
+            .collect()
+    }
+
+    /// As the reference agent does, an iTerm2 image's rows are written first, then the cursor
+    /// goes back up to their first row and the image is drawn down over them, which leaves the
+    /// cursor on its last row: no kitty command is sent and the cursor is not moved down again.
+    #[test]
+    fn an_iterm2_image_is_drawn_up_from_its_last_row() {
+        let (lines, images) = with_iterm2_image(1, 7, 4, 1);
+        let mut output = Vec::new();
+        super::super::write_lines(&mut output, 30, 10, &lines, &[], &images).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let command = crate::images::iterm2::display(&images[1].as_ref().unwrap().image.base64, 4);
+        assert!(
+            output.contains(&format!("\x1b[3A{command}\r\n")),
+            "{output:?}"
+        );
+        assert!(!output.contains("\x1b_G"), "{output:?}");
+        assert_eq!(output.matches("\x1b]1337;File=inline=1;size=").count(), 1);
+        for height in [5, 6, 10] {
+            let mut replay = Replay::below_prompt(30, height, 2);
+            replay.draw_images(lines.clone(), images.clone());
+            replay.assert_shows(&lines);
+            assert_eq!(
+                replay.cell_images(),
+                cell_anchors(&images),
+                "height {height}"
+            );
+            assert!(replay.images().is_empty());
+        }
+        // An image taller than the screen is drawn from its first row and moves the cursor down
+        // over its own rows, which are not written again.
+        let mut replay = Replay::new(30, 4);
+        replay.draw_images(lines.clone(), images.clone());
+        replay.assert_shows(&lines);
+        assert_eq!(replay.cell_images(), cell_anchors(&images));
+        // A one-row image is drawn where its row is.
+        let (lines, images) = with_iterm2_image(2, 3, 1, 2);
+        let mut replay = Replay::new(30, 10);
+        replay.draw_images(lines.clone(), images.clone());
+        replay.assert_shows(&lines);
+        assert_eq!(replay.cell_images(), cell_anchors(&images));
+    }
+
+    /// An update that writes over an iTerm2 image's rows clears them with the screen, so it
+    /// draws the image again from its first row; nothing is deleted, as kitty images are.
+    #[test]
+    fn an_update_over_an_iterm2_image_draws_it_again() {
+        let mut replay = Replay::new(30, 12);
+        let (mut lines, images) = with_iterm2_image(2, 9, 3, 2);
+        replay.draw_images(lines.clone(), images.clone());
+        assert_eq!(replay.cell_images(), cell_anchors(&images));
+        // Rows below change without touching it.
+        lines[6] = Line::raw("after 001 edited");
+        assert_eq!(
+            replay.draw_images(lines.clone(), images.clone()),
+            InlinePlan::InPlace(vec![6])
+        );
+        replay.assert_shows(&lines);
+        assert_eq!(replay.cell_images(), cell_anchors(&images));
+        // A row written into its rows takes the image's first row with it, and the image is
+        // not drawn, since it would cover that row.
+        let mut written = lines.clone();
+        written[3] = Line::raw("over the image");
+        let mut output = Vec::new();
+        let mut inline = std::mem::take(&mut replay.inline);
+        let plan = inline
+            .draw_linked(
+                &mut output,
+                30,
+                12,
+                written.clone(),
+                Vec::new(),
+                images.clone(),
+            )
+            .unwrap();
+        replay.inline = inline;
+        replay.screen.feed(&output);
+        assert_eq!(plan, InlinePlan::From { rewind: 5, from: 2 });
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("\x1b_G"), "{output:?}");
+        assert!(!output.contains("\x1b]1337"), "{output:?}");
+        replay.assert_shows(&written);
+        assert!(replay.cell_images().is_empty());
+        // Its rows kept again, it is drawn again.
+        assert_eq!(
+            replay.draw_images(lines.clone(), images.clone()),
+            InlinePlan::From { rewind: 5, from: 2 }
+        );
+        replay.assert_shows(&lines);
+        assert_eq!(replay.cell_images(), cell_anchors(&images));
+        // The image's first row is a row of text again: nothing draws it.
+        let mut gone = lines.clone();
+        gone[2] = Line::raw("fallback");
+        replay.draw_images(gone.clone(), Vec::new());
+        replay.assert_shows(&gone);
+        assert!(replay.cell_images().is_empty());
+        // A full render draws the image again.
+        let mut replay = Replay::below_prompt(30, 8, 2);
+        let (mut lines, images) = with_iterm2_image(3, 4, 3, 12);
+        replay.draw_images(lines.clone(), images.clone());
+        lines[0] = Line::raw("line 000 edited");
+        assert_eq!(
+            replay.draw_images(lines.clone(), images.clone()),
+            InlinePlan::Full
+        );
+        replay.assert_shows(&lines);
+        assert_eq!(replay.cell_images(), cell_anchors(&images));
     }
 }

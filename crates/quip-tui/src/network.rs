@@ -236,9 +236,10 @@ pub(crate) enum Action {
     /// Read the dimensions of tool-result images from their stored headers.
     /// The reads run beside a pending chat command.
     ImageDimensions(Vec<BlobRef>),
-    /// Read a tool-result image in full and make it ready for the terminal. The read runs
-    /// beside a pending chat command, and the image is made ready off the worker.
-    FetchImage(BlobRef),
+    /// Read a tool-result image in full and make it ready for a terminal that speaks the
+    /// protocol. The read runs beside a pending chat command, and the image is made ready off
+    /// the worker.
+    FetchImage(BlobRef, crate::terminal_caps::ImageProtocol),
     /// Copy text the client already holds, such as a fullscreen mouse
     /// selection. It needs no daemon, so it runs beside a pending command.
     CopyText(String),
@@ -496,11 +497,12 @@ pub(crate) enum Update {
     /// a row. Images a lost connection left come in a later update, once the
     /// worker reaches the daemon again.
     ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
-    /// An [`Action::FetchImage`] finished for the image with this SHA-256: the image ready for
-    /// the terminal, or why it cannot be drawn. A read that loses its connection is made again
-    /// once the worker reaches the daemon, and reports only then.
+    /// An [`Action::FetchImage`] finished for the image with this SHA-256 and the protocol it
+    /// named: the image ready for that protocol, or why it cannot be drawn. A read that loses
+    /// its connection is made again once the worker reaches the daemon, and reports only then.
     ImageFetched(
         String,
+        crate::terminal_caps::ImageProtocol,
         Result<std::sync::Arc<crate::images::Prepared>, String>,
     ),
     /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
@@ -1416,8 +1418,8 @@ impl Worker {
             self.image_dimensions(sources).await;
             return Ok(());
         }
-        if let Action::FetchImage(source) = action {
-            self.fetch_image(source).await;
+        if let Action::FetchImage(source, protocol) = action {
+            self.fetch_image(source, protocol).await;
             return Ok(());
         }
         if let Action::CopyText(text) = action {
@@ -1690,7 +1692,7 @@ impl Worker {
             Action::CancelImport
             | Action::ToolPatches { .. }
             | Action::ImageDimensions(_)
-            | Action::FetchImage(_)
+            | Action::FetchImage(..)
             | Action::CopyText(_)
             | Action::OpenLink(_) => {
                 unreachable!("handled before action admission")

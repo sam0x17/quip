@@ -6962,22 +6962,30 @@ On a terminal that takes kitty graphics, as
 [Terminal preferences](#terminal-preferences) resolves it, and with
 `[ui.terminal] show_images` on, a tool result's images are drawn below its
 call, each after a blank row, whether the call is folded or its box collapsed
-or expanded, and the box leaves out their fallback lines. An image is at most
-`image_width_cells` columns wide and two fewer than the chat, and no taller
-than a square of that width, scaled to keep its shape in the terminal's cells.
-The cell size comes from the pixel size the terminal reports for its window,
-read again when the window changes size, or is 9 x 18 pixels when it reports
-none. Until the client has read an image, its first row shows the fallback
-line; fullscreen keeps the rows below it blank for the image, while the
-regular layout adds them once the client holds it. The client reads one image
-at a time, in full, when its rows are on the screen, or in fullscreen within a
-screen of it. JPEG, GIF (its first frame) and WebP images are converted to PNG on the
-client, upright by their EXIF orientation, since kitty takes PNG. An image
-larger than 4 MiB or 40 megapixels, of another type, or whose bytes do not
-decode keeps its fallback line, without the blank rows, and is not read
-again. A read that loses its connection waits, with no other image read
-meanwhile, until the client next reaches the daemon, and is made again then;
-an image whose read loses it three times in a row is not read again either.
+or expanded, and the box leaves out their fallback lines. A terminal that
+takes iTerm2's inline images draws them the same way in the regular layout
+only, as described below. An image is at most `image_width_cells` columns
+wide and two fewer than the chat, and no taller than a square of that width,
+scaled to keep its shape in the terminal's cells; for kitty, which stretches
+an image over the cells it is given, the last column or row is dropped when
+that distorts the image less. The cell size comes from the pixel size the
+terminal reports for its window, read again when the window changes size, or
+is 9 x 18 pixels when it reports none. Until the client has read an image,
+its first row shows the fallback line; fullscreen keeps the rows below it
+blank for the image, while the regular layout adds them once the client holds
+it. The client reads one image at a time, in full, when its rows are on the
+screen, or in fullscreen within a screen of it. For kitty, which takes PNG,
+JPEG, GIF (its first frame) and WebP images are converted to PNG on the
+client, upright by their EXIF orientation; iTerm2 reads those types itself
+and gets the stored bytes. An image larger than 4 MiB or 40 megapixels, of
+another type, or whose bytes are not of its type or, for kitty, do not decode
+keeps its fallback line, without the blank rows, and is not read again. A
+read that loses its connection waits, with no other image read meanwhile,
+until the client next reaches the daemon, and is made again then; an image
+whose read loses it three times in a row is not read again either. When
+`[ui.terminal]` names another protocol, as at `/reload`, the client forgets
+the images it made ready for the old one, deletes those kitty holds, and
+reads them again for the new one.
 
 In fullscreen, the images in view are placed after each frame, in the same
 synchronized update, and cut where the view cuts them. A frame that moves an
@@ -7001,7 +7009,19 @@ the screen before its read finished is printed when the chat is printed again
 for the rows that changed above the screen. Images above the screen when a
 chat opens are not read and keep their fallback lines. A printed image keeps
 its data for a reprint, and a change to an image's rows prints it again from
-its first row. iTerm2 images are not drawn yet and keep their fallback lines.
+its first row.
+
+iTerm2 draws an image into the screen's cells, where it scrolls with the text
+and goes when its rows are cleared, so the regular layout prints it as the
+reference agent does: the rows kept for it are written first, then the cursor
+goes back up to the first of them and an OSC 1337 `File=inline=1` command
+sends the image, `width` set to its columns and `height=auto`. iTerm2 draws it
+down over those rows and leaves the cursor on the last, where the next row
+follows; an image taller than the screen is sent from its first row. An
+iTerm2 image is drawn only over every row kept for it, and an update that
+clears its rows prints it again. In fullscreen, where every frame redraws the
+screen, the reference agent turns iTerm2 images off, and Quip does too: tool
+results keep their fallback lines there.
 
 Colors follow the theme that `[appearance] theme` names, or a generated
 `system` theme without one. A theme file, or the built-in `dark` or `light`,
@@ -8361,7 +8381,7 @@ there.
 |---|---|---|
 | `true_color` | `"auto"` (default), `true`, `false` | 24-bit color. Off, the theme's colors are drawn from the 256-color palette |
 | `hyperlinks` | `"auto"` (default), `true`, `false` | OSC 8 hyperlinks. On, links in the chat are drawn as links the terminal opens; off, a link's target follows its text in parentheses. `/debug` reports the value |
-| `images` | `"auto"` (default), `"kitty"`, `"iterm2"`, `false` | The inline image protocol. Kitty images are drawn inline, as [Terminal controls](#terminal-controls) describes; iTerm2 images are not drawn yet. `/debug` reports the value |
+| `images` | `"auto"` (default), `"kitty"`, `"iterm2"`, `false` | The inline image protocol. Kitty images are drawn inline in both layouts, and iTerm2 images in the regular layout, as [Terminal controls](#terminal-controls) describes. `/debug` reports the value |
 | `show_images` | `true` (default), `false` | Whether tool results show their images inline, below the call. Off, they keep their fallback lines |
 | `image_width_cells` | 1 to 512, default 60 | The widest an inline image is drawn, in cells, and never more than two fewer than the chat |
 
