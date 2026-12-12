@@ -82,6 +82,7 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("ui", "client"),
         ("images", "next_use"),
         ("images.auto_resize", "unused"),
+        ("retry", "next_use"),
     ] {
         assert!(
             classes.contains(&serde_json::json!({"path": path, "class": class})),
@@ -444,6 +445,21 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
         &["set", "pirate_face_fallback", "false"],
         None,
     ));
+    // The next failed model request reads the retry policy, with no
+    // restart; only the key that differs from its default is written.
+    let retry = receipt(&cli(root.path(), &["set", "retry.enabled", "false"], None));
+    assert_eq!(retry["activation"], "next_use");
+    assert_eq!(
+        retry["changes"],
+        serde_json::json!([{"path": "retry.enabled", "class": "next_use"}])
+    );
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .toml
+            .contains("[retry]\nenabled = false\n")
+    );
 
     let saved = store.load().unwrap();
     assert!(saved.toml.starts_with("# keep this note\n"));
@@ -454,6 +470,7 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
     assert!(!saved.settings.context.auto_compaction);
     assert_eq!(saved.settings.lightpanda_idle_timeout_seconds, 90);
     assert!(!saved.settings.lightpanda);
+    assert!(!saved.settings.retry.enabled);
 
     // The daemon starts a browser only from an executable, so turning the
     // switch on without one says what it needs, as /settings does. Other

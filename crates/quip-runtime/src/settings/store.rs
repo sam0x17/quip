@@ -554,8 +554,9 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
 /// gone, and keeps their comments at the end. A build without such a table
 /// refuses it even when it is empty. `along` limits this to the tables on
 /// that key path. A table the merge keeps, such as `[agents]` or `[skills]`,
-/// stays even when empty, and so does an empty `[tools]` with a comment on
-/// it; one without a comment goes, as a build before `[tools]` refuses it.
+/// stays even when empty, and so does an empty `[tools]` or `[retry]` with a
+/// comment on it; one without a comment goes, as a build before that table
+/// refuses it.
 fn without_empty_tables(
     document: String,
     along: Option<&[toml_edit::Key]>,
@@ -563,13 +564,16 @@ fn without_empty_tables(
     let settings = Settings::from_toml(&document)?;
     let mut written = settings_for_merge(&settings)?;
     let mut pruned = parse_document(&document)?;
-    if settings.tools.is_default()
-        && let Some((key, item)) = pruned.as_table().get_key_value("tools")
-    {
-        let mut comments = String::new();
-        keep_comments(key, item, &mut comments);
-        if comments.is_empty() {
-            written.remove("tools");
+    for (name, default) in [
+        ("tools", settings.tools.is_default()),
+        ("retry", settings.retry.is_default()),
+    ] {
+        if default && let Some((key, item)) = pruned.as_table().get_key_value(name) {
+            let mut comments = String::new();
+            keep_comments(key, item, &mut comments);
+            if comments.is_empty() {
+                written.remove(name);
+            }
         }
     }
     let mut comments = String::new();
@@ -679,6 +683,7 @@ pub(super) fn settings_for_merge(settings: &Settings) -> SettingsResult<Document
     insert_table(&mut document, &["goals"], &settings.goals)?;
     insert_table(&mut document, &["ui"], &settings.ui)?;
     insert_table(&mut document, &["images"], &settings.images)?;
+    insert_table(&mut document, &["retry"], &settings.retry)?;
     Ok(document)
 }
 

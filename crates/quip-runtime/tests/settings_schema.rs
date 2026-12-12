@@ -4,8 +4,8 @@
 //! typed updates change leaves without disturbing the user's comments.
 
 use quip_runtime::{
-    APPLIED_RECORD_VERSION, MAX_SETTINGS_BYTES, SETTINGS_SCHEMA_VERSION, Settings, SettingsError,
-    SettingsSnapshot, SettingsStore,
+    APPLIED_RECORD_VERSION, ApplyClass, MAX_SETTINGS_BYTES, RetrySettings, SETTINGS_SCHEMA_VERSION,
+    Settings, SettingsError, SettingsSnapshot, SettingsStore, settings::apply::changes,
 };
 use quip_types::{
     CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction, QuietStartup, ThinkingLevel,
@@ -35,8 +35,16 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
     assert_eq!(plain.context, ContextPreferences::default());
     assert!(plain.thinking.is_default() && plain.goals.is_default());
     assert!(plain.ui.is_default() && plain.images.is_default());
+    assert!(plain.retry.is_default());
     // Default tables are never written.
-    for table in ["[context]", "[thinking]", "[goals]", "[ui]", "[images]"] {
+    for table in [
+        "[context]",
+        "[thinking]",
+        "[goals]",
+        "[ui]",
+        "[images]",
+        "[retry]",
+    ] {
         assert!(!plain.to_toml().unwrap().contains(table), "{table}");
     }
 
@@ -57,6 +65,14 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
     assert_eq!(settings.ui.editor_padding_x, 2);
     assert_eq!(settings.ui.autocomplete_max_visible, 10);
     assert!(!settings.images.auto_resize && settings.images.block_images);
+    assert_eq!(
+        settings.retry,
+        RetrySettings {
+            max_retries: 3,
+            max_delay_ms: 20_000,
+            ..RetrySettings::default()
+        }
+    );
     assert_eq!(
         Settings::from_toml(&settings.to_toml().unwrap()).unwrap(),
         settings
@@ -101,7 +117,8 @@ fn unknown_tables_and_keys_are_still_refused_by_name() {
     let before = fs::read(settings_file(root.path())).unwrap();
     for (addition, name) in [
         // A table another build may add later.
-        ("[retry]\nenabled = true\n", "retry"),
+        ("[telemetry]\nenabled = true\n", "telemetry"),
+        ("[retry]\nattempts = 2\n", "attempts"),
         // The theme belongs to [appearance].
         ("[ui]\ntheme = \"dark\"\n", "theme"),
         ("[context]\nauto_compact = false\n", "auto_compact"),
@@ -255,6 +272,117 @@ fn nested_preference_maps_merge_by_leaf_and_keep_their_comments() {
     let removed = store.update(&added.stamp, settings).unwrap();
     assert!(removed.toml.contains("[model_storage.locations] # kept\n"));
     assert!(!removed.toml.contains("/fixture/models"));
+}
+
+/// `[retry]` joins schema 1 as an addition: its defaults are two retries
+/// after 2 and 4 seconds, are never written and are no change when written
+/// by hand; a save writes only the keys that differ; and a value out of
+/// bounds is refused by its key, never quoted, with the file unchanged.
+#[test]
+fn the_retry_table_writes_only_changed_keys_and_bounds_its_values() {
+    let defaults = RetrySettings::default();
+    assert!(defaults.enabled);
+    assert_eq!(
+        (
+            defaults.max_retries,
+            defaults.base_delay_ms,
+            defaults.max_delay_ms
+        ),
+        (2, 2_000, 10_000)
+    );
+    let plain = Settings::from_toml(COMMENTED).unwrap();
+    let explicit = Settings::from_toml(&format!(
+        "{COMMENTED}\n[retry]\nenabled = true\nmax_retries = 2\nbase_delay_ms = 2000\nmax_delay_ms = 10000\n"
+    ))
+    .unwrap();
+    assert_eq!(explicit, plain);
+    assert!(changes(&plain, &explicit).unwrap().is_empty());
+    assert!(!explicit.to_toml().unwrap().contains("retry"));
+
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), COMMENTED);
+    let mut settings = saved.settings.clone();
+    settings.retry.enabled = false;
+    let off = store.update(&saved.stamp, settings.clone()).unwrap();
+    assert!(
+        off.toml.contains("[retry]\nenabled = false\n"),
+        "{}",
+        off.toml
+    );
+    assert!(!off.toml.contains("max_retries"), "{}", off.toml);
+    assert!(off.toml.contains("# End of local settings."));
+    let change = changes(&saved.settings, &off.settings).unwrap();
+    assert_eq!(
+        change
+            .iter()
+            .map(|change| (change.path.as_str(), change.class))
+            .collect::<Vec<_>>(),
+        [("retry.enabled", ApplyClass::NextUse)]
+    );
+    let set = store
+        .set(&off.stamp, "retry.max_delay_ms", Some("4000"))
+        .unwrap();
+    assert!(
+        set.toml
+            .contains("[retry]\nenabled = false\nmax_delay_ms = 4000\n"),
+        "{}",
+        set.toml
+    );
+
+    // Back at the defaults, the table goes, as a build before it refuses
+    // even an empty one.
+    let mut settings = set.settings.clone();
+    settings.retry = RetrySettings::default();
+    let restored = store.update(&set.stamp, settings).unwrap();
+    assert!(!restored.toml.contains("retry"), "{}", restored.toml);
+    assert_eq!(restored.settings, plain_with_revision(&plain, &restored));
+    assert!(restored.toml.contains("# End of local settings."));
+
+    let before = fs::read(settings_file(root.path())).unwrap();
+    for (addition, key) in [
+        ("max_retries = 77", "retry.max_retries"),
+        ("base_delay_ms = 99", "retry.base_delay_ms"),
+        ("base_delay_ms = 60001", "retry.base_delay_ms"),
+        (
+            "base_delay_ms = 5000\nmax_delay_ms = 4321",
+            "retry.max_delay_ms",
+        ),
+        ("max_delay_ms = 600001", "retry.max_delay_ms"),
+    ] {
+        let document = format!("{}\n[retry]\n{addition}\n", restored.toml);
+        let error = store
+            .update_document(&restored.stamp, &document)
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(error, SettingsError::Invalid(_)), "{message}");
+        assert!(message.contains(key), "{message}");
+        let value = addition.rsplit(" = ").next().unwrap();
+        assert!(!message.contains(value), "{message}");
+        assert_eq!(fs::read(settings_file(root.path())).unwrap(), before);
+    }
+    for addition in ["enabled = \"no\"", "max_retries = -1"] {
+        let document = format!("{}\n[retry]\n{addition}\n", restored.toml);
+        let error = store
+            .update_document(&restored.stamp, &document)
+            .unwrap_err();
+        assert!(matches!(error, SettingsError::Invalid(_)), "{error}");
+    }
+    let error = store
+        .set(&restored.stamp, "retry.max_retries", Some("11"))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid settings: retry.max_retries must be at most 10"
+    );
+    assert_eq!(fs::read(settings_file(root.path())).unwrap(), before);
+}
+
+/// `plain` as `saved` stores it: the same settings at the saved revision.
+fn plain_with_revision(plain: &Settings, saved: &SettingsSnapshot) -> Settings {
+    Settings {
+        revision: saved.settings.revision,
+        ..plain.clone()
+    }
 }
 
 #[test]

@@ -94,6 +94,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("ui", ApplyClass::Client),
     // Runs read it before each model request.
     ("images", ApplyClass::NextUse),
+    // A run reads it at each failed model request.
+    ("retry", ApplyClass::NextUse),
     // Quip has no image resizer, so nothing reads it.
     ("images.auto_resize", ApplyClass::Unused),
 ];
@@ -156,6 +158,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         goals: _,
         ui: _,
         images: _,
+        retry: _,
         providers: _,
         security: _,
         lightpanda: _,
@@ -564,6 +567,7 @@ untrusted_content = "prompt"
         ("goals", ApplyClass::NextUse),
         ("ui", ApplyClass::Client),
         ("images", ApplyClass::NextUse),
+        ("retry", ApplyClass::NextUse),
     ];
 
     /// Keys inside a field that have a row of their own, with the class

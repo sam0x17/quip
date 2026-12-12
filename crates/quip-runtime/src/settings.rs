@@ -137,6 +137,10 @@ pub struct Settings {
     pub ui: UiPreferences,
     #[serde(default, skip_serializing_if = "ImagePreferences::is_default")]
     pub images: ImagePreferences,
+    /// `[retry]`: the automatic retry of a model request that failed
+    /// transiently. A run reads it again at each failed request.
+    #[serde(default, skip_serializing_if = "RetrySettings::is_default")]
+    pub retry: RetrySettings,
     /// `[providers]`: external providers whose models chats can use.
     #[serde(default, skip_serializing_if = "ProvidersSettings::is_default")]
     pub providers: ProvidersSettings,
@@ -191,6 +195,7 @@ impl Default for Settings {
             goals: GoalPreferences::default(),
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
+            retry: RetrySettings::default(),
             providers: ProvidersSettings::default(),
             security: SecurityPreferences::default(),
             lightpanda: enabled_by_default(),
@@ -242,6 +247,99 @@ impl CapacitySettings {
             ));
         }
         self.gpus.validate().map_err(SettingsError::Invalid)?;
+        Ok(())
+    }
+}
+
+/// `[retry]`: whether and how a run retries a model request that failed
+/// transiently, such as a dropped connection or a 503 while the engine
+/// reloads. Each failed request may be retried `max_retries` times, after
+/// `base_delay_ms`, then twice as long each time up to `max_delay_ms`. A
+/// server's `Retry-After` raises a delay up to that cap, and one above the
+/// cap ends the retries. The defaults, which are never written, are two
+/// retries after 2 and 4 seconds. A run reads the table again at each
+/// failure, so a save applies at the next failure without a restart.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetrySettings {
+    #[serde(skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
+    /// Retries per failed request, at most [`quip_types::MAX_MODEL_RETRIES`].
+    #[serde(skip_serializing_if = "RetrySettings::is_default_max_retries")]
+    pub max_retries: u32,
+    /// The first backoff, from 100 ms to one minute.
+    #[serde(skip_serializing_if = "RetrySettings::is_default_base_delay")]
+    pub base_delay_ms: u64,
+    /// The longest backoff, from `base_delay_ms` to ten minutes.
+    #[serde(skip_serializing_if = "RetrySettings::is_default_max_delay")]
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetrySettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl RetrySettings {
+    const DEFAULT: Self = Self {
+        enabled: quip_agent::executor::RetryPolicy::BASELINE.enabled,
+        max_retries: quip_agent::executor::RetryPolicy::BASELINE.max_retries,
+        base_delay_ms: quip_agent::executor::RetryPolicy::BASELINE.base_delay_ms,
+        max_delay_ms: quip_agent::executor::RetryPolicy::BASELINE.max_delay_ms,
+    };
+    /// The shortest first backoff the table accepts.
+    pub const MIN_BASE_DELAY_MS: u64 = 100;
+    /// The longest first backoff the table accepts.
+    pub const MAX_BASE_DELAY_MS: u64 = 60_000;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::DEFAULT
+    }
+
+    fn is_default_max_retries(value: &u32) -> bool {
+        *value == Self::DEFAULT.max_retries
+    }
+
+    fn is_default_base_delay(value: &u64) -> bool {
+        *value == Self::DEFAULT.base_delay_ms
+    }
+
+    fn is_default_max_delay(value: &u64) -> bool {
+        *value == Self::DEFAULT.max_delay_ms
+    }
+
+    /// The policy a run applies at its next failure.
+    pub fn policy(&self) -> quip_agent::executor::RetryPolicy {
+        quip_agent::executor::RetryPolicy {
+            enabled: self.enabled,
+            max_retries: self.max_retries,
+            base_delay_ms: self.base_delay_ms,
+            max_delay_ms: self.max_delay_ms,
+        }
+    }
+
+    /// The messages name keys and bounds, never the saved value.
+    fn validate(&self) -> SettingsResult<()> {
+        const _: () = assert!(
+            quip_types::MAX_MODEL_RETRIES == 10 && quip_types::MAX_RETRY_DELAY_MS == 600_000,
+            "the retry messages below state these bounds"
+        );
+        if self.max_retries > quip_types::MAX_MODEL_RETRIES {
+            return Err(SettingsError::Invalid(
+                "retry.max_retries must be at most 10",
+            ));
+        }
+        if !(Self::MIN_BASE_DELAY_MS..=Self::MAX_BASE_DELAY_MS).contains(&self.base_delay_ms) {
+            return Err(SettingsError::Invalid(
+                "retry.base_delay_ms must be between 100 and 60000",
+            ));
+        }
+        if !(self.base_delay_ms..=quip_types::MAX_RETRY_DELAY_MS).contains(&self.max_delay_ms) {
+            return Err(SettingsError::Invalid(
+                "retry.max_delay_ms must be at least retry.base_delay_ms and at most 600000",
+            ));
+        }
         Ok(())
     }
 }
@@ -920,6 +1018,7 @@ impl Settings {
         self.context.validate().map_err(SettingsError::Invalid)?;
         self.thinking.validate().map_err(SettingsError::Invalid)?;
         self.ui.validate().map_err(SettingsError::Invalid)?;
+        self.retry.validate()?;
         self.providers.validate()?;
         if !self.agents.valid() {
             return Err(SettingsError::Invalid(
