@@ -32,9 +32,9 @@ pub(crate) use environment::{EnvironmentReport, SnapshotState};
 #[cfg(test)]
 pub(crate) use mcp::LOST as MCP_LOST;
 pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
-#[cfg(test)]
-pub(crate) use models::older_build_note;
 pub(crate) use models::{ModelJobs, ModelJobsUpdate, older_service_note};
+#[cfg(test)]
+pub(crate) use models::{older_build_note, older_pause_note};
 pub(crate) use outage::ConnectionView;
 use outage::{away_from, away_from_tui};
 pub(crate) use picker::PickerRow;

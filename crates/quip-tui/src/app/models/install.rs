@@ -32,6 +32,11 @@
 //! `/model` shows a failed one on its row, where Enter opens its result. A
 //! service from before model jobs keeps `/model`'s earlier Enter, which
 //! copies the download command, and says the service is older.
+//!
+//! A job paused with `quip model pause` (MIA2b) keeps its progress screen,
+//! titled "Install paused", with Resume, which puts it back in the queue,
+//! and Done; Esc still asks whether to stop it. The footer and its `/model`
+//! row say `paused 19%`.
 
 use super::{CatalogRow, ModelSwitch, wrap};
 use crate::{
@@ -137,6 +142,9 @@ pub(in crate::app) struct Screen {
     request: Option<ModelInstallRequest>,
     /// Yes was chosen: the job is stopping.
     stopping: bool,
+    /// Resume was chosen for the paused job, and the service has not
+    /// answered.
+    resuming: bool,
     /// Why an install or a stop did not go through.
     note: Option<String>,
     /// The note says the service is away, so its next answer clears it.
@@ -163,6 +171,7 @@ enum Choice {
     Measure,
     TryAgain,
     CopyDownload,
+    Resume,
     Done,
 }
 
@@ -244,10 +253,10 @@ impl Installs {
     }
 
     /// `models: qwen4-standard 23% · 9m` for the footer while a job runs:
-    /// the newest one that downloads or verifies, else the newest waiting.
-    /// While the service is away the rate and ETA are stale, so it says so
-    /// instead; an install kept in the background before the service
-    /// answered waits for it.
+    /// the newest one that downloads or verifies, else the newest waiting,
+    /// else the newest paused. While the service is away the rate and ETA
+    /// are stale, so it says so instead; an install kept in the background
+    /// before the service answered waits for it.
     pub(in crate::app) fn footer(&self) -> Option<String> {
         let job = self
             .jobs
@@ -257,6 +266,11 @@ impl Installs {
                     job.phase,
                     ModelJobPhase::Checking | ModelJobPhase::Downloading | ModelJobPhase::Verifying
                 )
+            })
+            .or_else(|| {
+                self.jobs
+                    .iter()
+                    .find(|job| running(job.phase) && job.phase != ModelJobPhase::Paused)
             })
             .or_else(|| self.jobs.iter().find(|job| running(job.phase)));
         let Some(job) = job else {
@@ -271,6 +285,7 @@ impl Installs {
             },
             ModelJobPhase::Verifying => format!("verifying {}%", percent(job)),
             ModelJobPhase::Checking => "checking".into(),
+            ModelJobPhase::Paused => format!("paused {}%", percent(job)),
             _ => "queued".into(),
         };
         if away {
@@ -310,6 +325,7 @@ impl Installs {
             job,
             request: None,
             stopping: false,
+            resuming: false,
             note: None,
             note_clears: false,
         });
@@ -397,6 +413,15 @@ impl Installs {
                 }
                 None => Some(Said::Status(reason)),
             },
+            ModelJobsUpdate::ResumeFailed { reason, away } => match &mut self.screen {
+                Some(screen) if screen.resuming => {
+                    screen.resuming = false;
+                    screen.note = Some(reason);
+                    screen.note_clears = away;
+                    None
+                }
+                _ => Some(Said::Status(reason)),
+            },
         }
     }
 
@@ -422,6 +447,9 @@ impl Installs {
             screen.job = Some(newer.clone());
         }
         let job = screen.job.as_ref()?;
+        if job.phase != ModelJobPhase::Paused {
+            screen.resuming = false;
+        }
         if running(job.phase) || !matches!(screen.view, View::Progress | View::Stop) {
             return None;
         }
@@ -449,9 +477,19 @@ impl Screen {
         &self.row.name
     }
 
+    /// Whether the screen's job is paused.
+    fn paused(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.phase == ModelJobPhase::Paused)
+    }
+
     fn choices(&self) -> Vec<Choice> {
         match self.view {
             View::Confirm => vec![Choice::Install, Choice::Back],
+            View::Progress if self.paused() && !self.stopping => {
+                vec![Choice::Resume, Choice::Done]
+            }
             View::Progress => Vec::new(),
             View::Stop => vec![Choice::Yes, Choice::No, Choice::Background],
             View::Result => {
@@ -513,6 +551,7 @@ impl Screen {
             }
             Choice::TryAgain => "Try again",
             Choice::CopyDownload => "Copy download command",
+            Choice::Resume => "Resume",
             Choice::Done => "Done",
         }
     }
@@ -530,6 +569,7 @@ impl Screen {
         self.view = View::Progress;
         self.selected = 0;
         self.stopping = false;
+        self.resuming = false;
         self.note = None;
         self.note_clears = false;
     }
@@ -595,6 +635,16 @@ impl Screen {
                 }
             }
             Choice::No => self.view = View::Progress,
+            Choice::Resume => {
+                if let Some(job) = &self.job
+                    && !self.resuming
+                {
+                    outbox.push(Action::ModelJobs(ModelJobs::Resume(job.id)));
+                    self.resuming = true;
+                    self.note = None;
+                    self.note_clears = false;
+                }
+            }
             Choice::Background => return Effect::Hide,
             Choice::UseForAll => return Effect::UseForAll(row.id.clone()),
             Choice::Measure => return Effect::Measure,
@@ -637,6 +687,7 @@ impl Screen {
             View::Progress => match phase {
                 Some(ModelJobPhase::Downloading) => "Downloading model",
                 Some(ModelJobPhase::Verifying) => "Verifying model",
+                Some(ModelJobPhase::Paused) => "Install paused",
                 _ => "Installing model",
             },
             View::Result => match phase {
@@ -663,6 +714,14 @@ impl Screen {
             Some(ModelJobPhase::Queued) => format!("Yes takes {name} out of the queue."),
             Some(ModelJobPhase::Verifying) => format!("Yes stops verifying {name}."),
             Some(ModelJobPhase::Downloading) => format!("Yes stops downloading {name}."),
+            Some(ModelJobPhase::Paused) => {
+                return format!(
+                    "Yes ends the paused install of {name}. The files downloaded so far are \
+                     kept, and installing it again continues from them. No goes back, and Keep \
+                     in background closes this screen; the install stays paused, as the footer \
+                     shows."
+                );
+            }
             Some(_) => format!("Yes stops installing {name}."),
         };
         format!(
@@ -726,6 +785,10 @@ impl Screen {
         }
         rows.push(Line::raw(""));
         rows.push(match self.view {
+            View::Progress if !choices.is_empty() => hint(
+                &[("↑↓", "navigate"), ("enter", "select"), ("esc", "stop")],
+                muted,
+            ),
             View::Progress => hint(&[("esc", "stop")], muted),
             View::Stop => hint(
                 &[("↑↓", "navigate"), ("enter", "select"), ("esc", "back")],
@@ -825,6 +888,23 @@ impl Screen {
             push_words(
                 rows,
                 "Stopping the install; the files downloaded so far are kept.",
+                " ",
+                width,
+                muted,
+            );
+        } else if self.resuming {
+            push_words(
+                rows,
+                "Asking the Quip service to resume the install.",
+                " ",
+                width,
+                muted,
+            );
+        } else if self.paused() {
+            push_words(
+                rows,
+                "Resume puts the install back in the queue, to continue from the files already \
+                 downloaded; Done leaves it paused.",
                 " ",
                 width,
                 muted,
@@ -1112,9 +1192,12 @@ impl App {
                 let model = safe_text(&id);
                 let started = screen.job.is_some();
                 let request = screen.request.is_some();
+                let paused = screen.paused();
                 installs.screen = None;
                 self.models.modal = None;
-                self.status = if started {
+                self.status = if paused {
+                    format!("{model} stays paused; the footer shows it.")
+                } else if started {
                     format!("{model} keeps installing in the Quip service; the footer shows it.")
                 } else if request {
                     installs.waiting.retain(|waiting| *waiting != id);
@@ -1336,11 +1419,13 @@ impl CatalogRow {
         )
     }
 
-    /// The row's short state while a job runs, as `downloading 23%`.
+    /// The row's short state while a job runs, as `downloading 23%`, or
+    /// `paused 19%`.
     pub(super) fn job_state(job: &ModelJob) -> String {
         match job.phase {
             ModelJobPhase::Downloading => format!("downloading {}%", percent(job)),
             ModelJobPhase::Verifying => format!("verifying {}%", percent(job)),
+            ModelJobPhase::Paused => format!("paused {}%", percent(job)),
             ModelJobPhase::Checking => "checking".into(),
             _ => "queued".into(),
         }
@@ -1359,6 +1444,12 @@ impl CatalogRow {
     pub(super) fn install_detail(&self) -> String {
         let (name, size) = (&self.name, &self.size);
         if let Some(job) = &self.job {
+            if job.phase == ModelJobPhase::Paused {
+                return format!(
+                    "{} Enter shows it, with Resume to continue the install.",
+                    job.message.trim_end()
+                );
+            }
             return format!("{} Enter shows its progress.", job.message.trim_end());
         }
         if let Some(job) = self.shown_failure() {

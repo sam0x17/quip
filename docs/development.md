@@ -7810,10 +7810,21 @@ panel while the service keeps installing. Ctrl+C on the progress screen or the
 question keeps the job in the background at once, so a second Ctrl+C quits
 Quip as from the editor and leaves the job to the service. While a job runs,
 the footer's path line ends with `models: qwen4-standard 23% · 9m` (or
-`verifying 50%`, `checking`, `queued`), except under a dock modal, and
-`/model` shows the job on its row, as `downloading 23%`, where Enter opens
-its progress again; this works from any terminal, since the job belongs to
-the service, and quitting the TUI leaves it running. When the job ends the
+`verifying 50%`, `checking`, `queued`, or `paused 19%` when only a paused
+job is left), except under a dock modal, and `/model` shows the job on its
+row, as `downloading 23%`, where Enter opens its progress again; this works
+from any terminal, since the job belongs to the service, and quitting the TUI
+leaves it running. A job paused with `quip model pause` keeps its screen,
+titled **Install paused**, with its message, bar and bytes, **Resume**, which
+sends `ModelCommand::Resume` and follows the job again once the service
+queues it, and **Done**, which leaves it paused; Esc asks **Stop install?**,
+whose **Yes** ends the paused job and keeps its files, and Keep in background
+or Ctrl+C says `qwen4-standard stays paused; the footer shows it.` A service
+that cannot resume says so on the screen ("This Quip service is older than
+pausing model installs; …"). The TUI offers no pause of its own: Esc's
+**Keep in background** already hides a running download, and the service
+keeps going. A paused job does not change by itself, so the worker reads the
+jobs at the idle pace while only paused ones are left. When the job ends the
 screen shows its result: **Model installed** offers **Use for all agents**,
 which opens `/settings` on the Model row with the model selected, where the
 save switches every agent and restarts the Quip service to load it (without
