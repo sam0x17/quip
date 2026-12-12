@@ -728,12 +728,17 @@ journal format or the library APIs.
   long instruction files after it, is kept in the blob store and the chat's
   record holds its reference, so such a prompt no longer stops the turn with
   "the system prompt exceeds the journal record limit". An unchanged section
-  is not written again. If its blob is lost, a turn that sends the section
-  is blocked with `system section NAME is unavailable (blob SHA256 missing)`
-  until the blob is restored or the prompt changes. The first such section
-  moves the journal to schema 19 and saves a backup of the previous schema.
+  is not written again. A turn whose prompt holds the text of a lost blob
+  writes it again, for every chat that shares it. A blob that cannot be read
+  or stored, such as a corrupt file, which is never overwritten, or a
+  restored copy without mode 0600, blocks a turn that sends the section with
+  `system section NAME is unavailable (blob SHA256 REASON)` until the file is
+  removed or repaired, or the prompt changes. The first such section moves
+  the journal to schema 19 and saves a backup of the previous schema.
   Earlier builds refuse the journal after that; roll back by restoring the
-  backup.
+  backup. A JSONL export of a chat with such a section holds its reference,
+  which builds with protocol 11 or earlier cannot read, so they refuse the
+  file.
 - A turn, `!` command or goal step whose directory or environment snapshot is
   gone, or whose snapshot cannot be read, is refused before anything is
   committed, never run with the daemon's own environment. The message names

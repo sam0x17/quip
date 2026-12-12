@@ -4134,6 +4134,14 @@ The JSONL export is version 1 of Quip's native envelope. One record per line:
   base64 chunks, checked against its SHA-256.
 - `end`: the SHA-256 of every preceding byte.
 
+A system prompt section longer than 64 KiB is exported as the reference to
+its blob, without the blob, since every import replaces the system records
+(see [Project instructions and prompt
+templates](#project-instructions-and-prompt-templates)). Builds from before
+such sections, with local protocol 11 or earlier, cannot read that record:
+they refuse the whole file with `export record N does not match the export
+format`, so import it with this release or a later one.
+
 The export leaves out runs, tool invocations, the full output of `!` commands,
 goals, agents, mail cursors, queued input, model preferences and the captured
 environment. It never includes environment variable values, credentials or auth
@@ -9854,20 +9862,37 @@ longer than 64 KiB (`MAX_INLINE_SECTION_BYTES`) is kept in the blob store as
 and length (`SectionText::Blob`, `{"blob": {...}}` in JSON) in place of the
 text; shorter sections stay in the record as plain strings, byte for byte as
 before. A turn reads and verifies each such section once, and a section whose
-text is unchanged, compared by length and then by its text or SHA-256, writes
-no new record and no new blob. A section longer than 2 MiB still blocks the
-turn as one over the journal record limit. If a section's blob is missing or
-corrupt, a turn that sends the section is blocked with `system section NAME
-is unavailable (blob SHA256 missing)` (or `corrupt`); restore the blob, or
-change the prompt so that a new section replaces it, which needs no read of
-the lost one. A compaction checkpoint keeps the reference. A JSONL export
-keeps it too, as provenance, without the blob: an import replaces the chat's
-system records, and its first turn applies the destination's prompt. The HTML
+text is unchanged, compared by length and then by the text read, writes no
+new record and no new blob. A section longer than 2 MiB still blocks the turn
+as one over the journal record limit. A compaction checkpoint keeps the
+reference.
+
+Chats with the same prompt share one blob. A section whose blob cannot be
+read matches no text, so a turn whose prompt holds that text stores it
+again: a missing blob is written again under the same reference, which
+restores the section for every chat that refers to it, and a changed prompt
+replaces the section without reading it. The store never overwrites a file it
+already holds. If the blob cannot be read or stored, a turn that sends the
+section is blocked with `system section NAME is unavailable (blob SHA256
+REASON)`. REASON is `missing`; `corrupt`, when the file's bytes no longer
+match the SHA-256; `unusable:` with the store's reason, such as `blob storage
+requires private files and directories owned by the current user`; or
+`unreadable:` or `not stored:` with the filesystem error. The blob is the file
+named by that SHA-256 in `blobs/` under the state directory. Remove a corrupt
+one, or restore a good copy, then retry the turn with `/run-resume`. A
+restored copy must be a regular file owned by you with mode 0600 and a single
+link, so copy it with `cp -p` or run `chmod 600` on it, and do not hard-link
+it.
+
+A JSONL export keeps the reference too, as provenance, without the blob: an
+import replaces the chat's system records, and its first turn applies the
+destination's prompt. Builds with local protocol 11 or earlier refuse such a
+file, as [Export and import chats](#export-and-import-chats) says. The HTML
 export shows the text from the local blob store, or `[system section NAME
 unavailable]`. The session RPC shows the section's text like other stored
 text, or `{"blob": {...}}` with the reference when a read asks for
 `blobs: "ref"`. A temporary chat keeps such sections in its in-memory blob
-store.
+store, so they never reach the disk.
 
 The first record that holds a section stored as a blob, a system patch or a
 compaction checkpoint, advances the journal to schema 19, the system-blobs
@@ -9875,9 +9900,10 @@ step, taking any earlier step it lacks on the way, and saves a verified backup
 of the previous schema; a journal whose sections all fit stays where it is.
 The step changes no table: a build from before it would fail to read such a
 record partway through a chat, so it refuses the journal by its schema
-version instead. Roll back past it only by restoring that backup. Session
-pages carry the new form in local protocol 12, so a client or daemon from
-before it gets a version mismatch.
+version instead. Roll back past it only by restoring that backup; the
+earlier build cannot import this release's exports of chats with such a
+section either. Session pages carry the new form in local protocol 12, so a
+client or daemon from before it gets a version mismatch.
 
 Save a template as `.quip/prompts/review.md` in the directory where you
 launch the chat. This example defines a `/review` command.
