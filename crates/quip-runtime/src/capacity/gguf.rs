@@ -14,11 +14,18 @@
 //! [`PlacementRules`] classify each tensor as GPU-resident or host-side under
 //! full offload. Sizes come from the type table of the same llama.cpp
 //! revision, so a layout reproduces the qualified per-file accounting
-//! without loading a model.
+//! without loading a model. A layout also sums the GPU-resident bytes of
+//! each block and of the output layer, and lists the blocks that hold KV
+//! cache: what a layer split across several GPUs places on each device.
+//! A `blk.<n>.` tensor at or past the header's block count is refused as an
+//! invalid header: llama.cpp's loader creates tensors for the declared
+//! blocks only and refuses a file with any other, so such a file never
+//! loads, and its bytes belong to no block, the output layer or the
+//! prediction blocks.
 
 use quip_models::catalog::LLAMA_CPP_CANDIDATE_REVISION;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     fs::File,
     io::{self, BufReader, Read},
@@ -287,6 +294,21 @@ pub struct GgufLayout {
     pub gpu_resident_bytes: u64,
     /// The part of `gpu_resident_bytes` in multi-token prediction blocks.
     pub mtp_bytes: u64,
+    /// GPU-resident bytes of each block, `blk.0` to the last of
+    /// `block_count`, the multi-token prediction blocks included. Empty
+    /// without a block count.
+    pub block_bytes: Vec<u64>,
+    /// The blocks before the multi-token prediction blocks that have an
+    /// `attn_k` tensor, ascending: the blocks that hold KV cache. A
+    /// prediction block may have one too, but holds no KV cache while
+    /// speculative decoding is off.
+    pub attention_blocks: Vec<u32>,
+    /// GPU-resident bytes outside the blocks: the output layer, which the
+    /// pinned build places on the last device of a layer split. For a file
+    /// without a block count, such as a vision projector, every
+    /// GPU-resident byte. With `block_bytes` it sums to
+    /// `gpu_resident_bytes`.
+    pub output_bytes: u64,
     /// Host-side tensors and their bytes, in file order.
     pub host_tensors: Vec<(String, u64)>,
     /// Tensor bytes by type.
@@ -343,10 +365,21 @@ impl GgufLayout {
         };
 
         let block_count = metadata.integer(".block_count");
+        // Every block of a file llama.cpp loads has a tensor, so a count
+        // above the tensor limit cannot describe one; refusing it bounds
+        // the per-block table.
+        if let Some(count) = block_count.filter(|count| *count > limits.max_tensors) {
+            return Err(GgufError::TooMany {
+                what: "blocks",
+                count,
+                limit: limits.max_tensors,
+            });
+        }
         let nextn_predict_layers = metadata.integer(".nextn_predict_layers").unwrap_or(0);
         let first_mtp_block = block_count
             .filter(|_| nextn_predict_layers > 0)
             .map(|blocks| blocks.saturating_sub(nextn_predict_layers));
+        let allocated_blocks = first_mtp_block.or(block_count).unwrap_or(0);
 
         let mut layout = Self {
             version,
@@ -359,9 +392,13 @@ impl GgufLayout {
             tensor_bytes: 0,
             gpu_resident_bytes: 0,
             mtp_bytes: 0,
+            block_bytes: vec![0; block_count.unwrap_or(0) as usize],
+            attention_blocks: Vec::new(),
+            output_bytes: 0,
             host_tensors: Vec::new(),
             type_bytes: BTreeMap::new(),
         };
+        let mut attention = BTreeSet::new();
         let mut expected_offset = 0_u64;
         for tensor in tensors {
             if tensor.offset != expected_offset {
@@ -382,6 +419,16 @@ impl GgufLayout {
             }
             expected_offset = pad(tensor.offset + tensor.bytes, alignment)
                 .ok_or_else(|| invalid(format!("tensor {} overflows its padding", tensor.name)))?;
+            let block = block_tensor(&tensor.name);
+            if let Some((index, _)) = block
+                && let Some(count) = block_count
+                && index >= count
+            {
+                return Err(invalid(format!(
+                    "tensor {} is in block {index}, but the header declares {count} blocks",
+                    tensor.name
+                )));
+            }
 
             layout.tensor_bytes += tensor.bytes;
             *layout.type_bytes.entry(tensor.ggml_type).or_default() += tensor.bytes;
@@ -390,12 +437,21 @@ impl GgufLayout {
                 continue;
             }
             layout.gpu_resident_bytes += tensor.bytes;
-            if first_mtp_block
-                .is_some_and(|first| block_index(&tensor.name).is_some_and(|block| block >= first))
-            {
+            // Without a block count no tensor belongs to a block.
+            let block = block.filter(|_| block_count.is_some());
+            let Some((block, rest)) = block else {
+                layout.output_bytes += tensor.bytes;
+                continue;
+            };
+            layout.block_bytes[block as usize] += tensor.bytes;
+            if first_mtp_block.is_some_and(|first| block >= first) {
                 layout.mtp_bytes += tensor.bytes;
             }
+            if block < allocated_blocks && rest.starts_with("attn_k.") {
+                attention.insert(block as u32);
+            }
         }
+        layout.attention_blocks = attention.into_iter().collect();
         Ok(layout)
     }
 
@@ -410,14 +466,15 @@ impl GgufLayout {
     }
 }
 
-/// The block number of a `blk.<n>.` tensor of the language model.
-fn block_index(name: &str) -> Option<u64> {
+/// The block number of a `blk.<n>.` tensor of the language model, and the
+/// rest of its name, such as `attn_k.weight`.
+fn block_tensor(name: &str) -> Option<(u64, &str)> {
     let rest = name.strip_prefix("blk.")?;
-    let (digits, _) = rest.split_once('.')?;
+    let (digits, rest) = rest.split_once('.')?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok()
+    Some((digits.parse().ok()?, rest))
 }
 
 fn pad(value: u64, alignment: u64) -> Option<u64> {

@@ -80,6 +80,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     // The engine plan, the probe and the idle probe timer read it when the
     // daemon starts.
     ("capacity", ApplyClass::DaemonStart),
+    // Each engine launch reads it.
+    ("capacity.gpus", ApplyClass::NextUse),
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
@@ -132,7 +134,12 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         revision: _,
         auto_update: _,
         execution: _,
-        capacity: _,
+        capacity:
+            crate::settings::CapacitySettings {
+                auto_probe: _,
+                allow_partial_offload: _,
+                gpus: _,
+            },
         system_prompt: _,
         prompt_paths: _,
         theme_paths: _,
@@ -470,6 +477,7 @@ paused_root = "one_turn"
 
 [capacity]
 auto_probe = "idle"
+gpus = ["GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591"]
 
 [model_storage.locations]
 qwen4-standard = "/models/qwen"
@@ -563,6 +571,7 @@ untrusted_content = "prompt"
     const DOCUMENTED_NESTED: &[(&str, ApplyClass)] = &[
         ("agents.mail", ApplyClass::NextUse),
         ("agents.permissions", ApplyClass::Immediate),
+        ("capacity.gpus", ApplyClass::NextUse),
         ("images.auto_resize", ApplyClass::Unused),
     ];
 
@@ -679,6 +688,32 @@ untrusted_content = "prompt"
         assert!(ApplyClass::NextUse > ApplyClass::Immediate);
         assert!(ApplyClass::Immediate > ApplyClass::Client);
         assert!(ApplyClass::Client > ApplyClass::Unused);
+    }
+
+    /// Choosing GPUs takes effect at the next engine launch, so it is saved
+    /// live and no restart is pending, while the rest of `[capacity]`
+    /// still waits for the daemon to start.
+    #[test]
+    fn the_gpu_choice_applies_at_the_next_use_and_the_rest_of_capacity_at_a_restart() {
+        let path = |text: &str| -> Vec<String> { text.split('.').map(str::to_owned).collect() };
+        assert_eq!(class_of(&path("capacity.gpus")), ApplyClass::NextUse);
+        assert_eq!(
+            class_of(&path("capacity.auto_probe")),
+            ApplyClass::DaemonStart
+        );
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.capacity.gpus =
+            crate::capacity::host::GpuChoice::listed(["GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591"]);
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(paths(&found), [("capacity.gpus", ApplyClass::NextUse)]);
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+        assert!(applies_live(&found[0], false));
+        after.capacity.auto_probe = quip_types::AutoProbe::Idle;
+        assert_eq!(
+            restart_pending(&before, &after).unwrap(),
+            ["capacity.auto_probe"]
+        );
     }
 
     #[test]

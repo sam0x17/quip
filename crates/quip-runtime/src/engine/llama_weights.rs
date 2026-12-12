@@ -91,26 +91,91 @@ fn check_layout(
 }
 
 /// Whether a file's header layout reproduces its pinned GPU-resident and
-/// multi-token prediction bytes. A difference means the backend's placement
-/// rules or the file changed, so the capacity plan's inputs are wrong.
+/// multi-token prediction bytes and, for weights whose pin records it, the
+/// layer layout: each block's GPU-resident bytes, the blocks that hold KV
+/// cache and the output layer's bytes. A difference means the backend's
+/// placement rules or the file changed, so the capacity plan's inputs are
+/// wrong.
 pub fn layout_matches_pin(
     path: &str,
     layout: &GgufLayout,
     pinned: LinuxFileBytes,
 ) -> Result<(), String> {
-    if layout.gpu_resident_bytes == pinned.gpu_resident && layout.mtp_bytes == pinned.mtp {
-        return Ok(());
+    let revision = &LLAMA_CPP_PLACEMENT.backend_revision[..9];
+    let mismatch = |read: String, recorded: String| {
+        Err(format!(
+            "{path} {read}, under the placement of llama.cpp {revision}, but its pin records \
+             {recorded}; the backend's placement rules or the file changed"
+        ))
+    };
+    if layout.gpu_resident_bytes != pinned.gpu_resident || layout.mtp_bytes != pinned.mtp {
+        return mismatch(
+            format!(
+                "puts {} bytes on the GPU, {} of them in the prediction block",
+                grouped(layout.gpu_resident_bytes),
+                grouped(layout.mtp_bytes),
+            ),
+            format!(
+                "{} and {}",
+                grouped(pinned.gpu_resident),
+                grouped(pinned.mtp)
+            ),
+        );
     }
-    Err(format!(
-        "{path} puts {} bytes on the GPU, {} of them in the prediction block, under the \
-         placement of llama.cpp {}, but its pin records {} and {}; the backend's placement \
-         rules or the file changed",
-        grouped(layout.gpu_resident_bytes),
-        grouped(layout.mtp_bytes),
-        &LLAMA_CPP_PLACEMENT.backend_revision[..9],
-        grouped(pinned.gpu_resident),
-        grouped(pinned.mtp),
-    ))
+    let Some(pin) = pinned.layer_layout else {
+        return Ok(());
+    };
+    let allocated = (layout.block_bytes.len() as u64).saturating_sub(layout.nextn_predict_layers);
+    if layout.block_bytes.len() != pin.block_bytes.len()
+        || allocated != u64::from(pin.allocated_blocks)
+    {
+        let counts = |blocks: usize, allocated: u64| {
+            format!(
+                "{blocks} {}, {allocated} allocated",
+                if blocks == 1 { "block" } else { "blocks" }
+            )
+        };
+        return mismatch(
+            format!("has {}", counts(layout.block_bytes.len(), allocated)),
+            counts(pin.block_bytes.len(), u64::from(pin.allocated_blocks)),
+        );
+    }
+    if let Some((block, (read, recorded))) = layout
+        .block_bytes
+        .iter()
+        .zip(pin.block_bytes)
+        .enumerate()
+        .find(|(_, (read, recorded))| read != recorded)
+    {
+        return mismatch(
+            format!("puts {} bytes of block {block} on the GPU", grouped(*read)),
+            grouped(*recorded),
+        );
+    }
+    if layout.attention_blocks != pin.attention_blocks {
+        let blocks = |blocks: &[u32]| match blocks {
+            [] => "no block".to_owned(),
+            [block] => format!("block {block}"),
+            blocks => {
+                let list: Vec<String> = blocks.iter().map(u32::to_string).collect();
+                format!("blocks {}", list.join(", "))
+            }
+        };
+        return mismatch(
+            format!("holds KV cache in {}", blocks(&layout.attention_blocks)),
+            blocks(pin.attention_blocks),
+        );
+    }
+    if layout.output_bytes != pin.output_bytes {
+        return mismatch(
+            format!(
+                "puts {} bytes of its output layer on the GPU",
+                grouped(layout.output_bytes)
+            ),
+            grouped(pin.output_bytes),
+        );
+    }
+    Ok(())
 }
 
 fn grouped(value: u64) -> String {
@@ -239,11 +304,20 @@ mod tests {
         GgmlType,
         writer::{GgufFile, Value},
     };
+    use quip_models::catalog::LayerLayout;
     use sha2::{Digest, Sha256};
     use std::{fs, os::unix::fs::DirBuilderExt};
 
     const WEIGHTS: &str = "model-Q3_K_M.gguf";
     const PROJECTOR: &str = "mmproj-f16.gguf";
+    /// The layer layout of [`write`]'s weights: blk.0 holds KV cache and
+    /// blk.1 is the prediction block.
+    const LAYOUT: LayerLayout = LayerLayout {
+        block_bytes: &[512, 256],
+        allocated_blocks: 1,
+        attention_blocks: &[0],
+        output_bytes: 0,
+    };
 
     /// A small weights file whose last block is a prediction block, and a
     /// projector, written in full.
@@ -254,7 +328,7 @@ mod tests {
             .with("qwen4exp.nextn_predict_layers", Value::U32(1))
             .tensor("token_embd.weight", GgmlType::Q8_0, &[64, 4])
             .tensor("per_layer_token_embd.weight", GgmlType::Q4_0, &[64, 4])
-            .tensor("blk.0.attn_q.weight", GgmlType::F16, &[16, 16])
+            .tensor("blk.0.attn_k.weight", GgmlType::F16, &[16, 16])
             .tensor("blk.1.nextn.eh_proj.weight", GgmlType::F16, &[16, 8]);
         let projector = GgufFile::new()
             .with("general.architecture", Value::Str("clip".into()))
@@ -301,11 +375,13 @@ mod tests {
                 size: size(WEIGHTS),
                 gpu_resident,
                 mtp: 256,
+                layer_layout: Some(&LAYOUT),
             },
             projector_bytes: LinuxFileBytes {
                 size: size(PROJECTOR),
                 gpu_resident: 128,
                 mtp: 0,
+                layer_layout: None,
             },
         }
     }
@@ -400,6 +476,129 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_layout_that_disagrees_with_the_pin_is_a_setup_error_without_a_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, weights) = directories(root.path());
+        let manifest = write(&weights, None);
+        let pinned_with = |gpu_resident: u64, layout: LayerLayout| {
+            let mut pinned = files(&manifest, gpu_resident);
+            pinned.weights_bytes.layer_layout = Some(Box::leak(Box::new(layout)));
+            pinned
+        };
+        let refused = |layout: LayerLayout| {
+            let pinned = pinned_with(768, layout);
+            let error = verify(&config, &weights, &manifest, &pinned).unwrap_err();
+            assert!(matches!(error, LlamaWeightsError::Content(_)));
+            assert_eq!(fs::read_dir(&config).unwrap().count(), 0, "no receipt");
+            error.to_string()
+        };
+        assert_eq!(
+            refused(LayerLayout {
+                block_bytes: &[500, 268],
+                ..LAYOUT
+            }),
+            "model-Q3_K_M.gguf puts 512 bytes of block 0 on the GPU, under the placement of \
+             llama.cpp aa16847d7, but its pin records 500; the backend's placement rules or \
+             the file changed"
+        );
+        assert_eq!(
+            refused(LayerLayout {
+                block_bytes: &[512, 256, 0],
+                ..LAYOUT
+            }),
+            "model-Q3_K_M.gguf has 2 blocks, 1 allocated, under the placement of llama.cpp \
+             aa16847d7, but its pin records 3 blocks, 1 allocated; the backend's placement \
+             rules or the file changed"
+        );
+        assert_eq!(
+            refused(LayerLayout {
+                allocated_blocks: 2,
+                ..LAYOUT
+            }),
+            "model-Q3_K_M.gguf has 2 blocks, 1 allocated, under the placement of llama.cpp \
+             aa16847d7, but its pin records 2 blocks, 2 allocated; the backend's placement \
+             rules or the file changed"
+        );
+        assert_eq!(
+            refused(LayerLayout {
+                block_bytes: &[768],
+                allocated_blocks: 1,
+                attention_blocks: &[0],
+                output_bytes: 0,
+            }),
+            "model-Q3_K_M.gguf has 2 blocks, 1 allocated, under the placement of llama.cpp \
+             aa16847d7, but its pin records 1 block, 1 allocated; the backend's placement \
+             rules or the file changed"
+        );
+        assert_eq!(
+            refused(LayerLayout {
+                attention_blocks: &[],
+                ..LAYOUT
+            }),
+            "model-Q3_K_M.gguf holds KV cache in block 0, under the placement of llama.cpp \
+             aa16847d7, but its pin records no block; the backend's placement rules or the \
+             file changed"
+        );
+        assert_eq!(
+            refused(LayerLayout {
+                attention_blocks: &[0, 1],
+                ..LAYOUT
+            }),
+            "model-Q3_K_M.gguf holds KV cache in block 0, under the placement of llama.cpp \
+             aa16847d7, but its pin records blocks 0, 1; the backend's placement rules or the \
+             file changed"
+        );
+        assert_eq!(
+            refused(LayerLayout {
+                output_bytes: 64,
+                ..LAYOUT
+            }),
+            "model-Q3_K_M.gguf puts 0 bytes of its output layer on the GPU, under the \
+             placement of llama.cpp aa16847d7, but its pin records 64; the backend's placement \
+             rules or the file changed"
+        );
+        // The GPU-resident bytes are compared first, with their own text.
+        let both = pinned_with(
+            769,
+            LayerLayout {
+                output_bytes: 64,
+                ..LAYOUT
+            },
+        );
+        assert!(
+            verify(&config, &weights, &manifest, &both)
+                .unwrap_err()
+                .to_string()
+                .starts_with(
+                    "model-Q3_K_M.gguf puts 768 bytes on the GPU, 256 of them in the \
+                     prediction block,"
+                )
+        );
+
+        // Verified files that a release with layout pins reads again are
+        // refused the same way when the layout differs.
+        let matching = files(&manifest, 768);
+        verify(&config, &weights, &manifest, &matching).unwrap();
+        let changed = pinned_with(
+            768,
+            LayerLayout {
+                attention_blocks: &[1],
+                ..LAYOUT
+            },
+        );
+        assert!(matches!(
+            verified_model::check_verified_contents(
+                &config,
+                &weights,
+                pin(),
+                &manifest,
+                &|a, f| check_layout(&changed, a, f)
+            ),
+            Err(LlamaWeightsError::Content(_))
+        ));
+    }
+
+    #[test]
     fn a_manifest_file_without_pinned_placement_bytes_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let (config, weights) = directories(root.path());
@@ -438,6 +637,7 @@ mod tests {
         for entry in quip_models::catalog::MODEL_CATALOG {
             let files = linux_model_files(&entry);
             assert!(files.weights_bytes.gpu_resident > files.weights_bytes.mtp);
+            let pinned = files.weights_bytes.layer_layout.unwrap();
             let layout = GgufLayout {
                 version: 3,
                 architecture: Some("qwen4exp".into()),
@@ -449,15 +649,34 @@ mod tests {
                 tensor_bytes: 0,
                 gpu_resident_bytes: 17_644_137_984,
                 mtp_bytes: 486_792_192,
+                block_bytes: pinned.block_bytes.to_vec(),
+                attention_blocks: pinned.attention_blocks.to_vec(),
+                output_bytes: 548_765_696,
                 host_tensors: Vec::new(),
                 type_bytes: Default::default(),
             };
             layout_matches_pin(files.weights, &layout, files.weights_bytes).unwrap();
             let shifted = GgufLayout {
                 mtp_bytes: 0,
-                ..layout
+                ..layout.clone()
             };
             assert!(layout_matches_pin(files.weights, &shifted, files.weights_bytes).is_err());
+            // Bytes moved from one block to the next keep the totals but
+            // not the layout.
+            let mut moved = layout.clone();
+            moved.block_bytes[19] -= 1;
+            moved.block_bytes[20] += 1;
+            assert_eq!(
+                layout_matches_pin(files.weights, &moved, files.weights_bytes).unwrap_err(),
+                format!(
+                    "{} puts 388,054,015 bytes of block 19 on the GPU, under the placement of \
+                     llama.cpp aa16847d7, but its pin records 388,054,016; the backend's \
+                     placement rules or the file changed",
+                    files.weights
+                )
+            );
+            // A projector's pin records no layer layout.
+            assert!(files.projector_bytes.layer_layout.is_none());
         }
     }
 }

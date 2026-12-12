@@ -678,7 +678,7 @@ async fn serve_inner(
                     let timer = auto_probe.as_mut().expect("automatic probe timer");
                     if !timer.elapsed() { continue; }
                     let Some(controller) = engine.take() else { continue };
-                    if controller.auto_probe_due(&paths).is_err() {
+                    if controller.auto_probe_due(&paths).await.is_err() {
                         engine = Some(controller);
                         continue;
                     }

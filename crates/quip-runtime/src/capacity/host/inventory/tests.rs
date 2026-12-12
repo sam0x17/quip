@@ -1,0 +1,294 @@
+use super::*;
+use crate::capacity::host::{
+    LinuxFacts, PlatformFacts,
+    gpu::tests::{FIRST, FakeGpus, SECOND, THIRD, details, device},
+    linux::KernelGpu,
+};
+use std::os::unix::fs::PermissionsExt;
+
+const RTX_4090: &str = "NVIDIA GeForce RTX 4090";
+const DRIVER: &str = "595.91.07";
+
+fn rtx_4090(uuid: &str) -> GpuDevice {
+    device(uuid, RTX_4090, "8.9", 24_564, DRIVER)
+}
+
+/// A Linux host whose NVIDIA kernel module lists `uuids` under `driver`.
+fn host(uuids: &[&str], driver: &str) -> HostFacts {
+    HostFacts {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        platform: PlatformFacts::Linux(LinuxFacts {
+            memory_total_kib: Some(65_520_244),
+            cpu: None,
+            gpus: uuids
+                .iter()
+                .map(|uuid| KernelGpu {
+                    model: RTX_4090.into(),
+                    uuid: Some((*uuid).into()),
+                })
+                .collect(),
+            driver: Some(driver.into()),
+        }),
+    }
+}
+
+fn set(legacy: Option<&str>, used: &[&str]) -> GpuSetFacts {
+    GpuSetFacts {
+        listed: 2,
+        legacy: legacy.map(Into::into),
+        used: used.iter().map(|uuid| (*uuid).into()).collect(),
+    }
+}
+
+/// The token is absent while the launch uses the legacy GPU alone, so
+/// receipts measured before the setting stay current, and present for any
+/// other set. Its digest is pinned.
+#[test]
+fn the_set_token_names_any_set_but_the_legacy_gpu_alone() {
+    assert_eq!(GpuSetFacts::default().token(), None);
+    assert_eq!(set(Some(FIRST), &[FIRST]).token(), None);
+    assert_eq!(
+        set(Some(&FIRST.to_ascii_uppercase()), &[FIRST]).token(),
+        None
+    );
+    assert_eq!(set(None, &[]).token(), None);
+    assert_eq!(
+        set(Some(FIRST), &[SECOND]).token().as_deref(),
+        Some("gpus:1-152447ce")
+    );
+    assert_eq!(
+        set(None, &[SECOND]).token().as_deref(),
+        Some("gpus:1-152447ce")
+    );
+    // The digest follows the CUDA order and ignores case.
+    assert_eq!(
+        set(Some(FIRST), &[FIRST, SECOND]).token().as_deref(),
+        Some("gpus:2-01d2998b")
+    );
+    assert_eq!(
+        set(Some(FIRST), &[SECOND, FIRST]).token().as_deref(),
+        Some("gpus:2-569da1f9")
+    );
+    assert_eq!(
+        set(Some(FIRST), &[&SECOND.to_ascii_uppercase()])
+            .token()
+            .as_deref(),
+        Some("gpus:1-152447ce")
+    );
+    assert_eq!(GpuFacts::Unknown.token(), None);
+    assert_eq!(GpuFacts::default().token(), None);
+}
+
+#[test]
+fn a_revision_word_names_the_set_wherever_it_stands() {
+    assert_eq!(
+        split_gpu_token("aa16847d7 bin:1 cuda:2 preset:3"),
+        ("aa16847d7 bin:1 cuda:2 preset:3".into(), None)
+    );
+    assert_eq!(
+        split_gpu_token("aa16847d7 bin:1 cuda:2 preset:3 gpus:2-3f9a1c0e"),
+        (
+            "aa16847d7 bin:1 cuda:2 preset:3".into(),
+            Some("gpus:2-3f9a1c0e")
+        )
+    );
+    assert_eq!(
+        split_gpu_token("aa16847d7 gpus:1-3f9a1c0e bin:1 plan:01234567"),
+        (
+            "aa16847d7 bin:1 plan:01234567".into(),
+            Some("gpus:1-3f9a1c0e")
+        )
+    );
+    assert_eq!(token_gpu_count(None), Some(1));
+    assert_eq!(token_gpu_count(Some("gpus:2-3f9a1c0e")), Some(2));
+    assert_eq!(token_gpu_count(Some("gpus:x-3f9a1c0e")), None);
+}
+
+/// Detection sorts the GPUs as the engine does and writes the cache only
+/// on a host that lists more than one, owner-only.
+#[test]
+fn detection_writes_the_inventory_cache_only_on_a_host_with_several_gpus() {
+    let state = tempfile::tempdir().unwrap();
+    let cache = state.path().join("capacity/gpus.json");
+    let one = FakeGpus {
+        devices: vec![rtx_4090(FIRST)],
+        details: Some(Vec::new()),
+        ..FakeGpus::default()
+    };
+    let detected = GpuSetFacts::detect(
+        state.path(),
+        &host(&[FIRST], DRIVER),
+        &one,
+        EligibilityOptions::default(),
+        &GpuChoice::All,
+    )
+    .unwrap();
+    assert_eq!(detected.facts().used, [FIRST]);
+    assert_eq!(detected.facts().token(), None);
+    assert!(!cache.exists());
+
+    let two = FakeGpus {
+        devices: vec![rtx_4090(SECOND), rtx_4090(FIRST)],
+        details: Some(vec![details(
+            FIRST,
+            ComputeMode::ExclusiveProcess,
+            None,
+            true,
+        )]),
+        ..FakeGpus::default()
+    };
+    let detected = GpuSetFacts::detect(
+        state.path(),
+        &host(&[FIRST, SECOND], DRIVER),
+        &two,
+        EligibilityOptions::default(),
+        &GpuChoice::listed([SECOND]),
+    )
+    .unwrap();
+    assert_eq!(detected.devices, two.devices);
+    assert_eq!(detected.facts(), set(Some(FIRST), &[SECOND]));
+    let mode = std::fs::metadata(&cache).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let text = std::fs::read_to_string(&cache).unwrap();
+    assert!(text.contains("\"schema_version\": 1"), "{text}");
+    assert!(
+        text.contains("\"compute_mode\": \"Exclusive_Process\""),
+        "{text}"
+    );
+    assert!(text.len() <= MAX_GPU_INVENTORY_BYTES);
+
+    // A failed device query is an error and leaves the cache alone.
+    let failing = FakeGpus {
+        devices_error: Some(io::ErrorKind::TimedOut),
+        ..FakeGpus::default()
+    };
+    assert!(
+        GpuSetFacts::detect(
+            state.path(),
+            &host(&[FIRST, SECOND], DRIVER),
+            &failing,
+            EligibilityOptions::default(),
+            &GpuChoice::All,
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), text);
+}
+
+/// The cached set takes no inventory, so it cannot run `nvidia-smi`. It
+/// reads nothing on a host with at most one GPU, uses a cache that matches
+/// `/proc`, and is unknown when the cache is missing, names other GPUs or
+/// another driver.
+#[test]
+fn the_cached_set_reads_only_proc_and_a_cache_that_matches_it() {
+    let state = tempfile::tempdir().unwrap();
+    let options = EligibilityOptions::default();
+    let mac = HostFacts {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        platform: PlatformFacts::Other,
+    };
+    assert_eq!(
+        GpuSetFacts::cached(state.path(), &mac, options, &GpuChoice::All),
+        GpuFacts::default()
+    );
+    let single = GpuSetFacts::cached(
+        state.path(),
+        &host(&[FIRST], DRIVER),
+        options,
+        &GpuChoice::listed([SECOND]),
+    );
+    assert_eq!(single.token(), None);
+    assert_eq!(single.known().unwrap().listed, 1);
+
+    let pair = host(&[FIRST, SECOND], DRIVER);
+    assert_eq!(
+        GpuSetFacts::cached(state.path(), &pair, options, &GpuChoice::All),
+        GpuFacts::Unknown
+    );
+    // The legacy GPU is in MIG mode, which only the details show: the
+    // cached set uses the other GPU, as detection and the engine do.
+    let inventory = FakeGpus {
+        devices: vec![rtx_4090(FIRST), rtx_4090(SECOND)],
+        details: Some(vec![
+            details(FIRST, ComputeMode::Default, Some(true), false),
+            details(SECOND, ComputeMode::Default, None, false),
+        ]),
+        ..FakeGpus::default()
+    };
+    let detected =
+        GpuSetFacts::detect(state.path(), &pair, &inventory, options, &GpuChoice::All).unwrap();
+    let cached = GpuSetFacts::cached(state.path(), &pair, options, &GpuChoice::All);
+    assert_eq!(cached, GpuFacts::Known(detected.facts()));
+    assert_eq!(cached.known().unwrap().used, [SECOND]);
+    assert_eq!(cached.token().as_deref(), Some("gpus:1-152447ce"));
+    // The cache serves any choice and options.
+    let first_only = GpuSetFacts::cached(state.path(), &pair, options, &GpuChoice::listed([FIRST]));
+    assert_eq!(first_only.known().unwrap().used, Vec::<String>::new());
+    // UUIDs compare without regard to case.
+    let upper = host(&[&FIRST.to_ascii_uppercase(), SECOND], DRIVER);
+    assert_eq!(
+        GpuSetFacts::cached(state.path(), &upper, options, &GpuChoice::All),
+        cached
+    );
+
+    // Another GPU, one fewer of several, or another driver makes it
+    // outdated.
+    for outdated in [
+        host(&[FIRST, THIRD], DRIVER),
+        host(&[FIRST, SECOND, THIRD], DRIVER),
+        host(&[FIRST, SECOND], "600.12.01"),
+    ] {
+        assert_eq!(
+            GpuSetFacts::cached(state.path(), &outdated, options, &GpuChoice::All),
+            GpuFacts::Unknown
+        );
+    }
+    // A GPU the driver has not initialized has no UUID to compare.
+    let mut uninitialized = pair.clone();
+    if let PlatformFacts::Linux(linux) = &mut uninitialized.platform {
+        linux.gpus[1].uuid = None;
+    }
+    assert_eq!(
+        GpuSetFacts::cached(state.path(), &uninitialized, options, &GpuChoice::All),
+        GpuFacts::Unknown
+    );
+
+    // A cache from a later format, or one that is not a cache, is unknown.
+    let cache = state.path().join("capacity/gpus.json");
+    let text = std::fs::read_to_string(&cache).unwrap();
+    std::fs::write(
+        &cache,
+        text.replace("\"schema_version\": 1", "\"schema_version\": 2"),
+    )
+    .unwrap();
+    assert_eq!(
+        GpuSetFacts::cached(state.path(), &pair, options, &GpuChoice::All),
+        GpuFacts::Unknown
+    );
+    std::fs::write(&cache, "not json").unwrap();
+    assert_eq!(
+        GpuSetFacts::cached(state.path(), &pair, options, &GpuChoice::All),
+        GpuFacts::Unknown
+    );
+}
+
+/// Only managed llama.cpp reads the cache for saved settings.
+#[test]
+fn saved_settings_read_the_cache_only_for_managed_llama() {
+    let state = tempfile::tempdir().unwrap();
+    let pair = host(&[FIRST, SECOND], DRIVER);
+    let llama = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+        ..Settings::default()
+    };
+    assert_eq!(
+        GpuFacts::cached_for(&llama, state.path(), &pair),
+        GpuFacts::Unknown
+    );
+    assert_eq!(
+        GpuFacts::cached_for(&Settings::default(), state.path(), &pair),
+        GpuFacts::default()
+    );
+}

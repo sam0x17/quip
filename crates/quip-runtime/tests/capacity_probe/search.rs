@@ -165,6 +165,7 @@ fn target() -> CapacityTarget {
         fallback: MODEL_LIMIT,
         instances: InstancePolicy::Automatic { max: 1 },
         allow_partial_offload: false,
+        gpus: Default::default(),
     }
 }
 

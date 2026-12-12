@@ -147,7 +147,7 @@ impl ProbeRouter {
     /// the model needs before any context refuses the start with
     /// [`LlamaError::GpuRefused`] before anything is staged.
     pub async fn start(config: LlamaConfig, preset: ProbePreset) -> Result<Self, LlamaError> {
-        let device = GpuDevice::select(config.gpu).await?;
+        let device = GpuDevice::launched_on(config.gpu_reading.as_deref())?;
         Self::launch(config, preset, Some(device)).await
     }
 

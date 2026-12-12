@@ -308,7 +308,8 @@ a file that sets it, so remove it before rolling back to one.
 `settings update --stdin` for a complete TOML document,
 `settings update --system-prompt-stdin` for just the custom prompt, or
 `settings set PATH VALUE` for one setting, such as
-`settings set ui.tui_mode regular` or
+`settings set ui.tui_mode regular`, `settings set capacity.gpus 0,1`,
+`settings set capacity.gpus all` or
 `settings set 'thinking.models."qwen3.5"' low`. `PATH` is a dotted TOML key;
 quote a key that contains a dot. `VALUE` is read as a TOML literal (`false`,
 `5`, `"text"`) when the setting accepts it, and otherwise as text.
@@ -340,9 +341,9 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
-| `next_daemon_start` | `[execution]`, `[capacity]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
+| `next_daemon_start` | `[execution]`, `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
@@ -713,7 +714,12 @@ largest stable context, its date, and the profile it applies to:
   the backend allocates, apart from the context and output sizes. For
   llama.cpp it also names the server binary and the CUDA runtime, and the
   digest covers the installed tier's files and the rules that judge a load
-  fully on the GPU;
+  fully on the GPU. When the launch does not use the one GPU earlier
+  releases picked, the qualified model with the lowest UUID, it ends with
+  ` gpus:<count>-<8 hex>`, the first digits of SHA-256 over
+  `quip-gpu-set-v1` and each used GPU's UUID in CUDA order, so measurements
+  of different GPUs never mix while receipts of a host that uses that GPU
+  stay current;
 - the model weights and, for GGUF weights, the installed quantization tier;
 - the instance count and PLE offload.
 
@@ -734,9 +740,33 @@ per process, as inputs to a memory budget. Inside a container with its own
 cgroup namespace, such as `docker run --memory 64g`, the container's limit sits
 at the root of the visible cgroup tree, and it counts as well.
 
+Naming the GPUs a launch uses takes `nvidia-smi`, which the terminal must not
+wait for. The daemon reads the inventory with it once for each engine launch,
+probe, automatic-probe check and capacity it shows while the engine is
+stopped, on a blocking thread, and keys the receipt from that one reading;
+the router, and every router of a probe, loads on the first GPU that reading
+uses, so a receipt always names the GPU it was measured on. When the
+inventory cannot be read, the launch fails as it did before the setting, and
+on a host that lists more than one GPU no receipt applies and no probe
+starts. `quip doctor`, `quip probe --plan` and `quip settings set
+capacity.gpus` read it too. Each reading on a host that lists more than one
+GPU writes `capacity/gpus.json`: owner-only, at most 16 KiB, schema 1, with
+the device and detail rows and the `/proc` driver version. Every other
+receipt lookup, `/settings` among them, reads only `/proc` and that file. A
+host that lists at most one GPU reads nothing more. On one that lists
+several, a cache that is missing or names other GPUs or another driver
+leaves the set unknown, and the lookup finds no receipt, rather than the one
+measured for the GPU earlier releases chose, until the next daemon reading
+or doctor run refreshes the cache. Older builds never open the file.
+
 The daemon ignores a receipt for a different host or profile, or one below
 the 16,384-token minimum, and the doctor reports a notice that names the
-changed fields, such as `host and backend revision`. Receipts written before
+changed fields, such as `host and backend revision`. A change of only the
+GPUs used reads as `GPUs used GPU-e97ced9a… → GPU-f3a81c52…`, with the
+preset that changes with it left unnamed; a receipt whose GPUs are known only
+by digest names their count, such as `1 GPU`. When either side lists more
+than one GPU, the per-GPU facts read as one change compared as sets, such as
+`GPUs listed GPU-e97ced9a… → GPU-e97ced9a… and GPU-f3a81c52…`. Receipts written before
 the macOS and driver facts joined the host digest are ignored the same way.
 An automatic instance count accepts a receipt measured with any count this
 host can run, and the launch then runs that count. The daemon reads settings
@@ -825,7 +855,9 @@ no edit for them.
 `quip probe --plan` shows what the automatic probe would choose on this host.
 It starts no daemon or engine and writes no file. It prints the host facts,
 whether the host meets the managed backend's requirements, the capacity
-receipt with the reason it is missing or stale, the pins, and the predicted
+receipt with the reason it is missing or stale, the pins, which for managed
+llama.cpp on Linux include `GPUs: all` or the chosen GPUs' labels (`pins.gpus`
+in JSON, `"all"` or a list), and the predicted
 quantization tier, context and instance count with the reasons. It also prints
 the fallback for an automatic profile without a matching receipt and how long
 a probe would stop the model: on a Mac about 8 minutes, usually under 20 and
@@ -928,10 +960,11 @@ run until it ends and prints the context and instances before and after:
 
 Capacity settings live in a `[capacity]` table, written only when a value
 differs from its default; builds before it refuse a file that has the table,
-so remove it before rolling back. `quip daemon rollback` says so after it
-restores the registration, naming the `quip settings set` commands that
-return each key to its default, which removes the table. `quip settings set`
-changes both keys:
+so remove it before rolling back. Builds from before `gpus` refuse that key
+too, so remove it, or set it to `all`, before rolling back to one of them.
+`quip daemon rollback` says so after it restores the registration, naming
+the `quip settings set` commands that return each key to its default, which
+removes the table. `quip settings set` changes every key:
 
 - `auto_probe = "prompt" | "idle" | "off"`, default `"prompt"`. Under
   `prompt` a missing or stale receipt is said in doctor, `quip status`, the
@@ -961,6 +994,48 @@ changes both keys:
   the ceiling entirely on the GPU whatever the setting says, so the preset
   digest that names a receipt's backend build leaves it out, and changing it
   keeps the receipt.
+- `gpus`, managed llama.cpp on Linux: the GPUs the model may use. Left out,
+  or `"all"`, it is every GPU that can run the model, including one added
+  later; otherwise it is a list of 1 to 16 NVIDIA GPU UUIDs in lowercase,
+  such as `["GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591"]`, which need not be
+  installed now. A file with an empty list, an entry that is not such a
+  UUID, a repeated entry or more than 16 entries is refused with a message
+  that names the key and never the value. Each engine launch reads it, so a
+  change applies at the next engine start, `quip engine restart` or a
+  probe's relaunch, without a daemon restart. If the settings file cannot be
+  read at a launch, the engine keeps the choice it read last and logs
+  `capacity.gpus could not be read (…); the engine keeps the previous GPU
+  choice.` This release still runs the model on one GPU: the first chosen
+  GPU that can run it, in CUDA order (qualified models first, then each by
+  ascending UUID), which is the GPU earlier releases chose whenever that GPU
+  is chosen. The daemon's host check judges every GPU the host lists, so a
+  choice none of whose GPUs can run, after a GPU was removed or changed
+  mode, does not keep the daemon from starting: the engine stays stopped
+  and the daemon logs `the engine did not start: none of the GPUs in
+  capacity.gpus can run managed llama.cpp: …`, with the command that
+  chooses every GPU; `quip engine start` reports the same error until the
+  choice names a GPU the host can use, and the doctor's `gpus` check names
+  each chosen GPU and why the model cannot use it.
+
+  `quip settings set capacity.gpus` takes `all`, which removes the key as
+  `--unset` does, `nvidia-smi` indexes such as `0,1`, UUID prefixes of at
+  least 8 hexadecimal digits such as `GPU-e97ced9a`, the labels `quip
+  doctor` and `quip probe --plan` print, such as `GPU 1 (GPU-f3a81c52…)` or
+  `GPU-f3a81c52…`, which name the GPU by the start of its UUID, full UUIDs,
+  or a TOML array of them, and saves the full UUIDs, lowercase and sorted.
+  It reads the GPUs with `nvidia-smi` and refuses a list on another backend
+  or host, an index or prefix that names no listed GPU, a GPU that cannot
+  run the model, such as `capacity.gpus: GPU 2 cannot run the model:
+  compute 6.1, needs 8.9`, and a choice that leaves no listed GPU the
+  model can use:
+  `capacity.gpus must include at least one GPU this host can use: GPU 0
+  (GPU-e97ced9a…) or GPU 1 (GPU-f3a81c52…)`. A full UUID the driver does not
+  list is kept beside one it does. When the GPUs cannot be listed, full UUIDs
+  are saved unchecked and an index or prefix is refused. The receipt's
+  `notes` say which GPU the engine uses from its next start and the context
+  it runs at until a probe measures the choice, whether the choice names
+  every listed GPU, so a GPU added later is left out, and which chosen GPUs
+  the driver does not list.
 
 The daemon keeps the engine's capacity health in
 `capacity/health-<backend>-<model>.json`, for the receipt the engine runs
@@ -3124,6 +3199,21 @@ line, on a Mac and on x86_64 Linux. On Linux, facts that do not refuse the
 host, such as a GPU that drives a display, appear as notices in setup, in the
 doctor's `managed_backend_host` line and in the daemon's log.
 
+For managed llama.cpp on x86_64 Linux, the doctor's `gpus` check lists every
+GPU the driver lists, which one the model uses and why each other one is not
+used, so the `capacity.gpus` choice is always visible:
+
+```
+[ok] gpus  2 GPUs listed; the model uses GPU 0 (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, every layer, the vision projector and the output layer; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: not used, this build runs the model on one GPU.
+```
+
+A GPU the choice leaves out reads `not chosen in capacity.gpus`, and the
+header says `the model uses GPU 1 only (capacity.gpus lists 1)`. The check is
+a notice when a listed GPU cannot run the model (`not used, compute 6.1, needs
+8.9`), when a chosen GPU is not listed (`GPU-0b3c56a1… is chosen in
+capacity.gpus but the NVIDIA driver does not list it.`), when no GPU can be
+used, or when the GPUs cannot be listed.
+
 On Linux the check also plans the quantization tier from the selected GPU's
 free memory, counting Quip's own loaded worker as free, and then checks the
 disk space the chosen tier's weights still need where setup puts them, so a
@@ -3151,9 +3241,14 @@ say the GPU is unqualified.`
 On Linux, setup also reads the header of each verified GGUF weights file, after
 hashing it and again when a rerun reuses it. It refuses weights whose
 GPU-resident bytes, under the placement rules of the pinned llama.cpp build,
-differ from the pinned value, because the file or those rules changed. The
-header read is bounded: at most 64 MiB, 65,536 tensors and 4,096 metadata
-entries ([capacity planning](linux-feasibility.md#capacity-planning)).
+differ from the pinned value, because the file or those rules changed. Weights
+whose tier pins a layer layout are also refused when a block's GPU-resident
+bytes, the blocks that hold KV cache or the output layer's bytes differ from
+it. The header read is bounded: at most 64 MiB, 65,536 tensors or blocks and
+4,096 metadata entries
+([capacity planning](linux-feasibility.md#capacity-planning)). A header with a
+`blk.<n>.` tensor at or past its block count is refused as invalid, since
+llama.cpp's loader refuses such a file too.
 
 After the local engine steps and before the hardware measurement, setup
 lists the external models it found, as

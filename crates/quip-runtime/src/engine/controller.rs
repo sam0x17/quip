@@ -128,7 +128,7 @@ impl EnginePlan {
     }
 
     /// The `[capacity]` settings the engine launched with.
-    pub(crate) fn capacity_settings(&self) -> crate::settings::CapacitySettings {
+    pub(crate) fn capacity_settings(&self) -> &crate::settings::CapacitySettings {
         match self {
             Self::Omlx(plan) => plan.capacity_settings(),
             Self::Llama(plan) => plan.capacity_settings(),
@@ -154,25 +154,40 @@ impl EnginePlan {
     }
 
     /// The capacity a launch would resolve now, from the saved receipts.
-    fn resolve(&self, state: &Path) -> ContextCapacity {
+    /// Managed llama.cpp reads the GPUs that launch would use.
+    async fn next_capacity(&self, state: &Path) -> ContextCapacity {
         match self {
             Self::Omlx(plan) => plan.resolve(state),
-            Self::Llama(plan) => plan.resolve(state),
+            Self::Llama(plan) => plan.next_capacity(state).await,
         }
     }
 
-    fn disabled_execution(&self, paths: &RuntimePaths) -> Result<ExecutionConfig> {
-        // Construct the display and tool profile without binding a backend.
-        // The managed router is the only path to inference for this profile.
+    /// The display and tool profile without a backend bound to it. The
+    /// managed router is the only path to inference for this profile.
+    pub(super) fn unbound_execution(&self) -> Result<ExecutionConfig> {
         let endpoint =
             EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions").map_err(state_error)?;
-        let mut config = match self {
+        match self {
             Self::Omlx(plan) => plan.execution(endpoint),
             Self::Llama(plan) => plan.execution(endpoint),
-        }?;
+        }
+    }
+
+    async fn disabled_execution(&self, paths: &RuntimePaths) -> Result<ExecutionConfig> {
+        let mut config = self.unbound_execution()?;
         // Chats see the capacity the next launch would use.
-        config.capacity = self.resolve(&paths.state);
+        config.capacity = self.next_capacity(&paths.state).await;
         Ok(config)
+    }
+
+    /// Why the saved GPU choice, rather than the host, keeps managed
+    /// llama.cpp from launching now: none of the GPUs `capacity.gpus` lists
+    /// can run the model, while the driver lists others.
+    async fn unusable_gpu_choice(&self) -> Option<String> {
+        match self {
+            Self::Omlx(_) => None,
+            Self::Llama(plan) => plan.read_gpus().await.unusable_choice(),
+        }
     }
 
     /// Start a generation with the capacity resolved from the receipts saved
@@ -546,10 +561,27 @@ impl EngineController {
         let mut plan = plan;
         plan.observe_health(&health);
         let (mut config, process) = if inhibited {
-            (plan.disabled_execution(paths)?, None)
+            (plan.disabled_execution(paths).await?, None)
         } else {
-            let (config, process) = plan.launch(paths).await?;
-            (config, Some(process))
+            match plan.launch(paths).await {
+                Ok((config, process)) => (config, Some(process)),
+                // A GPU choice the host cannot use, after a GPU was removed
+                // or changed mode, leaves production stopped, as a failed
+                // relaunch does, instead of keeping the daemon from
+                // starting; the next `quip engine start` uses the choice
+                // saved then.
+                Err(error) => match plan.unusable_gpu_choice().await {
+                    Some(reason) => {
+                        eprintln!(
+                            "quip: the engine did not start: {reason}. Run `quip settings set \
+                             capacity.gpus all`, or choose GPUs this host can use, then `quip \
+                             engine start`."
+                        );
+                        (plan.disabled_execution(paths).await?, None)
+                    }
+                    None => return Err(error),
+                },
+            }
         };
         let capacity = Arc::new(GenerationCapacity::new(&config));
         let routes = Arc::new(EngineRoutes::new(capacity.clone(), health));
@@ -746,8 +778,8 @@ impl Managed {
 
     /// Show chats the capacity the next launch resolves, while production
     /// stays stopped.
-    fn show_next_capacity(&self, paths: &RuntimePaths) {
-        match self.plan.disabled_execution(paths) {
+    async fn show_next_capacity(&self, paths: &RuntimePaths) {
+        match self.plan.disabled_execution(paths).await {
             Ok(config) => self
                 .routes
                 .show_capacity(Arc::new(GenerationCapacity::new(&config))),

@@ -1,0 +1,143 @@
+//! The doctor's `gpus` check: for managed llama.cpp on x86_64 Linux, every
+//! GPU the NVIDIA driver lists, which one the model uses and why each other
+//! one is not used, so the `capacity.gpus` choice is always visible. It
+//! reads the GPUs with `nvidia-smi`, which also refreshes the inventory
+//! cache the terminal's receipt lookups read.
+
+use super::{Report, Status};
+use quip_runtime::{
+    ExecutionSettings, RuntimePaths, SettingsStore,
+    capacity::{
+        HostFact, grouped,
+        host::{DetectedGpus, Exclusion, GpuChoice, GpuSetFacts, HostFacts, NvidiaSmi},
+    },
+};
+
+/// Record the check when the saved settings run managed llama.cpp on
+/// x86_64 Linux.
+pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let Some(settings) = SettingsStore::open(&paths.config)
+        .ok()
+        .and_then(|store| store.load().ok())
+        .map(|snapshot| snapshot.settings)
+    else {
+        return;
+    };
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
+        return;
+    };
+    let (state, options, choice) = (
+        paths.state.clone(),
+        managed.gpu_options(),
+        settings.capacity.gpus.clone(),
+    );
+    let read = tokio::task::spawn_blocking(move || {
+        GpuSetFacts::detect(
+            &state,
+            &HostFacts::detect(),
+            &NvidiaSmi::system(),
+            options,
+            &choice,
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    let (status, detail) = describe(read, &settings.capacity.gpus);
+    report.record("gpus", status, detail);
+}
+
+/// The check for the inventory `read` and the saved `choice`: a header that
+/// says how many GPUs are listed and which the model uses, then each listed
+/// GPU in the driver's order and each chosen GPU it does not list. It is a
+/// notice when a listed GPU cannot run the model, a chosen GPU is missing,
+/// no GPU can be used, or the GPUs cannot be listed.
+pub(super) fn describe(read: Result<DetectedGpus, String>, choice: &GpuChoice) -> (Status, String) {
+    let inventory = match read {
+        Ok(inventory) => inventory,
+        Err(error) => return (Status::Notice, format!("Could not list the GPUs: {error}.")),
+    };
+    let selection = &inventory.selection;
+    let index_of = |uuid: &str| {
+        inventory
+            .details
+            .iter()
+            .flatten()
+            .find(|row| row.uuid == uuid)
+            .and_then(|row| row.index)
+    };
+    let chosen = match choice {
+        GpuChoice::All => "capacity.gpus = all".to_owned(),
+        GpuChoice::Listed(uuids) => format!("capacity.gpus lists {}", uuids.len()),
+    };
+    let listed = match selection.listed {
+        0 => "The NVIDIA driver lists no GPU".to_owned(),
+        1 => "1 GPU listed".to_owned(),
+        count => format!("{count} GPUs listed"),
+    };
+    let mut detail = match selection.launched().first() {
+        Some(gpu) => format!(
+            "{listed}; the model uses {}{} ({chosen}).",
+            HostFact::gpu_short_label(index_of(&gpu.device.uuid), &gpu.device.uuid),
+            if matches!(choice, GpuChoice::Listed(_)) && selection.listed > 1 {
+                " only"
+            } else {
+                ""
+            }
+        ),
+        None if selection.listed == 0 => format!("{listed} ({chosen})."),
+        None => format!("{listed}; the model can use none of them ({chosen})."),
+    };
+    let mut notice = selection.used.is_empty() || !selection.missing.is_empty();
+    for device in &inventory.devices {
+        let label = HostFact::gpu_label(index_of(&device.uuid), &device.uuid);
+        let memory = device.memory_total_mib.map_or_else(
+            || "memory unknown".to_owned(),
+            |mib| format!("{} MiB", grouped(mib)),
+        );
+        let role = match selection
+            .used
+            .iter()
+            .position(|gpu| gpu.device.uuid == device.uuid)
+        {
+            Some(0) => {
+                let display = selection.used[0]
+                    .details
+                    .as_ref()
+                    .is_some_and(|details| details.display_active == Some(true));
+                format!(
+                    "CUDA0, every layer, the vision projector and the output layer{}",
+                    if display { "; drives a display" } else { "" }
+                )
+            }
+            Some(_) => "not used, this build runs the model on one GPU".to_owned(),
+            None => match selection
+                .excluded
+                .iter()
+                .find(|gpu| gpu.device.uuid == device.uuid)
+                .map(|gpu| &gpu.reason)
+            {
+                Some(Exclusion::Ineligible(reason)) => {
+                    notice = true;
+                    format!("not used, {reason}")
+                }
+                Some(Exclusion::NotChosen) => "not chosen in capacity.gpus".to_owned(),
+                None => "not used".to_owned(),
+            },
+        };
+        detail.push_str(&format!(" {label}, {}, {memory}: {role}.", device.name));
+    }
+    for uuid in &selection.missing {
+        detail.push_str(&format!(
+            " {} is chosen in capacity.gpus but the NVIDIA driver does not list it.",
+            HostFact::short_gpu_uuid(uuid)
+        ));
+    }
+    (if notice { Status::Notice } else { Status::Ok }, detail)
+}
+
+#[cfg(test)]
+mod tests;

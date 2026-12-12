@@ -13,19 +13,22 @@
 //! GPU inventory from `nvidia-smi`. [`Eligibility`] checks the facts and the
 //! GPU inventory against each managed backend's requirements.
 
+pub mod choice;
 mod command;
 pub mod eligibility;
 pub mod gpu;
+pub mod inventory;
 pub mod linux;
 pub mod mac;
 
 pub use command::TOOL_TIMEOUT;
 pub use eligibility::{
-    Eligibility, EligibilityOptions, GpuFound, GpuRequirements, GpuShortfall, GpuVerdict,
-    HostIneligible, LLAMA_GPU, LLAMA_SYSTEM_MEMORY_BYTES, Machine, OMLX_MACOS_MAJOR,
-    OMLX_UNIFIED_MEMORY_BYTES, Requirement, SelectedGpu,
+    Eligibility, EligibilityOptions, ExcludedGpu, Exclusion, GpuChoice, GpuFound, GpuRequirements,
+    GpuSelection, GpuShortfall, GpuVerdict, HostIneligible, LLAMA_GPU, LLAMA_SYSTEM_MEMORY_BYTES,
+    Machine, OMLX_MACOS_MAJOR, OMLX_UNIFIED_MEMORY_BYTES, Requirement, SelectedGpu,
 };
 pub use gpu::{GpuInventory, NvidiaSmi};
+pub use inventory::{DetectedGpus, GpuFacts, GpuSetFacts};
 pub use linux::{LinuxFacts, LinuxRoot};
 pub use mac::{MacFacts, MacSysctls};
 

@@ -1,6 +1,6 @@
 use super::{
     ABLITERATED_GGUF, CatalogEntry, ModelVariant, PinnedArtifact, STANDARD_GGUF, catalog_entry,
-    quant::{QuantFormat, QuantTier, TierFile, TierFileRole, find_tier},
+    quant::{LayerLayout, QuantFormat, QuantTier, TierFile, TierFileRole, find_tier},
 };
 use crate::download::{Artifact, ArtifactManifest, DownloadError};
 
@@ -30,6 +30,9 @@ pub struct LinuxFileBytes {
     /// block, zero for a file without one. Whether the backend allocates it
     /// depends on its revision and speculative decoding settings.
     pub mtp: u64,
+    /// How the GPU-resident bytes divide among the blocks and the output
+    /// layer, for weights whose tier records it.
+    pub layer_layout: Option<&'static LayerLayout>,
 }
 
 impl LinuxFileBytes {
@@ -49,6 +52,7 @@ impl LinuxFileBytes {
             size: file.size,
             gpu_resident: file.gpu_resident_bytes?,
             mtp: file.mtp_bytes,
+            layer_layout: file.layer_layout,
         })
     }
 }
@@ -74,6 +78,7 @@ const fn gguf(
     size: u64,
     gpu_resident_bytes: u64,
     mtp_bytes: u64,
+    layer_layout: Option<&'static LayerLayout>,
     sha256: Option<&'static str>,
 ) -> TierFile {
     TierFile {
@@ -82,6 +87,7 @@ const fn gguf(
         size,
         gpu_resident_bytes: Some(gpu_resident_bytes),
         mtp_bytes,
+        layer_layout,
         sha256,
     }
 }
@@ -102,6 +108,112 @@ const Q4_K_M_GPU_RESIDENT_BYTES: u64 = 22_676_516_352;
 const Q4_K_M_MTP_BYTES: u64 = 486_792_192;
 const F16_PROJECTOR_GPU_RESIDENT_BYTES: u64 = 899_263_424;
 
+// Each tier's GPU-resident bytes by block, from the same header summaries:
+// blocks `blk.0` to `blk.39`, then the prediction block `blk.40`, which the
+// pinned build leaves unallocated. Both tiers hold KV cache in every fourth
+// block, from `blk.3` to `blk.39`, and recurrent state in the others, and
+// their output layer (`output.weight` and the hyper-connection head) takes
+// 523.3 MiB. A layer split across several GPUs plans each GPU's share from
+// these.
+const QWEN4_ATTENTION_BLOCKS: [u32; 10] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39];
+const QWEN4_OUTPUT_BYTES: u64 = 548_765_696;
+const Q3_K_M_LAYER_LAYOUT: LayerLayout = LayerLayout {
+    block_bytes: &[
+        501_691_136,
+        490_582_784,
+        468_136_704,
+        496_974_848,
+        432_485_120,
+        432_485_120,
+        432_485_120,
+        496_974_848,
+        432_485_120,
+        432_485_120,
+        390_738_688,
+        388_054_016,
+        390_738_688,
+        390_738_688,
+        390_738_688,
+        388_054_016,
+        390_738_688,
+        390_738_688,
+        390_738_688,
+        388_054_016,
+        390_738_688,
+        390_738_688,
+        390_738_688,
+        388_054_016,
+        390_738_688,
+        390_738_688,
+        390_738_688,
+        388_054_016,
+        390_738_688,
+        390_738_688,
+        390_738_688,
+        427_768_832,
+        390_738_688,
+        390_738_688,
+        390_738_688,
+        427_768_832,
+        390_738_688,
+        390_738_688,
+        390_738_688,
+        599_735_296,
+        Q3_K_M_MTP_BYTES,
+    ],
+    allocated_blocks: 40,
+    attention_blocks: &QWEN4_ATTENTION_BLOCKS,
+    output_bytes: QWEN4_OUTPUT_BYTES,
+};
+const Q4_K_M_LAYER_LAYOUT: LayerLayout = LayerLayout {
+    block_bytes: &[
+        642_200_320,
+        664_646_400,
+        642_200_320,
+        637_484_032,
+        572_994_304,
+        572_994_304,
+        572_994_304,
+        637_484_032,
+        572_994_304,
+        572_994_304,
+        503_788_288,
+        499_072_000,
+        503_788_288,
+        503_788_288,
+        503_788_288,
+        499_072_000,
+        503_788_288,
+        503_788_288,
+        503_788_288,
+        499_072_000,
+        503_788_288,
+        503_788_288,
+        503_788_288,
+        499_072_000,
+        503_788_288,
+        503_788_288,
+        503_788_288,
+        499_072_000,
+        503_788_288,
+        503_788_288,
+        503_788_288,
+        568_278_016,
+        503_788_288,
+        503_788_288,
+        503_788_288,
+        568_278_016,
+        503_788_288,
+        503_788_288,
+        503_788_288,
+        836_713_472,
+        Q4_K_M_MTP_BYTES,
+    ],
+    allocated_blocks: 40,
+    attention_blocks: &QWEN4_ATTENTION_BLOCKS,
+    output_bytes: QWEN4_OUTPUT_BYTES,
+};
+
 // Sizes and SHA-256 digests come from the immutable Hugging Face trees listed
 // in fixtures/backends/linux-candidates.json. Q4_K_M carries no digest: it is
 // planning data, and nothing in this release downloads it.
@@ -111,6 +223,7 @@ const ABLITERATED_Q3_K_M: TierFile = gguf(
     29_715_747_712,
     Q3_K_M_GPU_RESIDENT_BYTES,
     Q3_K_M_MTP_BYTES,
+    Some(&Q3_K_M_LAYER_LAYOUT),
     Some("f9f6ec43cb0ba206313d391cb37621b3a19d1c5b212db925f61c44bb95385d13"),
 );
 const ABLITERATED_Q4_K_M: TierFile = gguf(
@@ -119,6 +232,7 @@ const ABLITERATED_Q4_K_M: TierFile = gguf(
     37_308_183_424,
     Q4_K_M_GPU_RESIDENT_BYTES,
     Q4_K_M_MTP_BYTES,
+    Some(&Q4_K_M_LAYER_LAYOUT),
     None,
 );
 const ABLITERATED_PROJECTOR: TierFile = gguf(
@@ -127,6 +241,7 @@ const ABLITERATED_PROJECTOR: TierFile = gguf(
     899_283_680,
     F16_PROJECTOR_GPU_RESIDENT_BYTES,
     0,
+    None,
     Some("7535e90d61ebe72f0e81594ca37bb68f18ff0ddd45cfe7cb295bb7126f2f1186"),
 );
 const STANDARD_Q3_K_M: TierFile = gguf(
@@ -135,6 +250,7 @@ const STANDARD_Q3_K_M: TierFile = gguf(
     29_715_747_104,
     Q3_K_M_GPU_RESIDENT_BYTES,
     Q3_K_M_MTP_BYTES,
+    Some(&Q3_K_M_LAYER_LAYOUT),
     Some("e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713"),
 );
 const STANDARD_Q4_K_M: TierFile = gguf(
@@ -143,6 +259,7 @@ const STANDARD_Q4_K_M: TierFile = gguf(
     37_308_182_816,
     Q4_K_M_GPU_RESIDENT_BYTES,
     Q4_K_M_MTP_BYTES,
+    Some(&Q4_K_M_LAYER_LAYOUT),
     None,
 );
 const STANDARD_PROJECTOR: TierFile = gguf(
@@ -151,6 +268,7 @@ const STANDARD_PROJECTOR: TierFile = gguf(
     899_283_168,
     F16_PROJECTOR_GPU_RESIDENT_BYTES,
     0,
+    None,
     Some("96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad"),
 );
 
@@ -328,6 +446,51 @@ mod tests {
                 assert!(bytes.gpu_resident < bytes.size);
             }
         }
+    }
+
+    #[test]
+    fn layer_layouts_account_for_every_gpu_resident_byte() {
+        for entry in MODEL_CATALOG {
+            for tier in linux_ladder(&entry) {
+                let files = tier.linux_files().unwrap();
+                let bytes = files.weights_bytes;
+                let layout = bytes.layer_layout.unwrap();
+                assert!(files.projector_bytes.layer_layout.is_none());
+                // 40 blocks and the prediction block, then the output layer.
+                assert_eq!(layout.block_bytes.len(), 41);
+                assert_eq!(layout.allocated_blocks, 40);
+                assert_eq!(layout.slots(), 42);
+                assert_eq!(
+                    layout.block_bytes.iter().sum::<u64>() + layout.output_bytes,
+                    bytes.gpu_resident,
+                    "{}",
+                    tier.id
+                );
+                assert_eq!(
+                    layout.block_bytes[layout.allocated_blocks as usize..]
+                        .iter()
+                        .sum::<u64>(),
+                    bytes.mtp
+                );
+                assert_eq!(layout.allocated_bytes(), bytes.gpu_resident_without_mtp());
+                assert_eq!(layout.slot_bytes(40), 0, "the prediction block");
+                assert_eq!(layout.slot_bytes(41), layout.output_bytes);
+                assert_eq!(layout.slot_bytes(42), layout.output_bytes);
+                assert_eq!(layout.slot_bytes(0), layout.block_bytes[0]);
+                assert_eq!(layout.attention_blocks.len(), 10);
+                assert!(
+                    layout
+                        .attention_blocks
+                        .windows(2)
+                        .all(|pair| pair[0] < pair[1])
+                );
+                assert!(layout.attention_blocks.iter().all(|block| *block < 40));
+                assert!(layout.holds_kv(3) && layout.holds_kv(39));
+                assert!(!layout.holds_kv(2) && !layout.holds_kv(40) && !layout.holds_kv(41));
+            }
+        }
+        let q3 = linux_model_files(&MODEL_CATALOG[0]).weights_bytes;
+        assert_eq!(q3.layer_layout.unwrap().allocated_bytes(), 17_157_345_792);
     }
 
     #[test]

@@ -204,10 +204,12 @@ impl Default for Settings {
 }
 
 /// How the daemon keeps the engine's capacity measured (design sections
-/// 5.5a, 6.5 and 6.6). The table is written only when a value differs from
-/// its default. Builds before it refuse a file that has it, so remove the
-/// `[capacity]` table before rolling back to one.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// 5.5a, 6.5 and 6.6) and which GPUs managed llama.cpp uses. The table is
+/// written only when a value differs from its default. Builds before it
+/// refuse a file that has it, so remove the `[capacity]` table before
+/// rolling back to one; builds before `gpus` refuse that key, so remove it,
+/// or set it to `all`, before rolling back to one of those.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CapacitySettings {
     /// What happens when the receipt is stale or missing: `prompt` says so,
@@ -221,6 +223,11 @@ pub struct CapacitySettings {
     /// memory, and a context pin may exceed the full-offload measurement.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_partial_offload: bool,
+    /// The GPUs managed llama.cpp may use: every eligible one (`all`, the
+    /// default, which the file leaves out), or those with the listed UUIDs.
+    /// Each engine launch reads it.
+    #[serde(skip_serializing_if = "crate::capacity::host::GpuChoice::is_all")]
+    pub gpus: crate::capacity::host::GpuChoice,
 }
 
 impl CapacitySettings {
@@ -234,6 +241,7 @@ impl CapacitySettings {
                 "capacity.auto_probe must be prompt, idle or off",
             ));
         }
+        self.gpus.validate().map_err(SettingsError::Invalid)?;
         Ok(())
     }
 }
@@ -271,6 +279,9 @@ fn decode_error(message: &str) -> SettingsError {
     }
     if let Some(name) = missing_setting(message) {
         return SettingsError::MissingSetting(name);
+    }
+    if let Some(refusal) = crate::capacity::host::choice::refusal(message) {
+        return SettingsError::Invalid(refusal);
     }
     SettingsError::Invalid("unknown fields or invalid field types")
 }
@@ -1079,13 +1090,17 @@ impl Settings {
                 catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?,
             )
-            .launching(crate::capacity::CapacityTarget::for_settings(self)),
+            .launching(crate::capacity::CapacityTarget::for_settings(
+                self, state_dir,
+            )),
             ExecutionSettings::ManagedLlamaCpp(managed) => BackendModels::llama(
                 managed,
                 catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown Linux model"))?,
             )
-            .launching(crate::capacity::CapacityTarget::for_settings(self)),
+            .launching(crate::capacity::CapacityTarget::for_settings(
+                self, state_dir,
+            )),
         };
         backend
             .catalog(state_dir)

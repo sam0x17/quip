@@ -10,6 +10,24 @@ journal format or the library APIs.
 
 ### Added
 
+- Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
+  or `"all"`, every GPU that can run the model, including one added later;
+  otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set
+  capacity.gpus` takes `all`, `nvidia-smi` indexes such as `0,1`, UUID
+  prefixes of at least 8 hexadecimal digits, the labels `quip doctor` and
+  `quip probe --plan` print, or full UUIDs, and saves full UUIDs after
+  checking them against the GPUs the driver lists. A change applies at the
+  next engine start, `quip engine restart` or a probe's relaunch, with no
+  daemon restart. This release still runs the model on one GPU, the first
+  chosen GPU that can run it, which is the GPU earlier releases chose
+  whenever that GPU is chosen. A receipt measured on a different set of GPUs
+  never applies to another set. Builds from before this key refuse it, so
+  remove it, or set it to `all`, before rolling back to one of them.
+- The doctor's `gpus` check lists every GPU the driver lists, which one the
+  model uses and why each other one is not used, and is a notice when a
+  listed GPU cannot run the model, a chosen GPU is not listed, or no GPU can
+  be used. `quip probe --plan` shows the choice as the `GPUs:` pin
+  (`pins.gpus` in JSON).
 - `/model` lists the curated models for this platform: the daemon's model
   under **Installed**, each external provider's models under its name, and
   under **Available** the models not installed, with their download size and
@@ -507,6 +525,17 @@ journal format or the library APIs.
 
 - Settings that lack a required field, such as a stdio MCP server without
   `cwd`, now name it: ``invalid settings: `cwd` is required but missing``.
+- A saved GPU choice none of whose GPUs can run the model, after a GPU was
+  removed or changed mode, no longer keeps the daemon from starting: the
+  engine stays stopped, the daemon logs why with the command that chooses
+  every GPU, and `quip engine start` reports the same error until the choice
+  names a usable GPU.
+- Setup refuses llama.cpp weights whose blocks' GPU-resident bytes, KV-cache
+  blocks or output layer differ from the tier's pinned layer layout, and
+  refuses a GGUF header with a block tensor past its declared block count,
+  as llama.cpp's loader does. When no quantization tier fits, its notice
+  says whether waiting for busy GPU memory helps or the GPUs cannot hold the
+  model, and which tier it installs without a capacity prediction.
 - `quip-tools`: `ExtensionSession::run_command` takes a `dispatch` check, as
   `call_tool` does, which it runs before starting a process and again just
   before it writes the command, so a process started again for the command

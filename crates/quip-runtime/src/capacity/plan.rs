@@ -7,7 +7,9 @@
 //! labeled planning estimates: they choose what to download and where a
 //! probe starts, and never set a limit by themselves.
 //!
-//! - [`vram`]: worker VRAM at full offload, `V(ctx) = W + P + O(ctx)`.
+//! - [`vram`]: worker VRAM at full offload, `V(ctx) = W + P + O(ctx)`, and
+//!   each GPU's share of a split.
+//! - [`split`]: the static layer split of one copy across several GPUs.
 //! - [`quantization`]: the tier ladder walk and the exact requirement setup
 //!   prints before any download.
 //! - [`instances`]: the Mac instance count and the Linux one-instance bound.
@@ -19,6 +21,7 @@ pub mod instances;
 pub mod memory;
 pub mod quantization;
 mod report;
+pub mod split;
 pub mod vram;
 
 #[cfg(test)]
@@ -34,10 +37,17 @@ pub use memory::{
     MemoryModeCost, QWEN4_SSD_PLE_ESTIMATE, SSD_PLE_SLOWDOWN_PERCENT, memory_mode_costs,
     ssd_ple_suggestion,
 };
-pub use quantization::{QuantizationInputs, QuantizationPlan, TierChoice, plan_quantization};
-pub use report::{PROBE_PLAN_SCHEMA, PlanContext, ProbePlan, probe_duration};
+pub use quantization::{
+    DeviceFree, DevicePrediction, NoTier, QuantizationInputs, QuantizationPlan, TierChoice,
+    TierSplit, plan_quantization,
+};
+pub use report::{PROBE_PLAN_SCHEMA, PlanContext, PlanGpus, ProbePlan, probe_duration};
+pub use split::{
+    DeviceShare, LayerLayout, PIPELINE_MODE, PipelineMode, SPLIT_DRIVER_ALLOWANCE_BYTES,
+    SplitDevice, SplitPlan, plan_split,
+};
 pub use vram::{
-    GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, ProjectorPlacement,
+    DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, ProjectorPlacement,
     QWEN4_B13085_OVERHEAD, VramModel, available_vram,
 };
 

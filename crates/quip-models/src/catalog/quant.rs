@@ -172,9 +172,66 @@ pub struct TierFile {
     /// The part of `gpu_resident_bytes` in the multi-token prediction block,
     /// zero for a file without one.
     pub mtp_bytes: u64,
+    /// How a weights file's GPU-resident bytes divide among its blocks and
+    /// output layer, which a layer split across several GPUs needs.
+    /// Recorded from the header with `gpu_resident_bytes` and checked the
+    /// same way. `None` for a projector, a snapshot, or weights recorded
+    /// without it, which then cannot be planned across several GPUs.
+    pub layer_layout: Option<&'static LayerLayout>,
     /// The file's SHA-256 when the tier is pinned. A snapshot's files are
     /// pinned by the embedded snapshot metadata instead.
     pub sha256: Option<&'static str>,
+}
+
+/// How a GGUF weights file's GPU-resident bytes divide among llama.cpp's
+/// layer slots under full offload: one slot per block, then one for the
+/// output layer. A layer split across several GPUs gives each GPU a
+/// contiguous run of slots, so it plans each GPU's share from these facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerLayout {
+    /// GPU-resident bytes of every block in order, the multi-token
+    /// prediction blocks included with their bytes.
+    pub block_bytes: &'static [u64],
+    /// The blocks the pinned build allocates: all but the multi-token
+    /// prediction blocks, which come last and stay unallocated while
+    /// speculative decoding is off.
+    pub allocated_blocks: u32,
+    /// The allocated blocks that hold KV cache, those with an `attn_k`
+    /// tensor, ascending. The others hold recurrent state.
+    pub attention_blocks: &'static [u32],
+    /// GPU-resident bytes outside the blocks: the output layer, which goes
+    /// to the last GPU of a split.
+    pub output_bytes: u64,
+}
+
+impl LayerLayout {
+    /// llama.cpp's layer slots with every layer on the GPUs: each block and
+    /// the output layer.
+    pub fn slots(&self) -> u32 {
+        self.block_bytes.len() as u32 + 1
+    }
+
+    /// The bytes slot `slot` puts on its GPU: a block's while it is
+    /// allocated, nothing for a prediction block, and the output layer's
+    /// for the last slot.
+    pub fn slot_bytes(&self, slot: u32) -> u64 {
+        match self.block_bytes.get(slot as usize) {
+            Some(&bytes) if slot < self.allocated_blocks => bytes,
+            Some(_) => 0,
+            None => self.output_bytes,
+        }
+    }
+
+    /// Whether slot `slot` is a block that holds KV cache.
+    pub fn holds_kv(&self, slot: u32) -> bool {
+        self.attention_blocks.binary_search(&slot).is_ok()
+    }
+
+    /// GPU bytes the pinned build allocates: the allocated blocks and the
+    /// output layer.
+    pub fn allocated_bytes(&self) -> u64 {
+        (0..self.slots()).map(|slot| self.slot_bytes(slot)).sum()
+    }
 }
 
 /// One rung of a model's quantization ladder.
@@ -318,6 +375,7 @@ mod tests {
             size: 10,
             gpu_resident_bytes: Some(8),
             mtp_bytes: 0,
+            layer_layout: None,
             sha256: None,
         };
         const HASHED: TierFile = TierFile {

@@ -152,7 +152,7 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
         .await
         .unwrap();
     linux_provision::sparse_installed_fixture(&state.join("llama-environments"));
-    let profile = plan.probe_target().unwrap().0.profile;
+    let profile = plan.probe_target().await.unwrap().0.profile;
     let failures = Arc::new(Mutex::new(0_u32));
     let launch: RouterLaunch = {
         let (failures, launches) = (failures.clone(), Arc::new(AtomicU32::new(0)));
@@ -320,7 +320,7 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
         .await
         .unwrap();
     linux_provision::sparse_installed_fixture(&state.join("llama-environments"));
-    let profile = plan.probe_target().unwrap().0.profile;
+    let profile = plan.probe_target().await.unwrap().0.profile;
     let launch: RouterLaunch = {
         let launches = Arc::new(AtomicU32::new(0));
         Arc::new(move |config| {
