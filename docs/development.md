@@ -11288,7 +11288,16 @@ when a frame is due, at a deadline, instead of on a fixed 33 ms tick. A key
 or a paste is drawn at once, even right after another frame, and ahead of a
 frame already waiting: a frame due when one arrives, whether its handling
 changed the screen or an earlier change did, is drawn before the loop waits
-again. Every other change, such as an update from the network worker, the
+again. A frame or tick that is due waits while the terminal has sent events
+the loop has not handled yet, for at most 16 ms, so keys typed or pasted
+together, which one read of the terminal returns (a paste in a terminal
+without bracketed paste, an input method's text, keys that queued up during
+a stall), share one frame drawn after the last of them. The loop asks with
+crossterm's `event::poll` and a zero timeout, which reads what the terminal
+has sent without waiting and takes no event. Polling the event stream with
+`now_or_never` instead would hand the stream's thread a waker that does
+nothing, which it keeps, so the loop would not wake for the next key. Every
+other change, such as an update from the network worker, the
 logo's next face, a settings outcome, a new terminal size or the mouse, is
 drawn at most once per 16 ms: at once when the last frame is older, otherwise
 when it is 16 ms old, so changes that arrive within those 16 ms share a frame.
@@ -11305,8 +11314,10 @@ Before this, a key typed while a turn streamed waited up to 33 ms for the next
 tick. The schedule's unit tests drive it with a clock the test sets: a key
 drawn at once right after a frame and ahead of a waiting one, changes
 coalesced to 16 ms, a key that changed nothing asking for no frame, ticks
-while work is under way, no timer when idle and the logo's faces drawn on
-time. On the M5 Max, in two alternating rounds of each build under other
+while work is under way, no timer when idle, the logo's faces drawn on
+time, and a due frame that waits for events already sent for at most 16 ms.
+A test that runs the loop's select over 1,000 keys that are all ready
+handles them all before one frame; without the wait it drew about 500. On the M5 Max, in two alternating rounds of each build under other
 load, keys typed while a turn streamed fell from 16.6 to 20.0 ms at the
 median and 32.1 to 48.6 ms at p95 to 0.4 to 0.5 ms and 0.9 to 10.8 ms, and
 `frame.build` p95 from 29.4 to 1.1 ms. A chat that opens shows about 17 ms

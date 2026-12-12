@@ -14,6 +14,11 @@
 //! tick or frame. A tick polls, and draws while work is under way, so its
 //! spinners and clocks move. With no frame due and nothing under way the
 //! loop sets no timer: an idle chat draws nothing.
+//!
+//! A tick that is due waits while the terminal has sent an event the loop
+//! has not handled yet, for at most [`THROTTLE`], so keys typed or pasted
+//! together, which one read of the terminal returns, share one frame drawn
+//! after the last of them.
 
 use super::App;
 use crate::palette::Probe;
@@ -35,6 +40,9 @@ pub(super) struct Schedule {
     tick: Option<Instant>,
     /// A key or a paste was handled while a frame was due, or made one due.
     input: bool,
+    /// When a tick that was due first waited for terminal events already
+    /// sent, until a tick runs or none is due.
+    held: Option<Instant>,
 }
 
 impl Schedule {
@@ -46,11 +54,37 @@ impl Schedule {
         }
     }
 
+    /// The deadline the loop waits for before its next tick, as of `now`:
+    /// [`Schedule::next`]'s, or `None` while a deadline that has passed
+    /// waits because the terminal has sent an event (`ready`), so the loop
+    /// handles it first. A deadline waits so for at most [`THROTTLE`] after
+    /// it first did, also while events keep coming, and `ready` is asked
+    /// only about a deadline that has passed.
+    pub(super) fn deadline(
+        &mut self,
+        dirty: bool,
+        ticking: bool,
+        now: Instant,
+        ready: impl FnOnce() -> bool,
+    ) -> Option<Instant> {
+        let deadline = self.next(dirty, ticking, now);
+        if deadline.is_none_or(|deadline| deadline > now) {
+            self.held = None;
+            return deadline;
+        }
+        let held = *self.held.get_or_insert(now);
+        if now < held + THROTTLE && ready() {
+            None
+        } else {
+            deadline
+        }
+    }
+
     /// When the loop's next tick is due, as of `now`: `dirty` when a frame
     /// is due, `ticking` while work is under way or something is polled.
     /// `None` when neither holds. A deadline that has passed is due at
     /// once.
-    pub(super) fn next(&mut self, dirty: bool, ticking: bool, now: Instant) -> Option<Instant> {
+    fn next(&mut self, dirty: bool, ticking: bool, now: Instant) -> Option<Instant> {
         if !dirty {
             // A key that changed nothing asks for no frame, and the next
             // change waits for the throttle as any other does.
@@ -70,6 +104,7 @@ impl Schedule {
     /// The loop ticked at `now`.
     pub(super) fn ticked(&mut self, now: Instant) {
         self.tick = Some(now);
+        self.held = None;
     }
 
     /// A frame started at `now`.
@@ -77,7 +112,19 @@ impl Schedule {
         self.frame = Some(now);
         self.tick = Some(now);
         self.input = false;
+        self.held = None;
     }
+}
+
+/// Whether the terminal has sent an event the loop has not read yet. This
+/// reads what the terminal has sent without waiting, takes no event, which
+/// the loop's event stream returns next, and answers no while the stream's
+/// own thread waits for input, which then wakes the loop. Polling the
+/// stream itself with a waker that does nothing, as `now_or_never` does,
+/// would not do: the stream's thread keeps the first waker it is given, so
+/// the loop would not wake for the next key.
+pub(super) fn input_ready() -> bool {
+    crossterm::event::poll(Duration::ZERO).unwrap_or(false)
 }
 
 /// Waits until `deadline`, or forever without one. A deadline that has
@@ -281,6 +328,80 @@ mod tests {
             }
         }
         assert_eq!(frames, expected);
+    }
+
+    /// The run loop's select over terminal events that are all ready, as
+    /// keys typed or pasted together arrive in one read, and its deadline:
+    /// every key is handled before the one frame they share.
+    #[tokio::test]
+    async fn keys_read_together_share_one_frame() {
+        let t0 = Instant::now();
+        let mut schedule = drawn_at(t0);
+        let mut sent: std::collections::VecDeque<Event> =
+            std::iter::repeat_with(key).take(1_000).collect();
+        let (mut handled, mut frames, mut dirty) = (0, 0, false);
+        while !sent.is_empty() || dirty {
+            // The keys are handled at once, so the clock stands still.
+            let tick_at = schedule.deadline(dirty, false, t0, || !sent.is_empty());
+            tokio::select! {
+                Some(event) = async { sent.pop_front() } => {
+                    schedule.receive(&event);
+                    handled += 1;
+                    dirty = true;
+                }
+                _ = until(tick_at), if tick_at.is_some() => {
+                    schedule.drew(t0);
+                    frames += 1;
+                    dirty = false;
+                }
+            }
+        }
+        assert_eq!((handled, frames), (1_000, 1));
+    }
+
+    #[test]
+    fn a_due_frame_waits_for_events_already_sent_at_most_16_ms() {
+        let t0 = Instant::now();
+        let mut schedule = drawn_at(t0);
+        let unasked = || -> bool { panic!("a deadline ahead does not ask the terminal") };
+        assert_eq!(
+            schedule.deadline(true, false, t0 + ms(2), unasked),
+            Some(t0 + ms(16))
+        );
+        // A key's frame is due at once, and waits while more has been sent.
+        schedule.receive(&key());
+        assert_eq!(schedule.deadline(true, false, t0 + ms(3), || true), None);
+        assert_eq!(schedule.deadline(true, false, t0 + ms(18), || true), None);
+        // Once nothing more has been sent it is drawn.
+        assert_eq!(
+            schedule.deadline(true, false, t0 + ms(18), || false),
+            Some(t0 + ms(18))
+        );
+        // Events that keep coming hold it for at most 16 ms.
+        schedule.drew(t0 + ms(18));
+        schedule.receive(&key());
+        assert_eq!(schedule.deadline(true, false, t0 + ms(20), || true), None);
+        assert_eq!(schedule.deadline(true, false, t0 + ms(35), || true), None);
+        assert_eq!(
+            schedule.deadline(true, false, t0 + ms(36), || true),
+            Some(t0 + ms(36))
+        );
+        // A work tick that is due waits too.
+        schedule.ticked(t0 + ms(36));
+        assert_eq!(schedule.deadline(false, true, t0 + ms(69), || true), None);
+        assert_eq!(
+            schedule.deadline(false, true, t0 + ms(69), || false),
+            Some(t0 + ms(69))
+        );
+        // The limit counts from the wait of the deadline now due: a wait
+        // that ended without a tick, here when a key changed nothing, does
+        // not shorten the next.
+        let mut schedule = drawn_at(t0);
+        schedule.receive(&key());
+        assert_eq!(schedule.deadline(true, false, t0 + ms(1), || true), None);
+        assert_eq!(schedule.deadline(false, false, t0 + ms(2), unasked), None);
+        schedule.receive(&key());
+        assert_eq!(schedule.deadline(true, false, t0 + ms(30), || true), None);
     }
 
     #[tokio::test]

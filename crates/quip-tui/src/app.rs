@@ -218,7 +218,12 @@ pub(crate) async fn run(
             dirty = true;
         }
         let pointer_deadline = app.pointer_deadline();
-        let tick_at = schedule.next(dirty, app.ticking(&probe), Instant::now());
+        let tick_at = schedule.deadline(
+            dirty,
+            app.ticking(&probe),
+            Instant::now(),
+            schedule::input_ready,
+        );
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
             _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
