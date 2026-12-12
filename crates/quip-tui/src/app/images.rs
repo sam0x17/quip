@@ -8,7 +8,11 @@
 //! freed the images, so they are sent again. Images out of view stay in the terminal within the
 //! cache's bounds, and an image the cache drops is deleted there too.
 //!
-//! The regular layout keeps the rows of an image but does not draw it yet.
+//! In the regular layout an image is printed with its rows, as the reference agent prints it,
+//! once the client holds it while its rows are still on the screen. Rows in scrollback cannot
+//! change without reprinting everything, so an image read after its rows left the screen keeps
+//! its fallback line there, and an image once printed keeps its data, as the reference agent
+//! keeps every image it rendered, so that a reprint shows it again.
 
 use super::App;
 use crate::{
@@ -19,13 +23,14 @@ use crate::{
     },
     network::Action,
     row_source::{ImageRow, RowSource},
+    terminal::RowImage,
     terminal_caps::ImageProtocol,
     transcript::ImageDisplay,
 };
 use quip_types::{BlobRef, image::ImageDimensions};
-use ratatui::{buffer::Buffer, layout::Rect};
+use ratatui::{buffer::Buffer, layout::Rect, text::Line};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
@@ -49,6 +54,9 @@ pub(super) struct Images {
     candidates: Vec<Placement>,
     /// Commands for the terminal once the frame is written.
     commands: String,
+    /// Regular layout: the images printed in the document, by image and by how many times the
+    /// document shows that image above.
+    printed: HashMap<(Arc<str>, usize), RowImage>,
 }
 
 impl Default for Images {
@@ -63,6 +71,7 @@ impl Default for Images {
             size: None,
             candidates: Vec::new(),
             commands: String::new(),
+            printed: HashMap::new(),
         }
     }
 }
@@ -125,8 +134,11 @@ impl App {
         let next = rows.into_iter().find_map(|row| {
             let image = self.view.sources[row].image.as_ref()?;
             let sha256 = &image.source.sha256;
-            (!self.images.cache.contains(sha256) && !self.images.failed.contains(sha256))
-                .then(|| BlobRef::clone(&image.source))
+            // The regular layout also holds the images it printed.
+            let held = self.images.cache.contains(sha256)
+                || (!self.fullscreen
+                    && self.images.printed.keys().any(|(key, _)| **key == **sha256));
+            (!held && !self.images.failed.contains(sha256)).then(|| BlobRef::clone(&image.source))
         });
         if let Some(source) = next
             && let Ok(permit) = actions.try_reserve()
@@ -331,6 +343,87 @@ impl App {
                 .write_all(commands.as_bytes())
                 .and_then(|()| output.flush());
         }
+    }
+
+    /// Regular layout: the images the rows of `document`, a frame just built, show, with each
+    /// such row emptied of its fallback line. An image printed before is printed again where the
+    /// frame changes its rows. Another shows once the client holds it while its first row is at
+    /// or after `rewritable`, the first row the last frame left on the screen. Fullscreen keeps
+    /// what the regular document printed, for the exit to draw over it, and adds nothing.
+    pub(super) fn inline_images(
+        &mut self,
+        document: &mut [Line<'static>],
+        rewritable: usize,
+    ) -> Vec<Option<RowImage>> {
+        let mut rows = Vec::new();
+        if self.dock_only() {
+            return rows;
+        }
+        let new = !self.fullscreen && self.image_display().shown;
+        let mut printed = std::mem::take(&mut self.images.printed);
+        let mut kept = HashMap::new();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for (index, source) in self.view.sources.iter().enumerate().take(document.len()) {
+            let Some(ImageRow {
+                source,
+                row: 0,
+                fit: Some(fit),
+            }) = &source.image
+            else {
+                continue;
+            };
+            let count = seen.entry(source.sha256.as_str()).or_default();
+            let key = (Arc::from(source.sha256.as_str()), *count);
+            *count += 1;
+            let image = match printed.remove(&key) {
+                Some(image) => RowImage { fit: *fit, ..image },
+                None if new && index >= rewritable => {
+                    let held = self
+                        .images
+                        .cache
+                        .get(&source.sha256)
+                        .map(|(_, image)| image)
+                        .or_else(|| {
+                            printed
+                                .iter()
+                                .chain(&kept)
+                                .find(|((key, _), _)| **key == *source.sha256)
+                                .map(|(_, printed)| printed.image.clone())
+                        });
+                    let Some(image) = held else {
+                        continue;
+                    };
+                    RowImage {
+                        id: self.images.cache.new_id(),
+                        fit: *fit,
+                        image,
+                    }
+                }
+                None => continue,
+            };
+            document[index] = Line::default();
+            rows.resize(index, None);
+            rows.push(Some(image.clone()));
+            kept.insert(key, image);
+        }
+        if self.fullscreen {
+            kept.extend(printed);
+        } else {
+            // The cache keeps the images on the screen; the printed ones keep their own data.
+            let shown = self.view.shown.clone();
+            let in_view: HashSet<&str> = self
+                .view
+                .sources
+                .get(shown)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|source| source.image.as_ref())
+                .map(|image| image.source.sha256.as_str())
+                .collect();
+            self.images.cache.trim(|key| in_view.contains(key));
+        }
+        self.images.printed = kept;
+        rows
     }
 
     /// The terminal's cell size, read again after it was resized.

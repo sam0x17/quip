@@ -336,8 +336,8 @@ pub(crate) async fn run(
                 app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
-                        frames.draw_inline(app, size, dirty, |lines, links| {
-                            terminal.draw_inline_linked(size.width, size.height, lines, links)
+                        frames.draw_inline(app, size, dirty, |lines, links, images| {
+                            terminal.draw_inline_linked(size.width, size.height, lines, links, images)
                         })
                     } else {
                         // Images go on after the text, in one synchronized update with it.
@@ -445,9 +445,11 @@ pub(crate) async fn run(
         app.release_images();
     }
     let size = terminal.terminal.size()?;
-    let lines = app.exit_document(size.width, size.height);
+    let rewritable = app.view.shown.start;
+    let mut lines = app.exit_document(size.width, size.height);
+    let images = app.inline_images(&mut lines, rewritable);
     let links = app.composed_links();
-    terminal.finish(size.width, size.height, lines, links)
+    terminal.finish(size.width, size.height, lines, links, images)
 }
 
 /// Sleep until `deadline`, or forever without one.

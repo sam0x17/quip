@@ -2,11 +2,12 @@
 //! emits to scrollback plus a screen, the way an xterm-compatible terminal
 //! does, so a test can check that the terminal shows exactly the document
 //! after every update. Rows that scroll off the top cannot be rewritten:
-//! cursor movement stops at the first screen row.
+//! cursor movement stops at the first screen row. It also keeps the kitty images the output
+//! shows, which scroll with their rows.
 
-use super::{Inline, InlinePlan, write_rows};
+use super::{Inline, InlinePlan, RowImage, write_rows};
 use ratatui::text::Line;
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 use unicode_width::UnicodeWidthChar;
 
 /// The SGR state a cell was printed or erased with, as the terminal sees it.
@@ -38,6 +39,17 @@ impl Cell {
 
 pub(crate) type Row = Vec<Cell>;
 
+/// A kitty image on the terminal: its ID, the row, counted from the first scrollback row, and
+/// column of its top left cell, and its size in cells.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Image {
+    pub(crate) id: u32,
+    pub(crate) row: usize,
+    pub(crate) column: usize,
+    pub(crate) columns: u16,
+    pub(crate) rows: u16,
+}
+
 /// Scrollback plus a `width` x `height` screen.
 #[derive(Clone, Debug)]
 pub(crate) struct Screen {
@@ -53,6 +65,9 @@ pub(crate) struct Screen {
     /// Synchronized output (mode 2026) is on.
     synchronized: bool,
     pending: Vec<u8>,
+    images: Vec<Image>,
+    /// An image whose data is still arriving in chunks.
+    sending: Option<Image>,
 }
 
 impl Screen {
@@ -69,6 +84,8 @@ impl Screen {
             wrap: false,
             synchronized: false,
             pending: Vec::new(),
+            images: Vec::new(),
+            sending: None,
         }
     }
 
@@ -80,6 +97,19 @@ impl Screen {
         let mut index = 0;
         while index < input.len() {
             match input[index] {
+                0x1b if input.get(index + 1) == Some(&b'_') => {
+                    let Some(length) = input[index + 2..]
+                        .windows(2)
+                        .position(|pair| pair == b"\x1b\\")
+                    else {
+                        self.pending = input[index..].to_vec();
+                        return;
+                    };
+                    let body = std::str::from_utf8(&input[index + 2..index + 2 + length])
+                        .expect("ASCII graphics commands");
+                    self.graphics(body);
+                    index += length + 4;
+                }
                 0x1b => match csi(&input[index..]) {
                     Some((true, parameters, final_byte, length)) => {
                         self.mode(&parameters, final_byte);
@@ -119,6 +149,77 @@ impl Screen {
                 }
             }
         }
+    }
+
+    /// Apply a kitty graphics command: an image sent and shown at the cursor, which stays where
+    /// it is, replacing any image with its ID, or the deletion of one image by ID.
+    fn graphics(&mut self, body: &str) {
+        let body = body.strip_prefix('G').expect("a kitty graphics command");
+        let controls = body.split(';').next().unwrap_or_default();
+        let keys: HashMap<&str, &str> = controls
+            .split(',')
+            .map(|pair| pair.split_once('=').expect("key=value controls"))
+            .collect();
+        let more = keys.get("m") == Some(&"1");
+        if let Some(image) = self.sending.take() {
+            assert_eq!(keys.len(), 1, "a later chunk names only m: {controls}");
+            if more {
+                self.sending = Some(image);
+            } else {
+                self.show(image);
+            }
+            return;
+        }
+        let number = |key: &str| -> u32 {
+            keys.get(key)
+                .unwrap_or_else(|| panic!("{key} missing from {controls}"))
+                .parse()
+                .expect("a number")
+        };
+        match keys.get("a").copied() {
+            Some("T") => {
+                assert_eq!(
+                    keys.get("C"),
+                    Some(&"1"),
+                    "the cursor must stay: {controls}"
+                );
+                assert_eq!(keys.get("q"), Some(&"2"), "the terminal must not answer");
+                let image = Image {
+                    id: number("i"),
+                    row: self.scrollback.len() + self.row,
+                    column: self.column,
+                    columns: number("c") as u16,
+                    rows: number("r") as u16,
+                };
+                if more {
+                    self.sending = Some(image);
+                } else {
+                    self.show(image);
+                }
+            }
+            Some("d") => {
+                assert_eq!(
+                    keys.get("d"),
+                    Some(&"I"),
+                    "only deletions by ID: {controls}"
+                );
+                let id = number("i");
+                self.images.retain(|image| image.id != id);
+            }
+            other => panic!("unsupported graphics action {other:?}"),
+        }
+    }
+
+    fn show(&mut self, image: Image) {
+        self.images.retain(|shown| shown.id != image.id);
+        self.images.push(image);
+    }
+
+    /// The images shown, by row.
+    pub(crate) fn images(&self) -> Vec<Image> {
+        let mut images = self.images.clone();
+        images.sort();
+        images
     }
 
     /// The rows above the cursor: scrollback, then the screen. After every
@@ -253,7 +354,15 @@ impl Screen {
                         self.erase(row, 0..self.width);
                     }
                 }
-                3 => self.scrollback.clear(),
+                3 => {
+                    // Images in scrollback go with it.
+                    let gone = self.scrollback.len();
+                    self.images.retain(|image| image.row >= gone);
+                    for image in &mut self.images {
+                        image.row -= gone;
+                    }
+                    self.scrollback.clear();
+                }
                 mode => panic!("unsupported erase-in-display mode {mode}"),
             },
             b'K' => match parameters.first().copied().flatten().unwrap_or(0) {
@@ -362,11 +471,28 @@ impl Replay {
 
     /// Draw `lines` as `TerminalGuard::draw_inline` would and return its plan.
     pub(crate) fn draw(&mut self, lines: Vec<Line<'static>>) -> InlinePlan {
+        self.draw_images(lines, Vec::new())
+    }
+
+    /// Draw `lines` with `images` on their first rows, as `TerminalGuard::draw_inline_linked`
+    /// would, and return its plan.
+    pub(crate) fn draw_images(
+        &mut self,
+        lines: Vec<Line<'static>>,
+        images: Vec<Option<RowImage>>,
+    ) -> InlinePlan {
         self.changed = first_change(&self.inline.previous, &lines);
         let mut output = Vec::new();
         let plan = self
             .inline
-            .draw(&mut output, self.width, self.height, lines)
+            .draw_linked(
+                &mut output,
+                self.width,
+                self.height,
+                lines,
+                Vec::new(),
+                images,
+            )
             .expect("writing to memory");
         self.screen.feed(&output);
         assert!(
@@ -423,6 +549,18 @@ impl Replay {
             return Err("rows below the document are not blank".into());
         }
         Ok(())
+    }
+
+    /// The images the terminal shows, with their rows counted from the document's first.
+    pub(crate) fn images(&self) -> Vec<Image> {
+        self.screen
+            .images()
+            .into_iter()
+            .map(|image| Image {
+                row: image.row - self.prompt,
+                ..image
+            })
+            .collect()
     }
 
     pub(crate) fn assert_shows(&self, lines: &[Line<'static>]) {
@@ -965,5 +1103,162 @@ mod tests {
         replay.assert_shows(&document);
         assert_eq!(replay.rows_on_screen(), 8);
         assert_eq!(replay.draw(document.clone()), InlinePlan::Unchanged);
+    }
+
+    fn image(id: u32, rows: u16) -> RowImage {
+        RowImage {
+            id,
+            fit: crate::images::Fit { columns: 4, rows },
+            image: std::sync::Arc::new(crate::images::Prepared {
+                base64: "QUJD".into(),
+                dimensions: quip_types::image::ImageDimensions {
+                    width: 36,
+                    height: 18 * u32::from(rows),
+                },
+            }),
+        }
+    }
+
+    /// `text` rows, then an image of `rows` rows, its first row and the blank rows kept for it,
+    /// then `after` rows, with the image's row.
+    fn with_image(
+        before: usize,
+        id: u32,
+        rows: u16,
+        after: usize,
+    ) -> (Vec<Line<'static>>, Vec<Option<RowImage>>) {
+        let mut lines = numbered(before, "line");
+        let mut images = vec![None; before];
+        images.push(Some(image(id, rows)));
+        lines.extend((0..rows).map(|_| Line::default()));
+        lines.extend(numbered(after, "after"));
+        (lines, images)
+    }
+
+    /// Where the terminal should show each image of `images`.
+    fn anchors(images: &[Option<RowImage>]) -> Vec<Image> {
+        images
+            .iter()
+            .enumerate()
+            .filter_map(|(row, image)| {
+                let image = image.as_ref()?;
+                Some(Image {
+                    id: image.id,
+                    row,
+                    column: 0,
+                    columns: image.fit.columns,
+                    rows: image.fit.rows,
+                })
+            })
+            .collect()
+    }
+
+    /// As the reference agent does, the rows kept for an image are written first, so the screen
+    /// scrolls far enough, then the cursor goes back up to send the image and down again.
+    #[test]
+    fn an_image_is_sent_from_its_first_row_once_the_rows_kept_for_it_are_written() {
+        let (lines, images) = with_image(1, 7, 4, 1);
+        let mut output = Vec::new();
+        super::super::write_lines(&mut output, 30, 10, &lines, &[], &images).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.contains(
+                "\x1b[3A\x1b[1G\x1b_Ga=T,f=100,q=2,C=1,c=4,r=4,i=7;QUJD\x1b\\\x1b[3B\r\n"
+            ),
+            "{output:?}"
+        );
+        // At the bottom of a short screen too.
+        for height in [5, 6, 10] {
+            let mut replay = Replay::below_prompt(30, height, 2);
+            replay.draw_images(lines.clone(), images.clone());
+            replay.assert_shows(&lines);
+            assert_eq!(replay.images(), anchors(&images), "height {height}");
+        }
+        // An image taller than the screen is sent from its first row and runs down over the
+        // rows written after it.
+        let mut replay = Replay::new(30, 4);
+        replay.draw_images(lines.clone(), images.clone());
+        replay.assert_shows(&lines);
+        assert_eq!(replay.images(), anchors(&images));
+    }
+
+    #[test]
+    fn rows_below_an_image_change_without_sending_it_again() {
+        let mut replay = Replay::new(30, 12);
+        let (mut lines, images) = with_image(2, 9, 3, 2);
+        replay.draw_images(lines.clone(), images.clone());
+        // The dock below changes in place, and rows added below print from the first change.
+        lines[6] = Line::raw("after 001 edited");
+        assert_eq!(
+            replay.draw_images(lines.clone(), images.clone()),
+            InlinePlan::InPlace(vec![6])
+        );
+        lines.push(Line::raw("streamed"));
+        assert_eq!(
+            replay.draw_images(lines.clone(), images.clone()),
+            InlinePlan::From { rewind: 0, from: 7 }
+        );
+        replay.assert_shows(&lines);
+        assert_eq!(replay.images(), anchors(&images));
+    }
+
+    #[test]
+    fn a_change_among_an_image_rows_writes_it_again_from_its_first_row() {
+        let mut replay = Replay::new(30, 12);
+        let (lines, images) = with_image(2, 9, 4, 2);
+        replay.draw_images(lines.clone(), images.clone());
+        // The image is smaller now: its kept rows end earlier.
+        let (smaller, resized) = with_image(2, 9, 2, 2);
+        assert_eq!(
+            replay.draw_images(smaller.clone(), resized.clone()),
+            InlinePlan::From { rewind: 6, from: 2 }
+        );
+        replay.assert_shows(&smaller);
+        assert_eq!(replay.images(), anchors(&resized));
+        // A row written into its kept rows takes the image's first row with it.
+        let mut written = smaller.clone();
+        written[3] = Line::raw("over the image");
+        assert_eq!(
+            replay.draw_images(written.clone(), resized.clone()),
+            InlinePlan::From { rewind: 4, from: 2 }
+        );
+        replay.assert_shows(&written);
+        // The image's first row is a row of text again: the image is deleted.
+        let mut gone = written.clone();
+        gone[2] = Line::raw("fallback");
+        assert_eq!(
+            replay.draw_images(gone.clone(), Vec::new()),
+            InlinePlan::From { rewind: 4, from: 2 }
+        );
+        replay.assert_shows(&gone);
+        assert!(replay.images().is_empty());
+    }
+
+    /// A full render deletes the images it printed before and sends them again, as the reference
+    /// agent does, and an image in scrollback keeps its row.
+    #[test]
+    fn a_full_render_sends_every_image_again() {
+        let mut replay = Replay::below_prompt(30, 8, 2);
+        let (mut lines, mut images) = with_image(3, 4, 3, 2);
+        let (more, more_images) = with_image(0, 5, 2, 12);
+        images.resize(lines.len(), None);
+        images.extend(more_images);
+        lines.extend(more);
+        replay.draw_images(lines.clone(), images.clone());
+        replay.assert_shows(&lines);
+        assert_eq!(replay.images(), anchors(&images));
+        lines[0] = Line::raw("line 000 edited");
+        assert_eq!(
+            replay.draw_images(lines.clone(), images.clone()),
+            InlinePlan::Full
+        );
+        replay.assert_shows(&lines);
+        assert_eq!(replay.images(), anchors(&images));
+        replay.resize(30, 9);
+        assert_eq!(
+            replay.draw_images(lines.clone(), images.clone()),
+            InlinePlan::Full
+        );
+        assert_eq!(replay.images(), anchors(&images));
     }
 }

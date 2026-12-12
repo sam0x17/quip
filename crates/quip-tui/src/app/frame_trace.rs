@@ -14,7 +14,7 @@
 //! method returns at once, and a frame draws exactly what it drew before.
 
 use super::App;
-use crate::{TuiError, links::RowLinks, transcript::Transcript};
+use crate::{TuiError, links::RowLinks, terminal::RowImage, transcript::Transcript};
 use crossterm::event::Event;
 use quip_runtime::perf_trace::{self, Record, Trace};
 use ratatui::{Terminal, backend::Backend, layout::Size, text::Line};
@@ -201,15 +201,16 @@ impl Frames {
         app: &mut App,
         size: Size,
         dirty: bool,
-        write: impl FnOnce(Vec<Line<'static>>, Vec<RowLinks>) -> Result<usize, TuiError>,
+        write: impl FnOnce(
+            Vec<Line<'static>>,
+            Vec<RowLinks>,
+            Vec<Option<RowImage>>,
+        ) -> Result<usize, TuiError>,
     ) -> Result<(), TuiError> {
         let mut frame = self.begin(dirty);
-        let (document, links) = frame.build(|| {
-            let document = app.inline_document(size.width, size.height);
-            (document, app.composed_links())
-        });
+        let (document, links, images) = frame.build(|| app.inline_frame(size.width, size.height));
         let length = document.len();
-        let on_screen = write(document, links)?;
+        let on_screen = write(document, links, images)?;
         app.inline_drawn(size.width, length - on_screen);
         self.end(frame, &app.transcript, app.logo_visible);
         Ok(())

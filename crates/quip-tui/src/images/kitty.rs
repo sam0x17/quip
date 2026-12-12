@@ -19,6 +19,15 @@ pub(crate) fn transmit(id: u32, base64: &str) -> String {
     chunked(&format!("a=t,f=100,i={id},q=2"), base64)
 }
 
+/// Send a PNG under `id` and show it at the cursor over `fit`'s cells (`a=T`), the reference
+/// agent's `encodeKitty`, which regular mode prints into the document.
+pub(crate) fn display(id: u32, base64: &str, fit: Fit) -> String {
+    chunked(
+        &format!("a=T,f=100,q=2,C=1,c={},r={},i={id}", fit.columns, fit.rows),
+        base64,
+    )
+}
+
 /// `params` with `base64` in commands of at most [`CHUNK`] bytes each, all but the last marked
 /// `m=1`.
 fn chunked(params: &str, base64: &str) -> String {
@@ -95,6 +104,10 @@ mod tests {
     #[test]
     fn a_small_image_goes_in_one_command() {
         assert_eq!(transmit(7, "QUJD"), "\x1b_Ga=t,f=100,i=7,q=2;QUJD\x1b\\");
+        assert_eq!(
+            display(7, "QUJD", FIT),
+            "\x1b_Ga=T,f=100,q=2,C=1,c=20,r=10,i=7;QUJD\x1b\\"
+        );
     }
 
     #[test]
@@ -114,6 +127,9 @@ mod tests {
         assert_eq!(commands[2], "\x1b_Gm=0;AAAAA");
         // Exactly one chunk's worth is still one command.
         assert!(!transmit(9, &"A".repeat(CHUNK)).contains("m=1"));
+        let shown = display(3, &"B".repeat(CHUNK + 1), FIT);
+        assert!(shown.starts_with("\x1b_Ga=T,f=100,q=2,C=1,c=20,r=10,i=3,m=1;"));
+        assert!(shown.ends_with("\x1b_Gm=0;B\x1b\\"));
     }
 
     #[test]

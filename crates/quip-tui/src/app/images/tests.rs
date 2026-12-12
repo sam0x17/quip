@@ -433,3 +433,103 @@ fn turning_images_off_or_a_new_cell_size_lays_the_transcript_out_again() {
     redraw(&mut app, &mut terminal);
     assert_eq!(image_rows(&app), 30);
 }
+
+/// The regular layout prints an image with its rows once the client holds it while they are
+/// on the screen, and keeps printing it under the same ID after the cache drops it.
+#[test]
+fn the_regular_layout_prints_an_image_held_while_its_rows_are_on_the_screen() {
+    let bytes = png(90, 45);
+    let image = source(&bytes, 'j');
+    let mut app = chat(&[(image.clone(), SIZE)], 0);
+    app.fullscreen = false;
+    let (lines, _, images) = app.inline_frame(80, 40);
+    let first = anchor(&app);
+    assert_eq!(lines[first].to_string(), "[Image: [image/png] 90x45]");
+    assert!(images.iter().all(Option::is_none));
+    assert_eq!(fetched(&mut app), Some(image.clone()));
+    app.update(Update::ImageFetched(
+        image.sha256.clone(),
+        Some(Ok(Arc::new(prepare("image/png", &bytes).unwrap()))),
+    ));
+    let (lines, _, images) = app.inline_frame(80, 40);
+    assert_eq!(lines[first].width(), 0);
+    assert!(
+        lines[first + 1..first + 15]
+            .iter()
+            .all(|line| line.width() == 0)
+    );
+    assert_eq!(images.len(), first + 1);
+    let shown = images[first].clone().unwrap();
+    assert_eq!(shown.fit, FIT);
+    // The cache drops it among sixteen newer images; the printed image keeps its data.
+    for fill in 0..16u8 {
+        let key = format!("{fill:064}");
+        let other = Arc::new(prepare("image/png", &png(2, 2)).unwrap());
+        app.images.cache.insert(key.as_str().into(), other);
+    }
+    app.images.cache.trim(|_| false);
+    assert!(!app.images.cache.contains(&image.sha256));
+    let (_, _, images) = app.inline_frame(80, 40);
+    assert_eq!(images[first], Some(shown.clone()));
+    assert!(Arc::ptr_eq(
+        &images[first].as_ref().unwrap().image,
+        &shown.image
+    ));
+}
+
+#[test]
+fn the_regular_layout_keeps_the_fallback_line_of_an_image_read_after_its_rows_left_the_screen() {
+    let bytes = png(90, 45);
+    let image = source(&bytes, 'k');
+    let mut app = chat(&[(image.clone(), SIZE)], 0);
+    app.fullscreen = false;
+    app.inline_frame(80, 40);
+    let first = anchor(&app);
+    assert_eq!(fetched(&mut app), Some(image.clone()));
+    // Output below pushed the image's first row into scrollback before the image was read.
+    app.view.shown.start = first + 1;
+    app.update(Update::ImageFetched(
+        image.sha256.clone(),
+        Some(Ok(Arc::new(prepare("image/png", &bytes).unwrap()))),
+    ));
+    let (lines, _, images) = app.inline_frame(80, 40);
+    assert_eq!(lines[first].to_string(), "[Image: [image/png] 90x45]");
+    assert!(images.iter().all(Option::is_none));
+}
+
+/// An image printed once is shown again lower down from the data the first holds, without
+/// reading it again.
+#[test]
+fn the_regular_layout_shows_a_printed_image_again_without_reading_it() {
+    let bytes = png(90, 45);
+    let image = source(&bytes, 'l');
+    let mut app = chat(&[(image.clone(), SIZE)], 0);
+    app.fullscreen = false;
+    app.inline_frame(80, 60);
+    assert_eq!(fetched(&mut app), Some(image.clone()));
+    app.update(Update::ImageFetched(
+        image.sha256.clone(),
+        Some(Ok(Arc::new(prepare("image/png", &bytes).unwrap()))),
+    ));
+    let (_, _, images) = app.inline_frame(80, 60);
+    let first = images.iter().flatten().next().unwrap().clone();
+    // The cache drops it, then a second read of the same image arrives.
+    app.images.cache.trim(|_| false);
+    for fill in 0..16u8 {
+        let key = format!("{fill:064}");
+        let other = Arc::new(prepare("image/png", &png(2, 2)).unwrap());
+        app.images.cache.insert(key.as_str().into(), other);
+    }
+    app.images.cache.trim(|_| false);
+    let mut twice = chat(&[(image.clone(), SIZE), (image.clone(), SIZE)], 0);
+    std::mem::swap(&mut app.transcript, &mut twice.transcript);
+    app.transcript
+        .set_images_prepared(vec![(image.sha256.clone(), Some(SIZE))]);
+    let (_, _, images) = app.inline_frame(80, 60);
+    assert_eq!(fetched(&mut app), None);
+    let shown: Vec<_> = images.iter().flatten().collect();
+    assert_eq!(shown.len(), 2);
+    assert_eq!(*shown[0], first);
+    assert_ne!(shown[1].id, first.id);
+    assert!(Arc::ptr_eq(&shown[1].image, &first.image));
+}

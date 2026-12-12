@@ -155,13 +155,15 @@ journal format or the library APIs.
 - Images in tool results show an `[Image: [type] WxH]` line, sized from the
   stored image.
 - On a terminal that takes kitty graphics, tool results draw their images
-  inline below the call in fullscreen, whether the call is folded or
+  inline below the call, in both layouts and whether the call is folded or
   expanded. An image is at most `[ui.terminal] image_width_cells` columns
   wide, 60 by default, and sized for the terminal's cell size. JPEG, GIF and
   WebP images are converted to PNG, upright by their EXIF orientation. In
   fullscreen, images scroll with the chat and are cut where the view cuts
   them, the search box hides those it overlaps, and leaving fullscreen
-  deletes them. `show_images = false` keeps the fallback lines.
+  deletes them. In the regular layout, an image is printed with its rows once
+  it is read while they are on the screen. `show_images = false` keeps the
+  fallback lines.
 - `/debug` and Shift+Ctrl+D write a debug log of the chat's rows and loaded
   messages, including the terminal client's state.
 - The `[ui.terminal]` settings table: `true_color`, `hyperlinks` and `images`

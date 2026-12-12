@@ -11,6 +11,7 @@ use crate::{
     links::{self, RowLinks},
     palette::{editor_border, logo, role},
     row_source::RowSource,
+    terminal::RowImage,
     transcript::{Live, safe_text, wrap_preview},
 };
 use quip_types::{QueuedInputKind, RunState, SessionShellActivity, TurnPhase};
@@ -920,6 +921,20 @@ impl App {
         compose(self.dock_only(), surface)
     }
 
+    /// The regular-mode frame for a `width` x `height` terminal: [`App::inline_document`], with the
+    /// links and images on its first rows.
+    pub(super) fn inline_frame(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> (Vec<Line<'static>>, Vec<RowLinks>, Vec<Option<RowImage>>) {
+        // The rows the last frame left on the screen, which this one can still change.
+        let rewritable = self.view.shown.start;
+        let mut document = self.inline_document(width, height);
+        let images = self.inline_images(&mut document, rewritable);
+        (document, self.composed_links(), images)
+    }
+
     /// Every row at this size, as the upstream `render(width)` returns them: the document, then the
     /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
     /// mode writes these rows, and `/debug` records them.
@@ -949,7 +964,7 @@ impl App {
     /// Whether the surface is its dock alone: the standalone picker, the
     /// startup surface of a missing directory's question, or the trust
     /// question before any chat is shown.
-    fn dock_only(&self) -> bool {
+    pub(super) fn dock_only(&self) -> bool {
         (self.screen == Screen::Picker && self.session.is_none())
             || self.startup_surface()
             || self.trust_startup()

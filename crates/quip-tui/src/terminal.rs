@@ -1,6 +1,7 @@
 use crate::{
     TerminalMode, TuiError,
     app::render::truncate,
+    images::{Fit, Prepared, kitty},
     links::{self, LinkSpan, OSC8_CLOSE, RowLinks},
 };
 use base64::Engine;
@@ -19,7 +20,10 @@ use crossterm::{
     },
 };
 use ratatui::{Terminal, backend::CrosstermBackend, prelude::IntoCrossterm, text::Line};
-use std::io::{self, IsTerminal, Write};
+use std::{
+    io::{self, IsTerminal, Write},
+    sync::Arc,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -117,13 +121,75 @@ pub(crate) enum InlinePlan {
     Full,
 }
 
-/// The document regular mode last printed with the links on its rows, the terminal size it
-/// printed it at, and how many of its last rows are still on the screen above the cursor.
+/// A kitty image shown from a regular-mode row: written after the row's text, it sends the image
+/// and shows it over the rows below, which the document keeps blank, as the reference agent
+/// prints an image's line above the empty lines it reserves.
+#[derive(Clone, Debug)]
+pub(crate) struct RowImage {
+    /// The image's ID on the terminal, which no other row shares.
+    pub(crate) id: u32,
+    pub(crate) fit: Fit,
+    pub(crate) image: Arc<Prepared>,
+}
+
+/// Rows show the same image when they give it the same ID and size: an ID is not used for other
+/// data.
+impl PartialEq for RowImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.fit == other.fit
+    }
+}
+
+impl Eq for RowImage {}
+
+/// The image row `index` of a document whose first rows have `images` shows, if any.
+fn row_image(images: &[Option<RowImage>], index: usize) -> Option<&RowImage> {
+    images.get(index).and_then(Option::as_ref)
+}
+
+/// How many rows after row `index`, which shows `image`, are kept for it in `lines[..end]`:
+/// the blank rows that follow, up to one fewer than the image's rows, as the reference agent
+/// counts them.
+fn reserved_rows(
+    lines: &[Line<'_>],
+    images: &[Option<RowImage>],
+    index: usize,
+    image: &RowImage,
+    end: usize,
+) -> usize {
+    let most = usize::from(image.fit.rows.max(1)) - 1;
+    (index + 1..end.min(lines.len()))
+        .take(most)
+        .take_while(|&row| lines[row].width() == 0 && row_image(images, row).is_none())
+        .count()
+}
+
+/// The first row of the image whose kept rows hold row `index`, or `index` when none does. Kept
+/// rows are blank and end at the next image, so only the nearest image above, with blank rows
+/// between, can hold it.
+fn image_start(lines: &[Line<'_>], images: &[Option<RowImage>], index: usize) -> usize {
+    for row in (0..index.min(lines.len())).rev() {
+        if let Some(image) = row_image(images, row) {
+            let end = row + reserved_rows(lines, images, row, image, lines.len());
+            return if end >= index { row } else { index };
+        }
+        if lines[row].width() != 0 {
+            break;
+        }
+    }
+    index
+}
+
+/// The document regular mode last printed with the links and images on its rows, the terminal
+/// size it printed it at, and how many of its last rows are still on the screen above the
+/// cursor.
 #[derive(Default)]
 pub(crate) struct Inline {
     previous: Vec<Line<'static>>,
     /// The links on the first rows of `previous`; rows past its end have none.
     previous_links: Vec<RowLinks>,
+    /// The images on the first rows of `previous`, likewise.
+    previous_images: Vec<Option<RowImage>>,
     width: u16,
     height: u16,
     on_screen: usize,
@@ -167,24 +233,33 @@ impl Inline {
     /// Plan the update to `lines` without links.
     #[cfg(test)]
     pub(crate) fn plan(&self, width: u16, height: u16, lines: &[Line<'static>]) -> InlinePlan {
-        self.plan_linked(width, height, lines, &[])
+        self.plan_linked(width, height, lines, &[], &[])
     }
 
-    /// Plan the update to `lines`, with `links` on their first rows, on a `width` x `height`
-    /// terminal. Rows inside the window are rewritten where they stand. As upstream does's
-    /// `doRender`, a change above the window, or a new terminal size, takes a full render, since
-    /// rows in scrollback cannot be rewritten. A row whose links change is written again, as one
-    /// whose text changes is. Clearing to an empty document, as before suspending, only rewinds.
+    /// Plan the update to `lines`, with `links` and `images` on their first rows, on a
+    /// `width` x `height` terminal. Rows inside the window are rewritten where they stand. As
+    /// upstream does's `doRender`, a change above the window, or a new terminal size, takes a full
+    /// render, since rows in scrollback cannot be rewritten. A row whose links or image change is
+    /// written again, as one whose text changes is, and a change in an image's rows writes the
+    /// image again from its first row on, as the reference agent widens a change to the images
+    /// it touches. Clearing to an empty document, as before suspending, only rewinds.
     pub(crate) fn plan_linked(
         &self,
         width: u16,
         height: u16,
         lines: &[Line<'static>],
         links: &[RowLinks],
+        images: &[Option<RowImage>],
     ) -> InlinePlan {
         let same = |index: usize| {
             self.previous[index] == lines[index]
                 && row_links(&self.previous_links, index) == row_links(links, index)
+                && row_image(&self.previous_images, index) == row_image(images, index)
+        };
+        // The first row an update starting at row `index` writes, so that no image is cut.
+        let start = |index: usize| {
+            image_start(&self.previous, &self.previous_images, index)
+                .min(image_start(lines, images, index))
         };
         let resized = !self.previous.is_empty() && (width != self.width || height != self.height);
         if !resized && lines.len() == self.previous.len() && (0..lines.len()).all(same) {
@@ -193,9 +268,11 @@ impl Inline {
         let prefix = if resized {
             0
         } else {
-            (0..self.previous.len().min(lines.len()))
-                .take_while(|&index| same(index))
-                .count()
+            start(
+                (0..self.previous.len().min(lines.len()))
+                    .take_while(|&index| same(index))
+                    .count(),
+            )
         };
         let window = self.window(height);
         if !self.previous.is_empty()
@@ -204,14 +281,20 @@ impl Inline {
         {
             return InlinePlan::Full;
         }
-        if self.previous.len() == lines.len() {
+        let changed: Vec<usize> = (prefix..lines.len().min(self.previous.len()))
+            .filter(|&index| !same(index))
+            .collect();
+        // A changed row among an image's rows is written with the image, from `prefix`, which
+        // is no later than the image's first row.
+        let in_image = changed.iter().any(|&index| start(index) < index)
+            || changed.iter().any(|&index| {
+                row_image(&self.previous_images, index).is_some()
+                    || row_image(images, index).is_some()
+            });
+        if self.previous.len() == lines.len() && !in_image {
             // For in-place changes (including header animation), repaint only
             // changed rows. Leave the shell cursor below the document.
-            InlinePlan::InPlace(
-                (prefix..lines.len())
-                    .filter(|&index| !same(index))
-                    .collect(),
-            )
+            InlinePlan::InPlace(changed)
         } else {
             let rewind = (self.previous.len() - prefix).min(window);
             let from = (self.previous.len() - rewind).min(lines.len());
@@ -228,11 +311,11 @@ impl Inline {
         height: u16,
         lines: Vec<Line<'static>>,
     ) -> io::Result<InlinePlan> {
-        self.draw_linked(output, width, height, lines, Vec::new())
+        self.draw_linked(output, width, height, lines, Vec::new(), Vec::new())
     }
 
-    /// Plan and write the update to `lines`, with `links` on their first rows, then remember
-    /// them.
+    /// Plan and write the update to `lines`, with `links` and `images` on their first rows,
+    /// then remember them.
     pub(crate) fn draw_linked(
         &mut self,
         output: &mut impl Write,
@@ -240,13 +323,33 @@ impl Inline {
         height: u16,
         lines: Vec<Line<'static>>,
         links: Vec<RowLinks>,
+        images: Vec<Option<RowImage>>,
     ) -> io::Result<InlinePlan> {
-        let plan = self.plan_linked(width, height, &lines, &links);
-        write_plan(output, &plan, width, &lines, &links)?;
+        let plan = self.plan_linked(width, height, &lines, &links, &images);
+        // The images the update writes over go first, as the reference agent deletes them.
+        let replaced = match plan {
+            InlinePlan::Unchanged | InlinePlan::InPlace(_) => None,
+            InlinePlan::From { rewind, .. } => Some(self.previous.len() - rewind),
+            InlinePlan::Full => Some(0),
+        };
+        if let Some(from) = replaced {
+            for image in self.previous_images.iter().skip(from).flatten() {
+                queue!(output, Print(kitty::delete(image.id)))?;
+            }
+        }
+        let rows = Rows {
+            width,
+            height,
+            lines: &lines,
+            links: &links,
+            images: &images,
+        };
+        write_plan(output, &plan, &rows)?;
         self.on_screen = self.on_screen_after(&plan, height, lines.len());
         if plan != InlinePlan::Unchanged {
             self.previous = lines;
             self.previous_links = links;
+            self.previous_images = images;
             self.width = width;
             self.height = height;
         }
@@ -254,18 +357,29 @@ impl Inline {
     }
 }
 
+/// A document as regular mode writes it on a `width` x `height` terminal: its rows, with the
+/// links and images on its first rows.
+struct Rows<'a> {
+    width: u16,
+    height: u16,
+    lines: &'a [Line<'static>],
+    links: &'a [RowLinks],
+    images: &'a [Option<RowImage>],
+}
+
 /// The links on row `index` of a document whose first rows have `links`.
 fn row_links(links: &[RowLinks], index: usize) -> Option<&[LinkSpan]> {
     links.get(index).and_then(Option::as_deref)
 }
 
-fn write_plan(
-    output: &mut impl Write,
-    plan: &InlinePlan,
-    width: u16,
-    lines: &[Line<'static>],
-    links: &[RowLinks],
-) -> io::Result<()> {
+fn write_plan(output: &mut impl Write, plan: &InlinePlan, rows: &Rows<'_>) -> io::Result<()> {
+    let Rows {
+        width,
+        height,
+        lines,
+        links,
+        images,
+    } = *rows;
     match plan {
         InlinePlan::Unchanged => Ok(()),
         InlinePlan::InPlace(rows) => {
@@ -282,12 +396,15 @@ fn write_plan(
                 queue!(output, MoveUp(rewind as u16))?;
             }
             queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
-            write_rows(
+            write_lines(
                 output,
                 width,
+                height,
                 &lines[from..],
                 links.get(from..).unwrap_or_default(),
-            )
+                images.get(from..).unwrap_or_default(),
+            )?;
+            output.flush()
         }
         InlinePlan::Full => {
             // The upstream order: clear the screen, home, then clear the scrollback.
@@ -298,10 +415,7 @@ fn write_plan(
                 MoveTo(0, 0),
                 Clear(ClearType::Purge)
             )?;
-            for (index, line) in lines.iter().enumerate() {
-                write_row(output, width, line, row_links(links, index))?;
-                queue!(output, Print("\r\n"))?;
-            }
+            write_lines(output, width, height, lines, links, images)?;
             queue!(output, EndSynchronizedUpdate)?;
             output.flush()
         }
@@ -434,30 +548,38 @@ impl TerminalGuard {
         height: u16,
         lines: Vec<Line<'static>>,
     ) -> Result<usize, TuiError> {
-        self.draw_inline_linked(width, height, lines, Vec::new())
+        self.draw_inline_linked(width, height, lines, Vec::new(), Vec::new())
     }
 
-    /// [`TerminalGuard::draw_inline`] for `lines` with `links` on their first rows.
+    /// [`TerminalGuard::draw_inline`] for `lines` with `links` and `images` on their first rows.
     pub(crate) fn draw_inline_linked(
         &mut self,
         width: u16,
         height: u16,
         lines: Vec<Line<'static>>,
         links: Vec<RowLinks>,
+        images: Vec<Option<RowImage>>,
     ) -> Result<usize, TuiError> {
-        self.inline
-            .draw_linked(&mut io::stdout().lock(), width, height, lines, links)?;
+        self.inline.draw_linked(
+            &mut io::stdout().lock(),
+            width,
+            height,
+            lines,
+            links,
+            images,
+        )?;
         Ok(self.inline.on_screen())
     }
 
-    /// Leave the terminal with `lines`, which have `links` on their first rows, under the
-    /// shell's prompt.
+    /// Leave the terminal with `lines`, which have `links` and `images` on their first rows,
+    /// under the shell's prompt.
     pub fn finish(
         mut self,
         width: u16,
         height: u16,
         lines: Vec<Line<'static>>,
         links: Vec<RowLinks>,
+        images: Vec<Option<RowImage>>,
     ) -> Result<(), TuiError> {
         // `switch_layout` kept a regular document on the main screen. The
         // exit lines replace it there, as the upstream `stopInteractiveTui` returns
@@ -466,18 +588,20 @@ impl TerminalGuard {
         if kept {
             self.activate_regular()?;
         }
-        let (lines, links) = if self.mode == TerminalMode::Regular {
+        let (lines, links, images) = if self.mode == TerminalMode::Regular {
             if kept || !lines.is_empty() {
-                self.draw_inline_linked(width, height, lines, links)?;
+                self.draw_inline_linked(width, height, lines, links, images)?;
             }
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
-            (lines, links)
+            (lines, links, images)
         };
         let result = restore(self.mode, &mut self.keyboard);
         self.active = result.is_err();
         result?;
-        write_rows(&mut io::stdout().lock(), width, &lines, &links)?;
+        let mut output = io::stdout().lock();
+        write_lines(&mut output, width, height, &lines, &links, &images)?;
+        output.flush()?;
         Ok(())
     }
 
@@ -519,17 +643,59 @@ pub(crate) async fn stop_job() -> io::Result<()> {
 }
 
 /// Write `lines`, which have `links` on their first rows, each followed by a new line.
+#[cfg(test)]
 fn write_rows(
     output: &mut impl Write,
     width: u16,
     lines: &[Line<'_>],
     links: &[RowLinks],
 ) -> io::Result<()> {
-    for (index, line) in lines.iter().enumerate() {
-        write_row(output, width, line, row_links(links, index))?;
-        queue!(output, Print("\r\n"))?;
-    }
+    write_lines(output, width, u16::MAX, lines, links, &[])?;
     output.flush()
+}
+
+/// Write `lines`, which have `links` and `images` on their first rows, each followed by a new
+/// line, on a terminal `height` rows tall. As the reference agent does, an image's first row is
+/// written once the rows kept for it below are: the cursor goes back up to send the image,
+/// which leaves the cursor where it is, and down again. The new lines first scroll the screen
+/// enough for the whole image, which cannot happen when it is taller than the screen; then it
+/// is sent from its first row and runs down over the rows written after it.
+fn write_lines(
+    output: &mut impl Write,
+    width: u16,
+    height: u16,
+    lines: &[Line<'_>],
+    links: &[RowLinks],
+    images: &[Option<RowImage>],
+) -> io::Result<()> {
+    let mut index = 0;
+    while index < lines.len() {
+        write_row(output, width, &lines[index], row_links(links, index))?;
+        if let Some(image) = row_image(images, index) {
+            let command = kitty::display(image.id, &image.image.base64, image.fit);
+            let reserved = reserved_rows(lines, images, index, image, lines.len());
+            if reserved > 0 && reserved < usize::from(height) {
+                for (row, line) in lines.iter().enumerate().skip(index + 1).take(reserved) {
+                    queue!(output, Print("\r\n"))?;
+                    write_row(output, width, line, row_links(links, row))?;
+                }
+                let distance = reserved as u16;
+                queue!(
+                    output,
+                    MoveUp(distance),
+                    MoveToColumn(0),
+                    Print(command),
+                    MoveDown(distance)
+                )?;
+                index += reserved;
+            } else {
+                queue!(output, MoveToColumn(0), Print(command))?;
+            }
+        }
+        queue!(output, Print("\r\n"))?;
+        index += 1;
+    }
+    Ok(())
 }
 
 /// Write `line` with `links` on its columns, cut at `width` columns, and clear the rest of the
@@ -825,29 +991,36 @@ mod tests {
         let mut inline = Inline::default();
         let mut output = Vec::new();
         inline
-            .draw_linked(&mut output, 20, 10, lines.clone(), links.clone())
+            .draw_linked(
+                &mut output,
+                20,
+                10,
+                lines.clone(),
+                links.clone(),
+                Vec::new(),
+            )
             .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("\x1b]8;;https://a.example\x1b\\two\x1b]8;;\x1b\\"));
         assert_eq!(
-            inline.plan_linked(20, 10, &lines, &links),
+            inline.plan_linked(20, 10, &lines, &links, &[]),
             InlinePlan::Unchanged
         );
         // Rows past the end of the links have none.
         let mut longer = links.clone();
         longer.push(None);
         assert_eq!(
-            inline.plan_linked(20, 10, &lines, &longer),
+            inline.plan_linked(20, 10, &lines, &longer, &[]),
             InlinePlan::Unchanged
         );
         assert_eq!(
-            inline.plan_linked(20, 10, &lines, &links[..1]),
+            inline.plan_linked(20, 10, &lines, &links[..1], &[]),
             InlinePlan::InPlace(vec![1])
         );
         let mut moved = links.clone();
         moved[1] = Some(std::sync::Arc::from([link(0, 2, "https://a.example")]));
         assert_eq!(
-            inline.plan_linked(20, 10, &lines, &moved),
+            inline.plan_linked(20, 10, &lines, &moved, &[]),
             InlinePlan::InPlace(vec![1])
         );
     }

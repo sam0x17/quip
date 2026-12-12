@@ -402,8 +402,15 @@ impl HeadlessChat {
         let drawn = app.draw_tick(actions, trace, true, |app, trace, dirty| {
             if *layout == TerminalMode::Regular {
                 let size = ratatui::layout::Size::new(width, height);
-                trace.draw_inline(app, size, dirty, |lines, links| {
-                    inline_screen.draw_linked(&mut std::io::sink(), width, height, lines, links)?;
+                trace.draw_inline(app, size, dirty, |lines, links, images| {
+                    inline_screen.draw_linked(
+                        &mut std::io::sink(),
+                        width,
+                        height,
+                        lines,
+                        links,
+                        images,
+                    )?;
                     Ok(inline_screen.on_screen())
                 })
             } else {
@@ -425,11 +432,10 @@ impl HeadlessChat {
     /// would change, as regular mode plans it.
     pub fn inline_document(&mut self) -> (usize, bool) {
         let (width, height) = self.size();
-        let lines = self.app.inline_document(width, height);
-        let links = self.app.composed_links();
+        let (lines, links, images) = self.app.inline_frame(width, height);
         let changed = self
             .inline_screen
-            .plan_linked(width, height, &lines, &links)
+            .plan_linked(width, height, &lines, &links, &images)
             != InlinePlan::Unchanged;
         (lines.len(), changed)
     }

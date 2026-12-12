@@ -6986,8 +6986,13 @@ back places them without sending them again; a new window size sends them
 again. Leaving fullscreen, for the shell, an external editor, a suspend or the
 regular layout, deletes them all.
 
-The regular layout keeps the rows for an image but does not draw it yet.
-iTerm2 images are not drawn yet and keep their fallback lines.
+In the regular layout, an image is printed over the rows kept for it once the
+client has read it while its first row is still on the screen. Rows in
+scrollback can change only by printing the whole chat again,
+so an image read after its rows left the screen keeps its fallback line, and
+a printed image keeps its data for such a reprint. A change to an image's
+rows prints it again from its first row. iTerm2 images are not drawn yet and
+keep their fallback lines.
 
 Colors follow the theme that `[appearance] theme` names, or a generated
 `system` theme without one. A theme file, or the built-in `dark` or `light`,

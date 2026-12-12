@@ -120,7 +120,7 @@ fn without_links_the_target_follows_the_text_and_no_escape_is_drawn() {
     assert!(app.composed_links().is_empty());
     let mut output = Vec::new();
     Inline::default()
-        .draw_linked(&mut output, 60, 16, lines, app.composed_links())
+        .draw_linked(&mut output, 60, 16, lines, app.composed_links(), Vec::new())
         .unwrap();
     assert!(!String::from_utf8(output).unwrap().contains("\x1b]8"));
 }
@@ -153,7 +153,14 @@ fn regular_mode_writes_links_on_the_rows_that_hold_them() {
     let mut output = Vec::new();
     let mut inline = Inline::default();
     inline
-        .draw_linked(&mut output, 60, 16, lines.clone(), links.clone())
+        .draw_linked(
+            &mut output,
+            60,
+            16,
+            lines.clone(),
+            links.clone(),
+            Vec::new(),
+        )
         .unwrap();
     let output = String::from_utf8(output).unwrap();
     let open = output.find(&format!("\x1b]8;;{TARGET}\x1b\\")).unwrap();
@@ -163,7 +170,7 @@ fn regular_mode_writes_links_on_the_rows_that_hold_them() {
     // The next frame plans the same rows as unchanged.
     let next = app.inline_document(60, 16);
     assert_eq!(
-        inline.plan_linked(60, 16, &next, &app.composed_links()),
+        inline.plan_linked(60, 16, &next, &app.composed_links(), &[]),
         crate::terminal::InlinePlan::Unchanged
     );
 

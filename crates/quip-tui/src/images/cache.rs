@@ -51,9 +51,15 @@ impl Cache {
     /// Store `image` under `key` as the most recently used, with a new ID, which is returned.
     pub(crate) fn insert(&mut self, key: Arc<str>, image: Arc<Prepared>) -> u32 {
         self.entries.retain(|entry| entry.key != key);
+        let id = self.new_id();
+        self.entries.push(Entry { key, id, image });
+        id
+    }
+
+    /// An ID no image in the cache was given, for an image shown under an ID of its own.
+    pub(crate) fn new_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id = if id >= MAX_ID { 1 } else { id + 1 };
-        self.entries.push(Entry { key, id, image });
         id
     }
 
