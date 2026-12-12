@@ -90,7 +90,8 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// adds per-chat tool flags: the `SetChatTools` command, its `ChatTools`
 /// result, the `ChatToolsChanged` journal event and `CreateSession.tools`,
 /// which an older daemon would drop and so create a restricted chat
-/// unrestricted (cli-flags CF2). It also adds the `Environment` pause cause
+/// unrestricted (cli-flags CF2), and the `GetChatTools` and
+/// `ResolveSession` reads. It also adds the `Environment` pause cause
 /// of an agent whose chat could not run, which an earlier client would show
 /// as a pause by the user (env-robustness ER4), and accepts
 /// `BeginTurn.supersede`, which an earlier daemon refuses, so that a new

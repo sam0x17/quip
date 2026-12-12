@@ -130,7 +130,10 @@ every request from a protocol 9 or later client. Protocol 10 added
 transports, which the daemon counts as shown once it has written an answer
 that hands a client the preview; `ClientAction::GetTurnPhase`, a run's phase
 for a client that shows no preview, which leaves the notices due; and
-`ProviderStatus::transport`.
+`ProviderStatus::transport`. Protocol 11 added saved tool selections
+(`SetChatTools`, `CreateSession.tools` and `GetChatTools`),
+`ResolveSession`, the `Environment` pause cause and `BeginTurn.supersede`, so
+a daemon from before them answers with a version mismatch.
 
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
 lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,
