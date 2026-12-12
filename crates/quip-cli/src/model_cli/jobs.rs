@@ -54,6 +54,10 @@ const GONE_WAIT: Duration = Duration::from_secs(10);
 /// How long the command asks a running service which job holds a model's
 /// lock before it says only that another process does.
 const HOLDER_WAIT: Duration = Duration::from_secs(5);
+/// How long one request may wait for its answer. A cancel takes the
+/// service up to ten seconds; a service that answers nothing for longer is
+/// treated as one that is restarting.
+const REQUEST_WAIT: Duration = Duration::from_secs(15);
 
 const RESTARTING: &str = "The Quip service is restarting; the download continues when it is back.";
 const RESTARTING_BEFORE_START: &str =
@@ -98,6 +102,8 @@ pub(crate) trait JobService {
 struct Service<'a> {
     paths: &'a RuntimePaths,
     client: Option<Client>,
+    /// How long a request waits for its answer.
+    wait: Duration,
 }
 
 impl<'a> Service<'a> {
@@ -105,6 +111,7 @@ impl<'a> Service<'a> {
         Self {
             paths,
             client: None,
+            wait: REQUEST_WAIT,
         }
     }
 
@@ -136,10 +143,19 @@ impl JobService for Service<'_> {
                     Err(error) => return Err(Unanswered::Failed(connect_error(self.paths, error))),
                 },
             };
-            match client
-                .request(ClientAction::Models(Box::new(command.clone())))
-                .await
-            {
+            let answer = tokio::time::timeout(
+                self.wait,
+                client.request(ClientAction::Models(Box::new(command.clone()))),
+            )
+            .await;
+            let Ok(answer) = answer else {
+                // A service that takes the request and answers nothing is
+                // waited for as one that is restarting; the follower's
+                // Ctrl-C still detaches meanwhile.
+                self.client = None;
+                return Err(Unanswered::Gone { coming_back: true });
+            };
+            match answer {
                 Ok(ServerResult::Models(reply)) => return Ok(*reply),
                 Ok(_) => {
                     return Err(Unanswered::Failed(
@@ -337,7 +353,8 @@ fn ends(phase: ModelJobPhase) -> bool {
 }
 
 /// Poll `job` until it ends, showing it on `screen`. The first interrupt
-/// stops following; the job keeps running.
+/// stops following, also while a request waits for its answer; the job
+/// keeps running.
 pub(crate) async fn follow(
     service: &mut impl JobService,
     mut job: ModelJob,
@@ -360,7 +377,15 @@ pub(crate) async fn follow(
             }
             () = clock.sleep(POLL) => {}
         }
-        match service.request(ModelCommand::Job { job: job.id }).await {
+        let answer = tokio::select! {
+            biased;
+            () = interrupts.next() => {
+                screen.close(false);
+                return Ok(Followed::Detached(job));
+            }
+            answer = service.request(ModelCommand::Job { job: job.id }) => answer,
+        };
+        match answer {
             Ok(ModelReply::Job(next)) => {
                 if gone_since.take().is_some() {
                     screen.line(BACK);

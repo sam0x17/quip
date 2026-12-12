@@ -290,6 +290,93 @@ async fn ctrl_c_stops_following_and_leaves_the_job_running() {
     assert!(text.contains(&format!("quip model cancel {ID}")), "{text}");
 }
 
+/// A service that takes a request and never answers.
+struct Hung;
+
+impl JobService for Hung {
+    async fn request(
+        &mut self,
+        _command: ModelCommand,
+    ) -> std::result::Result<ModelReply, Unanswered> {
+        std::future::pending().await
+    }
+}
+
+/// Ctrl-C a moment after each wait starts, in real time.
+struct Soon;
+
+impl Interrupts for Soon {
+    async fn next(&mut self) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Ctrl-C detaches while a request waits for a service that took it and
+/// answers nothing.
+#[tokio::test]
+async fn ctrl_c_detaches_while_a_request_waits_for_its_answer() {
+    let downloading = job(ModelJobPhase::Downloading, "Downloading.", 1000);
+    let followed = tokio::time::timeout(
+        Duration::from_secs(5),
+        follow(
+            &mut Hung,
+            downloading,
+            &mut Screen::captured(Arc::default()),
+            FakeClock(Duration::ZERO),
+            Soon,
+        ),
+    )
+    .await
+    .expect("Ctrl-C ends the wait")
+    .unwrap();
+    assert!(matches!(followed, Followed::Detached(_)), "{followed:?}");
+}
+
+/// A service that takes a request and answers nothing in time counts as
+/// one that is restarting, and the next request connects again.
+#[tokio::test]
+async fn a_service_that_does_not_answer_in_time_is_waited_for() {
+    // A short private path, as a socket's must be.
+    let directory = tempfile::Builder::new()
+        .prefix("quip-jobs-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(
+        directory.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let paths = RuntimePaths::new(directory.path(), directory.path().join("config")).unwrap();
+    let listener = tokio::net::UnixListener::bind(paths.socket()).unwrap();
+    let held = tokio::spawn(async move {
+        let mut connections = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            connections.push(socket);
+        }
+    });
+    let mut service = Service {
+        wait: Duration::from_millis(100),
+        ..Service::new(&paths)
+    };
+    let answer = service
+        .request(ModelCommand::Jobs {
+            since_revision: None,
+        })
+        .await;
+    assert!(
+        matches!(answer, Err(Unanswered::Gone { coming_back: true })),
+        "{}",
+        match answer {
+            Ok(reply) => format!("{reply:?}"),
+            Err(Unanswered::Gone { coming_back }) => format!("gone, coming back {coming_back}"),
+            Err(Unanswered::Refused(error)) => error.message,
+            Err(Unanswered::Failed(error)) => error.to_string(),
+        }
+    );
+    assert!(service.client.is_none());
+    held.abort();
+}
+
 #[tokio::test]
 async fn a_restarting_service_is_a_state_and_following_resumes_when_it_is_back() {
     let gone = || Err(Unanswered::Gone { coming_back: true });
