@@ -145,6 +145,9 @@ pub(in crate::app) struct Screen {
     /// Resume was chosen for the paused job, and the service has not
     /// answered.
     resuming: bool,
+    /// The service answered Resume with the job still paused, as when
+    /// another terminal paused it again at once.
+    still_paused: bool,
     /// Why an install or a stop did not go through.
     note: Option<String>,
     /// The note says the service is away, so its next answer clears it.
@@ -326,6 +329,7 @@ impl Installs {
             request: None,
             stopping: false,
             resuming: false,
+            still_paused: false,
             note: None,
             note_clears: false,
         });
@@ -352,6 +356,11 @@ impl Installs {
                         || (screen.request.is_some() && screen.row.id == job.model))
                 {
                     screen.request = None;
+                    // The answer to Resume, however the job stands: Resume
+                    // can be chosen again while it is paused.
+                    if std::mem::take(&mut screen.resuming) {
+                        screen.still_paused = job.phase == ModelJobPhase::Paused;
+                    }
                     screen.job = Some(*job);
                 }
                 self.follow()
@@ -449,6 +458,7 @@ impl Installs {
         let job = screen.job.as_ref()?;
         if job.phase != ModelJobPhase::Paused {
             screen.resuming = false;
+            screen.still_paused = false;
         }
         if running(job.phase) || !matches!(screen.view, View::Progress | View::Stop) {
             return None;
@@ -570,6 +580,7 @@ impl Screen {
         self.selected = 0;
         self.stopping = false;
         self.resuming = false;
+        self.still_paused = false;
         self.note = None;
         self.note_clears = false;
     }
@@ -641,6 +652,7 @@ impl Screen {
                 {
                     outbox.push(Action::ModelJobs(ModelJobs::Resume(job.id)));
                     self.resuming = true;
+                    self.still_paused = false;
                     self.note = None;
                     self.note_clears = false;
                 }
@@ -909,6 +921,15 @@ impl Screen {
                 width,
                 muted,
             );
+            if self.still_paused {
+                push_words(
+                    rows,
+                    "The install is still paused; Resume tries again.",
+                    " ",
+                    width,
+                    role("warning"),
+                );
+            }
         }
         if let Some(away) = away {
             push_words(rows, away, " ", width, role("warning"));

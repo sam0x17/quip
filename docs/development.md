@@ -7859,7 +7859,9 @@ queues it, and **Done**, which leaves it paused; Esc asks **Stop install?**,
 whose **Yes** ends the paused job and keeps its files, and Keep in background
 or Ctrl+C says `qwen4-standard stays paused; the footer shows it.` A service
 that cannot resume says so on the screen ("This Quip service is older than
-pausing model installs; …"). The TUI offers no pause of its own: Esc's
+pausing model installs; …"), and one that answers with the job still paused,
+as when another terminal paused it again at once, says `The install is still
+paused; Resume tries again.` The TUI offers no pause of its own: Esc's
 **Keep in background** already hides a running download, and the service
 keeps going. A paused job does not change by itself, so the worker reads the
 jobs at the idle pace while only paused ones are left. When the job ends the

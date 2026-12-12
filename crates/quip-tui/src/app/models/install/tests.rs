@@ -1631,6 +1631,51 @@ fn a_paused_job_shows_its_state_and_resumes_on_request() {
     assert!(text.ends_with(" esc stop\n"), "{text:?}");
 }
 
+/// A resume the service answers with the job still paused, as when another
+/// terminal paused it again at once, says so, and Resume asks again.
+#[test]
+fn a_resume_answered_with_the_job_still_paused_can_be_asked_again() {
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Paused);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(sent(&mut messages).jobs, vec![ModelJobs::Resume(id)]);
+    update(
+        &mut app,
+        ModelJobsUpdate::Job(Box::new(job(id, ModelJobPhase::Paused))),
+        &actions,
+    );
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Paused)]),
+        &actions,
+    );
+    let text = screen(&app, 110);
+    assert!(!text.contains("Asking the Quip service"), "{text}");
+    assert!(
+        flat(&text).contains("The install is still paused; Resume tries again."),
+        "{text}"
+    );
+    assert_rows(&text, &[" ▸ Resume", "", "   Done"]);
+
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(sent(&mut messages).jobs, vec![ModelJobs::Resume(id)]);
+    let text = screen(&app, 110);
+    assert!(
+        text.contains(" Asking the Quip service to resume the install."),
+        "{text}"
+    );
+    assert!(!text.contains("still paused"), "{text}");
+    // Resumed this time: the screen follows the job again.
+    update(
+        &mut app,
+        ModelJobsUpdate::Job(Box::new(job(id, ModelJobPhase::Queued))),
+        &actions,
+    );
+    let text = screen(&app, 110);
+    assert!(text.contains(" Installing model"), "{text}");
+    assert!(!text.contains("Resume"), "{text}");
+    assert!(!text.contains("still paused"), "{text}");
+}
+
 /// Done and Ctrl+C leave a paused job paused, which the footer and the
 /// job's `/model` row show; Esc's question ends it with Yes.
 #[test]
