@@ -127,7 +127,9 @@ lines, all labels. Protocol 9 added the action, along with
 daemon from before them answers both with a version mismatch, as it answers
 every request from a protocol 9 or later client. Protocol 10 added
 `TurnPreview::notices`, the one-time notices of the Claude and Codex
-transports, which the daemon counts as shown once a client has them, and
+transports, which the daemon counts as shown once it has written an answer
+that hands a client the preview; `ClientAction::GetTurnPhase`, a run's phase
+for a client that shows no preview, which leaves the notices due; and
 `ProviderStatus::transport`.
 
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores

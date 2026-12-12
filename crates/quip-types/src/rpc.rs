@@ -641,6 +641,9 @@ pub enum RpcEvent {
         run_id: RunId,
         wait: Option<crate::TurnWait>,
     },
+    /// A notice for the user, such as a one-time notice of a provider
+    /// transport that the live run's previews carry, written once per run
+    /// attempt at level `warning`.
     Notice {
         level: NoticeLevel,
         text: String,

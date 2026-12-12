@@ -32,10 +32,12 @@ the model.
    `Model Name: GPT-5.5 via Codex pipe, ChatGPT login (plus).`
 
 The first time a chat routes through the pipe for a `CODEX_HOME` and login kind, Quip shows a one-time notice:
-in the TUI transcript, as a `Warning:` line on stderr in print mode, and as a `notice` record in JSON mode
-(`{"version":1,"type":"notice","run_id":...,"text":...}`). The request goes ahead; the notice never blocks it.
-It counts as shown once a client has fetched it: requests nobody watches, such as a summary, `/compact`, a
-subagent's or a run that ended before its client looked, carry it again on the next request. Quip keeps only
+in the TUI transcript, as a `Warning:` line on stderr in print mode, as a `notice` record in JSON mode
+(`{"version":1,"type":"notice","run_id":...,"text":...}`), and as a `notice` record in `quip rpc`'s event stream
+(`{"type":"notice","level":"warning","text":...}`). The request goes ahead; the notice never blocks it.
+It counts as shown once the daemon has handed a client the turn preview that holds it: requests nobody watches,
+such as a summary, `/compact`, a subagent's or a run that ended before its client looked, carry it again on the
+next request. Quip keeps only
 the fact that the notice was shown, as a digest in an owner-only file under its state directory
 (`provider-notices.json`). A new notice version shows again.
 

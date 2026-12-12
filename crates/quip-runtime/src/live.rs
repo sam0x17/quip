@@ -35,6 +35,29 @@ struct Slot {
 /// notice counts as shown only once a client has it (CP §3.4).
 pub(crate) type NoticeReceipt = Arc<dyn Fn(&[String]) + Send + Sync>;
 
+/// A run's preview read for a client, with the delivery of its notices.
+pub(crate) struct Fetched {
+    pub preview: TurnPreview,
+    /// `None` when the preview holds no notices or its run has no receipt.
+    pub delivery: Option<Delivery>,
+}
+
+/// The notices of a preview read for a client. They count as shown only
+/// once the answer that holds the preview is written, so a preview read and
+/// then withheld, or lost with its connection, leaves them due (CP §3.4).
+#[must_use = "the notices stay due until they are delivered"]
+pub(crate) struct Delivery {
+    notices: Vec<String>,
+    receipt: NoticeReceipt,
+}
+
+impl Delivery {
+    /// Tells the run's receipt that a client has the notices.
+    pub fn deliver(self) {
+        (self.receipt)(&self.notices);
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct LivePreviews(Arc<Mutex<State>>);
 
@@ -96,7 +119,7 @@ impl LivePreviews {
 
     /// A receiver that changes each time a newer snapshot of the run is
     /// stored, from any epoch, including one that begins after this call.
-    /// The value only counts stores; read the snapshot with [`Self::get`].
+    /// The value only counts stores; read the snapshot with [`Self::fetch`].
     /// A snapshot the observer drops on lock contention wakes nobody, and the
     /// next one stored does. If the previews' lock is poisoned, the receiver
     /// is already closed.
@@ -113,23 +136,48 @@ impl LivePreviews {
     }
 
     /// The run's preview for a client, unless `after` says it has it. The
-    /// run's receipt hears the notices it holds.
-    pub fn get(&self, run: RunId, after: Option<&PreviewCursor>) -> Option<TurnPreview> {
-        let (preview, receipt) = {
-            let state = self.0.lock().ok()?;
-            let slot = state.slots.get(&run)?;
-            let preview = slot.preview.as_ref()?;
-            if after.is_some_and(|cursor| {
-                cursor.stream_id == preview.stream_id && cursor.revision >= preview.revision
-            }) {
-                return None;
-            }
-            (preview.clone(), slot.receipt.clone())
-        };
-        if let Some(receipt) = receipt.filter(|_| !preview.notices.is_empty()) {
-            receipt(&preview.notices);
+    /// run's receipt hears the notices it holds once the caller delivers
+    /// them.
+    pub fn fetch(&self, run: RunId, after: Option<&PreviewCursor>) -> Option<Fetched> {
+        let state = self.0.lock().ok()?;
+        let slot = state.slots.get(&run)?;
+        let preview = slot.preview.as_ref()?;
+        if after.is_some_and(|cursor| {
+            cursor.stream_id == preview.stream_id && cursor.revision >= preview.revision
+        }) {
+            return None;
         }
-        Some(preview)
+        let delivery = slot
+            .receipt
+            .clone()
+            .filter(|_| !preview.notices.is_empty())
+            .map(|receipt| Delivery {
+                notices: preview.notices.clone(),
+                receipt,
+            });
+        Some(Fetched {
+            preview: preview.clone(),
+            delivery,
+        })
+    }
+
+    /// The phase of the run's newest preview. Nothing is handed over, so its
+    /// notices stay due.
+    pub fn phase(&self, run: RunId) -> Option<TurnPhase> {
+        let state = self.0.lock().ok()?;
+        state
+            .slots
+            .get(&run)?
+            .preview
+            .as_ref()
+            .map(|preview| preview.phase)
+    }
+
+    /// [`Self::fetch`] without the notices' delivery, for tests that only
+    /// read.
+    #[cfg(test)]
+    pub fn get(&self, run: RunId, after: Option<&PreviewCursor>) -> Option<TurnPreview> {
+        self.fetch(run, after).map(|fetched| fetched.preview)
     }
 }
 
@@ -210,7 +258,8 @@ mod tests {
     }
 
     /// A preview's notices reach its run's receipt each time a client is
-    /// handed it, and only then.
+    /// handed it, and only then: a fetch delivers nothing until its
+    /// delivery is made, and a phase read hands nothing over.
     #[test]
     fn a_client_handed_a_preview_with_notices_tells_the_receipt() {
         let previews = LivePreviews::default();
@@ -232,7 +281,15 @@ mod tests {
         };
         observer.observe(&with_notice);
         assert!(heard.lock().unwrap().is_empty());
-        let fetched = previews.get(lease.run_id, None).unwrap();
+        assert_eq!(previews.phase(lease.run_id), Some(TurnPhase::Generating));
+        assert!(previews.get(lease.run_id, None).is_some());
+        assert!(heard.lock().unwrap().is_empty());
+        let Fetched {
+            preview: fetched,
+            delivery,
+        } = previews.fetch(lease.run_id, None).unwrap();
+        assert!(heard.lock().unwrap().is_empty());
+        delivery.unwrap().deliver();
         assert_eq!(
             *heard.lock().unwrap(),
             std::slice::from_ref(&fetched.notices)
@@ -243,7 +300,7 @@ mod tests {
             stream_id: fetched.stream_id.clone(),
             revision: fetched.revision,
         };
-        assert!(previews.get(lease.run_id, Some(&cursor)).is_none());
+        assert!(previews.fetch(lease.run_id, Some(&cursor)).is_none());
         assert_eq!(heard.lock().unwrap().len(), 1);
         // A preview without notices tells the receipt nothing.
         let other = RunLease {
@@ -257,8 +314,15 @@ mod tests {
         previews
             .begin_with(other, Some(receipt))
             .observe(&preview(other, 1));
-        assert!(previews.get(other.run_id, None).is_some());
+        assert!(
+            previews
+                .fetch(other.run_id, None)
+                .unwrap()
+                .delivery
+                .is_none()
+        );
         assert_eq!(heard.lock().unwrap().len(), 1);
+        assert_eq!(previews.phase(RunId::new()), None);
     }
 
     #[test]

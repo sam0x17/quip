@@ -5178,7 +5178,12 @@ service_tier = "default"      # default | inherit | fast | flex
   version carries the one-time notice in `InferenceRoute.notices`; the
   executor puts it, with the pipe's own notices, on `TurnPreview.notices`.
   `$QUIP_STATE/provider-notices.json` holds only digests of what was shown
-  (`notices::NoticeStore`).
+  (`notices::NoticeStore`). A notice counts as shown once the daemon has
+  written an answer that hands a client the preview holding it: a
+  `GetTurnPreview` answer, or a `WaitEvents` answer whose page reached the
+  chat's head. `GetTurnPhase`, which `quip rpc`'s `get_state` uses, reads a
+  run's phase without handing the preview over. The TUI, print mode, JSON
+  mode and `quip rpc` each show every notice once per run attempt.
 - **Tests.** Selection, permits, the notice and refinement are unit tests
   in `quip-runtime` with a fake presence and login (the test-only
   `Pipes.fake`); a failed read is exercised against a temporary
@@ -5258,8 +5263,9 @@ audit = "records"             # records | debug-log
   carries the one-time notice (`claude.session_notice`), as does a route
   that loads user settings (`claude.session_user_settings`, keyed by the
   variable). `notices::Offers`, shared with the Codex pipe, keeps an offered
-  notice due until a client fetches a `TurnPreview` holding it, and records
-  only digests in `$QUIP_STATE/provider-notices.json`. `quip provider show`,
+  notice due until the daemon hands a client a `TurnPreview` holding it, as
+  for the Codex pipe, and records only digests in
+  `$QUIP_STATE/provider-notices.json`. `quip provider show`,
   `session` and doctor repeat its text on request, and `quip setup` lists a
   served login as `Claude: ready, Claude subscription via Claude session`
   with the text under it, before asking whether to show Claude's models.
@@ -7063,7 +7069,9 @@ deltas taken exactly from the previews' byte offsets, with `resync {reason:
 each block with the stored content, giving a block no preview streamed its
 start there, and later previews of that stream are ignored. Records from the
 journal carry its `seq`. Quip's own records are `run_state` for a run waiting
-without a retry, `session_archived`, `session_unarchived`, `model_changed`,
+without a retry, `notice {level: "warning", text}` for each one-time notice of
+a provider transport that the live run's previews carry, once per run attempt,
+`session_archived`, `session_unarchived`, `model_changed`,
 `branch_changed`, followed by `resync {reason: "branch_changed"}` when a reply
 was streaming, `goal_changed` and, under `subscribe {journal: true}`,
 `journal_event` with each event in its native form. Images in events are blob

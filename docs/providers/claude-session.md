@@ -41,13 +41,15 @@ provider check claude` fails with exit 3.
    session`.
 
 The first time a chat routes through the transport for a config dir and login kind, Quip shows a one-time
-notice: in the TUI transcript, as a `Warning:` line on stderr in print mode, and as a `notice` record in JSON
-mode (`{"version":1,"type":"notice","run_id":...,"text":...}`). The request goes ahead; the notice never blocks
+notice: in the TUI transcript, as a `Warning:` line on stderr in print mode, as a `notice` record in JSON
+mode (`{"version":1,"type":"notice","run_id":...,"text":...}`), and as a `notice` record in `quip rpc`'s event
+stream (`{"type":"notice","level":"warning","text":...}`). The request goes ahead; the notice never blocks
 it. It says what the transport does, that its requests count against your plan's usage limits, the terms
-consideration below with its two policy links, and how to turn the transport off. It counts as shown once a
-client has fetched it: requests nobody watches, such as a summary or a subagent's, carry it again on the next
-request. Quip keeps only the fact that the notice was shown, as a digest in the owner-only file it shares with
-the Codex pipe (`provider-notices.json` under its state directory). A new notice version shows again.
+consideration below with its two policy links, and how to turn the transport off. It counts as shown once the
+daemon has handed a client the turn preview that holds it: requests nobody watches, such as a summary or a
+subagent's, carry it again on the next request. Quip keeps only the fact that the notice was shown, as a digest
+in the owner-only file it shares with the Codex pipe (`provider-notices.json` under its state directory). A new
+notice version shows again.
 `quip provider show claude`, `quip provider session claude` and `quip provider doctor claude` repeat it, and
 `quip setup` shows it before asking whether to show Claude's models.
 

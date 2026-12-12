@@ -1276,6 +1276,8 @@ async fn a_profile_on_disk_yields_to_a_claude_ai_login() {
 /// turn carries `claude.session_notice`, the executor puts it on the
 /// preview before the request, and once a client has fetched that preview
 /// routing the chat again, as resuming the turn does, no longer carries it.
+/// A client that reads only the turn's phase, as `quip rpc`'s `get_state`
+/// does, leaves it due.
 /// The fake `claude` answers only `--version` and `auth status`, so each
 /// step fails at calibration, which the notice doesn't wait for.
 #[tokio::test]
@@ -1341,17 +1343,52 @@ async fn the_claude_session_notice_reaches_the_first_turns_preview_only() {
         preview
     };
 
-    let first = turn(&mut client, &session, "hello").await;
-    let first = finished_run(&mut client, first.id).await;
-    assert_eq!(first.state, RunState::Blocked, "{:?}", first.reason);
+    // Resuming the blocked turn routes the chat again.
+    let resume = async |client: &mut Client, run: &Run| {
+        let resumed = receipt_run(&command(
+            ask(
+                client,
+                ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+                    run_id: run.id,
+                    expected_epoch: run.epoch,
+                }))),
+            )
+            .await,
+        ));
+        bounded(async {
+            loop {
+                let next = get_run(client, resumed.id).await;
+                if next.epoch > run.epoch && next.state == RunState::Blocked {
+                    break next;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+    };
+
+    let unread = turn(&mut client, &session, "hello").await;
+    let unread = finished_run(&mut client, unread.id).await;
+    assert_eq!(unread.state, RunState::Blocked, "{:?}", unread.reason);
     assert!(
-        first
+        unread
             .reason
             .as_deref()
             .is_some_and(|reason| reason.contains("couldn't check Claude Code")),
         "{:?}",
-        first.reason
+        unread.reason
     );
+    // Reading the phase alone hands the preview over to nobody, so the
+    // next route carries the notice again.
+    assert!(matches!(
+        ask(
+            &mut client,
+            ClientAction::GetTurnPhase { run_id: unread.id }
+        )
+        .await,
+        ServerResult::TurnPhase(Some(_))
+    ));
+    let first = resume(&mut client, &unread).await;
     let shown = preview(&mut client, first.id)
         .await
         .expect("the turn's preview");
@@ -1371,26 +1408,7 @@ async fn the_claude_session_notice_reaches_the_first_turns_preview_only() {
 
     // A client has it: routing the chat again, as resuming the blocked turn
     // does, doesn't carry it again.
-    let resumed = receipt_run(&command(
-        ask(
-            &mut client,
-            ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
-                run_id: first.id,
-                expected_epoch: first.epoch,
-            }))),
-        )
-        .await,
-    ));
-    let second = bounded(async {
-        loop {
-            let run = get_run(&mut client, resumed.id).await;
-            if run.epoch > first.epoch && run.state == RunState::Blocked {
-                break run;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    let second = resume(&mut client, &first).await;
     let again = preview(&mut client, second.id)
         .await
         .expect("the resumed turn's preview");
