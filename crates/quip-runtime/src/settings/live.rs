@@ -58,7 +58,9 @@ impl SettingsBaseline {
 /// The settings one turn reads when it starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotSettings {
-    /// Increases only when a value below changes.
+    /// Increases only when a value below that a turn prepares or caches
+    /// changes. `queue` is sampled at each input boundary and does not move
+    /// it.
     pub generation: u64,
     /// The newest valid saved revision these values came from.
     pub stamp: Option<SettingsStamp>,
