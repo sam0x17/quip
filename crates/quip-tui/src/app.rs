@@ -1772,7 +1772,7 @@ impl App {
                 // Ctrl+X in fullscreen confirms with a flash; `/copy`, the
                 // tree and every failure keep the transcript notice.
                 if std::mem::take(&mut self.copy_flash) && copied {
-                    self.screen_flash("Copied!", selection::FLASH_DURATION);
+                    self.screen_flash(selection::COPIED, selection::FLASH_DURATION);
                 } else {
                     self.notice(safe_text(&message));
                 }

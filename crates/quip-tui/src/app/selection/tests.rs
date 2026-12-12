@@ -757,15 +757,35 @@ fn with_copy_on_select_off_a_release_copies_nothing_and_ctrl_x_copies_the_select
     assert!(rx.try_recv().is_err());
     redraw(&mut app, &mut terminal);
     assert_eq!(reversed(&terminal, row).trim_end(), "Reply 02");
-    // Ctrl+X copies the selection through the worker and keeps it, with the selection's
-    // flash.
+    // Ctrl+X copies the selection through the worker and keeps it. It shows the selection's
+    // `Copying…` while the copy runs, and then the upstream key's `Copied!`, as for the last
+    // assistant message, also after an OSC 52 copy; a failure keeps the selection's state.
     app.key(ctrl_x, &tx);
     assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02"));
+    redraw(&mut app, &mut terminal);
+    assert_eq!(flash_rows(&terminal, 1), [" Copying… "]);
     app.update(Update::Copied(Ok(Delivery::Clipboard)));
-    assert_eq!(flash_texts(&app), ["Copied 8 chars"]);
+    assert_eq!(flash_texts(&app), ["Copied!"]);
     assert!(app.selection.bounds().is_some());
     redraw(&mut app, &mut terminal);
     assert_eq!(reversed(&terminal, row).trim_end(), "Reply 02");
+    app.flashes.clear();
+    app.key(ctrl_x, &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02"));
+    app.update(Update::Copied(Ok(Delivery::Terminal)));
+    assert_eq!(flash_texts(&app), ["Copied!"]);
+    app.flashes.clear();
+    app.key(ctrl_x, &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02"));
+    app.update(Update::Copied(Err("denied".into())));
+    assert_eq!(flash_texts(&app), ["Copy failed · try again"]);
+    assert_eq!(app.copying.last_error.as_deref(), Some("denied"));
+    assert!(app.selection.bounds().is_some());
+    app.flashes.clear();
+    app.key(ctrl_x, &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02"));
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    assert_eq!(flash_texts(&app), ["Copied!"]);
     // A double and a triple click select a word and a line without copying either.
     app.event(mouse(DOWN, column + 1, row), &tx);
     app.event(mouse(UP, column + 1, row), &tx);
@@ -787,10 +807,7 @@ fn with_copy_on_select_off_a_release_copies_nothing_and_ctrl_x_copies_the_select
     assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02 line one"));
     app.key(ctrl_x, &tx);
     assert!(rx.try_recv().is_err());
-    assert_eq!(
-        flash_texts(&app),
-        ["Copied 8 chars", "Copy already in progress"]
-    );
+    assert_eq!(flash_texts(&app), ["Copied!", "Copy already in progress"]);
     app.update(Update::Copied(Ok(Delivery::Clipboard)));
     app.flashes.clear();
 

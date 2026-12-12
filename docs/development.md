@@ -6984,7 +6984,7 @@ reports.
 | Alt-Enter | Queue a follow-up during a turn |
 | Ctrl-G | Edit the draft in your external editor |
 | Ctrl-Z | Suspend the terminal client. Use `fg` to return to the same draft while the daemon continues working |
-| Ctrl-X | Copy the last assistant reply on the active branch. In fullscreen, ` Copied! ` flashes at the top right instead of a transcript notice. In fullscreen with `[ui] copy_on_select = false`, a transcript or editor selection is copied instead, with the selection's flash, and stays selected |
+| Ctrl-X | Copy the last assistant reply on the active branch. In fullscreen, ` Copied! ` flashes at the top right instead of a transcript notice. In fullscreen with `[ui] copy_on_select = false`, a transcript or editor selection is copied instead and stays selected; ` Copying… ` shows while that copy runs, and then ` Copied! ` as well, also after an OSC 52 copy |
 | Shift-Ctrl-D | Write the debug log, as `/debug` does, from anywhere in the chat |
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
@@ -7376,9 +7376,11 @@ other that waits, so a triple click leaves its line on the clipboard; a copy
 key then says ` Copy already in progress `. The top right of the screen shows
 ` Copying… ` while a copy runs, then ` Copied N chars ` for a second, ` Copy
 sent to terminal · paste to verify ` after an OSC 52 copy, or ` Copy failed ·
-try again ` for five seconds, whose error `/debug` records. A plain click, a
-press below the transcript, switching chats or branches, and suspending the
-client clear the selection. Fullscreen also asks the terminal to report focus
+try again ` for five seconds, whose error `/debug` records. Ctrl-X's copy of a
+selection, with `[ui] copy_on_select = false`, says ` Copied! ` instead of the
+count or the OSC 52 note, as its copy of the last assistant reply does. A
+plain click, a press below the transcript, switching chats or branches, and
+suspending the client clear the selection. Fullscreen also asks the terminal to report focus
 changes: losing focus ends a drag in progress without copying and keeps what
 it selected, as Codex does.
 

@@ -47,6 +47,9 @@ pub(super) const FLASH_DURATION: Duration = Duration::from_millis(1000);
 pub(super) const ERROR_FLASH_DURATION: Duration = Duration::from_millis(5000);
 /// Codex's flash for a copy that failed; the clipboard's error goes to `/debug`.
 const COPY_FAILED: &str = "Copy failed · try again";
+/// The upstream flash for a copy that Ctrl+X makes in fullscreen, of a selection or of the last
+/// assistant message.
+pub(super) const COPIED: &str = "Copied!";
 /// iTerm2's default word characters, which the upstream fullscreen word selection joins words across.
 const JOINERS: [&str; 7] = ["/", "-", "+", "\\", "~", "_", "."];
 
@@ -133,13 +136,15 @@ struct Held {
 }
 
 /// Where an explicit copy came from: the selection a confirmed copy clears,
-/// or a command, such as `/model`'s copy or Ctrl+X's copy of a selection,
-/// which clears nothing.
+/// or a command, such as `/model`'s copy, which clears nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CopySource {
     Transcript,
     Composer,
     Command,
+    /// Ctrl+X's copy of a selection, which clears nothing and confirms with the upstream
+    /// [`COPIED`], as the key's copy of the last assistant message does.
+    MessageKey,
 }
 
 /// A selection's copy that the worker has not reported yet.
@@ -1143,9 +1148,10 @@ impl App {
     }
 
     /// Report a copy the worker finished with Codex's states: copied with its size, sent to a
-    /// terminal that may not have taken it, or failed, whose error `/debug` keeps. A confirmed
-    /// explicit copy clears its selection. A copy that a newer selection waits to replace
-    /// reports nothing but a failure's error, which `/debug` keeps.
+    /// terminal that may not have taken it, or failed, whose error `/debug` keeps. Ctrl+X's
+    /// copy that went through says [`COPIED`] instead, as the upstream key does whichever way
+    /// it copied. A confirmed explicit copy clears its selection. A copy that a newer selection
+    /// waits to replace reports nothing but a failure's error, which `/debug` keeps.
     pub(super) fn copied(&mut self, result: Result<Delivery, String>) {
         let pending = self.copying.pending.take();
         if self.copying.next.is_some() {
@@ -1154,7 +1160,11 @@ impl App {
             }
             return;
         }
+        let source = pending.as_ref().and_then(|pending| pending.clears);
         match result {
+            Ok(_) if source == Some(CopySource::MessageKey) => {
+                self.screen_flash(COPIED, FLASH_DURATION);
+            }
             Ok(Delivery::Clipboard) => {
                 let chars = pending.as_ref().map(|pending| pending.chars);
                 let text = match chars {
@@ -1163,10 +1173,10 @@ impl App {
                     None => "Copied".to_owned(),
                 };
                 self.screen_flash(&text, FLASH_DURATION);
-                match pending.and_then(|pending| pending.clears) {
+                match source {
                     Some(CopySource::Transcript) => self.selection.clear(),
                     Some(CopySource::Composer) => self.editor.clear_selection(),
-                    Some(CopySource::Command) | None => {}
+                    Some(CopySource::Command | CopySource::MessageKey) | None => {}
                 }
             }
             Ok(Delivery::Terminal) => {
@@ -1183,8 +1193,9 @@ impl App {
     }
 
     /// Ctrl+X's upstream rule: in fullscreen, with `[ui] copy_on_select` off, it copies the
-    /// selection, the transcript's or else the editor's, and keeps it. Returns `false` when
-    /// that does not apply, and Ctrl+X copies the last assistant message instead.
+    /// selection, the transcript's or else the editor's, keeps it, and flashes [`COPIED`] once
+    /// the copy went through. Returns `false` when that does not apply, and Ctrl+X copies the
+    /// last assistant message instead.
     pub(super) fn copy_selection_key(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         if !self.fullscreen || self.preferences.ui.copy_on_select {
             return false;
@@ -1197,7 +1208,7 @@ impl App {
         let Some(text) = text else {
             return false;
         };
-        self.copy_text(text, Some(CopySource::Command), actions);
+        self.copy_text(text, Some(CopySource::MessageKey), actions);
         true
     }
 

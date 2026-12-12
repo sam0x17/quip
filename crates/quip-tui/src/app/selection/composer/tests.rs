@@ -95,6 +95,13 @@ fn with_copy_on_select_off_an_editor_selection_is_copied_by_ctrl_x_and_kept() {
     app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "two/three"));
     app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    assert_eq!(
+        app.flashes
+            .iter()
+            .map(|flash| flash.text())
+            .collect::<Vec<_>>(),
+        ["Copied!"]
+    );
     // The copy keeps the selection and the draft, so the next key still replaces it.
     assert_eq!(app.editor.selected_text(), Some("two/three"));
     assert_eq!(app.editor.text(), "one two/three four");
