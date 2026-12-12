@@ -57,6 +57,7 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
     assert_eq!(settings.ui.quiet_startup, QuietStartup::Header);
     assert_eq!(settings.ui.editor_padding_x, 2);
     assert_eq!(settings.ui.autocomplete_max_visible, 10);
+    assert!(!settings.ui.skill_commands);
     assert_eq!(
         settings.ui.terminal,
         TerminalPreferences {
@@ -136,6 +137,7 @@ fn invalid_preference_values_are_refused_without_quoting_them() {
         "[ui]\nautocomplete_max_visible = 2\n",
         "[ui]\nquiet_startup = \"on\"\n",
         "[ui]\ntui_mode = \"private-mode\"\n",
+        "[ui]\nskill_commands = \"private\"\n",
         "[ui.terminal]\nimage_width_cells = 0\n",
         "[ui.terminal]\nimage_width_cells = 513\n",
         "[ui.terminal]\nimages = true\n",
@@ -160,6 +162,7 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
     let (store, saved) = store_with(root.path(), COMMENTED);
     let mut settings = saved.settings.clone();
     settings.ui.tui_mode = TuiMode::Regular;
+    settings.ui.skill_commands = false;
     settings.context.keep_recent_tokens = Some(4_096);
     let changed = store.update(&saved.stamp, settings).unwrap();
     for comment in [
@@ -171,7 +174,11 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
         assert!(changed.toml.contains(comment), "lost {comment}");
     }
     assert!(changed.toml.contains("schema_version = 1\n"));
-    assert!(changed.toml.contains("[ui]\ntui_mode = \"regular\"\n"));
+    assert!(
+        changed
+            .toml
+            .contains("[ui]\ntui_mode = \"regular\"\nskill_commands = false\n")
+    );
     assert!(
         changed
             .toml
@@ -189,8 +196,10 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
     let commented = store.update_document(&changed.stamp, &commented).unwrap();
     let mut settings = commented.settings.clone();
     settings.ui.tui_mode = TuiMode::Fullscreen;
+    settings.ui.skill_commands = true;
     let restored = store.update(&commented.stamp, settings).unwrap();
     assert!(!restored.toml.contains("tui_mode"));
+    assert!(!restored.toml.contains("skill_commands"));
     assert!(
         restored
             .toml

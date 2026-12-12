@@ -28,6 +28,7 @@ tree_filter_mode = "no-tools"
 quiet_startup = "header"
 editor_padding_x = 2
 autocomplete_max_visible = 10
+skill_commands = false # Type /skill: commands by hand.
 
 # What this terminal can show.
 [ui.terminal]

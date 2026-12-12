@@ -169,6 +169,10 @@ journal format or the library APIs.
   24-bit color are on. Earlier builds refuse a settings file with the table,
   so remove it before rolling back.
   [Terminal preferences](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-preferences)
+- `[ui] skill_commands = false` leaves skills out of the slash menu; a typed
+  `/skill:name` still sends the skill. A terminal reads it when it starts and
+  at `/reload`. Earlier builds refuse a settings file that sets it, so remove
+  the line before rolling back.
 - In fullscreen, dragging the mouse selects transcript text (double-click for a
   word, also one a wrap split, triple-click for a whole wrapped line,
   Shift-click to extend where the terminal passes it on) and copies it when

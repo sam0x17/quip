@@ -749,6 +749,18 @@ untrusted_content = "prompt"
         assert!(restart_pending(&before, &after).unwrap().is_empty());
     }
 
+    /// The slash menu's skill switch is the terminal's, under the `ui` row.
+    #[test]
+    fn the_menus_skill_switch_applies_in_the_terminal() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.ui.skill_commands = false;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(paths(&found), [("ui.skill_commands", ApplyClass::Client)]);
+        assert_eq!(activation(&found), "client");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+    }
+
     /// The terminal applies its capability overrides; the image keys are
     /// saved for inline images, which nothing draws yet.
     #[test]

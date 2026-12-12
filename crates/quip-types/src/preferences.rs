@@ -347,6 +347,10 @@ pub struct UiPreferences {
     /// Rows shown in the autocomplete menu, 3 to 20.
     #[serde(skip_serializing_if = "UiPreferences::is_default_autocomplete")]
     pub autocomplete_max_visible: u8,
+    /// Whether the slash menu lists each skill as a `skill:<name>` command.
+    /// A typed `/skill:<name>` works either way.
+    #[serde(skip_serializing_if = "is_true")]
+    pub skill_commands: bool,
     /// `[ui.terminal]`: what the terminal can show, over what Quip detects.
     #[serde(skip_serializing_if = "is_default")]
     pub terminal: TerminalPreferences,
@@ -361,6 +365,7 @@ impl Default for UiPreferences {
             quiet_startup: QuietStartup::default(),
             editor_padding_x: 0,
             autocomplete_max_visible: Self::DEFAULT_AUTOCOMPLETE_MAX_VISIBLE,
+            skill_commands: true,
             terminal: TerminalPreferences::default(),
         }
     }

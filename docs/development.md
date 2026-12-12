@@ -1465,8 +1465,8 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 `[thinking.models]` map of model IDs to levels), `[goals]`
 (`resume_after_restart`), `[ui]` (`tui_mode`, `double_escape_action`,
 `tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
-`autocomplete_max_visible`, and the `[ui.terminal]` table, with the values
-listed under "Terminal preferences") and `[images]` (`auto_resize`,
+`autocomplete_max_visible`, `skill_commands`, and the `[ui.terminal]` table,
+with the values listed under "Terminal preferences") and `[images]` (`auto_resize`,
 `block_images`). The daemon applies `[context]` at the next turn, as the
 compaction section above describes, and `[thinking]` at the next turn, as the
 chat model section below describes. It reads `[goals]` when it starts, as
@@ -1483,7 +1483,9 @@ table and ignores it, and reports its apply class as `unused`. A build from
 before `[ui.terminal]` refuses a file that has it, even an empty one, and
 names `terminal`, so remove the table before rolling back to one. A save that
 returns its last key to the default removes the table unless a comment sits on
-its header.
+its header. A build from before `skill_commands` likewise refuses a file that
+sets it, which only `false` does, and names the key, so remove the line before
+rolling back to one.
 `[thinking].default` takes any of seven levels, `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
 whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
@@ -8261,7 +8263,7 @@ start. The **Terminal interface** page of `/settings` changes it at once in
 the terminal that uses it. `quip settings set`, as in `quip settings set
 ui.quiet_startup true`, or an edit of the file changes them for terminals
 started afterward; an open chat keeps the values it started with, except
-`[ui.terminal]`, which `/reload` reads again. If the
+`skill_commands` and `[ui.terminal]`, which `/reload` reads again. If the
 settings cannot be read, the terminal uses the defaults and says why once a
 chat opens.
 
@@ -8273,6 +8275,7 @@ chat opens.
 | `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out the row that counts the loaded skills, prompts, extensions and context files, and their `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections even with Ctrl+O. It still shows a row of counts for each diagnostic section with something to report, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`, and the project trust's row, and Ctrl+O shows those sections in full. With `false` the listing also counts what loaded, and Ctrl+O lists every section |
 | `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
+| `skill_commands` | `true` (default), `false` | Whether the slash menu lists each skill as `skill:name`. Off, a typed `/skill:name` still sends the skill |
 
 `[ui.terminal]` says what the terminal can show, over what Quip detects:
 
@@ -9246,7 +9249,9 @@ and built-in skills. A `[t]` tag, for a skill path given on the command line,
 waits for Quip to accept such paths. A name with whitespace, `/` or a control
 character is left out, because the command ends at the first space. The menu
 takes the list from the inventory read when a chat opens, after a settings
-save and after `/reload`.
+save and after `/reload`. With `[ui] skill_commands = false` the menu lists no
+skills, and a typed `/skill:name` still expands as above; a terminal reads the
+switch when it starts and at `/reload`.
 
 In the transcript a message that holds a skill block shows as a skill card,
 not the raw block: `[skill] name (ctrl+o to expand)` in the custom message

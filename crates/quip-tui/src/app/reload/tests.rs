@@ -12,7 +12,7 @@ use crate::{
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use quip_types::{
     ContentBlock, ConversationNode, Message, NodeId, NodePayload, PromptTemplateInfo,
-    ResourceInventory, Role, Run, RunState, TokenUsage, TurnPreview,
+    ResourceInventory, Role, Run, RunState, TerminalPreferences, TokenUsage, TurnPreview,
 };
 use ratatui::style::{Color, Style};
 use std::{
@@ -1175,11 +1175,11 @@ fn a_reload_applies_the_saved_terminal_table_before_the_theme() {
     // The saved table is read with the settings, and kept when they cannot
     // be read.
     assert_eq!(
-        client_load(config.path(), Some(&saved("mint"))).terminal,
-        Some(TerminalPreferences::default())
+        client_load(config.path(), Some(&saved("mint"))).ui,
+        Some(UiPreferences::default())
     );
-    assert_eq!(client_load(config.path(), Some(&Unreadable)).terminal, None);
-    assert_eq!(client_load(config.path(), None).terminal, None);
+    assert_eq!(client_load(config.path(), Some(&Unreadable)).ui, None);
+    assert_eq!(client_load(config.path(), None).ui, None);
 
     let mut client = client_load(config.path(), Some(&saved("mint")));
     let terminal = TerminalPreferences {
@@ -1187,7 +1187,10 @@ fn a_reload_applies_the_saved_terminal_table_before_the_theme() {
         true_color: AutoBool::Off,
         ..TerminalPreferences::default()
     };
-    client.terminal = Some(terminal);
+    client.ui = Some(UiPreferences {
+        terminal,
+        ..UiPreferences::default()
+    });
     reload_with(&mut app, &tx, client);
     // Nothing changes before the daemon answers.
     assert!(app.capabilities.true_color);
@@ -1216,6 +1219,67 @@ fn a_reload_applies_the_saved_terminal_table_before_the_theme() {
     assert!(app.poll_reload(&tx));
     assert_eq!(app.preferences.ui.terminal, terminal);
     assert!(!app.capabilities.true_color);
+}
+
+#[test]
+fn a_reload_reads_the_skill_switch_again_and_keeps_the_rest_of_the_ui_table() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = themed_chat(config.path());
+    let id = app.session.as_ref().unwrap().id;
+    let inventory = ResourceInventory {
+        skills: vec![quip_types::SkillInfo {
+            name: "fix-slop".into(),
+            description: "Use fix-slop".into(),
+            path: "/skills/fix-slop/SKILL.md".into(),
+            scope: quip_types::ResourceScope::User,
+            package: None,
+            model_invocable: true,
+        }],
+        ..Default::default()
+    };
+    let mut reload = |app: &mut App, ui: Option<UiPreferences>| {
+        while rx.try_recv().is_ok() {}
+        let mut client = client_load(config.path(), Some(&saved("mint")));
+        client.ui = ui;
+        app.editor.clear();
+        app.input.menu.close();
+        reload_with(app, &tx, client);
+        app.update(Update::Reloaded {
+            session_id: id,
+            result: reloaded(inventory.clone(), McpReload::Restarted),
+        });
+        assert!(app.poll_reload(&tx));
+    };
+    reload(&mut app, Some(UiPreferences::default()));
+    assert_eq!(
+        menu_rows(&mut app, "/skill:"),
+        ["→ skill:fix-slop  [u] Use fix-slop"]
+    );
+
+    // A file saved elsewhere turns the menu's skills off at the next
+    // reload; the keys read only at startup keep their values.
+    reload(
+        &mut app,
+        Some(UiPreferences {
+            skill_commands: false,
+            editor_padding_x: 3,
+            ..UiPreferences::default()
+        }),
+    );
+    assert!(!app.preferences.ui.skill_commands);
+    assert_eq!(app.preferences.ui.editor_padding_x, 0);
+    assert!(menu_rows(&mut app, "/skill:").is_empty());
+
+    // Settings that cannot be read keep the switch in use, and a saved one
+    // turns the skills back on.
+    reload(&mut app, None);
+    assert!(menu_rows(&mut app, "/skill:").is_empty());
+    reload(&mut app, Some(UiPreferences::default()));
+    assert_eq!(
+        menu_rows(&mut app, "/skill:"),
+        ["→ skill:fix-slop  [u] Use fix-slop"]
+    );
 }
 
 #[test]

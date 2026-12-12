@@ -149,9 +149,10 @@ impl App {
     }
 
     /// Applies a `[ui]` table. The tree filter and the double-Escape action
-    /// are read when they are used, the editor padding at each frame. A
-    /// changed `[ui.terminal]` resolves what the terminal can show again, and
-    /// a change of 24-bit color draws the theme again.
+    /// are read when they are used, the editor padding at each frame, and
+    /// the skill switch when the slash menu next opens. A changed
+    /// `[ui.terminal]` resolves what the terminal can show again, and a
+    /// change of 24-bit color draws the theme again.
     pub(super) fn apply_ui(&mut self, ui: UiPreferences) {
         let terminal = ui.terminal;
         self.preferences.ui = UiPreferences {
@@ -159,9 +160,21 @@ impl App {
             ..ui
         };
         self.input.menu.max_visible = MaxVisible::new(ui.autocomplete_max_visible);
+        self.input.menu.skill_commands = ui.skill_commands;
         if self.apply_terminal_preferences(terminal) {
             self.apply_theme();
         }
+    }
+
+    /// Applies what `/reload` reads again of a saved `[ui]` table, as the
+    /// reference agent's reload reads its settings again: the skill switch
+    /// and `[ui.terminal]`. The rest keeps the values the terminal started
+    /// with, or that `/settings` gave it. The theme is installed after this,
+    /// so a change of 24-bit color is drawn then.
+    pub(super) fn reload_ui(&mut self, ui: UiPreferences) {
+        self.preferences.ui.skill_commands = ui.skill_commands;
+        self.input.menu.skill_commands = ui.skill_commands;
+        self.apply_terminal_preferences(ui.terminal);
     }
 
     /// Detects what the terminal can show, with the `[ui.terminal]` read at
@@ -523,18 +536,74 @@ mod tests {
             quiet_startup: QuietStartup::Header,
             editor_padding_x: 2,
             autocomplete_max_visible: 3,
+            skill_commands: false,
             ..UiPreferences::default()
         };
         app.apply_startup_settings(snapshot(ui));
         assert_eq!(app.preferences.ui, ui);
         assert_eq!(app.preferences.quiet_startup, QuietStartup::Header);
         assert!(app.preferences.startup_error.is_none());
+        assert!(!app.input.menu.skill_commands);
         app.editor.set_text("/").unwrap();
         app.refresh_completion();
         let shown = app.completion_rows(100, Default::default(), Default::default());
         assert_eq!(shown.len(), 4);
-        // A later `[ui]` table leaves the header as it started.
+        // A later `[ui]` table leaves the header as it started, and gives the
+        // menu its skills back.
         app.apply_ui(UiPreferences::default());
         assert_eq!(app.preferences.quiet_startup, QuietStartup::Header);
+        assert!(app.input.menu.skill_commands);
+    }
+
+    #[test]
+    fn the_skill_switch_gates_the_menu_but_not_a_typed_skill_command() {
+        let mut app = super::super::tests::attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.update(super::super::Update::Resources {
+            session_id: id,
+            inventory: quip_types::ResourceInventory {
+                skills: vec![quip_types::SkillInfo {
+                    name: "fix-slop".into(),
+                    description: "Strip tells".into(),
+                    path: "/skills/fix-slop/SKILL.md".into(),
+                    scope: quip_types::ResourceScope::User,
+                    package: None,
+                    model_invocable: true,
+                }],
+                ..Default::default()
+            },
+        });
+        let menu = |app: &mut App| {
+            app.editor.set_text("/skill:").unwrap();
+            app.refresh_completion();
+            app.completion_rows(100, Default::default(), Default::default())
+                .len()
+        };
+        assert_eq!(menu(&mut app), 1);
+        app.apply_ui(UiPreferences {
+            skill_commands: false,
+            ..UiPreferences::default()
+        });
+        assert_eq!(menu(&mut app), 0);
+
+        // A typed command still goes to the daemon to expand.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        app.editor.set_text("/skill:fix-slop now").unwrap();
+        app.input.menu.close();
+        app.key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &tx,
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(crate::network::Action::Submit { ref text, .. })
+                    if text == "/skill:fix-slop now"
+            ),
+            "the typed command is submitted"
+        );
     }
 }

@@ -138,6 +138,9 @@ pub(super) struct Menu {
     project_extensions: Vec<String>,
     /// `skill:<name>` commands, which the reference agent lists last.
     skills: Vec<(String, String)>,
+    /// `[ui].skill_commands`: whether [`Menu::skills`] are offered. A typed
+    /// `/skill:<name>` is sent either way.
+    pub(super) skill_commands: bool,
     paths: Option<paths::Search>,
     arguments: Option<ArgumentMenu>,
     /// [`ARGUMENT_SOURCES`], which tests replace.
@@ -157,6 +160,7 @@ impl Default for Menu {
             extension_commands: Vec::new(),
             project_extensions: Vec::new(),
             skills: Vec::new(),
+            skill_commands: true,
             paths: None,
             arguments: None,
             sources: ARGUMENT_SOURCES,
@@ -396,11 +400,17 @@ impl Menu {
         };
         self.start = before_cursor.len() - trimmed.len();
         trimmed.clone_into(&mut self.typed);
+        // Skills come last, so leaving them out leaves every other index.
+        let skills = if self.skill_commands {
+            self.skills.len()
+        } else {
+            0
+        };
         let count = COMMANDS.len()
             + self.templates.len()
             + self.extensions.len()
             + EXTENSION_BUILTINS.len()
-            + self.skills.len();
+            + skills;
         let mut matches = fuzzy_filter((0..count).collect(), prefix, |&index| {
             let name = self.command(index).0;
             name.strip_prefix(SKILL).unwrap_or(name)
@@ -1171,6 +1181,38 @@ mod tests {
         assert!(!menu.open());
         menu.refresh("/");
         assert_eq!(menu.count(), COMMANDS.len() + 2);
+    }
+
+    #[test]
+    fn the_skill_switch_leaves_skills_out_of_the_menu_and_keeps_the_rest() {
+        let mut menu = Menu::default();
+        menu.set_inventory(&quip_types::ResourceInventory {
+            templates: vec![quip_types::PromptTemplateInfo {
+                name: "local-review".into(),
+                description: "Review the changes".into(),
+                argument_hint: None,
+                path: "review.md".into(),
+                scope: None,
+            }],
+            skills: vec![skill("local", "", quip_types::ResourceScope::User)],
+            ..Default::default()
+        });
+        menu.skill_commands = false;
+        menu.refresh("/");
+        assert_eq!(menu.count(), COMMANDS.len() + 2);
+        let last = menu.command(menu.count() - 1);
+        assert_eq!(last, ("mcp", EXTENSION_BUILTINS[0].1));
+        // Neither the prefix nor the name finds the skill, but the template
+        // whose name holds it still matches.
+        menu.refresh("/skill:");
+        assert!(!menu.open());
+        menu.refresh("/local");
+        assert_eq!(rows(&menu, 100), ["→ local-review  Review the changes"]);
+
+        // The skills the inventory gave come back when the switch does.
+        menu.skill_commands = true;
+        menu.refresh("/skill:");
+        assert_eq!(rows(&menu, 100), ["→ skill:local  [u]"]);
     }
 
     #[test]
