@@ -8310,9 +8310,9 @@ order:
 - Any other terminal: neither images nor links, since a terminal that
   swallows OSC 8 would hide a link's target.
 
-Inside tmux, under screen, under herdr and in an unknown terminal, 24-bit
-color needs `COLORTERM=truecolor` or `24bit`, or a `TERM` that ends in
-`-direct`. The values of `TERM`, `TERM_PROGRAM`, `TERMINAL_EMULATOR` and
+Inside tmux, under herdr and in an unknown terminal, 24-bit color needs
+`COLORTERM=truecolor` or `24bit`, or a `TERM` that ends in `-direct`; under
+screen only such a `TERM` counts. The values of `TERM`, `TERM_PROGRAM`, `TERMINAL_EMULATOR` and
 `COLORTERM` compare without case, and a variable set to nothing counts as
 unset.
 `QUIP_HYPERLINKS` and `QUIP_TRUE_COLOR` (`1` or `0`) and `QUIP_IMAGE_PROTOCOL`
