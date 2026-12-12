@@ -678,6 +678,7 @@ pub(super) fn settings_for_merge(settings: &Settings) -> SettingsResult<Document
     )?;
     insert_table(&mut document, &["goals"], &settings.goals)?;
     insert_table(&mut document, &["ui"], &settings.ui)?;
+    insert_table(&mut document, &["ui", "terminal"], &settings.ui.terminal)?;
     insert_table(&mut document, &["images"], &settings.images)?;
     Ok(document)
 }

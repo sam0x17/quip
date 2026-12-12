@@ -347,6 +347,9 @@ pub struct UiPreferences {
     /// Rows shown in the autocomplete menu, 3 to 20.
     #[serde(skip_serializing_if = "UiPreferences::is_default_autocomplete")]
     pub autocomplete_max_visible: u8,
+    /// `[ui.terminal]`: what the terminal can show, over what Quip detects.
+    #[serde(skip_serializing_if = "is_default")]
+    pub terminal: TerminalPreferences,
 }
 
 impl Default for UiPreferences {
@@ -358,6 +361,7 @@ impl Default for UiPreferences {
             quiet_startup: QuietStartup::default(),
             editor_padding_x: 0,
             autocomplete_max_visible: Self::DEFAULT_AUTOCOMPLETE_MAX_VISIBLE,
+            terminal: TerminalPreferences::default(),
         }
     }
 }
@@ -384,6 +388,176 @@ impl UiPreferences {
             .contains(&self.autocomplete_max_visible)
         {
             return Err("ui.autocomplete_max_visible must be between 3 and 20");
+        }
+        self.terminal.validate()
+    }
+}
+
+/// `"auto"` or a boolean: whether a terminal feature is on. `Auto` leaves it
+/// to what Quip detects about the terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AutoBool {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl AutoBool {
+    /// The value set, or `None` for `Auto`.
+    pub fn value(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::On => Some(true),
+            Self::Off => Some(false),
+        }
+    }
+}
+
+impl Serialize for AutoBool {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.value() {
+            None => serializer.serialize_str("auto"),
+            Some(value) => serializer.serialize_bool(value),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AutoBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl de::Visitor<'_> for Visitor {
+            type Value = AutoBool;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("\"auto\", true or false")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<AutoBool, E> {
+                Ok(if value { AutoBool::On } else { AutoBool::Off })
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<AutoBool, E> {
+                if value == "auto" {
+                    Ok(AutoBool::Auto)
+                } else {
+                    Err(E::custom("the value must be \"auto\", true or false"))
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// The inline image protocol: `"auto"`, `"kitty"`, `"iterm2"` or `false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageProtocolPreference {
+    /// The protocol Quip detects, if any.
+    #[default]
+    Auto,
+    /// The kitty graphics protocol, even where Quip detects none.
+    Kitty,
+    /// iTerm2's inline images, even where Quip detects none.
+    Iterm2,
+    /// No inline images.
+    Off,
+}
+
+impl Serialize for ImageProtocolPreference {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Kitty => serializer.serialize_str("kitty"),
+            Self::Iterm2 => serializer.serialize_str("iterm2"),
+            Self::Off => serializer.serialize_bool(false),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ImageProtocolPreference {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl de::Visitor<'_> for Visitor {
+            type Value = ImageProtocolPreference;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("\"auto\", \"kitty\", \"iterm2\" or false")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<ImageProtocolPreference, E> {
+                if value {
+                    Err(E::custom(
+                        "images must be \"auto\", \"kitty\", \"iterm2\" or false",
+                    ))
+                } else {
+                    Ok(ImageProtocolPreference::Off)
+                }
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<ImageProtocolPreference, E> {
+                match value {
+                    "auto" => Ok(ImageProtocolPreference::Auto),
+                    "kitty" => Ok(ImageProtocolPreference::Kitty),
+                    "iterm2" => Ok(ImageProtocolPreference::Iterm2),
+                    _ => Err(E::custom(
+                        "images must be \"auto\", \"kitty\", \"iterm2\" or false",
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// `[ui.terminal]`: inline images and what the terminal can show. Each of
+/// `images`, `hyperlinks` and `true_color` other than `auto` replaces what
+/// Quip detects about the terminal and its environment overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalPreferences {
+    /// Whether tool results show their images inline where the terminal can.
+    #[serde(skip_serializing_if = "is_true")]
+    pub show_images: bool,
+    /// The widest an inline image is drawn, in cells, 1 to 512.
+    #[serde(skip_serializing_if = "TerminalPreferences::is_default_image_width")]
+    pub image_width_cells: u16,
+    #[serde(skip_serializing_if = "is_default")]
+    pub images: ImageProtocolPreference,
+    /// OSC 8 hyperlinks.
+    #[serde(skip_serializing_if = "is_default")]
+    pub hyperlinks: AutoBool,
+    /// 24-bit color; off, colors are drawn from the 256-color palette.
+    #[serde(skip_serializing_if = "is_default")]
+    pub true_color: AutoBool,
+}
+
+impl Default for TerminalPreferences {
+    fn default() -> Self {
+        Self {
+            show_images: enabled(),
+            image_width_cells: Self::DEFAULT_IMAGE_WIDTH_CELLS,
+            images: ImageProtocolPreference::default(),
+            hyperlinks: AutoBool::default(),
+            true_color: AutoBool::default(),
+        }
+    }
+}
+
+impl TerminalPreferences {
+    pub const DEFAULT_IMAGE_WIDTH_CELLS: u16 = 60;
+    pub const MAX_IMAGE_WIDTH_CELLS: u16 = 512;
+
+    fn is_default_image_width(cells: &u16) -> bool {
+        *cells == Self::DEFAULT_IMAGE_WIDTH_CELLS
+    }
+
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=Self::MAX_IMAGE_WIDTH_CELLS).contains(&self.image_width_cells) {
+            return Err("ui.terminal.image_width_cells must be between 1 and 512");
         }
         Ok(())
     }

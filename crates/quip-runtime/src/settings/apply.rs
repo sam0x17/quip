@@ -92,6 +92,9 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("goals", ApplyClass::NextUse),
     // The terminal reads it when it starts.
     ("ui", ApplyClass::Client),
+    // The terminal draws no inline images yet, so nothing reads these.
+    ("ui.terminal.show_images", ApplyClass::Unused),
+    ("ui.terminal.image_width_cells", ApplyClass::Unused),
     // Runs read it before each model request.
     ("images", ApplyClass::NextUse),
     // Quip has no image resizer, so nothing reads it.
@@ -573,6 +576,8 @@ untrusted_content = "prompt"
         ("agents.permissions", ApplyClass::Immediate),
         ("capacity.gpus", ApplyClass::NextUse),
         ("images.auto_resize", ApplyClass::Unused),
+        ("ui.terminal.show_images", ApplyClass::Unused),
+        ("ui.terminal.image_width_cells", ApplyClass::Unused),
     ];
 
     #[test]
@@ -739,6 +744,41 @@ untrusted_content = "prompt"
             ]
         );
         assert!(restart_pending(&before, &after).unwrap().is_empty());
+    }
+
+    /// The terminal applies its capability overrides; the image keys are
+    /// saved for inline images, which nothing draws yet.
+    #[test]
+    fn terminal_overrides_apply_in_the_terminal_and_the_image_keys_are_only_saved() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.ui.terminal.hyperlinks = quip_types::AutoBool::On;
+        after.ui.terminal.true_color = quip_types::AutoBool::Off;
+        after.ui.terminal.images = quip_types::ImageProtocolPreference::Kitty;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("ui.terminal.images", ApplyClass::Client),
+                ("ui.terminal.hyperlinks", ApplyClass::Client),
+                ("ui.terminal.true_color", ApplyClass::Client),
+            ]
+        );
+        assert_eq!(activation(&found), "client");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+
+        let mut after = before.clone();
+        after.ui.terminal.show_images = false;
+        after.ui.terminal.image_width_cells = 80;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("ui.terminal.show_images", ApplyClass::Unused),
+                ("ui.terminal.image_width_cells", ApplyClass::Unused),
+            ]
+        );
+        assert_eq!(activation(&found), "unused");
     }
 
     #[test]

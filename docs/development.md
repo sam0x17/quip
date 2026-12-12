@@ -339,12 +339,12 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` except `ui.terminal.show_images` and `ui.terminal.image_width_cells`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
-| `unused` | `images.auto_resize` | Saved; nothing reads it yet |
+| `unused` | `images.auto_resize`, `ui.terminal.show_images`, `ui.terminal.image_width_cells` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
@@ -1465,8 +1465,8 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 `[thinking.models]` map of model IDs to levels), `[goals]`
 (`resume_after_restart`), `[ui]` (`tui_mode`, `double_escape_action`,
 `tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
-`autocomplete_max_visible`, with the values listed under "Terminal
-preferences") and `[images]` (`auto_resize`,
+`autocomplete_max_visible`, and the `[ui.terminal]` table, with the values
+listed under "Terminal preferences") and `[images]` (`auto_resize`,
 `block_images`). The daemon applies `[context]` at the next turn, as the
 compaction section above describes, and `[thinking]` at the next turn, as the
 chat model section below describes. It reads `[goals]` when it starts, as
@@ -1479,7 +1479,9 @@ its apply class is `unused` until one does. Defaults are never written. The
 same rollback limit applies: a build from before these tables refuses a file
 that contains one, even an empty one, and names it, so remove them before
 rolling back. A build that has the tables but does not read `[ui]` accepts the
-table and ignores it, and reports its apply class as `unused`.
+table and ignores it, and reports its apply class as `unused`. A build from
+before `[ui.terminal]` refuses a file that has it, even an empty one, and
+names `terminal`, so remove the table before rolling back to one.
 `[thinking].default` takes any of seven levels, `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
 whose default is `minimal`, `medium` or `max` with "invalid settings: unknown

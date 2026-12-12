@@ -47,6 +47,13 @@ fn non_default_values_round_trip_with_their_spellings() {
         quiet_startup: QuietStartup::Header,
         editor_padding_x: 3,
         autocomplete_max_visible: 20,
+        terminal: TerminalPreferences {
+            show_images: false,
+            image_width_cells: 120,
+            images: ImageProtocolPreference::Iterm2,
+            hyperlinks: AutoBool::Off,
+            true_color: AutoBool::On,
+        },
     };
     let value = serde_json::to_value(ui).unwrap();
     assert_eq!(
@@ -58,6 +65,13 @@ fn non_default_values_round_trip_with_their_spellings() {
             "quiet_startup": "header",
             "editor_padding_x": 3,
             "autocomplete_max_visible": 20,
+            "terminal": {
+                "show_images": false,
+                "image_width_cells": 120,
+                "images": "iterm2",
+                "hyperlinks": false,
+                "true_color": true,
+            },
         })
     );
     assert_eq!(decode::<UiPreferences>(value).unwrap(), ui);
@@ -149,6 +163,84 @@ fn quiet_startup_accepts_only_booleans_and_header() {
 }
 
 #[test]
+fn terminal_overrides_take_auto_or_their_values() {
+    for (value, expected) in [
+        (json!("auto"), AutoBool::Auto),
+        (json!(true), AutoBool::On),
+        (json!(false), AutoBool::Off),
+    ] {
+        assert_eq!(decode::<AutoBool>(value.clone()).unwrap(), expected);
+        assert_eq!(serde_json::to_value(expected).unwrap(), value);
+    }
+    assert_eq!(AutoBool::Auto.value(), None);
+    assert_eq!(AutoBool::On.value(), Some(true));
+    assert_eq!(AutoBool::Off.value(), Some(false));
+    for invalid in [
+        json!("on"),
+        json!("true"),
+        json!("Auto"),
+        json!(1),
+        json!(null),
+    ] {
+        assert!(decode::<AutoBool>(invalid.clone()).is_err(), "{invalid}");
+    }
+
+    for (value, expected) in [
+        (json!("auto"), ImageProtocolPreference::Auto),
+        (json!("kitty"), ImageProtocolPreference::Kitty),
+        (json!("iterm2"), ImageProtocolPreference::Iterm2),
+        (json!(false), ImageProtocolPreference::Off),
+    ] {
+        assert_eq!(
+            decode::<ImageProtocolPreference>(value.clone()).unwrap(),
+            expected
+        );
+        assert_eq!(serde_json::to_value(expected).unwrap(), value);
+    }
+    for invalid in [
+        json!(true),
+        json!("none"),
+        json!("Kitty"),
+        json!("sixel"),
+        json!(0),
+    ] {
+        assert!(
+            decode::<ImageProtocolPreference>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+
+    // A table that sets only some keys takes the defaults for the rest, and
+    // defaults are never written.
+    let terminal: TerminalPreferences = decode(json!({"hyperlinks": true})).unwrap();
+    assert_eq!(
+        terminal,
+        TerminalPreferences {
+            hyperlinks: AutoBool::On,
+            ..TerminalPreferences::default()
+        }
+    );
+    assert!(terminal.show_images);
+    assert_eq!(terminal.image_width_cells, 60);
+    assert_eq!(terminal.images, ImageProtocolPreference::Auto);
+    assert_eq!(
+        serde_json::to_value(terminal).unwrap(),
+        json!({"hyperlinks": true})
+    );
+    assert_eq!(
+        serde_json::to_value(TerminalPreferences::default()).unwrap(),
+        json!({})
+    );
+    let ui: UiPreferences = decode(json!({"terminal": {"true_color": false}})).unwrap();
+    assert_eq!(ui.terminal.true_color, AutoBool::Off);
+    assert_eq!(
+        serde_json::to_value(ui).unwrap(),
+        json!({"terminal": {"true_color": false}})
+    );
+    assert!(decode::<TerminalPreferences>(json!({"clear_on_shrink": true})).is_err());
+}
+
+#[test]
 fn each_table_rejects_unknown_keys() {
     let unknown = json!({"theme": "dark"});
     assert!(decode::<ContextPreferences>(unknown.clone()).is_err());
@@ -172,6 +264,12 @@ fn validation_bounds_each_value_without_quoting_it() {
     for (rows, valid) in [(2, false), (3, true), (20, true), (21, false)] {
         ui.autocomplete_max_visible = rows;
         assert_eq!(ui.validate().is_ok(), valid, "{rows}");
+    }
+    ui.autocomplete_max_visible = 20;
+    for (cells, valid) in [(0, false), (1, true), (512, true), (513, false)] {
+        ui.terminal.image_width_cells = cells;
+        assert_eq!(ui.validate().is_ok(), valid, "{cells}");
+        assert_eq!(ui.terminal.validate().is_ok(), valid, "{cells}");
     }
 
     for (tokens, valid) in [

@@ -9,8 +9,8 @@ use quip_runtime::{
     settings::{MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings},
 };
 use quip_types::{
-    ContextPreferences, DoubleEscapeAction, ImagePreferences, QuietStartup, ThinkingLevel,
-    TreeFilterMode, TuiMode, UiPreferences,
+    ContextPreferences, DoubleEscapeAction, ImagePreferences, QuietStartup, TerminalPreferences,
+    ThinkingLevel, TreeFilterMode, TuiMode, UiPreferences,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
@@ -386,6 +386,7 @@ fn agent_preferences_map_onto_quip_settings_by_the_import_table() {
             quiet_startup: QuietStartup::Header,
             editor_padding_x: 3,
             autocomplete_max_visible: 20,
+            terminal: TerminalPreferences::default(),
         }
     );
     assert_eq!(

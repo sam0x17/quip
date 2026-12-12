@@ -29,6 +29,14 @@ quiet_startup = "header"
 editor_padding_x = 2
 autocomplete_max_visible = 10
 
+# What this terminal can show.
+[ui.terminal]
+show_images = false
+image_width_cells = 120
+images = "kitty"
+hyperlinks = true # OSC 8 links.
+true_color = false
+
 [images]
 auto_resize = false
 block_images = true

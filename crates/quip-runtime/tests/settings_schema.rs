@@ -8,8 +8,9 @@ use quip_runtime::{
     SettingsSnapshot, SettingsStore,
 };
 use quip_types::{
-    CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction, QuietStartup, ThinkingLevel,
-    TreeFilterMode, TuiMode,
+    AutoBool, CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction,
+    ImageProtocolPreference, QuietStartup, TerminalPreferences, ThinkingLevel, TreeFilterMode,
+    TuiMode,
 };
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
@@ -56,6 +57,16 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
     assert_eq!(settings.ui.quiet_startup, QuietStartup::Header);
     assert_eq!(settings.ui.editor_padding_x, 2);
     assert_eq!(settings.ui.autocomplete_max_visible, 10);
+    assert_eq!(
+        settings.ui.terminal,
+        TerminalPreferences {
+            show_images: false,
+            image_width_cells: 120,
+            images: ImageProtocolPreference::Kitty,
+            hyperlinks: AutoBool::On,
+            true_color: AutoBool::Off,
+        }
+    );
     assert!(!settings.images.auto_resize && settings.images.block_images);
     assert_eq!(
         Settings::from_toml(&settings.to_toml().unwrap()).unwrap(),
@@ -106,6 +117,7 @@ fn unknown_tables_and_keys_are_still_refused_by_name() {
         ("[ui]\ntheme = \"dark\"\n", "theme"),
         ("[context]\nauto_compact = false\n", "auto_compact"),
         ("[images]\nresize = true\n", "resize"),
+        ("[ui.terminal]\nclear_on_shrink = true\n", "clear_on_shrink"),
     ] {
         let document = format!("{COMMENTED}\n{addition}");
         let error = store.update_document(&saved.stamp, &document).unwrap_err();
@@ -124,6 +136,12 @@ fn invalid_preference_values_are_refused_without_quoting_them() {
         "[ui]\nautocomplete_max_visible = 2\n",
         "[ui]\nquiet_startup = \"on\"\n",
         "[ui]\ntui_mode = \"private-mode\"\n",
+        "[ui.terminal]\nimage_width_cells = 0\n",
+        "[ui.terminal]\nimage_width_cells = 513\n",
+        "[ui.terminal]\nimages = true\n",
+        "[ui.terminal]\nimages = \"private-protocol\"\n",
+        "[ui.terminal]\nhyperlinks = \"private\"\n",
+        "[ui.terminal]\ntrue_color = 1\n",
         "[context]\nreserve_tokens = 0\n",
         "[context]\nkeep_recent_tokens = 16777217\n",
         "[thinking]\ndefault = \"private-level\"\n",
@@ -180,6 +198,48 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
     );
     assert!(restored.toml.contains("# Upstream name"));
     assert!(restored.toml.contains("keep_recent_tokens = 4096"));
+    assert!(restored.settings.ui.is_default());
+}
+
+#[test]
+fn terminal_preferences_are_written_by_leaf_in_their_own_table() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), COMMENTED);
+    let mut settings = saved.settings.clone();
+    settings.ui.terminal.hyperlinks = AutoBool::Off;
+    settings.ui.terminal.images = ImageProtocolPreference::Iterm2;
+    let changed = store.update(&saved.stamp, settings).unwrap();
+    assert!(
+        changed
+            .toml
+            .contains("[ui.terminal]\nimages = \"iterm2\"\nhyperlinks = false\n"),
+        "{}",
+        changed.toml
+    );
+    for default in ["show_images", "image_width_cells", "true_color"] {
+        assert!(!changed.toml.contains(default), "{default}");
+    }
+    assert!(changed.toml.contains("# End of local settings."));
+
+    // A comment in the table survives a change beside it, and the table goes
+    // when its last key returns to the default without a comment on it.
+    let commented = changed
+        .toml
+        .replace("hyperlinks = false", "hyperlinks = false # No OSC 8 here.");
+    let commented = store.update_document(&changed.stamp, &commented).unwrap();
+    let mut settings = commented.settings.clone();
+    settings.ui.terminal.images = ImageProtocolPreference::Auto;
+    let narrowed = store.update(&commented.stamp, settings).unwrap();
+    assert!(
+        narrowed
+            .toml
+            .contains("hyperlinks = false # No OSC 8 here.")
+    );
+    assert!(!narrowed.toml.contains("images"));
+    let mut settings = narrowed.settings.clone();
+    settings.ui.terminal = TerminalPreferences::default();
+    let restored = store.update(&narrowed.stamp, settings).unwrap();
+    assert!(!restored.toml.contains("hyperlinks"));
     assert!(restored.settings.ui.is_default());
 }
 
