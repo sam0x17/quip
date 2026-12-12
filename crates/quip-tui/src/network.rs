@@ -497,11 +497,11 @@ pub(crate) enum Update {
     /// worker reaches the daemon again.
     ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
     /// An [`Action::FetchImage`] finished for the image with this SHA-256: the image ready for
-    /// the terminal, or why it cannot be drawn. `None` means the connection was lost, so the
-    /// image can be asked for again.
+    /// the terminal, or why it cannot be drawn. A read that loses its connection is made again
+    /// once the worker reaches the daemon, and reports only then.
     ImageFetched(
         String,
-        Option<Result<std::sync::Arc<crate::images::Prepared>, String>>,
+        Result<std::sync::Arc<crate::images::Prepared>, String>,
     ),
     /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
     Copied(Result<crate::terminal::Delivery, String>),
@@ -1019,6 +1019,7 @@ impl Worker {
         self.poll_model_jobs().await;
         if result.is_ok() {
             self.retry_image_dimensions().await;
+            self.retry_image_fetch().await;
         }
         self.poll_service().await;
         result

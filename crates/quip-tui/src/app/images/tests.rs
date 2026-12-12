@@ -153,7 +153,7 @@ fn ready(fill: char) -> (App, BlobRef, Arc<Prepared>, Terminal<TestBackend>) {
     let prepared = Arc::new(prepare("image/png", &bytes).unwrap());
     app.update(Update::ImageFetched(
         image.sha256.clone(),
-        Some(Ok(prepared.clone())),
+        Ok(prepared.clone()),
     ));
     let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
     redraw(&mut app, &mut terminal);
@@ -193,7 +193,7 @@ fn a_kitty_terminal_shows_a_read_image_below_its_call() {
     let prepared = Arc::new(prepare("image/png", &bytes).unwrap());
     app.update(Update::ImageFetched(
         image.sha256.clone(),
-        Some(Ok(prepared.clone())),
+        Ok(prepared.clone()),
     ));
     assert_eq!(fetched(&mut app), None);
     redraw(&mut app, &mut terminal);
@@ -350,12 +350,11 @@ fn an_image_that_cannot_be_drawn_is_its_fallback_line_and_is_not_read_again() {
     let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
     redraw(&mut app, &mut terminal);
     assert_eq!(fetched(&mut app), Some(image.clone()));
-    // A lost connection lets it be asked for again.
-    app.update(Update::ImageFetched(image.sha256.clone(), None));
-    assert_eq!(fetched(&mut app), Some(image.clone()));
+    // Nothing else is asked for while the read is out.
+    assert_eq!(fetched(&mut app), None);
     app.update(Update::ImageFetched(
         image.sha256.clone(),
-        Some(Err("the stored bytes are not image/png".into())),
+        Err("the stored bytes are not image/png".into()),
     ));
     redraw(&mut app, &mut terminal);
     let rows = screen(&terminal);
@@ -389,7 +388,7 @@ fn an_image_whose_size_is_unknown_is_read_then_laid_out() {
     assert_eq!(fetched(&mut app), Some(image.clone()));
     app.update(Update::ImageFetched(
         image.sha256.clone(),
-        Some(Ok(Arc::new(prepare("image/png", &bytes).unwrap()))),
+        Ok(Arc::new(prepare("image/png", &bytes).unwrap())),
     ));
     redraw(&mut app, &mut terminal);
     let rows: Vec<_> = app
@@ -449,7 +448,7 @@ fn the_regular_layout_prints_an_image_held_while_its_rows_are_on_the_screen() {
     assert_eq!(fetched(&mut app), Some(image.clone()));
     app.update(Update::ImageFetched(
         image.sha256.clone(),
-        Some(Ok(Arc::new(prepare("image/png", &bytes).unwrap()))),
+        Ok(Arc::new(prepare("image/png", &bytes).unwrap())),
     ));
     let (lines, _, images) = app.inline_frame(80, 40);
     assert_eq!(lines[first].width(), 0);
@@ -490,7 +489,7 @@ fn the_regular_layout_keeps_the_fallback_line_of_an_image_read_after_its_rows_le
     app.view.shown.start = first + 1;
     app.update(Update::ImageFetched(
         image.sha256.clone(),
-        Some(Ok(Arc::new(prepare("image/png", &bytes).unwrap()))),
+        Ok(Arc::new(prepare("image/png", &bytes).unwrap())),
     ));
     let (lines, _, images) = app.inline_frame(80, 40);
     assert_eq!(lines[first].to_string(), "[Image: [image/png] 90x45]");
@@ -509,7 +508,7 @@ fn the_regular_layout_shows_a_printed_image_again_without_reading_it() {
     assert_eq!(fetched(&mut app), Some(image.clone()));
     app.update(Update::ImageFetched(
         image.sha256.clone(),
-        Some(Ok(Arc::new(prepare("image/png", &bytes).unwrap()))),
+        Ok(Arc::new(prepare("image/png", &bytes).unwrap())),
     ));
     let (_, _, images) = app.inline_frame(80, 60);
     let first = images.iter().flatten().next().unwrap().clone();

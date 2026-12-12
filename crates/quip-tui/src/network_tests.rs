@@ -7337,8 +7337,7 @@ async fn images_a_lost_connection_left_are_read_once_the_worker_reaches_the_daem
 
 /// A whole image is read in chunks of at most 64 KiB, each from where the last ended, and made
 /// ready for the terminal off the worker. An image larger than an upload is not read, and one
-/// the daemon refuses cannot be drawn; a lost connection reports no outcome, so the image is
-/// read again.
+/// the daemon refuses cannot be drawn.
 #[tokio::test]
 async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -7367,10 +7366,9 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
         };
         let whole = source('a', png.len() as u64);
         let refused = source('b', 10);
-        let lost = source('c', 10);
-        let replies = (whole.clone(), refused.clone(), lost.clone(), png.clone());
+        let replies = (whole.clone(), refused.clone(), png.clone());
         let server = tokio::spawn(async move {
-            let (whole, refused, lost, png) = replies;
+            let (whole, refused, png) = replies;
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
             let mut offset = 0;
@@ -7409,12 +7407,6 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
                 detail: None,
             };
             reply_result(&mut stream, &request, Err(missing)).await;
-            // The daemon goes away before answering the last read.
-            let request = read_request(&mut stream).await;
-            let ClientAction::ReadBlob { reference, .. } = &request.action else {
-                panic!("expected a blob read");
-            };
-            assert_eq!(reference, &lost);
         });
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(8);
@@ -7423,7 +7415,7 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
             .handle(Action::FetchImage(whole.clone()))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, Some(Ok(prepared)))) = rx.recv().await else {
+        let Some(Update::ImageFetched(sha256, Ok(prepared))) = rx.recv().await else {
             panic!("expected the image ready");
         };
         assert_eq!(sha256, whole.sha256);
@@ -7446,7 +7438,7 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
             .handle(Action::FetchImage(large.clone()))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, Some(Err(reason)))) = rx.recv().await else {
+        let Some(Update::ImageFetched(sha256, Err(reason))) = rx.recv().await else {
             panic!("expected an image that cannot be drawn");
         };
         assert_eq!(sha256, large.sha256);
@@ -7455,22 +7447,140 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
             .handle(Action::FetchImage(refused.clone()))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, Some(Err(reason)))) = rx.recv().await else {
+        let Some(Update::ImageFetched(sha256, Err(reason))) = rx.recv().await else {
             panic!("expected an image that cannot be drawn");
         };
         assert_eq!(
             (sha256, reason.as_str()),
             (refused.sha256.clone(), "blob not found")
         );
-        worker
-            .handle(Action::FetchImage(lost.clone()))
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A whole-image read that loses its connection reports nothing, so the client does not ask
+/// for it again while the daemon is away. The worker reads it again once a poll has reached the
+/// daemon, and gives it up as an image that cannot be drawn after the third loss in a row.
+#[tokio::test]
+async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut png = Vec::new();
+        ::image::RgbImage::new(4, 2)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        let source = |sha: char| BlobRef {
+            sha256: sha.to_string().repeat(64),
+            byte_length: png.len() as u64,
+            media_type: "image/png".into(),
+        };
+        let (image, other) = (source('a'), source('b'));
+
+        // No daemon listens: the read fails at once and reports nothing.
+        let (_directory, paths, listener) = fixture();
+        drop(listener);
+        let mut away = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        away.updates = updates;
+        away.handle(Action::FetchImage(image.clone()))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, None)) = rx.recv().await else {
-            panic!("expected a lost connection");
+        away.retry_image_fetch().await;
+        assert!(rx.try_recv().is_err());
+
+        let (_directory, paths, listener) = fixture();
+        let replies = (image.clone(), other.clone(), png.clone());
+        let server = tokio::spawn(async move {
+            let (image, other, png) = replies;
+            // Per connection, the images read and whether the daemon answers before it goes away.
+            let connections: [&[(&BlobRef, bool)]; 4] = [
+                &[(&image, false)],
+                &[(&image, true), (&other, false)],
+                &[(&other, false)],
+                &[(&other, false)],
+            ];
+            for reads in connections {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                for &(source, answer) in reads {
+                    let request = read_request(&mut stream).await;
+                    let ClientAction::ReadBlob { reference, .. } = &request.action else {
+                        panic!("expected a blob read");
+                    };
+                    assert_eq!(reference, source);
+                    if !answer {
+                        break;
+                    }
+                    let chunk = ServerResult::BlobChunk {
+                        reference: source.clone(),
+                        offset: 0,
+                        bytes: png.clone(),
+                    };
+                    reply(&mut stream, &request, chunk).await;
+                }
+            }
+            listener
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker
+            .handle(Action::FetchImage(image.clone()))
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        // Without a connection a poll has reached the daemon over, nothing is read again.
+        worker.retry_image_fetch().await;
+        assert!(rx.try_recv().is_err());
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_fetch().await;
+        let Some(Update::ImageFetched(sha256, Ok(prepared))) = rx.recv().await else {
+            panic!("expected the image ready");
         };
-        assert_eq!(sha256, lost.sha256);
-        server.await.unwrap();
+        assert_eq!(sha256, image.sha256);
+        assert_eq!(
+            prepared.dimensions,
+            quip_types::image::ImageDimensions {
+                width: 4,
+                height: 2
+            }
+        );
+        // The next image loses its connection three times in a row and is given up.
+        worker
+            .handle(Action::FetchImage(other.clone()))
+            .await
+            .unwrap();
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_fetch().await;
+        assert!(rx.try_recv().is_err());
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_fetch().await;
+        let Some(Update::ImageFetched(sha256, Err(reason))) = rx.recv().await else {
+            panic!("expected an image that cannot be drawn");
+        };
+        assert_eq!(
+            (sha256, reason.as_str()),
+            (
+                other.sha256.clone(),
+                "the connection to the daemon was lost while reading the image"
+            )
+        );
+        // Nothing is left to read: a new connection carries no request.
+        let listener = server.await.unwrap();
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.retry_image_fetch().await;
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(worker);
+        let mut line = String::new();
+        assert_eq!(
+            BufReader::new(socket).read_line(&mut line).await.unwrap(),
+            0
+        );
+        assert!(rx.try_recv().is_err());
     })
     .await
     .unwrap();

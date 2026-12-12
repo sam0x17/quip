@@ -12,14 +12,19 @@ use quip_types::{
 use std::{io::Cursor, sync::Arc};
 
 /// Lost connections in a row, with no image read between them, after which the image being read
-/// is reported without dimensions.
+/// is given up: reported without dimensions, or as an image that cannot be drawn.
 const LOST_CONNECTIONS: u8 = 3;
 
-/// Images of a batch that a lost connection left unread.
+/// Images that a lost connection left unread.
 #[derive(Debug, Default)]
 pub(super) struct Unread {
+    /// The images of a batch whose headers are still to be read.
     sources: Vec<BlobRef>,
     lost: u8,
+    /// The image whose whole read lost its connection.
+    whole: Option<BlobRef>,
+    /// Lost connections in a row while reading whole images.
+    whole_lost: u8,
 }
 
 impl Worker {
@@ -66,18 +71,32 @@ impl Worker {
     /// Read a stored image in chunks and make it ready for the terminal on a blocking thread,
     /// which reports it, so the worker goes on with other actions meanwhile. An image larger
     /// than an upload may be, a read the daemon refuses and bytes that do not match the stored
-    /// length are reported as images that cannot be drawn; a lost connection, as none.
+    /// length are reported as images that cannot be drawn. A lost connection reports nothing:
+    /// the image is kept for [`Self::retry_image_fetch`], which reads it again once a poll has
+    /// reached the daemon, and is reported as one that cannot be drawn after the third loss in
+    /// a row. The client asks for one image at a time, so it waits for that report rather than
+    /// asking again while the daemon is away.
     pub(super) async fn fetch_image(&mut self, source: BlobRef) {
         let sha256 = source.sha256.clone();
-        let bytes = match self.read_whole_blob(&source).await {
+        let read = self.read_whole_blob(&source).await;
+        if read.is_err() {
+            self.unread_images.whole_lost += 1;
+            if self.unread_images.whole_lost < LOST_CONNECTIONS {
+                self.unread_images.whole = Some(source);
+                return;
+            }
+        }
+        self.unread_images.whole_lost = 0;
+        let bytes = match read {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(reason)) => {
-                self.emit(Update::ImageFetched(sha256, Some(Err(reason))))
-                    .await;
+                self.emit(Update::ImageFetched(sha256, Err(reason))).await;
                 return;
             }
             Err(()) => {
-                self.emit(Update::ImageFetched(sha256, None)).await;
+                let reason = "the connection to the daemon was lost while reading the image";
+                self.emit(Update::ImageFetched(sha256, Err(reason.into())))
+                    .await;
                 return;
             }
         };
@@ -89,10 +108,17 @@ impl Worker {
                     .await
                     .unwrap_or_else(|_| Err("the image could not be made ready".into()))
                     .map(Arc::new);
-            let _ = updates
-                .send(Update::ImageFetched(sha256, Some(prepared)))
-                .await;
+            let _ = updates.send(Update::ImageFetched(sha256, prepared)).await;
         });
+    }
+
+    /// Read the whole image a lost connection left, once a poll has reached the daemon again.
+    pub(super) async fn retry_image_fetch(&mut self) {
+        if self.client.is_some()
+            && let Some(source) = self.unread_images.whole.take()
+        {
+            self.fetch_image(source).await;
+        }
     }
 
     /// The whole blob, or why it cannot be had. `Err` means the connection failed.

@@ -150,27 +150,21 @@ impl App {
     }
 
     /// Keep an image the worker made ready, or remember that it cannot be drawn.
-    pub(super) fn image_fetched(
-        &mut self,
-        sha256: String,
-        outcome: Option<Result<Arc<Prepared>, String>>,
-    ) {
+    pub(super) fn image_fetched(&mut self, sha256: String, outcome: Result<Arc<Prepared>, String>) {
         if self.images.fetching.as_deref() == Some(sha256.as_str()) {
             self.images.fetching = None;
         }
         match outcome {
-            Some(Ok(prepared)) => {
+            Ok(prepared) => {
                 let dimensions = prepared.dimensions;
                 self.images.cache.insert(sha256.as_str().into(), prepared);
                 self.transcript
                     .set_images_prepared(vec![(sha256, Some(dimensions))]);
             }
-            Some(Err(_)) => {
+            Err(_) => {
                 self.images.failed.insert(sha256.clone());
                 self.transcript.set_images_prepared(vec![(sha256, None)]);
             }
-            // A lost connection: the image is read again when it is next wanted.
-            None => {}
         }
     }
 

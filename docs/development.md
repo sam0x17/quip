@@ -6974,7 +6974,9 @@ it. JPEG, GIF (its first frame) and WebP images are converted to PNG on the
 client, upright by their EXIF orientation, since kitty takes PNG. An image
 larger than 4 MiB or 40 megapixels, of another type, or whose bytes do not
 decode keeps its fallback line, without the blank rows, and is not read
-again; one whose read loses its connection is read again.
+again. A read that loses its connection waits, with no other image read
+meanwhile, until the client next reaches the daemon, and is made again then;
+an image whose read loses it three times in a row is not read again either.
 
 In fullscreen, the images in view are placed after each frame, in the same
 synchronized update, and cut where the view cuts them. A frame that moves an
