@@ -5964,9 +5964,9 @@ reports.
 | Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
 | Mouse drag | Fullscreen only: select transcript or editor text and copy it, joined into its logical lines, when the button comes up |
 | Double / triple click | Fullscreen only: select a word or a whole wrapped line, in the transcript or the editor, and copy it. Keep the button down and drag to extend by words or lines |
-| Click in the editor | Fullscreen only: move the editor's cursor to the clicked character, or to the end of the row past its text |
-| Shift-click | Fullscreen only: extend the transcript selection from its anchor |
-| Right-click, Cmd-C, Ctrl-Shift-C, Ctrl-Insert | Fullscreen only: copy the selection again. Plain Ctrl-C does too while a selection shows; Esc clears a transcript selection |
+| Click in the editor | Fullscreen only: move the editor's cursor to the clicked character, or past a row's text to the end of that row, and close the completion menu |
+| Shift-click | Fullscreen only: extend the transcript selection from its anchor, in terminals that pass Shift-click on, such as iTerm2 and Terminal.app |
+| Right-click, Cmd-C, Ctrl-Shift-C, Ctrl-Insert | Fullscreen only: copy the selection again. Plain Ctrl-C does too while a selection shows, and Esc clears it, while the editor takes keys |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
@@ -6270,54 +6270,91 @@ does in its fullscreen view. Drag over the transcript to select it cell by
 cell; wide characters are selected whole. A double click selects a word and a
 triple click the whole line, all of its wrapped rows, and a fourth click
 starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and `.`, iTerm2's
-word characters, so a path or a hyphenated name is one word. Words follow
-Unicode's default word bounds, so in Japanese or Chinese text a double click
-selects one ideograph rather than a dictionary word. A drag after a double or
-triple click extends by words or lines, and Shift+click extends a selection
-from its anchor. Dragging onto the first or last transcript row scrolls one row
-every 50 ms. The selection stays on its text while the view scrolls or output
-arrives, and the wheel still scrolls.
+word characters, so a path or a hyphenated name is one word, also when a wrap
+split it over several rows. Words follow Unicode's default word bounds, so in
+Japanese or Chinese text a double click selects one ideograph rather than a
+dictionary word. A drag after a double or triple click extends by words or
+lines. Shift+click extends a selection from its anchor in terminals that pass
+Shift+click on, such as iTerm2 and Terminal.app; Kitty, WezTerm, Alacritty,
+Ghostty, GNOME Terminal and Windows Terminal keep it for their own selection.
+Dragging onto the first or last transcript row scrolls one row every 50 ms.
+The selection stays on its text while the view scrolls or output arrives, and
+the wheel still scrolls. When a frame moves the selected text to other rows,
+as rows added above it do, the selection moves with it; when the text is gone,
+or a new terminal width wrapped the transcript again, the selection is
+dropped, so a later copy cannot take text nobody selected. A drag in progress
+keeps its place.
 
 When the button comes up, Quip copies the selection with the clipboard tools
 `/copy` uses, or OSC 52 where there are none, and keeps it highlighted. The copy
 is built from logical lines, as Codex builds it: the rows a soft wrap split are
 joined again with the spaces the wrap dropped, hard line breaks stay, and each
 line loses its trailing spaces. Code blocks and tool output keep their
-indentation without the fences, and a diff keeps its `+`, `-` or space column
-without the line numbers. Padding, box and quote borders, a list item's
-continuation indent, code fences and spacer rows are left out, so messages and
-boxes are one newline apart. List markers and a heading's `###` are part of
-their lines. Rows without a recorded source, such as a running call's row,
-the startup header and Markdown tables, are copied as drawn. A right click,
-Cmd-C (where the terminal sends it), Ctrl-Shift-C, Ctrl-Insert, or plain
-Ctrl-C while a selection shows copy it again, and once the clipboard confirms
-that copy the selection is cleared; Esc clears it. One copy runs at a time.
-The top right of the screen shows ` Copying… ` while it runs, then ` Copied N
-chars ` for a second, ` Copy sent to terminal · paste to verify ` after an
-OSC 52 copy, ` Copy already in progress `, or ` Copy failed · try again ` for
-five seconds, whose error `/debug` records. A plain click, a press below the
-transcript, switching chats or branches, and suspending the client clear the
-selection. A resize keeps it on the same rows and columns, even when the
-transcript wraps again under it. Fullscreen also asks the terminal to report
-focus changes: losing focus ends a drag in progress without copying and keeps
-what it selected, as Codex does.
+indentation without the fences, also when a code line's first word did not fit
+beside its indent and the screen dropped the indent, and a diff keeps its `+`,
+`-` or space column without the line numbers. A tab is copied as the spaces
+drawn for it: four, or three in a diff, where Codex keeps the tab outside
+diffs. Padding, box and quote borders, a list item's continuation indent, code
+fences, a tool row's `⎿` elbow, spacer rows, and labels such as a collapsed
+box's `ctrl+o to expand` hint, a closed thinking block's `Thinking...`, a
+diff's ` ... ` row and a running command's spinner line are left out, so
+messages and boxes are one newline apart. List markers, and the `#` marks the
+transcript draws before a heading of level three or more, are part of their
+lines. A copy over several lines spells each Markdown quote as `> ` and indents
+a nested list item as its source nests it, both less what every selected line
+shares, so a selection inside one quote has no `>`. A table row copies as its
+cells, a tab apart, with a wrapped cell's rows joined. Rows without a recorded
+source, such as the startup header and notices, are copied as drawn.
+
+A right click, Cmd-C (where the terminal sends it), Ctrl-Shift-C, Ctrl-Insert,
+or plain Ctrl-C while a selection shows copy it again, and once the clipboard
+confirms that copy the selection is cleared. Esc clears it. These keys reach a
+selection only while the editor takes keys: a dialog, the picker, transcript
+search or Alt-O's focus keeps them, and a transcript selection must be on
+screen. An OSC 52 copy is never confirmed, so after one the selection stays
+until Esc or a click drops it. One copy runs at a time. A
+selection released while one runs is copied after it, the newest replacing any
+other that waits, so a triple click leaves its line on the clipboard; a copy
+key then says ` Copy already in progress `. The top right of the screen shows
+` Copying… ` while a copy runs, then ` Copied N chars ` for a second, ` Copy
+sent to terminal · paste to verify ` after an OSC 52 copy, or ` Copy failed ·
+try again ` for five seconds, whose error `/debug` records. A plain click, a
+press below the transcript, switching chats or branches, and suspending the
+client clear the selection. Fullscreen also asks the terminal to report focus
+changes: losing focus ends a drag in progress without copying and keeps what
+it selected, as Codex does.
 
 The prompt editor takes the mouse too. A click moves its cursor before the
-character drawn there, or to the end of the row when the click is past its
-text or in the padding, across wrapped rows and lines, with wide characters
-and emoji taken whole; the editor's rows stay where they are while the cursor
-stays among them. A drag selects from the press and scrolls the editor a row at
-a time past its top or bottom row, and a double or triple click selects a word
-or the logical line with its line break. The selection is drawn reversed,
-copied on release and kept, so typing, a paste, Backspace, Delete or a kill key
-replaces it, while any other key drops it. A press in the editor clears the
-transcript's selection, and a press in the transcript clears the editor's.
-Shift+click in the editor does nothing, as in Codex.
+character drawn there, across wrapped rows and lines, with wide characters and
+emoji taken whole. A wide character or a tab that did not fit at the end of a
+row is drawn on the next one, and a click on any of its cells goes before it.
+A click past a row's text, or in the padding, goes to the end of that row:
+before the space a word wrap broke at, or before the row's last character when
+a long word was broken inside it, since the cursor after that character is
+drawn at the start of the next row. The editor's rows stay where they are
+while the cursor stays among them, and scroll one row at a time when it moves
+past them. A click or a drag closes the completion menu, which was for the
+text typed before the cursor's old place. A drag selects from the press and
+scrolls the editor a row at a time past its top or bottom row, and a double or
+triple click selects a word or the logical line with its line break. The
+selection is drawn reversed, with the cursor beside it underlined, and is
+copied on release and kept: typing, a paste or Ctrl-Y replaces it, Backspace
+and Delete delete it, a kill key kills it to the kill ring, and any other key
+drops it. A dialog or the picker that takes the editor's place drops it too. A
+press in the editor clears the transcript's selection, and a press in the
+transcript clears the editor's. Shift+click in the editor does nothing, as in
+Codex.
 
 Regular mode leaves the mouse to the terminal, whose own selection works as
 usual but copies wrapped rows as separate lines, as Codex's inline mode does.
 Inside tmux with its `mouse` option off, fullscreen does not capture the mouse
-either. Elsewhere, the terminal's own selection still works in fullscreen
+either; the wheel then does not scroll the transcript, and PageUp and PageDown
+do. The terminal may instead turn the wheel into arrow keys there, which move
+the editor's cursor or walk its history. Quip leaves alternate scroll mode
+(`?1007`) as the terminal has it rather than setting it as Codex does: no
+terminal reports the user's setting to restore on exit, tmux does not pass the
+mode on, and while Quip captures the mouse the terminal reports the wheel
+itself. Elsewhere, the terminal's own selection still works in fullscreen
 while a modifier is held: Shift in most terminals (Kitty, WezTerm, Alacritty,
 Ghostty, GNOME Terminal, Windows Terminal), Option in iTerm2, and Fn in
 Terminal.app, whose View ▸ Allow Mouse Reporting also turns reporting off. A
