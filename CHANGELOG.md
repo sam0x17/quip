@@ -28,6 +28,28 @@ journal format or the library APIs.
   a running service, `quip model install` downloads in the terminal, or with
   `--detach` says so and exits 8. An installed model is used by choosing it
   in `/settings` on the Model row.
+- `/model` installs curated models through the Quip service. Enter on an
+  Available row, or `/model install ID`, opens **Install model** with the
+  model's ID, repository and commit, what is left to download and what is
+  already here, the free disk space after the install (or how much more it
+  needs), and on Linux the one quantization offered. **Install** starts a
+  job and shows **Downloading model** with the job's message, a 40-cell bar,
+  `12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s` and `esc stop`, then
+  **Verifying model**. Esc asks **Stop download?**: Yes stops the job and
+  keeps its files, No goes back, and Keep in background closes the screen
+  while the job runs on. The job belongs to the service, so quitting the
+  terminal leaves it running; the footer shows
+  `models: qwen4-standard 23% · 9m`, and `/model` shows the job on its row,
+  where Enter opens its progress. **Model installed** offers **Use for all
+  agents**, which opens `/settings` on the Model row with the model selected
+  (saving there restarts the service to load it), and, for the model the
+  settings already run, **Measure capacity**. **Install failed** gives the
+  reason and next step with **Try again**, and where Hugging Face failed,
+  **Download in this terminal** copies `quip model download ID`, which can
+  use the Pirate Face mirror that the service never uses. A restarting
+  service is waited for with the same request. An older service keeps the
+  earlier Enter, which copies the command, and says the service is older.
+  Protocol 10 is unchanged.
 - `/model` lists the curated models for this platform: the daemon's model
   under **Installed**, each external provider's models under its name, and
   under **Available** the models not installed, with their download size and
@@ -35,11 +57,12 @@ journal format or the library APIs.
   saved engine: on a Mac with managed oMLX, `/settings` on the Model row
   downloads it and switches to it, on Linux `quip model download ID` comes
   first, and without a managed engine `quip setup --model ID` sets one up
-  with it. Enter copies the command and leaves the advice as a notice. A
-  model with every file present but no receipt needs only verifying, and on a
-  Mac one the earlier install has is reused. With an external endpoint the
-  panel lists the server's models under **Inference server** and says it
-  manages its models instead.
+  with it. Enter installs it (above); with a service from before model
+  installs, or for an installed model, Enter copies the command and leaves
+  the advice as a notice. A model with every file present but no receipt
+  needs only verifying, and on a Mac one the earlier install has is reused.
+  With an external endpoint the panel lists the server's models under
+  **Inference server** and says it manages its models instead.
 - `quip model list [--json]` prints the installed curated models, where they
   are and whether they are in use, and `quip model available [--json]` the
   ones that are not, with their size, any partial download and the command
