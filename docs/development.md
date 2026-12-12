@@ -4618,27 +4618,30 @@ max_concurrent_requests = 4
   request waits for that route's concurrency permit before it starts.
   Nothing of the request was streamed, so no tool call or reply repeats,
   and when the session fails before any output the turn fails with the
-  gateway's error. Once the session answers, the daemon keeps the choice in
-  `claude-gateway-routes.json` under Quip's state, never in the settings
-  file, as labels only: one entry per endpoint key, credential source and
-  config dir label, with the host and dates. Later requests for that
-  configuration go through the session first for 24 hours, after which the
-  next request tries the gateway again and a new refusal renews the entry.
-  The chat shows "Claude gateway <host> refuses Quip's direct requests;
-  using the claude CLI session instead." once, with the session's own
-  notices, and the chat's status names the transport kind
-  `gateway_refused`. A 503 from an endpoint that has served Quip is an
-  outage and fails as before, and so does one with `retry-after`. Another
-  endpoint, credential source or config dir does not use the entry; a
-  `/login` Recheck or a signed-out login drops it. `quip provider list`
-  and `show claude` name a standing entry, `quip doctor` and `quip
-  provider doctor` print it as a `providers.claude.route` line, and `quip
-  provider check claude` prints that line, resets the entry for the
-  configuration it checked, and forgets that the endpoint served Quip, so
-  the next request tries the gateway directly again. When the fallback
-  could not serve a custom endpoint, the check says why in a
-  `providers.claude.route` note. `transport = "direct"` or
-  `[providers.claude.session] enabled = "off"` leaves the fallback out.
+  gateway's error. The session gets the request the gateway was sent, with
+  the tools the chat's saved selection leaves, so a chat saved with
+  `--no-tools` lists no tools to Claude Code either. Once the session
+  answers, the daemon keeps the choice in `claude-gateway-routes.json`
+  under Quip's state, never in the settings file, as labels only: one
+  entry per endpoint key, credential source and config dir label, with the
+  host and dates. Later requests for that configuration go through the
+  session first for 24 hours, after which the next request tries the
+  gateway again and a new refusal renews the entry. The chat shows "Claude
+  gateway <host> refuses Quip's direct requests; using the claude CLI
+  session instead." once, with the session's own notices, and the chat's
+  status names the transport kind `gateway_refused`. A 503 from an
+  endpoint that has served Quip is an outage and fails as before, and so
+  does one with `retry-after`. Another endpoint, credential source or
+  config dir does not use the entry; a `/login` Recheck or a signed-out
+  login drops it. `quip provider list` and `show claude` name a standing
+  entry, `quip doctor` and `quip provider doctor` print it as a
+  `providers.claude.route` line, and `quip provider check claude` prints
+  that line, resets the entry for the configuration it checked, and
+  forgets that the endpoint served Quip, so the next request tries the
+  gateway directly again. When the fallback could not serve a custom
+  endpoint, the check says why in a `providers.claude.route` note.
+  `transport = "direct"` or `[providers.claude.session] enabled = "off"`
+  leaves the fallback out.
 - **Credential commands.** `apiKeyHelper` from the managed or user settings
   (managed wins) fills each header slot that `ANTHROPIC_AUTH_TOKEN` and
   `ANTHROPIC_API_KEY` leave empty, as Claude Code does. With both slots
