@@ -11,7 +11,7 @@ use std::{
     collections::BTreeSet,
     io,
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{ffi::OsStrExt, process::CommandExt, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -715,35 +715,14 @@ impl Running {
         if cleanup_failed && !self.process.reaped {
             let _ = self.process.child.kill();
         }
-        let drain_deadline = Instant::now() + DRAIN_TIMEOUT;
-        let mut stdout_chunk = [0_u8; 8192];
-        let mut stderr_chunk = [0_u8; 8192];
-        // Pipes that stay open past the drain deadline mean a process outside
-        // the stopped group may still hold them.
-        let mut drained = true;
-        while self.stdout_open || self.stderr_open {
-            tokio::select! {
-                _ = sleep_until(drain_deadline) => { drained = false; break; }
-                read = drain_one(Some(&mut self.stdout), &mut stdout_chunk), if self.stdout_open => {
-                    match read {
-                        Ok(0) => self.stdout_open = false,
-                        Ok(length) => {
-                            if self.capture.push(&stdout_chunk[..length]).is_err() { drained = false; break; }
-                        }
-                        Err(_) => { drained = false; self.stdout_open = false; }
-                    }
-                }
-                read = drain_one(self.stderr.as_mut(), &mut stderr_chunk), if self.stderr_open => {
-                    match read {
-                        Ok(0) => self.stderr_open = false,
-                        Ok(length) => {
-                            if self.capture.push(&stderr_chunk[..length]).is_err() { drained = false; break; }
-                        }
-                        Err(_) => { drained = false; self.stderr_open = false; }
-                    }
-                }
-            }
-        }
+        let stderr_open = self.stderr_open;
+        let drained = drain_pipes(
+            self.stdout_open.then_some(&mut self.stdout),
+            self.stderr.as_mut().filter(|_| stderr_open),
+            &mut self.capture,
+            Instant::now() + DRAIN_TIMEOUT,
+        )
+        .await;
         let status = self
             .process
             .reap()
@@ -1128,6 +1107,88 @@ async fn drain_one(
     }
 }
 
+/// Read what the pipes of a stopped command still hold into `capture`,
+/// until each ends; `None` is a pipe that already has. True when both
+/// ended. A pipe still open at `deadline` means that a process outside the
+/// stopped group may hold it.
+///
+/// Once the group is stopped, the end of a pipe that only the group held
+/// is already there to read, however late this task runs. On a busy
+/// machine it can run after the deadline, when the deadline and a read
+/// that would end the pipe are ready together, so the deadline does not
+/// decide alone: the pipes are swept once more without waiting, and only
+/// one that is still open then counts as held.
+async fn drain_pipes(
+    mut stdout: Option<&mut ChildStdout>,
+    mut stderr: Option<&mut ChildStderr>,
+    capture: &mut OutputCapture,
+    deadline: Instant,
+) -> bool {
+    let mut stdout_chunk = [0_u8; 8192];
+    let mut stderr_chunk = [0_u8; 8192];
+    let mut drained = true;
+    while stdout.is_some() || stderr.is_some() {
+        tokio::select! {
+            _ = sleep_until(deadline) => {
+                drained &= stdout.is_none_or(|pipe| sweep(pipe.as_fd(), capture))
+                    && stderr.is_none_or(|pipe| sweep(pipe.as_fd(), capture));
+                break;
+            }
+            read = drain_one(stdout.as_deref_mut(), &mut stdout_chunk), if stdout.is_some() => {
+                match read {
+                    Ok(0) => stdout = None,
+                    Ok(length) => {
+                        if capture.push(&stdout_chunk[..length]).is_err() { drained = false; break; }
+                    }
+                    Err(_) => { drained = false; stdout = None; }
+                }
+            }
+            read = drain_one(stderr.as_deref_mut(), &mut stderr_chunk), if stderr.is_some() => {
+                match read {
+                    Ok(0) => stderr = None,
+                    Ok(length) => {
+                        if capture.push(&stderr_chunk[..length]).is_err() { drained = false; break; }
+                    }
+                    Err(_) => { drained = false; stderr = None; }
+                }
+            }
+        }
+    }
+    drained
+}
+
+/// The most one sweep reads from a pipe. Once every writer has closed it, a
+/// pipe holds at most its buffer, 1 MiB at the most that Linux lets an
+/// unprivileged process give one, so a pipe that gives more is still being
+/// written.
+const SWEEP_LIMIT: usize = 2 << 20;
+
+/// Read what the pipe at `fd` holds now into `capture`, without waiting.
+/// True when it reached its end, so no process holds it open any longer.
+fn sweep(fd: BorrowedFd<'_>, capture: &mut OutputCapture) -> bool {
+    // A blocking read would wait for whatever process still holds the pipe.
+    if rustix::io::ioctl_fionbio(fd, true).is_err() {
+        return false;
+    }
+    let mut chunk = [0_u8; 8192];
+    let mut swept = 0;
+    while swept <= SWEEP_LIMIT {
+        match rustix::io::read(fd, &mut chunk) {
+            Ok(0) => return true,
+            Ok(length) => {
+                swept += length;
+                if capture.push(&chunk[..length]).is_err() {
+                    return false;
+                }
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            // Nothing to read now: a process still holds the pipe open.
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 fn timeout_duration(requested: Option<f64>, maximum: Duration) -> Result<Duration, ToolError> {
     match requested {
         None => Ok(maximum),
@@ -1486,5 +1547,129 @@ mod tests {
         assert_eq!(value.threads, 1);
         assert_eq!(value.start_ticks, 987654);
         assert!(super::parse_linux_stat(b"123 no command fields").is_err());
+    }
+
+    /// Output kept in memory; nothing is stored.
+    struct Unstored;
+
+    impl crate::ArtifactSink for Unstored {
+        fn is_ephemeral(&self) -> bool {
+            true
+        }
+        fn store(
+            &self,
+            _: &str,
+            _: &mut dyn std::io::Read,
+            _: u64,
+        ) -> Result<quip_types::BlobRef, crate::ToolError> {
+            unreachable!("the drain stores nothing")
+        }
+        fn open(
+            &self,
+            _: &quip_types::BlobRef,
+        ) -> Result<Box<dyn std::io::Read + Send>, crate::ToolError> {
+            unreachable!("the drain stores nothing")
+        }
+    }
+
+    impl crate::ProcessObserver for Unstored {
+        fn spawned(&self, _: quip_types::ProcessIdentity) -> crate::ObserverFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn capture() -> super::OutputCapture {
+        let context = crate::ToolContext {
+            cwd: "/".into(),
+            shell: "/bin/sh".into(),
+            exec_helper: "/nonexistent".into(),
+            environment: Vec::new(),
+            limits: crate::ToolLimits::default(),
+            artifacts: std::sync::Arc::new(Unstored),
+            process_observer: std::sync::Arc::new(Unstored),
+            jobs: None,
+        };
+        super::OutputCapture::new(&context, super::DisplayMode::Head).unwrap()
+    }
+
+    /// The read ends of a command's two pipes, as a call holds them, and
+    /// their write ends.
+    fn pipes() -> (
+        (super::ChildStdout, super::ChildStderr),
+        (std::io::PipeWriter, std::io::PipeWriter),
+    ) {
+        use std::os::fd::OwnedFd;
+        let (stdout, stdout_writer) = std::io::pipe().unwrap();
+        let (stderr, stderr_writer) = std::io::pipe().unwrap();
+        let stdout = std::process::ChildStdout::from(OwnedFd::from(stdout));
+        let stderr = std::process::ChildStderr::from(OwnedFd::from(stderr));
+        (
+            (
+                super::ChildStdout::from_std(stdout).unwrap(),
+                super::ChildStderr::from_std(stderr).unwrap(),
+            ),
+            (stdout_writer, stderr_writer),
+        )
+    }
+
+    /// How long a drain may take before a test calls it hung.
+    const HANG: std::time::Duration = std::time::Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn a_drain_that_runs_after_its_deadline_reads_the_pipes_that_ended() {
+        use std::io::Write;
+
+        let ((mut stdout, mut stderr), (mut stdout_writer, mut stderr_writer)) = pipes();
+        stdout_writer.write_all(&[b'o'; 8192]).unwrap();
+        stderr_writer.write_all(&[b'e'; 4096]).unwrap();
+        drop((stdout_writer, stderr_writer));
+        let mut capture = capture();
+        // The drain ran late: its deadline passed before it first polled
+        // the pipes, and the runtime has not yet seen that they ended.
+        let deadline = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
+        let drained = tokio::time::timeout(
+            HANG,
+            super::drain_pipes(Some(&mut stdout), Some(&mut stderr), &mut capture, deadline),
+        )
+        .await
+        .expect("the drain hung");
+        assert!(drained, "pipes that ended are drained");
+        assert_eq!(capture.captured_bytes(), 8192 + 4096);
+        let text = capture.tail(usize::MAX);
+        assert_eq!(text.bytes().filter(|&byte| byte == b'o').count(), 8192);
+        assert_eq!(text.bytes().filter(|&byte| byte == b'e').count(), 4096);
+    }
+
+    #[tokio::test]
+    async fn a_pipe_still_held_at_the_deadline_is_not_drained() {
+        use std::io::Write;
+
+        let ((mut stdout, mut stderr), (mut stdout_writer, stderr_writer)) = pipes();
+        stdout_writer.write_all(b"partial").unwrap();
+        // Processes outside the stopped group may still hold both pipes: one
+        // writes all the while, the other nothing.
+        let flooding = std::thread::spawn(
+            move || {
+                while stdout_writer.write_all(&[b'o'; 8192]).is_ok() {}
+            },
+        );
+        let mut capture = capture();
+        let drained = tokio::time::timeout(
+            HANG,
+            super::drain_pipes(
+                Some(&mut stdout),
+                Some(&mut stderr),
+                &mut capture,
+                tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("the drain hung");
+        assert!(!drained, "pipes still held are not drained");
+        assert!(capture.tail(usize::MAX).starts_with("partial"));
+        // Closing the read end ends the writer.
+        drop(stdout);
+        flooding.join().unwrap();
+        drop(stderr_writer);
     }
 }

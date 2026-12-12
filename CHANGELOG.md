@@ -818,6 +818,13 @@ journal format or the library APIs.
 - An `edit` with a long patch writes the patch's spill file through a buffer.
   A patch of a few thousand lines made tens of thousands of system calls, and
   on a busy machine the edit took several seconds.
+- On a busy machine, a `bash` call stopped at its timeout or output limit
+  could report `outcome_unknown: true` and advise reconciling its effects
+  although its process group had stopped and all its output had arrived.
+  Quip gives the stopped command's output pipes a quarter of a second to
+  end, and when it ran late it could stop waiting for pipes that had already
+  ended. It now reads them once more, without waiting, before deciding that
+  another process still holds them.
 
 ## [0.1.0] - 2026-12-10
 
