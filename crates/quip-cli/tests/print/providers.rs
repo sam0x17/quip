@@ -7,8 +7,8 @@ use super::*;
 use quip_runtime::{
     RuntimePaths,
     settings::{
-        ClaudeProviderSettings, ClaudeSessionEnabled, ClaudeSessionSettings, ProviderEnabled,
-        ProvidersSettings, Settings, SettingsStore,
+        ClaudeProviderSettings, ClaudeSessionEnabled, ClaudeSessionSettings, ExecutionSettings,
+        ExternalQwenSettings, ProviderEnabled, ProvidersSettings, Settings, SettingsStore,
     },
 };
 use serde_json::{Value, json};
@@ -1586,6 +1586,134 @@ fn model_flags_name_claude_models_by_id_label_and_alias_with_unknown_model_error
     assert_eq!(
         diagnostics(&["--provider", "claude", "--model", "opus"]),
         "Error: No models available. Run quip setup to configure a model.\n"
+    );
+}
+
+/// Saves an OpenAI-compatible endpoint serving `ids` as the local models,
+/// keeping the saved `[providers]`.
+fn local_models(fixture: &Providers, ids: &[&str]) {
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let snapshot = store.load().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+            model: ids[0].into(),
+            additional_models: ids[1..].iter().map(|id| (*id).to_owned()).collect(),
+            context_tokens: 200_000,
+            output_tokens: 32_768,
+            ..ExternalQwenSettings::default()
+        }),
+        ..snapshot.settings
+    };
+    store.update(&snapshot.stamp, settings).unwrap();
+}
+
+/// `--list-models` and `--model` see the local rows a chat here lists (EP
+/// §6.1): a `claude/` id is hidden while another local model stays, kept
+/// when every local id is reserved, and a kept local id hides the Claude
+/// row with that id. The doctor names a local model only while it is
+/// hidden.
+#[test]
+fn model_flags_keep_a_reserved_local_id_when_every_local_id_is_reserved() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let env = [("ANTHROPIC_BASE_URL", base.as_str())];
+    let rows = |args: &[&str]| -> Vec<(String, String)> {
+        let output = fixture.run(args, &env);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_no_secret(&output);
+        stdout(&output)
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let mut cells = line.split_whitespace();
+                (
+                    cells.next().unwrap().to_owned(),
+                    cells.next().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let diagnostics = |model: &str| {
+        let output = fixture.run(
+            &["--list-models", "nothing-matches", "--model", model],
+            &env,
+        );
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let row = |provider: &str, model: &str| (provider.to_owned(), model.to_owned());
+    let not_found = |model: &str| {
+        format!("Error: Model \"{model}\" not found. Use --list-models to see available models.\n")
+    };
+    // The doctor's reserved-id notices.
+    let hidden = || -> Vec<String> {
+        fake.push(Scripted::json(200, json!({ "data": [] })));
+        let output = fixture.run(&["doctor", "--json"], &env);
+        assert_no_secret(&output);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        value["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|check| check["name"] == "providers.claude.ids")
+            .map(|check| check["detail"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // The only local model has a reserved id: it stays, beside Claude's rows.
+    local_models(&fixture, &["claude/local"]);
+    let listed = rows(&["--list-models"]);
+    assert!(
+        listed.contains(&row("OpenAI-compatible", "claude/local")),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&row("Claude", "claude-opus-5-5")),
+        "{listed:?}"
+    );
+    assert_eq!(diagnostics("claude/local"), "");
+    assert_eq!(diagnostics("claude/claude-opus-5-5"), "");
+    assert_eq!(hidden(), Vec::<String>::new());
+
+    // A local id that Claude also lists: one row, the local one.
+    local_models(&fixture, &["claude/claude-opus-5-5"]);
+    let listed = rows(&["--list-models"]);
+    assert!(
+        listed.contains(&row("OpenAI-compatible", "claude/claude-opus-5-5")),
+        "{listed:?}"
+    );
+    assert!(
+        !listed.contains(&row("Claude", "claude-opus-5-5")),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&row("Claude", "claude-sonnet-5-5")),
+        "{listed:?}"
+    );
+    assert_eq!(diagnostics("claude/claude-opus-5-5"), "");
+
+    // Another local model stays, so the reserved id is hidden.
+    local_models(&fixture, &["qwen", "claude/local"]);
+    let listed = rows(&["--list-models"]);
+    assert!(
+        listed.contains(&row("OpenAI-compatible", "qwen")),
+        "{listed:?}"
+    );
+    assert!(
+        !listed.iter().any(|(_, model)| model == "claude/local"),
+        "{listed:?}"
+    );
+    assert_eq!(diagnostics("claude/local"), not_found("claude/local"));
+    assert_eq!(
+        hidden(),
+        [
+            "The local model claude/local is hidden while Claude models are enabled: claude/ ids \
+          are reserved for them."
+        ]
     );
 }
 

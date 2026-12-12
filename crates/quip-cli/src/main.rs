@@ -1345,12 +1345,8 @@ async fn prepare_chat_setup(
         // A new chat here resolves Claude and Codex with this environment,
         // so the flags see the rows it will list (EP §6.1).
         let claude = provider_cli::flags_claude(paths);
-        let models = provider_cli::with_claude(catalog.models, claude.as_ref());
         let codex = provider_cli::flags_codex(paths);
-        let catalog = ChatModelCatalog {
-            models: provider_cli::with_codex(models, codex.as_ref()),
-            default_model: catalog.default_model,
-        };
+        let catalog = provider_cli::with_providers(catalog, claude.as_ref(), codex.as_ref());
         let setup = ChatSetup {
             models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
             ..setup.clone()

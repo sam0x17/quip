@@ -33,6 +33,7 @@ pub(crate) mod gateway;
 pub(crate) mod notices;
 pub(crate) mod profile;
 pub(crate) mod report;
+pub(crate) mod rows;
 
 use super::*;
 use crate::ephemeral::EphemeralChat;

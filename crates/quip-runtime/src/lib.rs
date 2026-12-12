@@ -81,6 +81,7 @@ pub mod providers {
         claude_gateway_lines, claude_gateway_route, date_of,
     };
     pub use crate::execution::external::report::*;
+    pub use crate::execution::external::rows::*;
     pub use quip_external_config::claude::transport::{
         LoginKind as ClaudeLoginKind, SessionEnabled as ClaudeSessionEnabled, SessionHint,
         SessionPlan, SessionProfile, SettingSources, TransportChoice as ClaudeTransportChoice,

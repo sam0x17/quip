@@ -5732,7 +5732,8 @@ left (`providers.codex.release`).
   when Claude Code disagrees. They are notices unless `enabled = "on"`; with
   Claude off the doctor prints one notice that it is disabled in settings.
   A local model whose id starts with `claude/` gets a `providers.claude.ids`
-  notice, since an enabled Claude hides it.
+  notice when an enabled Claude hides it, which it does unless every local
+  model has a reserved id.
 - `show codex` names the Codex version, the status and reason, `CODEX_HOME`,
   the profile, the provider and the key that chose it, the base URL and its
   source, the credential ("Bearer token  (experimental_bearer_token of
@@ -5759,7 +5760,7 @@ left (`providers.codex.release`).
   the exit; with both off it exits 3.
 - The doctor shows `.login` only when it narrows the reason or fails, and a
   local model whose id starts with `codex/` gets a `providers.codex.ids`
-  notice while Codex is enabled.
+  notice when an enabled Codex hides it. Both notices follow Codex's lines.
 
 The model flags and `--list-models` include Claude when it is enabled.
 `--model` takes `claude/claude-opus-5-5`, the label `claude-opus-5-5` alone,
@@ -5768,7 +5769,10 @@ or `Claude/claude-opus-5-5`, and Claude Code's aliases resolve after
 An unknown id prints the error any unknown model gets. With Codex enabled,
 `--model` also takes `codex/gpt-5.5` or the slug `gpt-5.5`. The rows come from
 the same in-process resolution, which reads Claude Code's and Codex's files,
-credentials included, into memory only and sends nothing.
+credentials included, into memory only and sends nothing. The flags see the
+local rows a chat lists: while a provider is enabled, a local id under its
+prefix is hidden unless every local id is reserved, and a local id that a
+provider also lists stays local, as one row.
 
 In print mode a turn that an unusable provider blocks exits 3 with
 `quip: provider unavailable (claude.no_usable_credential): <guidance>` on

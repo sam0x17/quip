@@ -1,6 +1,7 @@
 use super::external::{
     CLAUDE_PREFIX, ChatEnvironment, ClaudeModel, ClaudeResolution, ExternalProviders,
     codex::{CODEX_PREFIX, CodexModel, CodexResolution},
+    rows::{EnabledProviders, with_provider_rows},
 };
 use super::*;
 use crate::capacity::{CapacityTarget, host::HostFacts};
@@ -969,43 +970,30 @@ impl ChatInference {
             || self.models.clone(),
             |routes| routes.capacity().models.clone(),
         );
-        let reserved = |model: &&ChatModel| {
-            claude_enabled && model.id.starts_with(CLAUDE_PREFIX)
-                || codex_enabled && model.id.starts_with(CODEX_PREFIX)
+        // A reserved prefix never hides every local model, and a kept local
+        // row hides a provider row with its id; the CLI's model flags apply
+        // the same rules (`rows`).
+        let enabled = EnabledProviders {
+            claude: claude_enabled,
+            codex: codex_enabled,
         };
-        // A reserved prefix never hides every local model: the chat's
-        // default must stay a local one.
-        let hide = !local_models.iter().all(|model| reserved(&model));
-        let mut models: Vec<ChatModel> = local_models
-            .iter()
-            .filter(|model| !(hide && reserved(model)))
+        let kept: Vec<ChatModel> = enabled
+            .listed_local(&local_models)
             .map(|model| ChatModel {
                 context: model.context.clone().or_else(|| local.clone()),
                 ..model.clone()
             })
             .collect();
-        let local: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
-        // A kept local row hides a provider row with its id: one id, one
-        // route, and that is the local one.
-        let external = |row: &ChatModel| !local.contains(&row.id);
-        if let Some(claude) = &claude {
-            models.extend(
-                claude
-                    .models()
-                    .iter()
-                    .map(|model| model.row.clone())
-                    .filter(external),
-            );
-        }
-        if let Some(codex) = &codex {
-            models.extend(
-                codex
-                    .models()
-                    .iter()
-                    .map(|model| model.row.clone())
-                    .filter(external),
-            );
-        }
+        let local: Vec<String> = kept.iter().map(|model| model.id.clone()).collect();
+        let claude_rows = claude.as_deref().map_or(&[][..], ClaudeResolution::models);
+        let codex_rows = codex.as_deref().map_or(&[][..], CodexResolution::models);
+        let models = with_provider_rows(
+            kept,
+            claude_rows
+                .iter()
+                .map(|model| model.row.clone())
+                .chain(codex_rows.iter().map(|model| model.row.clone())),
+        );
         ChatView {
             models,
             local,

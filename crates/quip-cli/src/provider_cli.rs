@@ -15,15 +15,16 @@ use quip_runtime::{
     chat_setup::ModelRequest,
     providers::{
         CLAUDE_SESSION_STATE_DIR, ClaudeReport, ClaudeSessionEnabled, ClaudeTransportChoice,
-        ClaudeVerdict, CodexReport, CodexVerdict, EnvView, ProcessSpawner, SessionHint, Spawner,
-        claude_gateway_lines, claude_gateway_route, claude_session_lines, codex_credential,
-        credential_label, date_of, session_profile, wire_label,
+        ClaudeVerdict, CodexReport, CodexVerdict, EnabledProviders, EnvView, ProcessSpawner,
+        SessionHint, Spawner, claude_gateway_lines, claude_gateway_route, claude_session_lines,
+        codex_credential, credential_label, date_of, session_profile, wire_label,
+        with_provider_rows,
     },
     settings::{ProviderEnabled, ProvidersSettings, SettingsError, SettingsStore},
 };
 use quip_types::{
-    ChatModel, ClientAction, CredentialSlot, ErrorCode, ExternalProviderId, ProviderState,
-    ProviderStatus, ServerResult, SessionId, ThinkingLevel,
+    ChatModel, ChatModelCatalog, ClientAction, CredentialSlot, ErrorCode, ExternalProviderId,
+    ProviderState, ProviderStatus, ServerResult, SessionId, ThinkingLevel,
 };
 use serde_json::{Value, json};
 use std::{
@@ -40,8 +41,6 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// The reserved id prefix of Claude models.
 const CLAUDE_PREFIX: &str = "claude/";
-/// The reserved id prefix of Codex models.
-const CODEX_PREFIX: &str = "codex/";
 
 #[derive(Subcommand)]
 pub enum ProviderAction {
@@ -361,18 +360,6 @@ pub fn flags_claude(paths: &RuntimePaths) -> Option<ClaudeReport> {
     resolve(&settings, None).ok()
 }
 
-/// `models` with the Claude rows a chat started here lists. While Claude is
-/// enabled, local ids under the reserved `claude/` prefix are hidden, as the
-/// daemon hides them in a chat (EP §6.1).
-pub fn with_claude(mut models: Vec<ChatModel>, claude: Option<&ClaudeReport>) -> Vec<ChatModel> {
-    let Some(claude) = claude.filter(|claude| claude.state() != ProviderState::Disabled) else {
-        return models;
-    };
-    models.retain(|model| !model.id.starts_with(CLAUDE_PREFIX));
-    models.extend(claude.listed_rows());
-    models
-}
-
 /// Codex as the model flags and `--list-models` see it: what a chat started
 /// here would list. `None` when Codex is off or the settings can't be read.
 pub fn flags_codex(paths: &RuntimePaths) -> Option<CodexReport> {
@@ -383,16 +370,41 @@ pub fn flags_codex(paths: &RuntimePaths) -> Option<CodexReport> {
     resolve_codex(&settings, None, &ProcessSpawner::new(std::env::temp_dir())).ok()
 }
 
-/// `models` with the Codex rows a chat started here lists. While Codex is
-/// enabled, local ids under the reserved `codex/` prefix are hidden (EP
-/// §6.1).
-pub fn with_codex(mut models: Vec<ChatModel>, codex: Option<&CodexReport>) -> Vec<ChatModel> {
-    let Some(codex) = codex.filter(|codex| codex.state() != ProviderState::Disabled) else {
-        return models;
+/// The daemon's local `catalog` with the Claude and Codex rows a chat
+/// started here lists, under the rules a chat's own list follows (EP §6.1):
+/// while a provider is enabled, local ids under its prefix are hidden
+/// unless every local id is reserved, and a kept local id hides a provider
+/// row with the same id. The default model stays the daemon's when it is
+/// still listed, and is otherwise the first local row kept, which is the
+/// model a chat without a saved choice gets.
+pub fn with_providers(
+    catalog: ChatModelCatalog,
+    claude: Option<&ClaudeReport>,
+    codex: Option<&CodexReport>,
+) -> ChatModelCatalog {
+    let claude = claude.filter(|claude| claude.state() != ProviderState::Disabled);
+    let codex = codex.filter(|codex| codex.state() != ProviderState::Disabled);
+    let enabled = EnabledProviders {
+        claude: claude.is_some(),
+        codex: codex.is_some(),
     };
-    models.retain(|model| !model.id.starts_with(CODEX_PREFIX));
-    models.extend(codex.listed_rows());
-    models
+    let local: Vec<ChatModel> = enabled.listed_local(&catalog.models).cloned().collect();
+    let default_model = catalog.default_model.and_then(|default| {
+        if local.iter().any(|model| model.id == default) {
+            Some(default)
+        } else {
+            local.first().map(|model| model.id.clone())
+        }
+    });
+    let rows = claude
+        .map(ClaudeReport::listed_rows)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(codex.map(CodexReport::listed_rows).unwrap_or_default());
+    ChatModelCatalog {
+        models: with_provider_rows(local, rows),
+        default_model,
+    }
 }
 
 /// `--provider claude --model opus` and `--model claude/opus` name the model
@@ -1513,6 +1525,76 @@ mod tests {
             ["d", "e"].map(String::from),
         ];
         assert_eq!(table(&rows), "a\\u{1b}b  c\nd         e\n");
+    }
+
+    /// The flags' catalog follows a chat's list: a `claude/` prefix hides
+    /// local rows only while another local row stays, a kept local id hides
+    /// the Claude row with that id, and the default moves to the first
+    /// local row kept when the daemon's default is hidden.
+    #[test]
+    fn the_flags_catalog_keeps_the_local_rows_a_chat_keeps() {
+        let home = tempfile::tempdir().unwrap();
+        let env = EnvView::from_vars([
+            ("HOME", home.path().to_str().unwrap()),
+            ("PATH", "/nonexistent"),
+            ("ANTHROPIC_API_KEY", "quip-sentinel-flags-key-0001"),
+        ]);
+        let claude = ClaudeReport::resolve(
+            env,
+            home.path(),
+            &ProvidersSettings::default(),
+            &ProcessSpawner::new(std::env::temp_dir()),
+        );
+        assert_eq!(claude.state(), ProviderState::Ready);
+        let claude_rows: Vec<String> = claude.listed_rows().into_iter().map(|row| row.id).collect();
+        assert!(!claude_rows.is_empty());
+        let local = |ids: &[&str]| ChatModelCatalog {
+            models: ids
+                .iter()
+                .map(|id| ChatModel {
+                    id: (*id).into(),
+                    provider: "oMLX".into(),
+                    ..ChatModel::default()
+                })
+                .collect(),
+            default_model: ids.first().map(|id| (*id).to_owned()),
+        };
+        let ids = |catalog: &ChatModelCatalog| -> Vec<(String, String)> {
+            catalog
+                .models
+                .iter()
+                .map(|model| (model.provider.clone(), model.id.clone()))
+                .collect()
+        };
+
+        let mixed = with_providers(local(&["claude/local", "qwen"]), Some(&claude), None);
+        assert_eq!(mixed.default_model.as_deref(), Some("qwen"));
+        assert_eq!(mixed.models[0].id, "qwen");
+        assert_eq!(mixed.models.len(), 1 + claude_rows.len());
+        assert!(!mixed.models.iter().any(|model| model.id == "claude/local"));
+
+        let reserved = with_providers(local(&["claude/local"]), Some(&claude), None);
+        assert_eq!(reserved.default_model.as_deref(), Some("claude/local"));
+        assert_eq!(reserved.models[0].id, "claude/local");
+        assert_eq!(reserved.models.len(), 1 + claude_rows.len());
+
+        let colliding = with_providers(local(&[&claude_rows[0]]), Some(&claude), None);
+        let listed = ids(&colliding);
+        assert_eq!(listed[0], ("oMLX".to_owned(), claude_rows[0].clone()));
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|(_, id)| *id == claude_rows[0])
+                .count(),
+            1,
+            "{listed:?}"
+        );
+        assert_eq!(listed.len(), claude_rows.len());
+
+        // Without an enabled provider the catalog is the daemon's.
+        let none = with_providers(local(&["claude/local", "qwen"]), None, None);
+        assert_eq!(ids(&none), ids(&local(&["claude/local", "qwen"])));
+        assert_eq!(none.default_model.as_deref(), Some("claude/local"));
     }
 
     #[test]

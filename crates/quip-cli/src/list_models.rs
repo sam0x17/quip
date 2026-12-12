@@ -44,12 +44,15 @@ pub async fn run(paths: &RuntimePaths, setup: &ChatSetup, search: Option<&str>, 
     // Claude's and Codex's rows are what a chat started here would list
     // (EP §6.1).
     let claude = provider_cli::flags_claude(paths);
-    let models = provider_cli::with_claude(models, claude.as_ref());
     let codex = provider_cli::flags_codex(paths);
-    let catalog = ChatModelCatalog {
-        models: provider_cli::with_codex(models, codex.as_ref()),
-        default_model: None,
-    };
+    let catalog = provider_cli::with_providers(
+        ChatModelCatalog {
+            models,
+            default_model: None,
+        },
+        claude.as_ref(),
+        codex.as_ref(),
+    );
     let setup = ChatSetup {
         models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
         ..setup.clone()
