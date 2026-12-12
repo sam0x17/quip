@@ -145,7 +145,7 @@ async fn a_long_custom_prompt_is_stored_once_as_a_blob_and_sent_whole() {
     let server = FakeServer::start(vec![answer("Ready."), answer("Still ready.")]).await;
     let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
     let prompt = long_prompt();
-    fixture.executor.custom_system_prompt = prompt.clone();
+    fixture.executor.custom_system_prompt = prompt.as_str().into();
     assert!(backups(&fixture).is_empty());
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
 
@@ -247,7 +247,7 @@ async fn an_exported_chat_with_a_long_prompt_imports_and_takes_the_local_prompt(
     let server = FakeServer::start(vec![answer("Ready."), answer("Imported and ready.")]).await;
     let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
     let exported_prompt = long_prompt();
-    fixture.executor.custom_system_prompt = exported_prompt.clone();
+    fixture.executor.custom_system_prompt = exported_prompt.as_str().into();
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
 
     let blobs = fixture.executor.blobs.clone();
@@ -285,7 +285,7 @@ async fn an_exported_chat_with_a_long_prompt_imports_and_takes_the_local_prompt(
     // Each import replaces the system records, so the imported chat holds
     // no prompt until its first turn applies this daemon's.
     let local_prompt = long_prompt().replace("green", "clean");
-    fixture.executor.custom_system_prompt = local_prompt.clone();
+    fixture.executor.custom_system_prompt = local_prompt.as_str().into();
     {
         let mut store = fixture.journal.store.lock().unwrap();
         let branch = store.get_branch(imported.active_branch).unwrap();
@@ -334,7 +334,7 @@ async fn a_lost_prompt_blob_is_written_again_by_a_run_with_the_same_prompt() {
     .await;
     let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
     let prompt = long_prompt();
-    fixture.executor.custom_system_prompt = prompt.clone();
+    fixture.executor.custom_system_prompt = prompt.as_str().into();
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
     let blob = custom_sections(&fixture.history())[0]
         .and_then(SectionText::blob)
@@ -377,7 +377,7 @@ async fn a_corrupt_prompt_blob_blocks_each_chat_that_sends_it_until_it_is_remove
     .await;
     let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
     let prompt = long_prompt();
-    fixture.executor.custom_system_prompt = prompt.clone();
+    fixture.executor.custom_system_prompt = prompt.as_str().into();
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
     let sha256 = custom_sections(&fixture.history())[0]
         .and_then(SectionText::blob)
@@ -425,7 +425,7 @@ async fn a_corrupt_prompt_blob_blocks_each_chat_that_sends_it_until_it_is_remove
 async fn a_restored_prompt_blob_that_is_not_private_blocks_with_the_reason() {
     let server = FakeServer::start(vec![answer("Ready."), answer("Ready again.")]).await;
     let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
-    fixture.executor.custom_system_prompt = long_prompt();
+    fixture.executor.custom_system_prompt = long_prompt().into();
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
     let sha256 = custom_sections(&fixture.history())[0]
         .and_then(SectionText::blob)
@@ -460,7 +460,7 @@ async fn a_long_prompt_goes_to_the_blob_store_the_run_is_given() {
     let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, false);
     let blobs = Arc::new(BlobStore::in_memory());
     fixture.executor.blobs = blobs.clone();
-    fixture.executor.custom_system_prompt = long_prompt();
+    fixture.executor.custom_system_prompt = long_prompt().into();
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
     let history = fixture.history();
     let blob = custom_sections(&history)[0]

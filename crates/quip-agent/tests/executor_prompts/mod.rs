@@ -346,7 +346,7 @@ async fn a_system_prompt_beyond_the_record_limit_blocks_before_any_request() {
     // Control characters grow sixfold as JSON, past half a journal record.
     let escaped = "\u{1}".repeat(48 * 1024);
     fixture.executor.system_override = Some(escaped.clone());
-    fixture.executor.custom_system_prompt = escaped;
+    fixture.executor.custom_system_prompt = escaped.into();
     let before = fixture.history();
     let TurnOutcome::Blocked { reason } = execute(&fixture).await else {
         panic!("an oversized system prompt must block the turn");

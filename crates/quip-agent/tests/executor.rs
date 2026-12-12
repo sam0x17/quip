@@ -618,7 +618,7 @@ impl Fixture {
             policy: CompactionPolicy::mac_qwen(),
             request_options: RequestOptions::default(),
             base_system_prompt: "Use the supplied tools to complete the request.".into(),
-            custom_system_prompt: String::new(),
+            custom_system_prompt: Default::default(),
             system_override: None,
             delegated: false,
             project_instructions: Default::default(),
@@ -2162,7 +2162,7 @@ async fn the_route_estimator_decides_when_a_chat_compacts() {
 async fn blocked_by_ceiling(rules: usize, ceiling: u64, limit: Option<u64>) -> String {
     let server = FakeServer::start(Vec::new()).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(rules);
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(rules).into();
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(ceiling),
@@ -2286,7 +2286,7 @@ async fn an_external_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger
     let mut fixture = Fixture::new(server.endpoint.clone());
     // About 18K estimated tokens of instructions: more than the 16,384 a
     // 49,384-token Claude ceiling leaves below its trigger.
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_900);
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_900).into();
     let claude = |window| {
         CompactionPolicy::for_external(window, 32_768, window - 33_000, ContextOverrides::default())
             .unwrap()

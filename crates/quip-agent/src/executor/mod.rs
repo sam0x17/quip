@@ -78,6 +78,7 @@ use quip_tools::{
 use quip_types::*;
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     pin::Pin,
@@ -334,7 +335,8 @@ pub struct Executor {
     pub base_system_prompt: String,
     /// Reconciled as a named section at the start of each accepted execution.
     /// An empty value removes the prior section without changing the base text.
-    pub custom_system_prompt: String,
+    /// Shared, so that a run starting with a long prompt does not copy it.
+    pub custom_system_prompt: Arc<str>,
     /// The user's global `SYSTEM.md`, which replaces the chat's base text
     /// through the [`SYSTEM_OVERRIDE_SECTION`] section. Reconciled with the
     /// custom prompt; `None` removes the section and restores the base text.
@@ -1841,19 +1843,22 @@ impl Executor {
         security: &SecurityPreferences,
     ) {
         let instructions = self.project_instructions.form(security.marks());
-        let desired = [self.custom_system_prompt.as_str(), instructions]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let desired = (!desired.is_empty()).then_some(desired);
+        // A prompt without instructions after it is compared where it is,
+        // so an unchanged long prompt is not copied at each execution.
+        let desired: Option<Cow<'_, str>> = match (&*self.custom_system_prompt, instructions) {
+            ("", "") => None,
+            (prompt, "") => Some(prompt.into()),
+            ("", instructions) => Some(instructions.into()),
+            (prompt, instructions) => Some(format!("{prompt}\n\n{instructions}").into()),
+        };
         if !projection
             .system
             .section_matches(CUSTOM_PROMPT_SECTION, desired.as_deref())
         {
-            patch
-                .sections
-                .push((CUSTOM_PROMPT_SECTION.into(), desired.map(SectionText::from)));
+            patch.sections.push((
+                CUSTOM_PROMPT_SECTION.into(),
+                desired.map(|text| SectionText::from(text.into_owned())),
+            ));
         }
     }
 }

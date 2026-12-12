@@ -153,7 +153,7 @@ async fn an_import_is_fitted_to_the_saved_custom_prompt() {
         4096,
     )
     .unwrap();
-    config.custom_system_prompt = large.clone();
+    config.custom_system_prompt = large.as_str().into();
     let (daemon, mut client) = fixture
         .start_options(ServeOptions {
             execution: Some(config),

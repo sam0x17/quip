@@ -375,7 +375,7 @@ struct NextTurnContext {
     policy: CompactionPolicy,
     base_system_prompt: String,
     /// The prompt the daemon started with, used without saved settings.
-    custom_system_prompt: String,
+    custom_system_prompt: Arc<str>,
     /// The levels the daemon started with, used without saved settings.
     thinking: ThinkingPreferences,
     /// Whether the daemon started blocking images, used without saved
@@ -416,13 +416,13 @@ impl NextTurnContext {
         let (policy, custom, thinking, block_images) = match &hot {
             Some(hot) => (
                 policy.with_overrides(hot.context.into()),
-                hot.custom_system_prompt.as_str(),
+                &*hot.custom_system_prompt,
                 &hot.thinking,
                 hot.images.block_images,
             ),
             None => (
                 policy,
-                self.custom_system_prompt.as_str(),
+                &*self.custom_system_prompt,
                 &self.thinking,
                 self.block_images,
             ),

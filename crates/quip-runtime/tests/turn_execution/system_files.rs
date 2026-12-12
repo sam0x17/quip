@@ -364,7 +364,7 @@ async fn a_temporary_chat_keeps_a_long_custom_prompt_off_the_disk() {
     let long = "Keep each rule short and exact.\n".repeat(3_000);
     assert!(long.len() > MAX_INLINE_SECTION_BYTES);
     config.base_system_prompt = "product-policy".into();
-    config.custom_system_prompt = long.clone();
+    config.custom_system_prompt = long.as_str().into();
     config.skill_settings.enabled = false;
     config.max_active_runs = 1;
     let (daemon, mut client) = f.start_config(Some(config)).await;

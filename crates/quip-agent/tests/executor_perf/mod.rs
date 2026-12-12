@@ -307,7 +307,7 @@ async fn recorded_spans() {
         .unwrap();
     let mut fixture = Fixture::new(endpoint);
     fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 1_024).unwrap();
-    fixture.executor.custom_system_prompt = "Keep this project rule in mind. ".repeat(3_000);
+    fixture.executor.custom_system_prompt = "Keep this project rule in mind. ".repeat(3_000).into();
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
     assert_eq!(server.finish().await.len(), 3);
     let spans = sink.take();

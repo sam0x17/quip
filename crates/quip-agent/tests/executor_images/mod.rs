@@ -756,7 +756,7 @@ async fn repeated_image_turns_on_a_32k_context_keep_every_newest_image() {
         // tokens. Grow them to about 10,000, near the 11,000 a daemon's full
         // tool set with the browser is estimated at, so four screenshots no
         // longer fit the default summary budget's leftover.
-        fixture.executor.custom_system_prompt = "Keep answers short. ".repeat(1_075);
+        fixture.executor.custom_system_prompt = "Keep answers short. ".repeat(1_075).into();
         for turn in 0..TURNS {
             let attachments = (0..per_turn)
                 .map(|index| {

@@ -1326,7 +1326,7 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     assert_eq!(execution.max_active_runs, 7);
     assert!(!execution.policy.replay_thinking);
     assert!(!execution.request_options.replay_thinking);
-    assert_eq!(execution.custom_system_prompt, settings.system_prompt);
+    assert_eq!(*execution.custom_system_prompt, *settings.system_prompt);
     assert!(
         !execution
             .base_system_prompt
@@ -1432,7 +1432,7 @@ fn a_private_credential_file_builds_execution_without_serializing_its_secret() {
             .execution_config(std::env::current_exe().unwrap(), mode)
             .unwrap()
             .unwrap();
-        assert_eq!(execution.custom_system_prompt, settings.system_prompt);
+        assert_eq!(*execution.custom_system_prompt, *settings.system_prompt);
     }
     assert!(!settings.to_toml().unwrap().contains(secret));
     assert!(!format!("{settings:?}").contains(secret));

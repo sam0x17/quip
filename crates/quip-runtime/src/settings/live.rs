@@ -64,7 +64,9 @@ pub struct HotSettings {
     pub generation: u64,
     /// The newest valid saved revision these values came from.
     pub stamp: Option<SettingsStamp>,
-    pub custom_system_prompt: String,
+    /// Shared by the turns that use it, and kept across saves that leave
+    /// it unchanged, so a long prompt is copied only when it changes.
+    pub custom_system_prompt: Arc<str>,
     pub skills: SkillPreferences,
     /// Automatic compaction and its budgets.
     pub context: ContextPreferences,
@@ -120,7 +122,7 @@ impl LiveSettings {
         let current = HotSettings {
             generation: 0,
             stamp: structural.clone(),
-            custom_system_prompt: effective.system_prompt,
+            custom_system_prompt: effective.system_prompt.into(),
             skills: effective.skills,
             context: effective.context,
             thinking: effective.thinking,
@@ -208,7 +210,11 @@ impl LiveState {
             }
             let settings = &snapshot.settings;
             self.retry = settings.retry;
-            let changed = settings.system_prompt != self.current.custom_system_prompt
+            let prompt = match &self.current.custom_system_prompt {
+                kept if **kept == *settings.system_prompt => Arc::clone(kept),
+                _ => settings.system_prompt.as_str().into(),
+            };
+            let changed = !Arc::ptr_eq(&prompt, &self.current.custom_system_prompt)
                 || settings.skills != self.current.skills
                 || settings.context != self.current.context
                 || settings.thinking != self.current.thinking
@@ -218,7 +224,7 @@ impl LiveState {
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
-                custom_system_prompt: settings.system_prompt.clone(),
+                custom_system_prompt: prompt,
                 skills: settings.skills.clone(),
                 context: settings.context,
                 thinking: settings.thinking.clone(),
@@ -274,7 +280,7 @@ mod tests {
         let second = store.update(&first.stamp, settings.clone()).unwrap();
         let hot = live.current();
         assert_eq!(hot.generation, 1);
-        assert_eq!(hot.custom_system_prompt, "after");
+        assert_eq!(&*hot.custom_system_prompt, "after");
         assert!(!hot.skills.codex);
         let status = live.status();
         assert_eq!(status.hot, Some(second.stamp.to_revision()));
@@ -296,6 +302,44 @@ mod tests {
         settings.lightpanda_idle_timeout_seconds = first.settings.lightpanda_idle_timeout_seconds;
         store.update(&third.stamp, settings).unwrap();
         assert!(live.status().restart_pending.is_empty());
+    }
+
+    /// Turns share the custom prompt. A save that leaves it unchanged keeps
+    /// the copy they share, so a long prompt is not copied again; a save
+    /// that changes it replaces the copy.
+    #[test]
+    fn an_unchanged_custom_prompt_keeps_its_shared_copy_across_saves() {
+        let (_root, store) = store();
+        let first = store
+            .initialize(Settings {
+                system_prompt: "Keep each rule short. ".repeat(2_000),
+                ..Settings::default()
+            })
+            .unwrap();
+        let live = started(&store);
+        let initial = live.current();
+
+        let mut settings = first.settings.clone();
+        settings.skills.codex = false;
+        let second = store.update(&first.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 1);
+        assert!(Arc::ptr_eq(
+            &hot.custom_system_prompt,
+            &initial.custom_system_prompt
+        ));
+
+        settings
+            .system_prompt
+            .push_str("Name each file you change.");
+        store.update(&second.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 2);
+        assert!(!Arc::ptr_eq(
+            &hot.custom_system_prompt,
+            &initial.custom_system_prompt
+        ));
+        assert_eq!(*hot.custom_system_prompt, *settings.system_prompt);
     }
 
     #[test]
@@ -463,7 +507,7 @@ mod tests {
         let status = live.status();
         assert!(status.error.as_deref().unwrap().contains("unknown"));
         assert_eq!(status.hot, Some(first.stamp.to_revision()));
-        assert_eq!(live.current().custom_system_prompt, "kept");
+        assert_eq!(&*live.current().custom_system_prompt, "kept");
 
         std::fs::write(&path, &first.toml).unwrap();
         assert_eq!(live.status().error, None);
@@ -471,7 +515,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let status = live.status();
         assert!(status.error.as_deref().unwrap().contains("removed"));
-        assert_eq!(live.current().custom_system_prompt, "kept");
+        assert_eq!(&*live.current().custom_system_prompt, "kept");
     }
 
     #[test]
@@ -489,7 +533,7 @@ mod tests {
                 ..Settings::default()
             },
         ));
-        assert_eq!(live.current().custom_system_prompt, "startup");
+        assert_eq!(&*live.current().custom_system_prompt, "startup");
         assert_eq!(live.retry_policy().ceiling(), 0);
         let status = live.status();
         assert_eq!(
@@ -504,7 +548,7 @@ mod tests {
             })
             .unwrap();
         let hot = live.current();
-        assert_eq!(hot.custom_system_prompt, "saved");
+        assert_eq!(&*hot.custom_system_prompt, "saved");
         assert_eq!(hot.stamp, Some(created.stamp));
         assert_eq!(hot.generation, 1);
         assert_eq!(live.retry_policy(), RetryPolicy::BASELINE);

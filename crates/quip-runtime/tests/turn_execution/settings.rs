@@ -74,7 +74,7 @@ async fn saved_prompt_and_skills_apply_at_the_next_turn_without_a_restart() {
         4096,
     )
     .unwrap();
-    config.custom_system_prompt = saved.system_prompt.clone();
+    config.custom_system_prompt = saved.system_prompt.as_str().into();
     config.skill_settings = saved.skills.skill_settings();
     let (daemon, mut client) = fixture
         .start_options(ServeOptions {

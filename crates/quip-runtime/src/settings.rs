@@ -1235,7 +1235,7 @@ impl Settings {
         config: &mut ExecutionConfig,
         replay_thinking: bool,
     ) {
-        config.custom_system_prompt = self.system_prompt.clone();
+        config.custom_system_prompt = self.system_prompt.as_str().into();
         config.security = self.security;
         config.agents = self.agents;
         config.tools = self.tools.clone();
