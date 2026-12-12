@@ -1488,7 +1488,7 @@ impl App {
                 self.branch = Some(branch);
                 self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
-                self.place_retry_end(&nodes, older);
+                self.observe_history(&nodes, older);
                 self.replace_tool_summaries(summaries);
                 self.nodes = nodes;
                 self.older = older;

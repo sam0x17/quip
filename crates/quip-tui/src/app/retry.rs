@@ -8,6 +8,7 @@ use quip_types::{
     ConversationNode, ModelRetry, ModelRetryStatus, NodeId, NodePayload, Run, RunId, RunState,
     TimestampMs, TransientCause, memory_wait_label,
 };
+use std::collections::HashSet;
 
 /// What upstream prints for its default `app.interrupt` binding. themes-keybindings
 /// replaces this with the keymap's text for that action.
@@ -119,13 +120,44 @@ impl App {
         }
     }
 
-    /// Upstream prints the retry-end error after the failed reply. The first live
-    /// History after the error holds every node the run saved, so the error
-    /// moves below the run's newest attempt when that arrived after it.
-    pub(super) fn place_retry_end(&mut self, nodes: &[ConversationNode], older: bool) {
+    /// Follow a live History of the attached chat: a newly saved
+    /// interrupted reply of the attached run ends the stream it came from,
+    /// and the retry-end error moves below the run's newest attempt.
+    pub(super) fn observe_history(&mut self, nodes: &[ConversationNode], older: bool) {
         if older {
             return;
         }
+        self.drop_saved_stream(nodes);
+        self.place_retry_end(nodes);
+    }
+
+    /// The executor saves a failed or cut-off attempt and then clears its
+    /// stream. The client reads the branch before the run and its stream, so
+    /// the History holding the attempt can arrive while the client still
+    /// holds the stream it was cut from; drawn beside the saved reply, its
+    /// text showed twice until the next read. Any stream read before this
+    /// History is that attempt's, since a retried request starts only after
+    /// it, and one read after it comes later and replaces nothing saved.
+    fn drop_saved_stream(&mut self, nodes: &[ConversationNode]) {
+        let Some(run) = self.run.as_ref().map(|run| run.id) else {
+            return;
+        };
+        let known: HashSet<NodeId> = self.nodes.iter().map(|node| node.id).collect();
+        if nodes.iter().any(|node| {
+            !known.contains(&node.id)
+                && matches!(
+                    node.payload,
+                    NodePayload::InterruptedAssistant { run_id, .. } if run_id == run
+                )
+        }) {
+            self.preview = None;
+        }
+    }
+
+    /// Upstream prints the retry-end error after the failed reply. The first live
+    /// History after the error holds every node the run saved, so the error
+    /// moves below the run's newest attempt when that arrived after it.
+    fn place_retry_end(&mut self, nodes: &[ConversationNode]) {
         let Some(end) = self.retry_end.take() else {
             return;
         };
@@ -567,6 +599,88 @@ mod tests {
             .iter()
             .position(|row| row == "Error: Retry failed after 1 attempts: Retry cancelled");
         assert!(reply.is_some() && notice > reply, "{rows:#?}");
+    }
+
+    /// The attempt's streamed reply as the client last read it.
+    fn streamed(run: &Run, text: &str) -> TurnPreview {
+        TurnPreview {
+            lease: run.lease(),
+            stream_id: "attempt".into(),
+            revision: 3,
+            phase: TurnPhase::Generating,
+            text: text.into(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: Default::default(),
+            truncated: false,
+            notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+            wait: None,
+        }
+    }
+
+    #[test]
+    fn a_saved_attempt_replaces_the_stream_it_was_cut_from() {
+        const PARTIAL: &str = "Partial answer before the cut";
+        let shown = |app: &mut App, text: &str| rows(app).iter().filter(|row| *row == text).count();
+        let mut app = attached();
+        let run = running(&app);
+        app.clock = at(SCHEDULED_AT);
+        let prompt = saved(
+            &app,
+            NodePayload::Message(quip_types::Message::text(
+                quip_types::Role::User,
+                "Answer it",
+            )),
+        );
+        history(&mut app, std::slice::from_ref(&prompt));
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Preview(streamed(&run, PARTIAL)));
+        assert_eq!(shown(&mut app, PARTIAL), 1);
+
+        // The stream was cut and the attempt saved. A poll reads the branch
+        // first: its History arrives before the run waiting to retry and
+        // before the stream the executor cleared.
+        let mut cut = attempt(&app, &run, "stream ended", Some(1));
+        let NodePayload::InterruptedAssistant { content, .. } = &mut cut.payload else {
+            unreachable!()
+        };
+        content.push(quip_types::ContentBlock::text(PARTIAL));
+        history(&mut app, &[prompt.clone(), cut.clone()]);
+        let screen = rows(&mut app);
+        assert_eq!(
+            screen.iter().filter(|row| *row == PARTIAL).count(),
+            1,
+            "{screen:#?}"
+        );
+        let partial = screen.iter().position(|row| row == PARTIAL);
+        let error = screen.iter().position(|row| row == "Error: stream ended");
+        assert!(partial.is_some() && error > partial, "{screen:#?}");
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        assert_eq!(shown(&mut app, PARTIAL), 1);
+        assert!(progress_text(&mut app).unwrap().contains("Retrying (1/2)"));
+        app.update(Update::Preview(TurnPreview {
+            stream_id: "cleared".into(),
+            revision: 4,
+            phase: TurnPhase::WaitingForModel,
+            ..streamed(&run, "")
+        }));
+        assert_eq!(shown(&mut app, PARTIAL), 1);
+
+        // The retried request streams, and a History without a new attempt
+        // keeps its stream.
+        app.update(Update::Run(Some(retried(&run))));
+        app.update(Update::Preview(TurnPreview {
+            stream_id: "retry".into(),
+            revision: 5,
+            ..streamed(&run, "The retried answer")
+        }));
+        assert_eq!(shown(&mut app, "The retried answer"), 1);
+        history(&mut app, &[prompt, cut]);
+        assert_eq!(shown(&mut app, "The retried answer"), 1);
+        assert_eq!(shown(&mut app, PARTIAL), 1);
     }
 
     #[test]
