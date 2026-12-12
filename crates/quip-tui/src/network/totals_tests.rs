@@ -462,8 +462,8 @@ async fn a_window_past_the_last_node_counted_reads_the_chat_again() {
 }
 
 /// A chat that grew between the read of its branch and the read of its
-/// window is read again until a read of the branch right after the
-/// statistics ends where the last one did; later windows count from there.
+/// window is read once more, followed by its branch, whose end the reading
+/// counts up to; later windows count from there.
 #[tokio::test]
 async fn a_chat_that_grows_while_it_is_counted_is_read_again() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -473,12 +473,7 @@ async fn a_chat_that_grows_while_it_is_counted_is_read_again() {
         let nodes = replies(
             &branch,
             None,
-            &[
-                usage(1, 0, 0, 0),
-                usage(10, 0, 0, 0),
-                usage(100, 0, 0, 0),
-                usage(1_000, 0, 0, 0),
-            ],
+            &[usage(1, 0, 0, 0), usage(10, 0, 0, 0), usage(100, 0, 0, 0)],
         );
         let at = |count: usize| head(&nodes[..count]);
         let steps = vec![
@@ -488,15 +483,12 @@ async fn a_chat_that_grows_while_it_is_counted_is_read_again() {
             // A reply landed after the statistics.
             read_branch(&nodes[..2]),
             stats(id, counting(usage(11, 0, 0, 0))),
-            // And another while they were read again.
-            branch_at(&branch, at(3), 3),
-            stats(id, counting(usage(111, 0, 0, 0))),
-            branch_at(&branch, at(3), 3),
+            branch_at(&branch, at(2), 3),
             active_run(None),
             queued_inputs(),
             mailbox(),
             get_session(&session),
-            branch_at(&branch, at(4), 4),
+            branch_at(&branch, at(3), 4),
             read_branch(&nodes),
             active_run(None),
             mailbox(),
@@ -509,9 +501,9 @@ async fn a_chat_that_grows_while_it_is_counted_is_read_again() {
         });
         let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
         worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(111, 0, 0, 0)))]);
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(11, 0, 0, 0)))]);
         worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(1_111, 0, 0, 0)))]);
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(111, 0, 0, 0)))]);
         drop(worker);
         server.await.unwrap();
     })
@@ -519,35 +511,38 @@ async fn a_chat_that_grows_while_it_is_counted_is_read_again() {
     .unwrap();
 }
 
-/// A chat that keeps growing while it is counted keeps the last reading
-/// after a bounded number of reads.
+/// Each reading scans the whole chat on the daemon's journal worker, which
+/// serves nothing else meanwhile, so a chat that keeps growing is read at
+/// most twice: the second reading stands with the branch's end after it,
+/// missing what was appended in between, and later windows count from
+/// that end.
 #[tokio::test]
-async fn a_chat_that_keeps_growing_keeps_the_last_reading() {
+async fn a_chat_that_keeps_growing_is_read_at_most_twice() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
         let id = session.id;
         let nodes = replies(&branch, None, &vec![usage(1, 0, 0, 0); 6]);
         let at = |count: usize| head(&nodes[..count]);
-        let mut steps = vec![
+        let steps = vec![
             get_session(&session),
             branch_at(&branch, at(1), 2),
             stats(id, counting(usage(1, 0, 0, 0))),
             read_branch(&nodes[..2]),
-        ];
-        for count in 3..6 {
-            steps.push(stats(id, counting(usage(count as u64 - 1, 0, 0, 0))));
-            steps.push(branch_at(&branch, at(count), 3));
-        }
-        steps.extend([active_run(None), queued_inputs(), mailbox()]);
-        // The next window counts from the last node that reading ended at.
-        steps.extend([
+            // The second reading counts two replies; a third landed before
+            // the branch was read.
+            stats(id, counting(usage(2, 0, 0, 0))),
+            branch_at(&branch, at(3), 3),
+            active_run(None),
+            queued_inputs(),
+            mailbox(),
+            // The next window counts from the end that reading stood with.
             get_session(&session),
             branch_at(&branch, at(6), 4),
             read_branch(&nodes),
             active_run(None),
             mailbox(),
-        ]);
+        ];
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
@@ -556,7 +551,7 @@ async fn a_chat_that_keeps_growing_keeps_the_last_reading() {
         });
         let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
         worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(4, 0, 0, 0)))]);
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(2, 0, 0, 0)))]);
         worker.refresh().await.unwrap();
         assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(5, 0, 0, 0)))]);
         drop(worker);

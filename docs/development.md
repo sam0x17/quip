@@ -11359,10 +11359,10 @@ client keeps one chat's totals, and a chat it still shows during a switch
 keeps its own until the new chat arrives, also when the attach fails after
 the reading and is tried again. When the page ends where the branch read ended, nothing was
 appended in between, and the statistics count the chat up to that node.
-Otherwise the worker reads the statistics and then the branch again, up to
-three times, until the branch still ends where the last read of it ended; a
-chat that keeps growing through all three keeps the last reading, which can
-miss what one reply adds while it is answered. Each later page of the same
+Otherwise the worker reads the statistics once more and then the branch,
+and the totals count up to where that read of the branch ends; a chat that
+grew again in between, as one whose turn is running can, misses what was
+appended then, at most what one reply adds. Each later page of the same
 branch adds what its nodes after the last one counted add, by the
 statistics' rules: an assistant reply, a tool result, an interrupted reply
 that does not only record an uncertain tool call, and an imported usage
@@ -11404,7 +11404,17 @@ now has 30 s, so a slow one delays the chat instead of failing it
 [the failed attach](performance/reports/2026-12-12-mac-m5max-128g-9e95a99.md),
 [after](performance/reports/2026-12-12-mac-m5max-128g-9fd3fb7.md)). B1 holds
 on `long` and `xl`, so the reading stays ahead of the first frame, as the
-design asks; while it runs, the journal serves nothing else.
+design asks; while it runs, the journal serves nothing else. Every other
+client's requests and every running agent's journal calls wait behind it,
+so an attach or branch switch reads the statistics at most twice, and a
+refresh that finds more new nodes than a page holds reads them once. A reading
+that takes longer than another terminal's two-second limit for a request
+(the 4.3 s one above would) makes that terminal drop its connection and
+show `daemon response timed out; reconnecting` before it connects again; a
+`/session` on the same chat did so before, and at each attach this is now
+possible for a very large chat whose journal is not in the page cache.
+Serving the statistics from a read-only connection of their own, off the
+journal worker, would remove the wait and is left for the owner.
 
 ### Fault injection
 

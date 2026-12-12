@@ -9,8 +9,11 @@
 //! active branch adds, by the statistics' rules, instead of having the daemon
 //! read the whole chat at every reply. When more nodes arrived than a window
 //! holds, or the chat grew while the statistics were read, it reads them
-//! again until a read of the branch right after them still ends where the
-//! last one did.
+//! once more, and the branch right after them.
+//!
+//! Each reading takes the daemon's journal worker for a scan of the whole
+//! chat, during which every other client's and agent's journal request
+//! waits, so an attach or branch switch reads them at most twice.
 
 use super::{Update, Worker};
 use crate::TuiError;
@@ -21,11 +24,6 @@ use quip_types::{
 };
 use serde_json::Value;
 use std::time::Duration;
-
-/// How often the statistics are read when the chat keeps growing while they
-/// are read. The last reading then stands, which can miss what one reply
-/// adds while it is answered.
-const READS: usize = 3;
 
 /// How long one reading may take. The statistics read every node of the
 /// chat, which for a large chat whose journal is not in the page cache takes
@@ -116,13 +114,13 @@ impl Worker {
                 head,
                 usage: Some(usage),
             } if head == end => Ok(Some((end, usage))),
-            Before::Read { .. } => self.settle_totals(session_id, branch, end).await,
+            Before::Read { .. } => self.settle_totals(session_id, branch).await,
             Before::Extend => match self.totals.counted.take() {
                 None => Ok(None),
                 Some((tail, usage)) => match extend(tail, usage, nodes) {
                     Some(counted) => Ok(Some(counted)),
                     // More arrived than the window holds.
-                    None => self.settle_totals(session_id, branch, end).await,
+                    None => self.settle_totals(session_id, branch).await,
                 },
             },
         };
@@ -155,29 +153,22 @@ impl Worker {
         }
     }
 
-    /// Reads the statistics until a read of `branch` right after them still
-    /// ends at `end`, where the last read of it ended, so that nothing was
-    /// appended while they were counted. Returns the totals and the node
-    /// they end at.
+    /// Reads the statistics again, and then `branch`, whose end they count
+    /// up to. Only once: a chat that grew while they were read, as one
+    /// whose turn is running can, then misses what was appended between
+    /// the reading and the read of the branch, at most what one reply adds,
+    /// rather than have the journal scan the whole chat again. Returns the
+    /// totals and the node they end at.
     async fn settle_totals(
         &mut self,
         session_id: SessionId,
         branch: BranchId,
-        mut end: Option<NodeId>,
     ) -> Result<Option<(Option<NodeId>, TokenUsage)>, TuiError> {
-        let mut last = None;
-        for _ in 0..READS {
-            let Some(usage) = self.session_usage(session_id).await? else {
-                return Ok(None);
-            };
-            let head = self.branch(branch).await?.head;
-            if head == end {
-                return Ok(Some((end, usage)));
-            }
-            end = head;
-            last = Some((head, usage));
-        }
-        Ok(last)
+        let Some(usage) = self.session_usage(session_id).await? else {
+            return Ok(None);
+        };
+        let head = self.branch(branch).await?.head;
+        Ok(Some((head, usage)))
     }
 
     /// The chat's token totals from its session statistics, or `None` when
