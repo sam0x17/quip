@@ -67,6 +67,10 @@ impl App {
         if !ctrl_c {
             self.input.close_hint_until = None;
         }
+        // A visible mouse selection takes its copy keys, Cmd+C among them, and Esc.
+        if self.selection_key(key, actions) {
+            return false;
+        }
         if other {
             return false;
         }

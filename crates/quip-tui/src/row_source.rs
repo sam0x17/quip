@@ -1,0 +1,103 @@
+//! Where the text of a drawn transcript row comes from, which fullscreen selections copy.
+//!
+//! Renderers that wrap or decorate text record, beside each row, which of its columns hold
+//! source text and whether the next row continues the same line after a soft wrap. A copy then
+//! joins wrapped rows into their line and leaves out padding, borders, gutters and markers.
+
+use std::sync::Arc;
+
+/// One drawn row's source. The default is a row without provenance, which a copy takes whole,
+/// as it is drawn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowSource {
+    /// The first display column of source text. The columns before it are decoration: padding,
+    /// a quote's border, a list item's continuation indent or a code block's indent.
+    pub(crate) start: u16,
+    /// Decoration columns inside the text, such as a diff line's number. Empty when both are
+    /// equal.
+    pub(crate) hole: (u16, u16),
+    /// The next row continues this row's line after a soft wrap, which dropped this many spaces
+    /// between them.
+    pub(crate) wraps: Option<u16>,
+    /// The row holds no source text: a spacer, a border, a code fence, a separator or a label
+    /// such as a collapsed block's hint.
+    pub(crate) synthetic: bool,
+    /// Spaces at the start of the line that its wrap dropped from the screen, such as a code
+    /// line's indent when its first word did not fit beside it. A copy from the line's start
+    /// puts them back.
+    pub(crate) lead: u16,
+    /// How many Markdown quotes hold the row. A copy over several lines spells each quote it
+    /// does not wholly lie in as `> `.
+    pub(crate) quote: u8,
+    /// The first row of a Markdown list item: how many columns of list markers its item is
+    /// nested under in the source. A copy over several lines indents the item by that, less
+    /// the shallowest selected item's.
+    pub(crate) nest: Option<u16>,
+    /// A Markdown table row: each cell's columns and the spaces its wrap dropped after this
+    /// row. A copy joins a cell's rows and puts a tab between cells, without the borders and
+    /// the padding.
+    pub(crate) cells: Option<Arc<[TableCell]>>,
+}
+
+/// One cell of a drawn table row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableCell {
+    /// The display columns of the cell's text, its padding included.
+    pub(crate) columns: (u16, u16),
+    /// The cell's text goes on in the next row of the table row, after this many spaces its
+    /// wrap dropped.
+    pub(crate) wraps: Option<u16>,
+}
+
+impl RowSource {
+    /// A row without source text.
+    pub(crate) const SYNTHETIC: Self = Self {
+        start: 0,
+        hole: (0, 0),
+        wraps: None,
+        synthetic: true,
+        lead: 0,
+        quote: 0,
+        nest: None,
+        cells: None,
+    };
+
+    /// A row whose source text starts at `start`.
+    pub(crate) const fn from(start: u16) -> Self {
+        Self {
+            start,
+            hole: (0, 0),
+            wraps: None,
+            synthetic: false,
+            lead: 0,
+            quote: 0,
+            nest: None,
+            cells: None,
+        }
+    }
+
+    /// The same source drawn `by` columns further right, after a prefix of decoration.
+    pub(crate) fn shifted(self, by: u16) -> Self {
+        let cells = self.cells.map(|cells| {
+            cells
+                .iter()
+                .map(|cell| TableCell {
+                    columns: (
+                        cell.columns.0.saturating_add(by),
+                        cell.columns.1.saturating_add(by),
+                    ),
+                    ..*cell
+                })
+                .collect()
+        });
+        Self {
+            start: self.start.saturating_add(by),
+            hole: (
+                self.hole.0.saturating_add(by),
+                self.hole.1.saturating_add(by),
+            ),
+            cells,
+            ..self
+        }
+    }
+}

@@ -69,11 +69,16 @@ impl EditorColumns {
     /// of a full row stands in the right padding or the reserved column,
     /// unless the terminal is too narrow for either.
     pub(super) fn view(self, editor: &Editor, height: u16) -> EditorView {
-        if self.padding > 0 || self.layout < self.content {
+        if self.cursor_column() {
             editor.display_with_cursor_column(self.layout, height)
         } else {
             editor.display(self.layout, height)
         }
+    }
+
+    /// Whether a column after the wrap width holds a cursor at the end of a full row.
+    pub(super) fn cursor_column(self) -> bool {
+        self.padding > 0 || self.layout < self.content
     }
 
     /// `line` after the left padding, which keeps the line's own style off

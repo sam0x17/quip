@@ -48,8 +48,26 @@ journal format or the library APIs.
 - `/debug` and Shift+Ctrl+D write a debug log of the chat's rows and loaded
   messages, including the terminal client's state.
 - In fullscreen, dragging the mouse selects transcript text (double-click for a
-  word, triple-click for a line) and copies it when the button is released.
-  Ctrl+X flashes `Copied!`.
+  word, also one a wrap split, triple-click for a whole wrapped line,
+  Shift-click to extend where the terminal passes it on) and copies it when
+  the button is released. As in Codex, the copy joins soft-wrapped rows back
+  into their lines with their original spaces, keeps hard line breaks and code
+  indentation, and leaves out padding, borders, diff line numbers, code
+  fences, spacer rows and labels such as `ctrl+o to expand` hints. Over
+  several lines it spells Markdown quotes as `> ` and indents nested list
+  items as their source does, and table rows copy as their cells, a tab apart.
+  A selection follows its text when rows are added above it and is dropped
+  when its text is gone or the width changes. A right click, Ctrl+Shift+C,
+  Ctrl+Insert, Cmd+C, or Ctrl+C while a selection shows copies it again, Esc
+  clears it, and the flash says `Copied N chars`, `Copy sent to terminal ·
+  paste to verify` or `Copy failed · try again`; a selection released while a
+  copy runs is copied after it. Ctrl+X flashes `Copied!`.
+- In fullscreen, a click in the prompt editor moves its cursor to the clicked
+  character and closes the completion menu, and dragging or double- and
+  triple-clicking there selects text, which is copied on release and replaced
+  by the next typed text, paste or Ctrl+Y.
+- Fullscreen leaves the mouse to tmux when its `mouse` option is off, so the
+  terminal's own selection works there.
 - `/permissions` and `quip settings permissions` set the `full`, `no-shell` or
   `read-only` agent permission preset. They write only `[agents.permissions]`,
   so they work while a whole save refuses the file.
