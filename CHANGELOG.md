@@ -516,8 +516,9 @@ journal format or the library APIs.
   `one-at-a-time`, the default and the behavior so far, or `all`, which
   delivers every queued steering message, or every queued follow-up, to the
   turn at once, each as its own user message. Steering still goes first,
-  and one delivery takes no more text than the recent tail compaction keeps,
-  leaving the rest queued for the next point. A turn reads both at each
+  and one delivery takes no more text, attached text files included, than
+  the recent tail compaction keeps, leaving the rest queued for the next
+  point; a message with an image goes alone. A turn reads both at each
   point where it takes queued input, so a change applies there without a
   restart. Neither is written at its default; a build from before them
   refuses a file that sets one.

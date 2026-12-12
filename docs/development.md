@@ -7614,13 +7614,15 @@ top-level settings `steering_mode = "all"` and `follow_up_mode = "all"` take
 every queued message of that kind at once instead, oldest first, each as its
 own user message. When both kinds are queued, the steering goes first, and the
 follow-ups wait for a later point where the turn would finish. One delivery
-takes at most as much text as compaction keeps as the recent tail (`[context]
-keep_recent_tokens`, or its automatic value, at a token per byte plus one per
-eight bytes), and always at least one message, so compaction can still make
-room for the next request; the rest stay queued for the next point. A turn
-reads both settings at each of these points, so `quip settings set
-steering_mode all` applies at the next one, also in a running turn, with no
-restart. Neither is written while it is `one-at-a-time`, the default.
+takes at most as much text, counting attached text files, as compaction keeps
+as the recent tail (`[context] keep_recent_tokens`, or its automatic value, at
+a token per byte plus one per eight bytes), and always at least one message,
+so compaction can still make room for the next request; the rest stay queued
+for the next point. A message with an image goes alone, because what an image
+costs depends on the model. A turn reads both settings at each of these
+points, so `quip settings set steering_mode all` applies at the next one, also
+in a running turn, with no restart. Neither is written while it is
+`one-at-a-time`, the default.
 
 Escape during a turn, or `/pause`, pauses it first, so it takes no more
 queued input. Once the daemon accepts the pause, the client takes the

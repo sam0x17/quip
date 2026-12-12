@@ -335,10 +335,11 @@ pub enum QueuedInputKind {
 pub struct QueueDelivery {
     pub steering: QueueMode,
     pub follow_up: QueueMode,
-    /// The most bytes of message text an [`QueueMode::All`] delivery
-    /// appends: the longest run of queued inputs, oldest first, whose texts
-    /// fit, and always at least the first one, however long. The rest stay
-    /// queued for the next delivery point.
+    /// The most bytes of text an [`QueueMode::All`] delivery appends: the
+    /// longest run of queued inputs, oldest first, whose texts and attached
+    /// text files fit, and always at least the first one, however long. An
+    /// input with an image goes alone. The rest stay queued for the next
+    /// delivery point.
     pub max_batch_bytes: u64,
 }
 

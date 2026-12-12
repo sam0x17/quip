@@ -85,10 +85,11 @@ impl Store {
     /// delivery takes one kind only: queued steering when there is any, and
     /// otherwise, at a final boundary, follow-ups. In
     /// [`QueueMode::OneAtATime`] it appends the oldest input of that kind,
-    /// and in [`QueueMode::All`] every one in order that fits
-    /// `max_batch_bytes`, always at least the first. Each input becomes its
-    /// own user message, with the input's ID as its node ID, and the queue
-    /// changes once. Inputs left over stay queued for the next boundary.
+    /// and in [`QueueMode::All`] every one in order whose text and attached
+    /// text files fit `max_batch_bytes`, always at least the first; an input
+    /// with an image goes alone. Each input becomes its own user message,
+    /// with the input's ID as its node ID, and the queue changes once. Inputs
+    /// left over stay queued for the next boundary.
     ///
     /// At a final boundary, completing the run shares the transaction with
     /// the empty queue and unread mail checks, so neither a late enqueue nor
@@ -305,7 +306,9 @@ fn read(c: &Connection, branch: BranchId) -> Result<Vec<QueuedInput>> {
 
 /// The inputs one delivery takes, oldest first: of the first kind queued
 /// that the boundary may take, one, or in [`QueueMode::All`] the longest run
-/// whose texts fit `max_batch_bytes`, and never fewer than one.
+/// whose text, with the text files attached to it, fits `max_batch_bytes`,
+/// and never fewer than one. An input with an image goes alone: what an
+/// image costs depends on the model, which the store does not know.
 fn batch(
     c: &Connection,
     branch: BranchId,
@@ -342,14 +345,39 @@ fn batch(
     let mut bytes = 0u64;
     let mut taken = 0;
     for input in &inputs {
-        let size = input.expanded.as_deref().unwrap_or(&input.text).len() as u64;
-        bytes = bytes.saturating_add(size);
-        if taken > 0 && bytes > delivery.max_batch_bytes {
+        bytes = bytes.saturating_add(text_bytes(input));
+        if taken > 0
+            && (bytes > delivery.max_batch_bytes || has_image(input) || has_image(&inputs[0]))
+        {
             break;
         }
         taken += 1;
     }
     Ok(inputs.into_iter().take(taken).collect())
+}
+
+/// The bytes of text `input` adds to the context: its text, or its
+/// expansion, and every text file attached to it.
+fn text_bytes(input: &QueuedInput) -> u64 {
+    input
+        .attachments
+        .iter()
+        .filter(|attachment| !is_image(attachment))
+        .map(|attachment| attachment.source.byte_length)
+        .fold(
+            input.expanded.as_deref().unwrap_or(&input.text).len() as u64,
+            u64::saturating_add,
+        )
+}
+
+fn has_image(input: &QueuedInput) -> bool {
+    input.attachments.iter().any(is_image)
+}
+
+/// Whether `attachment` reaches the model as an image rather than as text,
+/// as [`InputAttachment::block`] decides.
+fn is_image(attachment: &InputAttachment) -> bool {
+    attachment.source.media_type != "text/plain"
 }
 
 fn enabled(c: &Connection) -> Result<bool> {
@@ -554,6 +582,15 @@ mod tests {
         }
 
         fn queue(&mut self, kind: QueuedInputKind, text: &str) -> NodeId {
+            self.queue_with(kind, text, Vec::new())
+        }
+
+        fn queue_with(
+            &mut self,
+            kind: QueuedInputKind,
+            text: &str,
+            attachments: Vec<InputAttachment>,
+        ) -> NodeId {
             let id = NodeId::new();
             self.store
                 .execute(
@@ -562,7 +599,7 @@ mod tests {
                         branch_id: self.branch_id,
                         lease: self.lease,
                         input: QueuedInput {
-                            attachments: Vec::new(),
+                            attachments,
                             expanded: None,
                             id,
                             kind,
@@ -577,6 +614,17 @@ mod tests {
 
         /// The user messages after the turn's prompt, as (node ID, text).
         fn delivered(&self) -> Vec<(NodeId, String)> {
+            self.delivered_messages()
+                .into_iter()
+                .map(|(id, message)| match message.content.as_slice() {
+                    [ContentBlock::Text { text, .. }] => (id, text.clone()),
+                    content => panic!("a queued text message: {content:?}"),
+                })
+                .collect()
+        }
+
+        /// The user messages after the turn's prompt.
+        fn delivered_messages(&self) -> Vec<(NodeId, Message)> {
             let mut history = self.store.read_branch(self.branch_id, None, 100).unwrap();
             history.reverse();
             history
@@ -584,10 +632,7 @@ mod tests {
                 .skip(1)
                 .filter_map(|node| match node.payload {
                     NodePayload::Message(message) if message.role == Role::User => {
-                        match message.content.as_slice() {
-                            [ContentBlock::Text { text, .. }] => Some((node.id, text.clone())),
-                            content => panic!("a queued text message: {content:?}"),
-                        }
+                        Some((node.id, message))
                     }
                     _ => None,
                 })
@@ -720,6 +765,69 @@ mod tests {
         assert_eq!(texts(&chat)[3], "dddddddddddd");
         assert_eq!(chat.queued(), ["e"]);
         chat.advance(InputBoundary::Request, all(9));
+        assert!(chat.queued().is_empty());
+    }
+
+    /// An attachment of `byte_length` bytes, named `label` in the input's
+    /// text.
+    fn attachment(label: &str, media_type: &str, byte_length: u64) -> InputAttachment {
+        InputAttachment {
+            label: label.into(),
+            source: BlobRef {
+                sha256: "38".repeat(32),
+                byte_length,
+                media_type: media_type.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn attached_text_files_count_toward_the_byte_bound_and_an_image_goes_alone() {
+        let mut chat = Running::new();
+        let text = |name: &str| attachment(name, "text/plain", 40);
+        chat.queue_with(QueuedInputKind::Steering, "read a.txt", vec![text("a.txt")]);
+        chat.queue_with(QueuedInputKind::Steering, "read b.txt", vec![text("b.txt")]);
+        chat.queue(QueuedInputKind::Steering, "plain");
+        chat.queue_with(
+            QueuedInputKind::Steering,
+            "see shot.png",
+            vec![attachment("shot.png", "image/png", 16)],
+        );
+        chat.queue(QueuedInputKind::Steering, "after");
+        let texts = |chat: &Running| -> Vec<Vec<String>> {
+            chat.delivered_messages()
+                .into_iter()
+                .map(|(_, message)| {
+                    message
+                        .content
+                        .iter()
+                        .map(|block| match block {
+                            ContentBlock::Text { text, .. } => text.clone(),
+                            ContentBlock::TextBlob { preview, .. } => format!("file {preview}"),
+                            ContentBlock::Image { .. } => "image".into(),
+                            other => panic!("unexpected block {other:?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        // The two texts alone are 20 bytes, but each attached file adds 40:
+        // the second input would make 100.
+        chat.advance(InputBoundary::Request, all(99));
+        assert_eq!(texts(&chat), [["read a.txt", "file a.txt"]]);
+        // 50 and 5 fit; the input with an image does not join them.
+        chat.advance(InputBoundary::Request, all(99));
+        assert_eq!(
+            texts(&chat)[1..],
+            [vec!["read b.txt", "file b.txt"], vec!["plain"]]
+        );
+        assert_eq!(chat.queued().len(), 2);
+        // The image's input goes alone, though the next text would fit.
+        chat.advance(InputBoundary::Request, all(99));
+        assert_eq!(texts(&chat)[3..], [["see shot.png", "image"]]);
+        assert_eq!(chat.queued(), ["after"]);
+        chat.advance(InputBoundary::Request, all(99));
+        assert_eq!(texts(&chat)[4..], [["after"]]);
         assert!(chat.queued().is_empty());
     }
 
