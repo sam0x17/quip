@@ -193,6 +193,17 @@ impl App {
                 .skip(top)
                 .map(|source| source.links.as_deref()),
         );
+        // Images take the cells the transcript reserved, before overlays draw over any.
+        self.find_images(
+            frame.buffer_mut(),
+            Rect::new(
+                area.x,
+                area.y,
+                area.width - u16::from(scrollbar),
+                document_height,
+            ),
+            top,
+        );
         // Upstream highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
         if let Some(search) = &self.search
@@ -242,6 +253,11 @@ impl App {
         self.draw_flashes(frame.buffer_mut(), area);
         // Links wrap what the overlays left of them.
         links::wrap_runs(frame.buffer_mut(), &linked);
+        let covered = self
+            .search
+            .as_ref()
+            .and_then(|_| super::search::overlay_rect(area));
+        self.place_images(frame.buffer_mut(), (area.width, area.height), covered);
     }
 
     /// Place the editor's text on screen, now that the dock starts at screen row `dock_y` with
@@ -671,6 +687,7 @@ impl App {
         );
         let listing = lines.len();
         lines.extend_from_slice(self.loaded_resources(width));
+        self.transcript.set_image_display(self.image_display());
         let offset = lines.len();
         self.view.listing = listing..offset;
         // Inside tmux, whether it forwards links is asked once the chat shows something that may

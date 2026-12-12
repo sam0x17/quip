@@ -28,6 +28,7 @@ impl App {
         self.poll_prefetch();
         self.sync_patches(actions);
         self.read_image_dimensions(actions);
+        self.fetch_images(actions);
         self.send_next_copy(actions);
     }
 
@@ -64,8 +65,9 @@ impl App {
             || self.compaction.is_some()
         {
             draw(self, frames, dirty)?;
-            // What is on screen decides which patches come first.
+            // What is on screen decides which patches come first, and which images to read.
             self.sync_patches(actions);
+            self.fetch_images(actions);
         }
         Ok(())
     }

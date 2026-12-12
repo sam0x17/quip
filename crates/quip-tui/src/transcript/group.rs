@@ -388,6 +388,7 @@ pub(super) struct Cache {
     width: u16,
     theme: Option<TranscriptTheme>,
     links: super::Links,
+    images: super::ImageDisplay,
     pieces: HashMap<Key, (Piece, Rendered)>,
     /// The pieces of the last `rows` call, in order. They are the window's
     /// pieces until something changes, which clears `cached_width`.
@@ -1053,11 +1054,13 @@ impl Transcript {
         if self.cache.width != width
             || self.cache.theme != Some(self.theme)
             || self.cache.links != self.links
+            || self.cache.images != self.images.display
         {
             self.cache.pieces.clear();
             self.cache.width = width;
             self.cache.theme = Some(self.theme);
             self.cache.links = self.links.clone();
+            self.cache.images = self.images.display;
         }
         let index = self.entry_index();
         let mut cache = std::mem::take(&mut self.cache.pieces);
@@ -1236,13 +1239,20 @@ impl Transcript {
                     Piece::Agent { .. } => agent::rows(&mut rows, width, &views),
                     _ => compact::activity(&mut rows, width, &views),
                 }
+                let end = rows.pushed;
+                // A folded call's images show below its row, as below its box.
+                if matches!(piece, Piece::Activity { .. }) {
+                    for view in &views {
+                        super::tool::render_images(&mut rows, width, view.result);
+                    }
+                }
                 // A click opens the row, or closes the group it heads.
                 if let Some(first) = calls.first() {
                     let item = Item::Row {
                         node: first.node,
                         section: first.section,
                     };
-                    rows.region(start..rows.pushed, false, item, *open);
+                    rows.region(start..end, false, item, *open);
                 }
             }
             Piece::Mail {

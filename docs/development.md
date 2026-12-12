@@ -339,12 +339,12 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` except `ui.terminal.show_images` and `ui.terminal.image_width_cells`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui]` except `ui.tui_mode` and `ui.quiet_startup` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui]` except `ui.tui_mode` and `ui.quiet_startup` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
-| `unused` | `images.auto_resize`, `ui.terminal.show_images`, `ui.terminal.image_width_cells` | Saved; nothing reads it yet |
+| `unused` | `images.auto_resize` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
@@ -6956,7 +6956,38 @@ format than the image's media type. A read that loses its connection is made
 again once the client next reaches the daemon; an image whose read loses it
 three times in a row, with no image read in between, also keeps the line
 without a size. Images in user messages keep the
-`[Image: <type>, <bytes> bytes, blob <hash>]` line. The terminal does not draw images inline yet.
+`[Image: <type>, <bytes> bytes, blob <hash>]` line.
+
+On a terminal that takes kitty graphics, as
+[Terminal preferences](#terminal-preferences) resolves it, and with
+`[ui.terminal] show_images` on, a tool result's images are drawn below its
+call, each after a blank row, whether the call is folded or its box collapsed
+or expanded, and the box leaves out their fallback lines. An image is at most
+`image_width_cells` columns wide and two fewer than the chat, and no taller
+than a square of that width, scaled to keep its shape in the terminal's cells.
+The cell size comes from the pixel size the terminal reports for its window,
+read again when the window changes size, or is 9 x 18 pixels when it reports
+none. Until the client has read an image, its first row shows the fallback
+line and the rows below it are blank. The client reads one image at a time,
+in full, when its rows are on the screen, or in fullscreen within a screen of
+it. JPEG, GIF (its first frame) and WebP images are converted to PNG on the
+client, upright by their EXIF orientation, since kitty takes PNG. An image
+larger than 4 MiB or 40 megapixels, of another type, or whose bytes do not
+decode keeps its fallback line, without the blank rows, and is not read
+again; one whose read loses its connection is read again.
+
+In fullscreen, the images in view are placed after each frame, in the same
+synchronized update, and cut where the view cuts them. A frame that moves an
+image, or draws over its cells, deletes the placements and places the images
+again. The search box hides an image it overlaps; flashes, the selection and
+the jump button are drawn under images. The terminal keeps the images out of
+view, at most 16 of them with 32 MiB of data and 64 MiB decoded, so scrolling
+back places them without sending them again; a new window size sends them
+again. Leaving fullscreen, for the shell, an external editor, a suspend or the
+regular layout, deletes them all.
+
+The regular layout keeps the rows for an image but does not draw it yet.
+iTerm2 images are not drawn yet and keep their fallback lines.
 
 Colors follow the theme that `[appearance] theme` names, or a generated
 `system` theme without one. A theme file, or the built-in `dark` or `light`,
@@ -8316,9 +8347,9 @@ there.
 |---|---|---|
 | `true_color` | `"auto"` (default), `true`, `false` | 24-bit color. Off, the theme's colors are drawn from the 256-color palette |
 | `hyperlinks` | `"auto"` (default), `true`, `false` | OSC 8 hyperlinks. On, links in the chat are drawn as links the terminal opens; off, a link's target follows its text in parentheses. `/debug` reports the value |
-| `images` | `"auto"` (default), `"kitty"`, `"iterm2"`, `false` | The inline image protocol. Images are not drawn inline yet; `/debug` reports the value |
-| `show_images` | `true` (default), `false` | Whether tool results show their images inline. Saved for inline images; nothing reads it yet, so its apply class is `unused` |
-| `image_width_cells` | 1 to 512, default 60 | The widest an inline image is drawn, in cells. Saved likewise, apply class `unused` |
+| `images` | `"auto"` (default), `"kitty"`, `"iterm2"`, `false` | The inline image protocol. Kitty images are drawn inline, as [Terminal controls](#terminal-controls) describes; iTerm2 images are not drawn yet. `/debug` reports the value |
+| `show_images` | `true` (default), `false` | Whether tool results show their images inline, below the call. Off, they keep their fallback lines |
+| `image_width_cells` | 1 to 512, default 60 | The widest an inline image is drawn, in cells, and never more than two fewer than the chat |
 
 When it starts, the terminal recognizes itself from its environment, in this
 order:

@@ -1,15 +1,20 @@
 use super::{
-    EditDiff, Item, MAX_SCAN_BYTES, Rows, agent,
+    EditDiff, Entry, Item, MAX_SCAN_BYTES, Rows, agent,
     diff::{DiffRole, DiffView},
     fragment,
     group::CallView,
     json_preview, sanitize,
 };
+use crate::{
+    images::fit_in,
+    row_source::{ImageRow, RowSource},
+};
 use quip_types::{ToolState, ToolSummary};
 use ratatui::{
     style::{Modifier, Style},
-    text::Span,
+    text::{Line, Span},
 };
+use std::sync::Arc;
 
 const LOADING: &str = "Loading diff…";
 const UNAVAILABLE: &str = "Diff unavailable from this daemon; quip restart to update";
@@ -160,9 +165,12 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             (_, _, _) => 10,
         };
         if limit > 0 {
+            // Images the terminal draws below the box leave their fallback lines out of it.
+            let drawn = rows.images.display.shown;
             let mut output = result
                 .sections
                 .iter()
+                .filter(|section| !(drawn && section.image.is_some()))
                 .map(|section| section.body.trim_end_matches('\n'))
                 .filter(|body| !body.is_empty())
                 .collect::<Vec<_>>()
@@ -215,6 +223,77 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             Style::default(),
             true,
         );
+    }
+    render_images(rows, width, result);
+}
+
+/// A result's images below its call while the terminal draws them, whatever the expansion
+/// state, each after a blank row, as the reference agent adds an image component below a
+/// call: the rows the image covers, the first holding its fallback line until the terminal
+/// draws the image over it. An image that cannot be drawn is its fallback line alone, and so
+/// is one whose size is not known yet, until it is.
+pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>) {
+    if !rows.images.display.shown {
+        return;
+    }
+    let Some(result) = result else {
+        return;
+    };
+    let display = rows.images.display;
+    for section in &result.sections {
+        let Some(source) = &section.image else {
+            continue;
+        };
+        let prepared = rows.images.prepared.get(&source.sha256).copied();
+        rows.spacer();
+        let fallback = Line::styled(
+            crate::app::render::truncate(&section.body, usize::from(width), ""),
+            rows.theme.tool_output,
+        );
+        let source = Arc::new(source.clone());
+        let size = match prepared {
+            Some(None) => {
+                rows.push_with(fallback, RowSource::from(0));
+                continue;
+            }
+            Some(Some(size)) => Some(size),
+            None => section.size,
+        };
+        let Some(size) = size else {
+            let image = ImageRow {
+                source,
+                row: 0,
+                fit: None,
+            };
+            rows.push_with(
+                fallback,
+                RowSource {
+                    image: Some(image),
+                    ..RowSource::from(0)
+                },
+            );
+            continue;
+        };
+        let fit = fit_in(width, display.width_cells, size, display.cell);
+        let mut line = Some(fallback);
+        for row in 0..fit.rows {
+            let image = ImageRow {
+                source: source.clone(),
+                row,
+                fit: Some(fit),
+            };
+            let (line, source) = match line.take() {
+                Some(line) => (line, RowSource::from(0)),
+                None => (Line::raw(""), RowSource::SYNTHETIC),
+            };
+            rows.push_with(
+                line,
+                RowSource {
+                    image: Some(image),
+                    ..source
+                },
+            );
+        }
     }
 }
 

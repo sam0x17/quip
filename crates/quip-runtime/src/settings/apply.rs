@@ -92,12 +92,6 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("goals", ApplyClass::NextUse),
     // The terminal reads it when it starts.
     ("ui", ApplyClass::Client),
-    // The terminal draws no inline images yet, so nothing reads these. When
-    // inline images read them, remove both rows so that they take `ui`'s
-    // `client` class, with their `DOCUMENTED_NESTED` entries below and the
-    // exception for them in the apply-class table of docs/development.md.
-    ("ui.terminal.show_images", ApplyClass::Unused),
-    ("ui.terminal.image_width_cells", ApplyClass::Unused),
     // Runs read it before each model request.
     ("images", ApplyClass::NextUse),
     // Quip has no image resizer, so nothing reads it.
@@ -579,8 +573,6 @@ untrusted_content = "prompt"
         ("agents.permissions", ApplyClass::Immediate),
         ("capacity.gpus", ApplyClass::NextUse),
         ("images.auto_resize", ApplyClass::Unused),
-        ("ui.terminal.show_images", ApplyClass::Unused),
-        ("ui.terminal.image_width_cells", ApplyClass::Unused),
     ];
 
     #[test]
@@ -769,10 +761,10 @@ untrusted_content = "prompt"
         assert!(restart_pending(&before, &after).unwrap().is_empty());
     }
 
-    /// The terminal applies its capability overrides; the image keys are
-    /// saved for inline images, which nothing draws yet.
+    /// The terminal applies its capability overrides and how it draws
+    /// inline images.
     #[test]
-    fn terminal_overrides_apply_in_the_terminal_and_the_image_keys_are_only_saved() {
+    fn terminal_overrides_and_the_image_keys_apply_in_the_terminal() {
         let before = Settings::default();
         let mut after = before.clone();
         after.ui.terminal.hyperlinks = quip_types::AutoBool::On;
@@ -797,11 +789,12 @@ untrusted_content = "prompt"
         assert_eq!(
             paths(&found),
             [
-                ("ui.terminal.show_images", ApplyClass::Unused),
-                ("ui.terminal.image_width_cells", ApplyClass::Unused),
+                ("ui.terminal.show_images", ApplyClass::Client),
+                ("ui.terminal.image_width_cells", ApplyClass::Client),
             ]
         );
-        assert_eq!(activation(&found), "unused");
+        assert_eq!(activation(&found), "client");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
     }
 
     #[test]

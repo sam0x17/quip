@@ -936,6 +936,9 @@ impl App {
         else {
             return Ok(false);
         };
+        if self.fullscreen {
+            self.release_images();
+        }
         terminal.switch_layout(mode)?;
         *layout = mode;
         *chat_layout = mode;

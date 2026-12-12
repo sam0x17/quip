@@ -69,6 +69,28 @@ pub(crate) struct Links {
     pub(crate) home: Option<Arc<str>>,
 }
 
+/// How the transcript lays out tool-result images. While `shown`, each image takes the rows it
+/// covers below its call, which the terminal draws it over; otherwise it is a fallback line in
+/// the call's output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImageDisplay {
+    /// The terminal draws images inline and `[ui.terminal] show_images` is on.
+    pub(crate) shown: bool,
+    /// `[ui.terminal] image_width_cells`.
+    pub(crate) width_cells: u16,
+    /// The pixel size of a terminal cell.
+    pub(crate) cell: crate::images::CellSize,
+}
+
+/// What rows know of tool-result images: how they are laid out, and what the client made of
+/// each image it read in full, by SHA-256: the dimensions of the PNG it made, or `None` when the
+/// image cannot be drawn.
+#[derive(Clone, Debug, Default)]
+struct ImageState {
+    display: ImageDisplay,
+    prepared: Arc<HashMap<String, Option<ImageDimensions>>>,
+}
+
 /// Styles shared by journal entries and the live preview, from the installed theme's tokens.
 /// Before the terminal reports its colors, they are the ANSI palette fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +329,8 @@ struct Section {
     /// A tool-result image, whose body is the fallback line. The line gains the image's
     /// dimensions once the client reads them from its stored header.
     image: Option<BlobRef>,
+    /// Those dimensions, once known.
+    size: Option<ImageDimensions>,
 }
 
 #[derive(Debug)]
@@ -630,6 +654,8 @@ pub(crate) struct Transcript {
     reading_images: HashSet<String>,
     /// Whether the window may hold images whose dimensions are unknown and not being read.
     unread_images: bool,
+    /// How tool-result images are laid out, and what the client made of those it read in full.
+    images: ImageState,
     /// Rebuilds of the row cache so far, for the performance trace's frames.
     renders: u64,
 }
@@ -681,6 +707,7 @@ impl Default for Transcript {
             image_sizes: HashMap::new(),
             reading_images: HashSet::new(),
             unread_images: false,
+            images: ImageState::default(),
             renders: 0,
         }
     }
@@ -801,6 +828,48 @@ impl Transcript {
             self.image_sizes
                 .retain(|sha256, _| shown.contains(sha256.as_str()));
         }
+    }
+
+    /// Lay tool-result images out as `display` says. A change draws every row again.
+    pub(crate) fn set_image_display(&mut self, display: ImageDisplay) {
+        if self.images.display != display {
+            self.images.display = display;
+            self.cached_width = None;
+        }
+    }
+
+    /// Record what the client made of images it read in full: the dimensions of the PNG it
+    /// made of each, or `None` for one that cannot be drawn. The rows of the results that show
+    /// them are drawn again.
+    pub(crate) fn set_images_prepared(&mut self, read: Vec<(String, Option<ImageDimensions>)>) {
+        let prepared = Arc::make_mut(&mut self.images.prepared);
+        let mut named = HashSet::new();
+        for (sha256, outcome) in read {
+            if prepared.get(&sha256) != Some(&outcome) {
+                prepared.insert(sha256.clone(), outcome);
+                named.insert(sha256);
+            }
+        }
+        if named.is_empty() {
+            return;
+        }
+        let changed: HashSet<NodeId> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.images().any(|source| named.contains(&source.sha256)))
+            .map(|entry| entry.id)
+            .collect();
+        if prepared.len() > MAX_IMAGE_SIZES {
+            let shown: HashSet<&str> = self
+                .entries
+                .iter()
+                .flat_map(Entry::images)
+                .map(|source| source.sha256.as_str())
+                .collect();
+            prepared.retain(|sha256, _| shown.contains(sha256.as_str()));
+        }
+        self.forget_entries(&changed);
+        self.cached_width = None;
     }
 
     /// Set the Ctrl+T and Ctrl+O states. A change clears what clicks set on
@@ -1231,6 +1300,7 @@ impl Transcript {
         Rows {
             theme: self.theme,
             links: self.links.clone(),
+            images: self.images.clone(),
             ..Rows::default()
         }
     }
@@ -1880,6 +1950,7 @@ fn failed_result(message: &str) -> Entry {
             kind: Kind::Plain,
             tone: Tone::Default,
             image: None,
+            size: None,
         }],
         bytes: 0,
         model: None,
@@ -1929,6 +2000,8 @@ struct Rows {
     theme: TranscriptTheme,
     /// What the rows link.
     links: Links,
+    /// How tool-result images are drawn.
+    images: ImageState,
     /// Rows pushed so far, including any dropped from the front.
     pushed: usize,
     /// Pushed-row positions where a prompt starts.
@@ -1954,6 +2027,7 @@ impl Rows {
         Self {
             theme: self.theme,
             links: self.links.clone(),
+            images: self.images.clone(),
             ..Self::default()
         }
     }
@@ -2386,6 +2460,7 @@ impl Builder {
             kind,
             tone,
             image: None,
+            size: None,
         });
     }
 
@@ -2644,6 +2719,7 @@ impl Builder {
                 kind: Kind::Plain,
                 tone: Tone::Dim,
                 image: None,
+                size: None,
             });
             self.bytes += TRUNCATED.len();
         }
@@ -2928,10 +3004,9 @@ fn size_images(entry: &mut Entry, sizes: &HashMap<String, Option<ImageDimensions
         let Some(source) = &section.image else {
             continue;
         };
-        let body = image_fallback(
-            &source.media_type,
-            sizes.get(&source.sha256).copied().flatten(),
-        );
+        let size = sizes.get(&source.sha256).copied().flatten();
+        let body = image_fallback(&source.media_type, size);
+        section.size = size;
         if section.body != body {
             entry.bytes = entry.bytes.saturating_sub(section.body.len()) + body.len();
             section.body = body;

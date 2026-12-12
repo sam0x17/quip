@@ -236,6 +236,9 @@ pub(crate) enum Action {
     /// Read the dimensions of tool-result images from their stored headers.
     /// The reads run beside a pending chat command.
     ImageDimensions(Vec<BlobRef>),
+    /// Read a tool-result image in full and make it ready for the terminal. The read runs
+    /// beside a pending chat command, and the image is made ready off the worker.
+    FetchImage(BlobRef),
     /// Copy text the client already holds, such as a fullscreen mouse
     /// selection. It needs no daemon, so it runs beside a pending command.
     CopyText(String),
@@ -493,6 +496,13 @@ pub(crate) enum Update {
     /// a row. Images a lost connection left come in a later update, once the
     /// worker reaches the daemon again.
     ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
+    /// An [`Action::FetchImage`] finished for the image with this SHA-256: the image ready for
+    /// the terminal, or why it cannot be drawn. `None` means the connection was lost, so the
+    /// image can be asked for again.
+    ImageFetched(
+        String,
+        Option<Result<std::sync::Arc<crate::images::Prepared>, String>>,
+    ),
     /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
     Copied(Result<crate::terminal::Delivery, String>),
     /// An [`Action::OpenLink`] failed, saying why.
@@ -1405,6 +1415,10 @@ impl Worker {
             self.image_dimensions(sources).await;
             return Ok(());
         }
+        if let Action::FetchImage(source) = action {
+            self.fetch_image(source).await;
+            return Ok(());
+        }
         if let Action::CopyText(text) = action {
             self.copy_selection(text).await;
             return Ok(());
@@ -1675,6 +1689,7 @@ impl Worker {
             Action::CancelImport
             | Action::ToolPatches { .. }
             | Action::ImageDimensions(_)
+            | Action::FetchImage(_)
             | Action::CopyText(_)
             | Action::OpenLink(_) => {
                 unreachable!("handled before action admission")

@@ -1,0 +1,343 @@
+//! Tool-result images on the terminal: which images to read in full, and the kitty images that
+//! cover the rows the transcript reserved for them.
+//!
+//! In fullscreen, kitty commands follow each frame inside one synchronized update. As the
+//! reference agent's fullscreen renderer does, a frame whose images moved, changed or were drawn
+//! over deletes every placement and places each image in view again; an image the terminal does
+//! not hold yet is sent first. A new terminal size clears the screen, after which kitty may have
+//! freed the images, so they are sent again. Images out of view stay in the terminal within the
+//! cache's bounds, and an image the cache drops is deleted there too.
+//!
+//! The regular layout keeps the rows of an image but does not draw it yet.
+
+use super::App;
+use crate::{
+    images::{
+        CellSize, Fit, Prepared,
+        cache::Cache,
+        kitty::{self, Crop},
+    },
+    network::Action,
+    row_source::{ImageRow, RowSource},
+    terminal_caps::ImageProtocol,
+    transcript::ImageDisplay,
+};
+use quip_types::{BlobRef, image::ImageDimensions};
+use ratatui::{buffer::Buffer, layout::Rect};
+use std::{
+    collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+};
+use tokio::sync::mpsc;
+
+/// The client's images and what the terminal holds of them.
+pub(super) struct Images {
+    cache: Cache,
+    /// The image being read, by SHA-256. Images are read one at a time.
+    fetching: Option<String>,
+    /// Images that cannot be drawn, which are not read again.
+    failed: HashSet<String>,
+    /// The pixel size of a terminal cell, from the window size the terminal reports.
+    pub(super) cell: CellSize,
+    /// Fullscreen: the IDs of the images the terminal holds.
+    uploaded: HashSet<u32>,
+    /// Fullscreen: what the last frame placed, and the screen size it was drawn at.
+    placed: Vec<Placement>,
+    size: Option<(u16, u16)>,
+    /// Fullscreen: the images in view in the frame being drawn.
+    candidates: Vec<Placement>,
+    /// Commands for the terminal once the frame is written.
+    commands: String,
+}
+
+impl Default for Images {
+    fn default() -> Self {
+        Self {
+            cache: Cache::new(first_id()),
+            fetching: None,
+            failed: HashSet::new(),
+            cell: CellSize::default(),
+            uploaded: HashSet::new(),
+            placed: Vec::new(),
+            size: None,
+            candidates: Vec::new(),
+            commands: String::new(),
+        }
+    }
+}
+
+/// An image ID unlikely to match one another program on the terminal chose, as the reference
+/// agent picks its IDs at random.
+fn first_id() -> u32 {
+    let mut hasher = DefaultHasher::new();
+    std::process::id().hash(&mut hasher);
+    std::time::SystemTime::now().hash(&mut hasher);
+    (hasher.finish() % 0x7fff_0000) as u32 + 1
+}
+
+/// An image placed over the transcript in a fullscreen frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Placement {
+    key: Arc<str>,
+    id: u32,
+    /// The screen cell of its top left corner.
+    x: u16,
+    y: u16,
+    fit: Fit,
+    crop: Crop,
+    dimensions: ImageDimensions,
+    /// The cells under it as the frame drew them, so drawing over them places it again.
+    cells: u64,
+}
+
+impl App {
+    /// How the transcript lays out tool-result images: inline while the terminal takes kitty
+    /// images and `[ui.terminal] show_images` is on.
+    pub(super) fn image_display(&self) -> ImageDisplay {
+        let terminal = self.preferences.ui.terminal;
+        ImageDisplay {
+            shown: self.capabilities.images == Some(ImageProtocol::Kitty) && terminal.show_images,
+            width_cells: terminal.image_width_cells,
+            cell: self.images.cell,
+        }
+    }
+
+    /// Read the next image in or near the view that the client neither holds nor knows it
+    /// cannot draw, nearest the view first, when the worker's queue has room.
+    pub(super) fn fetch_images(&mut self, actions: &mpsc::Sender<Action>) {
+        if self.images.fetching.is_some() || !self.image_display().shown {
+            return;
+        }
+        let shown = self.view.shown.clone();
+        let margin = if self.fullscreen { shown.len() } else { 0 };
+        let wanted =
+            |row: &usize| *row + margin >= shown.start && *row < shown.end.saturating_add(margin);
+        let mut rows: Vec<usize> = (0..self.view.sources.len()).filter(wanted).collect();
+        // Rows in view first, then those nearest it.
+        rows.sort_by_key(|&row| {
+            if row < shown.start {
+                shown.start - row
+            } else {
+                row.saturating_sub(shown.end.saturating_sub(1))
+            }
+        });
+        let next = rows.into_iter().find_map(|row| {
+            let image = self.view.sources[row].image.as_ref()?;
+            let sha256 = &image.source.sha256;
+            (!self.images.cache.contains(sha256) && !self.images.failed.contains(sha256))
+                .then(|| BlobRef::clone(&image.source))
+        });
+        if let Some(source) = next
+            && let Ok(permit) = actions.try_reserve()
+        {
+            self.images.fetching = Some(source.sha256.clone());
+            permit.send(Action::FetchImage(source));
+        }
+    }
+
+    /// Keep an image the worker made ready, or remember that it cannot be drawn.
+    pub(super) fn image_fetched(
+        &mut self,
+        sha256: String,
+        outcome: Option<Result<Arc<Prepared>, String>>,
+    ) {
+        if self.images.fetching.as_deref() == Some(sha256.as_str()) {
+            self.images.fetching = None;
+        }
+        match outcome {
+            Some(Ok(prepared)) => {
+                let dimensions = prepared.dimensions;
+                self.images.cache.insert(sha256.as_str().into(), prepared);
+                self.transcript
+                    .set_images_prepared(vec![(sha256, Some(dimensions))]);
+            }
+            Some(Err(_)) => {
+                self.images.failed.insert(sha256.clone());
+                self.transcript.set_images_prepared(vec![(sha256, None)]);
+            }
+            // A lost connection: the image is read again when it is next wanted.
+            None => {}
+        }
+    }
+
+    /// Find the images in view in a fullscreen frame whose transcript rows from `top` fill
+    /// `area`, and clear the cells they cover, before overlays draw. An image is placed only
+    /// while the client holds it; until then its first row shows its fallback line.
+    pub(super) fn find_images(&mut self, buffer: &mut Buffer, area: Rect, top: usize) {
+        self.images.candidates.clear();
+        if !self.image_display().shown {
+            return;
+        }
+        let mut y = 0;
+        while y < area.height {
+            let Some(RowSource {
+                image:
+                    Some(ImageRow {
+                        source,
+                        row,
+                        fit: Some(fit),
+                    }),
+                ..
+            }) = self.view.sources.get(top + usize::from(y))
+            else {
+                y += 1;
+                continue;
+            };
+            let (source, hidden, fit) = (source.clone(), *row, *fit);
+            // The image's rows that follow in view.
+            let mut visible = 1;
+            while y + visible < area.height
+                && self
+                    .view
+                    .sources
+                    .get(top + usize::from(y + visible))
+                    .and_then(|source| source.image.as_ref())
+                    .is_some_and(|image| image.source == source && image.row == hidden + visible)
+            {
+                visible += 1;
+            }
+            if let Some((id, prepared)) = self.images.cache.get(&source.sha256) {
+                let columns = fit.columns.min(area.width);
+                let cells = Rect::new(area.x, area.y + y, columns, visible);
+                for position in cells.positions() {
+                    if let Some(cell) = buffer.cell_mut(position) {
+                        cell.reset();
+                    }
+                }
+                self.images.candidates.push(Placement {
+                    key: source.sha256.as_str().into(),
+                    id,
+                    x: cells.x,
+                    y: cells.y,
+                    fit,
+                    crop: Crop { hidden, visible },
+                    dimensions: prepared.dimensions,
+                    cells: 0,
+                });
+            }
+            y += visible;
+        }
+    }
+
+    /// Once overlays have drawn over the fullscreen frame of `size`, decide what the terminal
+    /// needs: nothing when the images in view are where they were and nothing was drawn under
+    /// them, otherwise their placements again, after the text. An image the search box
+    /// (`covered`) overlaps is not placed, as the reference agent hides images under an overlay;
+    /// the images go over the flashes, the selection and the jump button, as there.
+    pub(super) fn place_images(
+        &mut self,
+        buffer: &Buffer,
+        size: (u16, u16),
+        covered: Option<Rect>,
+    ) {
+        let mut placements = std::mem::take(&mut self.images.candidates);
+        placements.retain_mut(|placement| {
+            let area = Rect::new(
+                placement.x,
+                placement.y,
+                placement
+                    .fit
+                    .columns
+                    .min(buffer.area.width.saturating_sub(placement.x)),
+                placement.crop.visible,
+            );
+            if covered.is_some_and(|covered| covered.intersects(area)) {
+                return false;
+            }
+            let mut hasher = DefaultHasher::new();
+            for position in area.positions() {
+                if let Some(cell) = buffer.cell(position) {
+                    cell.symbol().hash(&mut hasher);
+                    cell.style().hash(&mut hasher);
+                }
+            }
+            placement.cells = hasher.finish();
+            true
+        });
+        let images = &mut self.images;
+        // A new size clears the screen, which may free what the terminal held.
+        let cleared = images.size.replace(size) != Some(size);
+        if cleared {
+            images.uploaded.clear();
+            images.placed.clear();
+        }
+        if cleared || placements != images.placed {
+            if !images.placed.is_empty() {
+                images.commands.push_str(kitty::DELETE_PLACEMENTS);
+            }
+            for placement in &placements {
+                if images.uploaded.insert(placement.id)
+                    && let Some((_, prepared)) = images.cache.get(&placement.key)
+                {
+                    images
+                        .commands
+                        .push_str(&kitty::transmit(placement.id, &prepared.base64));
+                }
+                images.commands.push_str(&format!(
+                    "\x1b[{};{}H{}",
+                    placement.y + 1,
+                    placement.x + 1,
+                    kitty::place(
+                        placement.id,
+                        placement.fit,
+                        placement.dimensions,
+                        placement.crop
+                    )
+                ));
+            }
+            images.placed = placements;
+        }
+        let in_view: HashSet<Arc<str>> = images
+            .placed
+            .iter()
+            .map(|placement| placement.key.clone())
+            .collect();
+        for id in images.cache.trim(|key| in_view.contains(key)) {
+            if images.uploaded.remove(&id) {
+                images.commands.push_str(&kitty::delete(id));
+            }
+        }
+    }
+
+    /// Whether a fullscreen frame may change images, so it is written as one synchronized
+    /// update with the commands that follow it.
+    pub(super) fn images_engaged(&self) -> bool {
+        !self.images.placed.is_empty() || !self.images.uploaded.is_empty()
+    }
+
+    /// The commands for the terminal after the frame just drawn.
+    pub(super) fn take_image_commands(&mut self) -> String {
+        std::mem::take(&mut self.images.commands)
+    }
+
+    /// Delete every image the terminal holds for fullscreen, before it leaves fullscreen for a
+    /// suspend, an external editor, the regular layout or the shell.
+    pub(super) fn release_images(&mut self) {
+        if self.images.uploaded.is_empty() && self.images.placed.is_empty() {
+            return;
+        }
+        self.images.uploaded.clear();
+        self.images.placed.clear();
+        self.images.size = None;
+        self.images.commands.push_str(kitty::DELETE_ALL);
+        // Tests read the commands instead.
+        #[cfg(not(test))]
+        {
+            use std::io::Write as _;
+            let commands = std::mem::take(&mut self.images.commands);
+            let mut output = std::io::stdout().lock();
+            let _ = output
+                .write_all(commands.as_bytes())
+                .and_then(|()| output.flush());
+        }
+    }
+
+    /// The terminal's cell size, read again after it was resized.
+    pub(super) fn measure_cells(&mut self) {
+        self.images.cell = CellSize::current();
+    }
+}
+
+#[cfg(test)]
+mod tests;

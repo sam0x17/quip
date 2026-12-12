@@ -19,6 +19,7 @@ mod focus;
 mod frame_trace;
 #[cfg(test)]
 mod golden;
+mod images;
 mod input;
 mod interrupt;
 mod keys;
@@ -197,6 +198,7 @@ pub(crate) async fn run(
     // frame and the first theme. tmux is not asked here: only links depend on its answer, and
     // `App::capabilities` asks it when they are first needed.
     app.detect_terminal(terminal_caps::Detector::current());
+    app.measure_cells();
     let mut probe = Probe::query();
     app.apply_theme();
     let mut events = EventStream::new();
@@ -338,7 +340,28 @@ pub(crate) async fn run(
                             terminal.draw_inline_linked(size.width, size.height, lines, links)
                         })
                     } else {
-                        Ok(frames.draw(&mut terminal.terminal, app, dirty)?)
+                        // Images go on after the text, in one synchronized update with it.
+                        use crossterm::{
+                            queue,
+                            terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+                        };
+                        use std::io::Write as _;
+                        let engaged = app.images_engaged();
+                        if engaged {
+                            queue!(terminal.terminal.backend_mut(), BeginSynchronizedUpdate)?;
+                        }
+                        frames.draw(&mut terminal.terminal, app, dirty)?;
+                        let commands = app.take_image_commands();
+                        if engaged || !commands.is_empty() {
+                            let output = terminal.terminal.backend_mut();
+                            if !engaged {
+                                queue!(output, BeginSynchronizedUpdate)?;
+                            }
+                            output.write_all(commands.as_bytes())?;
+                            queue!(output, EndSynchronizedUpdate)?;
+                            output.flush()?;
+                        }
+                        Ok(())
                     }
                 })?;
                 dirty = false;
@@ -418,6 +441,9 @@ pub(crate) async fn run(
         }
     }
     app.finish_preference_writes(&actions).await;
+    if layout == TerminalMode::Fullscreen {
+        app.release_images();
+    }
     let size = terminal.terminal.size()?;
     let lines = app.exit_document(size.width, size.height);
     let links = app.composed_links();
@@ -683,6 +709,8 @@ struct App {
     /// What the terminal can show: inline images, OSC 8 links and 24-bit color. Inside tmux,
     /// links here stay off until `App::capabilities` has asked tmux, so read them through it.
     capabilities: TerminalCapabilities,
+    /// Tool-result images the client read and what the terminal holds of them.
+    images: images::Images,
     /// Resolves `capabilities` again when `[ui.terminal]` changes. `run` sets it; without it,
     /// as in tests, the capabilities stay as they are.
     detector: Option<terminal_caps::Detector>,
@@ -823,6 +851,7 @@ impl Default for App {
             theme: ThemeController::default(),
             held_errors: Vec::new(),
             capabilities: TerminalCapabilities::default(),
+            images: images::Images::default(),
             detector: None,
             presentation: crate::Presentation::default(),
             theme_paths: Vec::new(),
@@ -1262,6 +1291,7 @@ impl App {
             }
             Event::Resize(width, height) => {
                 self.note_size(width, height);
+                self.measure_cells();
                 (false, true)
             }
             Event::FocusLost => (false, self.focus_lost()),
@@ -1275,6 +1305,9 @@ impl App {
     fn before_terminal_stop(&mut self) {
         self.search = None;
         self.reset_pointer();
+        if self.fullscreen {
+            self.release_images();
+        }
     }
 
     /// Settings modal clicks and wheel, then the jump button, mouse selection
@@ -1939,6 +1972,7 @@ impl App {
                 self.ask_import_directory(recorded, fallback);
             }
             Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
+            Update::ImageFetched(sha256, outcome) => self.image_fetched(sha256, outcome),
             Update::Copied(result) => self.copied(result),
             Update::LinkFailed(error) => self.link_failed(error),
             Update::DirectoryMissing(question) => self.ask_directory(question),

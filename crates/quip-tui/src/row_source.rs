@@ -5,9 +5,13 @@
 //! source text and whether the next row continues the same line after a soft wrap. A copy then
 //! joins wrapped rows into their line and leaves out padding, borders, gutters and markers. They
 //! also record the columns of each link on the row, which the terminal draws as an OSC 8 link
-//! and a fullscreen click opens.
+//! and a fullscreen click opens, and the rows of a tool result's inline image.
 
-use crate::links::{LinkSpan, RowLinks};
+use crate::{
+    images::Fit,
+    links::{LinkSpan, RowLinks},
+};
+use quip_types::BlobRef;
 use std::sync::Arc;
 
 /// One drawn row's source. The default is a row without provenance, which a copy takes whole,
@@ -44,6 +48,22 @@ pub(crate) struct RowSource {
     /// The links on the row, by display column. Rows get them only while the terminal shows
     /// links.
     pub(crate) links: RowLinks,
+    /// The row is one of the rows a tool result's image covers, or the line that stands for an
+    /// image whose size is not known yet.
+    pub(crate) image: Option<ImageRow>,
+}
+
+/// A row of a tool result's inline image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImageRow {
+    /// The stored image.
+    pub(crate) source: Arc<BlobRef>,
+    /// Which of the image's rows this is, from 0. The first holds the image's fallback line
+    /// until the terminal draws the image over it.
+    pub(crate) row: u16,
+    /// The cells the image covers from its first row, or `None` on the fallback line of an
+    /// image whose size the client does not know yet.
+    pub(crate) fit: Option<Fit>,
 }
 
 /// One cell of a drawn table row.
@@ -68,6 +88,7 @@ impl RowSource {
         nest: None,
         cells: None,
         links: None,
+        image: None,
     };
 
     /// A row whose source text starts at `start`.
@@ -82,6 +103,7 @@ impl RowSource {
             nest: None,
             cells: None,
             links: None,
+            image: None,
         }
     }
 

@@ -14,6 +14,7 @@ pub use clipboard::macos::write_macos_clipboard;
 mod editor;
 pub mod external_editor;
 mod goal;
+mod images;
 mod keymap;
 mod links;
 mod markdown;
