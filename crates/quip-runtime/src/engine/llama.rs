@@ -456,8 +456,10 @@ struct Prepared {
     preset_digest: String,
     /// A probe router's engine claim on its probe.
     probe_claim: Option<crate::engine::ProbeEngineClaim>,
-    /// How the preset divides the model among the GPUs.
-    layout: GpuLayout,
+    /// What each load must put where, as the preset divides the model
+    /// among the GPUs, which the router's placement check judges its loads
+    /// by; a launch without a GPU gets the one-GPU expectation.
+    expected: placement::Expectation,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -613,7 +615,7 @@ impl LlamaEngine {
             api_key,
             lease_directory,
             preset_digest,
-            layout,
+            expected,
             ..
         } = config.prepare(device.as_ref()).await?;
         let Spawned {
@@ -629,22 +631,15 @@ impl LlamaEngine {
             owned: owned.clone(),
         };
         // Only GPU offload is checked for placement; the CPU profile holds
-        // everything in host memory by design.
+        // everything in host memory by design. The report stream reads a
+        // row for each GPU the expectation names.
         let reports = device
             .as_ref()
-            .map(|device| placement::MemoryReports::for_gpus(device.gpus.len()));
+            .map(|_| placement::MemoryReports::for_gpus(expected.gpus()));
         let offload = device
             .zip(reports.clone())
             .map(|(device, reports)| load::Offload {
-                placement: placement::PlacementCheck::expecting(
-                    layout.expectation(
-                        &device,
-                        config.placement,
-                        config.compute(true),
-                        config.context_tokens,
-                    ),
-                    reports,
-                ),
+                placement: placement::PlacementCheck::expecting(expected, reports),
                 gpu: device.read,
                 expected: vram::ExpectedVram::open(
                     &lease_directory,
@@ -1152,13 +1147,22 @@ impl LlamaConfig {
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
+        let expected = match device {
+            Some(device) => layout.expectation(
+                device,
+                self.placement,
+                self.compute(true),
+                self.context_tokens,
+            ),
+            None => placement::Expectation::one(self.placement),
+        };
         Ok(Prepared {
             command,
             api_key: key,
             lease_directory,
             preset_digest,
             probe_claim,
-            layout,
+            expected,
         })
     }
 }
@@ -1187,7 +1191,7 @@ impl LlamaConfig {
             Arc::new(|| Err("no GPU in this test".into())),
         )?;
         let Prepared {
-            command, layout, ..
+            command, expected, ..
         } = self.prepare_blocking(Some(&set))?;
         let visible = command
             .as_std()
@@ -1196,7 +1200,7 @@ impl LlamaConfig {
             .and_then(|(_, value)| value?.to_str().map(str::to_owned))
             .unwrap_or_default();
         let preset = fs::read_to_string(self.working_directory.join("models.ini"))?;
-        let digest = capacity_digest(&preset, self.placement, layout.gpus);
+        let digest = capacity_digest(&preset, self.placement, expected.gpus());
         Ok((preset, visible, digest))
     }
 }

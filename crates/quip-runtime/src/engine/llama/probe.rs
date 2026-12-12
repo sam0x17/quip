@@ -182,18 +182,9 @@ impl ProbeRouter {
             api_key,
             preset_digest,
             probe_claim,
-            layout,
+            expected,
             ..
         } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
-        let expected = match &device {
-            Some(device) => layout.expectation(
-                device,
-                config.placement,
-                config.compute(true),
-                config.context_tokens,
-            ),
-            None => placement::Expectation::one(config.placement),
-        };
         let Spawned {
             child,
             pid,

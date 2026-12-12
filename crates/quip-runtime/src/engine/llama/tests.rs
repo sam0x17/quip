@@ -102,11 +102,11 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
         lease_directory,
         preset_digest,
         probe_claim,
-        layout,
+        expected,
     } = config
         .prepare_blocking(Some(&device(unreadable_gpu())))
         .unwrap();
-    assert_eq!(layout, GpuLayout::one());
+    assert_eq!(expected, placement::Expectation::one(config.placement));
     assert!(probe_claim.is_none());
     assert_eq!(key.len(), 64);
     let root = &config.working_directory;
@@ -609,13 +609,8 @@ fn a_split_without_a_gpus_total_memory_does_not_launch() {
     let root = private_temp();
     let config = fixture(root.path());
     fs::write(&config.executable, []).unwrap();
-    let mut set = device(unreadable_gpu());
-    set.gpus.push(LaunchedGpu {
-        uuid: "GPU-00000002-2345-6789-abcd-ef0123456789".into(),
-        label: "GPU 1 (GPU-00000002…)".into(),
-        memory_total_mib: None,
-        qualified: true,
-    });
+    let mut set = two_gpus(unreadable_gpu());
+    set.gpus[1].memory_total_mib = None;
     let Err(error) = config.prepare_blocking(Some(&set)) else {
         panic!("staged a split without a GPU's total");
     };
@@ -627,10 +622,7 @@ fn a_split_without_a_gpus_total_memory_does_not_launch() {
     assert!(!config.working_directory.join("models.ini").exists());
     // With it, the split stages, with each GPU's UUID in CUDA order.
     set.gpus[1].memory_total_mib = Some(24_564);
-    let Prepared {
-        command, layout, ..
-    } = config.prepare_blocking(Some(&set)).unwrap();
-    assert_eq!(layout, split_layout());
+    let Prepared { command, .. } = config.prepare_blocking(Some(&set)).unwrap();
     assert!(command.as_std().get_envs().any(|variable| variable
         == (
             OsStr::new("CUDA_VISIBLE_DEVICES"),
@@ -656,6 +648,116 @@ pub(super) fn two_gpus(read: GpuRead) -> GpuSet {
         qualified: true,
     });
     set
+}
+
+/// The placement expectation of a split of the fixture's weights across
+/// [`two_gpus`], each GPU with `model_bytes`, pipeline parallelism expected
+/// at `pipeline_context` tokens.
+fn split_expectation(
+    weights: WeightPlacement,
+    model_bytes: [Option<u64>; 2],
+    pipeline_context: Option<u64>,
+) -> placement::Expectation {
+    placement::Expectation {
+        weights,
+        split: Some(placement::SplitExpectation {
+            gpus: ["GPU 0 (GPU-00000001…)", "GPU 1 (GPU-00000002…)"]
+                .into_iter()
+                .zip(model_bytes)
+                .map(|(label, model_bytes)| placement::GpuShare {
+                    label: label.into(),
+                    model_bytes,
+                })
+                .collect(),
+            pipeline_context,
+            copy_bytes_per_token: placement::PIPELINE_COPY_BYTES_PER_TOKEN,
+        }),
+    }
+}
+
+/// What every load of a launch must put where. One GPU keeps its check. A
+/// full-offload split checks each GPU's share of the weights, its blocks
+/// and the output layer on the last, and with pipeline parallelism on
+/// whether llama.cpp kept it at the launch's context; partial offload
+/// leaves the shares to llama.cpp's fit and expects no pipeline
+/// parallelism.
+#[test]
+fn a_split_expects_each_gpus_share_and_its_pipeline_parallelism() {
+    let weights = fixture(&private_temp().keep()).placement;
+    assert_eq!(
+        GpuLayout::one().expectation(
+            &device(unreadable_gpu()),
+            weights,
+            Compute::FullOffload,
+            184_320
+        ),
+        placement::Expectation::one(weights)
+    );
+    let set = two_gpus(unreadable_gpu());
+    let on = GpuLayout {
+        pipeline: PipelineMode::On,
+        ..split_layout()
+    };
+    let off = GpuLayout {
+        pipeline: PipelineMode::Off,
+        ..on.clone()
+    };
+    let shares = fake_router::split_shares(&[20, 22]);
+    assert_eq!(on.shares, shares);
+    let full = [Some(shares[0]), Some(shares[1])];
+    let expected = on.expectation(&set, weights, Compute::FullOffload, 262_144);
+    assert_eq!(expected, split_expectation(weights, full, Some(262_144)));
+    assert_eq!(expected.gpus(), 2);
+    assert_eq!(
+        off.expectation(&set, weights, Compute::FullOffload, 262_144),
+        split_expectation(weights, full, None)
+    );
+    for layout in [&on, &off] {
+        assert_eq!(
+            layout.expectation(&set, weights, Compute::PartialOffload, 262_144),
+            split_expectation(weights, [None, None], None)
+        );
+    }
+}
+
+/// Production and probe routers judge every load by the expectation their
+/// staged launch carries, and read a report row for each GPU it names: on
+/// two GPUs with full offload each GPU's share, and pipeline parallelism at
+/// the launch's context when the split runs with it; with partial offload
+/// neither. A CPU launch and a launch on one GPU expect today's check.
+#[test]
+fn a_staged_split_carries_each_gpus_share_to_its_placement_check() {
+    let staged = |device: Option<GpuSet>, allow_partial_offload| {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.context_tokens = 262_144;
+        config.allow_partial_offload = allow_partial_offload;
+        fs::write(&config.executable, []).unwrap();
+        let Prepared { expected, .. } = config.prepare_blocking(device.as_ref()).unwrap();
+        (config.placement, expected)
+    };
+    let shares = fake_router::split_shares(&[20, 22]);
+    let (weights, full) = staged(Some(two_gpus(unreadable_gpu())), false);
+    assert_eq!(
+        full,
+        split_expectation(
+            weights,
+            [Some(shares[0]), Some(shares[1])],
+            (PIPELINE_MODE == PipelineMode::On).then_some(262_144)
+        )
+    );
+    assert_eq!(full.gpus(), 2);
+    let (weights, partial) = staged(Some(two_gpus(unreadable_gpu())), true);
+    assert_eq!(partial, split_expectation(weights, [None, None], None));
+    for (device, partial) in [
+        (Some(device(unreadable_gpu())), false),
+        (None, false),
+        (None, true),
+    ] {
+        let (weights, expected) = staged(device, partial);
+        assert_eq!(expected, placement::Expectation::one(weights));
+        assert_eq!(expected.gpus(), 1);
+    }
 }
 
 #[test]
