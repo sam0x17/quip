@@ -37,11 +37,14 @@ toml_edit = { version = "0.23", default-features = false, features = ["parse"] }
 time = { workspace = true, features = ["local-offset"] }
 tempfile.workspace = true
 rustix = { workspace = true, features = ["termios"] }
+# Decodes JPEG, GIF and WebP tool-result images and encodes them as PNG for the kitty graphics
+# protocol, which takes PNG only.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL"] }
-image = { version = "=0.25.10", default-features = false, features = ["tiff", "png"] }
+image = { version = "=0.25.10", default-features = false, features = ["tiff"] }
 
 [features]
 # The hidden `bench` module: a headless client over ratatui's test backend
