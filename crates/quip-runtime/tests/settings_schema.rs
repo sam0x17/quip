@@ -389,6 +389,107 @@ fn the_retry_table_writes_only_changed_keys_and_bounds_its_values() {
     assert_eq!(fs::read(settings_file(root.path())).unwrap(), before);
 }
 
+/// Each `[retry]` key is written exactly when it differs from its default.
+/// The values are taken from the defaults rather than fixed, so the rule
+/// holds whatever the baseline policy is, `enabled` included: a save that
+/// turns retries on over a baseline that has them off must still write it.
+#[test]
+fn each_retry_key_is_written_only_when_it_differs_from_its_default() {
+    let defaults = RetrySettings::default();
+    let cases = [
+        (
+            "enabled",
+            RetrySettings {
+                enabled: !defaults.enabled,
+                ..defaults
+            },
+            (!defaults.enabled).to_string(),
+            defaults.enabled.to_string(),
+        ),
+        (
+            "max_retries",
+            RetrySettings {
+                max_retries: defaults.max_retries + 1,
+                ..defaults
+            },
+            (defaults.max_retries + 1).to_string(),
+            defaults.max_retries.to_string(),
+        ),
+        (
+            "base_delay_ms",
+            RetrySettings {
+                base_delay_ms: defaults.base_delay_ms / 2,
+                ..defaults
+            },
+            (defaults.base_delay_ms / 2).to_string(),
+            defaults.base_delay_ms.to_string(),
+        ),
+        (
+            "max_delay_ms",
+            RetrySettings {
+                max_delay_ms: defaults.max_delay_ms * 2,
+                ..defaults
+            },
+            (defaults.max_delay_ms * 2).to_string(),
+            defaults.max_delay_ms.to_string(),
+        ),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let (store, mut saved) = store_with(root.path(), COMMENTED);
+    let plain = saved.settings.clone();
+    for (key, retry, changed, default) in cases {
+        let line = format!("{key} = {changed}");
+        let written = Settings {
+            retry,
+            ..Settings::default()
+        }
+        .to_toml()
+        .unwrap();
+        assert_eq!(retry_table(&written), Some(line.clone()), "{written}");
+
+        let mut settings = saved.settings.clone();
+        settings.retry = retry;
+        let updated = store.update(&saved.stamp, settings).unwrap();
+        assert_eq!(updated.settings.retry, retry);
+        assert_eq!(
+            retry_table(&updated.toml),
+            Some(line.clone()),
+            "{}",
+            updated.toml
+        );
+        let reset = store
+            .set(&updated.stamp, &format!("retry.{key}"), Some(&default))
+            .unwrap();
+        assert!(reset.settings.retry.is_default());
+        assert!(!reset.toml.contains("retry"), "{}", reset.toml);
+
+        let set = store
+            .set(&reset.stamp, &format!("retry.{key}"), Some(&changed))
+            .unwrap();
+        assert_eq!(set.settings.retry, retry);
+        assert_eq!(retry_table(&set.toml), Some(line.clone()), "{}", set.toml);
+        let mut settings = set.settings.clone();
+        settings.retry = defaults;
+        let restored = store.update(&set.stamp, settings).unwrap();
+        assert!(!restored.toml.contains("retry"), "{}", restored.toml);
+        assert_eq!(restored.settings, plain_with_revision(&plain, &restored));
+        saved = restored;
+    }
+}
+
+/// The lines of `document`'s `[retry]` table up to the first line that is
+/// not a key, if it has the table.
+fn retry_table(document: &str) -> Option<String> {
+    let (_, table) = document.split_once("[retry]\n")?;
+    Some(
+        table
+            .lines()
+            .take_while(|line| line.contains(" = "))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 /// `plain` as `saved` stores it: the same settings at the saved revision.
 fn plain_with_revision(plain: &Settings, saved: &SettingsSnapshot) -> Settings {
     Settings {

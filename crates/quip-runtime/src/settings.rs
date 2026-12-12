@@ -262,7 +262,7 @@ impl CapacitySettings {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetrySettings {
-    #[serde(skip_serializing_if = "is_enabled")]
+    #[serde(skip_serializing_if = "RetrySettings::is_default_enabled")]
     pub enabled: bool,
     /// Retries per failed request, at most [`quip_types::MAX_MODEL_RETRIES`].
     #[serde(skip_serializing_if = "RetrySettings::is_default_max_retries")]
@@ -295,6 +295,10 @@ impl RetrySettings {
 
     pub fn is_default(&self) -> bool {
         *self == Self::DEFAULT
+    }
+
+    fn is_default_enabled(value: &bool) -> bool {
+        *value == Self::DEFAULT.enabled
     }
 
     fn is_default_max_retries(value: &u32) -> bool {
