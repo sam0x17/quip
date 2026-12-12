@@ -316,7 +316,7 @@ fn the_catalog_carries_what_an_install_takes() {
             // started, so the space is read where it would be made.
             assert!(facts.free_bytes.is_some_and(|free| free > 0), "{id}");
             assert!(facts.margin_bytes > 0, "{id}");
-            assert_eq!(facts.license, None, "{id}");
+            assert_eq!(facts.license.as_deref(), Some("Apache-2.0"), "{id}");
             assert_eq!(
                 facts.quantization.as_deref(),
                 (platform == Platform::LinuxGguf).then_some("Q3_K_M"),

@@ -12,7 +12,6 @@
 
 
 
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
  Install model
@@ -24,6 +23,7 @@
  Download      62.1 GB
  Free disk     needs 33.2 GB more free in /home/fixture/.local/share/quip/models/qwen4-standard, with the 2.1 GB the
                Quip service keeps free
+ License       Apache-2.0
  Quantization  Q3_K_M, the one Quip offers on this platform
 
  The Quip service downloads it from Hugging Face, verifies every file against its pinned SHA-256 and keeps going when

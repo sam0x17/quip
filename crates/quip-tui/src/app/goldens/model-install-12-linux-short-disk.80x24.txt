@@ -11,6 +11,7 @@
  Free disk     needs 33.2 GB more free in
                /home/fixture/.local/share/quip/models/qwen4-standard, with the
                2.1 GB the Quip service keeps free
+ License       Apache-2.0
  Quantization  Q3_K_M, the one Quip offers on this platform
 
  ▸ Install
@@ -18,7 +19,6 @@
    Back
 
  ↑↓ navigate  enter select  esc close
-
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
 0.0%/1.0M (auto)                                 (oMLX) qwen4-abliterated • high

@@ -7,7 +7,7 @@ use crate::{
         tests::{key, panel_text},
     },
     network::Update,
-    settings::{CatalogModelState, CuratedModels, ModelCatalog, ModelSwitch},
+    settings::{CatalogModel, CatalogModelState, CuratedModels, ModelCatalog, ModelSwitch},
 };
 use quip_types::{ModelFailureKind, ModelJobFailure, ModelJobId, ModelJobProgress};
 
@@ -194,6 +194,7 @@ fn enter_on_an_available_row_opens_the_install_confirmation() {
         " Commit        0123456789abcdef0123456789abcdef01234567",
         " Download      49.8 GB (12.3 GB of 62.1 GB already here)",
         " Free disk     762.6 GB after the install, in /Users/fixture/.quip/models/qwen4-standard",
+        " License       Apache-2.0",
         " ▸ Install",
         "   Back",
         " ↑↓ navigate  enter select  esc close",
@@ -203,10 +204,7 @@ fn enter_on_an_available_row_opens_the_install_confirmation() {
             "missing {row:?} in\n{text}"
         );
     }
-    assert!(
-        !text.contains("License") && !text.contains("Quantization"),
-        "{text}"
-    );
+    assert!(!text.contains("Quantization"), "{text}");
     assert!(
         flat(&text).contains(
             "The Quip service downloads it from Hugging Face, verifies every file against its \
@@ -251,16 +249,23 @@ fn enter_on_an_available_row_opens_the_install_confirmation() {
 fn the_confirmation_says_what_the_install_takes() {
     let mut standard = catalog_model("qwen4-standard", NAME, CatalogModelState::NotDownloaded);
     standard.install.free_bytes = Some(30_000_000_000);
-    standard.install.license = Some("Apache-2.0".into());
     standard.install.quantization = Some("Q3_K_M".into());
-    let mut app = managed_panel(CatalogModelState::NotDownloaded);
-    app.set_model_catalog(Some(ModelCatalog::Managed(CuratedModels {
-        models: vec![standard],
-        switch: ModelSwitch::Setup,
-    })));
-    let (actions, _messages) = mpsc::channel(16);
-    app.command("/model install qwen4-standard", &actions);
-    let text = screen(&app, 110);
+    let confirm = |model: &CatalogModel| {
+        let mut app = managed_panel(CatalogModelState::NotDownloaded);
+        app.set_model_catalog(Some(ModelCatalog::Managed(CuratedModels {
+            models: vec![model.clone()],
+            switch: ModelSwitch::Setup,
+        })));
+        let (actions, _messages) = mpsc::channel(16);
+        app.command("/model install qwen4-standard", &actions);
+        screen(&app, 110)
+    };
+    let mut unlicensed = standard.clone();
+    unlicensed.install.license = None;
+    let text = confirm(&unlicensed);
+    assert!(text.contains(" Download      62.1 GB"), "{text}");
+    assert!(!text.contains("License"), "{text}");
+    let text = confirm(&standard);
     for row in [
         " Download      62.1 GB",
         " License       Apache-2.0",

@@ -1,4 +1,5 @@
 
+
 ────────────────────────────────────────────────────────────────────────────────
 
  Install model
@@ -10,15 +11,14 @@
  Download      49.8 GB (12.3 GB of 62.1 GB already here)
  Free disk     762.6 GB after the install, in
                /Users/fixture/.quip/models/qwen4-standard
-
- The Quip service downloads it from Hugging Face, verifies every file against
- its pinned SHA-256 and keeps going when this terminal closes.
+ License       Apache-2.0
 
  ▸ Install
 
    Back
 
  ↑↓ navigate  enter select  esc close
+
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
 0.0%/1.0M (auto)                                 (oMLX) qwen4-abliterated • high

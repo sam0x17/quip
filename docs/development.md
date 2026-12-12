@@ -7717,9 +7717,11 @@ name, then `ID`, `Repository` and `Commit` (the pinned revision), `Download`
 (what is left, as `49.8 GB (12.3 GB of 62.1 GB already here)`, or `nothing:
 every file is here and needs only verifying`), `Free disk` (what is left after
 the install where the files go, or, in the warning color, how much more it
-needs with the margin the service keeps free), `License` when the catalog
-names one, and on Linux `Quantization` (`Q3_K_M, the one Quip offers on this
-platform`), with **Install** and **Back**. The host computes these from the
+needs with the margin the service keeps free), `License` (the license the
+catalog records for the model, `Apache-2.0` for both Qwen4 models), and on
+Linux `Quantization` (`Q3_K_M, the one Quip offers on this platform`), with
+**Install** and **Back**. A terminal too short for every line leaves out the
+sentence about the Quip service first. The host computes these from the
 same receipts and catalog as `quip model available`, so the TUI never reads
 the catalog itself. Install sends `ModelCommand::Install` with a new command
 ID and shows **Downloading model**: the job's message, a 40-cell bar with the
