@@ -594,3 +594,44 @@ async fn a_stopping_daemon_leaves_the_totals_to_read_again() {
     .await
     .unwrap();
 }
+
+/// The statistics of a large chat whose journal is not cached take longer
+/// than the worker's usual two seconds for a request; the refresh waits for
+/// them instead of failing and closing the connection.
+#[tokio::test]
+async fn a_slow_reading_is_waited_for() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let nodes = replies(&branch, None, &[usage(100, 10, 0, 0)]);
+        let before = vec![get_session(&session), branch_at(&branch, head(&nodes), 2)];
+        let after = vec![
+            read_branch(&nodes),
+            active_run(None),
+            queued_inputs(),
+            mailbox(),
+        ];
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, before).await;
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::GetSessionStats { session_id } if session_id == id
+            ));
+            tokio::time::sleep(REQUEST_TIMEOUT + Duration::from_millis(200)).await;
+            reply_result(&mut stream, &request, counting(usage(100, 10, 0, 0))).await;
+            serve(&mut stream, after).await;
+            finished(stream).await;
+        });
+        let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
+        worker.refresh().await.unwrap();
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(100, 10, 0, 0)))]);
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

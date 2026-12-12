@@ -20,11 +20,19 @@ use quip_types::{
     ServerResult, SessionId, TokenUsage, is_shutdown_refusal,
 };
 use serde_json::Value;
+use std::time::Duration;
 
 /// How often the statistics are read when the chat keeps growing while they
 /// are read. The last reading then stands, which can miss what one reply
 /// adds while it is answered.
 const READS: usize = 3;
+
+/// How long one reading may take. The statistics read every node of the
+/// chat, which for a large chat whose journal is not in the page cache takes
+/// seconds (4.3 s on the performance harness's 10M-token chat on a loaded
+/// Mac), beyond the worker's usual limit for a request, whose expiry would
+/// close the connection and fail the attach.
+const STATS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The attached chat's totals, the node they end at, and what the client was
 /// last sent.
@@ -169,7 +177,8 @@ impl Worker {
         &mut self,
         session_id: SessionId,
     ) -> Result<Option<TokenUsage>, TuiError> {
-        match self.ask(ClientAction::GetSessionStats { session_id }).await {
+        let stats = ClientAction::GetSessionStats { session_id };
+        match self.ask_within(stats, STATS_TIMEOUT).await {
             Ok(ServerResult::SessionStats(stats)) => Ok(Some(stats.usage)),
             Ok(_) => Ok(None),
             Err(TuiError::Runtime(RuntimeError::Remote(error))) if !is_shutdown_refusal(&error) => {
