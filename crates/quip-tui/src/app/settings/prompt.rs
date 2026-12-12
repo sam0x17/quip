@@ -327,8 +327,13 @@ impl crate::app::App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::settings::{Effect, MainRow, tests::fixture};
+    use crate::app::{
+        App,
+        settings::{Effect, MainRow, tests::fixture},
+    };
     use crossterm::event::KeyModifiers;
+    use quip_runtime::RuntimePaths;
+    use std::sync::Arc;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -583,25 +588,75 @@ mod tests {
         assert_eq!(modal.draft.system_prompt, format!("{original}\nmore\n"));
     }
 
-    /// With an editor configured, Enter writes the prompt to a private file
-    /// and hands the terminal over; the editor's result lands in the draft.
+    /// A settings source whose `external_editor` names an editor.
+    struct SavedEditor;
+
+    impl crate::settings::Source for SavedEditor {
+        fn open(&self, _: &RuntimePaths) -> Result<crate::settings::Snapshot, String> {
+            Err("this source only names an editor".into())
+        }
+
+        fn external_editor(&self, _: &RuntimePaths) -> Result<Option<String>, String> {
+            Ok(Some("an-editor --wait".into()))
+        }
+    }
+
+    /// The terminal's editor handoff, step by step as its loop takes it:
+    /// Enter on a prompt over 64 KiB asks for the editor the settings name,
+    /// the terminal takes the prompt's private file and reads it up to the
+    /// prompt's read limit, and the result lands in the draft, never in the
+    /// chat's composer. A refused result stays in the panel. Afterwards the
+    /// handoff is the composer's again.
     #[test]
-    fn a_configured_editor_receives_the_prompt_and_returns_the_draft() {
+    fn the_terminal_hands_a_long_prompt_to_the_editor_and_back_to_the_draft() {
         let (_, mut modal) = fixture(false);
         let prompt = long_prompt(800);
         modal.draft.system_prompt = prompt.clone();
-        assert!(modal.open_long_prompt(Some("an-editor --wait".into())));
-        let mut app = crate::app::App {
+        let mut app = App {
             settings: Some(modal),
-            ..crate::app::App::default()
+            paths: Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap()),
+            settings_source: Some(Arc::new(SavedEditor)),
+            ..App::default()
         };
-        let edit = app.take_prompt_edit().expect("the prepared edit");
-        assert!(app.edits_prompt());
-        assert_eq!(edit.program(), "an-editor");
-        app.finish_prompt_edit(Ok(format!("{prompt}Rule 801.\n")));
-        assert!(!app.edits_prompt());
+        let (actions, _) = tokio::sync::mpsc::channel(1);
+        let enter = |app: &mut App| {
+            let modal = app.settings.as_mut().unwrap();
+            modal.selected = modal.main_index(MainRow::Prompt);
+            let effect = modal.key(key(KeyCode::Enter));
+            assert_eq!(effect, Effect::EditPrompt);
+            app.settings_effect(effect, &actions);
+            assert!(std::mem::take(&mut app.input.edit_external));
+            let edit = app.prepare_external_editor().expect("the prompt's edit");
+            assert_eq!(edit.program(), "an-editor");
+            assert_eq!(app.external_editor_limit(), PROMPT_READ_LIMIT);
+        };
+
+        enter(&mut app);
+        app.finish_external_edit(Ok(format!("{prompt}Rule 801.\n")));
         let modal = app.settings.as_ref().unwrap();
         assert_eq!(modal.draft.system_prompt, format!("{prompt}Rule 801.\n"));
+        assert_eq!(modal.error, None);
+        assert_eq!(app.editor.text(), "");
+
+        enter(&mut app);
+        app.finish_external_edit(Err(external_editor::Error::TextTooLong(PROMPT_READ_LIMIT)));
+        let modal = app.settings.as_ref().unwrap();
+        assert_eq!(modal.draft.system_prompt, format!("{prompt}Rule 801.\n"));
+        assert!(
+            modal
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("The custom prompt is more than ")),
+            "{:?}",
+            modal.error
+        );
+        assert_eq!(app.editor.text(), "");
+
         assert!(app.take_prompt_edit().is_none());
+        assert_eq!(app.external_editor_limit(), crate::editor::MAX_INPUT_BYTES);
+        assert_eq!(
+            app.prepare_external_editor().err().as_deref(),
+            Some("Wait for the chat to open before launching an external editor.")
+        );
     }
 }
