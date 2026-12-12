@@ -238,6 +238,9 @@ pub(super) fn attached_worker(
         context_revision: 1,
         ..branch.clone()
     });
+    // Shown with totals the daemon did not count, so refreshes read no
+    // statistics.
+    worker.totals = totals::Totals::uncounted(session.id, branch.id);
     (worker, rx)
 }
 

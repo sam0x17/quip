@@ -799,6 +799,18 @@ journal format or the library APIs.
 
 ### Fixed
 
+- The footer's `↑`, `↓`, `R` and `W` count the whole chat, every branch and
+  the history above the newest page included, from the same totals as
+  `/session`, and the first frame that shows a chat already has them. Before,
+  they counted only the messages this terminal had read on the active branch
+  since the chat opened, so a long chat started from its newest page, another
+  branch started again from that branch's page, and abandoned branches never
+  counted. `↑` now leaves out the cached part of the prompt, which `R` and `W`
+  show, where it counted the whole prompt for Quip's own replies. Replies
+  that arrive afterwards are added as they are read; when more arrive at once
+  than one page holds, the chat is counted again. When the daemon cannot
+  count a chat, the footer counts the messages read, as before.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
 - The footer shows `(detached)` after the directory when the chat's repository
   has a detached `HEAD`, where it showed no branch, and a chat whose directory
   is gone shows the branch of the repository around it. The terminal reads the

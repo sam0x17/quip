@@ -44,6 +44,7 @@ mod settings;
 mod shell;
 mod steps;
 mod supersede;
+mod totals;
 mod transfer;
 mod tree;
 mod trust;
@@ -602,8 +603,7 @@ struct App {
     switching: bool,
     model: Option<String>,
     usage: Option<TokenUsage>,
-    totals: TokenUsage,
-    usage_tail: Option<NodeId>,
+    totals: totals::Totals,
     profile: Option<DisplayProfile>,
     resources: ResourceInventory,
     /// This chat's extension commands, without names reserved by built-ins.
@@ -773,8 +773,7 @@ impl Default for App {
             switching: false,
             model: None,
             usage: None,
-            totals: TokenUsage::default(),
-            usage_tail: None,
+            totals: Default::default(),
             profile: None,
             resources: ResourceInventory::default(),
             extension_commands: Vec::new(),
@@ -1423,8 +1422,7 @@ impl App {
                 self.models = models::Controls::default();
                 self.login = login::Login::default();
                 self.usage = None;
-                self.totals = TokenUsage::default();
-                self.usage_tail = None;
+                self.totals.restart();
                 self.git_branch = git::branch(Path::new(session.effective_cwd()));
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
@@ -1476,8 +1474,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|current| current.id != branch.id)
                     {
-                        self.usage_tail = None;
-                        self.totals = TokenUsage::default();
+                        self.totals.restart();
                         self.usage = None;
                         self.model = None;
                     }
@@ -1572,6 +1569,7 @@ impl App {
                 self.forget_deleted_chat(&session, &notice);
             }
             Update::Branch(branch) => self.branch = Some(branch),
+            Update::Totals { session_id, usage } => self.totals.chat(session_id, usage),
             Update::ToolSummaries(summaries) => {
                 for summary in summaries {
                     self.tool_summaries.insert(summary.call_id.clone(), summary);
@@ -2036,8 +2034,7 @@ impl App {
             self.models = models::Controls::default();
             self.model = None;
             self.usage = None;
-            self.totals = TokenUsage::default();
-            self.usage_tail = None;
+            self.totals = Default::default();
             self.resources = ResourceInventory::default();
             self.input.menu.set_inventory(&self.resources);
             self.extension_commands.clear();
@@ -2125,25 +2122,7 @@ impl App {
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
-        let start = self
-            .usage_tail
-            .and_then(|tail| nodes.iter().position(|node| node.id == tail))
-            .map_or(0, |index| index + 1);
-        for node in &nodes[start..] {
-            let usage = match &node.payload {
-                NodePayload::Message(message) => message.usage.as_ref(),
-                NodePayload::InterruptedAssistant { usage, .. } => usage.as_ref(),
-                NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage)) => Some(usage),
-                _ => None,
-            };
-            if let Some(usage) = usage {
-                self.totals.input = self.totals.input.saturating_add(usage.input);
-                self.totals.output = self.totals.output.saturating_add(usage.output);
-                self.totals.cache_read = self.totals.cache_read.saturating_add(usage.cache_read);
-                self.totals.cache_write = self.totals.cache_write.saturating_add(usage.cache_write);
-            }
-        }
-        self.usage_tail = nodes.last().map(|node| node.id).or(self.usage_tail);
+        self.totals.read(nodes);
         for node in nodes.iter().rev() {
             if let NodePayload::Message(message) = &node.payload
                 && message.role == Role::Assistant

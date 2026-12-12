@@ -1,0 +1,180 @@
+//! The footer's token totals.
+
+use crate::network::totals::{add, counted};
+use quip_types::{ConversationNode, NodeId, SessionId, TokenUsage};
+
+/// The footer's `↑`, `↓`, `R` and `W`. The network worker reads the whole
+/// chat's totals from the daemon before the chat is shown, every branch and
+/// the history before the window included, and keeps them current. Until
+/// they arrive, or when the daemon could not count them, the footer counts
+/// the nodes this client has read on the active branch, by the same rules.
+#[derive(Debug, Default)]
+pub(super) struct Totals {
+    /// The worker's, and the chat they count.
+    chat: Option<(SessionId, TokenUsage)>,
+    /// The nodes read since the chat or branch was shown, and the last.
+    read: TokenUsage,
+    tail: Option<NodeId>,
+}
+
+impl Totals {
+    /// The worker's totals for `session`; `None` when the daemon could not
+    /// count them.
+    pub(super) fn chat(&mut self, session: SessionId, usage: Option<TokenUsage>) {
+        self.chat = usage.map(|usage| (session, usage));
+    }
+
+    /// Counts read nodes from nothing again, for another chat or branch.
+    /// The worker's totals stay: they name their chat.
+    pub(super) fn restart(&mut self) {
+        self.read = TokenUsage::default();
+        self.tail = None;
+    }
+
+    /// Counts the nodes of a new window of the active branch that follow the
+    /// last node counted, or all of them when it is not in the window.
+    pub(super) fn read(&mut self, nodes: &[ConversationNode]) {
+        let start = self
+            .tail
+            .and_then(|tail| nodes.iter().position(|node| node.id == tail))
+            .map_or(0, |index| index + 1);
+        for node in &nodes[start..] {
+            if let Some(usage) = counted(node) {
+                add(&mut self.read, &usage);
+            }
+        }
+        self.tail = nodes.last().map(|node| node.id).or(self.tail);
+    }
+
+    /// What the footer shows for the chat `session`: the worker's totals
+    /// when they count it, else the nodes read. Input leaves out the cached
+    /// part of the prompt, which `R` and `W` show.
+    pub(super) fn shown(&self, session: Option<SessionId>) -> TokenUsage {
+        let usage = match &self.chat {
+            Some((chat, usage)) if Some(*chat) == session => usage,
+            _ => &self.read,
+        };
+        TokenUsage {
+            input: usage
+                .input
+                .saturating_sub(usage.cache_read)
+                .saturating_sub(usage.cache_write),
+            ..usage.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        App, Update,
+        tests::{attached, drawn_screen},
+    };
+    use quip_types::{
+        ConversationNode, ImportedMetadata, Message, NodeId, NodePayload, Role, SessionId,
+        TokenUsage,
+    };
+
+    fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenUsage {
+        TokenUsage {
+            input,
+            output,
+            cache_read,
+            cache_write,
+        }
+    }
+
+    /// The footer's statistics line.
+    fn footer(app: &mut App) -> String {
+        let screen = drawn_screen(app, 120, 24);
+        let line = screen
+            .lines()
+            .find(|line| line.contains("no-model"))
+            .unwrap_or_else(|| panic!("{screen}"));
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Shows a window of the active branch ending in `payloads`.
+    fn read(app: &mut App, payloads: Vec<NodePayload>) {
+        let branch = app.branch.clone().unwrap();
+        let mut parent = None;
+        let nodes = payloads
+            .into_iter()
+            .map(|payload| {
+                let node = ConversationNode {
+                    id: NodeId::new(),
+                    parent,
+                    session_id: branch.session_id,
+                    branch_id: branch.id,
+                    created_at: 1,
+                    payload,
+                };
+                parent = Some(node.id);
+                node
+            })
+            .collect();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+    }
+
+    fn reply(usage: TokenUsage) -> NodePayload {
+        NodePayload::Message(Message {
+            usage: Some(usage),
+            ..Message::text(Role::Assistant, "reply")
+        })
+    }
+
+    /// The whole chat's totals: input leaves out the cached part of the
+    /// prompt, which `R` and `W` show.
+    #[test]
+    fn the_footer_shows_the_whole_chats_totals_with_input_uncached() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.update(Update::Totals {
+            session_id: id,
+            usage: Some(usage(50, 6, 8, 3)),
+        });
+        assert!(footer(&mut app).starts_with("↑39 ↓6 R8 W3 ?/0 "));
+    }
+
+    /// Until the chat's totals arrive, when the daemon could not count
+    /// them, and for another chat's, the footer counts the replies read.
+    #[test]
+    fn without_the_chats_totals_the_footer_counts_the_replies_read() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        read(
+            &mut app,
+            vec![
+                reply(usage(100, 10, 60, 0)),
+                NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage(5, 1, 2, 0))),
+            ],
+        );
+        let counted = "↑45 ↓11 R62 ";
+        assert!(
+            footer(&mut app).starts_with(counted),
+            "{}",
+            footer(&mut app)
+        );
+        app.update(Update::Totals {
+            session_id: SessionId::new(),
+            usage: Some(usage(9_000, 900, 0, 0)),
+        });
+        assert!(footer(&mut app).starts_with(counted));
+        app.update(Update::Totals {
+            session_id: id,
+            usage: None,
+        });
+        assert!(footer(&mut app).starts_with(counted));
+        app.update(Update::Totals {
+            session_id: id,
+            usage: Some(usage(9_000, 900, 0, 0)),
+        });
+        assert!(footer(&mut app).starts_with("↑9.0k ↓900 "));
+    }
+}

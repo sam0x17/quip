@@ -1,0 +1,270 @@
+//! The footer's token totals (performance design R-P8) through a daemon and
+//! the headless client: before the chat is first drawn they count the whole
+//! chat as its session statistics do, an abandoned branch and an imported
+//! usage entry included, and they stay equal to the statistics as replies
+//! arrive and when another branch is selected.
+
+use quip_bench::daemon::JournalDaemon;
+use quip_runtime::{Client, RuntimePaths};
+use quip_test_support::dirs::RuntimeDirs;
+use quip_tui::bench::{HeadlessChat, Hooks, attach_headless};
+use quip_types::{
+    Branch, BranchId, ClientAction, Command, CommandRequest, CommandResult, ImportedMetadata,
+    Message, NodeId, NodePayload, Role, ServerResult, Session, SessionId, TokenUsage,
+};
+use std::time::Duration;
+
+const LIMIT: Duration = Duration::from_secs(30);
+
+fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenUsage {
+    TokenUsage {
+        input,
+        output,
+        cache_read,
+        cache_write,
+    }
+}
+
+async fn ask(client: &mut Client, action: ClientAction) -> ServerResult {
+    client.request(action).await.expect("daemon request")
+}
+
+async fn execute(client: &mut Client, command: Command) -> CommandResult {
+    let request = ClientAction::Execute(Box::new(CommandRequest::new(command)));
+    match ask(client, request).await {
+        ServerResult::Command(outcome) => outcome.result,
+        other => panic!("unexpected answer {other:?}"),
+    }
+}
+
+async fn chat(client: &mut Client, id: SessionId) -> (Session, Branch) {
+    let ServerResult::Session(session) =
+        ask(client, ClientAction::GetSession { session_id: id }).await
+    else {
+        panic!("expected the chat");
+    };
+    let branch_id = session.active_branch;
+    let ServerResult::Branch(branch) = ask(client, ClientAction::GetBranch { branch_id }).await
+    else {
+        panic!("expected its branch");
+    };
+    (session, branch)
+}
+
+/// Appends `payload` to the chat's active branch.
+async fn append(client: &mut Client, id: SessionId, payload: NodePayload) -> NodeId {
+    let (_, branch) = chat(client, id).await;
+    let node = NodeId::new();
+    execute(
+        client,
+        Command::AppendNode {
+            session_id: id,
+            branch_id: branch.id,
+            expected_revision: branch.context_revision,
+            id: node,
+            payload,
+            lease: None,
+            consume_mail: None,
+        },
+    )
+    .await;
+    node
+}
+
+/// A question and its answer, which used `usage`. Returns the answer.
+async fn turn(client: &mut Client, id: SessionId, answer: &str, usage: TokenUsage) -> NodeId {
+    append(
+        client,
+        id,
+        NodePayload::Message(Message::text(Role::User, "A question.")),
+    )
+    .await;
+    let reply = Message {
+        usage: Some(usage),
+        ..Message::text(Role::Assistant, answer)
+    };
+    append(client, id, NodePayload::Message(reply)).await
+}
+
+/// Selects the position at `node`, on a new branch when none ends there.
+async fn navigate(client: &mut Client, id: SessionId, node: NodeId) {
+    let (session, branch) = chat(client, id).await;
+    execute(
+        client,
+        Command::NavigateTree {
+            session_id: id,
+            expected_revision: session.metadata_revision,
+            expected_context_revision: branch.context_revision,
+            node_id: node,
+            branch_id: BranchId::new(),
+        },
+    )
+    .await;
+}
+
+async fn statistics(client: &mut Client, id: SessionId) -> TokenUsage {
+    match ask(client, ClientAction::GetSessionStats { session_id: id }).await {
+        ServerResult::SessionStats(stats) => stats.usage,
+        other => panic!("unexpected answer {other:?}"),
+    }
+}
+
+/// The footer's counts for `usage`, the statistics' totals, whose input
+/// holds the cached part of the prompt that `R` and `W` show.
+fn expected(usage: &TokenUsage) -> String {
+    let format = |count: u64| match count {
+        0..=999 => count.to_string(),
+        _ => format!("{:.1}k", count as f64 / 1000.0),
+    };
+    let uncached = usage.input - usage.cache_read - usage.cache_write;
+    [
+        ("↑", uncached),
+        ("↓", usage.output),
+        ("R", usage.cache_read),
+        ("W", usage.cache_write),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(prefix, count)| format!("{prefix}{}", format(count)))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// The counts at the start of the footer's statistics line.
+fn footer(screen: &str) -> Option<String> {
+    let line = screen
+        .lines()
+        .find(|line| line.trim_start().starts_with('↑'))?;
+    let counts = line
+        .split_whitespace()
+        .take_while(|part| {
+            let mut chars = part.chars();
+            matches!(chars.next(), Some('↑' | '↓' | 'R' | 'W'))
+                && chars.next().is_some_and(|ch| ch.is_ascii_digit())
+        })
+        .collect::<Vec<_>>();
+    Some(counts.join(" "))
+}
+
+/// Ends a wait at the first frame showing `text`, and keeps its footer.
+struct Shows<'a> {
+    text: &'a str,
+    footer: Option<String>,
+}
+
+impl Hooks for Shows<'_> {
+    fn after_frame(&mut self, chat: &HeadlessChat) -> bool {
+        let screen = chat.screen();
+        if !screen.contains(self.text) {
+            return false;
+        }
+        self.footer = footer(&screen);
+        true
+    }
+}
+
+/// Waits until `chat` shows `text` and returns the footer of that frame.
+async fn shown(chat: &mut HeadlessChat, text: &str) -> Option<String> {
+    let mut hooks = Shows { text, footer: None };
+    chat.wait(&mut hooks, LIMIT)
+        .await
+        .unwrap_or_else(|error| panic!("{text} was not shown: {error}\n{}", chat.screen()));
+    hooks.footer
+}
+
+#[test]
+fn the_footer_counts_the_whole_chat_as_its_statistics_do() {
+    let dirs = RuntimeDirs::new("totals");
+    let paths = RuntimePaths::new(&dirs.state, &dirs.config).unwrap();
+    let daemon = JournalDaemon::start(paths.clone()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = Client::connect(&paths).await.unwrap();
+        let id = SessionId::new();
+        execute(
+            &mut client,
+            Command::CreateSession {
+                id,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: dirs.cwd.to_string_lossy().into_owned(),
+                name: "Totals".into(),
+                environment: None,
+                tools: None,
+            },
+        )
+        .await;
+        // Native usage: the prompt holds its cached part.
+        let first = turn(
+            &mut client,
+            id,
+            "The first answer.",
+            usage(1_000, 50, 800, 0),
+        )
+        .await;
+        let second = turn(
+            &mut client,
+            id,
+            "The second answer.",
+            usage(1_200, 60, 1_000, 100),
+        )
+        .await;
+        // The second answer's branch is left for one from the first.
+        navigate(&mut client, id, first).await;
+        turn(&mut client, id, "The third answer.", usage(900, 30, 700, 0)).await;
+        // An imported entry keeps its cache beside the prompt.
+        append(
+            &mut client,
+            id,
+            NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage(20, 5, 10, 0))),
+        )
+        .await;
+        let whole = statistics(&mut client, id).await;
+        assert_eq!(whole, usage(3_130, 145, 2_510, 100));
+
+        // The first frame that shows the chat already counts all of it.
+        let mut hooks = Shows {
+            text: "The third answer.",
+            footer: None,
+        };
+        let (mut chat, _) = attach_headless(paths.clone(), id, 120, 40, &mut hooks, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(hooks.footer.as_deref(), Some("↑520 ↓145 R2.5k W100"));
+        assert_eq!(hooks.footer, Some(expected(&whole)));
+
+        // A reply adds what the statistics add.
+        turn(
+            &mut client,
+            id,
+            "The fourth answer.",
+            usage(500, 20, 400, 0),
+        )
+        .await;
+        let whole = statistics(&mut client, id).await;
+        assert_eq!(
+            shown(&mut chat, "The fourth answer.").await,
+            Some(expected(&whole))
+        );
+
+        // Another branch shows the same chat's totals, and its replies add
+        // to them.
+        navigate(&mut client, id, second).await;
+        assert_eq!(
+            shown(&mut chat, "The second answer.").await,
+            Some(expected(&whole))
+        );
+        turn(&mut client, id, "The fifth answer.", usage(100, 10, 0, 0)).await;
+        let whole = statistics(&mut client, id).await;
+        assert_eq!(whole, usage(3_730, 175, 2_910, 100));
+        assert_eq!(
+            shown(&mut chat, "The fifth answer.").await,
+            Some("↑720 ↓175 R2.9k W100".into())
+        );
+        drop(chat);
+    });
+    drop(daemon);
+}

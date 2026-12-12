@@ -989,16 +989,16 @@ impl App {
         }
 
         let mut parts = Vec::new();
-        if self.totals.input > 0 {
-            parts.push(format!("↑{}", format_tokens(self.totals.input)));
+        let totals = self
+            .totals
+            .shown(self.session.as_ref().map(|session| session.id));
+        if totals.input > 0 {
+            parts.push(format!("↑{}", format_tokens(totals.input)));
         }
-        if self.totals.output > 0 {
-            parts.push(format!("↓{}", format_tokens(self.totals.output)));
+        if totals.output > 0 {
+            parts.push(format!("↓{}", format_tokens(totals.output)));
         }
-        for (prefix, count) in [
-            ("R", self.totals.cache_read),
-            ("W", self.totals.cache_write),
-        ] {
+        for (prefix, count) in [("R", totals.cache_read), ("W", totals.cache_write)] {
             if count > 0 {
                 parts.push(format!("{prefix}{}", format_tokens(count)));
             }
@@ -1009,7 +1009,7 @@ impl App {
             .filter(|preview| preview.usage.input > 0)
             .map(|preview| &preview.usage)
             .or(self.usage.as_ref());
-        if (self.totals.cache_read > 0 || self.totals.cache_write > 0)
+        if (totals.cache_read > 0 || totals.cache_write > 0)
             && let Some(usage) = latest
         {
             let prompt = prompt_tokens(usage);

@@ -22,6 +22,7 @@ mod resources;
 mod shell;
 mod summaries;
 mod supersede;
+pub(crate) mod totals;
 mod tree;
 pub(crate) mod trust;
 
@@ -326,6 +327,12 @@ pub(crate) enum Update {
     SessionStats {
         session_id: SessionId,
         stats: SessionStats,
+    },
+    /// The chat's token totals for the footer, every branch included; `None`
+    /// when the daemon could not count them.
+    Totals {
+        session_id: SessionId,
+        usage: Option<TokenUsage>,
     },
     Branch(Branch),
     Run(Option<Run>),
@@ -748,6 +755,7 @@ pub(crate) async fn work(
         directory: Default::default(),
         trust: trust::State::new(approve),
         link: Default::default(),
+        totals: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -876,6 +884,8 @@ struct Worker {
     trust: trust::State,
     /// The daemon connection's health and the update queue's footer note.
     link: outage::Link,
+    /// The footer's token totals for the attached chat.
+    totals: totals::Totals,
 }
 
 /// How often a running capacity probe is asked for its progress.
@@ -2505,7 +2515,9 @@ impl Worker {
         self.leave_extension_command(Some(id));
         self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
+        let totals = self.totals_before(id, &branch, true).await?;
         let nodes = self.history(branch.id, None).await?;
+        self.count_totals(id, branch.id, totals, &nodes).await?;
         self.attached = Some(session.clone());
         self.branch = Some(branch.clone());
         self.shell = None;
@@ -2779,7 +2791,10 @@ impl Worker {
             != Some((branch.id, branch.context_revision))
         {
             if !self.viewing_older {
+                let totals = self.totals_before(session.id, &branch, false).await?;
                 let nodes = self.history(branch.id, None).await?;
+                self.count_totals(session.id, branch.id, totals, &nodes)
+                    .await?;
                 let summaries = self.summaries_for(session.id, &nodes).await;
                 let names = self.names_for(&session, &nodes).await;
                 history.push(Update::History {
