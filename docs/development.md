@@ -7021,7 +7021,9 @@ follows; an image taller than the screen is sent from its first row. An
 iTerm2 image is drawn only over every row kept for it, and an update that
 clears its rows prints it again. In fullscreen, where every frame redraws the
 screen, the reference agent turns iTerm2 images off, and Quip does too: tool
-results keep their fallback lines there.
+results keep their fallback lines there. The client still reads the images
+of the calls within a screen of the view, as it reads kitty's, so the rows an
+exit from fullscreen leaves print the iTerm2 images it holds.
 
 Colors follow the theme that `[appearance] theme` names, or a generated
 `system` theme without one. A theme file, or the built-in `dark` or `light`,

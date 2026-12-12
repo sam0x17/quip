@@ -51,6 +51,9 @@ pub(crate) struct RowSource {
     /// The row is one of the rows a tool result's image covers, or the line that stands for an
     /// image whose size is not known yet.
     pub(crate) image: Option<ImageRow>,
+    /// The images of the tool results whose calls end on this row, while the terminal reads
+    /// images it does not draw here: iTerm2's in fullscreen, for the rows an exit leaves.
+    pub(crate) unshown_images: Option<Arc<[Arc<BlobRef>]>>,
 }
 
 /// A row of a tool result's inline image.
@@ -89,6 +92,7 @@ impl RowSource {
         cells: None,
         links: None,
         image: None,
+        unshown_images: None,
     };
 
     /// A row whose source text starts at `start`.
@@ -104,6 +108,7 @@ impl RowSource {
             cells: None,
             links: None,
             image: None,
+            unshown_images: None,
         }
     }
 

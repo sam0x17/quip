@@ -946,10 +946,11 @@ fn the_regular_layout_prints_iterm2_images() {
 }
 
 /// iTerm2 images are cells of the screen that a fullscreen redraw would erase, so in
-/// fullscreen, as in the reference agent's, tool results keep their fallback lines and their
-/// images are not read.
+/// fullscreen, as in the reference agent's, tool results keep their fallback lines. The client
+/// still reads the images near the view, which the rows an exit leaves print, as the reference
+/// agent's do.
 #[test]
-fn fullscreen_keeps_iterm2_images_to_their_lines() {
+fn fullscreen_keeps_iterm2_images_to_their_lines_and_the_exit_prints_them() {
     let bytes = png(90, 45);
     let image = source(&bytes, 's');
     let mut app = chat(&[(image.clone(), SIZE)], 0);
@@ -957,17 +958,68 @@ fn fullscreen_keeps_iterm2_images_to_their_lines() {
     app.apply_appearance(expanded());
     let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
     redraw(&mut app, &mut terminal);
-    let screen = screen(&terminal);
-    assert!(
-        screen
-            .iter()
-            .any(|row| row.starts_with(" [Image: [image/png] 90x45]")),
-        "{screen:#?}"
+    let fallback = |rows: &[String]| {
+        rows.iter()
+            .any(|row| row.starts_with(" [Image: [image/png] 90x45]"))
+    };
+    assert!(fallback(&screen(&terminal)), "{:#?}", screen(&terminal));
+    assert!(image_rows(&app).is_empty());
+    assert_eq!(
+        fetched_for(&mut app),
+        Some((image.clone(), ImageProtocol::Iterm2))
     );
+    let prepared = Arc::new(prepare("image/png", &bytes, ImageProtocol::Iterm2).unwrap());
+    app.update(Update::ImageFetched(
+        image.sha256.clone(),
+        ImageProtocol::Iterm2,
+        Ok(prepared.clone()),
+    ));
+    redraw(&mut app, &mut terminal);
+    // Held, it is still not drawn in fullscreen, and not read again.
+    assert!(fallback(&screen(&terminal)), "{:#?}", screen(&terminal));
     assert!(image_rows(&app).is_empty());
     assert_eq!(fetched(&mut app), None);
     assert!(app.take_image_commands().is_empty());
     assert!(!app.images_engaged());
+    // The rows an exit leaves print it.
+    let mut lines = app.exit_document(80, 40);
+    let images = app.inline_images(&mut lines);
+    let first = anchor(&app);
+    let shown = images[first].as_ref().expect("the image");
+    assert_eq!((shown.protocol, shown.fit), (ImageProtocol::Iterm2, FIT));
+    assert!(Arc::ptr_eq(&shown.image, &prepared));
+    assert_eq!(lines[first].width(), 0);
+}
+
+/// A fullscreen chat on an iTerm2 terminal reads the images within a screen of the view, as it
+/// reads kitty's, though it does not draw them, and keeps them while the view wants them.
+#[test]
+fn fullscreen_reads_iterm2_images_near_the_view() {
+    let bytes = png(90, 45);
+    let (near, far) = (source(&bytes, 'v'), source(&bytes, 'w'));
+    let mut app = chat(&[(near.clone(), SIZE)], 0);
+    app.capabilities.images = Some(ImageProtocol::Iterm2);
+    // A long answer, then a second read far below the view.
+    let mut shown = nodes(&app, read(0, &near).into());
+    shown.extend(nodes(&app, vec![lines(200)]));
+    shown.extend(nodes(&app, read(1, &far).into()));
+    show(&mut app, shown);
+    let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+    redraw(&mut app, &mut terminal);
+    app.scroll.scroll_to(0, true);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(fetched(&mut app), Some(near.clone()));
+    app.update(Update::ImageFetched(
+        near.sha256.clone(),
+        ImageProtocol::Iterm2,
+        Ok(Arc::new(
+            prepare("image/png", &bytes, ImageProtocol::Iterm2).unwrap(),
+        )),
+    ));
+    redraw(&mut app, &mut terminal);
+    // The far image is not near the view.
+    assert_eq!(fetched(&mut app), None);
+    assert!(app.images.cache.contains(&near.sha256));
 }
 
 /// When `[ui.terminal]` names another protocol, the images made ready for the old one are

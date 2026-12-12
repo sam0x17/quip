@@ -77,6 +77,10 @@ pub(crate) struct ImageDisplay {
     /// The protocol the terminal draws images inline with, or `None` when it does not draw
     /// them, as without a protocol or with `[ui.terminal] show_images` off.
     pub(crate) protocol: Option<crate::terminal_caps::ImageProtocol>,
+    /// The client reads images it does not draw, for the rows an exit from fullscreen leaves,
+    /// so the last row of each call marks its result's images, which the client reads while
+    /// that row is near the view.
+    pub(crate) marked: bool,
     /// An image takes its rows only once the client holds it, and is its fallback line until
     /// then. The regular layout and the rows an exit leaves print each row once, so rows kept
     /// for an image read later could stay blank for good. Fullscreen keeps an image's rows as
@@ -2124,6 +2128,20 @@ impl Rows {
             };
             self.push_with(line, source);
         }
+    }
+
+    /// Mark `images` on the last row pushed, after any it marks already.
+    fn mark_images(&mut self, images: impl IntoIterator<Item = Arc<BlobRef>>) {
+        let Some(source) = self.sources.back_mut() else {
+            return;
+        };
+        let marked = source.unshown_images.take();
+        let all: Arc<[Arc<BlobRef>]> = marked
+            .iter()
+            .flat_map(|marked| marked.iter().cloned())
+            .chain(images)
+            .collect();
+        source.unshown_images = (!all.is_empty()).then_some(all);
     }
 
     /// The source of a row pushed when `pushed` was `row`, if it is still kept.

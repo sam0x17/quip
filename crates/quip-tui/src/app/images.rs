@@ -11,7 +11,8 @@
 //! drops an image only to read it again; the bounds apply to the others, which stay in the
 //! terminal too, and an image the cache drops is deleted there. iTerm2 images are cells of the
 //! screen that a redraw erases, so the reference agent turns them off in fullscreen and its tool
-//! results show their fallback lines there, as Quip's do.
+//! results show their fallback lines there, as Quip's do. The client still reads the iTerm2
+//! images near the view, which the call rows mark, for the rows an exit leaves.
 //!
 //! In the regular layout an image is printed with its rows, as the reference agent prints it,
 //! with kitty's protocol or iTerm2's. Rows in scrollback cannot change without reprinting
@@ -132,7 +133,8 @@ impl App {
 
     /// How the transcript lays out tool-result images: inline while the client reads them,
     /// except iTerm2's in fullscreen, which only the rows an exit leaves show, and outside
-    /// fullscreen only those the client holds.
+    /// fullscreen only those the client holds. In fullscreen the client reads iTerm2 images
+    /// near the view all the same, so those rows show them.
     pub(super) fn image_display(&self) -> ImageDisplay {
         let terminal = self.preferences.ui.terminal;
         let read = self.image_protocol();
@@ -142,6 +144,7 @@ impl App {
         let protocol = read.filter(drawn);
         ImageDisplay {
             protocol,
+            marked: read.is_some() && protocol.is_none(),
             held_only: !self.fullscreen || self.images.leaving,
             width_cells: terminal.image_width_cells,
             cell: self.images.cell,
@@ -222,13 +225,14 @@ impl App {
             }
         });
         let next = rows.into_iter().find_map(|row| {
-            let image = self.view.sources[row].image.as_ref()?;
-            let sha256 = &image.source.sha256;
-            // The regular layout also holds the images it printed.
-            let held = self.images.cache.contains(sha256)
-                || (!self.fullscreen
-                    && self.images.printed.keys().any(|(key, _)| **key == **sha256));
-            (!held && !self.images.failed.contains(sha256)).then(|| BlobRef::clone(&image.source))
+            row_images(&self.view.sources[row]).find_map(|source| {
+                let sha256 = &source.sha256;
+                // The regular layout also holds the images it printed.
+                let held = self.images.cache.contains(sha256)
+                    || (!self.fullscreen
+                        && self.images.printed.keys().any(|(key, _)| **key == **sha256));
+                (!held && !self.images.failed.contains(sha256)).then(|| BlobRef::clone(source))
+            })
         });
         if let Some(source) = next
             && let Ok(permit) = actions.try_reserve()
@@ -526,15 +530,25 @@ impl App {
     }
 }
 
-/// The images with rows in `window` of the document whose rows come from `sources`, which the
-/// cache keeps whatever its bounds.
+/// The images a row covers or marks.
+fn row_images(source: &RowSource) -> impl Iterator<Item = &BlobRef> {
+    let covered = source.image.iter().map(|image| &*image.source);
+    let marked = source
+        .unshown_images
+        .iter()
+        .flat_map(|images| images.iter().map(|image| &**image));
+    covered.chain(marked)
+}
+
+/// The images with rows in `window` of the document whose rows come from `sources`, or marked
+/// on them, which the cache keeps whatever its bounds.
 fn wanted(sources: &[RowSource], window: Range<usize>) -> HashSet<&str> {
     sources
         .get(window)
         .unwrap_or_default()
         .iter()
-        .filter_map(|source| source.image.as_ref())
-        .map(|image| image.source.sha256.as_str())
+        .flat_map(row_images)
+        .map(|image| image.sha256.as_str())
         .collect()
 }
 

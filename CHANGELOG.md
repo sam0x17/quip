@@ -168,8 +168,9 @@ journal format or the library APIs.
 - On iTerm2, the regular layout prints tool-result images inline the same
   way, sending the stored image with iTerm2's inline image command. In
   fullscreen, iTerm2 images keep their fallback lines, since every frame
-  redraws the screen. A `[ui.terminal] images` change at `/reload` reads the
-  images again for the new protocol.
+  redraws the screen, and the rows an exit leaves print them. A
+  `[ui.terminal] images` change at `/reload` reads the images again for the
+  new protocol.
 - `/debug` and Shift+Ctrl+D write a debug log of the chat's rows and loaded
   messages, including the terminal client's state.
 - The `[ui.terminal]` settings table: `true_color`, `hyperlinks` and `images`

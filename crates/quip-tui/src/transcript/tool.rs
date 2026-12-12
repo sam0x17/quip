@@ -232,12 +232,20 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
 /// call: the rows the image covers, the first holding its fallback line until the terminal
 /// draws the image over it. An image that cannot be drawn is its fallback line alone, and so
 /// is one whose size is not known yet, until it is, and, where the display lays out only the
-/// images the client holds, one it does not hold.
+/// images the client holds, one it does not hold. Where the client reads images it does not
+/// draw, the call's last row marks them instead.
 pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>) {
     let Some(result) = result else {
         return;
     };
     let Some(protocol) = rows.images.display.protocol else {
+        if rows.images.display.marked {
+            let images = result
+                .sections
+                .iter()
+                .filter_map(|section| section.image.clone());
+            rows.mark_images(images.map(Arc::new));
+        }
         return;
     };
     let display = rows.images.display;
