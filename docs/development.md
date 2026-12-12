@@ -790,14 +790,24 @@ profile, or a stale one, the first of these applies:
   `applied.json` say `measured on 2026-12-09 on 1 GPU; provisional across 2
   GPUs until a probe measures them`, `quip status` says `provisional;
   measured 2026-12-09 on 1 GPU`, and `quip update` names the provisional
-  context in place of the conservative one. A context pin stands.
+  context in place of the conservative one. Beside a stale receipt the
+  doctor ends `Using 184,320 tokens, provisional from a measurement on 1
+  GPU, until a probe measures the 2 GPUs.`, and its JSON has a `floor` with
+  the tokens, date, GPU count and the launch's GPU count, while
+  `fallback.applies` is false. The daemon's capacity summary has no floor,
+  so `quip status` reads the files too when the running engine's automatic
+  ceiling has no measurement. A context pin stands.
 
 The launch records the stale receipt it carries over or floors from, so a
 later choice can restore it. The doctor, `quip status`, `quip update` and
 `quip settings set capacity.gpus` resolve the same way from the files and
 write nothing; the next launch writes. A file from a later schema is neither
-used nor rewritten, one this build cannot read is replaced by the next
-record, and older builds never open the file.
+used nor rewritten, whatever its size or lists: the reader takes
+`schema_version` from a file of up to 1 MiB before the 32 KiB and record
+bounds apply, and leaves alone a larger file and one over 32 KiB whose
+version it cannot read, since this build writes neither. Any other file
+this build cannot read is replaced by the next record, and older builds
+never open the file.
 
 Capacity values in the settings file are pins, and a missing value is
 automatic:
