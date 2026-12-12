@@ -336,19 +336,18 @@ journal format or the library APIs.
 - `quip extension status NAME` prints a list of every extension of that name,
   the global one and each project folder's, in place of a single extension.
 - The listing below the startup header is now a row that counts the loaded
-  skills, prompts, extensions and context files, such as `Loaded 31 skills,
-  4 prompts, 2 extensions, 3 context files`, and one row of counts for each
+  skills, prompts, extensions and context files, such as `Loaded 31 skills, 4
+  prompts, 2 extensions, 3 context files`, and one row of counts for each
   diagnostic section, such as `2 skills have differing copies; first copies
   used` or `1 problem loading prompts`, and one for the project MCP servers
   and extensions that wait for a trust decision, so a long listing no longer
-  pushes the header and logo off the screen. The last row ends with `· ctrl+o for
-  details`. Ctrl+O lists every section in full, as before, from the top of
-  the screen in an empty fullscreen chat, and names a skill or extension
-  after its path when the path does not give the name. The header and listing
-  start collapsed even with `expand_tool_output` on. With `quiet_startup` the
-  count of what loaded stays hidden and the diagnostic rows still show. The
-  status line's note of further extension problems names the key that shows
-  them.
+  pushes the header and logo off the screen. The last row ends with `· ctrl+o
+  for details`. Ctrl+O lists every section in full, as before, from the top of
+  the screen in an empty fullscreen chat, and names a skill or extension after
+  its path when the path does not give the name. The header and listing start
+  collapsed even with `expand_tool_output` on. With `quiet_startup` the count
+  of what loaded stays hidden and the diagnostic rows still show. The status
+  line's note of further extension problems names the key that shows them.
 - A skill or prompt template found again under a later root is no longer
   reported as a name collision when it is a copy of the one that loaded, such
   as a skill kept in both `~/.codex/skills` and `~/.claude/skills`: a template
