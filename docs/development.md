@@ -935,7 +935,7 @@ CUDA index, its first and last layer and whether it holds the projector or
 the output layer), `prediction.devices` (each GPU's CUDA index, label, free,
 available and predicted bytes), `prediction.tensor_split` and
 `prediction.pipeline`, all left out on a host that lists one GPU. The
-probe's duration is then the split's: about 5 minutes, 80 seconds more if
+probe's duration is then the split's: about 7 minutes, 80 seconds more if
 the weights are read from disk, and at most 40. With `[capacity]
 allow_partial_offload = true` a note says that an engine start leaves each
 GPU's layers to llama.cpp's fit, and that the layers and tensor split shown
@@ -1359,30 +1359,30 @@ action (below), as `quip probe` and `quip setup` do:
   16 GiB plus the pinned host copies of the split's inputs. A router start
   refused for another compute process or a GPU short of its share defers
   the probe as `gpu busy`, and one refused for system memory as `memory
-  pressure`, as the start gate does. The search keeps
-  a track per GPU with its own `A`: the first load is at the largest context
-  every GPU's share fits, 933,888 tokens on two RTX 4090s with 24,066 and
-  24,210 MiB free, a load passes only with 1,056 MiB free on every GPU, each
-  load's worker VRAM on a GPU corrects that GPU's line, a step up takes the
-  fewest steps any GPU has room for, and the limit names the GPU that binds,
-  `GPU memory: GPU 0 (GPU-e97ced9a…) has 1,102 MiB free at 933,888 tokens,
-  and 4,096 more tokens need about 55 MiB on it beyond the 1,056 MiB
-  reserve`. A load whose pipeline parallelism fell back, which only a split
-  with it on can have, fails like one out of memory and adds no point. Each VRAM point keeps its GPU's
-  `cuda_index`, so a later run refits each GPU from its own. The method
-  reads `llama Q3_K_M on 2 GPUs` (`… with an unqualified GPU`) and lists
-  each GPU's worker and free memory in CUDA order, `worker 22,964 and
-  21,962 MiB, 1,102 and 2,248 MiB free`; the report adds `devices`,
-  `tensor_split`, `pipeline` and, for each load, `device_memory`,
-  `host_compute` and `pipeline_fell_back`. One GPU's report leaves them
-  out, and its method and texts are unchanged. The instance reasons start
-  `One copy is split by layers across 2 GPUs; a copy per GPU is not
-  supported yet.`, and `probe_duration_on` says `about 5 minutes, 80 seconds
-  more if the weights are read from disk, at most 40 minutes`. The two-GPU
-  qualification of 2026-12-12 put a probe at about 300 seconds with
-  pipeline parallelism and about 420 at the ceiling without it, from its
-  loads and prefills; the budgets and the duration hold until a probe on
-  two GPUs is timed.
+  pressure`, as the start gate does. The search keeps a track per GPU with its
+  own `A`: the first load is at the largest context every GPU's share fits,
+  933,888 tokens on two RTX 4090s with 24,066 and 24,210 MiB free, a load
+  passes only with 1,056 MiB free on every GPU, each load's worker VRAM on a
+  GPU corrects that GPU's line, a step up takes the fewest steps any GPU has
+  room for, and the limit names the GPU that binds, `GPU memory: GPU 0
+  (GPU-e97ced9a…) has 1,102 MiB free at 933,888 tokens, and 4,096 more tokens
+  need about 55 MiB on it beyond the 1,056 MiB reserve`. A load whose pipeline
+  parallelism fell back, which only a split with it on can have, fails like
+  one out of memory and adds no point. Each VRAM point keeps its GPU's
+  `cuda_index`, so a later run refits each GPU from its own. The method reads
+  `llama Q3_K_M on 2 GPUs` (`… with an unqualified GPU`) and lists each GPU's
+  worker and free memory in CUDA order, `worker 22,964 and 21,962 MiB, 1,102
+  and 2,248 MiB free`; the report adds `devices`, `tensor_split`, `pipeline`
+  and, for each load, `device_memory`, `host_compute` and
+  `pipeline_fell_back`. One GPU's report leaves them out, and its method and
+  texts are unchanged. The instance reasons start `One copy is split by layers
+  across 2 GPUs; a copy per GPU is not supported yet.`, and
+  `probe_duration_on` says `about 7 minutes, 80 seconds more if the weights
+  are read from disk, at most 40 minutes`. From its loads and prefills, the
+  two-GPU qualification of 2026-12-12 put a probe at about 420 seconds at the
+  ceiling without pipeline parallelism, the mode Quip splits with, and about
+  300 with it, at its lower ceiling; the budgets and the duration hold until a
+  probe on two GPUs is timed.
   A build from before the split probe reads a split's report as
   unreadable, and its run record, `probe-run.json`, until the next probe
   rewrites it: rolled back, it loses that run's deferral backoff, and if
@@ -1705,14 +1705,13 @@ how to run without it: `quip settings set capacity.gpus` with the remaining
 GPUs, then `quip engine restart --force`, which ends the turn. Quip never
 drops a GPU by itself, since the capacity receipt belongs to the set. Loading
 a split also needs the pinned copies of its graph inputs in available system
-memory beside the 16 GiB: one copy, 21,105,984 bytes and 271 bytes per
-context token, 16.3 GiB in all at 933,888 tokens, or four with partial
-offload, whose preset cannot keep pipeline parallelism off. If the NVIDIA driver no
-longer lists a GPU of the split, the dispatch is refused with the advice to
-run `quip engine restart`, which continues on the remaining GPUs. A turn
-already waiting keeps waiting and names `quip engine restart --force`
-instead, which ends the turn, since an ordinary restart is refused while a
-turn waits.
+memory beside the 16 GiB: one copy, 21,105,984 bytes and 271 bytes per context
+token, 16.3 GiB in all at 933,888 tokens, or four with partial offload, whose
+preset cannot keep pipeline parallelism off. If the NVIDIA driver no longer
+lists a GPU of the split, the dispatch is refused with the advice to run `quip
+engine restart`, which continues on the remaining GPUs. A turn already waiting
+keeps waiting and names `quip engine restart --force` instead, which ends the
+turn, since an ordinary restart is refused while a turn waits.
 
 If a load puts part of the model on the CPU, or its worker exits, Quip unloads
 it. The turn waits when the same load fit before or another compute process was
