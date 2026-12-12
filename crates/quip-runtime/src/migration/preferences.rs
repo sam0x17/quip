@@ -5,7 +5,7 @@ use super::{
 use crate::{
     RuntimePaths,
     engine::omlx::validate_preferences,
-    settings::{ManagedOmlxSettings, Settings, SettingsError},
+    settings::{ManagedOmlxSettings, RetrySettings, Settings, SettingsError},
 };
 use quip_models::catalog::{MODEL_CATALOG, catalog_entry};
 use quip_types::{
@@ -304,6 +304,54 @@ struct AgentPreferences {
     /// tool. A list that keeps them all maps to no value, so built-in tools
     /// a later Quip adds stay on.
     tools_default: Option<Vec<String>>,
+    retry: RetryImport,
+}
+
+/// The agent's `retry` values that map to `[retry]`. They map as one table:
+/// Quip's defaults with these values laid over them, which applies only
+/// when Quip accepts the whole table. Absent values keep Quip's defaults,
+/// not the agent's own.
+#[derive(Default)]
+struct RetryImport {
+    enabled: Option<bool>,
+    max_retries: Option<u64>,
+    base_delay_ms: Option<u64>,
+    max_delay_ms: Option<u64>,
+    /// A count or delay that is not a whole number, such as `-1` or `1.5`.
+    invalid: bool,
+}
+
+/// The review names of the `retry` values that map to `[retry]`.
+const RETRY_FIELDS: [&str; 4] = [
+    "agent.retry.baseDelayMs",
+    "agent.retry.enabled",
+    "agent.retry.maxAgentDelayMs",
+    "agent.retry.maxRetries",
+];
+
+impl RetryImport {
+    /// `[retry]` as the values give it, or `None` when they give no value
+    /// or Quip cannot take the table they give.
+    fn table(&self) -> Option<RetrySettings> {
+        let given = self.enabled.is_some()
+            || self.max_retries.is_some()
+            || self.base_delay_ms.is_some()
+            || self.max_delay_ms.is_some();
+        if !given || self.invalid {
+            return None;
+        }
+        let defaults = RetrySettings::default();
+        let table = RetrySettings {
+            enabled: self.enabled.unwrap_or(defaults.enabled),
+            max_retries: match self.max_retries {
+                Some(count) => u32::try_from(count).ok()?,
+                None => defaults.max_retries,
+            },
+            base_delay_ms: self.base_delay_ms.unwrap_or(defaults.base_delay_ms),
+            max_delay_ms: self.max_delay_ms.unwrap_or(defaults.max_delay_ms),
+        };
+        table.validate().is_ok().then_some(table)
+    }
 }
 
 /// An agent value of the wrong JSON type, such as a string for
@@ -344,9 +392,10 @@ const LEGACY_KEEP_RECENT_TOKENS: u64 = 16_384;
 type AgentReader = fn(&str, &Value, &mut AgentPreferences) -> Result<Mapping, WrongType>;
 
 /// The agent `settings.json` keys Quip imports and how each one is read. A key
-/// inside an object is `object.key`, and `object.*` reads every entry of a
-/// map. Every other key is reported unmapped. Imports of later settings add
-/// their rows here.
+/// inside an object is `object.key`, at any depth, such as
+/// `retry.provider.maxRetries`, and `object.*` reads every entry of a map.
+/// Every other key is reported unmapped. Imports of later settings add their
+/// rows here.
 const AGENT_SETTINGS: &[(&str, AgentReader)] = &[
     ("externalEditor", |_, value, agent| {
         agent.external_editor = Some(text(value)?.to_owned());
@@ -410,6 +459,38 @@ const AGENT_SETTINGS: &[(&str, AgentReader)] = &[
         flag(value, &mut agent.block_images)
     }),
     ("defaultTools", default_tools),
+    ("retry.enabled", |_, value, agent| {
+        flag(value, &mut agent.retry.enabled)
+    }),
+    ("retry.maxRetries", |_, value, agent| {
+        retry_number(
+            value,
+            &mut agent.retry.max_retries,
+            &mut agent.retry.invalid,
+        )
+    }),
+    ("retry.baseDelayMs", |_, value, agent| {
+        retry_number(
+            value,
+            &mut agent.retry.base_delay_ms,
+            &mut agent.retry.invalid,
+        )
+    }),
+    ("retry.maxAgentDelayMs", |_, value, agent| {
+        retry_number(
+            value,
+            &mut agent.retry.max_delay_ms,
+            &mut agent.retry.invalid,
+        )
+    }),
+    // Quip retries only whole model requests, with no retry layer inside
+    // the provider, which is what `0` asks for.
+    ("retry.provider.maxRetries", |_, value, _| {
+        Ok(match whole(value)? {
+            Some(0) => Mapping::Mapped,
+            _ => Mapping::Unmapped(OUT_OF_RANGE),
+        })
+    }),
 ];
 
 /// The keys whose `null` the agent reads as a value rather than as unset:
@@ -428,61 +509,61 @@ impl AgentPreferences {
         unmapped: &mut Vec<String>,
     ) -> Result<Self, SettingsImportError> {
         let mut agent = Self::default();
-        // `None` is a key without a row.
-        let mut report = |name: String, mapping: Option<Result<Mapping, WrongType>>| {
-            match mapping {
-                Some(Ok(Mapping::Mapped)) => mapped.push(name),
-                Some(Ok(Mapping::Unmapped(reason))) => unmapped.push(format!("{name} ({reason})")),
-                Some(Ok(Mapping::MappedExcept(entries))) => {
-                    unmapped.extend(entries.iter().map(|entry| report_name(&name, entry)));
-                    mapped.push(name);
+        agent.read_object(None, "agent", fields, mapped, unmapped)?;
+        // The retry values map as one table. When Quip cannot take it, each
+        // of them is out of range and Quip keeps its own table.
+        if agent.retry.table().is_none() {
+            agent.retry = RetryImport::default();
+            mapped.retain(|name| {
+                let retry = RETRY_FIELDS.contains(&name.as_str());
+                if retry {
+                    unmapped.push(format!("{name} ({OUT_OF_RANGE})"));
                 }
-                Some(Err(WrongType)) => return Err(SettingsImportError::WrongJsonType(name)),
-                None => unmapped.push(name),
-            }
-            Ok(())
-        };
-        for (key, value) in fields
-            .iter()
-            .filter(|(key, value)| !value.is_null() || NULL_READ.contains(&key.as_str()))
-        {
-            if let Some(read) = agent_reader(None, key) {
-                report(format!("agent.{key}"), Some(read(key, value, &mut agent)))?;
-                continue;
-            }
-            let object = AGENT_SETTINGS.iter().any(|(path, _)| {
-                path.split_once('.')
-                    .is_some_and(|(parent, _)| parent == key)
+                !retry
             });
-            if !object {
-                report(report_name("agent", key), None)?;
-                continue;
-            }
-            let section = format!("agent.{key}");
-            let Some(entries) = value.as_object() else {
-                return Err(SettingsImportError::WrongJsonType(section));
-            };
-            for (name, value) in entries.iter().filter(|(_, value)| !value.is_null()) {
-                if let Some(read) = agent_reader(Some(key), name) {
-                    report(
-                        format!("{section}.{name}"),
-                        Some(read(name, value, &mut agent)),
-                    )?;
-                } else if let Some(read) = legacy_row(&format!("{key}.*")) {
-                    report(
-                        report_model(&section, name),
-                        Some(read(name, value, &mut agent)),
-                    )?;
-                } else {
-                    report(report_name(&section, name), None)?;
-                }
-            }
         }
         Ok(agent)
     }
 
+    /// Reads the entries of the object at `parent`, a row path such as
+    /// `retry.provider`, or of the top level for `None`. The review names
+    /// them under `section`.
+    fn read_object(
+        &mut self,
+        parent: Option<&str>,
+        section: &str,
+        fields: &Map<String, Value>,
+        mapped: &mut Vec<String>,
+        unmapped: &mut Vec<String>,
+    ) -> Result<(), SettingsImportError> {
+        for (key, value) in fields {
+            let path = parent.map_or_else(|| key.clone(), |parent| format!("{parent}.{key}"));
+            if value.is_null() && !NULL_READ.contains(&path.as_str()) {
+                continue;
+            }
+            if let Some(read) = agent_reader(parent, key) {
+                let mapping = read(key, value, self);
+                report(format!("{section}.{key}"), Some(mapping), mapped, unmapped)?;
+            } else if object_row(parent, key) {
+                let section = format!("{section}.{key}");
+                let Some(entries) = value.as_object() else {
+                    return Err(SettingsImportError::WrongJsonType(section));
+                };
+                self.read_object(Some(&path), &section, entries, mapped, unmapped)?;
+            } else if let Some(read) = parent.and_then(|parent| legacy_row(&format!("{parent}.*")))
+            {
+                let mapping = read(key, value, self);
+                report(report_model(section, key), Some(mapping), mapped, unmapped)?;
+            } else {
+                report(report_name(section, key), None, mapped, unmapped)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Lay the mapped values over `settings`. A per-model level replaces
-    /// Quip's level for the same model and keeps the others.
+    /// Quip's level for the same model and keeps the others. Mapped retry
+    /// values replace the whole `[retry]` table, since they map as one.
     fn apply(&self, settings: &mut Settings) {
         fn overlay<T: Copy>(setting: &mut T, imported: Option<T>) {
             if let Some(value) = imported {
@@ -525,7 +606,32 @@ impl AgentPreferences {
         if let Some(default) = &self.tools_default {
             settings.tools.default = Some(default.clone());
         }
+        if let Some(retry) = self.retry.table() {
+            settings.retry = retry;
+        }
     }
+}
+
+/// Adds `name` to the mapped or unmapped values as `mapping` says, with
+/// `None` for a key without a row. A value of the wrong type stops the
+/// read, naming the key as the review would.
+fn report(
+    name: String,
+    mapping: Option<Result<Mapping, WrongType>>,
+    mapped: &mut Vec<String>,
+    unmapped: &mut Vec<String>,
+) -> Result<(), SettingsImportError> {
+    match mapping {
+        Some(Ok(Mapping::Mapped)) => mapped.push(name),
+        Some(Ok(Mapping::Unmapped(reason))) => unmapped.push(format!("{name} ({reason})")),
+        Some(Ok(Mapping::MappedExcept(entries))) => {
+            unmapped.extend(entries.iter().map(|entry| report_name(&name, entry)));
+            mapped.push(name);
+        }
+        Some(Err(WrongType)) => return Err(SettingsImportError::WrongJsonType(name)),
+        None => unmapped.push(name),
+    }
+    Ok(())
 }
 
 fn parse_qwen(
@@ -679,6 +785,22 @@ fn agent_reader(parent: Option<&str>, name: &str) -> Option<AgentReader> {
     }
 }
 
+/// Whether `name`, a key of the object at `parent` or a top-level key for
+/// `None`, is an object with rows for its keys. As for a row, a name
+/// holding a dot, or `*`, is never one.
+fn object_row(parent: Option<&str>, name: &str) -> bool {
+    if name.contains('.') || name == "*" {
+        return false;
+    }
+    let prefix = match parent {
+        Some(parent) => format!("{parent}.{name}."),
+        None => format!("{name}."),
+    };
+    AGENT_SETTINGS
+        .iter()
+        .any(|(path, _)| path.starts_with(&prefix))
+}
+
 fn legacy_row(path: &str) -> Option<AgentReader> {
     AGENT_SETTINGS
         .iter()
@@ -772,6 +894,21 @@ fn tokens(value: &Value, bundled: u64, setting: &mut Option<u64>) -> Result<Mapp
         }
         _ => Mapping::Unmapped(OUT_OF_RANGE),
     })
+}
+
+/// A `retry` count or delay. A number that is not a whole number, such as
+/// `-1`, marks the table as one Quip cannot take: the review then reports
+/// every `retry` value that maps to `[retry]` as out of range.
+fn retry_number(
+    value: &Value,
+    setting: &mut Option<u64>,
+    invalid: &mut bool,
+) -> Result<Mapping, WrongType> {
+    match whole(value)? {
+        Some(number) => *setting = Some(number),
+        None => *invalid = true,
+    }
+    Ok(Mapping::Mapped)
 }
 
 /// A JSON number as a whole number, as JavaScript reads `16384` and

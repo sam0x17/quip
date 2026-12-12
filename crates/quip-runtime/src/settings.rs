@@ -324,7 +324,7 @@ impl RetrySettings {
     }
 
     /// The messages name keys and bounds, never the saved value.
-    fn validate(&self) -> SettingsResult<()> {
+    pub(crate) fn validate(&self) -> SettingsResult<()> {
         const _: () = assert!(
             quip_types::MAX_MODEL_RETRIES == 10 && quip_types::MAX_RETRY_DELAY_MS == 600_000,
             "the retry messages below state these bounds"

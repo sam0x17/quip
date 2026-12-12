@@ -3880,6 +3880,8 @@ agent directory and maps these keys:
 | `quietStartup`, `doubleEscapeAction`, `treeFilterMode`, `editorPaddingX`, `autocompleteMaxVisible`, `tuiMode` | `[ui] quiet_startup`, `double_escape_action`, `tree_filter_mode`, `editor_padding_x`, `autocomplete_max_visible`, `tui_mode` |
 | `images.autoResize`, `images.blockImages` | `[images] auto_resize`, `block_images` |
 | `defaultTools` | `[tools] default` (see [Saved tool selections](#saved-tool-selections)), when the list leaves out a built-in tool |
+| `retry.enabled`, `retry.maxRetries`, `retry.baseDelayMs`, `retry.maxAgentDelayMs` | `[retry] enabled`, `max_retries`, `base_delay_ms`, `max_delay_ms` (see [Saved settings and user services](#saved-settings-and-user-services)), as one table |
+| `retry.provider.maxRetries` | nothing, when it is `0` |
 
 A mapped value replaces Quip's. A `modelThinkingLevels` entry replaces only
 the level of its own model, and the provider before the slash does not
@@ -3919,6 +3921,23 @@ review lists them as unmapped, as in `agent.defaultTools.NAME`. As the agent
 reads it, a value that is not a list, `null` included, counts as an empty
 list, which leaves no built-in tool, and entries that are not text are
 skipped.
+
+The four `retry` values map as one table, laid over Quip's defaults rather
+than the agent's: a file that leaves out `maxRetries` or `maxAgentDelayMs`
+gets Quip's 2 retries and 10-second cap, not the agent's 3 and 60 seconds,
+and the imported table replaces a `[retry]` saved in Quip. A file without
+them keeps Quip's table. When Quip cannot take the table, for example with
+more than 10 retries, a first delay outside 100 ms to one minute, a cap
+above ten minutes, or a first delay above the cap, which Quip's default cap
+makes of any first delay over 10 seconds when the file gives no cap, the
+review lists each of the four values the file gives as out of range, such
+as `agent.retry.maxRetries (out of range)`, and Quip keeps its own
+`[retry]`. `retry.provider.maxRetries` is mapped when it is `0`, the
+agent's recommended value, since Quip retries only whole model requests and
+has no retries inside the provider. Any other value of it is listed as
+`(out of range)`, and the provider's other keys as unmapped. The legacy
+harness's bundled values equal Quip's defaults, so they all map and write
+nothing.
 
 ### Hand over the legacy service
 

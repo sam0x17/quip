@@ -500,6 +500,12 @@ journal format or the library APIs.
   recovery, MCP servers and extensions.
 - `quip setup --import-legacy` imports the legacy harness's thinking,
   compaction, terminal and image preferences.
+- `quip setup --import-legacy` imports the legacy harness's retry
+  preferences into `[retry]`, as one table over Quip's defaults: values the
+  file leaves out take Quip's 2 retries and 10-second cap. A table Quip
+  cannot take, such as one with 50 retries, keeps Quip's own, and the review
+  lists its values as out of range. The provider's `maxRetries` maps only
+  when it is `0`.
 - A failed model request shows as a failed reply, with a red `Error:`
   line, and a scheduled retry counts down in the dock.
 - With automatic compaction off, a run that outgrows the model's context

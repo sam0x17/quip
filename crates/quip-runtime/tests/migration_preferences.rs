@@ -6,7 +6,7 @@ use quip_runtime::{
         AGENT_DIR, InventoryError, InventoryLimits, LegacyPreferences, LegacySource,
         SettingsImportError, SettingsSourceKind, SourceProblem,
     },
-    settings::{MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings},
+    settings::{MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, RetrySettings, Settings},
 };
 use quip_types::{
     ContextPreferences, DoubleEscapeAction, ImagePreferences, QuietStartup, ThinkingLevel,
@@ -430,13 +430,18 @@ fn bundled_compaction_budgets_of_the_earlier_install_keep_quip_automatic() {
     let root = tempfile::tempdir().unwrap();
     let preferences = review_agent(root.path(), LEGACY_BUNDLED).unwrap();
     // The review lists the bundled budgets as unmapped, since nothing is
-    // written for them.
+    // written for them. Its retry values are Quip's defaults and map fully.
     assert_eq!(
         preferences.review.mapped_fields,
         names(&[
             "agent.compaction.enabled",
             "agent.defaultThinkingLevel",
             "agent.defaultTools",
+            "agent.retry.baseDelayMs",
+            "agent.retry.enabled",
+            "agent.retry.maxAgentDelayMs",
+            "agent.retry.maxRetries",
+            "agent.retry.provider.maxRetries",
         ])
     );
     assert_eq!(
@@ -453,15 +458,16 @@ fn bundled_compaction_budgets_of_the_earlier_install_keep_quip_automatic() {
             "agent.enabledModels",
             "agent.extensions",
             "agent.httpIdleTimeoutMs",
-            "agent.retry",
         ])
     );
     let mut quip = Settings::default();
     preferences.apply_global(&mut quip).unwrap();
     assert_eq!(quip.context, ContextPreferences::default());
     assert_eq!(quip.thinking.default, Some(ThinkingLevel::High));
+    assert_eq!(quip.retry, RetrySettings::default());
     let document = quip.to_toml().unwrap();
     assert!(!document.contains("[context]"), "{document}");
+    assert!(!document.contains("retry"), "{document}");
     assert!(
         document.contains("[thinking]\ndefault = \"high\""),
         "{document}"
@@ -677,8 +683,10 @@ fn dotted_agent_keys_reach_no_row_inside_an_object() {
         "images.blockImages": true,
         "modelThinkingLevels.*": "high",
         "modelThinkingLevels.omlx/qwen4-standard": "low",
+        "retry.provider": { "maxRetries": 0 },
         "compaction": { "images.blockImages": true },
         "modelThinkingLevels": { "*": "low" },
+        "retry": { "provider.maxRetries": 0, "*": false },
     });
     let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
     assert!(preferences.review.mapped_fields.is_empty());
@@ -688,6 +696,7 @@ fn dotted_agent_keys_reach_no_row_inside_an_object() {
             "agent.<nonstandard field name>",
             "agent.compaction.<nonstandard field name>",
             "agent.modelThinkingLevels.<model> (not a Quip model)",
+            "agent.retry.<nonstandard field name>",
         ])
     );
     let mut quip = Settings::default();
@@ -754,6 +763,32 @@ fn agent_values_of_the_wrong_type_stop_the_import_and_null_values_are_unset() {
             json!({ "images": { "blockImages": 1 } }),
             "agent.images.blockImages",
         ),
+        (json!({ "retry": true }), "agent.retry"),
+        (json!({ "retry": [2] }), "agent.retry"),
+        (
+            json!({ "retry": { "enabled": "yes" } }),
+            "agent.retry.enabled",
+        ),
+        (
+            json!({ "retry": { "maxRetries": "3" } }),
+            "agent.retry.maxRetries",
+        ),
+        (
+            json!({ "retry": { "baseDelayMs": [2000] } }),
+            "agent.retry.baseDelayMs",
+        ),
+        (
+            json!({ "retry": { "maxAgentDelayMs": false } }),
+            "agent.retry.maxAgentDelayMs",
+        ),
+        (
+            json!({ "retry": { "provider": 0 } }),
+            "agent.retry.provider",
+        ),
+        (
+            json!({ "retry": { "provider": { "maxRetries": "0" } } }),
+            "agent.retry.provider.maxRetries",
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         // The other keys of a long file do not hide which one is wrong.
@@ -793,6 +828,7 @@ fn agent_values_of_the_wrong_type_stop_the_import_and_null_values_are_unset() {
         "compaction": null,
         "images": { "blockImages": null },
         "modelThinkingLevels": { "omlx/qwen4-standard": null },
+        "retry": { "maxRetries": null, "provider": { "maxRetries": null } },
     });
     let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
     assert!(preferences.review.mapped_fields.is_empty());
@@ -848,4 +884,163 @@ editor_padding_x = 1 # One cell.
             .map(String::as_str),
         Some("xhigh")
     );
+}
+
+/// The agent's `retry` values that `[retry]` has map onto it as one table:
+/// Quip's defaults with the values laid over them. A table Quip cannot take
+/// keeps Quip's own, and its values are reported out of range. Nothing is
+/// clamped and the import goes on.
+#[test]
+fn retry_values_map_as_one_table_over_quips_defaults() {
+    /// Reviews `agent` and applies it over a Quip table that differs from
+    /// the defaults, returning the review's lists and the table.
+    fn retry_review(agent: &Value) -> (Vec<String>, Vec<String>, RetrySettings) {
+        let root = tempfile::tempdir().unwrap();
+        let preferences = review_agent(root.path(), &agent.to_string()).unwrap();
+        let mut quip = Settings {
+            retry: SAVED,
+            ..Settings::default()
+        };
+        preferences.apply_global(&mut quip).unwrap();
+        (
+            preferences.review.mapped_fields,
+            preferences.review.unmapped_fields,
+            quip.retry,
+        )
+    }
+    const SAVED: RetrySettings = RetrySettings {
+        enabled: true,
+        max_retries: 4,
+        base_delay_ms: 500,
+        max_delay_ms: 8_000,
+    };
+
+    let (mapped, unmapped, retry) = retry_review(&json!({
+        "retry": {
+            "enabled": false,
+            "maxRetries": 5,
+            "baseDelayMs": 1500.0,
+            "maxAgentDelayMs": 30_000,
+            "provider": { "maxRetries": 0 },
+        },
+    }));
+    assert_eq!(
+        mapped,
+        names(&[
+            "agent.retry.baseDelayMs",
+            "agent.retry.enabled",
+            "agent.retry.maxAgentDelayMs",
+            "agent.retry.maxRetries",
+            "agent.retry.provider.maxRetries",
+        ])
+    );
+    assert!(unmapped.is_empty(), "{unmapped:?}");
+    assert_eq!(
+        retry,
+        RetrySettings {
+            enabled: false,
+            max_retries: 5,
+            base_delay_ms: 1_500,
+            max_delay_ms: 30_000,
+        }
+    );
+    let document = Settings {
+        retry,
+        ..Settings::default()
+    }
+    .to_toml()
+    .unwrap();
+    assert!(
+        document.contains(
+            "[retry]\nenabled = false\nmax_retries = 5\nbase_delay_ms = 1500\nmax_delay_ms = 30000"
+        ),
+        "{document}"
+    );
+
+    // Values the file leaves out take Quip's defaults, not the agent's own
+    // and not those saved in Quip.
+    let (mapped, _, retry) = retry_review(&json!({ "retry": { "maxRetries": 3 } }));
+    assert_eq!(mapped, names(&["agent.retry.maxRetries"]));
+    assert_eq!(
+        retry,
+        RetrySettings {
+            max_retries: 3,
+            ..RetrySettings::default()
+        }
+    );
+
+    // A file without retry values, or with only the provider's, keeps the
+    // table saved in Quip.
+    for agent in [
+        json!({}),
+        json!({ "retry": {} }),
+        json!({ "retry": { "provider": { "maxRetries": 0 } } }),
+    ] {
+        let (_, unmapped, retry) = retry_review(&agent);
+        assert!(unmapped.is_empty(), "{agent}: {unmapped:?}");
+        assert_eq!(retry, SAVED, "{agent}");
+    }
+
+    // Quip has no retries inside the provider, so only `0` maps there; the
+    // provider's other values and unknown keys are listed by their names.
+    let (mapped, unmapped, retry) = retry_review(&json!({
+        "retry": {
+            "enabled": false,
+            "provider": { "maxRetries": 2, "timeoutMs": 60_000, "maxRetryDelayMs": 0 },
+            "jitter": true,
+        },
+    }));
+    assert_eq!(mapped, names(&["agent.retry.enabled"]));
+    assert_eq!(
+        unmapped,
+        names(&[
+            "agent.retry.jitter",
+            "agent.retry.provider.maxRetries (out of range)",
+            "agent.retry.provider.maxRetryDelayMs",
+            "agent.retry.provider.timeoutMs",
+        ])
+    );
+    assert_eq!(
+        retry,
+        RetrySettings {
+            enabled: false,
+            ..RetrySettings::default()
+        }
+    );
+
+    // A table Quip cannot take: too many retries, a first delay outside
+    // 100 ms to one minute, a cap below the first delay (Quip's default cap
+    // is 10 seconds), a cap above ten minutes, and numbers that are not
+    // whole numbers or that no count holds.
+    for retry_values in [
+        json!({ "maxRetries": 50, "enabled": true }),
+        json!({ "baseDelayMs": 70_000, "maxAgentDelayMs": 600_000 }),
+        json!({ "baseDelayMs": 50 }),
+        json!({ "baseDelayMs": 20_000 }),
+        json!({ "baseDelayMs": 4_000, "maxAgentDelayMs": 3_000 }),
+        json!({ "maxAgentDelayMs": 600_001 }),
+        json!({ "maxRetries": -1, "enabled": false }),
+        json!({ "maxRetries": 1.5 }),
+        json!({ "maxRetries": 5_000_000_000_u64 }),
+    ] {
+        let mut file = json!({ "provider": { "maxRetries": 0 } });
+        file.as_object_mut()
+            .unwrap()
+            .extend(retry_values.as_object().unwrap().clone());
+        let (mapped, unmapped, retry) = retry_review(&json!({ "retry": file }));
+        assert_eq!(
+            mapped,
+            names(&["agent.retry.provider.maxRetries"]),
+            "{retry_values}"
+        );
+        let mut expected: Vec<String> = retry_values
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|key| format!("agent.retry.{key} (out of range)"))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(unmapped, expected, "{retry_values}");
+        assert_eq!(retry, SAVED, "{retry_values}");
+    }
 }
