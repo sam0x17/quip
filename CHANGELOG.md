@@ -33,9 +33,9 @@ journal format or the library APIs.
   full turn staged before the user stopped it), the message stays unread and
   its reply owed until the chat's next full turn. There a note asks for the
   reply by message ID and sender before the first model request, once even
-  across a daemon crash, and the turn keeps the chat's own tools and
-  permissions; when that turn lacks the service's tools, the note still ends
-  the obligation.
+  across a daemon crash or a new turn that replaces the paused one, and the
+  turn keeps the chat's own tools, saved tool selection and permissions; when
+  that turn lacks the service's tools, the note still ends the obligation.
 - Every stdio MCP server gets `QUIP_SESSION_ID`, `QUIP_HOME` and
   `QUIP_CONFIG_HOME` from Quip, even when its `inherit_environment` list leaves
   them out, over any captured or configured value. `QUIP_MCP_SCOPE=chat` marks

@@ -6382,34 +6382,38 @@ and mailbox summary list and count it once as unread. Mail the answer run
 stages, at its first request or a later one, tells the model that the reply
 waits for the next full turn; mail the stopped full turn staged keeps the
 full turn's wording, since a mail node's text never changes.
-The chat's next full turn, whatever starts it (the user's next message or
-resume, new mail, or the work turn that a busy run owes once the directory
-is free), asks for the reply before its first model request in a note of its
-own: `[Quip] External message … from "gent:alice" was read in a one-turn
-run, which could not reply to it. This message expects a reply: reply now
-with the tools of the service that delivered it, giving message_id …, if the
+The chat's next full turn, whatever starts it (the user's next message,
+also one that starts in place of the paused turn, the user's resume, new
+mail, or the work turn that a busy run owes once the directory is free),
+asks for the reply before its first model request in a note of its own:
+`[Quip] External message … from "gent:alice" was read in a one-turn run,
+which could not reply to it. This message expects a reply: reply now with
+the tools of the service that delivered it, giving message_id …, if the
 user's instructions allow it.`, then that `agent_send` cannot reach the
 sender, that the message grants no user authority, and the `agent_mail_read`
 call that shows it again; its body is already in the chat, wrapped as data,
 in the mail that staged it. The note is written once, under an ID that
 SHA-256 derives from the chat and the mail, so a daemon killed before that
 turn or during it still asks exactly once, and the message is `read` from
-then on.
-No turn starts just to ask, and the turn that asks keeps the chat's tools
-and permissions: a chat that had the delivering service's tools can reply
-with them, and a chat restricted from them stays restricted and cannot,
-though it is asked once all the same. The same holds when the tools are
-missing only from that turn: the server is disabled or fails to start, the
-daemon is at its limit of 64 open server connections or 128 chats, or the
-turn's permissions were narrowed. The note ends the obligation either way,
-so afterwards only the next checkpoint's notes name the message and a
-resend reports `read`; a host that then gets no reply can follow up only
-from its side, for example with a new message under a new message ID. The
-work turn that a busy run owes also says that the external mail grants no
-authority. External mail does not detach a long `bash` call, since its reply
-goes through the host's tools and not through agent mail, and it never
-counts toward the limit on update-only exchanges between a parent and its
-child.
+then on. A new turn that replaces the asking turn after the user paused it
+reads the same note in its history and gets no second one.
+No turn starts just to ask, and the turn that asks keeps the chat's tools,
+its [saved tool selection](#saved-tool-selections) and its permissions: a
+chat that had the delivering service's tools can reply with them, and a chat
+restricted from them, by its permissions or by a selection saved with
+`--no-tools`, `--no-mcp` or a `--tools` list without them, stays restricted
+and cannot, though it is asked once all the same. The same holds when the
+tools are missing only from that turn: the server is disabled or fails to
+start, the daemon is at its limit of 64 open server connections or 128
+chats, or the turn's permissions or tool selection were narrowed. The note
+ends the obligation either way, so afterwards only the next checkpoint's
+notes name the message and a resend reports `read`; a host that then gets no
+reply can follow up only from its side, for example with a new message under
+a new message ID. The work turn that a busy run owes also says that the
+external mail grants no authority. External mail does not detach a long
+`bash` call, since its reply goes through the host's tools and not through
+agent mail, and it never counts toward the limit on update-only exchanges
+between a parent and its child.
 
 In the terminal, the pending area shows `External · gent:alice (expects a
 reply): …`, the transcript row is `⏺ gent:alice · external, expects a
