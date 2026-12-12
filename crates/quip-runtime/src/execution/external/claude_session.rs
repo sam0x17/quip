@@ -560,7 +560,14 @@ mod tests {
     }
 
     impl Rig {
-        fn new() -> Self {
+        /// `None` outside a Git checkout, such as in the crates.io package,
+        /// which does not include the shared `fixtures/`; the test then
+        /// skips.
+        fn new() -> Option<Self> {
+            let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            if !Path::new(FAKE_CLAUDE).exists() && !repository.join(".git").exists() {
+                return None;
+            }
             let root = tempfile::tempdir().unwrap();
             for dir in ["bin", "home", "config", "other-config", "state"] {
                 std::fs::create_dir(root.path().join(dir)).unwrap();
@@ -580,11 +587,11 @@ mod tests {
                 &root.path().join("state"),
                 std::fs::canonicalize(scratch.path()).unwrap().join("root"),
             );
-            Self {
+            Some(Self {
                 root,
                 _scratch: scratch,
                 providers,
-            }
+            })
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -691,7 +698,9 @@ mod tests {
         use ClaudeSessionEnabled::{Auto, Off, On};
         use ClaudeTransportSetting::{ClaudeSession, Direct};
         let auto = ClaudeTransportSetting::Auto;
-        let rig = Rig::new();
+        let Some(rig) = Rig::new() else {
+            return;
+        };
         let cases: &[Case] = &[
             // A claude.ai login, found only by asking Claude Code.
             (
@@ -904,7 +913,9 @@ mod tests {
     /// switch.
     #[test]
     fn the_notice_shows_once_per_config_dir_kind_and_version_and_never_blocks() {
-        let rig = Rig::new();
+        let Some(rig) = Rig::new() else {
+            return;
+        };
         let settings = defaults();
         let environment = rig.environment("config", &[]);
         let resolution = rig.providers.claude(&environment, &settings, 0);
@@ -981,7 +992,9 @@ mod tests {
     /// scrubber, the gate's notices in the stream and the observer.
     #[test]
     fn a_session_route_carries_the_profile_date_permit_and_observer() {
-        let rig = Rig::new();
+        let Some(rig) = Rig::new() else {
+            return;
+        };
         let settings = defaults();
         let environment = rig.environment("config", &[]);
         let resolution = rig.providers.claude(&environment, &settings, 0);
@@ -1048,7 +1061,9 @@ mod tests {
     /// refused for its login.
     #[test]
     fn auth_status_is_cached_and_asked_again_after_a_refused_login() {
-        let rig = Rig::new();
+        let Some(rig) = Rig::new() else {
+            return;
+        };
         let settings = defaults();
         let environment = rig.environment("config", &[]);
         let resolution = rig.providers.claude(&environment, &settings, 0);
@@ -1090,7 +1105,9 @@ mod tests {
     /// calibration record that the version doesn't replace.
     #[test]
     fn a_binary_the_gate_blocks_makes_the_session_unavailable() {
-        let rig = Rig::new();
+        let Some(rig) = Rig::new() else {
+            return;
+        };
         let old = rig.environment("config", &[("FAKE_CLAUDE_VERSION", "2.1.100")]);
         let resolution = rig.providers.claude(&old, &defaults(), 0);
         assert_eq!(
@@ -1099,7 +1116,7 @@ mod tests {
         );
 
         let failed = |version: &str| {
-            let rig = Rig::new();
+            let rig = Rig::new().expect("the fixtures were found above");
             let identity = wire::BinaryIdentity::of(&rig.path("bin/claude")).unwrap();
             let gate = rig.providers.sessions.gate.as_ref().unwrap();
             std::fs::create_dir_all(gate.store().directory()).unwrap();
@@ -1134,7 +1151,9 @@ mod tests {
     /// and reset, by the first step whose events reach a user.
     #[test]
     fn rate_limit_events_reach_the_status_and_warn_once_per_window() {
-        let rig = Rig::new();
+        let Some(rig) = Rig::new() else {
+            return;
+        };
         let environment = rig.environment("config", &[]);
         let resolution = rig.providers.claude(&environment, &defaults(), 0);
         let observer = rig.providers.sessions.observer(&rig.path("config"));
