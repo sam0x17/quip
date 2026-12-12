@@ -63,6 +63,79 @@ pub(super) fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>, SkillEr
     Ok(bytes)
 }
 
+/// Whether the files at `first` and `second` hold the same bytes. A file
+/// over `limit` bytes, or one that cannot be read or changes while it is
+/// read, counts as different.
+pub(super) fn same_bytes(first: &Path, second: &Path, limit: usize) -> bool {
+    match (bounded_read(first, limit), bounded_read(second, limit)) {
+        (Ok(first), Ok(second)) => first == second,
+        _ => false,
+    }
+}
+
+/// What [`same_tree`] compares of a directory entry.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Entry {
+    File(u64),
+    Directory,
+    Link(std::path::PathBuf),
+    Other,
+}
+
+/// Whether the directories `first` and `second` hold the same entries, by
+/// path, kind and file size, down to `depth` levels below them. Links are not
+/// followed and compare by their targets, and hidden entries, such as
+/// `.git` or `.DS_Store`, are left out. Each entry listed takes one of
+/// `entries`; a directory that runs out of them, goes deeper than `depth` or
+/// cannot be listed counts as different.
+pub(super) fn same_tree(first: &Path, second: &Path, depth: usize, entries: &mut usize) -> bool {
+    match (
+        listing(first, depth, entries),
+        listing(second, depth, entries),
+    ) {
+        (Some(first), Some(second)) => first == second,
+        _ => false,
+    }
+}
+
+/// The entries under `directory`, by path relative to it, sorted.
+fn listing(
+    directory: &Path,
+    depth: usize,
+    entries: &mut usize,
+) -> Option<Vec<(std::path::PathBuf, Entry)>> {
+    let mut found = Vec::new();
+    let mut pending = vec![(std::path::PathBuf::new(), 0)];
+    while let Some((relative, level)) = pending.pop() {
+        for entry in fs::read_dir(directory.join(&relative)).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            if name.as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            *entries = entries.checked_sub(1)?;
+            let path = relative.join(&name);
+            let meta = entry.metadata().ok()?;
+            let kind = if meta.is_file() {
+                Entry::File(meta.len())
+            } else if meta.is_dir() {
+                if level >= depth {
+                    return None;
+                }
+                pending.push((path.clone(), level + 1));
+                Entry::Directory
+            } else if meta.file_type().is_symlink() {
+                Entry::Link(fs::read_link(entry.path()).ok()?)
+            } else {
+                Entry::Other
+            };
+            found.push((path, kind));
+        }
+    }
+    found.sort();
+    Some(found)
+}
+
 /// Reads the skill file at `path`, whose name, when its frontmatter gives
 /// none, is `fallback_name`: the name of the directory discovery found it
 /// in, which `None` reports as not UTF-8.

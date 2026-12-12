@@ -22,6 +22,7 @@ mod agents;
 mod baseline;
 mod compact;
 mod focus;
+mod startup;
 
 use super::App;
 use crate::{palette::TestPalette, transcript::TranscriptTheme};

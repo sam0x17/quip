@@ -6,8 +6,9 @@
 //! Quip decides per resource, so the question lists the resources under
 //! review in the selector's description, and `/trust` adds them under a
 //! `Pending review` line. A decision applies at the daemon's next check, so
-//! no text asks for a restart. The listing's `[Resource diagnostics]` also
-//! names each resource that does not start.
+//! no text asks for a restart. The listing counts the resources that do not
+//! start in a row of their own, and Ctrl+O names each of them under
+//! `[Resource diagnostics]`.
 //!
 //! Before any chat is shown the question is the whole screen, as the
 //! reference agent's startup dialog is; in a chat it takes the editor's
@@ -16,6 +17,7 @@
 use super::{
     App, Screen,
     dialog::{CANCEL_KEY, CONFIRM_KEY, Hint, Selector, SelectorKey, hint_spans},
+    listing::TrustListing,
 };
 use crate::{
     network::{
@@ -651,9 +653,44 @@ impl App {
         }
     }
 
+    /// The listing's project trust: its lines, and the counts its
+    /// collapsed row shows.
+    pub(super) fn trust_listing(&self) -> TrustListing {
+        let Some(view) = &self.trust.view else {
+            return TrustListing::default();
+        };
+        let ignored = ["MCP server", "extension", "hook"]
+            .into_iter()
+            .map(|noun| {
+                let count = view
+                    .resources
+                    .iter()
+                    .filter(|resource| pending(resource) && kind(resource.kind) == noun)
+                    .count();
+                (noun, count)
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        let invalid = view
+            .resources
+            .iter()
+            .filter(|resource| {
+                !resource.admitted && matches!(resource.state, ResourceTrustState::Invalid { .. })
+            })
+            .count();
+        TrustListing {
+            lines: self.trust_lines(),
+            ignored,
+            problems: invalid + view.diagnostics.len() + usize::from(view.store_problem.is_some()),
+            omitted: usize::try_from(view.omitted_resources).unwrap_or(usize::MAX),
+        }
+    }
+
     /// The listing's lines for the chat's project resources that do not
-    /// start, the folder's own problems, and why saved decisions cannot be
-    /// read.
+    /// start, then how many resources the trust view left out, the folder's
+    /// own problems, and why saved decisions cannot be read. The count of
+    /// those left out shows only beside another line, as on the collapsed
+    /// row, since the terminal cannot tell whether they start.
     pub(super) fn trust_lines(&self) -> Vec<String> {
         let Some(view) = &self.trust.view else {
             return Vec::new();
@@ -672,8 +709,15 @@ impl App {
                 ),
             })
             .collect();
-        lines.extend(view.diagnostics.iter().cloned());
-        lines.extend(view.store_problem.iter().cloned());
+        let problems = view.diagnostics.iter().chain(&view.store_problem);
+        if view.omitted_resources > 0 && (!lines.is_empty() || problems.clone().next().is_some()) {
+            let more = view.omitted_resources;
+            let noun = if more == 1 { "resource" } else { "resources" };
+            lines.push(format!(
+                "{more} more project {noun} not listed; quip trust status lists them all"
+            ));
+        }
+        lines.extend(problems.cloned());
         lines
     }
 }

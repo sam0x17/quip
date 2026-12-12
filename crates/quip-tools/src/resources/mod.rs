@@ -30,6 +30,9 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_TEMPLATES: usize = 256;
 const MAX_EXTRA_PATHS: usize = 128;
 const MAX_DIAGNOSTICS: usize = 64;
+/// The bytes one load may read to compare a template with a later file of
+/// the same name. Past it, a file counts as different and is reported.
+const MAX_COMPARED_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -93,6 +96,7 @@ impl ProjectResources {
             entries: MAX_ENTRIES,
             bytes: MAX_TEMPLATE_CATALOG_BYTES,
             metadata: 1024 * 1024,
+            compared: MAX_COMPARED_BYTES,
         };
         // The upstream package-manager rank places project auto-discovery before user auto-discovery.
         // The resource loader appends additional CLI template paths after those ranked entries.
@@ -415,7 +419,10 @@ impl ProjectResources {
             .iter()
             .find(|info| info.name == name)
         {
-            if Path::new(&winner.path) != path {
+            // The same file reached by another path, or a byte-for-byte copy
+            // of the template that loaded, changes nothing.
+            let loaded = PathBuf::from(&winner.path);
+            if loaded != path && !same_template(&loaded, path, budget) {
                 let winner = winner.path.clone();
                 self.collide(name, winner, path);
             }
@@ -516,6 +523,37 @@ struct Budget {
     entries: usize,
     bytes: usize,
     metadata: usize,
+    /// What is left of [`MAX_COMPARED_BYTES`].
+    compared: usize,
+}
+
+/// Whether the template file at `copy` is the one at `loaded`, reached by
+/// another path, or holds the same bytes. Only a file of the same length is
+/// read, within the budget's comparison bytes, and a file that cannot be read
+/// counts as different.
+fn same_template(loaded: &Path, copy: &Path, budget: &mut Budget) -> bool {
+    if let (Ok(first), Ok(second)) = (fs::canonicalize(loaded), fs::canonicalize(copy))
+        && first == second
+    {
+        return true;
+    }
+    let length = match (fs::metadata(loaded), fs::metadata(copy)) {
+        (Ok(first), Ok(second)) if first.len() == second.len() => first.len(),
+        _ => return false,
+    };
+    let Some(cost) = usize::try_from(length)
+        .ok()
+        .filter(|length| *length <= MAX_TEMPLATE_BYTES)
+        .map(|length| length * 2)
+        .filter(|cost| *cost <= budget.compared)
+    else {
+        return false;
+    };
+    budget.compared -= cost;
+    matches!(
+        (read_text(loaded, MAX_TEMPLATE_BYTES), read_text(copy, MAX_TEMPLATE_BYTES)),
+        (Ok(Some(first)), Ok(Some(second))) if first == second
+    )
 }
 
 fn markdown(path: &Path) -> bool {
@@ -590,5 +628,61 @@ fn escape_closing_tag(body: &str) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned(body.replace(TAG, "</project_instructions\u{200B}>"))
     } else {
         std::borrow::Cow::Borrowed(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A budget with `compared` bytes left for comparisons.
+    fn budget(compared: usize) -> Budget {
+        Budget {
+            entries: MAX_ENTRIES,
+            bytes: MAX_TEMPLATE_CATALOG_BYTES,
+            metadata: 1024 * 1024,
+            compared,
+        }
+    }
+
+    /// Each comparison spends both files' bytes, and one the budget cannot
+    /// pay for counts as different without reading either file; the same
+    /// file through a link costs nothing.
+    #[test]
+    fn comparing_templates_spends_the_budget_and_then_reports_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        for name in ["a.md", "b.md", "c.md"] {
+            fs::write(path(name), "0123456789").unwrap();
+        }
+        std::os::unix::fs::symlink(path("a.md"), path("link.md")).unwrap();
+        let mut left = budget(40);
+        assert!(same_template(&path("a.md"), &path("b.md"), &mut left));
+        assert_eq!(left.compared, 20);
+        assert!(same_template(&path("a.md"), &path("link.md"), &mut left));
+        assert_eq!(left.compared, 20);
+        assert!(same_template(&path("a.md"), &path("c.md"), &mut left));
+        assert_eq!(left.compared, 0);
+        assert!(!same_template(&path("a.md"), &path("b.md"), &mut left));
+        assert!(same_template(&path("a.md"), &path("link.md"), &mut left));
+        // One byte short of a comparison.
+        assert!(!same_template(
+            &path("a.md"),
+            &path("b.md"),
+            &mut budget(19)
+        ));
+        assert!(same_template(&path("a.md"), &path("b.md"), &mut budget(20)));
+        // A file that is gone or has another length is different.
+        assert!(!same_template(
+            &path("a.md"),
+            &path("gone.md"),
+            &mut budget(40)
+        ));
+        fs::write(path("d.md"), "01234567890").unwrap();
+        assert!(!same_template(
+            &path("a.md"),
+            &path("d.md"),
+            &mut budget(40)
+        ));
     }
 }

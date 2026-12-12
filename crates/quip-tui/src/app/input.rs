@@ -450,13 +450,16 @@ impl App {
     }
 
     /// Ctrl+O, which the upstream agent's questions in a chat and its extension
-    /// selector pass on too.
+    /// selector pass on too. It expands or collapses the startup header and
+    /// listing, and sets the tool output to match, so with
+    /// `expand_tool_output` on, the first press expands the header and
+    /// leaves the tool output expanded.
     pub(super) fn toggle_tool_output(&mut self) {
         // A second Ctrl+O while the first waits for patches leaves the
         // transcript as it is.
         match self.prefetch.as_ref().map(|prefetch| &prefetch.change) {
             Some(Change::Tools(_)) => self.prefetch = None,
-            _ => self.change_display(Change::Tools(!self.tools)),
+            _ => self.change_display(Change::Tools(!self.startup_expanded)),
         }
     }
 

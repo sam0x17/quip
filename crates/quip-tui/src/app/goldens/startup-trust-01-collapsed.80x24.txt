@@ -1,0 +1,24 @@
+
+ ▟▀▀▙  v<version>
+ ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash
+ Press ctrl+o to show full startup help and loaded resources.
+
+ Quip can explain its own features and look up its docs. Ask it how to use or
+ extend Quip.
+
+ Loaded 31 skills, 4 prompts, 2 extensions, 3 context files
+ 2 skills have differing copies; first copies used
+ Project resources ignored until trusted: 2 MCP servers, 1 extension (/trust)
+ 1 project trust problem · ctrl+o for details
+
+ This project is not trusted. Project MCP servers and extensions are ignored.
+ Use /trust to save a trust decision.
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                              local-qwen4 • high

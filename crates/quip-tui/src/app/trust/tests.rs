@@ -921,13 +921,32 @@ fn the_listing_names_project_resources_that_do_not_start() {
             "saved trust decisions cannot be read: fixture",
         ]
     );
+    // The collapsed listing counts the server that waits for review, by
+    // kind, and the invalid server, the scan diagnostic and the store
+    // problem as trust problems; `lint` starts.
+    let listing = app.trust_listing();
+    assert_eq!(listing.lines, app.trust_lines());
+    assert_eq!(listing.ignored, [("MCP server", 1)]);
+    assert_eq!(listing.problems, 3);
+    let rows = text(&app.inline_document(100, 60));
+    assert!(
+        rows.iter().any(|row| row
+            == " Project resources ignored until trusted: 1 MCP server (/trust) · 3 project trust \
+                problems"),
+        "{rows:#?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("[Resource diagnostics]"))
+    );
     // A saved decision's read adds no warning line.
     assert!(
         !transcript(&mut app)
             .iter()
             .any(|row| row.contains("Project resources changed"))
     );
-    // The listing shows them under its diagnostics.
+    // Ctrl+O shows them under its diagnostics.
     app.toggle_tool_output();
     let rows = text(&app.inline_document(100, 60));
     let heading = rows
@@ -938,6 +957,78 @@ fn the_listing_names_project_resources_that_do_not_start() {
         rows[heading..]
             .iter()
             .any(|row| row.contains(".quip/mcp.json notes: ignored until trusted (/trust)")),
+        "{rows:#?}"
+    );
+}
+
+/// A folder with more project resources than one trust view holds: the
+/// row's counts cover only the listed ones, so it says how many more there
+/// are, and Ctrl+O names the command that lists them all. When every listed
+/// resource starts, the ones left out add nothing.
+#[test]
+fn the_listing_says_how_many_project_resources_the_trust_view_left_out() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let mut view = changed_view(id);
+    view.omitted_resources = 3;
+    app.update(Update::Trust {
+        view: Box::new(view.clone()),
+        read: Read::Saved,
+    });
+    assert_eq!(
+        app.trust_lines(),
+        [
+            ".quip/mcp.json notes: ignored until trusted (/trust)",
+            ".quip/mcp.json docs: define authenticated servers in ~/.quip/settings.toml",
+            "3 more project resources not listed; quip trust status lists them all",
+        ]
+    );
+    let listing = app.trust_listing();
+    assert_eq!(listing.ignored, [("MCP server", 1)]);
+    assert_eq!(listing.problems, 1);
+    assert_eq!(listing.omitted, 3);
+    let rows = text(&app.inline_document(140, 60));
+    assert!(
+        rows.iter().any(|row| row
+            == " Project resources ignored until trusted: 1 MCP server (/trust) · 1 project trust \
+                problem · 3 more project resources not listed"),
+        "{rows:#?}"
+    );
+
+    // Only a scan diagnostic to show, and one resource left out.
+    view.resources.retain(|resource| resource.admitted);
+    view.omitted_resources = 1;
+    view.diagnostics = vec![".quip/mcp.json: server \"old\" has no command".into()];
+    app.update(Update::Trust {
+        view: Box::new(view.clone()),
+        read: Read::Saved,
+    });
+    assert_eq!(
+        app.trust_lines(),
+        [
+            "1 more project resource not listed; quip trust status lists them all",
+            ".quip/mcp.json: server \"old\" has no command",
+        ]
+    );
+    let rows = text(&app.inline_document(140, 60));
+    assert!(
+        rows.iter().any(|row| row
+            == " 1 project trust problem · 1 more project resource not listed · ctrl+o for \
+                details"),
+        "{rows:#?}"
+    );
+
+    // Everything listed starts: no line and no row.
+    view.diagnostics.clear();
+    app.update(Update::Trust {
+        view: Box::new(view),
+        read: Read::Saved,
+    });
+    assert!(app.trust_lines().is_empty());
+    assert_eq!(app.trust_listing().omitted, 1);
+    let rows = text(&app.inline_document(140, 60));
+    assert!(
+        !rows.iter().any(|row| row.contains("not listed")),
         "{rows:#?}"
     );
 }

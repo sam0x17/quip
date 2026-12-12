@@ -574,6 +574,10 @@ struct App {
     scroll: scroll::Scroll,
     thinking: bool,
     tools: bool,
+    /// Whether the startup header and the listing below it are expanded.
+    /// Ctrl+O sets it with the tool output, but it starts collapsed whatever
+    /// `expand_tool_output` says, so the header stays on screen at startup.
+    startup_expanded: bool,
     older: bool,
     drafts: HashMap<SessionId, String>,
     switching: bool,
@@ -738,6 +742,7 @@ impl Default for App {
             scroll: scroll::Scroll::default(),
             thinking: !quip_types::Appearance::default().hide_thinking,
             tools: quip_types::Appearance::default().expand_tool_output,
+            startup_expanded: false,
             older: false,
             drafts: HashMap::new(),
             switching: false,

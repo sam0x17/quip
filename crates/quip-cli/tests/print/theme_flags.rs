@@ -102,10 +102,11 @@ fn print_mode_ignores_the_theme_flags() {
     assert!(output.stderr.is_empty());
 }
 
-/// `[Theme conflicts]` lists each missing `--theme` path, in order and
-/// relative to the working directory, but not a broken theme that
-/// `--no-themes` keeps from loading, and draws in the warning color of the upstream
-/// `light` theme, `#8f6802`, which `--use-theme light` selects.
+/// The startup listing counts the two missing `--theme` paths, and after
+/// Ctrl+O `[Theme conflicts]` lists each, in order and relative to the
+/// working directory, but not a broken theme that `--no-themes` keeps from
+/// loading, and draws in the warning color of the upstream `light` theme,
+/// `#8f6802`, which `--use-theme light` selects.
 #[test]
 fn a_terminal_launch_loads_and_applies_the_theme_flags() {
     use rustix::fs::{OFlags, fcntl_setfl};
@@ -115,8 +116,11 @@ fn a_terminal_launch_loads_and_applies_the_theme_flags() {
     std::fs::create_dir_all(root.join("config/themes")).unwrap();
     std::fs::write(root.join("config/themes/broken.json"), "{").unwrap();
     let (controller, terminal) = terminal();
+    // Ctrl+O shows an empty fullscreen chat from its header, whose full help
+    // takes about twenty rows, so the screen is tall enough to hold the
+    // section below it.
     let size = rustix::termios::Winsize {
-        ws_row: 30,
+        ws_row: 50,
         ws_col: 120,
         ws_xpixel: 0,
         ws_ypixel: 0,
@@ -150,17 +154,26 @@ fn a_terminal_launch_loads_and_applies_the_theme_flags() {
     let mut output = Vec::new();
     let mut buffer = [0; 4096];
     let text = |output: &[u8]| String::from_utf8_lossy(output).into_owned();
-    while text(&output).matches(MISSING).count() < 2 {
-        assert!(
-            Instant::now() < deadline,
-            "no theme conflicts: {:?}",
-            text(&output)
-        );
-        match rustix::io::read(&controller, &mut buffer) {
-            Ok(count) if count > 0 => output.extend_from_slice(&buffer[..count]),
-            _ => std::thread::sleep(Duration::from_millis(10)),
+    let mut read_until = |output: &mut Vec<u8>, done: &dyn Fn(&str) -> bool| {
+        while !done(&text(output)) {
+            assert!(
+                Instant::now() < deadline,
+                "no theme conflicts: {:?}",
+                text(output)
+            );
+            match rustix::io::read(&controller, &mut buffer) {
+                Ok(count) if count > 0 => output.extend_from_slice(&buffer[..count]),
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
         }
-    }
+    };
+    read_until(&mut output, &|screen| {
+        screen.contains("2 problems loading themes")
+    });
+    assert!(!text(&output).contains(MISSING));
+    // Ctrl+O lists them.
+    rustix::io::write(&controller, b"\x0f").unwrap();
+    read_until(&mut output, &|screen| screen.matches(MISSING).count() >= 2);
     drop(child);
     drop(terminal);
     let screen = text(&output);
