@@ -624,6 +624,22 @@ pub(crate) fn redact_gpu_uuids(text: &str) -> String {
     out
 }
 
+/// `quip status`'s capacity line from the daemon's status, with the view
+/// `read_files` gives of the saved files when it is needed: when no daemon
+/// answers with a ceiling, and when the daemon's automatic ceiling has no
+/// measurement, since only the files say that a measurement on fewer of the
+/// GPUs set it.
+pub(crate) fn status_from(
+    live: Option<&CapacityStatus>,
+    read_files: impl FnOnce() -> Option<CapacityView>,
+) -> Option<String> {
+    let needed = live
+        .and_then(|status| status.current.as_ref())
+        .is_none_or(|current| current.automatic && current.measured_at.is_none());
+    let view = if needed { read_files() } else { None };
+    status_line(live, view.as_ref())
+}
+
 /// `quip status`'s capacity line from the daemon's status, or from the
 /// files when no daemon answers.
 pub(crate) fn status_line(
@@ -1096,9 +1112,12 @@ pub(crate) mod tests {
             "Capacity: 765,952 tokens (measured 2026-12-12) · 1 instance · no probe running"
         );
 
-        let floored = view(split_target(), ReceiptLookup::Missing, subset_floor());
+        // Without a daemon the files give the line. A running daemon's
+        // floored ceiling has no measurement, so the status reads the files
+        // for the floor; a measured one reads none.
+        let floored_view = || Some(view(split_target(), ReceiptLookup::Missing, subset_floor()));
         assert_eq!(
-            status_line(None, Some(&floored)).unwrap(),
+            status_from(None, floored_view).unwrap(),
             "Capacity: 184,320 tokens (measured on 2026-12-09 on 1 GPU; provisional across 2 \
              GPUs until a probe measures them) · 1 instance · 2 GPUs · memory: SSD-backed \
              embeddings · no probe running"
@@ -1106,10 +1125,19 @@ pub(crate) mod tests {
         let mut live = split.clone();
         let current = live.current.as_mut().unwrap();
         (current.context_tokens, current.measured_at) = (184_320, None);
+        current.memory = vec![MemoryMode::SsdPle];
+        current.reason = "measured on 2026-12-09 on 1 GPU; provisional across 2 GPUs until a \
+                          probe measures them; configured 1,048,576"
+            .into();
         assert_eq!(
-            status_line(Some(&live), Some(&floored)).unwrap(),
+            status_from(Some(&live), floored_view).unwrap(),
             "Capacity: 184,320 tokens (provisional; measured 2026-12-09 on 1 GPU) · 1 instance \
              · 2 GPUs · memory: SSD-backed embeddings · no probe running"
+        );
+        assert_eq!(
+            status_from(Some(&split), || panic!("a measured ceiling reads no files")).unwrap(),
+            "Capacity: 765,952 tokens (measured 2026-12-12) · 1 instance · 2 GPUs · no probe \
+             running"
         );
         let fallback = view(split_target(), ReceiptLookup::Missing, Parts::default());
         assert_eq!(
