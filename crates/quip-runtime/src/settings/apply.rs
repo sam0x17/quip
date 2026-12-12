@@ -92,7 +92,10 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("goals", ApplyClass::NextUse),
     // The terminal reads it when it starts.
     ("ui", ApplyClass::Client),
-    // The terminal draws no inline images yet, so nothing reads these.
+    // The terminal draws no inline images yet, so nothing reads these. When
+    // inline images read them, remove both rows so that they take `ui`'s
+    // `client` class, with their `DOCUMENTED_NESTED` entries below and the
+    // exception for them in the apply-class table of docs/development.md.
     ("ui.terminal.show_images", ApplyClass::Unused),
     ("ui.terminal.image_width_cells", ApplyClass::Unused),
     // Runs read it before each model request.
