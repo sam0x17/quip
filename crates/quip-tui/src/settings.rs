@@ -535,6 +535,9 @@ pub struct Preferences {
     pub images: quip_types::ImagePreferences,
     pub context: quip_types::ContextPreferences,
     pub thinking: quip_types::ThinkingPreferences,
+    /// The fallback for a folder no trust decision covers, which `/settings`
+    /// shows and saves; the daemon reads it at each trust check.
+    pub default_project_trust: quip_types::DefaultProjectTrust,
 }
 
 pub trait Session: Send + Sync {

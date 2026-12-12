@@ -524,7 +524,9 @@ the daemon uses and why, and the system prompt's and tools' tokens; change the
 backend with `quip setup`. The MCP and extension pages list each entry as
 enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
 `quip settings edit`. **Terminal interface**, after **Appearance**, opens the
-`[ui]` rows that "Terminal preferences" below describes.
+`[ui]` rows that "Terminal preferences" below describes and, between Quiet
+startup and Double Escape, **Default project trust**, the fallback that
+[Project trust](#project-trust) describes.
 
 With managed oMLX, `/settings` also selects the model, sets the RAM-limited
 instance count, and sets the idle unload interval in seconds. Without a capacity measurement
@@ -2755,8 +2757,13 @@ shows and whether its folder counts as trusted for project skills.
 The settings file accepts a fallback for a folder that no decision covers:
 `default_project_trust = "ask"`, the default, which the file leaves out,
 `"always"` or `"never"`. `quip settings set default_project_trust always`
-sets it from a shell, and setting `ask` removes the line. The daemon reads it
-at every trust check, so a change applies at the next model request or call.
+sets it from a shell, and setting `ask` removes the line. The **Default
+project trust** row on the Terminal interface page of `/settings` goes from
+`Ask` to `Always trust`, `Never trust` and back, with the description
+`Fallback behavior when no saved trust decision decides project trust`, and
+saves each value at once, as "Terminal preferences" describes. The daemon
+reads it at every trust check, so a change applies at the next model request
+or call, in every chat, with no restart.
 A build without project trust starts no project MCP servers or extensions
 and leaves `<state>/trust/` alone, but refuses a settings file that sets
 `default_project_trust`, so remove that line before rolling back to one.
@@ -2973,7 +2980,10 @@ new or changed resources, `Project resources changed since they were
 trusted. New or changed MCP servers and extensions are ignored. Use /trust
 to review them.` When a turn ends the client reads the folder again, and
 resources that changed during it add the second line, once for each set of
-resources. The startup listing counts the project resources that do not
+resources. When a new **Default project trust** saved in `/settings` stops
+resources that had started in the chat, the line that fits the folder
+follows; no question asks about them until `/reload` or the chat is next
+opened. The startup listing counts the project resources that do not
 start in a row of their own, by kind, and the folder's trust problems, such
 as `Project resources ignored until trusted: 2 MCP servers, 1 extension
 (/trust) · 1 project trust problem`. Ctrl+O names each resource under
@@ -8306,6 +8316,7 @@ only writer of its key in the panel:
 | **Editor padding** | Terminal interface | `ui.editor_padding_x` |
 | **Autocomplete rows** | Terminal interface | `ui.autocomplete_max_visible` |
 | **Quiet startup** | Terminal interface | `ui.quiet_startup`, shown as `off`, `header only` or `on` |
+| **Default project trust** | Terminal interface | `default_project_trust`, shown as `Ask`, `Always trust` or `Never trust` |
 | **Double Escape** | Terminal interface | `ui.double_escape_action`, shown as `open /tree`, `open /fork` or `nothing` |
 | **Tree filter** | Terminal interface | `ui.tree_filter_mode` |
 | **TUI mode** | Terminal interface | `ui.tui_mode` |
@@ -8324,7 +8335,12 @@ compaction changes the footer's `(auto)` and the next turn's compaction, Block
 images the next model request, Editor padding and Autocomplete rows the editor
 and its menu, and Show thinking the transcript. The double-Escape action and
 the tree filter apply when they are next used, and Quiet startup when a
-terminal next starts. TUI mode switches the layout and says `TUI mode:
+terminal next starts. Default project trust is read by the daemon at its next
+trust check, in every chat; once it is saved, the terminal reads the chat's
+project trust, inventory and extension commands again without a status, so
+the startup listing and the slash menu follow resources the new fallback
+starts or stops, and resources it stops add the chat's project trust
+warning line. TUI mode switches the layout and says `TUI mode:
 regular` or `TUI mode: fullscreen`; while transcript search, the model panel,
 `/tree` or a dialog is open, the row keeps its value and the status says
 `Close active overlays before changing TUI mode`. Leaving fullscreen returns

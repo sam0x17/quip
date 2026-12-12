@@ -208,6 +208,7 @@ impl Source for SettingsSource {
             images: original.images,
             context: original.context,
             thinking: original.thinking.clone(),
+            default_project_trust: original.default_project_trust,
         };
         let overview = overview(&original);
         Ok(Snapshot {
@@ -1745,6 +1746,70 @@ mod tests {
         assert_eq!(cleared.settings.ui.editor_padding_x, 3);
     }
 
+    /// The Default project trust row of `/settings` saves the top-level
+    /// `default_project_trust` over the value it showed and keeps the file's
+    /// comments; Ask, the default, removes the line. A draft saved after the
+    /// row keeps its value, and another client's change is refused.
+    #[tokio::test]
+    async fn the_trust_fallback_row_saves_a_top_level_key_that_ask_removes() {
+        use quip_types::DefaultProjectTrust::{Always, Ask, Never};
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let annotated = format!("# Keep this note\n{}", initial.toml);
+        store.update_document(&initial.stamp, &annotated).unwrap();
+        let panel = SettingsSource.open(&paths).unwrap();
+        assert_eq!(panel.preferences.default_project_trust, Ask);
+        let path = "default_project_trust";
+
+        for (expected, value, policy) in [("ask", "always", Always), ("always", "never", Never)] {
+            SettingsSource
+                .replace_preference(&paths, path, Some(expected), Some(value))
+                .await
+                .unwrap();
+            panel.session.note_preference(path);
+            let saved = store.load().unwrap();
+            assert_eq!(saved.settings.default_project_trust, policy);
+            assert!(
+                saved.toml.starts_with("# Keep this note\n"),
+                "{}",
+                saved.toml
+            );
+            assert!(
+                saved
+                    .toml
+                    .contains(&format!("\ndefault_project_trust = \"{value}\"\n")),
+                "{}",
+                saved.toml
+            );
+        }
+        let mut draft = panel.draft.clone();
+        draft.system_prompt = "Keep the prompt".into();
+        panel.session.clone().save(Some(draft)).await.unwrap();
+        let saved = store.load().unwrap().settings;
+        assert_eq!(saved.default_project_trust, Never);
+        assert_eq!(saved.system_prompt, "Keep the prompt");
+
+        let before = store.load().unwrap();
+        assert_eq!(
+            SettingsSource
+                .replace_preference(&paths, path, Some("always"), Some("ask"))
+                .await,
+            Err(PreferenceRefusal::Changed)
+        );
+        assert_eq!(store.load().unwrap().stamp, before.stamp);
+        SettingsSource
+            .replace_preference(&paths, path, Some("never"), Some("ask"))
+            .await
+            .unwrap();
+        let cleared = store.load().unwrap();
+        assert_eq!(cleared.settings.default_project_trust, Ask);
+        assert!(!cleared.toml.contains(path), "{}", cleared.toml);
+        assert!(cleared.toml.starts_with("# Keep this note\n"));
+    }
+
     /// The check and the write read the same revision: a save of the key
     /// between them makes the write read again and find the change.
     #[test]
@@ -1857,6 +1922,7 @@ mod tests {
             .thinking
             .models
             .insert("qwen3.5".into(), "low".into());
+        settings.default_project_trust = quip_types::DefaultProjectTrust::Never;
         let saved = store.initialize(settings).unwrap().settings;
         let preferences = SettingsSource.open(&paths).unwrap().preferences;
         assert_eq!(
@@ -1866,9 +1932,14 @@ mod tests {
                 images: saved.images,
                 context: saved.context,
                 thinking: saved.thinking,
+                default_project_trust: saved.default_project_trust,
             }
         );
         assert_eq!(preferences.ui.tree_filter_mode, TreeFilterMode::UserOnly);
+        assert_eq!(
+            preferences.default_project_trust,
+            quip_types::DefaultProjectTrust::Never
+        );
 
         std::fs::write(
             paths.config.join("settings.toml"),

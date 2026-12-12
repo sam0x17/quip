@@ -740,6 +740,89 @@ async fn an_older_daemon_takes_the_permissions_now_and_the_prompt_at_a_restart()
     daemon.stop().await;
 }
 
+/// The Default project trust row's saves reach a running daemon at its
+/// next trust read, with no restart: a folder that no decision covers asks
+/// about its MCP server under Ask, starts it without asking under Always
+/// trust, and neither asks nor starts it under Never trust.
+#[tokio::test]
+async fn the_trust_fallback_row_applies_at_the_daemons_next_trust_read() {
+    use quip_types::{
+        BranchId, Command, CommandRequest, CommandResult, ProjectTrustView, SessionId,
+        TrustPromptReason,
+    };
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = paths(root.path());
+    let store = SettingsStore::open(&paths.config).unwrap();
+    store.initialize(Settings::default()).unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(project.join(".quip")).unwrap();
+    std::fs::write(
+        project.join(".quip/mcp.json"),
+        r#"{"mcpServers":{"notes":{"command":"/bin/sh","args":["server.sh"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(project.join("server.sh"), "exit 0\n").unwrap();
+    let project = std::fs::canonicalize(project).unwrap();
+    let daemon = Daemon::start(&paths, &store, Daemon::FOREGROUND).await;
+    let mut client = Client::connect(&paths).await.unwrap();
+    let created = ask(
+        &mut client,
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: project.to_str().unwrap().into(),
+            name: "trust fallback".into(),
+            environment: None,
+            tools: None,
+        }))),
+    )
+    .await;
+    let CommandResult::Session(session) = created.result else {
+        panic!("expected a session");
+    };
+    let mut read = async || -> ProjectTrustView {
+        let action = ClientAction::GetProjectTrust {
+            session_id: session.id,
+        };
+        match bounded(client.request(action)).await.unwrap() {
+            ServerResult::ProjectTrust(view) => *view,
+            other => panic!("expected project trust, got {other:?}"),
+        }
+    };
+    let view = read().await;
+    assert_eq!(view.prompt, Some(TrustPromptReason::FirstSeen));
+    assert!(!view.resources[0].admitted);
+
+    let path = "default_project_trust";
+    SettingsSource
+        .replace_preference(&paths, path, Some("ask"), Some("always"))
+        .await
+        .unwrap();
+    let view = read().await;
+    assert_eq!(view.policy, quip_types::DefaultProjectTrust::Always);
+    assert_eq!(view.prompt, None);
+    assert!(view.effective_trusted && view.resources[0].admitted);
+
+    SettingsSource
+        .replace_preference(&paths, path, Some("always"), Some("never"))
+        .await
+        .unwrap();
+    let view = read().await;
+    assert_eq!(view.prompt, None);
+    assert!(!view.effective_trusted && !view.resources[0].admitted);
+
+    SettingsSource
+        .replace_preference(&paths, path, Some("never"), Some("ask"))
+        .await
+        .unwrap();
+    assert_eq!(read().await.prompt, Some(TrustPromptReason::FirstSeen));
+    // Reading trust saves nothing.
+    assert!(!paths.state.join("trust/projects.json").exists());
+    drop(client);
+    daemon.stop().await;
+}
+
 /// T29 end to end. While a running turn waits for the model, one save
 /// changes the agent permissions (`immediate`), the prompt (`next_turn`)
 /// and the model (`next_daemon_start`). The permissions and the prompt go

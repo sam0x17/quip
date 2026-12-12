@@ -358,6 +358,14 @@ journal format or the library APIs.
   `/trust`. Without them, print mode says on stderr when a folder's
   resources are ignored because it is not trusted or because they changed.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- `/settings` → Terminal interface has a Default project trust row, between
+  Quiet startup and Double Escape, which sets `default_project_trust` to
+  Ask, Always trust or Never trust and saves at once, as the other rows on
+  that page do. The daemon applies it at its next trust check, in every chat
+  and with no restart, and the terminal's startup listing and slash menu
+  follow the resources it starts or stops. When it stops resources that had
+  started in the chat, the chat's trust warning line follows.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - Claude and Codex models in chats, listed by default when configured
   (`enabled = "auto"`) but never selected by default: a chat stays on its

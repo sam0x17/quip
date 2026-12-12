@@ -258,8 +258,8 @@ pub(crate) enum Action {
     },
     /// `/trust`: read the chat's project trust for its dialog.
     OpenTrust(SessionId),
-    /// Read the attached chat's project trust again, after a run ended or
-    /// `/reload`.
+    /// Read the attached chat's project trust again, after a run ended,
+    /// `/reload` or a new `default_project_trust`.
     ReadTrust {
         session_id: SessionId,
         read: trust::Read,
