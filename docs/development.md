@@ -3393,7 +3393,9 @@ it skips one whose receipt matches, so it fetches the changed file again and
 verifies the model. oMLX runs as `python -I` with `--no-hf-cache` and an
 emptied environment that holds only a private `HOME` (the generation
 directory), `PATH`, `HF_HUB_OFFLINE=1` and `TOKENIZERS_PARALLELISM=false`, so
-model code cannot fetch more code from the Hub.
+model code cannot fetch more code from the Hub. The llama.cpp router likewise
+runs with `--offline`, an emptied environment and its generation directory as
+`HOME`.
 
 ### Model install jobs
 
