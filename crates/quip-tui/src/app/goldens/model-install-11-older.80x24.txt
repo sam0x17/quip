@@ -1,4 +1,4 @@
-
+                                                                       Copying…
  ▟▀▀▙  v<version>
  ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash
  Press ctrl+o to show full startup help and loaded resources.

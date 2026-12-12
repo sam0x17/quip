@@ -126,7 +126,8 @@ fn model_install_screens_match_their_goldens() {
         press(&mut app, KeyCode::Down, &actions);
         goldens.check("model-install-10-panel-job", &mut app, width, height);
 
-        // A service from before model installs refuses it.
+        // A service from before model installs refuses it. The download
+        // command it copies waits for the clipboard, so `Copying…` shows.
         let mut app = confirming(&actions);
         press(&mut app, KeyCode::Enter, &actions);
         jobs(

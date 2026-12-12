@@ -1,4 +1,5 @@
 cursor hidden
+0 70..80 reversed
 1 1..5 fg=#a178ff bold
 1 7..17 fg=#7f7f7f
 2 1..4 fg=#a178ff bold
