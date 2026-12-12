@@ -475,6 +475,17 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
         "name: edit\ndescription: |\n  Edit prose.\n  Keep it short.",
     );
     let broken = skill(&home, ".claude/skills/broken", "name: broken");
+    // A skill whose frontmatter is not valid YAML, and a link to a skill
+    // directory that is gone, which the listing shows as the daemon sends
+    // them.
+    let colon = skill(
+        &home,
+        ".claude/skills/colon",
+        "name: colon\ndescription: Use when: needed",
+    );
+    let gone = home.join(".codex/skills/gone");
+    let deleted = home.join("deleted");
+    std::os::unix::fs::symlink(&deleted, &gone).unwrap();
     let skipped = skill(
         &home,
         ".claude/skills/edit",
@@ -534,8 +545,25 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
         [
             ResourceDiagnostic {
                 severity: DiagnosticSeverity::Warning,
+                path: Some(gone.to_string_lossy().into_owned()),
+                message: format!(
+                    "broken link: {} does not exist; remove the link or restore its target",
+                    deleted.display()
+                ),
+                collision: None,
+            },
+            ResourceDiagnostic {
+                severity: DiagnosticSeverity::Warning,
                 path: Some(broken),
                 message: "skill description is missing".into(),
+                collision: None,
+            },
+            ResourceDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                path: Some(colon),
+                message: "invalid YAML frontmatter at line 3: a value contains ': '; \
+                          quote the value"
+                    .into(),
                 collision: None,
             },
             ResourceDiagnostic {

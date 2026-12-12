@@ -358,10 +358,29 @@ pub enum SkillError {
     Changed,
     #[error("{0}")]
     Invalid(&'static str),
+    /// Frontmatter that is not valid YAML: the line of the skill file where
+    /// the problem is, counted from 1, and the parser's reason in plain
+    /// words, with the usual fix when there is one. The reason never quotes
+    /// the frontmatter.
+    #[error("invalid YAML frontmatter at line {line}: {reason}")]
+    Frontmatter { line: usize, reason: &'static str },
     #[error("{0}")]
     Limit(&'static str),
-    #[error("skill filesystem operation failed ({0})")]
+    #[error("could not read the skill files: {}", io_words(.0))]
     Io(std::io::ErrorKind),
+}
+
+/// What went wrong with a file, in plain words, after a colon: `could not
+/// list this folder: permission denied`.
+pub(super) fn io_words(kind: &std::io::ErrorKind) -> std::borrow::Cow<'static, str> {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::NotFound => "not found".into(),
+        ErrorKind::PermissionDenied => "permission denied".into(),
+        ErrorKind::NotADirectory => "part of the path is not a folder".into(),
+        ErrorKind::IsADirectory => "it is a folder".into(),
+        other => other.to_string().into(),
+    }
 }
 
 pub(super) fn check_cancelled(
@@ -378,6 +397,7 @@ impl From<std::io::Error> for SkillError {
     fn from(error: std::io::Error) -> Self {
         // Do not copy parser excerpts or arbitrary filesystem error strings into
         // diagnostics; they can contain instruction bodies or secret values.
+        // Only the error's kind is kept, and it is reported in fixed words.
         Self::Io(error.kind())
     }
 }

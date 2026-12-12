@@ -1919,10 +1919,58 @@ fn clickable_inventory() -> ResourceInventory {
         skill_diagnostics: vec![diagnostic(
             DiagnosticSeverity::Warning,
             Some("/home/u/.codex/skills/gone"),
-            "broken link: /home/u/old/gone does not exist",
+            "broken link: /home/u/old/gone does not exist; remove the link or restore its target",
         )],
         ..Default::default()
     }
+}
+
+/// The skill warnings for a broken link and for frontmatter that is not
+/// valid YAML, as discovery words them, count as problems collapsed and show
+/// under their paths expanded.
+#[test]
+fn skill_warnings_show_broken_links_and_invalid_yaml() {
+    let inventory = ResourceInventory {
+        skill_diagnostics: vec![
+            diagnostic(
+                DiagnosticSeverity::Warning,
+                Some("/home/u/.codex/skills/gone"),
+                "broken link: /home/u/old/gone does not exist; remove the link or restore its \
+                 target",
+            ),
+            diagnostic(
+                DiagnosticSeverity::Warning,
+                Some("/home/u/.claude/skills/colon/SKILL.md"),
+                "invalid YAML frontmatter at line 3: a value contains ': '; quote the value",
+            ),
+        ],
+        ..clickable_inventory()
+    };
+    let rows = |expanded| text(&listing(&inventory, &[], &NO_CLIENT).rows(100, expanded));
+    assert_eq!(
+        rows(false),
+        [
+            " Loaded 2 skills",
+            " 2 problems loading skills · ctrl+o for details",
+            "",
+        ]
+    );
+    let expanded = rows(true);
+    let heading = expanded
+        .iter()
+        .position(|row| row == "[Skill warnings]")
+        .unwrap_or_else(|| panic!("{expanded:#?}"));
+    assert_eq!(
+        expanded[heading..],
+        [
+            "[Skill warnings]",
+            "  ~/.codex/skills/gone",
+            "    broken link: /home/u/old/gone does not exist; remove the link or restore its target",
+            "  ~/.claude/skills/colon/SKILL.md",
+            "    invalid YAML frontmatter at line 3: a value contains ': '; quote the value",
+            "",
+        ]
+    );
 }
 
 /// In fullscreen, where the mouse is captured, the last collapsed row names

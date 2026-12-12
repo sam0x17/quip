@@ -781,6 +781,200 @@ fn invalid_yaml_is_reported_without_body_or_parser_excerpts() {
     );
 }
 
+/// Frontmatter the YAML parser refuses names the line of `SKILL.md` where
+/// the problem is and the reason in plain words, with the usual fix, but
+/// never the value there. The skill still does not load.
+#[test]
+fn invalid_yaml_names_the_line_and_the_reason() {
+    let fixture = Fixture::new();
+    let cases = [
+        (
+            "colon",
+            "name: colon\ndescription: Use this when: SECRET_VALUE",
+            "invalid YAML frontmatter at line 3: a value contains ': '; quote the value",
+        ),
+        (
+            "double-quoted",
+            "description: \"Use\" for SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: text follows a closing quote; \
+             quote the whole value with the other kind of quote",
+        ),
+        (
+            "single-quoted",
+            "description: 'it's SECRET_VALUE'",
+            "invalid YAML frontmatter at line 2: text follows a closing quote; \
+             quote the whole value with the other kind of quote",
+        ),
+        // The parser notices a line without a colon at the next line.
+        (
+            "continued",
+            "description: first line\nsecond SECRET_VALUE line\n\n# note\nname: continued",
+            "invalid YAML frontmatter at line 3: a line is not 'key: value'; \
+             indent it to continue the value above",
+        ),
+        // And a tab where the value starts.
+        (
+            "tab",
+            "description: words\n\tmore: SECRET_VALUE",
+            "invalid YAML frontmatter at line 3: a tab indents a line; indent with spaces",
+        ),
+        // Under another key than the name or description, which must not be
+        // lists.
+        (
+            "bracket",
+            "description: d\ntags: [WIP] SECRET_VALUE",
+            "invalid YAML frontmatter at line 3: a line does not fit the keys above it; \
+             check its indentation, and quote a value that starts with [ or {",
+        ),
+        // A list that never closes is found at the end of the YAML.
+        (
+            "unclosed-list",
+            "description: d\ntags: [SECRET_VALUE\n",
+            "invalid YAML frontmatter at line 3: a value starts with [ or { that never \
+             closes; quote the value",
+        ),
+        (
+            "reserved",
+            "description: @SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: a value starts with a character YAML \
+             reserves; quote the value",
+        ),
+        (
+            "unclosed-quote",
+            "description: \"SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: a quoted value has no closing quote",
+        ),
+        (
+            "block",
+            "description: | SECRET_VALUE",
+            "invalid YAML frontmatter at line 2: text follows | or > on its line; start \
+             the text on the next line, indented",
+        ),
+        (
+            "escape",
+            "description: \"\\q SECRET_VALUE\"",
+            "invalid YAML frontmatter at line 2: a double-quoted value has an unknown \\ \
+             escape; use single quotes",
+        ),
+    ];
+    for (name, header, _) in cases {
+        fixture.raw(
+            &format!(".codex/skills/{name}"),
+            &format!("---\n{header}\n---\nSECRET_BODY"),
+        );
+    }
+    // A byte order mark and CRLF line ends count as the parser counts them.
+    fixture.raw(
+        ".claude/skills/crlf",
+        "\u{feff}---\r\nname: crlf\r\n\r\ndescription: a: SECRET_VALUE\r\n---\r\nSECRET_BODY",
+    );
+    // A Markdown file other than `SKILL.md` that is not a skill is still
+    // passed over without a diagnostic.
+    let guide = fixture.root().join(".agents/skills/topic/guide.md");
+    fs::create_dir_all(guide.parent().unwrap()).unwrap();
+    fs::write(&guide, "---\ndescription: a: b\n---\nbody").unwrap();
+    let catalog = fixture.catalog();
+    assert!(catalog.skills.is_empty(), "{:?}", catalog.skills);
+    let message = |path: &Path| {
+        let found: Vec<&str> = catalog
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.path == path)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(found.len(), 1, "{path:?}: {:?}", catalog.diagnostics);
+        found[0].to_owned()
+    };
+    for (name, _, expected) in cases {
+        let path = fixture.paths.codex.join(format!("skills/{name}/SKILL.md"));
+        assert_eq!(message(&path), expected, "{name}");
+    }
+    assert_eq!(
+        message(&fixture.paths.claude.join("skills/crlf/SKILL.md")),
+        "invalid YAML frontmatter at line 4: a value contains ': '; quote the value"
+    );
+    assert_eq!(catalog.diagnostics.len(), cases.len() + 1);
+    let json = serde_json::to_string(&catalog).unwrap();
+    assert!(!json.contains("SECRET"), "{json}");
+}
+
+/// A link in a skill root whose target is gone, to a skill directory or in
+/// place of a `SKILL.md`, is reported as a broken link, with where it leads:
+/// the end of a chain of links, and a relative target from the link's
+/// folder. Other filesystem errors name what discovery was doing in plain
+/// words.
+#[test]
+fn broken_links_say_where_they_lead() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let codex = fixture.paths.codex.join("skills");
+    let claude = fixture.paths.claude.join("skills");
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&claude).unwrap();
+    fixture.skill(".codex/skills/kept", "kept");
+    symlink(root.join("deleted/gone"), codex.join("gone")).unwrap();
+    symlink("../../old/moved", claude.join("moved")).unwrap();
+    symlink(root.join("hop"), codex.join("chain")).unwrap();
+    symlink(root.join("nowhere"), root.join("hop")).unwrap();
+    fs::create_dir_all(codex.join("half")).unwrap();
+    symlink(root.join("missing.md"), codex.join("half/SKILL.md")).unwrap();
+    // Listed only by a user who may read it.
+    let locked = codex.join("locked");
+    fs::create_dir_all(locked.join("inner")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o300)).unwrap();
+    let unreadable = fs::read_dir(&locked).is_err();
+
+    let catalog = fixture.catalog();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        catalog
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        ["kept"]
+    );
+    let broken = |target: &Path| {
+        format!(
+            "broken link: {} does not exist; remove the link or restore its target",
+            target.display()
+        )
+    };
+    let canonical = fs::canonicalize(root).unwrap();
+    let mut expected = vec![
+        (codex.join("chain"), broken(&root.join("nowhere"))),
+        (codex.join("gone"), broken(&root.join("deleted/gone"))),
+        (
+            codex.join("half/SKILL.md"),
+            broken(&root.join("missing.md")),
+        ),
+    ];
+    if unreadable {
+        expected.push((
+            locked.clone(),
+            "could not list this folder: permission denied".into(),
+        ));
+    }
+    expected.push((claude.join("moved"), broken(&canonical.join("old/moved"))));
+    let actual: Vec<(PathBuf, String)> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.message.clone()))
+        .collect();
+    assert_eq!(actual, expected);
+    // No message names a bare filesystem operation.
+    assert!(
+        actual
+            .iter()
+            .all(|(_, message)| !message.contains("filesystem operation"))
+    );
+    assert_eq!(
+        SkillError::Io(std::io::ErrorKind::NotFound).to_string(),
+        "could not read the skill files: not found"
+    );
+}
+
 #[test]
 fn deep_yaml_and_large_unterminated_headers_are_bounded() {
     let fixture = Fixture::new();
