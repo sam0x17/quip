@@ -1024,7 +1024,10 @@ impl Modal {
                     _ => "Enter a single model alias.".into(),
                 });
             } else if let Err(error) = edit.editor.insert(text) {
-                self.error = Some(error.to_string());
+                self.error = Some(match edit.field {
+                    Field::Prompt => prompt::past_the_editor(),
+                    _ => error.to_string(),
+                });
             } else {
                 self.error = None;
             }

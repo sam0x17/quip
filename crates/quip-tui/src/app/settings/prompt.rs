@@ -3,7 +3,7 @@
 //! with none configured, shows it read-only with how to edit it.
 
 use super::{Modal, Mode, error_height, hint, padded_text, push_text};
-use crate::{external_editor, transcript::safe_text_whole};
+use crate::{editor::MAX_INPUT_BYTES, external_editor, transcript::safe_text_whole};
 use crossterm::event::{KeyCode, KeyEvent};
 use quip_types::{MAX_SYSTEM_PROMPT_BYTES, PromptTooLarge};
 use ratatui::{style::Style, text::Line};
@@ -117,6 +117,17 @@ impl View {
             .partition_point(|row| row.start <= top)
             .saturating_sub(1);
     }
+}
+
+/// What a paste says when the custom prompt would outgrow the panel's
+/// editor: the prompt's size as far as the editor counts, as a longer
+/// prompt is refused anywhere else.
+pub(super) fn past_the_editor() -> String {
+    PromptTooLarge {
+        bytes: MAX_INPUT_BYTES,
+        more: true,
+    }
+    .to_string()
 }
 
 /// The editor the user configured: `external_editor` in settings, then
@@ -412,6 +423,36 @@ mod tests {
             Mode::Prompt(view) => view.first,
             _ => panic!("the read-only view is not open"),
         }
+    }
+
+    /// The 64 KiB bound decides what Enter opens: a shorter prompt opens in
+    /// the panel's editor, where a paste can take it past 64 KiB. A paste
+    /// the editor cannot hold is refused by the prompt's size, as a longer
+    /// prompt is anywhere else, and the edit keeps its text.
+    #[test]
+    fn a_paste_the_editor_cannot_hold_is_refused_by_the_prompt_size() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.system_prompt = "x".repeat(10 * 1024);
+        modal.selected = modal.main_index(MainRow::Prompt);
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        assert!(matches!(modal.mode, Mode::Edit(_)));
+        modal.paste(&"y".repeat(900 * 1024));
+        assert_eq!(modal.error, None);
+        modal.paste(&"z".repeat(4 * 1024 * 1024));
+        assert_eq!(
+            modal.error.as_deref(),
+            Some(
+                "The custom prompt is more than 4,194,304 bytes; the limit is 1,048,576 bytes \
+                 (1 MiB)."
+            )
+        );
+        assert!(matches!(modal.mode, Mode::Edit(_)));
+        modal.key(key(KeyCode::Enter));
+        assert!(matches!(modal.mode, Mode::Main));
+        assert!(
+            modal.draft.system_prompt
+                == format!("{}{}", "x".repeat(10 * 1024), "y".repeat(900 * 1024))
+        );
     }
 
     /// Without an editor the prompt shows read-only with how to edit it,

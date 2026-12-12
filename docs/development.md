@@ -413,15 +413,17 @@ Skills. Use the arrow keys to move and Space or Enter to toggle a checkbox.
 Fullscreen mode also accepts clicks. Choose **Save and apply changes** to save
 the draft.
 The **System prompt additions** row shows the prompt's length in characters.
-Enter edits a prompt of up to 64 KiB in the panel. A longer prompt opens in
-the editor that `external_editor` in the settings, `VISUAL` or `EDITOR`
-names, as Ctrl+G picks it but without its `nano` fallback, and the saved file
-replaces the draft's prompt when the editor exits; a file over 1 MiB is
-refused by its size and leaves the draft as it was. Without a configured
-editor, Enter shows the prompt read-only, under "Edit prompts over 64 KiB
-with an external editor (Ctrl+G settings) or quip settings update
---system-prompt-stdin." The arrow keys, Page Up, Page Down, Home and End
-scroll it, and Esc goes back.
+Enter edits a prompt of up to 64 KiB in the panel. Pasting there can take it
+past 64 KiB: saving the edit refuses a prompt over 1 MiB by its size, and a
+paste the panel's editor cannot hold, past 4 MiB, is refused as "more than
+4,194,304 bytes". Enter opens a longer prompt in the editor that
+`external_editor` in the settings, `VISUAL` or `EDITOR` names, as Ctrl+G
+picks it but without its `nano` fallback, and the saved file replaces the
+draft's prompt when the editor exits; a file over 1 MiB is refused by its
+size and leaves the draft as it was. Without a configured editor, Enter shows
+the prompt read-only, under "Edit prompts over 64 KiB with an external editor
+(Ctrl+G settings) or quip settings update --system-prompt-stdin." The arrow
+keys, Page Up, Page Down, Home and End scroll it, and Esc goes back.
 A draft that changes only the prompt, skills, context policy, default thinking
 level, goal recovery, agents, Lightpanda, appearance, update checks or
 automatic model retry is saved without restarting the daemon; new turns use a
