@@ -101,10 +101,11 @@ pub(crate) struct TerminalGuard {
 pub(crate) enum InlinePlan {
     /// The document and terminal size are unchanged.
     Unchanged,
-    /// Same width and row count: repaint these rows where they stand.
+    /// Same width and row count: repaint these rows where they stand, in
+    /// one synchronized update.
     InPlace(Vec<usize>),
     /// Move up `rewind` rows, clear to the end of the screen and print the
-    /// document from row `from`.
+    /// document from row `from`, in one synchronized update.
     From { rewind: usize, from: usize },
     /// The upstream full render: clear the screen and scrollback, then print the
     /// whole document from the top of the screen, in one synchronized
@@ -228,20 +229,25 @@ fn write_plan(
     match plan {
         InlinePlan::Unchanged => Ok(()),
         InlinePlan::InPlace(rows) => {
+            queue!(output, BeginSynchronizedUpdate)?;
             for &index in rows {
                 let distance = (lines.len() - index) as u16;
                 queue!(output, MoveUp(distance), MoveToColumn(0))?;
                 write_row(output, width, &lines[index])?;
                 queue!(output, MoveToColumn(0), MoveDown(distance))?;
             }
+            queue!(output, EndSynchronizedUpdate)?;
             output.flush()
         }
         &InlinePlan::From { rewind, from } => {
+            queue!(output, BeginSynchronizedUpdate)?;
             if rewind > 0 {
                 queue!(output, MoveUp(rewind as u16))?;
             }
             queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
-            write_rows(output, width, &lines[from..])
+            queue_rows(output, width, &lines[from..])?;
+            queue!(output, EndSynchronizedUpdate)?;
+            output.flush()
         }
         InlinePlan::Full => {
             // The upstream order: clear the screen, home, then clear the scrollback.
@@ -252,10 +258,7 @@ fn write_plan(
                 MoveTo(0, 0),
                 Clear(ClearType::Purge)
             )?;
-            for line in lines {
-                write_row(output, width, line)?;
-                queue!(output, Print("\r\n"))?;
-            }
+            queue_rows(output, width, lines)?;
             queue!(output, EndSynchronizedUpdate)?;
             output.flush()
         }
@@ -380,6 +383,14 @@ impl TerminalGuard {
         Ok(())
     }
 
+    /// Draw one fullscreen frame with `draw`, as one synchronized update.
+    pub fn draw_synchronized<T>(
+        &mut self,
+        draw: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        synchronized(&mut self.terminal, draw)
+    }
+
     /// Draw `lines` in regular mode and return how many of their last rows
     /// are on the screen.
     pub fn draw_inline(
@@ -459,11 +470,34 @@ pub(crate) async fn stop_job() -> io::Result<()> {
 }
 
 fn write_rows(output: &mut impl Write, width: u16, lines: &[Line<'_>]) -> io::Result<()> {
+    queue_rows(output, width, lines)?;
+    output.flush()
+}
+
+/// Queue `lines`, each followed by a line break, without flushing.
+fn queue_rows(output: &mut impl Write, width: u16, lines: &[Line<'_>]) -> io::Result<()> {
     for line in lines {
         write_row(output, width, line)?;
         queue!(output, Print("\r\n"))?;
     }
-    output.flush()
+    Ok(())
+}
+
+/// Draw one fullscreen frame with `draw` as one synchronized update
+/// (`ESC[?2026h` ... `ESC[?2026l`), as the upstream alternate screen writes
+/// each frame, so a terminal that supports it never shows a frame half
+/// drawn; others ignore the brackets. The update ends also when `draw`
+/// fails, so the terminal does not hold the screen waiting for it.
+fn synchronized<W: Write, T>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    draw: impl FnOnce(&mut Terminal<CrosstermBackend<W>>) -> io::Result<T>,
+) -> io::Result<T> {
+    queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    let drawn = draw(terminal);
+    let ended = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+    let value = drawn?;
+    ended?;
+    Ok(value)
 }
 
 fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result<()> {
@@ -669,5 +703,83 @@ mod tests {
         let row = String::from_utf8(row).unwrap();
         assert!(row.starts_with(cut.strip_suffix("\x1b[0m").unwrap()));
         assert!(row.ends_with("\x1b[K\x1b[0m"));
+    }
+
+    /// Output kept in memory, which a test reads while the terminal holds it.
+    #[derive(Clone, Default)]
+    struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Shared {
+        /// What was written since the last call.
+        fn take(&self) -> String {
+            String::from_utf8(std::mem::take(&mut *self.0.borrow_mut())).unwrap()
+        }
+    }
+
+    /// A terminal of `width` x `height` that writes to `output`.
+    fn in_memory(output: &Shared, width: u16, height: u16) -> Terminal<CrosstermBackend<Shared>> {
+        use ratatui::{TerminalOptions, Viewport, layout::Rect};
+        Terminal::with_options(
+            CrosstermBackend::new(output.clone()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, width, height)),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_fullscreen_frame_is_one_synchronized_update() {
+        let output = Shared::default();
+        let mut terminal = in_memory(&output, 12, 3);
+        let draw = |text: &'static str| {
+            move |terminal: &mut Terminal<CrosstermBackend<Shared>>| {
+                terminal
+                    .draw(|frame| {
+                        frame.buffer_mut().set_string(
+                            0,
+                            1,
+                            text,
+                            Style::new().fg(Color::Indexed(2)),
+                        );
+                    })
+                    .map(|_| ())
+            }
+        };
+        let frames = ["frame one", "frame one", "frame two"];
+        for (index, text) in frames.into_iter().enumerate() {
+            synchronized(&mut terminal, draw(text)).unwrap();
+            let sent = output.take();
+            assert!(sent.starts_with("\x1b[?2026h"), "{index}: {sent:?}");
+            assert!(sent.ends_with("\x1b[?2026l"), "{index}: {sent:?}");
+            assert_eq!(sent.matches("\x1b[?2026h").count(), 1, "{sent:?}");
+            assert_eq!(sent.matches("\x1b[?2026l").count(), 1, "{sent:?}");
+            // The frame's cells are inside the brackets: the first frame's
+            // text, nothing for the unchanged one, and the changed cells of
+            // the third.
+            match index {
+                0 => assert!(sent.contains("frame one"), "{sent:?}"),
+                1 => assert!(!sent.contains("frame"), "{sent:?}"),
+                _ => assert!(sent.contains("two") && !sent.contains("one")),
+            }
+        }
+        // A draw that fails still ends the update, and its error is returned.
+        let error = synchronized(&mut terminal, |_| {
+            Err::<(), _>(io::Error::other("the terminal went away"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "the terminal went away");
+        assert_eq!(output.take(), "\x1b[?2026h\x1b[?2026l");
     }
 }

@@ -707,6 +707,56 @@ mod tests {
         assert_eq!(inline.on_screen(), 3);
     }
 
+    /// Every update that writes is one synchronized update, as the upstream
+    /// main-screen renderer writes each one; an unchanged document writes
+    /// nothing.
+    #[test]
+    fn every_update_is_one_synchronized_update() {
+        let mut inline = Inline::default();
+        let mut update = |document: &[Line<'static>]| {
+            let mut output = Vec::new();
+            let plan = inline.draw(&mut output, 30, 10, document.to_vec()).unwrap();
+            (plan, String::from_utf8(output).unwrap())
+        };
+        let mut document = numbered(5, "line");
+        let mut steps = vec![update(&document)];
+        document[3] = Line::raw("edited");
+        steps.push(update(&document));
+        document.push(Line::raw("appended"));
+        steps.push(update(&document));
+        document.remove(1);
+        steps.push(update(&document));
+        // A change above the window takes a full render.
+        let mut long = numbered(30, "row");
+        steps.push(update(&long));
+        long[0] = Line::raw("first");
+        steps.push(update(&long));
+        // Clearing the document, as before a suspend.
+        steps.push(update(&[]));
+        let plans: Vec<&InlinePlan> = steps.iter().map(|(plan, _)| plan).collect();
+        assert_eq!(
+            plans,
+            [
+                &InlinePlan::From { rewind: 0, from: 0 },
+                &InlinePlan::InPlace(vec![3]),
+                &InlinePlan::From { rewind: 0, from: 5 },
+                &InlinePlan::From { rewind: 5, from: 1 },
+                &InlinePlan::From { rewind: 5, from: 0 },
+                &InlinePlan::Full,
+                &InlinePlan::From { rewind: 9, from: 0 },
+            ]
+        );
+        for (plan, output) in &steps {
+            assert!(output.starts_with("\x1b[?2026h"), "{plan:?}: {output:?}");
+            assert!(output.ends_with("\x1b[?2026l"), "{plan:?}: {output:?}");
+            assert_eq!(output.matches("\x1b[?2026h").count(), 1, "{output:?}");
+            assert_eq!(output.matches("\x1b[?2026l").count(), 1, "{output:?}");
+        }
+        let (plan, output) = update(&[]);
+        assert_eq!(plan, InlinePlan::Unchanged);
+        assert_eq!(output, "");
+    }
+
     /// After the document shrinks, the rows above the cursor are fewer than
     /// `height - 1`; the planner rewinds only over them, and a change above
     /// them takes a full render.

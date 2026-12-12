@@ -338,7 +338,7 @@ pub(crate) async fn run(
                             terminal.draw_inline(size.width, size.height, lines)
                         })
                     } else {
-                        Ok(frames.draw(&mut terminal.terminal, app, dirty)?)
+                        Ok(terminal.draw_synchronized(|terminal| frames.draw(terminal, app, dirty))?)
                     }
                 })?;
                 dirty = false;
