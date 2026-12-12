@@ -3139,10 +3139,57 @@ saves an override for the selected model under `[model_storage.locations]`.
 
 The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
-saved directory. Downloading stages the files for future activation. When
-Hugging Face is unreachable or refuses the download, it can continue from the
-Pirate Face BitTorrent swarm after a privacy notice; see
+saved directory. Downloading stages the files for future activation: to switch
+every chat to a downloaded model, choose it in `/settings` on the Model row. On
+Apple Silicon with managed oMLX, `/settings` also downloads a model that is not
+downloaded yet before it switches; on Linux it refuses files that are not
+verified. Without a managed engine, `quip setup --model ID` (on Linux
+`quip setup --linux-candidate --model ID`) sets one up with the model and
+downloads it if needed. `quip model download` picks its files by operating
+system alone, so on an Intel Mac or ARM64 Linux, where Quip manages no engine,
+it first says that `quip model list` and `/model` will not list them and then
+downloads them anyway. When Hugging Face is unreachable or refuses the
+download, it can continue from the Pirate Face BitTorrent swarm after a privacy
+notice; see
 [Model downloads and the Pirate Face fallback](#model-downloads-and-the-pirate-face-fallback).
+
+`quip model list` prints the curated models installed on this host: ID, name,
+download size, `verified` (`verified, in use` for the model the saved managed
+engine runs) and the directory the receipt verified, with links resolved. A
+model is installed when its files in its storage directory match the
+verification receipt a download or setup recorded, as the daemon checks before
+it starts the engine. The check reads the receipt, the small records of a
+partial download and the files' metadata, never their contents, so a 62 GB
+model is not hashed again. A model whose files Quip cannot check, because the
+settings or its directory cannot be read, is listed too, as `could not check:
+REASON`, since it may be installed; when the settings are the reason, a last
+line names `quip doctor`. `quip model available` prints the curated models this
+platform offers that are not installed, with their size, a state and the
+command that downloads each, `quip model download ID`. The states are `not
+downloaded`; `partial, 12.3 GB present` for a stopped download; `downloaded,
+not verified` when every file is present at its pinned size but no receipt
+matches, as after a restore from a backup, which the same command verifies
+without downloading; `in the earlier install` on a Mac when nothing is at the
+model's location, no location is saved for it and the earlier install has it,
+which `/settings` and `quip setup` verify and reuse; and `could not check:
+REASON`, such as `permission denied`, `not a private directory` (a link or a
+directory others can read, which a download refuses), `settings.toml is
+invalid` or `the config directory is not private`. With an external endpoint it
+first says that the inference server manages its models. The last lines say
+how a model becomes every chat's for the saved engine, as above. When the
+config directory is not the one a bare `quip` uses, every printed command adds
+`--config-dir PATH`.
+
+`--json` prints one object instead: `platform` (`macos-mlx`, `linux-gguf`, or
+`null` where Quip manages no engine) and `models`, each with `id`, `name`,
+`size_bytes`, `location` (`null` when the settings that place it cannot be
+read) and `in_use`. `list` adds `verification` (`verified` or `unknown`, with a
+`reason`); `available` adds `state` (`not_downloaded`, `partial`,
+`unverified`, `earlier_install` or `unknown`, with a `reason`),
+`present_bytes` (`null` for `unknown`), `command` and a top-level
+`external_endpoint`. Neither command writes anything or needs a daemon, and
+both exit 0. `/model` shows the same models in its **Available** section
+([Terminal controls](#terminal-controls)).
 
 ### Download retries and transport failures
 
@@ -7023,6 +7070,53 @@ chat is shown, as the paragraphs below say.
 `.local/verification/quip-cli-flags-pty.py` drives them in a real terminal
 (see [Terminal screen tests](#terminal-screen-tests)).
 
+Where Quip manages an engine (Apple Silicon macOS and x86_64 Linux), the panel
+also lists the curated models, in sections with plain headers: the daemon's own
+model under **Installed**, each external provider's models under the provider's
+name, then **Available**, the curated models for this platform that are not
+installed, with the size of the platform's download: the 8-bit MLX snapshots on
+the Mac, the Q3_K_M GGUF files on Linux. A row says `not installed`, `partial
+12.3 GB` after a stopped download, `not verified` when every file is present
+without a matching receipt, `in earlier install` when a Mac's earlier install
+has the model, or `could not check` when its directory or the settings cannot
+be read, as `quip model available` reports them. A curated model that is
+installed but that the daemon does not serve is listed under **Installed** as
+`downloaded`. Highlighting a curated row dims the **Effort** and **Context**
+rows, which do not apply to it and cannot take focus, and the line under them
+says what to do for the saved engine. On a Mac with managed oMLX, `/settings`
+downloads too: "Choose Qwen4 35B A3B Standard (8-bit) in /settings on the Model
+row to download it, 62.1 GB, and switch to it, or run `quip model download
+qwen4-standard` in a terminal to download it only." On Linux the terminal
+downloads first: "Run `quip model download qwen4-standard` in a terminal to
+download Qwen4 35B A3B Standard (Q3_K_M), 30.6 GB, then choose it in /settings
+on the Model row." Without a managed engine, or with an external endpoint, the
+line names `quip setup --model ID` (on Linux with `--linux-candidate`) besides
+the download, and when the settings cannot be read it names `quip doctor`. A
+partial download is finished, files without a receipt are verified with no
+download, and an earlier install's files are verified and reused, each as the
+line says. Commands for a chat started with `--config-dir` name that directory.
+Enter installs and switches nothing: it closes the panel, copies the command
+the line names first to the clipboard as a fullscreen selection is copied, with
+the same `Copied!` or `Copy failed` flash, and leaves the line as a notice;
+where the next step is in `/settings` it copies nothing. The search filters
+every section and keeps their order. The selection goes to the best match among
+the models the chat can use, and to a curated download only when that row alone
+holds every search word as typed (words split at spaces and `/`): `/model qwen4`
+stays on the served model, `/model standard` finds the download. `/model ID`
+with the ID of an Available model opens the panel on its row. A refresh of the chat's models keeps a highlighted curated row. On
+a terminal too short for the headers, as at 24 rows, the rows go without them.
+When the settings name an external endpoint, or the daemon serves an inference
+server's models, as `quip daemon run --endpoint` does, the server's models are
+under **Inference server** and "Models are managed by your inference server."
+replaces the Available section. The terminal asks the CLI for the catalog on a
+detached thread each time the panel opens, so a stalled network volume holds
+neither the panel nor the exit. It shows "Checking downloaded models…" until
+the first answer, "Could not check downloaded models yet." after four seconds
+without one, and the previous answer after that. A host that offers no
+catalog, as on a platform without a managed engine, is asked once. The answer
+comes from the same receipts as `quip model list`, so it costs file metadata
+only, and the protocol does not change.
+
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of the seven levels, else
 `[thinking].default`, else the backend's default, `high`. Each is clamped to
@@ -9334,6 +9428,11 @@ must stay usable without either implementation. The example extension builds by
 itself with only `quip-tools/sdk`, and its normal dependency tree must exclude
 the runtime, the Codex pipe, Tokio, the MCP client, and native search/process
 libraries.
+
+`quip-runtime`'s `test-fixtures` feature exposes sparse stand-ins for
+verified weights with their receipts, for `quip-cli`'s `quip model list`
+tests. Only `quip-cli`'s dev-dependency enables it, and the dependency check
+fails if the `quip` command's normal tree does.
 
 `quip-cli` enables the `mirror` feature of `quip-models`, and the daemon
 (`quip daemon run`) is the same binary, so no feature boundary keeps the

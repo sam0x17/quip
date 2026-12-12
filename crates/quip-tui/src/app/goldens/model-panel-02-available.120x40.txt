@@ -1,0 +1,40 @@
+  ⣠⣤⣤⣤⣤⣄⡀
+ ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
+ ⣿⣿  ⢤⣤⣌⠻⡇   escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+ ⠻⢿⣷⣶⣶⣿⣿⣷⡀    Press ctrl+o to show full startup help and loaded resources.
+   ⠉⠉⠉⠉⠉⠛⠛⠂
+ Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+ Select Model
+ Models available from this daemon
+>
+
+  Installed
+  ✓ qwen4-abliterated  Qwen4 35B A3B Uncensored (8-bit)  [oMLX]
+  Claude
+    claude-opus-5-5  Claude Opus 5.5  [Claude]
+  Available
+→   qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · partial 12.3 GB
+
+  Effort   off · low · ●high · xhigh
+  Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)
+
+  Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Choose it in /settings on the Model row to
+  finish the download and switch to it, or run `quip model download qwen4-standard` in a terminal to finish the
+  download only.
+
+ ↑↓ navigate · enter copy command · escape cancel
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                         (oMLX) qwen4-abliterated • high

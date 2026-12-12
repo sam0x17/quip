@@ -9,6 +9,7 @@ use super::super::tests::{
 };
 use super::*;
 use crate::network::Update;
+use crate::settings::{CatalogModel, CatalogModelState, CuratedModels, ModelCatalog, ModelSwitch};
 use quip_types::ThinkingLevel;
 use std::collections::BTreeMap;
 
@@ -298,6 +299,730 @@ async fn ctrl_s_on_an_effort_opens_the_models_own_level_in_settings() {
     chat_model_update(&mut app, &state, Some(change));
     assert_eq!(app.status, "Effort: high");
     assert!(messages.try_recv().is_err());
+}
+
+/// The chat on the managed engine's model, with a Claude model beside it.
+pub(in crate::app) fn managed_state(app: &App) -> ChatModelState {
+    let mut state = claude_state(app);
+    state
+        .models
+        .retain(|model| model.id != "qwen-standard" && model.id != "non-reasoning");
+    let local = &mut state.models[0];
+    local.id = "qwen4-abliterated".into();
+    local.name = "Qwen4 35B A3B Uncensored (8-bit)".into();
+    local.provider = "oMLX".into();
+    state.display.model = "qwen4-abliterated".into();
+    state
+}
+
+fn catalog_model(id: &str, name: &str, state: CatalogModelState) -> CatalogModel {
+    CatalogModel {
+        id: id.into(),
+        name: name.into(),
+        size: "62.1 GB".into(),
+        state,
+        download: format!("quip model download {id}"),
+        setup: format!("quip setup --model {id}"),
+    }
+}
+
+/// Both curated models: the abliterated one installed and served, the
+/// standard one in `standard`, switched to as `switch` says.
+pub(in crate::app) fn curated_with(
+    standard: CatalogModelState,
+    switch: ModelSwitch,
+) -> ModelCatalog {
+    ModelCatalog::Managed(CuratedModels {
+        models: vec![
+            catalog_model(
+                "qwen4-abliterated",
+                "Qwen4 35B A3B Uncensored (8-bit)",
+                CatalogModelState::Installed,
+            ),
+            catalog_model("qwen4-standard", "Qwen4 35B A3B Standard (8-bit)", standard),
+        ],
+        switch,
+    })
+}
+
+/// [`curated_with`] on a Mac's managed oMLX, whose `/settings` downloads.
+pub(in crate::app) fn curated(standard: CatalogModelState) -> ModelCatalog {
+    curated_with(standard, ModelSwitch::SettingsDownloads)
+}
+
+fn managed_panel(standard: CatalogModelState) -> App {
+    let mut app = attached();
+    let state = managed_state(&app);
+    chat_model_update(&mut app, &state, None);
+    app.set_model_catalog(Some(curated(standard)));
+    app
+}
+
+/// The rows of `text` that start with each of `expected`, in that order.
+fn assert_in_order(text: &str, expected: &[&str]) {
+    let rows: Vec<&str> = text.lines().collect();
+    let mut from = 0;
+    for wanted in expected {
+        let Some(at) = rows[from..].iter().position(|row| row.starts_with(wanted)) else {
+            panic!("missing {wanted:?} after row {from} in\n{text}");
+        };
+        from += at + 1;
+    }
+}
+
+/// `text` on one line with single spaces, so a wrapped sentence reads whole.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn notices(app: &mut App) -> Vec<String> {
+    app.transcript
+        .rows(2_000)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// With the host's catalog, the daemon's local model is under Installed,
+/// each external provider's models under its name, and the curated models
+/// not installed under Available, with their size and a partial download.
+#[test]
+fn the_panel_lists_installed_provider_and_available_sections() {
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    let (actions, _messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    assert_in_order(
+        &panel_text(&app, 110),
+        &[
+            " Select Model",
+            "  Installed",
+            "→ ✓ qwen4-abliterated  Qwen4 35B A3B Uncensored (8-bit)  [oMLX]",
+            "  Claude",
+            "    claude-opus-5-5  Claude Opus 5.5  [Claude]",
+            "  Available",
+            "    qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · not installed",
+            "  Effort   off · low · ●high · xhigh",
+        ],
+    );
+
+    for (state, shown) in [
+        (
+            CatalogModelState::Partial("12.3 GB".into()),
+            "partial 12.3 GB",
+        ),
+        (CatalogModelState::Unverified, "not verified"),
+        (CatalogModelState::EarlierInstall, "in earlier install"),
+        // A model whose storage could not be read says so in a few words.
+        (
+            CatalogModelState::Unknown("permission denied".into()),
+            "could not check",
+        ),
+    ] {
+        let mut app = managed_panel(state);
+        app.command("/model", &actions);
+        let text = panel_text(&app, 110);
+        assert!(
+            text.contains(&format!(
+                "    qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · {shown}"
+            )),
+            "{text}"
+        );
+    }
+
+    // A host without a catalog lists the daemon's models as before.
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    app.set_model_catalog(None);
+    app.command("/model", &actions);
+    let text = panel_text(&app, 110);
+    assert!(
+        !text.contains("Installed") && !text.contains("Available"),
+        "{text}"
+    );
+    assert!(!text.contains("qwen4-standard"), "{text}");
+}
+
+/// Highlighting an Available row names what downloads it and how to
+/// switch to it, and the effort and context rows, which do not apply to
+/// it, dim and cannot take focus. On a Mac `/settings` downloads it too.
+#[test]
+fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
+    let mut app = managed_panel(CatalogModelState::Partial("12.3 GB".into()));
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    let (rows, _) = app.model_rows(110, 40).unwrap();
+    let text = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("→   qwen4-standard"), "{text}");
+    assert!(
+        flat(&text).contains(
+            "Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Choose it \
+             in /settings on the Model row to finish the download and switch to it, or run `quip \
+             model download qwen4-standard` in a terminal to finish the download only."
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Effective ceiling"), "{text}");
+    assert_eq!(
+        rows.last().unwrap().to_string(),
+        " ↑↓ navigate · enter copy command · escape cancel"
+    );
+    for row in rows.iter().filter(|row| {
+        let row = row.to_string();
+        row.starts_with("  Effort") || row.starts_with("  Context")
+    }) {
+        assert!(
+            row.spans.iter().all(|span| span.style == role("dim")),
+            "{row:?}"
+        );
+    }
+    // Tab and Shift+Tab stay on the list, and Down from the last row goes
+    // back to the first instead of to the effort row.
+    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::BackTab, KeyModifiers::SHIFT), &actions);
+    assert!(panel_text(&app, 110).contains("→   qwen4-standard"));
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    let text = panel_text(&app, 110);
+    assert!(text.contains("→ ✓ qwen4-abliterated"), "{text}");
+    assert!(
+        text.contains("  Effort   off · low · ●high · xhigh"),
+        "{text}"
+    );
+    assert!(text.contains("Effective ceiling"), "{text}");
+    assert!(messages.try_recv().is_err());
+}
+
+/// What a curated row says and what Enter copies follow the engine the
+/// settings choose: on Linux the terminal downloads and `/settings`
+/// switches, on a Mac `/settings` downloads too, without an engine setup
+/// does both, and unreadable settings point at `quip doctor`.
+#[test]
+fn each_engine_names_its_own_way_to_a_model() {
+    use CatalogModelState as State;
+    let row = |state: State, switch: ModelSwitch| CatalogRow {
+        id: "qwen4-standard".into(),
+        name: "Standard".into(),
+        size: "30.6 GB".into(),
+        state,
+        download: "quip model download qwen4-standard".into(),
+        setup: "quip setup --linux-candidate --model qwen4-standard".into(),
+        switch,
+    };
+    let download = Some("quip model download qwen4-standard");
+    let setup = Some("quip setup --linux-candidate --model qwen4-standard");
+    let unreadable = || ModelSwitch::UnreadableSettings {
+        reason: "settings.toml is invalid".into(),
+        doctor: "quip doctor".into(),
+    };
+    let cases = [
+        (
+            State::NotDownloaded,
+            ModelSwitch::Settings,
+            download,
+            "Run `quip model download qwen4-standard` in a terminal to download Standard, 30.6 \
+             GB, then choose it in /settings on the Model row.",
+        ),
+        (
+            State::Partial("1.0 GB".into()),
+            ModelSwitch::Settings,
+            download,
+            "Standard is partly downloaded, 1.0 GB of 30.6 GB. Run `quip model download \
+             qwen4-standard` in a terminal to finish the download, then choose it in /settings on \
+             the Model row.",
+        ),
+        (
+            State::Unverified,
+            ModelSwitch::Settings,
+            download,
+            "Standard is downloaded but not verified. Run `quip model download qwen4-standard` in \
+             a terminal to verify it, with no download, then choose it in /settings on the Model \
+             row.",
+        ),
+        (
+            State::Installed,
+            ModelSwitch::Settings,
+            None,
+            "Standard is downloaded. Choose it in /settings on the Model row to switch every chat \
+             to it.",
+        ),
+        (
+            State::NotDownloaded,
+            ModelSwitch::SettingsDownloads,
+            download,
+            "Choose Standard in /settings on the Model row to download it, 30.6 GB, and switch to \
+             it, or run `quip model download qwen4-standard` in a terminal to download it only.",
+        ),
+        (
+            State::Unverified,
+            ModelSwitch::SettingsDownloads,
+            download,
+            "Standard is downloaded but not verified. Choose it in /settings on the Model row to \
+             verify it and switch to it, or run `quip model download qwen4-standard` in a \
+             terminal to verify it only, with no download.",
+        ),
+        (
+            State::EarlierInstall,
+            ModelSwitch::SettingsDownloads,
+            None,
+            "Your earlier install has Standard. Choose it in /settings on the Model row to verify \
+             its files and switch to it, with no download.",
+        ),
+        (
+            State::NotDownloaded,
+            ModelSwitch::Setup,
+            download,
+            "Run `quip setup --linux-candidate --model qwen4-standard` in a terminal to download \
+             Standard, 30.6 GB, and set up Quip's managed engine with it, or `quip model download \
+             qwen4-standard` to download it only.",
+        ),
+        (
+            State::Partial("1.0 GB".into()),
+            ModelSwitch::Setup,
+            download,
+            "Standard is partly downloaded, 1.0 GB of 30.6 GB. Run `quip setup --linux-candidate \
+             --model qwen4-standard` in a terminal to finish it and set up Quip's managed engine \
+             with it, or `quip model download qwen4-standard` to finish the download only.",
+        ),
+        (
+            State::Installed,
+            ModelSwitch::Setup,
+            setup,
+            "Standard is downloaded. Run `quip setup --linux-candidate --model qwen4-standard` in \
+             a terminal to set up Quip's managed engine with it.",
+        ),
+        (
+            State::EarlierInstall,
+            ModelSwitch::Setup,
+            setup,
+            "Your earlier install has Standard. Run `quip setup --linux-candidate --model \
+             qwen4-standard` in a terminal to verify its files and set up Quip's managed engine \
+             with it, with no download.",
+        ),
+        (
+            State::Unknown("permission denied".into()),
+            ModelSwitch::Settings,
+            download,
+            "Quip could not check the files of Standard (permission denied). Run `quip model \
+             download qwen4-standard` in a terminal to download or verify it, 30.6 GB.",
+        ),
+        (
+            State::Unknown("settings.toml is invalid".into()),
+            unreadable(),
+            Some("quip doctor"),
+            "Quip could not read its settings (settings.toml is invalid), so it could not check \
+             Standard. Run `quip doctor` in a terminal to see what to fix.",
+        ),
+    ];
+    for (state, switch, command, detail) in cases {
+        let row = row(state, switch);
+        assert_eq!(row.command(), command, "{row:?}");
+        assert_eq!(row.detail(), detail, "{row:?}");
+    }
+}
+
+/// Enter on an Available row installs nothing and changes nothing: it
+/// closes the panel, copies the command and leaves what the row said as a
+/// notice.
+#[test]
+fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    assert!(panel_text(&app, 110).contains("→   qwen4-standard"));
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert!(app.models.modal.is_none());
+    assert!(matches!(
+        messages.try_recv().unwrap(),
+        Action::CopyText(command) if command == "quip model download qwen4-standard"
+    ));
+    assert!(messages.try_recv().is_err(), "no chat model change");
+    let shown = flat(&notices(&mut app).join("\n"));
+    assert!(
+        shown.contains(
+            "Choose Qwen4 35B A3B Standard (8-bit) in /settings on the Model row to download it, \
+             62.1 GB, and switch to it, or run `quip model download qwen4-standard` in a terminal \
+             to download it only."
+        ),
+        "{shown}"
+    );
+    assert!(app.flashes.is_empty());
+
+    // A copy the worker cannot take flashes, as a selection's copy does.
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    let (actions, _messages) = mpsc::channel(1);
+    app.command("/model qwen4-standard", &actions);
+    actions.try_send(Action::CopyText("full".into())).unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert!(app.models.modal.is_none());
+    assert_eq!(
+        app.flashes
+            .iter()
+            .map(super::super::selection::Flash::text)
+            .collect::<Vec<_>>(),
+        ["Copy failed"]
+    );
+}
+
+/// The search filters every section and keeps their order, so a query can
+/// leave only an Available row, which Enter then explains.
+#[test]
+fn the_search_filters_every_section() {
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    let (actions, mut messages) = mpsc::channel(4);
+    // Both rows hold "qwen4", so the selection stays on the model the chat
+    // can use rather than the one it would first have to download.
+    app.command("/model qwen4", &actions);
+    let text = panel_text(&app, 110);
+    assert_in_order(
+        &text,
+        &[
+            "  Installed",
+            "→ ✓ qwen4-abliterated",
+            "  Available",
+            "    qwen4-standard",
+        ],
+    );
+    assert!(!text.contains("Claude"), "{text}");
+
+    // Only the curated row holds "standard" as written, so the search finds
+    // the download even though the served model also matches in order.
+    app.command("/model standard", &actions);
+    let text = panel_text(&app, 110);
+    assert!(text.contains("→   qwen4-standard"), "{text}");
+
+    app.command("/model opus", &actions);
+    let text = panel_text(&app, 110);
+    assert_in_order(&text, &["  Claude", "→   claude-opus-5-5"]);
+    assert!(
+        !text.contains("Installed") && !text.contains("Available"),
+        "{text}"
+    );
+
+    // An exact catalog ID is not a model the daemon serves, so it opens the
+    // panel on its row.
+    app.command("/model qwen4-standard", &actions);
+    let text = panel_text(&app, 110);
+    assert_in_order(&text, &["  Available", "→   qwen4-standard"]);
+    assert!(!text.contains("Installed"), "{text}");
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert!(matches!(messages.try_recv().unwrap(), Action::CopyText(_)));
+    assert!(messages.try_recv().is_err());
+}
+
+/// Sections keep their order in a search, but the selection starts on the
+/// best match, so Enter switches to it rather than to a weaker match in an
+/// earlier section.
+#[test]
+fn a_search_selects_the_best_match_in_any_section() {
+    let mut app = attached();
+    let mut state = managed_state(&app);
+    let mut mini = state.models[1].clone();
+    mini.id = "claude/claude-mini-5".into();
+    mini.name = "Claude Mini 5".into();
+    mini.display_id = Some("claude-mini-5".into());
+    state.models.push(mini);
+    chat_model_update(&mut app, &state, None);
+    app.set_model_catalog(Some(curated(CatalogModelState::NotDownloaded)));
+    let (actions, mut messages) = mpsc::channel(4);
+    // "mini" is also in order in "omlx/qwen4-abliterated … (8-bit)".
+    app.command("/model mini", &actions);
+    let text = panel_text(&app, 110);
+    assert_in_order(
+        &text,
+        &[
+            "  Installed",
+            "  ✓ qwen4-abliterated",
+            "  Claude",
+            "→   claude-mini-5",
+        ],
+    );
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Model("claude/claude-mini-5".into())
+    );
+
+    // Typing moves the selection to the best match too.
+    app.command("/model", &actions);
+    for character in "mini".chars() {
+        app.key(key(KeyCode::Char(character), KeyModifiers::NONE), &actions);
+    }
+    assert!(panel_text(&app, 110).contains("→   claude-mini-5"));
+}
+
+/// A refresh of the chat's models, as another client's change sends,
+/// keeps the highlighted curated row and the line it shows.
+#[test]
+fn a_refresh_keeps_the_highlighted_curated_row() {
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    let (actions, _messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    assert!(panel_text(&app, 110).contains("→   qwen4-standard"));
+    let mut state = managed_state(&app);
+    state.preferences.revision += 1;
+    chat_model_update(&mut app, &state, None);
+    let text = panel_text(&app, 110);
+    assert!(text.contains("→   qwen4-standard"), "{text}");
+    assert!(flat(&text).contains("Choose Qwen4 35B A3B Standard (8-bit) in /settings"));
+}
+
+/// An inference server Quip does not manage serves its own models, so the
+/// panel heads them by the server, says so in place of the Available
+/// section, and offers no curated model: whether the settings or the
+/// daemon say so.
+#[test]
+fn an_external_endpoint_shows_a_note_instead_of_available_models() {
+    let mut app = attached();
+    let mut state = managed_state(&app);
+    let local = &mut state.models[0];
+    local.id = "qwen3.6-35b".into();
+    local.name = "qwen3.6-35b".into();
+    local.provider = "OpenAI-compatible".into();
+    state.display.model = "qwen3.6-35b".into();
+    chat_model_update(&mut app, &state, None);
+    let (actions, _messages) = mpsc::channel(4);
+    for catalog in [
+        ModelCatalog::ExternalEndpoint,
+        curated(CatalogModelState::Installed),
+    ] {
+        app.set_model_catalog(Some(catalog));
+        app.command("/model", &actions);
+        let text = panel_text(&app, 110);
+        assert_in_order(
+            &text,
+            &[
+                "  Inference server",
+                "→ ✓ qwen3.6-35b  [OpenAI-compatible]",
+                "  Claude",
+                "    claude-opus-5-5",
+                "  Models are managed by your inference server.",
+            ],
+        );
+        assert!(
+            !text.contains("Installed")
+                && !text.contains("Available")
+                && !text.contains("qwen4-standard"),
+            "{text}"
+        );
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    }
+
+    // Settings saved for an external endpoint before the daemon applies
+    // them: the managed model is still installed here.
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    app.set_model_catalog(Some(ModelCatalog::ExternalEndpoint));
+    app.command("/model", &actions);
+    let text = panel_text(&app, 110);
+    assert_in_order(
+        &text,
+        &[
+            "  Installed",
+            "→ ✓ qwen4-abliterated",
+            "  Models are managed by your inference server.",
+        ],
+    );
+    assert!(!text.contains("Available"), "{text}");
+}
+
+/// A downloaded curated model the daemon does not serve is installed, but
+/// the panel cannot switch to it: Enter says where to.
+#[test]
+fn a_downloaded_model_the_daemon_does_not_serve_says_where_to_switch() {
+    let mut app = managed_panel(CatalogModelState::Installed);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    let text = panel_text(&app, 110);
+    assert_in_order(
+        &text,
+        &[
+            "  Installed",
+            "→ ✓ qwen4-abliterated",
+            "    qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · downloaded",
+            "  Claude",
+        ],
+    );
+    assert!(!text.contains("Available"), "{text}");
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    assert!(panel_text(&app, 110).contains(" ↑↓ navigate · enter how to switch · escape cancel"));
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert!(app.models.modal.is_none());
+    assert!(messages.try_recv().is_err(), "nothing is copied or changed");
+    let shown = flat(&notices(&mut app).join("\n"));
+    assert!(
+        shown.contains(
+            "Qwen4 35B A3B Standard (8-bit) is downloaded. Choose it in /settings on the Model \
+             row to switch every chat to it."
+        ),
+        "{shown}"
+    );
+}
+
+/// A host whose catalog read blocks until released.
+struct SlowCatalog {
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<Option<ModelCatalog>>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl SlowCatalog {
+    fn new(released: std::sync::mpsc::Receiver<Option<ModelCatalog>>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            release: std::sync::Mutex::new(released),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::settings::Source for SlowCatalog {
+    fn open(
+        &self,
+        _paths: &quip_runtime::RuntimePaths,
+    ) -> Result<crate::settings::Snapshot, String> {
+        Err("not used".into())
+    }
+
+    fn model_catalog(&self, _paths: &quip_runtime::RuntimePaths) -> Option<ModelCatalog> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.release.lock().unwrap().recv().unwrap()
+    }
+}
+
+fn reading_app(source: std::sync::Arc<SlowCatalog>) -> App {
+    let mut app = attached();
+    let state = managed_state(&app);
+    chat_model_update(&mut app, &state, None);
+    app.paths =
+        Some(quip_runtime::RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap());
+    app.settings_source = Some(source);
+    app
+}
+
+/// Poll until the read answers, within a budget that a loaded CI host
+/// still meets.
+fn poll_until_read(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if app.poll_model_catalog() && !app.model_catalog_reading() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the catalog read did not finish");
+}
+
+/// The panel opens at once and reads the catalog off the UI thread: the
+/// first read shows that it is checking, its answer fills the sections, and
+/// a later open shows the last answer while it reads again.
+#[test]
+fn the_catalog_is_read_off_the_ui_thread_each_time_the_panel_opens() {
+    let (release, released) = std::sync::mpsc::channel();
+    let source = SlowCatalog::new(released);
+    let mut app = reading_app(source.clone());
+    let (actions, _messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    assert!(app.model_catalog_reading());
+    let text = panel_text(&app, 110);
+    assert!(text.contains("  Checking downloaded models…"), "{text}");
+    assert!(!text.contains("Installed"), "{text}");
+    assert!(!app.poll_model_catalog());
+
+    release
+        .send(Some(curated(CatalogModelState::NotDownloaded)))
+        .unwrap();
+    poll_until_read(&mut app);
+    let text = panel_text(&app, 110);
+    assert!(!text.contains("Checking"), "{text}");
+    assert_in_order(
+        &text,
+        &[
+            "  Installed",
+            "→ ✓ qwen4-abliterated",
+            "  Available",
+            "    qwen4-standard",
+        ],
+    );
+
+    // Reopened, the panel shows the last answer until the new one, which
+    // here finds the model installed.
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    app.command("/model", &actions);
+    let text = panel_text(&app, 110);
+    assert!(
+        !text.contains("Checking") && text.contains("  Available"),
+        "{text}"
+    );
+    release
+        .send(Some(curated(CatalogModelState::Installed)))
+        .unwrap();
+    poll_until_read(&mut app);
+    let text = panel_text(&app, 110);
+    assert!(!text.contains("Available"), "{text}");
+    assert!(text.contains("62.1 GB · downloaded"), "{text}");
+    assert_eq!(source.reads(), 2);
+}
+
+/// A host that offers no curated models, as on a platform without a
+/// managed engine, answers once: later opens neither ask again nor show
+/// that they check.
+#[test]
+fn a_host_without_a_catalog_is_asked_once() {
+    let (release, released) = std::sync::mpsc::channel();
+    let source = SlowCatalog::new(released);
+    let mut app = reading_app(source.clone());
+    let (actions, _messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    release.send(None).unwrap();
+    poll_until_read(&mut app);
+    for _ in 0..2 {
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+        app.command("/model", &actions);
+        assert!(!app.model_catalog_reading());
+        let text = panel_text(&app, 110);
+        assert!(
+            !text.contains("Installed") && !text.contains("Checking"),
+            "{text}"
+        );
+    }
+    assert_eq!(source.reads(), 1);
+}
+
+/// A first read that takes long, as on a stalled network volume, says it
+/// could not check yet instead of checking forever, and its answer still
+/// fills the panel.
+#[test]
+fn a_slow_first_read_says_it_could_not_check_yet() {
+    let (release, released) = std::sync::mpsc::channel();
+    let mut app = reading_app(SlowCatalog::new(released));
+    let (actions, _messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    assert!(!app.poll_model_catalog());
+    app.models.catalog.started = Instant::now().checked_sub(SLOW_CATALOG);
+    assert!(app.poll_model_catalog(), "the note changes");
+    assert!(!app.poll_model_catalog(), "once");
+    let text = panel_text(&app, 110);
+    assert!(
+        text.contains("  Could not check downloaded models yet."),
+        "{text}"
+    );
+    assert!(!text.contains("Checking"), "{text}");
+    release
+        .send(Some(curated(CatalogModelState::NotDownloaded)))
+        .unwrap();
+    poll_until_read(&mut app);
+    let text = panel_text(&app, 110);
+    assert!(!text.contains("Could not check"), "{text}");
+    assert!(text.contains("  Available"), "{text}");
 }
 
 fn acknowledge(app: &mut App, state: &ChatModelState, change: Option<ChatModelChange>) {

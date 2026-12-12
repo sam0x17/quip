@@ -214,7 +214,7 @@ pub(super) fn check_verified_contents(
 
 /// Record a receipt from the files' identities without hashing their
 /// contents, for tests whose sparse files stand in for pinned weights.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(super) fn record_identities_for_test(
     config: &Path,
     weights: &Path,
