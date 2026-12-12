@@ -766,6 +766,12 @@ impl GenerationCapacity {
         }
     }
 
+    /// Whether `model` is the generation's configured model, or one it does
+    /// not serve, rather than another model it serves beside that one.
+    pub(crate) fn is_configured(&self, model: &str) -> bool {
+        !self.others.iter().any(|(id, _, _)| id == model)
+    }
+
     /// The capacity and per-chat ceilings of `model`: its own when the
     /// generation serves it beside the configured model, else the
     /// configured model's.
@@ -3392,6 +3398,113 @@ mod tests {
                 .collect();
             assert_eq!(resident, [false, true]);
             drop((lease, route));
+            worker.abort();
+        }
+
+        /// The health record measures the configured model against its own
+        /// ceiling, so capacity errors on another model of the generation
+        /// neither add to it nor lower any route, while errors on the
+        /// configured model cap its routes and leave the other model's alone.
+        #[tokio::test]
+        async fn capacity_errors_on_another_model_leave_the_configured_model_s_health_alone() {
+            use crate::capacity::{AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION};
+            use quip_models::{ErrorKind, ModelError};
+            let (sender, mut receiver) = mpsc::channel::<Job>(16);
+            let mut store = Store::in_memory().unwrap();
+            let worker = tokio::spawn(async move {
+                while let Some(job) = receiver.recv().await {
+                    job(&mut store);
+                }
+            });
+            let journal = JournalHandle::new(sender);
+            let (default, standard) = (session(&journal).await, session(&journal).await);
+            let mut config = config();
+            config.configure_chat_models("oMLX", ["qwen4-abliterated", "qwen4-standard"]);
+            let fallback = generation(None).1.capacity.clone();
+            config.capacity = fallback.clone();
+            config.other_capacity = vec![("qwen4-standard".into(), fallback)];
+            let capacity = Arc::new(GenerationCapacity::new(&config));
+            assert!(capacity.is_configured("qwen4-abliterated"));
+            assert!(!capacity.is_configured("qwen4-standard"));
+            let inference = ManagedInference::serving(vec![
+                (
+                    "qwen4-abliterated",
+                    config.provider.clone(),
+                    Arc::new(OpenGate) as Arc<dyn InferenceGate>,
+                ),
+                (
+                    "qwen4-standard",
+                    config.provider.clone().for_model("local-qwen4-standard"),
+                    Arc::new(OpenGate),
+                ),
+            ]);
+            let routes = Arc::new(EngineRoutes::launched(inference, capacity));
+            routes.health().launched(
+                &AppliedCapacity {
+                    schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+                    applied_at_ms: MEASURED_AT,
+                    backend: "omlx".into(),
+                    model: "qwen4-abliterated".into(),
+                    receipt_digest: None,
+                    context_tokens: 262_144,
+                    instances: 1,
+                    automatic: true,
+                    reason: "fixture".into(),
+                    models: Vec::new(),
+                },
+                None,
+            );
+            let chats = ChatInference {
+                journal: journal.clone(),
+                models: config.chat_models.clone(),
+                default_reasoning: config.request_options.reasoning,
+                thinking: Arc::default(),
+                context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
+                provider: config.provider.clone(),
+                admission: Arc::new(Semaphore::new(1)),
+                managed: Some(routes.clone()),
+                external: None,
+            };
+            let mut preferences = chats.preferences(standard).await.unwrap();
+            chats
+                .apply(
+                    &mut preferences,
+                    ChatModelChange::Model("qwen4-standard".into()),
+                )
+                .unwrap();
+            journal
+                .call(move |store| store.set_chat_model_preferences(standard, preferences, 1))
+                .await
+                .unwrap();
+            // Each error comes from a run of its own, so each would count.
+            let fail = |session: SessionId| {
+                let chats = &chats;
+                async move {
+                    let Routing::Ready(route) = chats
+                        .route(session, Some(RunId::new()), false)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("the chat routes");
+                    };
+                    let error = ModelError::new(ErrorKind::MemoryAdmission, "guard");
+                    route.gate.unwrap().capacity_error(100_000, &error);
+                }
+            };
+
+            fail(standard).await;
+            fail(standard).await;
+            assert_eq!(routes.health().cap(), None);
+            assert!(routes.health().record().unwrap().errors.is_empty());
+            assert_eq!(routed(&chats, default).await, Some((262_144, 262_144)));
+            assert_eq!(routed(&chats, standard).await, Some((262_144, 262_144)));
+
+            fail(default).await;
+            fail(default).await;
+            assert_eq!(routes.health().cap(), Some(90_000));
+            assert_eq!(routes.health().record().unwrap().errors.len(), 2);
+            assert_eq!(routed(&chats, default).await, Some((90_000, 90_000)));
+            assert_eq!(routed(&chats, standard).await, Some((262_144, 262_144)));
             worker.abort();
         }
     }

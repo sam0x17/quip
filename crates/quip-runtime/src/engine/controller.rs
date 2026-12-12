@@ -223,8 +223,9 @@ pub(crate) struct EngineRoutes {
     /// failing.
     transition: Arc<tokio::sync::Mutex<()>>,
     dispatch: Dispatch,
-    /// Capacity errors and degraded loads since the generation launched,
-    /// and the temporary cap they set (design section 6.6).
+    /// Capacity errors and degraded loads of the configured model since
+    /// the generation launched, and the temporary cap they set (design
+    /// section 6.6). The other models a generation serves have none yet.
     health: Arc<HealthMonitor>,
 }
 
@@ -477,22 +478,30 @@ impl EngineRoutes {
         } else {
             route.provider
         };
-        // Repeated capacity errors hold every chat below a lower ceiling
-        // until the engine launches again.
+        // Repeated capacity errors hold every chat on the configured model
+        // below a lower ceiling until the engine launches again. The health
+        // record is that model's, measured against its ceiling, so another
+        // model's requests neither add to it nor take its cap.
         let (capacity, choices) = generation.capacity.of(model);
-        let limit = self
-            .health
-            .cap()
-            .map_or(capacity.limit, |cap| cap.min(capacity.limit));
+        let configured = generation.capacity.is_configured(model);
+        let limit = match self.health.cap() {
+            Some(cap) if configured => cap.min(capacity.limit),
+            _ => capacity.limit,
+        };
+        let gate: Arc<dyn InferenceGate> = if configured {
+            Arc::new(HealthGate {
+                gate: route.gate,
+                health: self.health.clone(),
+                run: health_run,
+            })
+        } else {
+            route.gate
+        };
         Some(InferenceRoute {
             estimator: None,
             provider: provider.into(),
             permit: route.permit,
-            gate: Some(Arc::new(HealthGate {
-                gate: route.gate,
-                health: self.health.clone(),
-                run: health_run,
-            })),
+            gate: Some(gate),
             reasoning: None,
             context_tokens: Some(choices.effective(requested).min(limit)),
             context_limit: Some(limit),
@@ -874,6 +883,11 @@ impl EngineRoutes {
         let routes = Self::new(capacity.clone(), Arc::new(HealthMonitor::in_memory()));
         routes.publish(inference, capacity);
         routes
+    }
+
+    /// The health of the published generation's configured model.
+    pub(crate) fn health(&self) -> &Arc<HealthMonitor> {
+        &self.health
     }
 
     /// Replace the published generation, as `quip engine restart` does.

@@ -3636,7 +3636,11 @@ a probe of that model as the configured one with one instance writes. Without
 a matching receipt it gets the conservative fallback. Its chat rows, the
 ceilings `/model` offers for it and the ceiling its requests are clamped to
 are its own; a chat's stored ceiling applies to whichever model it uses,
-clamped to that model's limit. `capacity/applied.json` has schema version 2:
+clamped to that model's limit. Capacity health covers the configured model
+only: its record counts capacity errors on that model's requests against
+that model's ceiling, and the temporary cap they set lowers only that
+model's routes. Errors on another model are not recorded and set no cap.
+`capacity/applied.json` has schema version 2:
 `models` records each other model's `model`, `receipt_digest`,
 `context_tokens`, `instances`, `automatic` and `reason`, and is left out for a
 single model. A record of schema 1 still reads. A build from before schema 2
