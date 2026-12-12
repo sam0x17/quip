@@ -763,26 +763,30 @@ mod tests {
         assert_eq!(record.deltas.len(), 20);
         let first = record.first_delta().unwrap();
         assert!(first >= headers + Duration::from_millis(80), "{record:?}");
-        // The last delta is due 19 intervals of 5 ms after the first.
-        assert!(record.deltas[19] >= headers + Duration::from_millis(175));
+        // Each delta is due one 5 ms interval after the one before, so none
+        // is written early. A busy machine can only make them late.
+        for (index, written) in record.deltas.iter().enumerate() {
+            let due = Duration::from_millis(80 + 5 * u64::try_from(index).unwrap());
+            assert!(*written >= headers + due, "delta {index}: {record:?}");
+        }
         assert!(record.deltas.windows(2).all(|pair| pair[0] <= pair[1]));
         let last = record.last_byte.unwrap();
         assert!(last >= record.deltas[19]);
         assert!(record.time_to_first_delta().unwrap() >= Duration::from_millis(80));
         assert!(record.backend_time().unwrap() >= Duration::from_millis(175));
         assert_eq!(record.backend_time(), Some(last - record.received));
-        // The client saw the tokens spread out as the backend sent them, not
-        // all at once. Each delta is due at its offset from the headers, so a
-        // first delta that wakes late, as it may by 10 ms in a container,
-        // shortens the spread on both sides.
+        // The client saw the tokens as the backend wrote them, not all at
+        // once at the end: each after it was written, and the first before
+        // the last was written. Comparing the two spreads instead failed
+        // whenever the machine paused the test between the first write and
+        // its arrival, which a loaded machine does for 10 ms or more; the
+        // order holds however long such a pause, because the client and the
+        // backend share one thread that runs the client between writes.
         assert_eq!(arrivals.len(), 20);
-        let sent = record.deltas[19] - record.deltas[0];
-        assert!(sent >= Duration::from_millis(20), "{record:?}");
-        let seen = arrivals[19] - arrivals[0];
-        assert!(
-            seen + Duration::from_millis(5) >= sent,
-            "{seen:?} {record:?}"
-        );
+        for (index, (arrived, written)) in arrivals.iter().zip(&record.deltas).enumerate() {
+            assert!(arrived >= written, "delta {index}: {arrivals:?} {record:?}");
+        }
+        assert!(arrivals[0] < record.deltas[19], "{arrivals:?} {record:?}");
         backend.finish().await.unwrap();
     }
 
