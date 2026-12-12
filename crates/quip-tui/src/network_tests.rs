@@ -7335,6 +7335,147 @@ async fn images_a_lost_connection_left_are_read_once_the_worker_reaches_the_daem
     .unwrap();
 }
 
+/// A whole image is read in chunks of at most 64 KiB, each from where the last ended, and made
+/// ready for the terminal off the worker. An image larger than an upload is not read, and one
+/// the daemon refuses cannot be drawn; a lost connection reports no outcome, so the image is
+/// read again.
+#[tokio::test]
+async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        // Noise, which a PNG cannot compress into one chunk.
+        let mut state = 7_u32;
+        let pixels: Vec<u8> = (0..200 * 200 * 3)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as u8
+            })
+            .collect();
+        let mut png = Vec::new();
+        ::image::RgbImage::from_raw(200, 200, pixels)
+            .unwrap()
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(png.len() > MAX_BLOB_CHUNK_BYTES as usize);
+        let source = |sha: char, byte_length: u64| BlobRef {
+            sha256: sha.to_string().repeat(64),
+            byte_length,
+            media_type: "image/png".into(),
+        };
+        let whole = source('a', png.len() as u64);
+        let refused = source('b', 10);
+        let lost = source('c', 10);
+        let replies = (whole.clone(), refused.clone(), lost.clone(), png.clone());
+        let server = tokio::spawn(async move {
+            let (whole, refused, lost, png) = replies;
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut offset = 0;
+            while offset < png.len() {
+                let request = read_request(&mut stream).await;
+                let ClientAction::ReadBlob {
+                    reference,
+                    offset: asked,
+                    length,
+                } = &request.action
+                else {
+                    panic!("expected a blob read");
+                };
+                assert_eq!((reference, *asked), (&whole, offset as u64));
+                let end = offset + *length as usize;
+                assert_eq!(
+                    end - offset,
+                    (png.len() - offset).min(MAX_BLOB_CHUNK_BYTES as usize)
+                );
+                let chunk = ServerResult::BlobChunk {
+                    reference: whole.clone(),
+                    offset: offset as u64,
+                    bytes: png[offset..end].to_vec(),
+                };
+                reply(&mut stream, &request, chunk).await;
+                offset = end;
+            }
+            let request = read_request(&mut stream).await;
+            let ClientAction::ReadBlob { reference, .. } = &request.action else {
+                panic!("expected a blob read");
+            };
+            assert_eq!(reference, &refused);
+            let missing = ProtocolError {
+                code: ErrorCode::NotFound,
+                message: "blob not found".into(),
+                detail: None,
+            };
+            reply_result(&mut stream, &request, Err(missing)).await;
+            // The daemon goes away before answering the last read.
+            let request = read_request(&mut stream).await;
+            let ClientAction::ReadBlob { reference, .. } = &request.action else {
+                panic!("expected a blob read");
+            };
+            assert_eq!(reference, &lost);
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker
+            .handle(Action::FetchImage(whole.clone()))
+            .await
+            .unwrap();
+        let Some(Update::ImageFetched(sha256, Some(Ok(prepared)))) = rx.recv().await else {
+            panic!("expected the image ready");
+        };
+        assert_eq!(sha256, whole.sha256);
+        assert_eq!(
+            prepared.dimensions,
+            quip_types::image::ImageDimensions {
+                width: 200,
+                height: 200
+            }
+        );
+        // A PNG goes to the terminal as it was stored.
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(prepared.base64.as_bytes())
+                .unwrap(),
+            png
+        );
+        let large = source('d', quip_types::MAX_UPLOAD_IMAGE_BYTES as u64 + 1);
+        worker
+            .handle(Action::FetchImage(large.clone()))
+            .await
+            .unwrap();
+        let Some(Update::ImageFetched(sha256, Some(Err(reason)))) = rx.recv().await else {
+            panic!("expected an image that cannot be drawn");
+        };
+        assert_eq!(sha256, large.sha256);
+        assert_eq!(reason, "the image is larger than 4 MiB");
+        worker
+            .handle(Action::FetchImage(refused.clone()))
+            .await
+            .unwrap();
+        let Some(Update::ImageFetched(sha256, Some(Err(reason)))) = rx.recv().await else {
+            panic!("expected an image that cannot be drawn");
+        };
+        assert_eq!(
+            (sha256, reason.as_str()),
+            (refused.sha256.clone(), "blob not found")
+        );
+        worker
+            .handle(Action::FetchImage(lost.clone()))
+            .await
+            .unwrap();
+        let Some(Update::ImageFetched(sha256, None)) = rx.recv().await else {
+            panic!("expected a lost connection");
+        };
+        assert_eq!(sha256, lost.sha256);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// A clipboard that holds a write of `slow` until `release` fires, as a loaded `pbcopy` would.
 fn slow_clipboard(
     clipboard: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
