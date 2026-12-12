@@ -78,6 +78,20 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// Finished jobs kept for `quip model jobs`; older ones are removed.
 const KEPT_FINISHED_JOBS: usize = 32;
 
+/// The next step of an installed model. A Mac's managed engine also serves
+/// every installed model from its next start, which a chat picks in
+/// `/model`.
+fn installed_next_step() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "To use it for all agents, choose it in /settings on the Model row; the Quip service \
+         restarts to load it. With the engine Quip manages, chats can also pick it in /model \
+         once the engine starts again, as after quip engine restart."
+    } else {
+        "To use it for all agents, choose it in /settings on the Model row; the Quip service \
+         restarts to load it."
+    }
+}
+
 /// What the service downloads from, and how. Production uses the catalog,
 /// `statvfs` and the downloader's defaults (four workers per download).
 pub(crate) struct ModelEnvironment {
@@ -1202,11 +1216,7 @@ impl ModelService {
                     let job = &mut entry.record.job;
                     job.phase = ModelJobPhase::Installed;
                     job.message = format!("{name} is installed in {}.", location.display());
-                    job.next_step = Some(
-                        "To use it for all agents, choose it in /settings on the Model row; the \
-                         Quip service restarts to load it."
-                            .into(),
-                    );
+                    job.next_step = Some(installed_next_step().into());
                     job.failure = None;
                     job.destination = Some(location);
                     let progress = &mut job.progress;
