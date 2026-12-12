@@ -11448,6 +11448,25 @@ entries in between keep what was prepared for them, where `replace`
 prepared every node of the page again. A page that does not continue the
 shown one replaces it.
 
+On the M5 Max under other load, so unqualified
+([before](performance/reports/2026-12-12-mac-m5max-128g-d0e6ce1.md),
+[after](performance/reports/2026-12-12-mac-m5max-128g-6472f0c.md)), the
+traced pass's refresh after a commit of `long-active`'s turn received 441
+bytes in a 100 µs round trip, where it received the whole page, 74,225
+bytes in 481 µs; the daemon answered in 45 µs from 498 bytes of records
+instead of 296 µs from 74,183. `tui/frame/append_commit`, a commit's page
+in the client and its frame, fell from 790 µs to 480 µs at the median (757
+and 804 µs against 521 and 483 µs in two alternating rounds), while
+`tui/attach_replace/100_nodes`, which reads in full as before, stayed at
+1.2 to 1.3 ms. The keystroke cases during a stream stayed at or under 1 ms
+at the median in four runs of each build, and their p95 followed the load
+from other processes: `keystroke.streaming_tools` took 0.5 to 0.8 ms
+before with 3 to 10 cores busy elsewhere, and 0.6 and 1.0 ms after with 7
+and 3, but 10.1 and 10.9 ms in the two runs with 14, while
+`keystroke.streaming_text`, which commits nothing while keys are timed,
+reached 9.4 and 16.5 ms in two runs before. Only one run of each build is
+published, since a report's name holds only its date, profile and commit.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,

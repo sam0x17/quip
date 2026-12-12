@@ -124,9 +124,10 @@ impl ChatWindow {
     /// The same chat's window at its limits: a page of [`PAGE`] nodes, each
     /// a prompt or an answer of [`SATURATED_NODE_BYTES`], so that every
     /// preview is cut at the client's 16 KiB and the rendered rows reach the
-    /// client's cap of 4,096 at any width. The client replaces its window
-    /// with each page it reads, so it never holds more nodes than a page;
-    /// the page's 1.7 MB stays under the daemon's 2 MiB page limit.
+    /// client's cap of 4,096 at any width. The client shows one page at a
+    /// time and follows the newest within the page's bounds, so it never
+    /// holds more nodes than a page; the page's 1.7 MB stays under the
+    /// daemon's 2 MiB page limit.
     pub(super) fn saturated(&self) -> Result<Self, Error> {
         let mut rng = SplitMix64::new(0x5a_7e_d0);
         let mut parent = self.nodes.first().and_then(|node| node.parent);
