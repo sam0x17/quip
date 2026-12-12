@@ -1,5 +1,5 @@
 use super::{AuthReference, CredentialMode, SettingsError, SettingsResult};
-use quip_tools::native::mcp::{McpEndpoint, McpSession};
+use quip_tools::native::mcp::{McpEndpoint, McpSession, set_identity_environment};
 use quip_types::McpTransport;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
@@ -192,6 +192,7 @@ impl McpServerSettings {
         &self,
         environment: &[(OsString, OsString)],
     ) -> SettingsResult<McpEndpoint> {
+        let chat = environment;
         let lookup = |name: &str| {
             environment
                 .iter()
@@ -216,6 +217,9 @@ impl McpServerSettings {
                     None => environment.to_vec(),
                 };
                 environment.retain(|(key, _)| key != "PWD");
+                // Quip's own variables come from the chat, whatever the list
+                // or the snapshot's captured values say.
+                set_identity_environment(&mut environment, chat, false);
                 environment.push((OsString::from("PWD"), cwd.as_os_str().into()));
                 McpEndpoint::Stdio {
                     executable: executable.clone(),

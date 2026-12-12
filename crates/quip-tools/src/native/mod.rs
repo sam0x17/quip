@@ -157,6 +157,15 @@ pub const SESSION_ID_VARIABLE: &str = "QUIP_SESSION_ID";
 pub const STATE_DIR_VARIABLE: &str = "QUIP_HOME";
 pub const CONFIG_DIR_VARIABLE: &str = "QUIP_CONFIG_HOME";
 
+/// The variable that tells a stdio MCP server process it serves exactly one
+/// chat, the one `QUIP_SESSION_ID` names. Quip sets it to
+/// [`MCP_CHAT_SCOPE`] for a server configured with one connection per chat
+/// and removes it from every other server's environment, whatever the
+/// captured environment or the server's settings hold.
+pub const MCP_SCOPE_VARIABLE: &str = "QUIP_MCP_SCOPE";
+/// The only value Quip gives [`MCP_SCOPE_VARIABLE`].
+pub const MCP_CHAT_SCOPE: &str = "chat";
+
 impl ToolContext {
     /// Names the chat in the environment of every process this context
     /// starts, replacing any value captured from the client (a client run

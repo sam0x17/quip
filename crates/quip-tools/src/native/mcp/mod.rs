@@ -4,7 +4,8 @@ mod connection;
 mod output;
 
 use super::{
-    Cancellation, ToolContext,
+    CONFIG_DIR_VARIABLE, Cancellation, MCP_CHAT_SCOPE, MCP_SCOPE_VARIABLE, SESSION_ID_VARIABLE,
+    STATE_DIR_VARIABLE, ToolContext,
     launch_check::{LaunchCheckError, LaunchFile},
 };
 use crate::{ToolError, ToolResult};
@@ -51,6 +52,38 @@ pub enum McpEndpoint {
         url: String,
         bearer_token: Option<String>,
     },
+}
+
+/// The variables that name the chat and the daemon to a stdio MCP server,
+/// which Quip always sets from the chat's own snapshot.
+const IDENTITY_VARIABLES: [&str; 3] =
+    [SESSION_ID_VARIABLE, STATE_DIR_VARIABLE, CONFIG_DIR_VARIABLE];
+
+/// Sets the variables Quip owns in a stdio MCP server's `environment`, over
+/// whatever the server inherits or configures. `QUIP_SESSION_ID`,
+/// `QUIP_HOME` and `QUIP_CONFIG_HOME` take their values from `chat`, the
+/// chat's environment snapshot as its turns stamp it, and
+/// [`MCP_SCOPE_VARIABLE`] is set to [`MCP_CHAT_SCOPE`] only when the
+/// connection serves that one chat (`chat_scoped`). Any other value of the
+/// four is removed first, so neither a captured environment, an
+/// `inherit_environment` list that leaves them out, nor a configured `env`
+/// can drop or forge them. A variable `chat` lacks stays unset.
+pub fn set_identity_environment(
+    environment: &mut Vec<(OsString, OsString)>,
+    chat: &[(OsString, OsString)],
+    chat_scoped: bool,
+) {
+    environment.retain(|(key, _)| {
+        key != MCP_SCOPE_VARIABLE && !IDENTITY_VARIABLES.iter().any(|name| key == name)
+    });
+    for name in IDENTITY_VARIABLES {
+        if let Some((_, value)) = chat.iter().rev().find(|(key, _)| key == name) {
+            environment.push((name.into(), value.clone()));
+        }
+    }
+    if chat_scoped {
+        environment.push((MCP_SCOPE_VARIABLE.into(), MCP_CHAT_SCOPE.into()));
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -17,7 +17,7 @@ use quip_tools::{
     extension::validate_extension_name,
     native::{
         launch_check::LaunchFile,
-        mcp::{McpEndpoint, McpSession},
+        mcp::{McpEndpoint, McpSession, set_identity_environment},
     },
 };
 use quip_types::compat;
@@ -529,6 +529,9 @@ impl Scanner<'_> {
             .cloned()
             .collect();
         environment.extend(overrides);
+        // A project's `env` can neither forge nor drop the chat's identity,
+        // and a project server serves its root chat only.
+        set_identity_environment(&mut environment, self.environment, false);
         environment.push((OsString::from("PWD"), cwd.clone().into_os_string()));
         let endpoint = McpEndpoint::Stdio {
             executable: executable.path.clone(),

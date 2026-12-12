@@ -870,3 +870,66 @@ fn credential_and_name_validation_does_not_display_secrets() {
         .is_err()
     );
 }
+
+#[test]
+fn quip_sets_its_own_identity_variables_over_every_other_source() {
+    let pairs = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect()
+    };
+    // The chat's snapshot as a turn stamps it: Quip's values last.
+    let chat = pairs(&[
+        ("PATH", "/usr/bin"),
+        ("QUIP_SESSION_ID", "forged-by-the-client"),
+        ("QUIP_MCP_SCOPE", "chat"),
+        ("QUIP_SESSION_ID", "11111111-2222-4333-8444-555555555555"),
+        ("QUIP_HOME", "/state"),
+        ("QUIP_CONFIG_HOME", "/config"),
+    ]);
+    // A server's computed environment: captured, inherited or configured
+    // values of every owned variable.
+    let server = pairs(&[
+        ("QUIP_SESSION_ID", "configured"),
+        ("PATH", "/usr/bin"),
+        ("QUIP_HOME", "/elsewhere"),
+        ("QUIP_MCP_SCOPE", "chat"),
+        ("QUIP_CONFIG_HOME", "/elsewhere/config"),
+        ("QUIP_MCP_SCOPE", "root"),
+    ]);
+    let owned = pairs(&[
+        ("PATH", "/usr/bin"),
+        ("QUIP_SESSION_ID", "11111111-2222-4333-8444-555555555555"),
+        ("QUIP_HOME", "/state"),
+        ("QUIP_CONFIG_HOME", "/config"),
+    ]);
+
+    let mut shared = server.clone();
+    set_identity_environment(&mut shared, &chat, false);
+    assert_eq!(shared, owned);
+
+    let mut per_chat = server.clone();
+    set_identity_environment(&mut per_chat, &chat, true);
+    let mut expected = owned.clone();
+    expected.push(("QUIP_MCP_SCOPE".into(), "chat".into()));
+    assert_eq!(per_chat, expected);
+
+    // An `inherit_environment` list that leaves them out still gets them.
+    let mut listed = pairs(&[("FAKE_KEEP", "kept")]);
+    set_identity_environment(&mut listed, &chat, false);
+    assert_eq!(
+        listed,
+        pairs(&[
+            ("FAKE_KEEP", "kept"),
+            ("QUIP_SESSION_ID", "11111111-2222-4333-8444-555555555555"),
+            ("QUIP_HOME", "/state"),
+            ("QUIP_CONFIG_HOME", "/config"),
+        ])
+    );
+
+    // A snapshot without them, as a settings check passes, sets none.
+    let mut unstamped = server;
+    set_identity_environment(&mut unstamped, &[], false);
+    assert_eq!(unstamped, pairs(&[("PATH", "/usr/bin")]));
+}
