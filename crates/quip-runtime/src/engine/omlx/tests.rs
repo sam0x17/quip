@@ -280,14 +280,14 @@ fn mock_server() {
                 // `unload-mode` scripts the next unloads of a loaded model:
                 // `loading N` answers 409 and `aborting N` 202 N times, as
                 // oMLX does while it loads the model or ends its requests,
-                // and `refused` answers 403, as for a key its admin routes
-                // reject.
+                // and `refused CODE` answers CODE, such as 401 for a key its
+                // admin routes reject.
                 let script = fs::read_to_string("unload-mode").unwrap_or_default();
                 let mut words = script.split_whitespace();
                 let (answer, count) = (words.next(), words.next().and_then(|n| n.parse().ok()));
                 let held = loaded.iter().any(|served| served == directory);
-                if answer == Some("refused") {
-                    (403, r#"{"detail":"forbidden"}"#.into())
+                if let (Some("refused"), Some(code)) = (answer, count) {
+                    (code as u16, r#"{"detail":"not authorized"}"#.into())
                 } else if let (true, Some(code @ ("loading" | "aborting")), Some(count)) =
                     (held, answer, count.filter(|count: &u32| *count > 0))
                 {
@@ -448,13 +448,15 @@ async fn an_unload_is_pending_while_omlx_loads_or_aborts_and_fails_when_refused(
         ))
     );
     assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
-    fs::write(&mode, "refused").unwrap();
-    assert_eq!(
-        unloader.unload("qwen4-abliterated").await,
-        Err(UnloadError::Failed(
-            "oMLX refused to unload the model (HTTP 403)".into()
-        ))
-    );
+    for code in [401, 403, 500] {
+        fs::write(&mode, format!("refused {code}")).unwrap();
+        assert_eq!(
+            unloader.unload("qwen4-abliterated").await,
+            Err(UnloadError::Failed(format!(
+                "oMLX refused to unload the model (HTTP {code})"
+            )))
+        );
+    }
     assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
     fs::remove_file(&mode).unwrap();
     unloader.unload("qwen4-abliterated").await.unwrap();
