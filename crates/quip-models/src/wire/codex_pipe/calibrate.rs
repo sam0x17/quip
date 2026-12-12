@@ -489,9 +489,16 @@ async fn run(
     scratch: &Scratch,
 ) -> Check<bool> {
     let upstream = Loopback::start().await.map_err(|_| NO_LOOPBACK)?;
-    let unreachable = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|listener| listener.local_addr())
+    // A socket bound to the port that never listens holds it for the whole
+    // run: a connection to it is refused, and no other socket on the host
+    // can take the port before the unreachable scenario connects.
+    let held = tokio::net::TcpSocket::new_v4()
+        .and_then(|socket| {
+            socket.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())?;
+            Ok(socket)
+        })
         .map_err(|_| NO_UNREACHABLE)?;
+    let unreachable = held.local_addr().map_err(|_| NO_UNREACHABLE)?;
     let marker = scratch.0.join("tmp").join("notify-ran");
     let canary = format!(
         "quip-calibration-canary-{:016x}",
@@ -544,6 +551,7 @@ async fn run(
     let requests = run.upstream.requests();
     run.connection.close();
     drop(child);
+    drop(held);
     outcome?;
     if requests
         .iter()
