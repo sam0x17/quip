@@ -387,6 +387,26 @@ fn owed(c: &Connection, id: SessionId) -> Result<Vec<obligations::OpenQuestion>>
     obligations::owed_questions(c, id, MAX_QUERY_ITEMS)
 }
 
+/// Where mail `mail` to `id` stands now, as its inbox shows it; `None` for
+/// mail the journal does not hold.
+pub(in crate::agents) fn mail_state(
+    c: &Connection,
+    id: SessionId,
+    mail: MailId,
+    view: MailView,
+    limits: &MailLimits,
+    now: TimestampMs,
+) -> Result<Option<MailState>> {
+    let Some(saved) = mail::lookup(c, mail)? else {
+        return Ok(None);
+    };
+    let item = AgentInboxItem::new(saved.envelope.item, Some(saved.envelope.context));
+    let cursor = mailbox(c, id)?;
+    Unread::new(c, id, view, limits, now)?
+        .state(c, &cursor, &item)
+        .map(Some)
+}
+
 /// Why unread mail to one session waits, as of one read.
 struct Unread {
     /// The session was cancelled or deleted, so it reads nothing more.
@@ -394,6 +414,12 @@ struct Unread {
     /// A live turn reads it before its next model request.
     live: bool,
     hold: Option<HoldReason>,
+    /// Why mail from outside Quip waits where other mail would start a
+    /// one-turn answer run (see `answers::external_hold`).
+    external_hold: Option<HoldReason>,
+    /// Mail starts no turn in the session: it was imported, so only a turn
+    /// the user starts reads its mail.
+    imported: bool,
     /// When a rate limit lets mail that wakes the session start its turn.
     deferred: Option<TimestampMs>,
     /// Unconsumed mail that starts a turn by itself, with its sender and
@@ -415,11 +441,14 @@ impl Unread {
                 ended,
                 live: false,
                 hold: None,
+                external_hold: None,
+                imported: false,
                 deferred: None,
                 waking: Vec::new(),
             });
         }
-        let live = commands::live_run(c, id)?.is_some_and(|run| {
+        let run = commands::live_run(c, id)?;
+        let live = run.as_ref().is_some_and(|run| {
             matches!(run.state, RunState::Running | RunState::Waiting) && !run.pause_requested
         });
         let hold = if live {
@@ -427,6 +456,13 @@ impl Unread {
         } else {
             answers::hold_reason(c, id, view.engine_available, view.paused_root)?
         };
+        let external_hold = if live || hold.is_some() {
+            None
+        } else {
+            let agent = find_agent(c, id)?;
+            answers::external_hold(c, id, agent.as_ref(), run.as_ref(), view.paused_root)?
+        };
+        let imported = crate::legacy_import::is_imported_session(c, id)?;
         let waking = {
             let mut statement = c.prepare(WAKING_MAIL)?;
             let rows = statement.query_map(
@@ -462,6 +498,8 @@ impl Unread {
             ended,
             live,
             hold,
+            external_hold,
+            imported,
             deferred,
             waking,
         })
@@ -514,6 +552,20 @@ impl Unread {
             return Ok(MailState::Held {
                 reason: HoldReason::ChainLimit,
             });
+        }
+        if item
+            .context
+            .as_ref()
+            .is_some_and(|context| context.origin == AgentMailOrigin::External)
+        {
+            if let Some(reason) = &self.external_hold {
+                return Ok(MailState::Held {
+                    reason: reason.clone(),
+                });
+            }
+            if self.imported {
+                return Ok(MailState::Queued);
+            }
         }
         let Some((_, _, user)) = self.waking.iter().find(|(id, _, _)| *id == mail.id) else {
             return Ok(MailState::Queued);

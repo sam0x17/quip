@@ -292,6 +292,41 @@ pub(in crate::agents) fn answers_mail(
     })
 }
 
+/// Why mail from outside Quip to `id` waits where other waking mail would
+/// start a one-turn answer run (see [`answers_mail`]): such a run cannot
+/// use the delivering service's tools, so it could not reply. The mail
+/// waits for the chat's next full turn instead.
+pub(in crate::agents) fn external_hold(
+    c: &Connection,
+    id: SessionId,
+    agent: Option<&AgentRecord>,
+    live: Option<&Run>,
+    paused_root: PausedRootMail,
+) -> Result<Option<HoldReason>> {
+    if !answers_mail(c, id, agent, live, paused_root)? {
+        return Ok(None);
+    }
+    let blocked = |reason: &str| HoldReason::Blocked {
+        reason: reason.into(),
+    };
+    Ok(Some(match agent {
+        None => match goals::active(c, id)? {
+            Some(goal) if goal.checkpoint.status == GoalStatusKind::Blocked => {
+                blocked("its goal is blocked")
+            }
+            _ => HoldReason::UserPaused,
+        },
+        Some(child) => match child.state {
+            AgentState::Complete | AgentState::Failed => blocked("the agent finished its work"),
+            AgentState::Paused if child.paused_by() == Some(PauseCause::User) => {
+                HoldReason::UserPaused
+            }
+            AgentState::Paused => blocked("the agent is paused"),
+            _ => blocked("a chat above it is paused"),
+        },
+    }))
+}
+
 /// Count a model request of the answer run in `run`, if it is one, so that
 /// its bound holds across restarts.
 pub(crate) fn count_answer_request(c: &Connection, run: RunId) -> Result<()> {

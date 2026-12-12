@@ -139,9 +139,11 @@ impl Store {
     }
 
     /// Whether mail that needs a reply waits unread for the session: a
-    /// question, a redirect, anything the user sent, or external mail that
-    /// expects a reply, other than a quiet note. It makes a long `bash` call
-    /// of the session detach.
+    /// question, a redirect, or anything the user sent, other than a quiet
+    /// note. It makes a long `bash` call of the session detach. Mail from
+    /// outside Quip never does, even when it expects a reply: a remote
+    /// sender must not be able to push a chat's commands into the
+    /// background by sending messages.
     pub fn reply_needed_mail(&self, session_id: SessionId) -> Result<bool> {
         if !schema_available(&self.connection)? {
             return Ok(false);
@@ -149,13 +151,10 @@ impl Store {
         Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM mail m JOIN agent_mail a ON a.id = m.id
                  JOIN mailbox_cursors b ON b.session_id = m.recipient
-             WHERE m.recipient = ?1 AND m.sequence > b.consumed
+             WHERE m.recipient = ?1 AND m.sequence > b.consumed AND m.sender != m.recipient
                AND coalesce(json_extract(a.record, '$.quiet'), 0) = 0
-               AND ((m.sender != m.recipient
-                     AND (json_extract(m.record, '$.mail.kind') IN ('question','redirect')
-                          OR json_extract(a.record, '$.origin') = 'user'))
-                    OR (json_extract(a.record, '$.origin') = 'external'
-                        AND json_extract(a.record, '$.external.expects_reply') = 1)))",
+               AND (json_extract(m.record, '$.mail.kind') IN ('question','redirect')
+                    OR json_extract(a.record, '$.origin') = 'user'))",
             [session_id.to_string()],
             |row| row.get(0),
         )?)

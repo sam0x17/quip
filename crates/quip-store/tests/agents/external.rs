@@ -8,6 +8,10 @@ const ENGINE: MailView = MailView {
     engine_available: true,
     paused_root: PausedRootMail::Hold,
 };
+const ENGINE_ONE_TURN: MailView = MailView {
+    engine_available: true,
+    paused_root: PausedRootMail::OneTurn,
+};
 const LABEL: &str = "gent:alice@anza";
 
 fn request(session_id: SessionId, message_id: uuid::Uuid, body: &str) -> ExternalMailRequest {
@@ -61,11 +65,12 @@ fn external_mail_wakes_an_idle_chat_as_mail_from_its_sender() {
     assert!(!accepted.duplicate);
     assert_eq!(accepted.reason, None);
     assert_eq!(accepted.run_id, None);
-    assert!(
-        accepted.text.starts_with("Delivered to Parent chat"),
-        "{}",
-        accepted.text
+    // The text is for the local host; it never names the chat.
+    assert_eq!(
+        accepted.text,
+        "Delivered; the chat starts a turn to read it."
     );
+    assert_eq!(accepted.state, Some(MailState::Pending));
 
     let inbox = fixture.store.read_agent_inbox(root, 0, 10).unwrap();
     assert_eq!(inbox.len(), 1);
@@ -87,7 +92,9 @@ fn external_mail_wakes_an_idle_chat_as_mail_from_its_sender() {
             expects_reply: true,
         })
     );
-    assert!(fixture.store.reply_needed_mail(root).unwrap());
+    // A long bash call does not detach for it: the reply goes out through
+    // the delivering service, not through agent mail the call would block.
+    assert!(!fixture.store.reply_needed_mail(root).unwrap());
 
     // The scheduler's claim starts a turn with no user message for it.
     let claim = fixture
@@ -120,6 +127,56 @@ fn external_mail_wakes_an_idle_chat_as_mail_from_its_sender() {
     assert!(again.duplicate);
     assert_eq!(again.disposition, ExternalDisposition::StartedTurn);
     assert_eq!(again.run_id, Some(claim.run.id));
+    // Its state is where the mail stands now: the started turn has it.
+    assert_eq!(again.state, Some(MailState::Pending));
+    let (cursor, items) = fixture.store.pending_agent_context(root, 8).unwrap();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::MarkMailDelivered {
+                session_id: root,
+                through: cursor.accepted,
+            }),
+            13,
+        )
+        .unwrap();
+    let branch = fixture.branch;
+    let revision = fixture.store.get_branch(branch).unwrap().context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: root,
+                branch_id: branch,
+                expected_revision: revision,
+                id: NodeId::new(),
+                payload: NodePayload::AgentMail {
+                    items,
+                    framing: None,
+                    envelope: None,
+                },
+                lease: Some(claim.run.lease()),
+                consume_mail: Some(MailConsumption {
+                    expected_consumed: cursor.consumed,
+                    through: cursor.accepted,
+                }),
+            }),
+            13,
+        )
+        .unwrap();
+    let staged = receipt(deliver(
+        &mut fixture,
+        &request(root, message, "Hello from Gent."),
+        14,
+    ));
+    assert_eq!(staged.state, Some(MailState::Staged));
+    assert_eq!(
+        fixture
+            .store
+            .external_mail_state(root, accepted.mail_id, ENGINE, 14)
+            .unwrap(),
+        Some(MailState::Staged)
+    );
 }
 
 #[test]
@@ -368,17 +425,242 @@ fn checkpoint_notes_restate_read_external_mail_that_expected_a_reply() {
     let lease = fixture.run(root, branch);
     consume(&mut fixture, root, branch, lease, 2);
     let notes = fixture.store.checkpoint_notes(root).unwrap().unwrap();
+    // The notes name the message, never its body: they go into a
+    // checkpoint, which is not wrapped as data.
     assert!(
-        notes.contains(&format!(
-            "- message_id {message} from external sender \"{LABEL}\": \"Can you review PR 12?\""
-        )),
+        notes
+            .lines()
+            .any(|line| line == format!("- message_id {message} from external sender \"{LABEL}\"")),
         "{notes}"
     );
+    assert!(!notes.contains("Can you review PR 12?"), "{notes}");
     assert!(
         notes.contains("Quip cannot see whether you replied"),
         "{notes}"
     );
+    assert!(notes.contains("agent_mail_read"), "{notes}");
     assert!(!notes.contains("FYI only."), "{notes}");
+
+    // A checkpoint restates it once: the next one does not.
+    let revision = fixture.store.get_branch(branch).unwrap().context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: root,
+                branch_id: branch,
+                expected_revision: revision,
+                id: NodeId::new(),
+                payload: NodePayload::Compaction {
+                    summary: "The user waits for a review.".into(),
+                    first_kept: None,
+                    source_revision: revision,
+                    system_checkpoint: SystemPatch::default(),
+                    controller_notes: None,
+                },
+                lease: Some(lease),
+                consume_mail: None,
+            }),
+            12,
+        )
+        .unwrap();
+    assert_eq!(fixture.store.checkpoint_notes(root).unwrap(), None);
+    // Mail read after that checkpoint is restated at the next.
+    let later = uuid::Uuid::now_v7();
+    receipt(deliver(
+        &mut fixture,
+        &request(root, later, "And PR 14?"),
+        13,
+    ));
+    consume(&mut fixture, root, branch, lease, 3);
+    let notes = fixture.store.checkpoint_notes(root).unwrap().unwrap();
+    assert!(notes.contains(&later.to_string()), "{notes}");
+    assert!(!notes.contains(&message.to_string()), "{notes}");
+}
+
+/// Mail from outside Quip never starts a one-turn answer run, which could
+/// not reply through the service that delivered it: where other waking mail
+/// would start one, it is held until the chat's next full turn, and the
+/// receipt says why.
+#[test]
+fn external_mail_waits_for_a_full_turn_where_an_answer_run_would_read_it() {
+    // A root the user paused, with one-turn answers on.
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    fixture.policy.paused_root = PausedRootMail::OneTurn;
+    let lease = fixture.run(root, fixture.branch);
+    fixture
+        .store
+        .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 7)
+        .unwrap();
+    run_state(&mut fixture, lease, RunState::Paused);
+    let paused = receipt(deliver(
+        &mut fixture,
+        &request(root, uuid::Uuid::now_v7(), "Paused?"),
+        8,
+    ));
+    assert_eq!(paused.disposition, ExternalDisposition::Held);
+    assert_eq!(paused.reason, Some(HoldReason::UserPaused));
+    assert_eq!(
+        paused.state,
+        Some(MailState::Held {
+            reason: HoldReason::UserPaused
+        })
+    );
+    let claim = fixture
+        .store
+        .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, 9)
+        .unwrap();
+    assert!(matches!(claim, AgentClaim::Idle), "{claim:?}");
+    // The inbox shows it held, as one-turn answers would otherwise read it.
+    assert_eq!(
+        fixture
+            .store
+            .external_mail_state(root, paused.mail_id, ENGINE_ONE_TURN, 9)
+            .unwrap(),
+        Some(MailState::Held {
+            reason: HoldReason::UserPaused
+        })
+    );
+
+    // A child that finished its work.
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let lease = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 3)
+        .unwrap()
+        .expect("the child's first turn")
+        .run
+        .lease();
+    let child = fixture.store.get_agent(child.id).unwrap();
+    run_state(&mut fixture, lease, RunState::Completed);
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&child, AgentState::Complete),
+        )
+        .unwrap();
+    fixture.store.settle_agent_turn(lease.run_id, 4).unwrap();
+    let finished = receipt(deliver(
+        &mut fixture,
+        &request(child.id, uuid::Uuid::now_v7(), "Still there?"),
+        5,
+    ));
+    assert_eq!(finished.disposition, ExternalDisposition::Held);
+    assert_eq!(
+        finished.reason,
+        Some(HoldReason::Blocked {
+            reason: "the agent finished its work".into()
+        })
+    );
+    assert!(
+        finished.text.contains("the agent finished its work"),
+        "{}",
+        finished.text
+    );
+    let claim = fixture
+        .store
+        .try_claim_agent_turn(child.id, "fixture-qwen", 6)
+        .unwrap();
+    assert!(matches!(claim, AgentClaim::Idle), "{claim:?}");
+
+    // A root whose goal is blocked.
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let state = fixture
+        .blobs
+        .put(b"{}".as_slice(), GOAL_STATE_MEDIA_TYPE, 2)
+        .unwrap();
+    fixture
+        .store
+        .execute_goal_operation(&fixture.blobs, CommandId::new(), &"create", 2, |tx| {
+            tx.create_goal(
+                GoalId::new(),
+                root,
+                GoalSlot::Active,
+                GoalCheckpoint {
+                    controller_revision: 1,
+                    status: GoalStatusKind::Blocked,
+                    wake_at: None,
+                    attempt: None,
+                    state,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let blocked = receipt(deliver(
+        &mut fixture,
+        &request(root, uuid::Uuid::now_v7(), "Unblocked yet?"),
+        5,
+    ));
+    assert_eq!(blocked.disposition, ExternalDisposition::Held);
+    assert_eq!(
+        blocked.reason,
+        Some(HoldReason::Blocked {
+            reason: "its goal is blocked".into()
+        })
+    );
+    let claim = fixture
+        .store
+        .try_claim_answer_run(root, "fixture-qwen", PausedRootMail::Hold, 6)
+        .unwrap();
+    assert!(matches!(claim, AgentClaim::Idle), "{claim:?}");
+}
+
+/// An imported chat never starts a turn for mail, so the receipt says the
+/// mail is queued for the next turn the user starts, not that it started one.
+#[test]
+fn an_imported_chat_queues_the_mail_for_the_users_next_turn() {
+    let source = Fixture::new();
+    let mut bytes = Vec::new();
+    source
+        .store
+        .export_session_jsonl(source.root, &source.blobs, &mut bytes, 3)
+        .unwrap();
+    let inspected = quip_store::inspect_session_export(&bytes[..]).unwrap();
+    let mut fixture = Fixture::new();
+    let (imported, applied) = fixture
+        .store
+        .import_session_export(
+            &bytes[..],
+            &fixture.blobs,
+            quip_store::SessionImportRequest {
+                export: &inspected,
+                cwd: "/tmp",
+                environment: EnvironmentId::new(),
+            },
+            4,
+        )
+        .unwrap();
+    assert!(applied);
+    let message = uuid::Uuid::now_v7();
+    let queued = receipt(deliver(
+        &mut fixture,
+        &request(imported.id, message, "Hello."),
+        5,
+    ));
+    assert_eq!(queued.disposition, ExternalDisposition::Queued);
+    assert_eq!(queued.run_id, None);
+    assert_eq!(queued.state, Some(MailState::Queued));
+    assert!(queued.text.contains("imported"), "{}", queued.text);
+    // A claim cannot start a run on imported history without a user turn;
+    // the scheduler takes the conflict as nothing to start.
+    let claim = fixture
+        .store
+        .try_claim_agent_turn(imported.id, "fixture-qwen", 6);
+    assert!(
+        matches!(claim, Err(quip_store::StoreError::Conflict(_))),
+        "{claim:?}"
+    );
+    let again = receipt(deliver(
+        &mut fixture,
+        &request(imported.id, message, "Hello."),
+        7,
+    ));
+    assert_eq!(again.state, Some(MailState::Queued));
 }
 
 /// The mail node a turn appends keeps the sender wherever the history

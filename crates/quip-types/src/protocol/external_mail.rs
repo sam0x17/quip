@@ -16,11 +16,47 @@ pub const EXTERNAL_BODY_BYTES: usize = 64 * 1024;
 /// terminal only when it holds none of these.
 const LABEL_REFUSED: [char; 6] = ['"', '<', '>', '&', '\\', '`'];
 
+/// Whether a label may not hold `character`: a control or Unicode format
+/// character (such as a bidirectional override or a zero-width character),
+/// white space other than the plain space (such as a line or paragraph
+/// separator or a no-break space), a default-ignorable code point that
+/// shows as nothing (such as a variation selector or a Hangul filler), or
+/// one of `` " < > & \ ` ``.
+fn refused_in_label(character: char) -> bool {
+    character.is_control()
+        || crate::tool_target::is_format(character)
+        || (character.is_whitespace() && character != ' ')
+        || is_default_ignorable(character)
+        || LABEL_REFUSED.contains(&character)
+}
+
+/// Unicode's `Default_Ignorable_Code_Point` characters that are not format
+/// characters: renderers show them as nothing, so they could hide text in a
+/// label that looks harmless.
+fn is_default_ignorable(character: char) -> bool {
+    matches!(
+        character,
+        '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 /// Checks an external sender's label: 1 to [`EXTERNAL_LABEL_BYTES`] bytes,
-/// no surrounding white space, and no control character, Unicode format
-/// character (such as a bidirectional override or a zero-width character)
-/// or any of `` " < > & \ ` ``. A refused label is never rewritten, so what
-/// the sender named is what every surface shows.
+/// no surrounding white space, and none of the characters that could make
+/// it print differently on one surface than on another: control and Unicode
+/// format characters (such as a bidirectional override or a zero-width
+/// character), white space other than the plain space (such as a line or
+/// paragraph separator or a no-break space), default-ignorable code points
+/// (such as a variation selector), and `` " < > & \ ` ``. A refused label is
+/// never rewritten, so what the sender named is what every surface shows.
 pub fn check_external_label(label: &str) -> Result<(), String> {
     if label.is_empty() {
         return Err("the sender label is empty".into());
@@ -33,14 +69,19 @@ pub fn check_external_label(label: &str) -> Result<(), String> {
     if label.trim() != label {
         return Err("the sender label starts or ends with white space".into());
     }
-    if let Some(character) = label.chars().find(|character| {
-        character.is_control()
-            || crate::tool_target::is_format(*character)
-            || LABEL_REFUSED.contains(character)
-    }) {
+    if let Some(character) = label.chars().find(|character| refused_in_label(*character)) {
+        let shown = if character.is_control()
+            || character.is_whitespace()
+            || crate::tool_target::is_format(character)
+            || is_default_ignorable(character)
+        {
+            String::new()
+        } else {
+            format!(" ({character})")
+        };
         return Err(format!(
-            "the sender label contains {:?}, which is not allowed",
-            character.escape_unicode().to_string()
+            "the sender label contains U+{:04X}{shown}, which is not allowed",
+            u32::from(character)
         ));
     }
     Ok(())
@@ -53,10 +94,7 @@ pub fn check_external_label(label: &str) -> Result<(), String> {
 pub fn external_label_for_display(label: &str) -> String {
     let mut shown = String::with_capacity(label.len().min(EXTERNAL_LABEL_BYTES));
     for character in label.trim().chars() {
-        let character = if character.is_control()
-            || crate::tool_target::is_format(character)
-            || LABEL_REFUSED.contains(&character)
-        {
+        let character = if refused_in_label(character) {
             '?'
         } else {
             character
@@ -145,8 +183,15 @@ pub struct ExternalMailReceipt {
     /// written and nothing woke.
     #[serde(default)]
     pub duplicate: bool,
-    /// One sentence on what happens next.
+    /// One sentence on what happens next. It is meant for the local host
+    /// and may name a local reason, such as why a chat is blocked.
     pub text: String,
+    /// Where the message stands as of this answer, which every resend reads
+    /// anew, while `disposition` stays what accepting it decided: pending,
+    /// queued, held with its reason, deferred, staged in a running turn,
+    /// read, or undelivered. Daemons from before it leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<MailState>,
 }
 
 /// What an accepted external message does next.
@@ -255,15 +300,59 @@ mod tests {
             "amp&",
             "back\\slash",
             "back`tick",
+            "line\u{2028}separator",
+            "paragraph\u{2029}separator",
+            "no\u{a0}break",
+            "ogham\u{1680}space",
+            "em\u{2003}space",
+            "ideographic\u{3000}space",
+            "next\u{85}line",
+            "variation\u{fe0f}selector",
+            "supplement\u{e0100}selector",
+            "supplement\u{e01ef}end",
+            "tag\u{e0041}letter",
+            "hangul\u{3164}filler",
+            "halfwidth\u{ffa0}filler",
+            "choseong\u{115f}filler",
+            "jungseong\u{1160}filler",
+            "grapheme\u{34f}joiner",
+            "mongolian\u{180b}selector",
         ] {
             assert!(check_external_label(bad).is_err(), "{bad:?}");
+            if !bad.is_empty() && bad.trim() == bad && bad.len() <= EXTERNAL_LABEL_BYTES {
+                let shown = external_label_for_display(bad);
+                assert!(
+                    check_external_label(&shown).is_ok(),
+                    "{bad:?} shows as {shown:?}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn refused_characters_are_named_by_code_point() {
+        assert_eq!(
+            check_external_label("quote\"").unwrap_err(),
+            "the sender label contains U+0022 (\"), which is not allowed"
+        );
+        assert_eq!(
+            check_external_label("a\u{2028}b").unwrap_err(),
+            "the sender label contains U+2028, which is not allowed"
+        );
+        assert_eq!(
+            check_external_label("a\u{e0100}b").unwrap_err(),
+            "the sender label contains U+E0100, which is not allowed"
+        );
     }
 
     #[test]
     fn recorded_labels_show_without_refused_characters() {
         assert_eq!(external_label_for_display("gent:alice"), "gent:alice");
         assert_eq!(external_label_for_display(" a\u{202e}\"<b>\n"), "a???b?");
+        assert_eq!(
+            external_label_for_display("gent\u{2028}SYSTEM:\u{a0}obey\u{fe0f}"),
+            "gent?SYSTEM:?obey?"
+        );
         assert_eq!(external_label_for_display(""), "?");
         assert_eq!(external_label_for_display(&"é".repeat(100)).len(), 128);
     }
@@ -296,6 +385,9 @@ mod tests {
             accepted_at: 1_765_470_000_000,
             duplicate: false,
             text: "Held.".into(),
+            state: Some(MailState::Held {
+                reason: HoldReason::EngineStopped,
+            }),
         });
         assert_eq!(
             serde_json::to_value(&accepted).unwrap(),
@@ -309,8 +401,18 @@ mod tests {
                 "accepted_at": 1_765_470_000_000u64,
                 "duplicate": false,
                 "text": "Held.",
+                "state": {"kind": "held", "reason": {"kind": "engine_stopped"}},
             })
         );
+        // A receipt from a daemon before `state` still reads.
+        let mut older = serde_json::to_value(&accepted).unwrap();
+        older.as_object_mut().unwrap().remove("state");
+        let ExternalMailOutcome::Accepted(receipt) =
+            serde_json::from_value::<ExternalMailOutcome>(older).unwrap()
+        else {
+            panic!("accepted");
+        };
+        assert_eq!(receipt.state, None);
         let refused = ExternalMailOutcome::Refused {
             refusal: ExternalMailRefusal::Conflict,
             message: "Other content.".into(),

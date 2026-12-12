@@ -27,6 +27,52 @@ impl Store {
         Ok(outcome)
     }
 
+    /// Where external mail `mail` to `session` stands now, as its inbox
+    /// shows it under `view`.
+    pub fn external_mail_state(
+        &self,
+        session: SessionId,
+        mail: MailId,
+        view: MailView,
+        now: TimestampMs,
+    ) -> Result<Option<MailState>> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        if !schema_available(&snapshot)? {
+            return Ok(None);
+        }
+        surfaces::mail_state(&snapshot, session, mail, view, &self.limits, now)
+    }
+
+    /// Whether `session`'s newest one-turn answer run read mail from outside
+    /// Quip, and if so whether any of it expects a reply: `None` when it
+    /// read none. The turn a busy answer run owes words its instruction
+    /// from this, since that mail grants no authority and its reply could
+    /// not be sent from the answer run. The bound is generous: mail read
+    /// in the same millisecond the run began counts as read by it.
+    pub fn answer_run_external_mail(&self, session: SessionId) -> Result<Option<bool>> {
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
+        let read: Option<bool> = self.connection.query_row(
+            "SELECT max(coalesce(json_extract(a.record, '$.external.expects_reply'), 0))
+             FROM mail m JOIN agent_mail a ON a.id = m.id
+                 JOIN mailbox_cursors b ON b.session_id = m.recipient
+             WHERE m.recipient = ?1 AND json_extract(a.record, '$.origin') = 'external'
+               AND m.sequence <= b.consumed
+               AND m.sequence > coalesce((
+                   SELECT json_extract(e.event, '$.data.through') FROM events e
+                   WHERE e.session_id = ?1
+                     AND json_extract(e.event, '$.type') = 'mail_consumed'
+                     AND e.recorded_at < (SELECT t.started_at FROM agent_turns t
+                                          WHERE t.session_id = ?1 AND t.kind = 'answer'
+                                          ORDER BY t.started_at DESC LIMIT 1)
+                   ORDER BY e.sequence DESC LIMIT 1), 0)",
+            [session.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(read)
+    }
+
     /// The run that external mail `mail` started, or the live mail-started
     /// run of `session` that reads it, when there is one.
     pub fn external_mail_run(&self, session: SessionId, mail: MailId) -> Result<Option<RunId>> {
@@ -130,14 +176,9 @@ fn deliver(
             text: String::new(),
         });
         let run_id = started_run(c, id, mail_id)?;
-        return Ok(ExternalMailOutcome::Accepted(receipt(
-            request,
-            mail_id,
-            &delivery,
-            run_id,
-            accepted_at,
-            true,
-        )));
+        let mut receipt = receipt(request, mail_id, &delivery, run_id, accepted_at, true);
+        receipt.state = surfaces::mail_state(c, id, mail_id, view(policy), limits, now)?;
+        return Ok(ExternalMailOutcome::Accepted(receipt));
     }
     if c.query_row(
         "SELECT EXISTS(SELECT 1 FROM mail WHERE id = ?1)",
@@ -213,9 +254,18 @@ fn deliver(
     context.external = Some(sender);
     let decided = delivery::decide(c, limits, policy, &mail, &context, now)?;
     let live = commands::live_run(c, id)?;
-    let decision = decided.decision;
+    // An imported chat starts a run only for a turn the user starts, which
+    // appends the user's own message to the imported history, so mail that
+    // would wake it waits for that turn instead.
+    let imported = crate::legacy_import::is_imported_session(c, id)?;
+    let decision = match decided.decision {
+        DeliveryDecision::Wake | DeliveryDecision::Deferred { .. } if imported => {
+            DeliveryDecision::Queued
+        }
+        decision => decision,
+    };
     let delivery = MailDelivery {
-        text: text(&session_label(c, id)?, &decision),
+        text: text(&decision, imported),
         decision,
     };
     let first_event = increment(last_sequence(c)?)?;
@@ -226,9 +276,17 @@ fn deliver(
         DeliveryDecision::Boundary | DeliveryDecision::Held { .. } => live.map(|run| run.id),
         _ => None,
     };
-    Ok(ExternalMailOutcome::Accepted(receipt(
-        request, mail_id, &delivery, run_id, now, false,
-    )))
+    let mut receipt = receipt(request, mail_id, &delivery, run_id, now, false);
+    receipt.state = surfaces::mail_state(c, id, mail_id, view(policy), limits, now)?;
+    Ok(ExternalMailOutcome::Accepted(receipt))
+}
+
+/// How the inbox reads mail under `policy`.
+fn view(policy: &AgentPolicy) -> MailView {
+    MailView {
+        engine_available: policy.engine_available,
+        paused_root: policy.paused_root,
+    }
 }
 
 fn receipt(
@@ -255,22 +313,25 @@ fn receipt(
         accepted_at,
         duplicate,
         text: delivery.text.clone(),
+        state: None,
     }
 }
 
-/// What the sender reads about its message: where the chat stands.
-fn text(name: &str, decision: &DeliveryDecision) -> String {
+/// What the sender reads about its message: where the chat stands. It
+/// never names the chat, so a host that relays it shares no chat title.
+fn text(decision: &DeliveryDecision, imported: bool) -> String {
     match decision {
-        DeliveryDecision::Wake => format!("Delivered to {name}; it starts a turn to read it."),
+        DeliveryDecision::Wake => "Delivered; the chat starts a turn to read it.".to_owned(),
         DeliveryDecision::Boundary => {
-            format!("Delivered to {name}; its running turn reads it before its next model request.")
+            "Delivered; the chat's running turn reads it before its next model request.".to_owned()
         }
         DeliveryDecision::Deferred { until } => format!(
-            "Delivered to {name}; a rate limit holds the turn it starts until {}.",
+            "Delivered; a rate limit holds the turn it starts until {}.",
             crate::transfer::utc(*until)
         ),
+        DeliveryDecision::Queued if imported => "Delivered; the chat was imported, so mail starts no turn in it: it reads it at the next turn the user starts.".to_owned(),
         DeliveryDecision::Queued | DeliveryDecision::Unknown => {
-            format!("Delivered to {name}; it reads it at its next turn.")
+            "Delivered; the chat reads it at its next turn.".to_owned()
         }
         DeliveryDecision::Held { reason } => {
             let why = match reason {
@@ -289,7 +350,7 @@ fn text(name: &str, decision: &DeliveryDecision) -> String {
                 HoldReason::ChainLimit => "its exchange reached its answer limit".to_owned(),
                 HoldReason::Unknown => "of a reason this build does not know".to_owned(),
             };
-            format!("Delivered to {name} and held because {why}; it reads it when that ends.")
+            format!("Delivered and held because {why}; the chat reads it when that ends.")
         }
     }
 }

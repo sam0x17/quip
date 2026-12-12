@@ -182,7 +182,10 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                 | MailEvent::JobLost { .. }
         )
     );
+    // Mail from outside Quip is from no agent on an edge: reading it is not
+    // an update-only exchange between parent and child.
     match mail.kind {
+        _ if origin == AgentMailOrigin::External => false,
         MailKind::Update => origin != AgentMailOrigin::User,
         MailKind::Status => origin != AgentMailOrigin::User && !attention,
         _ => false,
@@ -430,6 +433,23 @@ pub(in crate::agents) fn decide(
         return Ok(delivery(
             DeliveryDecision::Queued,
             format!("Sent. It starts no turn by itself; {name} reads it at its next turn."),
+        ));
+    }
+    // gent-host: mail from outside Quip waits for a turn that can reply
+    // through the service that delivered it, which a one-turn answer run
+    // cannot do.
+    if context.origin == AgentMailOrigin::External
+        && let Some(reason) = answers::external_hold(
+            c,
+            mail.to,
+            agent.as_ref(),
+            live.as_ref(),
+            policy.paused_root,
+        )?
+    {
+        return Ok(held(
+            reason,
+            format!("{subject} reads it at its next full turn."),
         ));
     }
     // Whether a one-turn answer run reads it: the recipient is paused,
@@ -704,6 +724,7 @@ mod tests {
                     AgentMailOrigin::User,
                     AgentMailOrigin::Agent,
                     AgentMailOrigin::System,
+                    AgentMailOrigin::External,
                 ] {
                     let mail = AgentMail {
                         id,
@@ -739,6 +760,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 16 * 6 * 3);
+        assert_eq!(checked, 16 * 6 * 4);
     }
 }

@@ -574,10 +574,14 @@ pub(super) fn answer_mail(
     .transpose()
 }
 
+/// The first mail that starts a one-turn answer run. Mail from outside Quip
+/// never does: such a run could not reply to it through the service that
+/// delivered it, so it waits for a full turn (see `answers::external_hold`).
 pub(super) const ANSWER_MAIL: &str = concat!(
     "SELECT m.sequence, m.id FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
         JOIN agent_mail a ON a.id = m.id
-     WHERE m.recipient = ?1 AND ",
+     WHERE m.recipient = ?1
+       AND coalesce(json_extract(a.record, '$.origin'), '') != 'external' AND ",
     answer_wanted!(),
     " AND ",
     wakes!("?2"),
