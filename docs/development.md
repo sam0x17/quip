@@ -8301,7 +8301,10 @@ images the next model request, Editor padding and Autocomplete rows the editor
 and its menu, and Show thinking the transcript. The double-Escape action and
 the tree filter apply when they are next used, and Quiet startup when a
 terminal next starts. Default project trust is read by the daemon at its next
-trust check, in every chat. TUI mode switches the layout and says `TUI mode:
+trust check, in every chat; once it is saved, the terminal reads the chat's
+project trust, inventory and extension commands again without a status, so
+the startup listing and the slash menu follow resources the new fallback
+starts or stops. TUI mode switches the layout and says `TUI mode:
 regular` or `TUI mode: fullscreen`; while transcript search, the model panel,
 `/tree` or a dialog is open, the row keeps its value and the status says
 `Close active overlays before changing TUI mode`. Leaving fullscreen returns

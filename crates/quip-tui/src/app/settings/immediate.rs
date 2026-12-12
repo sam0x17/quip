@@ -897,6 +897,9 @@ impl App {
                 {
                     let _ = actions.try_send(Action::ReadChatModels(session.id));
                 }
+                if write.target == Target::Setting(Setting::DefaultProjectTrust) {
+                    self.trust_policy_saved(actions);
+                }
             }
             Err(_) if write.quiet => {
                 if !queue

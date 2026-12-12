@@ -631,6 +631,25 @@ impl App {
         self.trust.due = Some((session_id, Read::Reloaded));
     }
 
+    /// After the Default project trust row of `/settings` saved a new
+    /// fallback, which the daemon reads at its next trust check: the
+    /// attached chat's trust is read again, quietly, and with it the
+    /// listing and the slash menu, since the fallback can start or stop the
+    /// folder's MCP servers and extensions. A full queue keeps the read for
+    /// the next update, unless another read is owed already.
+    pub(super) fn trust_policy_saved(&mut self, actions: &mpsc::Sender<Action>) {
+        let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
+            return;
+        };
+        let read = Read::Saved;
+        if actions
+            .try_send(Action::ReadTrust { session_id, read })
+            .is_err()
+        {
+            self.trust.due.get_or_insert((session_id, read));
+        }
+    }
+
     /// Asks the worker for a read the attached chat is owed. A full queue
     /// keeps it for the next update.
     pub(super) fn send_trust_reads(&mut self, actions: &mpsc::Sender<Action>) {

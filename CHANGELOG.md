@@ -361,7 +361,8 @@ journal format or the library APIs.
   Quiet startup and Double Escape, which sets `default_project_trust` to
   Ask, Always trust or Never trust and saves at once, as the other rows on
   that page do. The daemon applies it at its next trust check, in every chat
-  and with no restart.
+  and with no restart, and the terminal's startup listing and slash menu
+  follow the resources it starts or stops.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - Claude and Codex models in chats, listed by default when configured

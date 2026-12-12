@@ -39,7 +39,8 @@ pub(crate) enum Read {
     RunEnded,
     /// `/reload` finished: a question when resources wait for review.
     Reloaded,
-    /// A choice was saved, or a question closed: the listing's lines only.
+    /// A choice was saved, a question closed, or `/settings` saved a new
+    /// `default_project_trust`: the listing's lines only.
     Saved,
 }
 
@@ -467,10 +468,11 @@ impl Worker {
         self.emit(update).await;
     }
 
-    /// Reads the attached chat's trust after a run ended or `/reload`.
-    /// After `/reload`, resources waiting for review raise the question in
-    /// the chat; after a run, they only add a warning line. A failed read
-    /// says nothing.
+    /// Reads the attached chat's trust after a run ended, `/reload`, or a
+    /// new `default_project_trust` saved from `/settings`. After `/reload`,
+    /// resources waiting for review raise the question in the chat; after a
+    /// run, they only add a warning line; after a save, the listing and the
+    /// slash menu follow, as after a decision. A failed read says nothing.
     pub(super) async fn reread_trust(&mut self, session_id: SessionId, read: Read) {
         if self.trust.question.is_some()
             || self
@@ -483,6 +485,10 @@ impl Worker {
         let Ok(view) = self.read_trust(session_id).await else {
             return;
         };
+        if read == Read::Saved {
+            self.trust_saved(view).await;
+            return;
+        }
         if read == Read::Reloaded && self.trust.asks(&view) {
             self.trust.question = Some(Question {
                 view: view.clone(),

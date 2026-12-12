@@ -1086,6 +1086,60 @@ async fn reload_asks_in_the_chat_and_a_run_only_reads() {
     .expect("the reads must answer within the timeout");
 }
 
+/// After `/settings` saved a new `default_project_trust`, the chat's trust
+/// is read again for the listing alone, with no question even while
+/// resources wait for review, and the chat's inventory and extension
+/// commands are read again, as after a decision.
+#[tokio::test]
+async fn a_saved_trust_fallback_reads_the_trust_the_inventory_and_the_commands() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let attached = session.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let read = expect_read(&mut stream, id).await;
+            reply(&mut stream, &read, trust(waiting(id, "sha256:one"))).await;
+            let mut actions = Vec::new();
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut BufReader::new(socket)).await;
+                actions.push(match request.action {
+                    ClientAction::GetSessionResources { session_id } if session_id == id => {
+                        "inventory"
+                    }
+                    ClientAction::ListExtensionCommands {
+                        session_id,
+                        reload: false,
+                    } if session_id == id => "commands",
+                    other => panic!("unexpected request {other:?}"),
+                });
+            }
+            actions.sort_unstable();
+            (stream, actions)
+        });
+        let (mut worker, mut rx) = trust_worker(paths);
+        worker.attached = Some(attached);
+        worker
+            .handle(Action::ReadTrust {
+                session_id: id,
+                read: Read::Saved,
+            })
+            .await
+            .unwrap();
+        let updates = drain(&mut rx);
+        assert!(questions(&updates).is_empty());
+        assert_eq!(reads(&updates), [(Read::Saved, false)]);
+        assert!(!worker.trust.holds_attach());
+        let (_stream, actions) = server.await.unwrap();
+        assert_eq!(actions, ["commands", "inventory"]);
+    })
+    .await
+    .expect("the reads must answer within the timeout");
+}
+
 #[tokio::test]
 async fn a_question_closes_when_another_client_deletes_its_chat() {
     tokio::time::timeout(Duration::from_secs(5), async {

@@ -900,6 +900,45 @@ fn a_reload_reads_trust_for_the_chat_still_shown() {
     assert!(rx.try_recv().is_err());
 }
 
+/// A new `default_project_trust` saved from `/settings` reads the chat's
+/// trust again, quietly. A full queue keeps the read for the next update,
+/// unless a read is owed already, which reads the same trust; without a chat
+/// nothing is read.
+#[test]
+fn a_saved_trust_fallback_reads_the_chats_trust_again() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(1);
+    app.trust_policy_saved(&tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: Read::Saved }) if session_id == id
+    ));
+    tx.try_send(Action::Picker).unwrap();
+    app.trust_policy_saved(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+    app.send_trust_reads(&tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: Read::Saved }) if session_id == id
+    ));
+    app.trust_reloaded(id);
+    tx.try_send(Action::Picker).unwrap();
+    app.trust_policy_saved(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+    app.send_trust_reads(&tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: Read::Reloaded }) if session_id == id
+    ));
+    app.send_trust_reads(&tx);
+    assert!(rx.try_recv().is_err());
+    app.session = None;
+    app.trust_policy_saved(&tx);
+    assert!(rx.try_recv().is_err());
+    assert!(app.trust.due.is_none());
+}
+
 #[test]
 fn the_listing_names_project_resources_that_do_not_start() {
     let mut app = attached();
