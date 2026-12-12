@@ -460,6 +460,7 @@ fn draft(settings: &Settings) -> Draft {
         context: settings.context,
         thinking_default: settings.thinking.default,
         goals: settings.goals,
+        auto_retry: settings.retry.enabled,
     }
 }
 
@@ -760,6 +761,7 @@ impl EditSession {
         };
         settings.thinking.default = draft.thinking_default;
         settings.goals = draft.goals;
+        settings.retry.enabled = draft.auto_retry;
         settings.validate().map_err(|error| error.to_string())?;
         Ok(settings)
     }
@@ -2141,6 +2143,78 @@ url = "https://example.invalid/mcp"
             }
         }
         assert!(SettingsSource.open(&paths).unwrap().draft.auto_update);
+    }
+
+    /// Automatic model retry edits `[retry] enabled` alone: turning it off
+    /// writes the table with that key, turning it back on removes the
+    /// emptied table, and the other retry keys and settings stay.
+    #[tokio::test]
+    async fn automatic_model_retry_saves_retry_enabled_and_removes_the_emptied_table() {
+        use quip_runtime::RetrySettings;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store
+            .initialize(Settings {
+                system_prompt: "Keep the prompt".into(),
+                execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new(
+                    root.path().join("python"),
+                )),
+                ..Settings::default()
+            })
+            .unwrap();
+        assert!(!initial.toml.contains("retry"));
+        let annotated = format!("# Keep this note\n{}", initial.toml);
+        store.update_document(&initial.stamp, &annotated).unwrap();
+
+        let toggle = |enabled: bool| {
+            let paths = paths.clone();
+            async move {
+                let mut panel = SettingsSource.open(&paths).unwrap();
+                assert_eq!(panel.draft.auto_retry, !enabled);
+                panel.draft.auto_retry = enabled;
+                panel.session.save(Some(panel.draft)).await.unwrap()
+            }
+        };
+        toggle(false).await;
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.settings.retry,
+            RetrySettings {
+                enabled: false,
+                ..RetrySettings::default()
+            }
+        );
+        assert!(
+            saved.toml.ends_with("\n[retry]\nenabled = false\n"),
+            "{}",
+            saved.toml
+        );
+        assert!(saved.toml.contains("# Keep this note"));
+        assert_eq!(saved.settings.system_prompt, initial.settings.system_prompt);
+        assert_eq!(saved.settings.execution, initial.settings.execution);
+
+        toggle(true).await;
+        let saved = store.load().unwrap();
+        assert!(saved.settings.retry.is_default());
+        assert!(!saved.toml.contains("retry"), "{}", saved.toml);
+        assert!(saved.toml.contains("# Keep this note"));
+
+        // The counts and delays are not on the panel, and a save keeps them.
+        let mut edited = saved.settings.clone();
+        edited.retry.max_retries = 5;
+        store.update(&saved.stamp, edited).unwrap();
+        toggle(false).await;
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.settings.retry,
+            RetrySettings {
+                enabled: false,
+                max_retries: 5,
+                ..RetrySettings::default()
+            }
+        );
     }
 
     #[tokio::test]

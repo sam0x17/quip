@@ -103,11 +103,13 @@ enum MainRow {
     McpServers,
     Extensions,
     AutoUpdate,
+    /// `[retry] enabled`, a checkbox.
+    AutoRetry,
     Save,
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 26] = [
+const MAIN_ROWS: [MainRow; 27] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::Memory,
@@ -132,6 +134,7 @@ const MAIN_ROWS: [MainRow; 26] = [
     MainRow::McpServers,
     MainRow::Extensions,
     MainRow::AutoUpdate,
+    MainRow::AutoRetry,
     MainRow::Save,
     MainRow::Close,
 ];
@@ -820,6 +823,7 @@ impl Modal {
                     MainRow::ProjectSkills => Some(&mut self.draft.project_skills),
                     MainRow::ResumeGoals => Some(&mut self.draft.goals.resume_after_restart),
                     MainRow::AutoUpdate => Some(&mut self.draft.auto_update),
+                    MainRow::AutoRetry => Some(&mut self.draft.auto_retry),
                     _ => None,
                 },
                 (Mode::Appearance, row) => {
@@ -899,7 +903,8 @@ impl Modal {
                 | MainRow::UserSkills
                 | MainRow::ProjectSkills
                 | MainRow::ResumeGoals
-                | MainRow::AutoUpdate => unreachable!(),
+                | MainRow::AutoUpdate
+                | MainRow::AutoRetry => unreachable!(),
             },
             Mode::Model if self.draft.managed_omlx.is_some() => {
                 let mut candidate = self.draft.clone();
@@ -1588,6 +1593,7 @@ impl Modal {
             MainRow::McpServers => info::Page::McpServers.row(&self.overview),
             MainRow::Extensions => info::Page::Extensions.row(&self.overview),
             MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
+            MainRow::AutoRetry => checkbox("Automatic model retry", self.draft.auto_retry),
             MainRow::Save if dirty => "Save and apply changes".into(),
             MainRow::Save => "Apply saved settings / reload resources".into(),
             MainRow::Close if dirty => "Discard changes and close".into(),
@@ -2857,6 +2863,64 @@ mod tests {
         assert!(modal.original.auto_update);
     }
 
+    /// "Automatic model retry" comes right after "Automatic Quip updates",
+    /// with the save and close rows after it. Space and a click change the
+    /// draft and keep focus on the row, and a save sends the draft with it.
+    #[tokio::test]
+    async fn automatic_model_retry_follows_automatic_updates_and_toggles_in_place() {
+        let (host, mut modal) = fixture(false);
+        modal.draft.auto_retry = true;
+        modal.original.auto_retry = true;
+        let rows = modal.main_rows();
+        let retry = modal.main_index(MainRow::AutoRetry);
+        assert_eq!(rows[retry - 1], MainRow::AutoUpdate);
+        assert_eq!(rows[retry + 1..], [MainRow::Save, MainRow::Close]);
+        assert_eq!(
+            option(&modal, MainRow::AutoRetry),
+            "[✔]  Automatic model retry"
+        );
+
+        for _ in 0..retry {
+            modal.key(key(KeyCode::Down));
+        }
+        assert_eq!(modal.selected, retry);
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.selected, retry);
+        assert!(!modal.draft.auto_retry && modal.original.auto_retry);
+        assert_eq!(
+            option(&modal, MainRow::AutoRetry),
+            "[ ]  Automatic model retry"
+        );
+        assert_eq!(option(&modal, MainRow::Save), "Save and apply changes");
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.selected, retry);
+        assert!(modal.draft.auto_retry);
+        assert_eq!(option(&modal, MainRow::Close), "Close");
+
+        modal.rows(40, 40, Style::default(), Style::default());
+        let &(row, _) = modal
+            .hit_rows
+            .iter()
+            .find(|(_, index)| *index == retry)
+            .unwrap();
+        assert_eq!(modal.click(row as u16), Effect::Stay);
+        assert_eq!(modal.selected, retry);
+        assert!(!modal.draft.auto_retry);
+        // The neighbouring checkbox is untouched.
+        assert_eq!(modal.draft.auto_update, modal.original.auto_update);
+
+        select_row(&mut modal, MainRow::Save);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while modal.take_outcome().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = host.session.saved.lock().unwrap();
+        assert!(matches!(saved.as_slice(), [Some(draft)] if !draft.auto_retry));
+    }
+
     #[test]
     fn appearance_lists_its_rows_with_the_theme_and_the_default_keybindings_by_name() {
         let (_, mut modal) = fixture(false);
@@ -3947,6 +4011,7 @@ mod tests {
                 "MCP servers: 1 of 2 enabled",
                 "Extensions: 0 of 0 enabled",
                 "[ ]  Automatic Quip updates",
+                "[ ]  Automatic model retry",
                 "Apply saved settings / reload resources",
                 "Close",
             ]

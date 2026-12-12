@@ -397,10 +397,10 @@ Skills. Use the arrow keys to move and Space or Enter to toggle a checkbox.
 Fullscreen mode also accepts clicks. Choose **Save and apply changes** to save
 the draft.
 A draft that changes only the prompt, skills, context policy, default thinking
-level, goal recovery, agents, Lightpanda, appearance or update checks is saved
-without restarting the daemon; new turns use a saved prompt, skills, context
-policy and default level. A daemon from before live settings still restarts to
-apply a prompt or skill change. When a daemon is listening but cannot be
+level, goal recovery, agents, Lightpanda, appearance, update checks or
+automatic model retry is saved without restarting the daemon; new turns use a
+saved prompt, skills, context policy and default level. A daemon from before
+live settings still restarts to apply a prompt or skill change. When a daemon is listening but cannot be
 inspected, for example because it does not answer within two seconds, a prompt
 or skill change is saved and the panel reports that its application is pending.
 A save of agent permissions says that they apply at the next tool call,
@@ -412,9 +412,9 @@ touch a setting the save changes; all of `[agents]` counts as one setting.
 A draft that also changes a `next_daemon_start` setting, such as the model,
 saves in two steps. Every `immediate`, `next_use` and `client` setting it
 changes comes first, in its own save: the agent permissions and the rest of
-`[agents]`, the Lightpanda switch, goal recovery, appearance and update checks,
-and the prompt, skills, context policy and default thinking level when the
-daemon reads them at each turn. They apply at once. The
+`[agents]`, the Lightpanda switch, goal recovery, appearance, update checks and
+automatic model retry, and the prompt, skills, context policy and default
+thinking level when the daemon reads them at each turn. They apply at once. The
 restart or service activation for the rest runs after them, so only what the
 daemon reads at startup waits for it. When a busy managed service, a running
 setup or a model download keeps the rest from applying, the panel stays open
@@ -1529,7 +1529,10 @@ a run between tool rounds does: with `max_active_runs` runs active, a turn in
 another chat is refused with `active-run limit reached; retry the same command
 ID` until one of them ends. A run reads `[retry]` again at each failed request,
 so `quip settings set retry.enabled false` applies at the next failure, also
-in a running chat, with no restart. A daemon started from saved settings, or
+in a running chat, with no restart. In `/settings`, the **Automatic model
+retry** checkbox after **Automatic Quip updates** is `retry.enabled`; set the
+counts and delays in the file or with `quip settings set`, and a save from the
+panel keeps them. A daemon started from saved settings, or
 by `quip daemon run` without them, retries by default. An `ExecutionConfig`
 that an embedder builds without settings retries nothing unless its `retry`
 field says so. A build from before `[retry]` refuses a file that contains the

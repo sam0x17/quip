@@ -751,7 +751,7 @@ async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
     let id = app.session.as_ref().unwrap().id;
     let (tx, mut rx) = mpsc::channel(4);
     app.open_settings();
-    // "Automatic Quip updates", two rows above the last one, changes the
+    // "Automatic model retry", two rows above the last one, changes the
     // draft; "Save and apply changes" below it saves the draft.
     for _ in 0..64 {
         app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);

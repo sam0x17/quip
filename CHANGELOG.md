@@ -506,6 +506,9 @@ journal format or the library APIs.
   cannot take, such as one with 50 retries, keeps Quip's own, and the review
   lists its values as out of range. The provider's `maxRetries` maps only
   when it is `0`.
+- `/settings` has an **Automatic model retry** checkbox after **Automatic
+  Quip updates**. It turns `[retry] enabled` on or off without a restart and
+  keeps the retry counts and delays saved in the file.
 - A failed model request shows as a failed reply, with a red `Error:`
   line, and a scheduled retry counts down in the dock.
 - With automatic compaction off, a run that outgrows the model's context
