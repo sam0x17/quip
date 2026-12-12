@@ -469,7 +469,7 @@ async fn serve_inner(
                 if admission.is_open() {
                     engine_change = Some(engine_command(engine.take().expect("engine controller"), &paths, control, command));
                 } else {
-                    let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                    let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                 }
                 continue;
             }
@@ -608,7 +608,7 @@ async fn serve_inner(
                         }
                         EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
-                                let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                                let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                                 continue;
                             }
                             let controller = engine.take().expect("engine controller");
@@ -641,7 +641,7 @@ async fn serve_inner(
                         continue;
                     }
                     if !admission.is_open() {
-                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                         continue;
                     }
                     let controller = engine.take().expect("engine controller");
@@ -729,7 +729,7 @@ async fn serve_inner(
                         || matches!(&control.action, ClientAction::Mcp(request)
                             if matches!(request.action, McpSessionAction::View { connect: false, .. }));
                     if !admission.is_open() && !may_drain {
-                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                     } else if let Some(supervisor) = &mut supervisor { control.caller.clone().scope(|| supervisor.handle(control)).await; }
                 },
                 Some(completion) = async { supervisor.as_mut().expect("enabled supervisor").next_completion().await },

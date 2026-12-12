@@ -382,4 +382,15 @@ async fn a_daemon_without_project_trust_has_no_notice_but_a_lost_connection_is_a
         assert!(chat_setup::read_trust_notice(client, id).await.is_err());
     })
     .await;
+    // A daemon that drains to stop refuses the read, and the refusal comes
+    // back so that print mode reads the notice from the next daemon.
+    let draining = Err(ProtocolError::new(
+        ErrorCode::Busy,
+        SHUTDOWN_ADMISSION_CLOSED,
+    ));
+    scripted(vec![draining], async |client| {
+        let error = chat_setup::read_trust_notice(client, id).await.unwrap_err();
+        assert!(quip_runtime::daemon_state::is_draining(&error), "{error}");
+    })
+    .await;
 }

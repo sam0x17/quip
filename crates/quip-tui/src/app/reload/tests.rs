@@ -161,6 +161,7 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
         usage: TokenUsage::default(),
         truncated: false,
         settings_keys: Default::default(),
+        wait: None,
         text_offset: Default::default(),
         thinking_offset: Default::default(),
     };
@@ -238,6 +239,7 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         usage: TokenUsage::default(),
         truncated: false,
         settings_keys: Default::default(),
+        wait: None,
         text_offset: Default::default(),
         thinking_offset: Default::default(),
     }));

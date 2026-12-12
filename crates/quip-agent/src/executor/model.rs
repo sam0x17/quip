@@ -151,7 +151,14 @@ impl Executor {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                let failure = ExecutorError::Invariant(error.to_string());
+                // A model that refuses even the smallest chunk blocks the
+                // turn with its own refusal, which says why.
+                let failure = match error {
+                    CompactionError::CapacityExhausted { .. } => {
+                        ExecutorError::Context(error.to_string())
+                    }
+                    _ => ExecutorError::Invariant(error.to_string()),
+                };
                 // The old projection and raw journal stay intact; the retried
                 // request plans compaction again from a stable revision.
                 if matches!(error, CompactionError::Provider(_))
@@ -331,11 +338,16 @@ fn event_bytes(event: &ModelEvent) -> usize {
     }
 }
 
+/// Whether `error` says the request is too large for the model's context or
+/// for the memory its prompt needs, which compaction answers. A model that
+/// does not fit in the memory free now, a [`TransientCause::Memory`]
+/// refusal, is not: the turn waits and sends the request again, as for any
+/// transient failure, and it never lowers the engine's context cap.
 pub(super) fn is_capacity(error: &ModelError) -> bool {
     matches!(
         error.kind,
         ErrorKind::ContextOverflow | ErrorKind::MemoryAdmission
-    )
+    ) && error.transient != Some(TransientCause::Memory)
 }
 pub(super) fn has_partial(partial: &PartialResponse) -> bool {
     !partial.text.is_empty() || !partial.thinking.is_empty() || !partial.tool_calls.is_empty()
