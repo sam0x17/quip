@@ -770,6 +770,13 @@ mod tests {
             assert!(*written >= headers + due, "delta {index}: {record:?}");
         }
         assert!(record.deltas.windows(2).all(|pair| pair[0] <= pair[1]));
+        // Nor were they held back and written together: the first went out
+        // before the last was due. Only a stall of 95 ms, the whole spread
+        // of the schedule, at the first write could fail this.
+        assert!(
+            record.deltas[0] < headers + Duration::from_millis(175),
+            "{record:?}"
+        );
         let last = record.last_byte.unwrap();
         assert!(last >= record.deltas[19]);
         assert!(record.time_to_first_delta().unwrap() >= Duration::from_millis(80));
