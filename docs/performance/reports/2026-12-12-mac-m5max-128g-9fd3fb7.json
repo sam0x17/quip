@@ -1,0 +1,1031 @@
+{
+  "schema": "quip-perf-report/1",
+  "id": "2026-12-12T20-17-39Z-mac-m5max-128g-9fd3fb7",
+  "mode": "full",
+  "qualified": false,
+  "unqualified_reasons": [
+    "memory pressure: warn",
+    "only attach.resume_direct, attach.resume_regular, attach.continue, attach.in_tui_switch, attach.resume_direct_xl, trace ran (--only)",
+    "attach.resume_direct: CPU outside the measured processes: 3.09 cores, limit 0.5",
+    "attach.resume_direct: memory pressure: warn",
+    "attach.resume_regular: CPU outside the measured processes: 3.95 cores, limit 0.5",
+    "attach.resume_regular: memory pressure: warn",
+    "attach.continue: CPU outside the measured processes: 2.74 cores, limit 0.5",
+    "attach.continue: memory pressure: warn",
+    "attach.in_tui_switch: CPU outside the measured processes: 4.21 cores, limit 0.5",
+    "attach.in_tui_switch: memory pressure: warn",
+    "attach.resume_direct_xl: CPU outside the measured processes: 3.67 cores, limit 0.5",
+    "attach.resume_direct_xl: memory pressure: warn"
+  ],
+  "command": [
+    "quip-perf",
+    "run",
+    "--mode",
+    "full",
+    "--quip-bin",
+    "/tmp/quip-w2-infra-pf15/quip-after",
+    "--profile-id",
+    "mac-m5max-128g",
+    "--only",
+    "attach.resume_direct,attach.resume_regular,attach.continue,attach.in_tui_switch,attach.resume_direct_xl,trace",
+    "--out",
+    "/tmp/quip-w2-infra-pf15/runs"
+  ],
+  "build": {
+    "git_commit": "9fd3fb796dec3720f574e5f54e1c56e44dd7c4ec",
+    "git_dirty": false,
+    "cargo_lock_sha256": "0e945317c75290926e857e66e7b4362eadb0e740ef5efb4855773c38f31b5105",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "target": "aarch64-apple-darwin",
+    "cargo_profile": "release",
+    "profile_settings": {
+      "lto": "thin",
+      "codegen-units": 1,
+      "strip": true,
+      "opt-level": 3,
+      "debug": false
+    },
+    "rustflags": "",
+    "profile_hash": "sha256:07ded0f00d83c8d3715d74116e5611832a2e80e4d5e40e4856c0ccf3fb73fb9d",
+    "quip_binary_sha256": "53ec48120cf614fc7cd89752412c116ef8f98b75cf9d2f9c1ac0bf935e640b3c",
+    "quip_features_digest": "sha256:89d3099406ae3dfa12aa1573bfa3d1bd86d24273c20273e595e7be20b51797c4",
+    "quip_build_identity": null,
+    "harness_binary_sha256": "0ad7c5a6f4fd8a3398b8a192f2b2b95a9c30d1b40319e6b67de890ef22b683d2"
+  },
+  "hardware": {
+    "profile_id": "mac-m5max-128g",
+    "host_fingerprint": "sha256:326ec2a64fcb4111931a44c0f545a577c61422b69111ada4dbeb5b006ba3f29f",
+    "os": "macOS 27.2.1",
+    "kernel": "Darwin 27.2.0",
+    "cpu": "Apple M5 Max",
+    "cores_physical": 18,
+    "cores_performance": 12,
+    "memory_bytes": 137438953472,
+    "storage": "APFS internal SSD",
+    "power": "ac",
+    "thermal": "nominal",
+    "low_power_mode": false,
+    "virtualized": false,
+    "gpu": null,
+    "gpu_driver": null,
+    "cpu_governor": null,
+    "cpuset": null
+  },
+  "environment": {
+    "pty": {
+      "cols": 120,
+      "rows": 40,
+      "term": "xterm-256color",
+      "terminal_replies": "dark",
+      "keys": {
+        "backspace": "0x7f",
+        "detach": "0x04",
+        "escape": "csi-u",
+        "search_toggle": "csi-u"
+      }
+    },
+    "tui_mode": "fullscreen+regular",
+    "daemon": "foreground-isolated",
+    "backend": {
+      "kind": "fake-sse",
+      "rate_tok_s": 100,
+      "ttft_ms": 200,
+      "context_tokens": 1048576
+    },
+    "fixtures": [
+      {
+        "profile": "long",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "cbac74c7c471637e8fd32a8078e1d0adae97bc0f5edafd8c141cca061209029d",
+        "nominal_tokens": 1000000,
+        "nodes": 827
+      },
+      {
+        "profile": "host@20",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "bd1cfe145ece7bd3873f1c9a844b2c20eda5f9286cf262acf009fa9c97b3ae1b",
+        "nominal_tokens": 1000000,
+        "nodes": 1259
+      },
+      {
+        "profile": "xl",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "3ff78d79074ebedd452d5c53c859a1deef9b18a2f375f0e66de06ca05924758c",
+        "nominal_tokens": 10000000,
+        "nodes": 5012
+      },
+      {
+        "profile": "medium",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "2d638fc1a5b33d9bc16b4f367b3ce236d990f9d17120e26386dd11b714334f1c",
+        "nominal_tokens": 250000,
+        "nodes": 425
+      },
+      {
+        "profile": "long-active",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "cf965cc3d5d14c62f46ea712feba7083af6b6140a7d01726046c768679a21d29",
+        "nominal_tokens": 900000,
+        "nodes": 657
+      }
+    ],
+    "neighbors": {
+      "engines": [],
+      "other_cpu_cores": null,
+      "memory_pressure": null
+    }
+  },
+  "budgets": {
+    "attach_warm_p95_ms": 500,
+    "keystroke_p95_ms": 50,
+    "frame_p95_ms": 50,
+    "idle_footprint_mib": 150
+  },
+  "results": [
+    {
+      "id": "pty.exec_calibration",
+      "unit": "ms",
+      "n": 5,
+      "timeouts": 0,
+      "p50": 4.687792,
+      "p95": 4.9225,
+      "p99": 4.9225,
+      "max": 4.9225,
+      "mean": 4.651067,
+      "stddev": 0.200929,
+      "ci95": [
+        4.401585,
+        4.900549
+      ],
+      "mad": 0.217583,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "attach.resume_direct",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 30.013063,
+      "p95": 63.594666,
+      "p99": 65.607208,
+      "max": 65.607208,
+      "mean": 38.22685,
+      "stddev": 14.688591,
+      "ci95": [
+        32.742119,
+        43.711581
+      ],
+      "mad": 1.211063,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 10.684687,
+        "settled_ms": 30.118146
+      }
+    },
+    {
+      "id": "check.attach.resume_direct",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.resume_regular",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 30.223396,
+      "p95": 31.644625,
+      "p99": 32.097209,
+      "max": 32.097209,
+      "mean": 30.324096,
+      "stddev": 0.898836,
+      "ci95": [
+        29.98847,
+        30.659722
+      ],
+      "mad": 0.444666,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 10.325062,
+        "settled_ms": 30.567626
+      }
+    },
+    {
+      "id": "check.attach.resume_regular",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.continue",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 30.739271,
+      "p95": 66.7295,
+      "p99": 70.552333,
+      "max": 70.552333,
+      "mean": 43.671072,
+      "stddev": 16.8544,
+      "ci95": [
+        37.377627,
+        49.964518
+      ],
+      "mad": 2.290959,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 11.974501,
+        "settled_ms": 31.299438
+      }
+    },
+    {
+      "id": "check.attach.continue",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.in_tui_switch",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 20.37525,
+      "p95": 47.930166,
+      "p99": 50.638042,
+      "max": 50.638042,
+      "mean": 25.831897,
+      "stddev": 11.28262,
+      "ci95": [
+        21.618959,
+        30.044836
+      ],
+      "mad": 1.144479,
+      "budget": 500.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.attach.in_tui_switch",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.resume_direct_xl",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 89.889667,
+      "p95": 96.198292,
+      "p99": 97.814458,
+      "max": 97.814458,
+      "mean": 90.535517,
+      "stddev": 2.686063,
+      "ci95": [
+        89.532539,
+        91.538494
+      ],
+      "mad": 1.659479,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 10.929459,
+        "settled_ms": 89.889667
+      }
+    },
+    {
+      "id": "check.attach.resume_direct_xl",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "frame.build",
+      "unit": "ms",
+      "n": 544,
+      "timeouts": 0,
+      "p50": 0.339,
+      "p95": 1.147,
+      "p99": 18.925,
+      "max": 20.382,
+      "mean": 0.918342,
+      "stddev": 2.749332,
+      "ci95": [
+        0.686792,
+        1.149892
+      ],
+      "mad": 0.043,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.259,
+        "draw_ms_p50": 0.039,
+        "over_16ms_pct": 2.022059
+      }
+    },
+    {
+      "id": "frame.build.key",
+      "unit": "ms",
+      "n": 405,
+      "timeouts": 0,
+      "p50": 0.329,
+      "p95": 0.937,
+      "p99": 1.161,
+      "max": 4.199,
+      "mean": 0.414881,
+      "stddev": 0.266631,
+      "ci95": [
+        0.388836,
+        0.440927
+      ],
+      "mad": 0.028,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.252,
+        "draw_ms_p50": 0.038,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.resize",
+      "unit": "ms",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 0.572,
+      "p95": 0.595,
+      "p99": 0.595,
+      "max": 0.595,
+      "mean": 0.57,
+      "stddev": 0.026058,
+      "ci95": [
+        0.505269,
+        0.634731
+      ],
+      "mad": 0.023,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.246,
+        "draw_ms_p50": 0.06,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.tick",
+      "unit": "ms",
+      "n": 102,
+      "timeouts": 0,
+      "p50": 0.4885,
+      "p95": 1.085,
+      "p99": 1.151,
+      "max": 1.238,
+      "mean": 0.579069,
+      "stddev": 0.297929,
+      "ci95": [
+        0.52055,
+        0.637587
+      ],
+      "mad": 0.2145,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.4215,
+        "draw_ms_p50": 0.066,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.update",
+      "unit": "ms",
+      "n": 34,
+      "timeouts": 0,
+      "p50": 3.0185,
+      "p95": 20.073,
+      "p99": 20.382,
+      "max": 20.382,
+      "mean": 7.964,
+      "stddev": 8.283224,
+      "ci95": [
+        5.073846,
+        10.854154
+      ],
+      "mad": 2.799,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.461,
+        "draw_ms_p50": 0.1135,
+        "over_16ms_pct": 32.352941
+      }
+    },
+    {
+      "id": "ipc.attach_requests",
+      "unit": "requests",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 15.0,
+      "p95": 15.0,
+      "p99": 15.0,
+      "max": 15.0,
+      "mean": 15.0,
+      "stddev": 0.0,
+      "ci95": [
+        15.0,
+        15.0
+      ],
+      "mad": 0.0,
+      "budget": 16.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 15.0,
+        "medium": 15.0,
+        "xl": 15.0
+      }
+    },
+    {
+      "id": "ipc.attach_response_bytes",
+      "unit": "bytes",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 81014.0,
+      "p95": 81023.0,
+      "p99": 81023.0,
+      "max": 81023.0,
+      "mean": 81015.333333,
+      "stddev": 7.094599,
+      "ci95": [
+        80997.709179,
+        81032.957488
+      ],
+      "mad": 5.0,
+      "budget": 2621440.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 81014.0,
+        "medium": 81023.0,
+        "xl": 81009.0
+      }
+    },
+    {
+      "id": "ipc.attach_independence",
+      "unit": "bytes",
+      "n": 2,
+      "timeouts": 0,
+      "p50": 6.0,
+      "p95": 9.0,
+      "p99": 9.0,
+      "max": 9.0,
+      "mean": 6.0,
+      "stddev": 4.242641,
+      "ci95": [
+        -32.1186,
+        44.1186
+      ],
+      "mad": 3.0,
+      "budget": 1024.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 3.0,
+        "xl": 9.0
+      }
+    },
+    {
+      "id": "ipc.record_independence",
+      "unit": "bytes",
+      "n": 2,
+      "timeouts": 0,
+      "p50": 0.5,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "mean": 0.5,
+      "stddev": 0.707107,
+      "ci95": [
+        -5.8531,
+        6.8531
+      ],
+      "mad": 0.5,
+      "budget": 65536.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 0.0,
+        "xl": 1.0
+      }
+    },
+    {
+      "id": "timing.residual_pct",
+      "unit": "%",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.094165,
+      "p95": 0.094165,
+      "p99": 0.094165,
+      "max": 0.094165,
+      "mean": 0.094165,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 5.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "timing.generate_agreement",
+      "unit": "ratio",
+      "n": 9,
+      "timeouts": 0,
+      "p50": 0.034525,
+      "p95": 0.055188,
+      "p99": 0.055188,
+      "max": 0.055188,
+      "mean": 0.037542,
+      "stddev": 0.009553,
+      "ci95": [
+        0.030199,
+        0.044885
+      ],
+      "mad": 0.00428,
+      "budget": 1.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.trace.timing",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "check.trace.idle_frames",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "check.trace",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    }
+  ],
+  "ipc": {
+    "attach.long": {
+      "requests_before_attach_done": 15,
+      "bytes": 81014,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 599,
+          "record_bytes": 454
+        },
+        "capacity": {
+          "requests": 1,
+          "max_response_bytes": 132,
+          "record_bytes": 0
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 116,
+          "record_bytes": 454
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 274,
+          "record_bytes": 166
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 1777,
+          "record_bytes": 908
+        },
+        "get_chat_tools": {
+          "requests": 1,
+          "max_response_bytes": 215,
+          "record_bytes": 0
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 349,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 214,
+          "record_bytes": 1816
+        },
+        "get_project_trust": {
+          "requests": 1,
+          "max_response_bytes": 714,
+          "record_bytes": 454
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 117,
+          "record_bytes": 166
+        },
+        "get_session": {
+          "requests": 9,
+          "max_response_bytes": 563,
+          "record_bytes": 454
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 1079,
+          "record_bytes": 454
+        },
+        "get_session_stats": {
+          "requests": 1,
+          "max_response_bytes": 307,
+          "record_bytes": 454
+        },
+        "get_tool_summaries": {
+          "requests": 1,
+          "max_response_bytes": 142,
+          "record_bytes": 0
+        },
+        "lifecycle": {
+          "requests": 1,
+          "max_response_bytes": 463,
+          "record_bytes": 0
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 152,
+          "record_bytes": 454
+        },
+        "mcp": {
+          "requests": 1,
+          "max_response_bytes": 280,
+          "record_bytes": 454
+        },
+        "models": {
+          "requests": 1,
+          "max_response_bytes": 174,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74330,
+          "record_bytes": 74288
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 116,
+          "record_bytes": 0
+        }
+      }
+    },
+    "attach.medium": {
+      "requests_before_attach_done": 15,
+      "bytes": 81023,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 603,
+          "record_bytes": 458
+        },
+        "capacity": {
+          "requests": 1,
+          "max_response_bytes": 132,
+          "record_bytes": 0
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 116,
+          "record_bytes": 458
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 274,
+          "record_bytes": 166
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 1777,
+          "record_bytes": 916
+        },
+        "get_chat_tools": {
+          "requests": 1,
+          "max_response_bytes": 215,
+          "record_bytes": 0
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 349,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 214,
+          "record_bytes": 1832
+        },
+        "get_project_trust": {
+          "requests": 1,
+          "max_response_bytes": 718,
+          "record_bytes": 458
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 117,
+          "record_bytes": 166
+        },
+        "get_session": {
+          "requests": 9,
+          "max_response_bytes": 567,
+          "record_bytes": 458
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 1079,
+          "record_bytes": 458
+        },
+        "get_session_stats": {
+          "requests": 1,
+          "max_response_bytes": 304,
+          "record_bytes": 458
+        },
+        "get_tool_summaries": {
+          "requests": 1,
+          "max_response_bytes": 142,
+          "record_bytes": 0
+        },
+        "lifecycle": {
+          "requests": 1,
+          "max_response_bytes": 463,
+          "record_bytes": 0
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 152,
+          "record_bytes": 458
+        },
+        "mcp": {
+          "requests": 1,
+          "max_response_bytes": 280,
+          "record_bytes": 458
+        },
+        "models": {
+          "requests": 1,
+          "max_response_bytes": 173,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74330,
+          "record_bytes": 74288
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 116,
+          "record_bytes": 0
+        }
+      }
+    },
+    "attach.xl": {
+      "requests_before_attach_done": 15,
+      "bytes": 81009,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 595,
+          "record_bytes": 450
+        },
+        "capacity": {
+          "requests": 1,
+          "max_response_bytes": 132,
+          "record_bytes": 0
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 116,
+          "record_bytes": 450
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 275,
+          "record_bytes": 167
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 1777,
+          "record_bytes": 900
+        },
+        "get_chat_tools": {
+          "requests": 1,
+          "max_response_bytes": 215,
+          "record_bytes": 0
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 349,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 214,
+          "record_bytes": 1800
+        },
+        "get_project_trust": {
+          "requests": 1,
+          "max_response_bytes": 710,
+          "record_bytes": 450
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 117,
+          "record_bytes": 167
+        },
+        "get_session": {
+          "requests": 9,
+          "max_response_bytes": 559,
+          "record_bytes": 450
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 1079,
+          "record_bytes": 450
+        },
+        "get_session_stats": {
+          "requests": 1,
+          "max_response_bytes": 313,
+          "record_bytes": 450
+        },
+        "get_tool_summaries": {
+          "requests": 1,
+          "max_response_bytes": 142,
+          "record_bytes": 0
+        },
+        "lifecycle": {
+          "requests": 1,
+          "max_response_bytes": 463,
+          "record_bytes": 0
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 152,
+          "record_bytes": 450
+        },
+        "mcp": {
+          "requests": 1,
+          "max_response_bytes": 280,
+          "record_bytes": 450
+        },
+        "models": {
+          "requests": 1,
+          "max_response_bytes": 173,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74330,
+          "record_bytes": 74289
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 116,
+          "record_bytes": 0
+        }
+      }
+    }
+  },
+  "resources": {
+    "idle_fresh": null,
+    "idle_after_activity": null,
+    "attach_peak": null,
+    "idle_cpu_pct": null
+  },
+  "timings": [
+    {
+      "scenario": "turn.long-active",
+      "wall_ms": 17232.469,
+      "harness_ms": {
+        "commit": 89.657,
+        "context_costs": 1.605,
+        "load_context": 133.683,
+        "prepare_request": 20.348,
+        "preview": 1.04,
+        "request_send": 24.833,
+        "tool_dispatch": 232.191,
+        "tool_settle": 143.738
+      },
+      "backend_ms": {
+        "count_tokens": 112.733,
+        "generate": 16106.698
+      },
+      "stream_cpu_ms": 14.592,
+      "queue_ms": {
+        "admission": 1.111
+      },
+      "retry_ms": {},
+      "tool_ms": {
+        "tool_execute": 348.605
+      },
+      "residual_pct": 0.094165
+    }
+  ],
+  "live": null,
+  "regressions": [],
+  "notes": "Timing: backend `generate` time runs from a request's start to the end of its stream, less the executor's own time serializing and writing the request (`request_send`) and updating its preview (`preview`), which are harness. It still holds the executor reading, decoding and assembling the stream (`stream_cpu`, shown beside the categories) and any wait between writing the request and its arrival at the backend."
+}

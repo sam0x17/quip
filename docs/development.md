@@ -11346,6 +11346,55 @@ update. Another test runs a helper in a process of its own that leaves an
 update open on standard output and drops the terminal guard in each layout,
 and checks that the end comes before the rest of the restore.
 
+**Footer totals** (`quip-tui/src/network/totals.rs`,
+`quip-tui/src/app/totals.rs`). The footer's `↑`, `↓`, `R` and `W` count the
+whole chat, every branch and the history above the newest page included, as
+the daemon's session statistics (`GetSessionStats`, the totals `/session`
+shows) count it. Before the network worker shows a chat, and whenever the
+chat's active branch changes, it reads the statistics between its read of
+the branch and its read of the newest page, and sends them
+(`Update::Totals`) ahead of the chat, so the first frame that shows the chat
+has them. When the page ends where the branch read ended, nothing was
+appended in between, and the statistics count the chat up to that node.
+Otherwise the worker reads the statistics and then the branch again, up to
+three times, until the branch still ends where the last read of it ended; a
+chat that keeps growing through all three keeps the last reading, which can
+miss what one reply adds while it is answered. Each later page of the same
+branch adds what its nodes after the last one counted add, by the
+statistics' rules: an assistant reply, a tool result, an interrupted reply
+that does not only record an uncertain tool call, and an imported usage
+entry, whose cache counts beside its prompt where a native prompt already
+holds it. A page that no longer holds the last node counted, because more
+arrived between two polls than a page holds, reads the statistics again. A
+daemon that refuses them leaves the footer counting the messages the client
+has read on the active branch, as it did before, and is not asked again
+until the chat or branch changes; a daemon that is stopping, or a lost
+connection, fails the refresh as the worker's other reads do, and the next
+one reads them again. `↑` leaves out the cached part of the prompt
+(`input − cache_read − cache_write`), which `R` and `W` show.
+
+The statistics read every node of the chat on the daemon's journal worker,
+so each attach and branch switch now costs one more request and a read of
+the whole chat. On the M5 Max under other load, the warm direct attach
+(B1-xl) on `xl`'s 10M-token chat, 5,012 nodes in a 137 MB journal, went
+from 32.6 ms at the median and 34.9 ms at p95 to 89.9 and 96.2 ms, still
+under B1's 500 ms. The attach cases on `long` and `host@20` did not move
+beyond their spread from run to run: the direct, regular and continue
+attaches took 30.0 to 30.7 ms at the median against 33.5 to 33.9 ms before,
+and the switch inside the client 20.4 against 19.3 ms. The traced pass attaches each fixture once on a fresh copy
+whose journal is not yet in the page cache, and there the reading took
+15 ms on `medium`, 58 ms on `long` and 419 ms on `xl`, so the chat showed
+after 22, 67 and 426 ms where it had shown after 8 or 9 ms. In an earlier
+run the cold reading on `xl` took 4.3 s; the worker's usual two-second
+limit for a request expired, the attach failed and was tried again, and
+the chat showed after 4.4 s with 19 requests, over B4i's 16. The reading
+now has 30 s, so a slow one delays the chat instead of failing it
+([before](performance/reports/2026-12-12-mac-m5max-128g-fd54208.md),
+[the failed attach](performance/reports/2026-12-12-mac-m5max-128g-9e95a99.md),
+[after](performance/reports/2026-12-12-mac-m5max-128g-9fd3fb7.md)). B1 holds
+on `long` and `xl`, so the reading stays ahead of the first frame, as the
+design asks; while it runs, the journal serves nothing else.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,

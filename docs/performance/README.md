@@ -810,6 +810,7 @@ nothing.
 | --- | --- | --- | --- | --- |
 | `MAX_NODES` 200, `MAX_WINDOW_BYTES` 2 MiB, `MAX_ROWS` 4096, `MAX_NODE_BYTES` 16 KiB | `crates/quip-tui/src/transcript.rs` | B2 `streaming_tools`, B2f `update`, B3 TUI share, B4 |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `streaming_tools` p95 32.6 ms, `update` p95 35.1 ms, TUI 7.5 MiB of 14.4 MiB, attach peak 1.82 MB on `medium`, `long` and `xl` alike |
 | `ReadBranch` page limit 100, `MAX_PAGE_BYTES` 2 MiB | `crates/quip-tui/src/network.rs`; `crates/quip-store/src/lib.rs` | B1, B4i bytes |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): attach p95 62.0 ms; 9 requests and 76,852 response bytes before `attach_done` |
+| Footer totals: up to 3 statistics readings while the chat grows, 30 s for one | `crates/quip-tui/src/network/totals.rs` | B1, B1-xl, B4i requests |  | [2026-12-12 after PF15](reports/2026-12-12-mac-m5max-128g-9fd3fb7.md): B1-xl p50 89.9 ms and p95 96.2 ms ([before](reports/2026-12-12-mac-m5max-128g-fd54208.md): 32.6 and 34.9 ms); 15 requests before `attach_done`, one of them the reading; a cold reading on `xl` took 0.42 s, and 4.3 s in [a run](reports/2026-12-12-mac-m5max-128g-9e95a99.md) whose 2 s limit failed the attach |
 | Frame throttle 16 ms, work tick 33 ms (a fixed 33 ms draw interval before PF10) | `crates/quip-tui/src/app/schedule.rs` | B2, B2f, B3c |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md) with the fixed interval: idle keys p95 1.3 ms, keys during a stream p95 32.6 to 41.0 ms, `frame.build` p95 28.2 ms, idle CPU 0.92%. [2026-12-12 after PF10](reports/2026-12-12-mac-m5max-128g-8b7eea8.md): keys during a stream p95 1.4 to 3.4 ms, `frame.build` p95 1.1 ms, `frame.build.update` p95 18.0 ms, idle CPU 0.5% ([before](reports/2026-12-12-mac-m5max-128g-89c5fb1.md): 32.1 to 48.6 ms, 29.4 ms, 33.0 ms, 0.5%) |
 | Poll 250 ms, goal refresh 2 s | `crates/quip-tui/src/network.rs` | B2s, B3c, `ipc.poll_load` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle CPU 0.92% (daemon 0.80%, TUI 0.12%), `poll_load` rounds 0.58 ms for 1 TUI and 4.6 ms for 16; B2s not measured yet |
 | Preview publish 100 ms, 16 KiB tails | `crates/quip-agent/src/executor/preview.rs` | B2s, B2f `tick` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `tick` p95 0.78 ms; B2s not measured yet |
@@ -842,7 +843,10 @@ Model and engine hardware floors are not restated here; see
 ## Reports index
 
 <!-- quip-perf:reports -->
+- [2026-12-12-mac-m5max-128g-fd54208](reports/2026-12-12-mac-m5max-128g-fd54208.md): full, unqualified, 12 pass, 0 fail
 - [2026-12-12-mac-m5max-128g-b829cd4](reports/2026-12-12-mac-m5max-128g-b829cd4.md): full, unqualified, 4 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-9fd3fb7](reports/2026-12-12-mac-m5max-128g-9fd3fb7.md): full, unqualified, 12 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-9e95a99](reports/2026-12-12-mac-m5max-128g-9e95a99.md): full, unqualified, 11 pass, 1 fail
 - [2026-12-12-mac-m5max-128g-8b7eea8](reports/2026-12-12-mac-m5max-128g-8b7eea8.md): full, unqualified, 22 pass, 1 fail
 - [2026-12-12-mac-m5max-128g-89c5fb1](reports/2026-12-12-mac-m5max-128g-89c5fb1.md): full, unqualified, 22 pass, 1 fail
 - [2026-12-12-mac-m5max-128g-3d55f1a](reports/2026-12-12-mac-m5max-128g-3d55f1a.md): full, unqualified, 4 pass, 0 fail
