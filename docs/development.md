@@ -2950,28 +2950,56 @@ the receipt as a job, which keeps running when the command stops. It uses
 the directory, lock (`model-ID.lock` in the config directory) and receipt of
 `quip model download`, through the same code
 (`quip_runtime::models::storage`), so a job and a download in a terminal
-never write the same model at once: whichever comes second waits, the job
-as `queued` and retrying every 30 seconds. `--destination DIRECTORY` saves an
-override first, as for a download. The command follows the job with the
-download progress display and prints each new state on its own line.
-Ctrl-C stops following, not the job, prints how to follow or cancel it and
-exits 130; `--detach` returns as soon as the job starts. When no service is
-running, the model downloads in this terminal as `quip model download ID`
-would, Pirate Face fallback included. An installed model is used like a
-downloaded one: choose it in `/settings` on the Model row, which restarts
-the service to load it; the job's last line says so.
+never write the same model at once. A job that finds the lock taken waits
+as `queued` and tries again every 30 seconds. A download in a terminal
+that finds a job holding it stops with exit 3 and names the job instead of
+an error: `The Quip service is installing NAME as model job JOB
+(downloading, 12.3 GB of 62.1 GB · …); quip model install ID follows it, and
+quip model cancel JOB stops it and keeps its files.` When another terminal
+holds it, the line says that another Quip process is downloading the model.
+
+The service never writes the settings. A job installs into the model's
+location saved when it runs, so a location changed while the job waited,
+as by a download in a terminal, is the one it uses, and a model that
+already verifies there downloads nothing. `--destination DIRECTORY` is
+saved by the command, under the model's lock, before it asks the service,
+as `quip model download --destination` saves it; naming the location saved
+already takes no lock, so it follows a running job.
+
+The command follows the job with the download progress display and prints
+each new state on its own line. Ctrl-C stops following, not the job, prints
+how to follow or cancel it and exits 130; `--detach` returns as soon as the
+job starts. A service that is restarting, or that drains to restart for an
+update, is a state, `The Quip service is restarting; the install starts when
+it is back.`, and the command sends the same request to the service that
+comes back, waiting up to two minutes, as it does while following a job.
+When no service is running, or it did not come back, the model downloads in
+this terminal as `quip model download ID` would, Pirate Face fallback
+included. With `--detach`, which asked for the background, the command
+instead exits 8: `No Quip service is running, so nothing can install NAME
+in the background; start it with quip start, or run quip model download ID
+to download in this terminal.` An answer this quip cannot read, as from a
+later service, is an error that names `quip restart`, never a missing
+service. An installed model is used like a downloaded one: choose it in
+`/settings` on the Model row, which restarts the service to load it; the
+job's last line says so.
 
 The service downloads one model at a time, with the downloader's four
-workers; later installs wait as `queued`. An install of a model with an
-unfinished job gets that job, whichever client started it, and so does a
-repeated request; one that names another directory is refused until that
-job is cancelled. Each job is a file in `STATE/model-registry/jobs`,
-`ID.json`: schema version 1, private to the user and replaced atomically.
-Records of another schema are left alone and not listed. A job that a
-stopped or crashed service left unfinished is queued again when the service
-starts and continues from the verified and partial files, so no byte is
-downloaded twice where the server gives a strong validator. The newest 32
-finished jobs are kept.
+workers; later installs wait as `queued`. The worker marks a job running in
+the step that picks it, so a cancel never misses one about to start. An
+install of a model with an unfinished job gets that job, whichever client
+started it, and so does a repeated request. Each job is a file in
+`STATE/model-registry/jobs`, `ID.json`: schema version 1, private to the
+user and replaced atomically. Records of another schema are left alone and
+not listed. A job that a stopped or crashed service left unfinished, in any
+state that runs, is queued again when the service starts and continues from
+the verified and partial files, so no byte is downloaded twice where the
+server gives a strong validator. The newest 32 finished jobs are kept; a
+record in a state this build does not know, such as a later build's after
+a rollback, is never removed. A stopping service gives a running job up to
+10 seconds to checkpoint its files while it stops its agents and engine,
+well inside the service manager's 30-second exit limit; a job cut short
+resumes from its verified files.
 
 | State | Meaning |
 | --- | --- |
@@ -2988,7 +3016,8 @@ Before downloading, a job needs room for what it still writes plus a
 margin of 2 GiB or 1% of the file system, whichever is more. It checks the
 free space again after every 1 GiB written, and a disk that fills stops it
 as `failed` with `disk_space`, the bytes needed and free, and the partial
-files kept.
+files kept. The next step also names `quip model download ID`, which
+downloads in a terminal without the margin.
 
 The service never uses the Pirate Face mirror. The fallback first shows a
 privacy notice, and on a terminal waits five seconds for Ctrl-C before any
@@ -3002,27 +3031,40 @@ progress, then the message and next step. `--json` prints
 `{"service": "running", "jobs": [...]}`, with each job as the protocol sends
 it. Without a running service it reads the records instead (`service` is
 `not_running`), and a service from before model jobs gives `older`; both add
-a `message`. `quip model cancel JOB` takes the ID, a unique start of it of at
-least four characters, or a model ID with an unfinished job, and prints how
-the job ended.
+a `message`. `quip model cancel JOB` takes the ID, a unique start or end of
+it of at least four characters, or a model ID with an unfinished job. An ID
+starts with its creation time, so jobs of the same weeks share their first
+characters and the end is the part that tells them apart. The command
+prints how the job ended once the service has written its record; a cancel
+whose record could not be written says so, since the service would resume
+the job at its next start.
 
 Clients reach the jobs through the additive `Models` family:
 `ClientAction::Models(ModelCommand)` with `jobs` (and `since_revision` for
 cheap polling), `job`, `install` and `cancel`, answered by
-`ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. It
-left `PROTOCOL_VERSION` at 10. A service from before it answers
-`invalid_request` ("the daemon cannot read this request"), which clients
-show as the state "This Quip service is older than model installs; it
-updates at its next restart." with `quip restart` and `quip model download
-ID` as next steps.
+`ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. The
+revision starts from a random number at each service start, so one from an
+earlier service is never answered `unchanged`. The family left
+`PROTOCOL_VERSION` at 10. A service from before it answers `invalid_request`
+("the daemon cannot read this request"), which clients show as the state
+"This Quip service is older than model installs; it updates at its next
+restart." with `quip restart` and `quip model download ID` as next steps. A
+service that refuses this client's protocol version because it is older,
+and so may have model installs, is shown as "This Quip service is older than
+this quip", with the same next steps. A service that drains to stop refuses
+`install` as it refuses other new work (`daemon admission is closed for
+shutdown`), and so does a stopping service's model worker, so clients wait
+for the next service and send the same request again.
 
 `quip model install` exits 0 once the model is installed or the job started
 with `--detach`; 7 for an ID that is not a curated model or a job that is
 gone; 3 when the job cannot run (not enough disk space, an unusable
-directory, a platform where Quip manages no engine, another directory for a
-model already being installed) or the service is older; 8 for
-`needs_terminal`, or a service that stopped and did not come back; 1 for
-other failures and a job another client cancelled; and 130 for Ctrl-C.
+directory, a platform where Quip manages no engine), another process holds
+the model's lock while `--destination` is saved, or the service is older;
+8 for `needs_terminal`, a service that stopped and did not come back, or
+`--detach` without a service; 1 for other failures and a job another client
+cancelled; and 130 for Ctrl-C. `quip model download` exits 3 with the
+state above when a job or another process holds the model's lock.
 
 ### Download retries and transport failures
 

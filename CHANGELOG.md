@@ -18,12 +18,16 @@ journal format or the library APIs.
   `quip model jobs [--json]` lists the jobs with their state and next step,
   and `quip model cancel JOB` stops one and keeps its files. One model
   downloads at a time, and a job shares its lock, directory and receipt with
-  `quip model download`. Not enough disk space, including a 2 GiB margin,
-  stops a job before or during the download with the numbers. The service
-  never uses the Pirate Face mirror: where it would apply, the job stops as
-  `needs_terminal` and names `quip model download ID`. Without a running
-  service, `quip model install` downloads in the terminal. An installed model
-  is used by choosing it in `/settings` on the Model row.
+  `quip model download`, which names the job when it holds the lock. The
+  service never writes the settings: `--destination` is saved by the
+  command first, and a job installs where the model is saved when it runs.
+  Not enough disk space, including a 2 GiB margin, stops a job before or
+  during the download with the numbers. The service never uses the Pirate
+  Face mirror: where it would apply, the job stops as `needs_terminal` and
+  names `quip model download ID`. A restarting service is waited for; without
+  a running service, `quip model install` downloads in the terminal, or with
+  `--detach` says so and exits 8. An installed model is used by choosing it
+  in `/settings` on the Model row.
 - `/model` lists the curated models for this platform: the daemon's model
   under **Installed**, each external provider's models under its name, and
   under **Available** the models not installed, with their download size and
