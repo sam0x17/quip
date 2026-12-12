@@ -14,7 +14,9 @@ pressure stayed at `warn`. Nothing has been measured on a qualified host, on Lin
 or against a real engine, so no baseline is accepted, no calibration
 constant is chosen and there is no hardware requirement; the calibration
 table and the hardware requirements below hold that run's figures apart,
-as provisional evidence. `quip-perf` has
+as provisional evidence. Each performance fix also publishes a run before
+it and one after it of the cases it affects, so far unqualified as well; see
+[Performance fixes](../development.md#performance-fixes). `quip-perf` has
 the `smoke` and `run` commands, which run the terminal scenarios (B1-B3),
 the `live` command, which times turns against a real engine, the
 `report`, `baseline` and `fixtures` commands and the internal `__daemon`,
@@ -836,5 +838,7 @@ Model and engine hardware floors are not restated here; see
 ## Reports index
 
 <!-- quip-perf:reports -->
+- [2026-12-12-mac-m5max-128g-b829cd4](reports/2026-12-12-mac-m5max-128g-b829cd4.md): full, unqualified, 4 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-3d55f1a](reports/2026-12-12-mac-m5max-128g-3d55f1a.md): full, unqualified, 4 pass, 0 fail
 - [2026-12-11-mac-m5max-128g-63e3211](reports/2026-12-11-mac-m5max-128g-63e3211.md): full, unqualified, 39 pass, 0 fail
 <!-- /quip-perf:reports -->

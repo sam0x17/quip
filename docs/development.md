@@ -11265,9 +11265,15 @@ repository's `HEAD` always names `.invalid`, so for it alone the terminal runs
 `git --no-optional-locks symbolic-ref --quiet --short HEAD` in the
 repository's directory, showing `(detached)` when git names no branch. The
 walk follows the directory as written, so a chat whose directory is gone shows
-the branch of the repository around it. Before this, every attach waited for
-`git symbolic-ref`, about 8 ms on the M5 Max, and a detached `HEAD` showed no
-branch.
+the branch of the repository around it. Before this, every attach ran `git
+symbolic-ref` and a detached `HEAD` showed no branch. On the M5 Max,
+`tui/attach_replace/100_nodes` fell from 9.83 ms to 1.65 ms at the median
+([before](performance/reports/2026-12-12-mac-m5max-128g-3d55f1a.md),
+[after](performance/reports/2026-12-12-mac-m5max-128g-b829cd4.md)). The attach
+cases (B1) did not move beyond their spread from run to run: the attached
+chat's frame waits for the client's 33 ms draw tick, about 36 ms after its
+first frame in every run of either build, and the process ended within that
+wait.
 
 ### Fault injection
 
