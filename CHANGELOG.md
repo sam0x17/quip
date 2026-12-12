@@ -28,6 +28,11 @@ journal format or the library APIs.
   external. Checkpoints name the messages that expected a reply without their
   bodies. It never starts a one-turn answer run, which could not reply through
   the delivering service; it waits for the chat's next full turn instead.
+  When other mail starts such a run and it reads a message that expects a
+  reply, the message stays unread and its reply owed until the chat's next
+  full turn. There a note asks for the reply by message ID and sender before
+  the first model request, once even across a daemon crash, and the turn
+  keeps the chat's own tools and permissions.
 - Every stdio MCP server gets `QUIP_SESSION_ID`, `QUIP_HOME` and
   `QUIP_CONFIG_HOME` from Quip, even when its `inherit_environment` list leaves
   them out, over any captured or configured value. `QUIP_MCP_SCOPE=chat` marks

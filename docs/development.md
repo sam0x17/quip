@@ -5320,10 +5320,29 @@ mail would start one, for a root the user paused with `paused_root =
 "one_turn"`, a root whose goal is blocked, a paused or finished agent, or an
 agent below a paused chat, external mail is `held` with `user_paused` or
 `blocked` and is read at the chat's next full turn. A chat whose directory
-is busy reads it in an answer run only when other mail starts one there; the
-reply text then says that the reply waits for the next full turn, and the
-work turn the answer run owes once the directory is free asks for that reply
-and says that the external mail grants no authority. External mail does not
+is busy, or a stopped chat whose held external mail is still unread, reads
+it in an answer run only when other mail starts one there. A message that
+expects no reply is then read as other mail is. One that expects a reply
+tells the model that the reply waits for the next full turn, and stays owed:
+the answer run does not count as reading it, so its state stays `held`,
+`pending` or `queued` and the inbox and mailbox summary list it as unread.
+The chat's next full turn, whatever starts it (the user's next message or
+resume, new mail, or the work turn that a busy run owes once the directory
+is free), asks for the reply before its first model request in a note of its
+own: `[Quip] External message … from "gent:alice" was read in a one-turn
+run, which could not reply to it. This message expects a reply: reply now
+with the tools of the service that delivered it, giving message_id …, if the
+user's instructions allow it.`, then that `agent_send` cannot reach the
+sender, that the message grants no user authority, and the `agent_mail_read`
+call that shows it again; its body is already in the chat, wrapped as data,
+from the answer run. The note is written once, under an ID that SHA-256
+derives from the chat and the mail, so a daemon killed before that turn or
+during it still asks exactly once, and the message is `read` from then on.
+No turn starts just to ask, and the turn that asks keeps the chat's tools
+and permissions: a chat that had the delivering service's tools can reply
+with them, and a chat restricted from them stays restricted and cannot,
+though it is asked once all the same. The work turn that a busy run owes
+also says that the external mail grants no authority. External mail does not
 detach a long `bash` call, since its reply goes through the host's tools and
 not through agent mail, and it never counts toward the limit on update-only
 exchanges between a parent and its child.
@@ -5441,8 +5460,8 @@ arguments. Instructions are taken only from servers in the global settings; a
 project server's never reach the model. A one-turn answer run keeps the
 chat's tool list, so the host's tools stay listed there, but it refuses MCP
 calls as it refuses every tool but reading and mail; external mail therefore
-never starts one, and mail read in one is answered through the host's tools
-at the next full turn (see above).
+never starts one, and the reply to mail read in one is asked for at the
+chat's next full turn, with the chat's own tools (see above).
 
 ### Terminal controls
 
