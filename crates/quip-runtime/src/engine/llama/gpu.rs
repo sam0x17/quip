@@ -885,11 +885,10 @@ mod tests {
         assert_eq!(gpu.uuid(), SELECTED);
     }
 
-    /// The engine's first GPU, which its GPU reader watches, is the first
-    /// used GPU of the reading its launch took, without reading the
-    /// inventory again, so it loads where the launch's receipt was keyed; a
-    /// choice none of whose GPUs it can use is refused with the reason for
-    /// each.
+    /// The engine's first GPU is the first used GPU of the reading its
+    /// launch took, without reading the inventory again, so it loads where
+    /// the launch's receipt was keyed; a choice none of whose GPUs it can
+    /// use is refused with the reason for each.
     #[test]
     fn the_engine_launches_on_a_chosen_gpu_and_refuses_a_choice_it_cannot_use() {
         use crate::capacity::host::{

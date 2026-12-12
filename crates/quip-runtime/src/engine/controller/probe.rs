@@ -297,8 +297,8 @@ struct ProbeTarget {
     facts: HostFacts,
     /// For managed llama.cpp, the GPU inventory sorted for the saved
     /// choice, on every used GPU of which, in CUDA order, every probe
-    /// router loads; the first is the one the GPU reader watches. `None`
-    /// when it could not be read, and for oMLX.
+    /// router loads, and which the GPU reader and the probe's sampler
+    /// read. `None` when it could not be read, and for oMLX.
     gpus: Option<Arc<DetectedGpus>>,
 }
 

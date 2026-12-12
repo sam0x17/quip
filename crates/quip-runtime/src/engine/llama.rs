@@ -92,7 +92,7 @@ pub struct LlamaConfig {
     /// eligibility options for the `[capacity] gpus` choice saved then. The
     /// router loads on every used GPU of it, in CUDA order, without reading
     /// the inventory again, so it runs on the GPUs the launch's capacity
-    /// was keyed by; the first is the one the GPU reader watches. `None`
+    /// was keyed by, and the GPU reader reads every one of them. `None`
     /// when the inventory could not be read, which fails a GPU launch with
     /// [`LlamaError::GpuUnavailable`].
     pub gpu_reading: Option<Arc<DetectedGpus>>,
