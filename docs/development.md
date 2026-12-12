@@ -8279,6 +8279,11 @@ chat opens.
 | `skill_commands` | `true` (default), `false` | Whether the slash menu lists each skill as `skill:name`. Off, a typed `/skill:name` still sends the skill |
 | `copy_on_select` | `true` (default), `false` | Whether releasing a fullscreen mouse selection, in the transcript or the editor, copies it. Off, the selection stays without a copy, and Ctrl-X copies it instead of the last assistant reply |
 
+`/settings` has no rows for `skill_commands` and `copy_on_select` yet. Set
+them in the file or with `quip settings set`, as in `quip settings set
+ui.copy_on_select false`, and run `/reload` in an open chat to apply them
+there.
+
 `[ui.terminal]` says what the terminal can show, over what Quip detects:
 
 | Key | Values | Effect |
