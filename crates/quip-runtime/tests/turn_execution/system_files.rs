@@ -344,3 +344,89 @@ async fn the_system_file_survives_compaction() {
     drop(client);
     daemon.stop().await;
 }
+
+/// A temporary chat's run stores a custom prompt longer than a record holds
+/// inline in the chat's own in-memory stores: the daemon's blob directory
+/// stays empty and its journal takes no step, as a saved chat's turn with
+/// the same prompt then does.
+#[tokio::test]
+async fn a_temporary_chat_keeps_a_long_custom_prompt_off_the_disk() {
+    let (listener, endpoint) = listener().await;
+    let f = Fixture::new();
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture",
+        std::env::current_exe().unwrap(),
+        262_144,
+        4096,
+    )
+    .unwrap();
+    let long = "Keep each rule short and exact.\n".repeat(3_000);
+    assert!(long.len() > MAX_INLINE_SECTION_BYTES);
+    config.base_system_prompt = "product-policy".into();
+    config.custom_system_prompt = long.clone();
+    config.skill_settings.enabled = false;
+    config.max_active_runs = 1;
+    let (daemon, mut client) = f.start_config(Some(config)).await;
+    let blobs = f.paths.state.join("blobs");
+    let listing = |directory: &Path| {
+        let mut names = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let backups = || {
+        listing(&f.paths.state)
+            .into_iter()
+            .filter(|name| name.contains(".pre-v"))
+            .count()
+    };
+    let expected = with_untrusted_section(&format!("product-policy\n\n{long}"));
+
+    let CommandResult::Session(chat) = command(ask(&mut client, f.ephemeral_create()).await).result
+    else {
+        panic!("expected the temporary chat");
+    };
+    let (backups_before, blobs_before) = (backups(), listing(&blobs));
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&chat, 0))),
+        )
+        .await,
+    ));
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(system_text(&body), expected);
+    reply(
+        &mut stream,
+        &(delta(json!({"content":"done"}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(listing(&blobs), blobs_before);
+    assert_eq!(backups(), backups_before);
+
+    // A saved chat with the same prompt writes its blob and takes the
+    // journal's step for it, after a backup.
+    drop(client);
+    let mut client = Client::connect(&f.paths).await.unwrap();
+    let session = f.session(&mut client).await;
+    let backups_before = backups();
+    let (body, nodes) = turn(&mut client, &listener, &session).await;
+    assert_eq!(system_text(&body), expected);
+    let blob = system_patches(&nodes)
+        .into_iter()
+        .flat_map(|patch| &patch.sections)
+        .find_map(|(name, text)| (name == "custom_prompt").then(|| text.as_ref()?.blob())?)
+        .expect("the saved chat's prompt must be stored as a blob")
+        .clone();
+    assert_eq!(listing(&blobs), [blob.sha256]);
+    assert!(backups() > backups_before);
+    drop(client);
+    daemon.stop().await;
+}

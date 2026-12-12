@@ -451,10 +451,12 @@ async fn a_restored_prompt_blob_that_is_not_private_blocks_with_the_reason() {
     assert_eq!(server.finish().await.len(), 2);
 }
 
+/// A run stores long sections in the blob store it is given, which for a
+/// temporary chat is the chat's in-memory store. The daemon's choice of
+/// that store is tested in the runtime's `turn_execution` tests.
 #[tokio::test]
-async fn an_ephemeral_chat_keeps_a_long_prompt_in_memory() {
+async fn a_long_prompt_goes_to_the_blob_store_the_run_is_given() {
     let server = FakeServer::start(vec![answer("Ready.")]).await;
-    // A temporary chat's journal and blobs are both in memory.
     let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, false);
     let blobs = Arc::new(BlobStore::in_memory());
     fixture.executor.blobs = blobs.clone();
@@ -466,14 +468,6 @@ async fn an_ephemeral_chat_keeps_a_long_prompt_in_memory() {
         .unwrap()
         .clone();
     assert!(blobs.open_reader(&blob).is_ok());
-    assert!(files(&fixture.root.path().join("blobs")).is_empty());
-    assert!(
-        files(fixture.root.path())
-            .iter()
-            .all(|name| !name.contains("sqlite3")),
-        "{:?}",
-        files(fixture.root.path())
-    );
     let requests = server.finish().await;
     assert!(system_message(&requests[0]).ends_with(&long_prompt()));
 }
