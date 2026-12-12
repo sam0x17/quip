@@ -1,7 +1,8 @@
 //! Startup on an unmeasured host, the owner's case: the daemon runs the
 //! conservative 262,144-token context, the capacity banner offers `/probe`,
 //! and the collapsed startup listing has skill warnings. The banner takes
-//! two rows at 80 columns and the terminal adds no transcript notice of the
+//! two rows at 80 columns, also in its longest form under
+//! `auto_probe = "idle"`, and the terminal adds no transcript notice of the
 //! same ceiling, so the whole logo stays on an 80x24 screen, in fullscreen
 //! and in regular mode.
 
@@ -15,7 +16,7 @@ use super::{
 };
 use crate::{app::render::Clock, palette::TestPalette};
 use quip_types::{
-    CapacityStatus, CapacitySummary, DiagnosticSeverity, EngineBackend, MemoryMode,
+    AutoProbe, CapacityStatus, CapacitySummary, DiagnosticSeverity, EngineBackend, MemoryMode,
     ResourceCollision, ResourceDiagnostic, ResourceInventory, ResourceScope, SkillInfo,
 };
 
@@ -78,8 +79,9 @@ fn inventory() -> ResourceInventory {
     }
 }
 
-/// The daemon's capacity on an unmeasured Mac with 128 GiB.
-fn unmeasured() -> CapacityStatus {
+/// The daemon's capacity on an unmeasured Mac with 128 GiB, under
+/// `auto_probe`.
+fn unmeasured(auto_probe: AutoProbe) -> CapacityStatus {
     CapacityStatus {
         backend: EngineBackend::Omlx,
         current: Some(CapacitySummary {
@@ -93,14 +95,14 @@ fn unmeasured() -> CapacityStatus {
         run: None,
         work: None,
         health: None,
-        auto_probe: Default::default(),
+        auto_probe,
     }
 }
 
 /// A fullscreen terminal started on an empty chat in the project, with the
 /// updates the worker sends after it attaches: the chat's limits, its
-/// resources and the daemon's capacity.
-fn started() -> App {
+/// resources and the daemon's capacity under `auto_probe`.
+fn started(auto_probe: AutoProbe) -> App {
     let session_id = SessionId::new();
     let branch_id = BranchId::new();
     let mut app = App {
@@ -150,7 +152,7 @@ fn started() -> App {
         inventory: inventory(),
     });
     app.update(Update::Capacity {
-        status: Ok(Box::new(unmeasured())),
+        status: Ok(Box::new(unmeasured(auto_probe))),
         generation: Some("0193a0b0-0000-7000-8000-00000000000a".into()),
         requested: false,
     });
@@ -180,34 +182,59 @@ fn whole_logo_on_screen(app: &mut App, width: u16, height: u16) -> bool {
     fullscreen && first <= logo.start
 }
 
-/// The banner is on screen, the transcript holds no notice of the ceiling,
-/// and the whole logo stays above the listing and its skill warnings.
+/// The rows of the banner's text on a `width` x `height` screen, above its
+/// keys.
+fn banner_text_rows(app: &mut App, width: u16, height: u16) -> usize {
+    let rows = screen_text(app, width, height);
+    let start = rows
+        .iter()
+        .position(|row| row.starts_with(" Capacity not measured: "));
+    let keys = rows
+        .iter()
+        .position(|row| row.trim_end() == " /probe measure  esc dismiss");
+    match (start, keys) {
+        (Some(start), Some(keys)) if start < keys => keys - start,
+        _ => panic!("{width}x{height}: {rows:#?}"),
+    }
+}
+
+/// The banner is on screen in one row at 120 columns and two at 80, the
+/// transcript holds no notice of the ceiling, and the whole logo stays
+/// above the listing and its skill warnings. The goldens record the
+/// default `auto_probe = "prompt"`; the longer `"idle"` text is checked the
+/// same way without them.
 #[test]
 fn an_unmeasured_host_keeps_the_logo_on_screen_at_startup() {
     let _palette = TestPalette::Dark.install();
     let mut goldens = Goldens::new();
-    for (width, height) in SIZES {
-        let mut app = started();
-        assert!(app.probe.banner.is_some());
-        assert!(app.transcript.is_empty());
-        goldens.check("unmeasured-startup-01-banner", &mut app, width, height);
-        assert!(
-            whole_logo_on_screen(&mut app, width, height),
-            "{width}x{height}: {:#?}",
-            screen_text(&mut app, width, height)
-        );
-        let rows = screen_text(&mut app, width, height);
-        assert!(
-            rows.iter()
-                .any(|row| row.starts_with(" Capacity not measured: ")),
-            "{rows:#?}"
-        );
-        assert!(
-            rows.iter().any(|row| row.starts_with(
-                " 1 problem loading skills · 2 skills have differing copies; first copies used"
-            )),
-            "{rows:#?}"
-        );
+    for auto_probe in [AutoProbe::Prompt, AutoProbe::Idle] {
+        for (width, height) in SIZES {
+            let mut app = started(auto_probe);
+            assert!(app.probe.banner.is_some());
+            assert!(app.transcript.is_empty());
+            if auto_probe == AutoProbe::Prompt {
+                goldens.check("unmeasured-startup-01-banner", &mut app, width, height);
+            }
+            assert!(
+                whole_logo_on_screen(&mut app, width, height),
+                "{auto_probe:?} {width}x{height}: {:#?}",
+                screen_text(&mut app, width, height)
+            );
+            let most = if width >= 120 { 1 } else { 2 };
+            assert_eq!(
+                banner_text_rows(&mut app, width, height),
+                most,
+                "{auto_probe:?} {width}x{height}"
+            );
+            let rows = screen_text(&mut app, width, height);
+            assert!(
+                rows.iter().any(|row| row.starts_with(
+                    " 1 problem loading skills · 2 skills have differing copies; first copies \
+                     used"
+                )),
+                "{rows:#?}"
+            );
+        }
     }
     goldens.finish("unmeasured-startup-");
 }

@@ -5798,9 +5798,9 @@ one, is said once on the status line, not in the transcript. Once per daemon
 start, a chat on a managed engine whose automatic context is not measured
 shows `Capacity not measured: conservative 262,144-token context. /probe
 measures it (about 8 min).` above the editor, in one row at 120 columns and
-two at 80. With `auto_probe = "idle"` it reads `Measured after 10 idle min,
-or /probe now` in place of `/probe measures it`. The plan `/probe` opens gives
-the full duration, about 8 minutes, usually under 20, at most 45, before
+two at 80. With `auto_probe = "idle"` it reads `Daemon probes after 10 idle
+min; /probe now` in place of `/probe measures it`. The plan `/probe` opens
+gives the full duration, about 8 minutes, usually under 20, at most 45, before
 anything starts. Esc on an empty editor dismisses it for that daemon, also in
 terminals opened later.
 

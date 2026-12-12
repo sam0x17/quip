@@ -464,15 +464,15 @@ fn the_probe_offer_takes_one_row_at_120_columns_and_two_at_80() {
     assert_eq!(
         rows(idle, EngineBackend::Omlx, 120),
         [
-            " Capacity not measured: conservative 262,144-token context. Measured after 10 idle \
-             min, or /probe now (about 8 min)."
+            " Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
+             idle min; /probe now (about 8 min)."
         ]
     );
     assert_eq!(
         rows(idle, EngineBackend::LlamaCpp, 120),
         [
-            " Capacity not measured: conservative 262,144-token context. Measured after 10 idle \
-             min, or /probe now (about 2 min)."
+            " Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
+             idle min; /probe now (about 2 min)."
         ]
     );
     assert_eq!(
@@ -485,8 +485,8 @@ fn the_probe_offer_takes_one_row_at_120_columns_and_two_at_80() {
     assert_eq!(
         rows(idle, EngineBackend::Omlx, 80),
         [
-            " Capacity not measured: conservative 262,144-token context. Measured after 10",
-            " idle min, or /probe now (about 8 min).",
+            " Capacity not measured: conservative 262,144-token context. Daemon probes after",
+            " 10 idle min; /probe now (about 8 min).",
         ]
     );
 }
@@ -510,8 +510,8 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
     assert_eq!(
         app.probe.banner.as_deref(),
         Some(
-            "Capacity not measured: conservative 262,144-token context. Measured after 10 idle \
-             min, or /probe now (about 8 min)."
+            "Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
+             idle min; /probe now (about 8 min)."
         )
     );
     let mut measured = idle.clone();

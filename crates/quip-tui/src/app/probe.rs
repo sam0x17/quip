@@ -435,15 +435,15 @@ impl Probe {
         // One row at 120 columns and two at 80; `/probe` opens the plan,
         // which says how long the probe may take and what it interrupts.
         let measure = if status.auto_probe == AutoProbe::Idle {
-            "Measured after 10 idle min, or /probe now"
+            "Daemon probes after 10 idle min; /probe now"
         } else {
             "/probe measures it"
         };
         self.banner_key = Some(BannerKey::Offer(generation.clone()));
         self.banner = Some(format!(
-            "Capacity not measured: conservative {}-token context. {measure} ({}).",
+            "Capacity not measured: conservative {}-token context. {measure} (about {} min).",
             grouped(current.context_tokens),
-            typical_duration(status.backend)
+            ProbeTime::of(status.backend).typical_minutes
         ));
     }
 
@@ -650,7 +650,7 @@ impl Modal {
                         &format!(
                             "Measures the largest context this host holds and, while the \
                              instance count is automatic, how many instances fit. {}.",
-                            capitalized(duration(backend))
+                            capitalized(&duration(backend))
                         ),
                         " ",
                         width,
@@ -946,23 +946,35 @@ fn chat_name(name: &str) -> String {
     }
 }
 
-/// How long a probe takes on `backend`.
-fn duration(backend: EngineBackend) -> &'static str {
-    match backend {
-        EngineBackend::LlamaCpp => {
-            "about 2 minutes, 80 seconds more if the weights are read from disk, at most 20 \
-             minutes"
+/// How long a probe stops the model on a backend, as the daemon's plan
+/// says it: the banner gives the usual minutes, the `/probe` plan all of it.
+struct ProbeTime {
+    /// The minutes a probe usually takes.
+    typical_minutes: u64,
+    /// What follows `about N minutes` in the plan.
+    bounds: &'static str,
+}
+
+impl ProbeTime {
+    fn of(backend: EngineBackend) -> Self {
+        match backend {
+            EngineBackend::LlamaCpp => Self {
+                typical_minutes: 2,
+                bounds: "80 seconds more if the weights are read from disk, at most 20 minutes",
+            },
+            _ => Self {
+                typical_minutes: 8,
+                bounds: "usually under 20, at most 45",
+            },
         }
-        _ => "about 8 minutes, usually under 20, at most 45",
     }
 }
 
-/// The usual length of a full probe, for the banner.
-fn typical_duration(backend: EngineBackend) -> &'static str {
-    match backend {
-        EngineBackend::LlamaCpp => "about 2 min",
-        _ => "about 8 min",
-    }
+/// How long a probe takes on `backend`: `about 8 minutes, usually under 20,
+/// at most 45` on a Mac.
+fn duration(backend: EngineBackend) -> String {
+    let time = ProbeTime::of(backend);
+    format!("about {} minutes, {}", time.typical_minutes, time.bounds)
 }
 
 fn capitalized(text: &str) -> String {
