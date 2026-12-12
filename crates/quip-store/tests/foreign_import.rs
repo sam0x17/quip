@@ -564,6 +564,24 @@ fn malformed_imports_are_refused_whole() {
     let mut read_only = with_checkpoint(prepared(&journal, b"x\n", 2));
     read_only.read_only = true;
     cases.push(("fitted read-only", read_only));
+    // An import takes no system-blobs step, so its checkpoint holds text.
+    let mut blob_section = with_checkpoint(prepared(&journal, b"x\n", 2));
+    blob_section
+        .checkpoint
+        .as_mut()
+        .unwrap()
+        .system_checkpoint
+        .sections = vec![(
+        "custom_prompt".into(),
+        Some(SectionText::Blob {
+            blob: BlobRef {
+                sha256: "a".repeat(64),
+                byte_length: 70_000,
+                media_type: SECTION_MEDIA_TYPE.into(),
+            },
+        }),
+    )];
+    cases.push(("blob section", blob_section));
     let mut path = prepared(&journal, b"x\n", 1);
     path.source_file = "../escape.jsonl".into();
     cases.push(("path as file name", path));

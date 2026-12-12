@@ -11,15 +11,16 @@ use quip_runtime::EnvironmentStore;
 use quip_store::{AgentActor, AgentPolicy, BlobStore, Store};
 use quip_types::{
     AgentCommand, AgentCommandResult, AgentPermissions, AgentRequest, AgentWorkspace, BranchId,
-    Command, CommandId, CommandRequest, CommandResult, NodeId, NodePayload, Revision, RunLease,
-    RunState, SessionId, SpawnAgent, TimestampMs, ToolFlags,
+    Command, CommandId, CommandRequest, CommandResult, MAX_SECTION_BLOB_BYTES, NodeId, NodePayload,
+    Revision, RunLease, RunState, SECTION_MEDIA_TYPE, SectionText, SessionId, SpawnAgent,
+    SystemPatch, TimestampMs, ToolFlags,
 };
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 
 /// Changes whenever [`StoreSink`] writes the same history differently: the
 /// commands it issues, their IDs (`COMMAND_SEED`) or what it adds beside
 /// the history. Fixture keys include it.
-pub const SINK_VERSION: u32 = 4;
+pub const SINK_VERSION: u32 = 5;
 /// Seeds the command IDs, so a rebuilt journal has the same receipts.
 const COMMAND_SEED: u64 = 0xc0aa_a11d;
 /// Seeds the IDs of the chat [`StoreSink::activate_schema`] archives.
@@ -113,7 +114,9 @@ impl<'a> StoreSink<'a> {
     /// override takes the environment binding step, and clearing an override
     /// the chat never had binds it to the directory it already records. The
     /// chat is created with a tool selection, `--no-mcp`, since only the
-    /// first non-default tool flags take the chat tools step.
+    /// first non-default tool flags take the chat tools step, and given a
+    /// system section stored as a blob, since only such a record takes the
+    /// system-blobs step.
     /// Archiving the chat cancels the child before any turn, so nothing is
     /// left to run. The fixture builder checks that the journal reached
     /// `SCHEMA_VERSION`. The chat is a minute older than every generated one,
@@ -185,6 +188,29 @@ impl<'a> StoreSink<'a> {
             return Err(mismatch(
                 "SetSessionCwdOverride returned another result".into(),
             ));
+        }
+        let section = self.blobs.put(
+            b"Synthetic schema section".as_slice(),
+            SECTION_MEDIA_TYPE,
+            MAX_SECTION_BLOB_BYTES as u64,
+        )?;
+        let command = Command::AppendNode {
+            session_id: id,
+            branch_id,
+            expected_revision: self.store.get_branch(branch_id)?.context_revision,
+            id: NodeId(clock.uuid()),
+            payload: NodePayload::SystemPatch(SystemPatch {
+                sections: vec![("schema".into(), Some(SectionText::Blob { blob: section }))],
+                ..SystemPatch::default()
+            }),
+            lease: None,
+            consume_mail: None,
+        };
+        if !matches!(
+            self.execute(command, clock.tick())?,
+            CommandResult::Node { .. }
+        ) {
+            return Err(mismatch("AppendNode returned another result".into()));
         }
         let expected_revision = self.store.get_session(id)?.metadata_revision;
         let command = Command::ArchiveSession {
@@ -564,8 +590,9 @@ mod tests {
             journal.locations.clone(),
         );
         sink.activate_schema().unwrap();
-        // The chat, the agent, the cleared override and the archive.
-        assert_eq!(sink.commands(), 4);
+        // The chat, the agent, the cleared override, the blob section and
+        // the archive.
+        assert_eq!(sink.commands(), 5);
         let listed = journal.store.list_sessions(10).unwrap();
         assert!(
             listed.is_empty(),

@@ -228,6 +228,9 @@ fn apply_with_waiting(
             if let NodePayload::AgentMail { items, .. } = payload {
                 agents::validate_mail_context(c, *session_id, items, consumption)?;
             }
+            if section_blobs(payload).next().is_some() && !schema::system_blobs_active(c)? {
+                request_steps(steps)?.system_blobs()?;
+            }
             let node = ConversationNode {
                 id: *id,
                 session_id: *session_id,
@@ -1259,8 +1262,31 @@ pub(crate) fn validate_content(payload: &NodePayload) -> Result<()> {
     Ok(())
 }
 
+/// The system sections of a record that are stored as blobs: a system
+/// patch's and a compaction checkpoint's.
+pub(crate) fn section_blobs(payload: &NodePayload) -> impl Iterator<Item = &BlobRef> {
+    let patch = match payload {
+        NodePayload::SystemPatch(patch) => Some(patch),
+        NodePayload::Compaction {
+            system_checkpoint, ..
+        } => Some(system_checkpoint),
+        _ => None,
+    };
+    patch
+        .into_iter()
+        .flat_map(|patch| &patch.sections)
+        .filter_map(|(_, text)| text.as_ref()?.blob())
+}
+
 fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Result<()> {
     validate_content(payload)?;
+    if section_blobs(payload).any(|blob| {
+        blob.media_type != SECTION_MEDIA_TYPE || blob.byte_length > MAX_SECTION_BLOB_BYTES as u64
+    }) {
+        return Err(StoreError::Invalid(format!(
+            "a system section stored as a blob requires {SECTION_MEDIA_TYPE} and at most 2MiB"
+        )));
+    }
     match payload {
         NodePayload::InterruptedAssistant {
             run_id,

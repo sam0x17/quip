@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("agents/owed.sql"),
     include_str!("environment_binding.sql"),
     include_str!("chat_tools.sql"),
+    include_str!("system_blobs.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const LEGACY_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -49,6 +50,9 @@ pub(super) const AGENT_OWED_TURN_SCHEMA_VERSION: u32 = 16;
 pub(super) const ENVIRONMENT_BINDING_SCHEMA_VERSION: u32 = 17;
 /// Each chat's saved tool flags.
 pub(super) const CHAT_TOOLS_SCHEMA_VERSION: u32 = 18;
+/// System sections stored as blobs: records may hold a section as a blob
+/// reference.
+pub(super) const SYSTEM_BLOBS_SCHEMA_VERSION: u32 = 19;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -260,6 +264,27 @@ impl<'a> Steps<'a> {
             MIGRATIONS,
         )
     }
+
+    pub(super) fn system_blobs(self) -> Result<()> {
+        activate_system_blobs(self.tx, self.path)
+    }
+}
+
+/// Whether the journal has taken the system-blobs step, so its records may
+/// hold a system section as a blob reference.
+pub(super) fn system_blobs_active(connection: &Connection) -> Result<bool> {
+    Ok(version(connection)? >= SYSTEM_BLOBS_SCHEMA_VERSION)
+}
+
+/// The first record with a system section stored as a blob takes this step.
+pub(super) fn activate_system_blobs(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        SYSTEM_BLOBS_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
 }
 
 pub(super) fn activate_goals(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
@@ -1667,6 +1692,114 @@ mod tests {
                 revision: 3,
                 flags: tool_flags(&["bash"]),
             }
+        );
+    }
+
+    #[test]
+    fn the_system_blobs_step_is_the_system_blobs_migration() {
+        const {
+            assert!(SCHEMA_VERSION >= SYSTEM_BLOBS_SCHEMA_VERSION);
+            assert!(SYSTEM_BLOBS_SCHEMA_VERSION > CHAT_TOOLS_SCHEMA_VERSION);
+        }
+        assert_eq!(
+            MIGRATIONS[(SYSTEM_BLOBS_SCHEMA_VERSION - BASE_SCHEMA_VERSION - 1) as usize],
+            include_str!("system_blobs.sql")
+        );
+    }
+
+    /// Only the first record with a system section stored as a blob takes
+    /// the system-blobs step, once, after a backup; text sections and a
+    /// refused reference take none. A build from before the step refuses
+    /// the journal without changing it.
+    #[test]
+    fn the_first_blob_section_upgrades_the_previous_journal_once() {
+        let released = Released::at(CHAT_TOOLS_SCHEMA_VERSION);
+        let mut store = Store::open(&released.path).unwrap();
+        let earlier = CHAT_TOOLS_SCHEMA_VERSION;
+        let CommandResult::Session(chat) = store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: SessionId::new(),
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: "/project".into(),
+                    name: "Chat".into(),
+                    environment: None,
+                    tools: None,
+                }),
+                1,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected a chat");
+        };
+        let blob = |media_type: &str| SectionText::Blob {
+            blob: BlobRef {
+                sha256: "a".repeat(64),
+                byte_length: 70_000,
+                media_type: media_type.into(),
+            },
+        };
+        let mut revision = 0;
+        let mut append = |store: &mut Store, text: SectionText| {
+            let appended = store.execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: chat.id,
+                    branch_id: chat.active_branch,
+                    expected_revision: revision,
+                    id: NodeId::new(),
+                    payload: NodePayload::SystemPatch(SystemPatch {
+                        sections: vec![("custom_prompt".into(), Some(text))],
+                        ..SystemPatch::default()
+                    }),
+                    lease: None,
+                    consume_mail: None,
+                }),
+                2,
+            );
+            if appended.is_ok() {
+                revision += 1;
+            }
+            appended
+        };
+        append(&mut store, "short".into()).unwrap();
+        assert!(matches!(
+            append(&mut store, blob("text/plain")),
+            Err(StoreError::Invalid(message)) if message.contains("stored as a blob")
+        ));
+        assert_eq!(version(&store.connection).unwrap(), earlier);
+        assert!(released.backups().is_empty());
+
+        append(&mut store, blob(SECTION_MEDIA_TYPE)).unwrap();
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            SYSTEM_BLOBS_SCHEMA_VERSION
+        );
+        assert_eq!(schema_objects(&store.connection), current_schema_objects());
+        append(&mut store, blob(SECTION_MEDIA_TYPE)).unwrap();
+        let saved = released.backups();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(
+            saved[0].starts_with(&format!("journal.sqlite3.pre-v{earlier}-")),
+            "{saved:?}"
+        );
+
+        drop(store);
+        let bytes = std::fs::read(&released.path).unwrap();
+        assert!(matches!(
+            validate(&read_only(&released.path).unwrap(), earlier),
+            Err(StoreError::UnsupportedSchema { found, supported })
+                if found == SYSTEM_BLOBS_SCHEMA_VERSION && supported == earlier
+        ));
+        assert_eq!(std::fs::read(&released.path).unwrap(), bytes);
+        let store = Store::open(&released.path).unwrap();
+        assert_eq!(
+            store
+                .read_branch(chat.active_branch, None, 10)
+                .unwrap()
+                .len(),
+            3
         );
     }
 
