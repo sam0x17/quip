@@ -240,7 +240,66 @@ fn terminal_preferences_are_written_by_leaf_in_their_own_table() {
     settings.ui.terminal = TerminalPreferences::default();
     let restored = store.update(&narrowed.stamp, settings).unwrap();
     assert!(!restored.toml.contains("hyperlinks"));
+    assert!(!restored.toml.contains("[ui"), "{}", restored.toml);
+    assert!(
+        restored.toml.contains("# No OSC 8 here."),
+        "{}",
+        restored.toml
+    );
     assert!(restored.settings.ui.is_default());
+}
+
+/// A build from before `[ui.terminal]` refuses the table even when it is
+/// empty, so a whole save drops it once it holds only defaults, unless a
+/// comment sits on its header.
+#[test]
+fn an_emptied_terminal_table_is_removed_unless_it_carries_a_comment() {
+    let root = tempfile::tempdir().unwrap();
+    let before_end = |document: &str, table: &str| {
+        document.replace(
+            "# End of local settings.",
+            &format!("{table}\n# End of local settings."),
+        )
+    };
+    let document = before_end(COMMENTED, "[ui.terminal]\nhyperlinks = true\n");
+    let (store, saved) = store_with(root.path(), &document);
+    assert_eq!(saved.settings.ui.terminal.hyperlinks, AutoBool::On);
+    let mut settings = saved.settings.clone();
+    settings.ui.terminal = TerminalPreferences::default();
+    let reset = store.update(&saved.stamp, settings).unwrap();
+    assert!(!reset.toml.contains("[ui"), "{}", reset.toml);
+    assert!(reset.toml.contains("# End of local settings."));
+
+    // An empty table left by hand goes at the next save of anything else.
+    let empty = store
+        .update_document(&reset.stamp, &before_end(&reset.toml, "[ui.terminal]\n"))
+        .unwrap();
+    assert!(empty.toml.contains("[ui.terminal]"));
+    let mut settings = empty.settings.clone();
+    settings.external_editor = Some("vi".into());
+    let saved = store.update(&empty.stamp, settings).unwrap();
+    assert!(!saved.toml.contains("[ui"), "{}", saved.toml);
+
+    // A comment on the header is the user's, so the table stays with it.
+    let commented = store
+        .update_document(
+            &saved.stamp,
+            &before_end(
+                &saved.toml,
+                "# Links off over SSH.\n[ui.terminal]\nhyperlinks = false\n",
+            ),
+        )
+        .unwrap();
+    let mut settings = commented.settings.clone();
+    settings.ui.terminal.hyperlinks = AutoBool::Auto;
+    let kept = store.update(&commented.stamp, settings).unwrap();
+    assert!(
+        kept.toml.contains("# Links off over SSH.\n[ui.terminal]\n"),
+        "{}",
+        kept.toml
+    );
+    assert!(!kept.toml.contains("hyperlinks"));
+    assert!(kept.settings.ui.is_default());
 }
 
 #[test]

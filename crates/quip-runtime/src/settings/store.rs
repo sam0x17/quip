@@ -554,8 +554,9 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
 /// gone, and keeps their comments at the end. A build without such a table
 /// refuses it even when it is empty. `along` limits this to the tables on
 /// that key path. A table the merge keeps, such as `[agents]` or `[skills]`,
-/// stays even when empty, and so does an empty `[tools]` with a comment on
-/// it; one without a comment goes, as a build before `[tools]` refuses it.
+/// stays even when empty, and so does an empty `[tools]` or `[ui.terminal]`
+/// with a comment on it; one without a comment goes, as a build from before
+/// that table refuses it.
 fn without_empty_tables(
     document: String,
     along: Option<&[toml_edit::Key]>,
@@ -563,13 +564,12 @@ fn without_empty_tables(
     let settings = Settings::from_toml(&document)?;
     let mut written = settings_for_merge(&settings)?;
     let mut pruned = parse_document(&document)?;
-    if settings.tools.is_default()
-        && let Some((key, item)) = pruned.as_table().get_key_value("tools")
-    {
-        let mut comments = String::new();
-        keep_comments(key, item, &mut comments);
-        if comments.is_empty() {
-            written.remove("tools");
+    for (path, default) in [
+        (&["tools"][..], settings.tools.is_default()),
+        (&["ui", "terminal"][..], settings.ui.terminal.is_default()),
+    ] {
+        if default && !commented_table(pruned.as_table(), path) {
+            remove_table(written.as_table_mut(), path);
         }
     }
     let mut comments = String::new();
@@ -623,6 +623,40 @@ fn drop_empty_tables(
             existing.remove(&name);
         }
     }
+}
+
+/// Whether `document` has the table at `path` with a comment on its header.
+fn commented_table(document: &dyn TableLike, path: &[&str]) -> bool {
+    let Some((name, parents)) = path.split_last() else {
+        return false;
+    };
+    let mut table = document;
+    for parent in parents {
+        match table.get(parent).and_then(Item::as_table_like) {
+            Some(child) => table = child,
+            None => return false,
+        }
+    }
+    table.get_key_value(name).is_some_and(|(key, item)| {
+        let mut comments = String::new();
+        keep_comments(key, item, &mut comments);
+        !comments.is_empty()
+    })
+}
+
+/// Removes the table at `path` from `document`, if it is there.
+fn remove_table(document: &mut dyn TableLike, path: &[&str]) {
+    let Some((name, parents)) = path.split_last() else {
+        return;
+    };
+    let mut table = document;
+    for parent in parents {
+        match table.get_mut(parent).and_then(Item::as_table_like_mut) {
+            Some(child) => table = child,
+            None => return,
+        }
+    }
+    table.remove(name);
 }
 
 /// Collects the comments on an entry about to be removed.

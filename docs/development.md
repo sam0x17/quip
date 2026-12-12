@@ -1481,7 +1481,9 @@ that contains one, even an empty one, and names it, so remove them before
 rolling back. A build that has the tables but does not read `[ui]` accepts the
 table and ignores it, and reports its apply class as `unused`. A build from
 before `[ui.terminal]` refuses a file that has it, even an empty one, and
-names `terminal`, so remove the table before rolling back to one.
+names `terminal`, so remove the table before rolling back to one. A save that
+returns its last key to the default removes the table unless a comment sits on
+its header.
 `[thinking].default` takes any of seven levels, `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
 whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
