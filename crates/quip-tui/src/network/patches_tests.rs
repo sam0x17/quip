@@ -151,15 +151,11 @@ async fn patches_are_fetched_two_at_a_time_in_order_while_the_refresh_keeps_its_
         let (mut worker, mut rx) = attached(paths, &session, &branch);
         worker.want_patches(session.id, ids.clone(), 0);
 
-        // The first patch is slow. The refresh does not wait for it.
+        // The first patch is slow: the daemon holds its answer until the
+        // refreshes are done, so a refresh that waited for it would never
+        // return, however fast or slow the machine.
         for _ in 0..4 {
-            let started = std::time::Instant::now();
             worker.refresh().await.unwrap();
-            assert!(
-                started.elapsed() < Duration::from_millis(250),
-                "{:?}",
-                started.elapsed()
-            );
         }
         let received = patches(&mut rx, 29).await;
         assert!(received.iter().all(|(_, drawn)| *drawn));
