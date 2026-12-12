@@ -2288,9 +2288,16 @@ fn a_click_on_the_trust_row_toggles_the_listing_beside_a_progress_row() {
         view: Box::new(untrusted_with_more(session_id)),
         read: crate::network::trust::Read::Attached,
     });
+    // A stopped clock, so the progress row's elapsed time stays `(0s)`
+    // however long the test takes.
+    const NOW: u64 = 1_800_000_000_000;
+    app.clock = super::super::render::Clock::Fixed {
+        since_start: std::time::Duration::ZERO,
+        now_ms: NOW,
+    };
     app.connection = Some(crate::network::ConnectionView {
         transition: quip_runtime::daemon_state::DaemonTransition::Restarting,
-        since_ms: app.clock.now_ms(),
+        since_ms: NOW,
         draining: false,
     });
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
@@ -2331,7 +2338,8 @@ fn a_click_on_the_trust_row_toggles_the_listing_beside_a_progress_row() {
     };
     // The count row, the skill warnings' row, then the trust row, which
     // breaks between its counts; the hint follows the count of resources
-    // the trust view left out, short of the scrollbar's column.
+    // the trust view left out. These rows are too short to reach the
+    // scrollbar's column, which the 80x24 golden covers.
     let loaded = screen_row(&terminal, " Loaded 2 skills");
     let problems = screen_row(&terminal, " 1 problem loading skills");
     let trust = screen_row(&terminal, " Project resources ignored until trusted");
