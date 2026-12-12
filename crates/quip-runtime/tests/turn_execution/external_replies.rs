@@ -1,6 +1,8 @@
 //! External mail that expects a reply and that a one-turn answer run read
-//! (gent-host). Such a run refuses MCP tools, so it cannot reply through the
-//! service that delivered the mail. The mail stays unread and its reply
+//! first (gent-host): mail the run staged, mail delivered while it ran, or
+//! mail a full turn staged before the user stopped it. Such a run refuses
+//! MCP tools, so it cannot reply through the service that delivered the
+//! mail. The mail stays unread and its reply
 //! owed; the chat's next full turn asks for that reply once, by message ID
 //! and sender, with the body in its context, under the chat's own
 //! permissions. Nothing starts a turn for it, and a crash in between keeps
@@ -468,4 +470,160 @@ async fn mail_that_expects_no_reply_is_read_in_the_answer_run() {
     assert_eq!(note_nodes(client, &answered.root).await, 0);
     assert!(gent_calls(&fixture).is_empty());
     answered.daemon.stop().await;
+}
+
+/// External mail that wakes the chat, whose turn the user stops before its
+/// model answers, is first read by the one-turn answer run that a child's
+/// question starts next. That run cannot reply through the delivering
+/// service, so the reply stays owed as if the run had staged the mail: the
+/// mail stays held for the user's resume, and the resume asks for the reply
+/// once and offers the Gent tool.
+#[tokio::test]
+async fn a_reply_is_owed_when_an_answer_run_reads_mail_a_stopped_turn_staged() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let config = configure(&fixture, &endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+
+    // The mail wakes the idle root, whose turn the user stops while its
+    // model request is open.
+    let letter = letter(root.id, EXTERNAL, true);
+    let receipt = accepted(deliver(&mut client, &letter).await);
+    assert_eq!(receipt.disposition, ExternalDisposition::StartedTurn);
+    let run = get_run(&mut client, receipt.run_id.expect("the started run")).await;
+    let (_call, woken) = request(&listener).await;
+    assert!(contents(&woken).contains(EXTERNAL), "{}", contents(&woken));
+    assert!(offered(&woken).contains(&REPLY_TOOL.to_owned()));
+    pause_run(&mut client, &run).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Paused
+    );
+    assert_eq!(state(&mut client, &letter).await, MailState::Staged);
+    let cursor = mailbox(&mut client, root.id).await;
+    assert!(cursor.read < cursor.consumed, "{cursor:?}");
+
+    // A child's question starts an answer run, whose model is the first to
+    // answer the external mail.
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    let read = contents(&body);
+    assert!(
+        read.contains("You are paused by the user. Quip woke you for one turn"),
+        "{read}"
+    );
+    assert!(read.contains(QUESTION), "{read}");
+    assert!(read.contains(EXTERNAL), "{read}");
+    assert_eq!(notes(&body, &letter), 0);
+    say(&mut call, "The value is 42; I continue when resumed.").await;
+    let returned = stopped_run(&mut client, root.id).await;
+    assert_eq!((returned.id, returned.state), (run.id, RunState::Paused));
+    assert_owed(&mut client, root.id, &letter).await;
+    assert_eq!(note_nodes(&mut client, &root).await, 0);
+    quiet(&listener).await;
+
+    // The resume asks for the reply once, with the Gent tool.
+    resume_run(&mut client, &returned).await;
+    let (mut call, body) = request(&listener).await;
+    assert_eq!(notes(&body, &letter), 1, "{}", contents(&body));
+    assert!(offered(&body).contains(&REPLY_TOOL.to_owned()));
+    let arguments = json!({"message_id": letter.message_id, "body": "Friday."});
+    reply(&mut call, &tool("gent-reply", REPLY_TOOL, arguments)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(contents(&body).contains("Reply sent."), "{body}");
+    say(&mut call, "Replied through Gent.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(gent_calls(&fixture), vec![format!("reply {}", root.id)]);
+    assert_eq!(state(&mut client, &letter).await, MailState::Read);
+    assert_eq!(note_nodes(&mut client, &root).await, 1);
+    quiet(&listener).await;
+    daemon.stop().await;
+}
+
+/// External mail delivered while a one-turn answer run is live joins that
+/// run before its next model request, as other mail does. Its node carries
+/// no framing, yet it tells the model that the reply waits for the next
+/// full turn, never to use tools the run refuses; and the reply stays owed
+/// to the resume, which asks for it once.
+#[tokio::test]
+async fn external_mail_that_joins_a_live_answer_run_waits_for_the_full_turn() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let config = configure(&fixture, &endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let run = start_turn(&mut client, &root).await;
+    let (_call, _) = request(&listener).await;
+    pause_run(&mut client, &run).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Paused
+    );
+
+    // The child's question starts an answer run; the mail arrives while its
+    // first request is open.
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!contents(&body).contains(EXTERNAL));
+    let letter = letter(root.id, EXTERNAL, true);
+    let receipt = accepted(deliver(&mut client, &letter).await);
+    assert_eq!(receipt.disposition, ExternalDisposition::Queued);
+    assert_eq!(receipt.run_id, Some(run.id));
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, body) = request(&listener).await;
+    let read = contents(&body);
+    assert!(read.contains(EXTERNAL), "{read}");
+    assert!(
+        read.contains(&format!(
+            "This message expects a reply, which this one-turn run cannot send: it refuses the tools of the service that delivered it. Reply at your next full turn with those tools, giving message_id {}.",
+            letter.message_id
+        )),
+        "{read}"
+    );
+    assert!(
+        read.contains("(reply at your next full turn, through its service)."),
+        "{read}"
+    );
+    assert!(
+        !read.contains("reply with the tools of the service"),
+        "{read}"
+    );
+    say(&mut call, "The value is 42; I continue when resumed.").await;
+    let returned = stopped_run(&mut client, root.id).await;
+    assert_eq!((returned.id, returned.state), (run.id, RunState::Paused));
+    assert_owed(&mut client, root.id, &letter).await;
+    assert!(gent_calls(&fixture).is_empty());
+    quiet(&listener).await;
+
+    resume_run(&mut client, &returned).await;
+    let (mut call, body) = request(&listener).await;
+    assert_eq!(notes(&body, &letter), 1, "{}", contents(&body));
+    assert!(offered(&body).contains(&REPLY_TOOL.to_owned()));
+    say(&mut call, "I will reply in a moment.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(state(&mut client, &letter).await, MailState::Read);
+    assert_eq!(note_nodes(&mut client, &root).await, 1);
+    quiet(&listener).await;
+    daemon.stop().await;
 }
