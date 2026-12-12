@@ -564,9 +564,9 @@ struct App {
     connection: Option<network::ConnectionView>,
     /// The footer's note on the user service's update queue.
     service_notice: Option<String>,
-    /// The conservative context ceiling and reason this process last
-    /// announced, so each is said once.
-    conservative_context: Option<(u64, String)>,
+    /// The conservative context ceiling this process last announced, or
+    /// found as it attached the chat, so each is said once.
+    conservative_context: Option<u64>,
     /// Capacity, the `/probe` modal, its footer segment and the banner.
     probe: probe::Probe,
     rows: Vec<PickerRow>,
@@ -2861,61 +2861,111 @@ mod tests {
         });
     }
 
+    /// The conservative ceiling notice, as the transcript draws it at
+    /// `width` columns.
+    pub(super) fn ceiling_notice(app: &mut App, width: u16) -> Vec<String> {
+        let rows: Vec<String> = app
+            .transcript
+            .rows(width)
+            .iter()
+            .map(|row| row.to_string().trim_end().to_owned())
+            .collect();
+        let Some(start) = rows
+            .iter()
+            .rposition(|row| row.starts_with(" Context ceiling: "))
+        else {
+            return Vec::new();
+        };
+        rows[start..]
+            .iter()
+            .take_while(|row| !row.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// Make `state` the unmeasured host's conservative 262,144 tokens,
+    /// below the 1,048,576 configured.
+    pub(super) fn conservative(state: &mut ChatModelState) {
+        state.context_limit = 262_144;
+        state.display.context_tokens = 262_144;
+        state.context_choices = vec![16_384, 32_768, 65_536, 131_072, 262_144];
+        state.context_reason =
+            "conservative automatic limit; not measured on this host; configured 1,048,576".into();
+        state.context_conservative = true;
+    }
+
     /// A daemon at an unmeasured host's conservative ceiling is announced
-    /// once, with the compaction it causes and `quip probe`, including one
+    /// once, with the compaction it causes and `/probe`, including one
     /// that an automatic update relaunched below the previous limit; a
-    /// measured or configured ceiling is not.
+    /// measured or configured ceiling is not, nor a new reason for the same
+    /// ceiling. The notice takes one row at 120 columns and two at 80, and
+    /// `/model` still says why the daemon chose the ceiling.
     #[test]
     fn a_conservative_context_ceiling_is_announced_once_per_ceiling() {
-        let announced = |app: &mut App| -> Vec<String> {
+        let announced = |app: &mut App| -> usize {
             app.transcript
                 .rows(2_000)
                 .iter()
-                .map(ToString::to_string)
-                .filter(|row| row.contains("conservative default"))
-                .collect()
+                .filter(|row| row.to_string().contains("Context ceiling: "))
+                .count()
         };
         let mut app = attached();
         let mut state = model_state(&app);
         // The daemon before the update ran the configured limit.
         chat_model_update(&mut app, &state, None);
-        assert!(announced(&mut app).is_empty());
+        assert_eq!(announced(&mut app), 0);
 
         // The relaunched daemon runs the fallback; refreshes repeat it.
-        let conservative = |state: &mut ChatModelState| {
-            state.context_limit = 262_144;
-            state.display.context_tokens = 262_144;
-            state.context_choices = vec![16_384, 32_768, 65_536, 131_072, 262_144];
-            state.context_reason =
-                "conservative automatic limit; not measured on this host; configured 1,048,576"
-                    .into();
-            state.context_conservative = true;
-        };
         conservative(&mut state);
         chat_model_update(&mut app, &state, None);
         chat_model_update(&mut app, &state, None);
-        let shown = announced(&mut app);
-        assert_eq!(shown.len(), 1, "{shown:?}");
-        assert!(
-            shown[0].contains(
-                "Context ceiling: 262,144 tokens, a conservative default until `quip probe` \
-                 measures this hardware (conservative automatic limit; not measured on this \
-                 host; configured 1,048,576). A chat longer than 262,144 tokens compacts at its \
-                 next turn, which replaces older messages with a summary. Run `quip probe` in a \
-                 terminal"
-            ),
-            "{}",
-            shown[0]
+        assert_eq!(announced(&mut app), 1);
+        assert_eq!(
+            ceiling_notice(&mut app, 120),
+            [
+                " Context ceiling: 262,144 tokens, a conservative default until /probe measures \
+                 it. A longer chat compacts next turn."
+            ]
         );
+        assert_eq!(
+            ceiling_notice(&mut app, 80),
+            [
+                " Context ceiling: 262,144 tokens, a conservative default until /probe measures",
+                " it. A longer chat compacts next turn.",
+            ]
+        );
+        // The daemon's reason, which the notice leaves out, is in `/model`.
+        let (actions, _messages) = mpsc::channel(8);
+        app.command("/model", &actions);
+        let panel = panel_text(&app, 120)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            panel.contains(
+                "Effective ceiling 262,144 tokens (conservative automatic limit; not measured on \
+                 this host; configured 1,048,576)."
+            ),
+            "{panel}"
+        );
+        app.models.modal = None;
+        // A new reason for the same ceiling, which the notice does not name,
+        // is not said again.
+        state.context_reason =
+            "conservative automatic limit; the saved measurement is unusable; configured \
+             1,048,576"
+                .into();
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(announced(&mut app), 1);
 
         // A measurement ends it, and a later fallback is announced again.
         state.context_conservative = false;
         state.context_reason = "measured on 2026-12-09; configured 1,048,576".into();
         chat_model_update(&mut app, &state, None);
-        assert_eq!(announced(&mut app).len(), 1);
+        assert_eq!(announced(&mut app), 1);
         conservative(&mut state);
         chat_model_update(&mut app, &state, None);
-        assert_eq!(announced(&mut app).len(), 2);
+        assert_eq!(announced(&mut app), 2);
     }
 
     #[test]

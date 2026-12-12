@@ -7,7 +7,7 @@
 //! level, as Enter does, and opens the default thinking level for new chats
 //! in `/settings` on that level.
 
-use super::{App, input::dialog_key, keys, render::format_tokens};
+use super::{App, input::dialog_key, keys, probe::compaction_trigger, render::format_tokens};
 use crate::{editor::Editor, network::Action, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
@@ -471,6 +471,8 @@ impl App {
             .state
             .as_ref()
             .map(|state| state.preferences.revision);
+        // The first state since the chat was attached, as at startup.
+        let attached = self.models.state.is_none();
         if let Some(state) = state {
             self.models.state = Some(state);
         }
@@ -505,7 +507,7 @@ impl App {
             }
             return;
         }
-        self.announce_conservative_context();
+        self.announce_conservative_context(attached);
         let Some(state) = &self.models.state else {
             return;
         };
@@ -556,12 +558,19 @@ impl App {
         }
     }
 
-    /// Say once per ceiling and reason that the daemon runs an unmeasured
-    /// host's conservative automatic context, what it does to a longer chat
-    /// and how to measure. A daemon that an automatic update restarted with
-    /// a lower ceiling is announced at the next refresh, before the chat's
-    /// next turn compacts it.
-    fn announce_conservative_context(&mut self) {
+    /// Say once per ceiling that the daemon runs an unmeasured host's
+    /// conservative automatic context, what it does to a longer chat and
+    /// that `/probe` measures. A daemon that an automatic update restarted
+    /// with a lower ceiling is announced at the next refresh, before the
+    /// chat's next turn compacts it. A new reason for the same ceiling, which
+    /// the notice does not name, is not said again.
+    ///
+    /// The state a chat starts or is attached with is recorded as said
+    /// without a notice: the capacity banner, when it is offered, says the
+    /// host is unmeasured, and the footer and `/model` show the ceiling. Only
+    /// a chat already past its compaction point, which its next turn
+    /// compacts, is told then.
+    fn announce_conservative_context(&mut self, attached: bool) {
         let Some(state) = self.models.state.as_ref() else {
             return;
         };
@@ -570,21 +579,24 @@ impl App {
             self.conservative_context = None;
             return;
         }
-        let announced = (state.context_limit, state.context_reason.clone());
-        if self.conservative_context.as_ref() == Some(&announced) {
+        let limit = state.context_limit;
+        let changed = self.conservative_context != Some(limit);
+        self.conservative_context = Some(limit);
+        let say = if attached {
+            compacts_next_turn(state, self.context_used())
+        } else {
+            changed
+        };
+        if !say {
             return;
         }
-        let limit = grouped(state.context_limit);
-        let message = format!(
-            "Context ceiling: {limit} tokens, a conservative default until `quip probe` \
-             measures this hardware ({}). A chat longer than {limit} tokens compacts at its \
-             next turn, which replaces older messages with a summary. Run `quip probe` in a \
-             terminal to measure the largest context this hardware holds; the model stops \
-             while it measures.",
-            safe_text(&state.context_reason)
-        );
-        self.conservative_context = Some(announced);
-        self.notice(message);
+        // One row at 120 columns and two at 80. Why the daemon chose the
+        // ceiling stays in `/model`, `/session` and `/settings`.
+        self.notice(format!(
+            "Context ceiling: {} tokens, a conservative default until /probe measures it. A \
+             longer chat compacts next turn.",
+            grouped(limit)
+        ));
     }
 
     pub(super) fn apply_requested_chat_model(&mut self, actions: &mpsc::Sender<Action>) {
@@ -1746,6 +1758,28 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 /// "66k" or "max (1.0M)" for status lines, in the footer's token format;
 /// "1M" or "default (400K)" for an external model.
+/// Whether a chat whose last request used `used` tokens of context compacts
+/// at its next turn, as the `/probe` result reckons it: past the compaction
+/// point the daemon reports for the chat's window, its own ceiling within
+/// the host's, or, from a daemon that reports none, past that window less
+/// the agent's reserve. With automatic compaction off it does not.
+fn compacts_next_turn(state: &ChatModelState, used: u64) -> bool {
+    if !state.display.automatic_compaction {
+        return false;
+    }
+    let trigger = state.display.context_policy.map_or_else(
+        || {
+            let window = match state.display.context_tokens {
+                0 => state.context_limit,
+                tokens => tokens.min(state.context_limit),
+            };
+            compaction_trigger(window)
+        },
+        |policy| policy.trigger_tokens,
+    );
+    used > trigger
+}
+
 fn context_summary(state: &ChatModelState) -> String {
     if let Some(model) = current_model(state).filter(|model| model.external.is_some()) {
         let tokens = short_tokens(state.display.context_tokens);

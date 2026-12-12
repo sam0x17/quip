@@ -23,6 +23,7 @@ mod baseline;
 mod compact;
 mod focus;
 mod startup;
+mod unmeasured;
 
 use super::App;
 use crate::{palette::TestPalette, transcript::TranscriptTheme};
