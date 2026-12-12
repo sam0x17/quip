@@ -1,10 +1,10 @@
-//! Records of `quip-rpc`, a session-level JSONL protocol modeled on Pi 1.8's
+//! Records of `quip-rpc`, a session-level JSONL protocol modeled on the upstream 1.8
 //! `--mode rpc`.
 //!
 //! A host writes one command object per LF-terminated line on the RPC
-//! process's stdin. The process writes `response` records, Pi's session
+//! process's stdin. The process writes `response` records, upstream session
 //! events and the Quip records defined here on stdout, one per line. Keys are
-//! camelCase as in Pi; only the native journal event inside a
+//! camelCase as upstream; only the native journal event inside a
 //! `journal_event` record keeps its snake_case form.
 //!
 //! Clients ignore record types and fields they do not know, and read an error
@@ -12,7 +12,7 @@
 //! `Unknown`, so additions keep [`RPC_VERSION`]. Removing a record or changing
 //! what one means raises it.
 //! This version is separate from the daemon's local
-//! [`PROTOCOL_VERSION`](crate::PROTOCOL_VERSION). Pi's own event shapes are
+//! [`PROTOCOL_VERSION`](crate::PROTOCOL_VERSION). Upstream event shapes are
 //! not defined here; this module holds the envelope, the error codes, the
 //! limits and the records that only Quip writes.
 
@@ -182,9 +182,9 @@ impl RpcCommandHeader {
     /// `type` is a string. A record without a string `type` fails with the
     /// `id` repeated.
     ///
-    /// Pi 1.8 checks neither the type nor the length of `id`: it repeats
+    /// Upstream 1.8 checks neither the type nor the length of `id`: it repeats
     /// whatever it reads and runs the command. Quip keys requests in flight,
-    /// `cancel` and the response by a string `id`, as Pi documents it, and
+    /// `cancel` and the response by a string `id`, as upstream documents it, and
     /// does not run a command it could not answer by that ID.
     pub fn read(record: &Value) -> Result<Self, RpcHeaderError> {
         let Some(record) = record.as_object() else {
@@ -284,7 +284,7 @@ pub enum ResponseType {
     Response,
 }
 
-/// The single answer to a command. Pi's keys come first, in Pi's order;
+/// The single answer to a command. Upstream keys come first, in upstream order;
 /// `code`, `retryable`, `commandId`, `events` and `eventsPending` are Quip's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -299,7 +299,7 @@ pub struct RpcResponse {
     pub command: Option<String>,
     pub success: bool,
     /// Absent when the command returns nothing. A JSON `null` stays
-    /// `Some(Value::Null)`, as Pi's `cycle_model` returns it.
+    /// `Some(Value::Null)`, as `cycle_model` returns it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -360,7 +360,7 @@ impl RpcResponse {
         }
     }
 
-    /// Pi's answer to a line that is not a command: command `parse`, no `id`,
+    /// The answer to a line that is not a command: command `parse`, no `id`,
     /// and `Failed to parse command: <detail>`.
     pub fn parse_failure(code: RpcErrorCode, detail: impl std::fmt::Display) -> Self {
         Self::failure(
@@ -424,7 +424,7 @@ impl RpcError {
         Self::new(RpcErrorCode::InvalidRequest, message)
     }
 
-    /// Pi's text for a `type` it has no handler for.
+    /// The upstream text for a `type` with no handler.
     pub fn unknown_command(command: &str) -> Self {
         Self::new(
             RpcErrorCode::UnknownCommand,
@@ -444,7 +444,7 @@ impl From<ProtocolError> for RpcError {
     }
 }
 
-/// Why a command failed, beside Pi's `error` text.
+/// Why a command failed, beside the upstream `error` text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RpcErrorCode {
@@ -464,7 +464,7 @@ pub enum RpcErrorCode {
     Conflict,
     /// The command needs a running turn.
     NotRunning,
-    /// Quip has no equivalent of this Pi command or option.
+    /// Quip has no equivalent of this upstream command or option.
     Unsupported,
     /// `cancel` or `abort` stopped the command.
     Cancelled,
@@ -601,7 +601,7 @@ impl From<RpcBlobRef> for BlobRef {
     }
 }
 
-/// Records only Quip writes. Pi clients pass records they cannot match to a
+/// Records only Quip writes. Upstream clients pass records they cannot match to a
 /// request to their event listeners, which ignore unknown types. Records
 /// derived from the journal carry the `seq` of their journal event.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -629,7 +629,7 @@ pub enum RpcEvent {
         level: NoticeLevel,
         text: String,
     },
-    /// A run state with no Pi event, such as waiting without a scheduled
+    /// A run state with no upstream event, such as waiting without a scheduled
     /// retry.
     RunState {
         seq: EventSequence,
@@ -644,7 +644,7 @@ pub enum RpcEvent {
     SessionUnarchived {
         seq: EventSequence,
     },
-    /// The chat's model changed. `model` has Pi's model shape.
+    /// The chat's model changed. `model` has the upstream model shape.
     ModelChanged {
         seq: EventSequence,
         model: Value,
@@ -700,7 +700,7 @@ pub enum ResyncReason {
     SessionChanged,
     /// The active branch moved while a message was streaming.
     BranchChanged,
-    /// `subscribe {after}` rewound the stream. Pi events resume at the next
+    /// `subscribe {after}` rewound the stream. Upstream events resume at the next
     /// run that starts after the cursor.
     Replay,
     /// The daemon connection came back while a message was streaming.

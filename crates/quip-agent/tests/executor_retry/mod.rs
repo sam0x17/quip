@@ -44,7 +44,7 @@ impl RetryClock for TestClock {
 }
 
 pub(super) fn enable_retry(fixture: &mut Fixture, clock: Arc<TestClock>) {
-    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::QWEN_PI));
+    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::BASELINE));
     fixture.executor.retry_clock = Some(clock);
 }
 
@@ -161,7 +161,7 @@ async fn run(fixture: &Fixture, cancellation: Cancellation) -> TurnOutcome {
 /// Routes through `permit`, counting live engine assignments. Each call takes
 /// the next scripted revocation signal; `None` means no engine is available.
 struct ScriptedRouter {
-    provider: OpenAiProvider,
+    provider: ModelProvider,
     permit: Arc<Semaphore>,
     gate: Option<Arc<InferenceProbe>>,
     script: Mutex<VecDeque<Option<Cancellation>>>,
@@ -196,20 +196,26 @@ impl InferenceRouter for ScriptedRouter {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let next = self.script.lock().unwrap().pop_front();
             let revoked = match next {
-                Some(None) => return Ok(None),
+                Some(None) => return Ok(None.into()),
                 Some(Some(revoked)) => revoked,
                 None => Cancellation::new(),
             };
             self.assignments.fetch_add(1, Ordering::SeqCst);
             Ok(Some(InferenceRoute {
+                estimator: None,
                 provider: self.provider.clone(),
                 permit: self.permit.clone(),
                 gate: self.gate.clone().map(|gate| gate as Arc<dyn InferenceGate>),
                 reasoning: None,
                 context_tokens: None,
+                context_limit: None,
+                model: None,
+                policy: None,
+                larger_policies: Vec::new(),
                 revoked,
                 assignment: Box::new(Assignment(self.assignments.clone())),
-            }))
+            })
+            .into())
         })
     }
 }
@@ -401,7 +407,7 @@ async fn the_policy_is_sampled_again_at_each_failure() {
     let counted = samples.clone();
     fixture.executor.retry_policy = Some(Arc::new(move || {
         if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-            RetryPolicy::QWEN_PI
+            RetryPolicy::BASELINE
         } else {
             RetryPolicy::DISABLED
         }
@@ -782,7 +788,7 @@ async fn without_a_clock_the_backoff_sleeps_in_real_time() {
     let mut fixture = Fixture::new(server.endpoint.clone());
     fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy {
         base_delay_ms: 100,
-        ..RetryPolicy::QWEN_PI
+        ..RetryPolicy::BASELINE
     }));
     assert!(fixture.executor.retry_clock.is_none());
     let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
@@ -937,6 +943,8 @@ async fn a_transient_summary_failure_at_the_threshold_compacts_once_after_the_re
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(65_536),
+        limit: None,
+        estimator: None,
     }));
     assert_eq!(
         run(&fixture, Cancellation::new()).await,
@@ -951,6 +959,53 @@ async fn a_transient_summary_failure_at_the_threshold_compacts_once_after_the_re
     assert_eq!(requests[0], requests[1]);
     assert!(requests[0].get("tools").is_none(), "summary request");
     assert!(requests[2]["messages"].to_string().contains(summary));
+}
+
+#[tokio::test]
+async fn with_auto_compaction_off_an_overflow_blocks_without_a_summary_or_retry() {
+    use quip_agent::{compaction::ContextOverrides, executor::AUTO_COMPACTION_OFF_REASON};
+    // An overflow before any output and after streamed text. With automatic
+    // compaction off no summary is requested, so none can fail and be retried.
+    for streamed in [false, true] {
+        let overflow = if streamed {
+            overflow_after("Text before the overflow")
+        } else {
+            capacity_error()
+        };
+        let server = FakeServer::start(vec![overflow]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        fixture.executor.policy = CompactionPolicy::for_capacity_with(
+            1_048_576,
+            32_768,
+            ContextOverrides {
+                automatic: false,
+                ..ContextOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Blocked {
+                reason: AUTO_COMPACTION_OFF_REASON.into()
+            }
+        );
+        assert!(clock.delays().is_empty(), "an overflow is not retried");
+        assert_eq!(checkpoints(&fixture), 0);
+        assert_eq!(fixture.saved_run().model_retry, None);
+        let attempts = attempts(&fixture);
+        if streamed {
+            assert_eq!(attempts.len(), 1, "the overflow is kept once");
+            let (content, _, failure) = &attempts[0];
+            assert_eq!(content, &[ContentBlock::text("Text before the overflow")]);
+            let failure = failure.as_ref().unwrap();
+            assert_eq!((failure.cause, failure.retry_attempt), (None, None));
+        } else {
+            assert!(attempts.is_empty());
+        }
+        assert_eq!(server.finish().await.len(), 1, "no summary request");
+    }
 }
 
 #[tokio::test]

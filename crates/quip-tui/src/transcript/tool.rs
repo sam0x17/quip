@@ -18,7 +18,7 @@ const FAILED: &str = "Diff unavailable: the daemon could not send it";
 /// How a call's box is drawn besides the call itself.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct BoxState {
-    /// Pi's expanded level rather than its collapsed one.
+    /// The expanded level rather than the collapsed one.
     pub(super) expanded: bool,
     /// What a settled edit's box shows below its title.
     pub(super) diff: Option<EditDiff>,
@@ -30,10 +30,10 @@ pub(super) struct BoxState {
     pub(super) row: Option<Item>,
 }
 
-/// A Pi tool box: a separator row, then a padded box of the title and body.
-/// A settled edit's body is its diff, as in Pi, whatever `expanded` says. An
+/// A full tool box: a separator row, then a padded box of the title and body.
+/// A settled edit's body is its diff, whatever `expanded` says. An
 /// agent tool's body says in words what it asked for and what it recorded,
-/// names standing for agent IDs, with Pi's ten-line fallback cap while
+/// names standing for agent IDs, with the ten-line fallback cap while
 /// collapsed. A call whose outcome is unknown, which only a call with facts
 /// can be, is an error box followed by a line on settling it.
 pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, state: &BoxState) {
@@ -93,7 +93,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     }
     rows.styled(&title, width, base, true);
     if agent {
-        // A failure shows what was asked only when expanded, above Pi's
+        // A failure shows what was asked only when expanded, above the
         // error output; a success or pending call shows it with what the
         // result recorded.
         let (mut lines, done) = agent::details(view);
@@ -138,7 +138,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             }
         }
     } else if let Some(result) = result {
-        // Pi draws a failed call's result with its tool's renderer too, so
+        // A failed call's result is drawn with its tool's renderer too, so
         // a failure takes its tool's cap: the last 5 lines of a command,
         // the first 15 of grep and 20 of find or ls, 10 of read, and the
         // whole error of an edit or a write.
@@ -151,7 +151,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             (_, _, "find" | "ls") => 20,
             (_, true, "read") => 10,
             (_, _, "read" | "write") => 0,
-            // Pi's fallback for a tool without a renderer of its own, such
+            // The fallback for a tool without a renderer of its own, such
             // as web_fetch or an MCP tool (`FALLBACK_PREVIEW_LINES`).
             (_, _, _) => 10,
         };
@@ -170,7 +170,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
                     .rev()
                     .find(|section| !section.body.trim_end_matches('\n').is_empty())
                     .is_some_and(|section| section.body.ends_with('\n'));
-                output = pi_shell_output(output, final_newline, view.exit_failure());
+                output = shell_output_text(output, final_newline, view.exit_failure());
             }
             if !output.is_empty() {
                 rows.blank(base);
@@ -185,7 +185,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     }
     rows.blank(base);
     // A settled call's box is clickable between its padding rows, inside its
-    // padding columns, as in Pi; the separator above it is not part of it.
+    // padding columns; the separator above it is not part of it.
     // So is a pending box a click opened from its live row.
     if let Some(id) = &call.id
         && (result.is_some() || row.is_some())
@@ -214,13 +214,13 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     }
 }
 
-/// What Pi's bash renderer shows of a settled command (`bash.js`): its
+/// What the bash renderer shows of a settled command (`bash.js`): its
 /// output, or `(no output)` when it printed nothing, then, when it exited
 /// with a non-zero status, a blank line and `Command exited with code N`,
-/// all trimmed as Pi trims the result's text. Pi appends the status to the
+/// all trimmed as the result's text is trimmed. The status is appended to the
 /// output as printed, so output that ends with a line break leaves two
 /// blank lines above it.
-fn pi_shell_output(output: String, final_newline: bool, exit: Option<i32>) -> String {
+fn shell_output_text(output: String, final_newline: bool, exit: Option<i32>) -> String {
     let mut text = if output.is_empty() {
         "(no output)".to_owned()
     } else {
@@ -253,7 +253,7 @@ fn unknown_hint(summary: &ToolSummary, ephemeral: bool) -> String {
     }
 }
 
-/// Pi's `renderDiff` lines, wrapped like its `Text`.
+/// The upstream `renderDiff` lines, wrapped like its `Text`.
 fn render_diff(rows: &mut Rows, width: u16, view: &DiffView, base: Style) {
     for line in &view.lines {
         let style = match line.role {
@@ -319,7 +319,7 @@ fn render_tool_body(
     }
 }
 
-/// Pi's hint under a shortened box: `text` muted, then its key hint, the key
+/// The hint under a shortened box: `text` muted, then its key hint, the key
 /// dim and ` to expand)` muted.
 pub(super) fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) {
     let muted = crate::palette::role("muted");
@@ -333,7 +333,7 @@ pub(super) fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) 
     rows.styled(&spans, width, base, true);
 }
 
-/// Pi's preview of a write's content: its lines without the empty ones at
+/// The preview of a write's content: its lines without the empty ones at
 /// the end, the first 10 unless expanded, then how many more there are of
 /// how many in all.
 fn render_write_body(rows: &mut Rows, width: u16, content: &str, expanded: bool, base: Style) {

@@ -3,16 +3,17 @@
 //! Folding makes an item depend on its neighbours, the collapse switches,
 //! display facts, patches and clicks, so rows are not cached per entry.
 //! Instead every change to those runs the grouping pass, which turns the
-//! window's entries into pieces: an entry's text, a call in Pi's box, an
+//! window's entries into pieces: an entry's text, a call in the full box, an
 //! activity row of consecutive calls, a change row, an agent row, a mail
-//! row, or the notices after an entry. It reads no Markdown and wraps nothing. Each piece holds what its
-//! rows depend on besides the width and theme, so a piece equal to the one
-//! drawn last time reuses that piece's rows. Appending a node draws only the
-//! pieces it changes, and a fact arriving draws only the rows that show it.
+//! row, or the notices after an entry or before one of its calls. It reads
+//! no Markdown and wraps nothing. Each piece holds what its rows depend on
+//! besides the width and theme, so a piece equal to the one drawn last time
+//! reuses that piece's rows. Appending a node draws only the pieces it
+//! changes, and a fact arriving draws only the rows that show it.
 
 use super::{
-    AgentNames, Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Region, Rows, Section,
-    ToolPreview, Transcript, TranscriptTheme, agent, compact,
+    AgentNames, Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Place, Region, Rows,
+    Section, ToolPreview, Transcript, TranscriptTheme, TurnNotices, agent, compact,
     tool::{BoxState, render_tool},
 };
 use quip_types::{Collapse, JobId, NodeId, SessionId, ToolSummary};
@@ -54,7 +55,7 @@ pub(super) enum Piece {
         absorb: bool,
         levels: Vec<bool>,
     },
-    /// One call in Pi's tool box.
+    /// One call in the full tool box.
     Box { call: Call, state: BoxState },
     /// Consecutive read, search, list, web, shell and other calls on one row.
     /// `spaced`: a blank row separates it from what is above. `open`: the
@@ -87,12 +88,18 @@ pub(super) enum Piece {
         open: bool,
         clickable: bool,
     },
-    /// The notices after an entry. They change often and are cheap to draw,
-    /// so they are drawn on every assembly.
-    Notices(NodeId),
+    /// The notices at a place of an entry: after it, or before one of its
+    /// tool calls. They change often and are cheap to draw, so they are
+    /// drawn on every assembly.
+    Notices(NodeId, Place),
     /// A label between entries for a turn that agent mail started or a
     /// one-turn answer run. Like notices, it is drawn on every assembly.
     Label(String),
+    /// The display-only security notices after an entry's calls: a
+    /// high-risk call in a turn that has read data, and a result that looks
+    /// like instructions aimed at the agent. Folding never hides them. Like
+    /// notices, they are drawn on every assembly.
+    Security(Vec<String>),
     /// Where the calls of the last message that have not settled go while
     /// a run is live, with the spawns before them that wait for their
     /// launch tree. They are drawn on every frame, not here (design 3.6).
@@ -118,7 +125,7 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. } => first(calls),
             Self::Mail { node, item, .. } => Some(Key::Mail(*node, *item)),
-            Self::Notices(_) | Self::Label(_) | Self::Live { .. } => None,
+            Self::Notices(..) | Self::Label(_) | Self::Security(_) | Self::Live { .. } => None,
         }
     }
 
@@ -132,7 +139,7 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. }
             | Self::Live { calls, .. } => calls.as_slice(),
-            Self::Notices(_) | Self::Label(_) => return false,
+            Self::Notices(..) | Self::Label(_) | Self::Security(_) => return false,
         };
         calls.iter().any(|call| {
             nodes.contains(&call.node) || call.result.is_some_and(|result| nodes.contains(&result))
@@ -205,14 +212,14 @@ impl ToolKind {
         }
     }
 
-    /// Whether a settled call of this kind is an agent row: Pi has no agent
+    /// Whether a settled call of this kind is an agent row: upstream has no agent
     /// tools, so no switch governs them (design 3.2).
     pub(super) fn agent_row(self) -> bool {
         matches!(self, Self::Spawn | Self::Agent | Self::Plan)
     }
 
-    /// Whether Ctrl+O shows the kind's folded calls at Pi's expanded level.
-    /// Reads and fetched pages stay at Pi's collapsed header, as Claude
+    /// Whether Ctrl+O shows the kind's folded calls at the expanded level.
+    /// Reads and fetched pages stay at the collapsed header, as Claude
     /// Code's show-all view shows `Read 55 lines` and not the file (D9).
     fn expands_under_ctrl_o(self) -> bool {
         !matches!(self, Self::Read | Self::WebFetch)
@@ -238,7 +245,7 @@ impl ToolKind {
     }
 
     /// Whether a call of this kind that has not settled is a live row
-    /// rather than Pi's pending box, Ctrl+O aside.
+    /// rather than a pending box, Ctrl+O aside.
     fn live_row(self, collapse: Collapse) -> bool {
         self.agent_row() || self.switch(collapse) == Some(true)
     }
@@ -296,7 +303,7 @@ impl CallView<'_> {
         let kind = self.kind();
         if kind.agent_row() {
             // A plan the user was never shown has a row of its own even when
-            // it is reported as an error; other failures are Pi's error box.
+            // it is reported as an error; other failures are an error box.
             let settled = self.result.is_some() && !self.unknown();
             return if settled && (!self.failed() || self.plan_not_shown()) {
                 Shape::Agent
@@ -411,18 +418,29 @@ impl Entry {
     }
 
     /// Whether each item a click toggles is open: an assistant message's
-    /// thinking runs, then its skill cards; a compaction or branch card; a
-    /// shell card or unmatched result.
+    /// thinking runs, then its skill cards; a user message's skill card; a
+    /// compaction or branch card; a shell card or unmatched result.
     fn levels(&self, display: &Display<'_>) -> Vec<bool> {
         match &self.kind {
-            EntryKind::Assistant | EntryKind::Diagnostic => {
+            EntryKind::User
+                if self
+                    .sections
+                    .first()
+                    .is_some_and(|section| matches!(section.kind, Kind::Skill(_))) =>
+            {
+                vec![display.expanded(&Item::Skill {
+                    node: self.id,
+                    section: 0,
+                })]
+            }
+            EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. } => {
                 let thinking = (0..self.thinking_runs())
                     .map(|run| display.expanded(&Item::Thinking { node: self.id, run }));
                 let skills = self
                     .sections
                     .iter()
                     .enumerate()
-                    .filter(|(_, section)| matches!(section.kind, Kind::Skill))
+                    .filter(|(_, section)| matches!(section.kind, Kind::Skill(_)))
                     .map(|(index, _)| {
                         display.expanded(&Item::Skill {
                             node: self.id,
@@ -443,16 +461,25 @@ impl Entry {
 
     /// Whether the entry draws any row besides its tool calls.
     fn draws_text(&self, absorb: bool) -> bool {
+        let text = || {
+            self.sections.iter().any(|section| match section.kind {
+                Kind::Tool(_) => false,
+                Kind::Reasoning => !absorb && !section.body.trim().is_empty(),
+                Kind::Skill(_) => true,
+                Kind::Markdown | Kind::Plain => {
+                    !(section.title.is_empty() && section.body.trim().is_empty())
+                }
+            })
+        };
         match self.kind {
-            EntryKind::Assistant | EntryKind::Diagnostic => {
-                self.sections.iter().any(|section| match section.kind {
-                    Kind::Tool(_) => false,
-                    Kind::Reasoning => !absorb && !section.body.trim().is_empty(),
-                    Kind::Skill => true,
-                    Kind::Markdown | Kind::Plain => {
-                        !(section.title.is_empty() && section.body.trim().is_empty())
-                    }
-                })
+            EntryKind::Assistant | EntryKind::Diagnostic => text(),
+            // A failed reply without tool calls ends with its error line.
+            EntryKind::Failed { .. } => {
+                text()
+                    || !self
+                        .sections
+                        .iter()
+                        .any(|section| matches!(section.kind, Kind::Tool(_)))
             }
             EntryKind::Tool { .. } | EntryKind::Shell(_) => true,
             _ => !self.sections.is_empty(),
@@ -462,7 +489,7 @@ impl Entry {
     /// Whether the message holds text a reader sees whatever thinking does.
     fn has_text(&self) -> bool {
         self.sections.iter().any(|section| match section.kind {
-            Kind::Skill => true,
+            Kind::Skill(_) => true,
             Kind::Markdown | Kind::Plain => {
                 !(section.title.is_empty() && section.body.trim().is_empty())
             }
@@ -553,10 +580,10 @@ struct Grouping<'a> {
 
 impl Grouping<'_> {
     /// Draw the waiting group: its row, which a click or Ctrl+O opens into
-    /// Pi's boxes. A group of one call opens into its box alone; a larger
+    /// full boxes. A group of one call opens into its box alone; a larger
     /// one keeps its row as a header over the boxes, with the thinking it
-    /// absorbed between them as Pi draws it. Opened by a click, boxes start
-    /// at Pi's collapsed level; opened by Ctrl+O, at Ctrl+O's level (D9).
+    /// absorbed between them as upstream draws it. Opened by a click, boxes start
+    /// at the collapsed level; opened by Ctrl+O, at Ctrl+O's level (D9).
     fn flush(&mut self) {
         let Some(group) = self.group.take() else {
             return;
@@ -618,7 +645,7 @@ impl Grouping<'_> {
                         .and_then(|id| self.transcript.diffs.get(id))
                         .cloned();
                     // An opened box needs no facts but a failed command's
-                    // exit, which ends its box as in Pi.
+                    // exit, which ends its box.
                     let summary = call.summary.filter(|summary| {
                         kind == ToolKind::Shell
                             && !summary.uncertain
@@ -793,6 +820,7 @@ impl Transcript {
         let noticed: HashSet<NodeId> = self
             .notices
             .iter()
+            .filter(|notice| notice.place == Place::After)
             .filter_map(|notice| notice.after)
             .collect();
         let mut grouping = Grouping {
@@ -803,12 +831,25 @@ impl Transcript {
             after_row: false,
         };
         let mut turns = super::Turns::new(self.earlier_history);
+        let mut turn = TurnNotices {
+            tainted: self.earlier_history,
+            ..TurnNotices::default()
+        };
         for (entry_index, entry) in self.entries.iter().enumerate() {
             for label in turns.before(&entry.turn) {
                 grouping.push(Piece::Label(label));
             }
+            if matches!(entry.turn, super::TurnMark::User) {
+                turn = TurnNotices {
+                    request: entry.request_text(),
+                    ..TurnNotices::default()
+                };
+            }
             if !consumed.contains(&entry_index) {
-                if matches!(entry.kind, EntryKind::Assistant | EntryKind::Diagnostic) {
+                if matches!(
+                    entry.kind,
+                    EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. }
+                ) {
                     let live = split
                         .filter(|(split, _)| *split == entry_index)
                         .map(|(_, section)| section);
@@ -825,7 +866,7 @@ impl Transcript {
                                 node: entry.id,
                                 item,
                             });
-                        // A card is spaced as Pi's custom cards are.
+                        // A card is spaced as custom cards are.
                         grouping.push_spaced(|spaced| Piece::Mail {
                             node: entry.id,
                             item,
@@ -841,19 +882,31 @@ impl Transcript {
                         levels: entry.levels(&display),
                     });
                 }
+                let security = self.security_notices(
+                    entry,
+                    |section| {
+                        results
+                            .get(&(entry_index, section))
+                            .map(|&index| &self.entries[index])
+                    },
+                    &mut turn,
+                );
+                if !security.is_empty() {
+                    grouping.push(Piece::Security(security));
+                }
             }
             if let Some(label) = turns.after(&entry.turn) {
                 grouping.push(Piece::Label(label));
             }
             if noticed.contains(&entry.id) {
-                grouping.push(Piece::Notices(entry.id));
+                grouping.push(Piece::Notices(entry.id, Place::After));
             }
         }
         grouping.flush();
         grouping.pieces
     }
 
-    /// An assistant message: its text, then each call as Pi orders them.
+    /// An assistant message: its text, then each call in upstream order.
     /// Hidden thinking is absorbed when the message has no other text and
     /// every call it makes folds into a row; it shows again when that row
     /// opens. Calls from section `live` on are left to the live overlay and
@@ -873,9 +926,11 @@ impl Transcript {
             let Kind::Tool(preview) = &section.kind else {
                 continue;
             };
+            // Each call of a failed reply takes the failure as its result.
             let result = results
                 .get(&(entry_index, section_index))
-                .map(|&index| &self.entries[index]);
+                .map(|&index| &self.entries[index])
+                .or_else(|| entry.failure());
             let summary = preview.id.as_ref().and_then(|id| self.summaries.get(id));
             let view = CallView {
                 name: &section.title,
@@ -888,10 +943,10 @@ impl Transcript {
             };
             let shape = view.shape(self.collapse);
             // A box shows facts only for an unknown outcome and for a command
-            // that exited with a non-zero status, whose box ends with Pi's
+            // that exited with a non-zero status, whose box ends with the
             // `Command exited with code N`; an agent row shows none. So a
             // fact arriving draws no other box or agent row again. With every
-            // switch off the box is Pi's, which has no unknown outcome.
+            // switch off the box is the full transcript's, which has no unknown outcome.
             let unknown = view.unknown() && self.collapse != Collapse::none();
             let summary = summary.filter(|_| {
                 matches!(shape, Shape::Activity | Shape::Change)
@@ -908,8 +963,8 @@ impl Transcript {
         }
         // Absorption follows Ctrl+T, not a click on one run, so a click on
         // the thinking of an open row keeps the row together. Only folded
-        // calls absorb: a box or an agent row keeps Pi's `Thinking...` above
-        // it, so with every switch off nothing is absorbed, as in Pi.
+        // calls absorb: a box or an agent row keeps its `Thinking...` above
+        // it, so with every switch off nothing is absorbed.
         let absorb = !display.thinking
             && !calls.is_empty()
             && !entry.has_text()
@@ -925,7 +980,23 @@ impl Transcript {
         }
         let mut thinking = (absorb && entry.thinking_runs() > 0).then_some(entry.id);
         let mut pending = Vec::new();
-        for (call, shape, kind, preview, unknown) in calls {
+        // Notices that arrived while the reply streamed stand before the
+        // calls that started streaming after them, splitting a row of
+        // folded calls. Those before a call the live overlay draws stand
+        // before the overlay.
+        let before: HashSet<usize> = self
+            .notices
+            .iter()
+            .filter(|notice| notice.after == Some(entry.id))
+            .filter_map(|notice| match notice.place {
+                Place::BeforeCall(index) => Some(index),
+                Place::After | Place::Streaming(_) => None,
+            })
+            .collect();
+        for (index, (call, shape, kind, preview, unknown)) in calls.into_iter().enumerate() {
+            if before.contains(&index) {
+                grouping.push(Piece::Notices(entry.id, Place::BeforeCall(index)));
+            }
             if live.is_some_and(|live| call.section >= live) {
                 pending.push(Call {
                     summary: None,
@@ -1001,10 +1072,15 @@ impl Transcript {
                 None => {
                     let mut notices = Rows::new(self.theme);
                     match piece {
-                        Piece::Notices(after) => {
-                            self.render_notices(&mut notices, width, Some(*after));
+                        Piece::Notices(after, place) => {
+                            self.render_notices(&mut notices, width, |notice| {
+                                notice.after == Some(*after) && notice.place == *place
+                            });
                         }
                         Piece::Label(text) => super::turn_label(&mut notices, text, width),
+                        Piece::Security(texts) => {
+                            Transcript::render_security(&mut notices, width, texts);
+                        }
                         _ => {}
                     }
                     notices.into_rendered()
@@ -1075,7 +1151,9 @@ impl Transcript {
                     })
                     .is_some_and(|mail| mail.from().is_some_and(|from| agents.contains(&from)));
             }
-            Piece::Entry { .. } | Piece::Notices(_) | Piece::Label(_) => return false,
+            Piece::Entry { .. } | Piece::Notices(..) | Piece::Label(_) | Piece::Security(_) => {
+                return false;
+            }
         };
         calls
             .iter()
@@ -1096,7 +1174,8 @@ impl Transcript {
         let result = call
             .result
             .and_then(|id| index.get(&id))
-            .map(|&entry| &self.entries[entry]);
+            .map(|&entry| &self.entries[entry])
+            .or_else(|| entry.failure());
         Some(CallView {
             name: &section.title,
             preview,
@@ -1192,7 +1271,7 @@ impl Transcript {
                     }
                 }
             }
-            Piece::Notices(_) | Piece::Label(_) | Piece::Live { .. } => {}
+            Piece::Notices(..) | Piece::Label(_) | Piece::Security(_) | Piece::Live { .. } => {}
         }
         rows.into_rendered()
     }
@@ -1208,7 +1287,7 @@ pub(crate) struct Live<'a> {
 
 impl Transcript {
     /// Draw a call that has not settled (design 3.6): a live row while its
-    /// kind folds and Ctrl+O is off, otherwise Pi's pending box. `row` is
+    /// kind folds and Ctrl+O is off, otherwise a pending box. `row` is
     /// the call's row in the window, which a click opens into the box;
     /// `elapsed`, how long the call has run. A spawn that settled while a
     /// later spawn of its message is pending is its launch block, or its

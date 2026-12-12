@@ -189,7 +189,7 @@ fn apply_with_waiting(
         } => {
             let mut session = writable_session(c, *session_id)?;
             let mut branch = own_branch(c, *session_id, *branch_id)?;
-            pi_import::require_editable(c, &branch)?;
+            legacy_import::require_editable(c, &branch)?;
             revision(branch.context_revision, *expected_revision)?;
             actor(
                 c,
@@ -566,7 +566,7 @@ fn apply_with_waiting(
                 ));
             }
             let branch = own_branch(c, run.session_id, run.branch_id)?;
-            pi_import::require_executable(c, &chat, &branch)?;
+            legacy_import::require_executable(c, &chat, &branch)?;
             if session_has_unknown(c, run.session_id)? {
                 return Err(StoreError::Conflict(
                     "unknown tool outcomes require reconciliation before resume".into(),
@@ -936,7 +936,7 @@ pub(super) fn begin_run(
     let session = writable_session(c, session_id)?;
     agents::require_execution(c, session_id, branch_id)?;
     let branch = own_branch(c, session_id, branch_id)?;
-    let imported = pi_import::require_executable(c, &session, &branch)?;
+    let imported = legacy_import::require_executable(c, &session, &branch)?;
     if imported && !append_user_message {
         // Imported tool calls are history. A run must append its own user
         // turn before the executor can treat a call as pending work.
@@ -975,7 +975,7 @@ pub(super) fn begin_answer_run(
 ) -> Result<Run> {
     let session = writable_session(c, session_id)?;
     let branch = own_branch(c, session_id, branch_id)?;
-    if pi_import::require_executable(c, &session, &branch)? {
+    if legacy_import::require_executable(c, &session, &branch)? {
         return Err(StoreError::Conflict(
             "start imported history with a new user turn".into(),
         ));
@@ -1206,38 +1206,61 @@ pub(super) fn append_node(
     Ok(())
 }
 
-fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Result<()> {
+/// Rules every journaled content block obeys. Native appends and imported
+/// records both apply them, so an import accepts only content that could
+/// have been appended.
+pub(crate) fn validate_content(payload: &NodePayload) -> Result<()> {
     let content = match payload {
-        NodePayload::Message(message) => Some(message.content.as_slice()),
+        NodePayload::Message(message) => message.content.as_slice(),
         NodePayload::InterruptedAssistant { content, .. }
-        | NodePayload::CustomMessage { content, .. } => Some(content.as_slice()),
-        NodePayload::ContextEdit { replacement, .. } => replacement.as_deref(),
-        _ => None,
+        | NodePayload::CustomMessage { content, .. } => content.as_slice(),
+        NodePayload::ContextEdit { replacement, .. } => replacement.as_deref().unwrap_or_default(),
+        _ => &[],
     };
-    if let Some(content) = content {
-        for block in content {
-            match block {
-                ContentBlock::TextBlob {
-                    source, preview, ..
-                } if source.media_type != "text/plain"
-                    || preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES =>
-                {
-                    return Err(StoreError::Invalid(
-                        "text blob requires text/plain and a bounded display preview".into(),
-                    ));
-                }
-                ContentBlock::Skill { source, .. }
-                    if source.media_type != "text/markdown"
-                        || source.byte_length > MAX_SKILL_BODY_BYTES as u64 =>
-                {
-                    return Err(StoreError::Invalid(
-                        "loaded skill requires text/markdown and at most 2MiB".into(),
-                    ));
-                }
-                _ => {}
+    for block in content {
+        let invalid = |message: &str| Err(StoreError::Invalid(message.into()));
+        match block {
+            ContentBlock::TextBlob {
+                source, preview, ..
+            } if source.media_type != "text/plain"
+                || preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES =>
+            {
+                return invalid("text blob requires text/plain and a bounded display preview");
+            }
+            ContentBlock::TextBlob {
+                kind: TextBlobKind::Text,
+                seal: Some(_),
+                ..
+            } => return invalid("a reasoning seal belongs to a thinking block"),
+            ContentBlock::Skill { source, .. }
+                if source.media_type != "text/markdown"
+                    || source.byte_length > MAX_SKILL_BODY_BYTES as u64 =>
+            {
+                return invalid("loaded skill requires text/markdown and at most 2MiB");
+            }
+            _ => {}
+        }
+        if let Some(seal) = block.seal() {
+            if seal.byte_length() > MAX_SEAL_PAYLOAD_BYTES {
+                return invalid("a reasoning seal exceeds its size limit");
+            }
+            // An unreadable seal keeps nothing, not even its endpoint key.
+            if seal.is_readable()
+                && !(seal.endpoint.len() == 16
+                    && seal
+                        .endpoint
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+            {
+                return invalid("a reasoning seal needs a 16-digit lowercase hex endpoint key");
             }
         }
     }
+    Ok(())
+}
+
+fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Result<()> {
+    validate_content(payload)?;
     match payload {
         NodePayload::InterruptedAssistant {
             run_id,

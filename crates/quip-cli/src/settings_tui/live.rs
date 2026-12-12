@@ -5,7 +5,7 @@
 //! they apply without a restart, also when the rest waits for a restart that
 //! a busy daemon refuses.
 
-use super::{EditSession, draft, settings_applied};
+use super::{EditSession, current_profile, deferred, draft, settings_applied};
 use quip_runtime::{
     ApplyClass, Settings, SettingsSnapshot,
     settings::{
@@ -19,8 +19,9 @@ use std::{future::Future, pin::Pin};
 
 /// What became of the changes that need a restart.
 pub(super) enum Rest {
-    /// The daemon runs them. The profile refreshes the terminal's display.
-    Applied(Option<DisplayProfile>),
+    /// The daemon runs them. The profile refreshes the terminal's display,
+    /// and the note says what they mean for capacity.
+    Applied(Option<DisplayProfile>, Option<String>),
     /// They are saved, and the foreground daemon applies them when it
     /// restarts.
     ForegroundRestart,
@@ -32,6 +33,9 @@ pub(super) enum Rest {
 pub(super) enum Unapplied {
     /// The daemon did not stop because it is working.
     Busy,
+    /// The daemon did not stop because a turn waits for the GPU, which it
+    /// does not stop doing on its own; the text says why it waits.
+    GpuWait(String),
     /// A setup or model download holds its lock.
     Staging,
     Failed(String),
@@ -79,6 +83,13 @@ impl EditSession {
             None
         };
         let reads_turn = matches!(turn, Some(Ok(true)));
+        // The display profile shows the saved compaction and default level,
+        // so the terminal reads it again from a daemon that reads them at
+        // each turn, as a turn starting now reads them.
+        let refresh = reads_turn
+            && changed.iter().any(|change| {
+                matches!(change.path.split('.').next(), Some("context" | "thinking"))
+            });
         // Only `next_daemon_start` leaves wait for the rest, and the prompt
         // and skills unless the daemon reads them at each turn.
         let live = |change: &SettingsChange| applies_live(change, reads_turn);
@@ -97,9 +108,14 @@ impl EditSession {
             if let Some(message) = message {
                 control.begin_apply()?;
                 self.save_live(&baseline, &candidate).await?;
+                let profile = if refresh {
+                    current_profile(&self.paths).await
+                } else {
+                    None
+                };
                 return Ok(Applied {
                     message,
-                    profile: None,
+                    profile,
                     retry: None,
                 });
             }
@@ -134,7 +150,11 @@ impl EditSession {
             Ok(rest_settings) => rest(self, Some(rest_settings), control).await,
             Err(error) => Err(Unapplied::Failed(error.to_string())),
         };
-        Ok(summary.with_rest(result, model, &saved))
+        let mut applied = summary.with_rest(result, model, &saved);
+        if refresh && applied.profile.is_none() {
+            applied.profile = current_profile(&self.paths).await;
+        }
+        Ok(applied)
     }
 
     /// Writes the changes `edited` makes to `baseline` onto the current
@@ -163,16 +183,13 @@ impl EditSession {
 /// together with the rest.
 fn whole(result: Result<Rest, Unapplied>) -> Result<Applied, String> {
     let message = match result {
-        Ok(Rest::Applied(profile)) => return Ok(settings_applied(profile)),
+        Ok(Rest::Applied(profile, note)) => return Ok(settings_applied(profile, note)),
         Ok(Rest::ForegroundRestart) => {
             "Settings saved. Restart the foreground daemon to apply them.".into()
         }
         Ok(Rest::Pending(error)) => format!("Settings saved. Application pending. {error}"),
-        Err(Unapplied::Busy) => {
-            return Err(
-                "Settings application deferred. Retry after the current work finishes.".into(),
-            );
-        }
+        Err(Unapplied::Busy) => return Err(deferred(None)),
+        Err(Unapplied::GpuWait(wait)) => return Err(deferred(Some(&wait))),
         Err(Unapplied::Staging) => {
             return Err("Settings application deferred. Wait for the running setup or model download, then retry.".into());
         }
@@ -204,6 +221,8 @@ enum Group {
     Skills,
     Appearance,
     AutoUpdate,
+    /// Goal recovery, which reads its setting when a daemon starts.
+    Goals,
     /// A setting the editor does not show.
     Other,
 }
@@ -221,6 +240,7 @@ impl Group {
             (Some("skills"), _) => Self::Skills,
             (Some("appearance"), _) => Self::Appearance,
             (Some("auto_update"), None) => Self::AutoUpdate,
+            (Some("goals"), _) => Self::Goals,
             _ => Self::Other,
         }
     }
@@ -235,6 +255,7 @@ impl Group {
             Self::Skills => ("Skill settings", "skill settings"),
             Self::Appearance => ("Appearance", "appearance"),
             Self::AutoUpdate => ("Automatic update setting", "automatic update setting"),
+            Self::Goals => ("Goal recovery setting", "goal recovery setting"),
             Self::Other => ("Settings", "settings"),
         }
     }
@@ -264,6 +285,7 @@ impl LiveChanges {
             Group::Skills,
             Group::Appearance,
             Group::AutoUpdate,
+            Group::Goals,
             Group::Other,
         ];
         groups.sort_by_key(|group| order.iter().position(|next| next == group));
@@ -307,6 +329,9 @@ impl LiveChanges {
             (None, [Group::Agents]) => "Agent settings saved.".into(),
             (None, [Group::Appearance]) => "Appearance saved.".into(),
             (None, [Group::Lightpanda]) => "Lightpanda setting saved.".into(),
+            (None, [Group::Goals]) => {
+                "Settings saved. Goal recovery uses it at the next daemon start.".into()
+            }
             _ => "Settings saved.".into(),
         }
     }
@@ -327,7 +352,7 @@ impl LiveChanges {
             _ => "Live settings applied.".into(),
         };
         let (message, retry) = match rest {
-            Ok(Rest::Applied(profile)) => return settings_applied(profile),
+            Ok(Rest::Applied(profile, note)) => return settings_applied(profile, note),
             Ok(Rest::ForegroundRestart) => (
                 format!("{applied} Restart the foreground daemon to apply the other changes."),
                 false,
@@ -338,6 +363,17 @@ impl LiveChanges {
             Err(Unapplied::Busy) => (
                 format!(
                     "{applied} {} not applied because the daemon is busy. Retry Save and apply after the current work finishes.",
+                    if model {
+                        "The model change was"
+                    } else {
+                        "The other changes were"
+                    }
+                ),
+                true,
+            ),
+            Err(Unapplied::GpuWait(wait)) => (
+                format!(
+                    "{applied} {} not applied because a turn is waiting for the GPU. {wait} Cancel that turn, then retry Save and apply.",
                     if model {
                         "The model change was"
                     } else {

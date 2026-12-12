@@ -15,6 +15,9 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+# Workspace-only test harnesses. They are never packaged, and a rehearsed crate
+# may use them only as path-only development dependencies, which Cargo strips.
+HARNESSES = {"quip-test-support", "quip-bench"}
 
 
 def index_path(name):
@@ -78,6 +81,30 @@ def check_lock(archive, checksums, package_name):
             raise ValueError(f"{archive.name}: unexpected source or checksum for {key}")
 
 
+def package_order_dependencies(name, package):
+    """Local crates that must be staged before this one is packaged.
+
+    Versioned development dependencies stay in the packaged manifest, so Cargo
+    resolves them while packaging. A crate may use a test harness only as a
+    path-only development dependency, which Cargo strips; harnesses are never
+    packaged.
+    """
+    order = []
+    for dep in package["dependencies"]:
+        if not dep.get("path"):
+            continue
+        if dep["name"] in HARNESSES:
+            kind = dep.get("kind") or "normal"
+            if kind != "dev" or dep["req"] != "*":
+                raise ValueError(
+                    f"{name} may use the unpublished {dep['name']} only as a path-only "
+                    f"development dependency, not {kind} {dep['req']}"
+                )
+            continue
+        order.append(dep["name"])
+    return order
+
+
 def test_archive(archive, unpacked, cargo, env):
     """Runs the package's own tests from its archive, against the staged registry."""
     with tarfile.open(archive, mode="r:gz") as bundle:
@@ -98,7 +125,9 @@ def rehearse(tmp):
         ["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"], cwd=ROOT
     )
     packages = json.loads(data)["packages"]
-    local = {p["name"]: p for p in packages if p["source"] is None}
+    local = {
+        p["name"]: p for p in packages if p["source"] is None and p["name"] not in HARNESSES
+    }
     locked = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     checksums = {(p["name"], p["version"]): p["checksum"] for p in locked if "checksum" in p}
     registry = tmp / "registry"
@@ -128,10 +157,7 @@ def rehearse(tmp):
         "--config", 'source.crates-io.replace-with="rehearsal"',
         "--config", f"source.rehearsal.local-registry={json.dumps(str(registry))}",
     ]
-    deps = {
-        name: [d["name"] for d in p["dependencies"] if d.get("path")]
-        for name, p in local.items()
-    }
+    deps = {name: package_order_dependencies(name, p) for name, p in local.items()}
     order = list(graphlib.TopologicalSorter(deps).static_order())
     for name in order:
         p = local[name]
@@ -164,7 +190,13 @@ def rehearse(tmp):
     )
     binary = tmp / "installed/bin/quip"
     version = subprocess.check_output([binary, "--version"], cwd=tmp, env=env, text=True).strip()
-    if version != f"quip {cli['version']}":
+    # The version names the source commit. A crate from the registry has no
+    # Git checkout, so it says `unknown` unless a packager names the commit
+    # with QUIP_BUILD_COMMIT; a full commit ID is shortened to 12 characters.
+    commit = env.get("QUIP_BUILD_COMMIT", "").strip() or "unknown"
+    if len(commit) > 12 and all(c in "0123456789abcdefABCDEF" for c in commit):
+        commit = commit[:12]
+    if version != f"quip {cli['version']} ({commit})":
         raise ValueError(f"unexpected installed version: {version}")
     print(version, flush=True)
     state, config = tmp / "state", tmp / "config"

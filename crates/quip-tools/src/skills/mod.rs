@@ -5,8 +5,10 @@
 //! expand permissions, or promote skill text above the user's instructions.
 
 mod builtin;
+mod command;
 mod discovery;
 mod files;
+mod ignores;
 mod metadata;
 mod plugins;
 mod prompt;
@@ -18,9 +20,10 @@ pub use prompt::load_skill_definition;
 pub use tool::ActiveSkill;
 
 pub use builtin::{
-    BUILTIN_SKILLS, BUILTIN_SKILLS_VERSION, BuiltinSkill, MaterializedSkills, builtin_root,
-    materialize_builtin,
+    BUILTIN_SKILLS, BUILTIN_SKILLS_VERSION, BuiltinFile, BuiltinSkill, MaterializedSkills,
+    builtin_root, materialize_builtin,
 };
+pub use command::{body, invocation_text};
 pub use discovery::{discover, discover_with_cancellation};
 use files::Fingerprint;
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,14 @@ pub struct SkillSettings {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
+    /// Search the user roots, the `skills` directories of
+    /// [`SkillPaths::quip_config`] and [`SkillPaths::compat_agent`], and
+    /// `~/.agents/skills`.
+    pub user: bool,
+    /// Search the project roots of [`SkillPaths::cwd`]: its `.quip/skills`
+    /// and the legacy project directory's `skills`, and `.agents/skills` in
+    /// it and each ancestor up to the Git root.
+    pub project: bool,
     /// Search [`SkillPaths::builtin`], the skills shipped with Quip.
     pub builtin: bool,
     /// In descending precedence. Absolute paths or `~/...` are accepted.
@@ -47,6 +58,8 @@ impl Default for SkillSettings {
             codex: true,
             claude: true,
             claude_plugins: true,
+            user: true,
+            project: true,
             builtin: true,
             additional_dirs: Vec::new(),
             disabled_skills: Vec::new(),
@@ -60,9 +73,22 @@ pub struct SkillPaths {
     pub home: PathBuf,
     pub codex: PathBuf,
     pub claude: PathBuf,
+    /// The chat's working directory, whose project roots are searched. Set
+    /// by [`with_session`](Self::with_session); without it there are none.
+    pub cwd: Option<PathBuf>,
+    /// Quip's config directory, whose `skills` is a user root.
+    pub quip_config: Option<PathBuf>,
+    /// The compatible agent directory, whose `skills` is a user root.
+    pub compat_agent: Option<PathBuf>,
     /// The root of the skills shipped with Quip, as [`materialize_builtin`]
     /// wrote it. Searched last, so any other skill with the same name wins.
     pub builtin: Option<PathBuf>,
+    /// Search the project roots before every other root, so that a project
+    /// skill replaces another skill of the same name, as for a folder that a
+    /// trust decision trusts. Otherwise they are searched after the user,
+    /// Codex, Claude and plugin roots, so that a project cannot replace a
+    /// user's skill. Set by [`with_project_first`](Self::with_project_first).
+    pub project_first: bool,
 }
 
 impl SkillPaths {
@@ -72,13 +98,40 @@ impl SkillPaths {
             codex: home.join(".codex"),
             claude: home.join(".claude"),
             home,
+            cwd: None,
+            quip_config: None,
+            compat_agent: None,
             builtin: None,
+            project_first: false,
         }
+    }
+
+    /// The same paths for a chat in `cwd`, also searching the user roots in
+    /// Quip's `config` directory and the compatible agent directory, and the
+    /// chat's project roots. Each path must be absolute.
+    pub fn with_session(
+        mut self,
+        cwd: impl Into<PathBuf>,
+        config: impl Into<PathBuf>,
+        compat_agent: Option<PathBuf>,
+    ) -> Self {
+        self.cwd = Some(cwd.into());
+        self.quip_config = Some(config.into());
+        self.compat_agent = compat_agent;
+        self
     }
 
     /// The same paths, also searching the built-in skill root.
     pub fn with_builtin(mut self, root: impl Into<PathBuf>) -> Self {
         self.builtin = Some(root.into());
+        self
+    }
+
+    /// The same paths, searching the project roots first when `first` is
+    /// set, for a chat whose folder a trust decision trusts, and otherwise
+    /// after the user, Codex, Claude and plugin roots.
+    pub fn with_project_first(mut self, first: bool) -> Self {
+        self.project_first = first;
         self
     }
 
@@ -185,6 +238,18 @@ pub enum SkillSource {
     ClaudePlugin {
         plugin: String,
     },
+    /// A user root outside the Codex and Claude trees. The prompt index shows
+    /// only the kind, never the root's path.
+    User {
+        #[serde(skip)]
+        root: PathBuf,
+    },
+    /// A project root of the chat's working directory. The prompt index
+    /// shows only the kind, never the root's path.
+    Project {
+        #[serde(skip)]
+        root: PathBuf,
+    },
     /// Shipped with Quip. A skill of any other source with the same name
     /// shadows it without a diagnostic.
     Builtin,
@@ -208,6 +273,15 @@ pub struct SkillDescriptor {
     header_digest: String,
 }
 
+impl SkillDescriptor {
+    /// The SKILL.md path as discovery found it, before symlinks were resolved:
+    /// the reference agent's `filePath`. A `/skill:` block names this path
+    /// and its parent, while loading checks the canonical [`path`](Self::path).
+    pub fn origin(&self) -> &std::path::Path {
+        &self.origin
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SkillDiagnostic {
     /// Raw path for local UI. JSON uses lossy display for invalid UTF-8 paths;
@@ -215,6 +289,21 @@ pub struct SkillDiagnostic {
     #[serde(serialize_with = "serialize_diagnostic_path")]
     pub path: PathBuf,
     pub message: String,
+    /// Set when an earlier source took the skill's name, so a listing can
+    /// group the copies under one collision. `path` is the
+    /// skipped copy as discovery found it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collision: Option<SkillCollision>,
+}
+
+/// The skill that kept a name another copy also used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SkillCollision {
+    pub name: String,
+    /// The `SKILL.md` of the skill that loaded, as discovery found it: its
+    /// [`SkillDescriptor::origin`].
+    #[serde(serialize_with = "serialize_diagnostic_path")]
+    pub winner: PathBuf,
 }
 
 fn serialize_diagnostic_path<S: serde::Serializer>(
@@ -235,9 +324,14 @@ pub struct SkillCatalog {
     limits: DiscoveryLimits,
 }
 
+/// Who asks [`SkillCatalog::load`] for a skill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invocation {
+    /// The user's `/skill:` command. It may load a skill marked
+    /// `disable-model-invocation`, and reads a body that is not UTF-8 with
+    /// U+FFFD in place of each invalid sequence.
     User,
+    /// The model's `load_skill`, which needs a UTF-8 body.
     Model,
 }
 
@@ -319,6 +413,6 @@ impl SkillCatalog {
                 return Err(SkillError::Changed);
             }
         }
-        files::load(skill, &self.limits)
+        files::load(skill, &self.limits, invocation)
     }
 }

@@ -5,7 +5,7 @@
 //! empty. Validation returns static messages: a value can be a private path
 //! or prompt, so it is never quoted.
 
-use crate::ReasoningLevel;
+use crate::ThinkingLevel;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{collections::BTreeMap, fmt};
 
@@ -72,14 +72,17 @@ impl ContextPreferences {
 }
 
 /// `[thinking]`: the default reasoning level for new chats and per-model
-/// levels. `models` maps a model ID to a level or provider effort name, kept
-/// as a string so external providers' efforts fit; a value a model does not
+/// levels. `default` is any of the seven [`ThinkingLevel`]s, stored as requested
+/// and clamped to each model's levels where it applies, like the upstream
+/// `defaultThinkingLevel`. Quip's own four levels have the same spelling.
+/// `models` maps a model ID to a level or provider effort name, kept as a
+/// string so external providers' efforts fit; a value a model does not
 /// offer is ignored for that model.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThinkingPreferences {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default: Option<ReasoningLevel>,
+    pub default: Option<ThinkingLevel>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, String>,
 }
@@ -142,7 +145,107 @@ impl GoalPreferences {
     }
 }
 
-/// The terminal layout. Pi's `tuiMode`.
+/// How Quip marks data it reads before the model sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UntrustedContent {
+    /// The `untrusted_data` system section, delimiters around data and
+    /// neutralised control tokens.
+    #[default]
+    Mark,
+    /// The system section only.
+    Prompt,
+    /// None of the defenses: the 0.1.0 request bytes.
+    Off,
+}
+
+impl UntrustedContent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mark => "mark",
+            Self::Prompt => "prompt",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "mark" => Some(Self::Mark),
+            "prompt" => Some(Self::Prompt),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// `[security]`: prompt-injection defenses. None of them asks for approval
+/// or blocks a tool; read before each model request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityPreferences {
+    #[serde(skip_serializing_if = "is_default")]
+    pub untrusted_content: UntrustedContent,
+    /// Transcript notices for data that looks like instructions to the agent.
+    #[serde(skip_serializing_if = "is_true")]
+    pub instruction_notices: bool,
+    /// Transcript notices for high-risk tool calls after data entered a turn.
+    #[serde(skip_serializing_if = "is_true")]
+    pub action_notices: bool,
+    /// A `note=` attribute on wrappers whose data looks like instructions.
+    #[serde(skip_serializing_if = "is_false")]
+    pub wrapper_notes: bool,
+    /// A short reminder of the user's request after the last message.
+    #[serde(skip_serializing_if = "is_false")]
+    pub reminder: bool,
+    /// Datamarking of web, search and MCP text.
+    #[serde(skip_serializing_if = "is_false")]
+    pub datamark: bool,
+}
+
+impl Default for SecurityPreferences {
+    fn default() -> Self {
+        Self {
+            untrusted_content: UntrustedContent::Mark,
+            instruction_notices: enabled(),
+            action_notices: enabled(),
+            wrapper_notes: false,
+            reminder: false,
+            datamark: false,
+        }
+    }
+}
+
+impl SecurityPreferences {
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+
+    /// Every defense off: the 0.1.0 behaviour.
+    pub const OFF: Self = Self {
+        untrusted_content: UntrustedContent::Off,
+        instruction_notices: false,
+        action_notices: false,
+        wrapper_notes: false,
+        reminder: false,
+        datamark: false,
+    };
+
+    /// Whether data is wrapped in delimiters.
+    pub fn marks(&self) -> bool {
+        self.untrusted_content == UntrustedContent::Mark
+    }
+
+    /// Whether the `untrusted_data` system section is present.
+    pub fn section(&self) -> bool {
+        self.untrusted_content != UntrustedContent::Off
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The terminal layout. Upstream `tuiMode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TuiMode {
@@ -151,7 +254,7 @@ pub enum TuiMode {
     Regular,
 }
 
-/// What two Escapes on an idle, empty editor open. Pi's `doubleEscapeAction`.
+/// What two Escapes on an idle, empty editor open. Upstream `doubleEscapeAction`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DoubleEscapeAction {
@@ -161,7 +264,7 @@ pub enum DoubleEscapeAction {
     None,
 }
 
-/// The filter `/tree` opens with. Pi's `treeFilterMode`.
+/// The filter `/tree` opens with. Upstream `treeFilterMode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TreeFilterMode {
@@ -173,7 +276,7 @@ pub enum TreeFilterMode {
     All,
 }
 
-/// Pi's `quietStartup`: `false`, `"header"` or `true` in TOML.
+/// Upstream `quietStartup`: `false`, `"header"` or `true` in TOML.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum QuietStartup {
     /// The full startup header and resource listing.

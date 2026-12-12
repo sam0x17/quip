@@ -1,4 +1,4 @@
-//! Pi's argument and startup diagnostics: `Error: <msg>` in red and
+//! The upstream argument and startup diagnostics: `Error: <msg>` in red and
 //! `Warning: <msg>` in yellow on stderr, one per line. Any error ends the
 //! process with exit code 1 before a chat opens or the terminal changes.
 
@@ -11,7 +11,7 @@ use std::{
 };
 
 /// Diagnostics that include at least one error. `main` prints every line
-/// in order, as Pi does, and exits 1.
+/// in order, and exits 1.
 #[derive(Debug)]
 pub struct CliDiagnostics(Vec<Diagnostic>);
 
@@ -159,7 +159,7 @@ pub fn with_refused_then(
     flags
 }
 
-/// Writes each diagnostic to stderr, colored as Pi colors it when stderr is
+/// Writes each diagnostic to stderr, colored when stderr is
 /// a terminal and `NO_COLOR` is unset or empty.
 pub fn print(diagnostics: &[Diagnostic]) {
     if diagnostics.is_empty() {
@@ -172,7 +172,7 @@ pub fn print(diagnostics: &[Diagnostic]) {
     }
 }
 
-/// A startup failure that Pi prints as it is, in red on stderr, before it
+/// A startup failure printed as it is, in red on stderr, before it
 /// exits 1: a message with its own `Error: ` prefix or none, possibly over
 /// several lines. `main` prints it and exits 1.
 #[derive(Debug)]
@@ -183,7 +183,7 @@ impl Failure {
         Self(message.into())
     }
 
-    /// Pi's text when its working directory was removed under it.
+    /// The text when the working directory was removed under the process.
     pub fn missing_process_cwd() -> Self {
         Self::new(
             "Error: The current working directory no longer exists. Change to an existing directory and try again.",
@@ -215,13 +215,13 @@ impl fmt::Display for Failure {
 
 impl Error for Failure {}
 
-/// Pi colors stderr when it is a terminal and `NO_COLOR` is unset or empty.
+/// Stderr is colored when it is a terminal and `NO_COLOR` is unset or empty.
 fn color() -> bool {
     std::io::stderr().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
-/// The text Pi prints. Control characters in a message, which can come from
+/// The printed text. Control characters in a message, which can come from
 /// a flag value, are escaped so they cannot drive the terminal.
 fn line(diagnostic: &Diagnostic) -> String {
     crate::terminal_safe(&diagnostic.to_string())
@@ -249,7 +249,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lines_use_pi_prefixes_colors_and_escape_controls() {
+    fn lines_use_upstream_prefixes_colors_and_escape_controls() {
         let error = Diagnostic::error("Model \"x\u{1b}[2J\" not found.");
         let warning = Diagnostic::warning("Invalid thinking level \"y\".");
         assert_eq!(

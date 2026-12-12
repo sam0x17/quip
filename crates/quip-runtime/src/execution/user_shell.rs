@@ -70,12 +70,8 @@ impl ProcessObserver for ShellObserver {
 
 impl ActiveShell {
     fn snapshot(&self) -> UserShellRecord {
-        let (output, output_offset) = self
-            .observer
-            .preview
-            .lock()
-            .expect("shell output preview")
-            .snapshot();
+        let preview = self.observer.preview.lock().expect("shell output preview");
+        let (output, output_offset) = preview.snapshot();
         UserShellRecord {
             request: self.request.clone(),
             status: UserShellStatus::Running,
@@ -83,6 +79,8 @@ impl ActiveShell {
             truncated: output_offset > 0,
             artifact: None,
             output_offset,
+            printed_bytes: None,
+            output_raw_end: Some(preview.raw_end()),
         }
     }
 }
@@ -90,6 +88,8 @@ impl ActiveShell {
 pub(crate) struct ShellOutcome {
     status: UserShellStatus,
     output: String,
+    /// The bytes at the start of `output` that the command printed.
+    printed_bytes: u64,
     truncated: bool,
     artifact: Option<BlobRef>,
     uncertain: bool,
@@ -100,10 +100,30 @@ impl ShellOutcome {
         Self {
             status,
             output: String::new(),
+            printed_bytes: 0,
             truncated: false,
             artifact: None,
             uncertain,
         }
+    }
+
+    /// Without the chat's credential values (EP §10.3). The printed output
+    /// and the notes after it are redacted apart, so `printed_bytes` still
+    /// ends the printed part.
+    fn redacted(mut self, secrets: &quip_agent::redact::SecretRedactor) -> Self {
+        let printed = usize::try_from(self.printed_bytes)
+            .ok()
+            .filter(|&printed| self.output.is_char_boundary(printed))
+            .unwrap_or(self.output.len());
+        let mut notes = self.output.split_off(printed);
+        secrets.redact_string(&mut self.output);
+        self.printed_bytes = self.output.len() as u64;
+        secrets.redact_string(&mut notes);
+        self.output.push_str(&notes);
+        if let UserShellStatus::Failed(message) = &mut self.status {
+            secrets.redact_string(message);
+        }
+        self
     }
 
     fn from_native(result: std::result::Result<quip_tools::ToolResult, ToolError>) -> Self {
@@ -132,18 +152,21 @@ impl ShellOutcome {
         } else {
             UserShellStatus::Interrupted
         };
-        let output = result
+        // The captured output comes first, then a block for each note
+        // about how the command ended.
+        let texts = result
             .content
             .into_iter()
             .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text),
+                ContentBlock::Text { text, .. } => Some(text),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect::<Vec<_>>();
+        let printed_bytes = texts.first().map_or(0, |text| text.len() as u64);
         Self {
             status,
-            output,
+            output: texts.join("\n"),
+            printed_bytes,
             truncated: flag("display_truncated"),
             artifact: result.full_output,
             uncertain,
@@ -227,7 +250,7 @@ impl Supervisor {
             ));
         }
         // The user's own commands run whatever the agent permissions allow,
-        // as in Pi: the user is the one acting.
+        // because the user is the one acting.
         let session = journal
             .get_session(scope.session_id)
             .await
@@ -275,6 +298,8 @@ impl Supervisor {
                     truncated: false,
                     artifact: None,
                     output_offset: 0,
+                    printed_bytes: Some(0),
+                    output_raw_end: None,
                 };
                 let terminal = record.clone();
                 journal
@@ -284,6 +309,7 @@ impl Supervisor {
                 return Ok(response(Some(record)));
             }
         }
+        let secrets = Arc::clone(&prepared.secrets);
         let mut context = prepared.tool_context;
         let observer = Arc::new(ShellObserver {
             journal: journal.clone(),
@@ -301,7 +327,9 @@ impl Supervisor {
             .user_shells
             .tasks
             .spawn(async move {
+                // The record is journaled and can reach the model's context.
                 ShellOutcome::from_native(tools.user_shell(command, &context, worker_cancel).await)
+                    .redacted(&secrets)
             })
             .id();
         if let Some(chat) = &ephemeral {
@@ -362,6 +390,8 @@ impl Supervisor {
             truncated: outcome.truncated,
             artifact: outcome.artifact,
             output_offset: 0,
+            printed_bytes: Some(outcome.printed_bytes),
+            output_raw_end: None,
         };
         let journal = shell
             .ephemeral
@@ -374,5 +404,93 @@ impl Supervisor {
         self.refresh_goal_wake()
             .await
             .map_err(|error| RuntimeError::State(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_notes_after_a_command_s_output_are_not_counted_as_printed() {
+        let result = quip_tools::ToolResult {
+            content: vec![
+                ContentBlock::text("café\n"),
+                ContentBlock::Resource {
+                    source: BlobRef {
+                        sha256: "0".repeat(64),
+                        byte_length: 6,
+                        media_type: "application/octet-stream".into(),
+                    },
+                    description: "Full captured raw output".into(),
+                },
+                ContentBlock::text("Command cancelled."),
+            ],
+            is_error: true,
+            full_output: None,
+            structured_content: serde_json::json!({"cancelled": true}),
+        };
+        let outcome = ShellOutcome::from_native(Ok(result));
+        assert_eq!(outcome.status, UserShellStatus::Cancelled);
+        assert_eq!(outcome.output, "café\n\nCommand cancelled.");
+        assert_eq!(outcome.printed_bytes, 6);
+        let failed = ShellOutcome::from_native(Err(ToolError::Cancelled));
+        assert_eq!((failed.output.as_str(), failed.printed_bytes), ("", 0));
+    }
+
+    #[test]
+    fn a_commands_output_and_failure_are_redacted_before_they_are_recorded() {
+        let mut credentials = quip_agent::secrets::Credentials::new();
+        credentials.add("ANTHROPIC_AUTH_TOKEN", "quip-sentinel-settings-token-0002");
+        let secrets = quip_agent::redact::SecretRedactor::new(
+            [(
+                "QUIP_TEST_SECRET_TOKEN",
+                "quip-sentinel-snapshot-token-0001",
+            )],
+            &credentials,
+        );
+        let result = quip_tools::ToolResult {
+            content: vec![ContentBlock::text(
+                "{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"quip-sentinel-settings-token-0002\"}}\n\
+                 quip-sentinel-snapshot-token-0001",
+            )],
+            is_error: false,
+            full_output: None,
+            structured_content: serde_json::json!({"exit_code": 0}),
+        };
+        let outcome = ShellOutcome::from_native(Ok(result)).redacted(&secrets);
+        assert_eq!(
+            outcome.output,
+            "{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"<redacted:ANTHROPIC_AUTH_TOKEN>\"}}\n\
+             <redacted:QUIP_TEST_SECRET_TOKEN>"
+        );
+        assert_eq!(outcome.status, UserShellStatus::Completed { exit_code: 0 });
+        assert_eq!(outcome.printed_bytes, outcome.output.len() as u64);
+        // The printed part keeps its own length once redacted, so a session
+        // RPC still finds where the notes start.
+        let cancelled = quip_tools::ToolResult {
+            content: vec![
+                ContentBlock::text("token quip-sentinel-snapshot-token-0001\n"),
+                ContentBlock::text("Command cancelled near quip-sentinel-snapshot-token-0001."),
+            ],
+            is_error: true,
+            full_output: None,
+            structured_content: serde_json::json!({"cancelled": true}),
+        };
+        let outcome = ShellOutcome::from_native(Ok(cancelled)).redacted(&secrets);
+        let printed = "token <redacted:QUIP_TEST_SECRET_TOKEN>\n";
+        assert_eq!(
+            outcome.output,
+            format!("{printed}\nCommand cancelled near <redacted:QUIP_TEST_SECRET_TOKEN>.")
+        );
+        assert_eq!(outcome.printed_bytes, printed.len() as u64);
+        let failed = ShellOutcome::from_native(Err(ToolError::Refused(
+            "cannot open quip-sentinel-settings-token-0002".into(),
+        )))
+        .redacted(&secrets);
+        assert_eq!(
+            failed.status,
+            UserShellStatus::Failed("cannot open <redacted:ANTHROPIC_AUTH_TOKEN>".into())
+        );
     }
 }

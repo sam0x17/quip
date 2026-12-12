@@ -197,7 +197,7 @@ pub(super) fn set_label(
         )));
     }
     commands::own_node(c, session.id, target)?;
-    pi_import::require_executable(c, session, active)?;
+    legacy_import::require_executable(c, session, active)?;
     if commands::live_run(c, session.id)?.is_some() {
         return Err(StoreError::Conflict(
             "finish the unfinished turn before editing tree labels".into(),
@@ -249,7 +249,7 @@ pub(super) fn fork(c: &Connection, fork: Fork<'_>, now: TimestampMs) -> Result<C
     // A snapshot supplied for the copy is the binding the source lacked.
     if environment.is_none()
         && source.environment.is_none()
-        && pi_import::is_imported_session(c, source.id)?
+        && legacy_import::is_imported_session(c, source.id)?
     {
         return Err(StoreError::Conflict(
             "bind this imported session to a working directory and environment before copying it"
@@ -267,7 +267,7 @@ pub(super) fn fork(c: &Connection, fork: Fork<'_>, now: TimestampMs) -> Result<C
             }
             // A fork can pick a message outside the active branch. Consult the
             // immutable provenance of that exact message.
-            pi_import::require_editable(
+            legacy_import::require_editable(
                 c,
                 &Branch {
                     id: branch_id,
@@ -279,7 +279,7 @@ pub(super) fn fork(c: &Connection, fork: Fork<'_>, now: TimestampMs) -> Result<C
             (selected.parent, String::new())
         }
         SessionForkTarget::ActiveLeaf => {
-            pi_import::require_editable(c, active)?;
+            legacy_import::require_editable(c, active)?;
             let head = active
                 .head
                 .ok_or_else(|| StoreError::Invalid("nothing to clone yet".into()))?;
@@ -293,7 +293,7 @@ pub(super) fn fork(c: &Connection, fork: Fork<'_>, now: TimestampMs) -> Result<C
             branch_id,
             parent_id: None,
             // A chat running under an override is copied where the user has
-            // been working, as Pi forks from its runtime directory.
+            // been working, as a fork from the runtime directory would be.
             cwd: cwd.unwrap_or(source.effective_cwd()),
             name: &name,
             environment: environment.or(source.environment),
@@ -629,7 +629,7 @@ pub(crate) fn preview(
                         .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
                         && !message.content.iter().any(|block| {
                             matches!(block,
-                                ContentBlock::Text { text } if !text.trim().is_empty()
+                                ContentBlock::Text { text, .. } if !text.trim().is_empty()
                             ) || matches!(
                                 block,
                                 ContentBlock::TextBlob {
@@ -732,7 +732,7 @@ fn content_preview(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text }
+            ContentBlock::Text { text, .. }
             | ContentBlock::TextBlob {
                 preview: text,
                 kind: TextBlobKind::Text,

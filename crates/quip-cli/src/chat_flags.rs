@@ -6,14 +6,15 @@
 //! The reference CLI's flags that Quip does not implement parse too, so that
 //! each is refused with the reason it is missing instead of as an unknown
 //! option, and so that its short spelling never reads as another flag:
-//! without `--no-approve`, `-na` would name the chat `a`.
+//! without `--no-skills`, `-ns` would name the chat `s`.
 
 use clap::{Arg, ArgAction, ArgMatches, Args, FromArgMatches, parser::ValueSource};
 use quip_runtime::{
     chat_setup::{ChatSetup, Diagnostic, ModelRequest},
     model_select::parse_scope,
 };
-use quip_types::{NoTools, PiThinkingLevel, ToolFlags, parse_tool_list};
+use quip_types::{NoTools, ThinkingLevel, ToolFlags, parse_tool_list};
+use std::path::{Path, PathBuf};
 
 /// The chat flags as clap reads them. [`ChatFlags`] puts the flags whose
 /// every occurrence counts back in command-line order.
@@ -29,7 +30,7 @@ struct ChatArgs {
     provider: Option<String>,
     /// The model pattern or ID, which may name its provider and end with a
     /// thinking level.
-    // Pi's help text, which rustdoc would read as an HTML tag.
+    // The upstream help text, which rustdoc would read as an HTML tag.
     #[arg(
         long,
         value_name = "PATTERN",
@@ -56,7 +57,7 @@ struct ChatArgs {
     )]
     models: Option<String>,
     /// List available models (with optional fuzzy search)
-    // Pi takes the next argument as the search unless it starts with `-` or
+    // The next argument is the search unless it starts with `-` or
     // `@`; the argument normalizer attaches it with `=` before clap parses.
     #[arg(
         long = "list-models",
@@ -66,6 +67,56 @@ struct ChatArgs {
         overrides_with = "list_models"
     )]
     list_models: Option<Option<String>>,
+    /// Start the folder's current project MCP servers and extensions in each
+    /// chat this command opens; the chat keeps this decision
+    // Approves them as "this session only" does, for each chat the process
+    // opens, the terminal client's included.
+    // Prompts, context files and skills load whatever the decision. The
+    // later of the two flags wins.
+    #[arg(short = 'a', long, overrides_with_all = ["approve", "no_approve"])]
+    approve: bool,
+    /// Start none of the folder's project MCP servers and extensions in each
+    /// chat this command opens; the chat keeps this decision
+    #[arg(long, overrides_with_all = ["approve", "no_approve"])]
+    no_approve: bool,
+    /// Load a theme file or directory (can be used multiple times)
+    ///
+    /// These load after the theme_paths setting and the themes directories
+    /// under the config directory and the compatible agent directory, so a theme whose
+    /// name one of those already defines keeps that definition, as in upstream. A
+    /// relative path starts at the working directory.
+    // Upstream takes the next argument as the path, whatever it is. Here a value
+    // may start with a dash, but a subcommand name is read as the
+    // subcommand, as after the model flags.
+    #[arg(
+        long = "theme",
+        value_name = "PATH",
+        allow_hyphen_values = true,
+        action = ArgAction::Append
+    )]
+    theme_paths: Vec<PathBuf>,
+    /// Set the initial interactive theme for this run
+    ///
+    /// A theme name, or light/dark to follow the terminal's appearance. It
+    /// is not saved, and saving a theme in /settings ends it. Print mode
+    /// ignores it.
+    // A missing value is kept as an empty one, so each occurrence without a
+    // theme name gets the upstream error, as each does in upstream.
+    #[arg(
+        long,
+        value_name = "NAME[/NAME]",
+        num_args = 0..=1,
+        default_missing_value = "",
+        action = ArgAction::Append
+    )]
+    use_theme: Vec<String>,
+    /// Disable theme discovery and loading
+    ///
+    /// The theme_paths setting and the themes directories load nothing.
+    /// --theme paths still load, and a theme in a themes directory can still
+    /// be chosen by name, as in upstream.
+    #[arg(long, overrides_with = "no_themes")]
+    no_themes: bool,
     /// Comma-separated allowlist of tool names or patterns (*) to enable
     /// (-t). Only +name/-name entries add to or remove from the defaults
     #[arg(
@@ -136,6 +187,12 @@ pub struct ChatFlags {
     /// `--models`, as given.
     pub models: Option<String>,
     pub list_models: Option<Option<String>>,
+    /// `--approve` or `-a`; the later of it and `--no-approve` wins.
+    pub approve: bool,
+    pub no_approve: bool,
+    /// Every `--theme`, in command-line order.
+    pub theme_paths: Vec<PathBuf>,
+    pub no_themes: bool,
     pub no_tools: bool,
     pub no_builtin_tools: bool,
     pub no_mcp: bool,
@@ -144,8 +201,8 @@ pub struct ChatFlags {
     /// `--fork`, as given: a chat's ID or the start of it, or a session
     /// file.
     pub fork: Option<String>,
-    /// Every `--thinking`, `--tools` (or `-t`) and `--exclude-tools`, with
-    /// its value, in command-line order.
+    /// Every `--thinking`, `--use-theme`, `--tools` (or `-t`) and
+    /// `--exclude-tools`, with its value, in command-line order.
     pub ordered: Vec<OrderedFlag>,
 }
 
@@ -153,6 +210,8 @@ pub struct ChatFlags {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OrderedFlag {
     Thinking(String),
+    /// `--use-theme`, with an empty value when it was given without one.
+    UseTheme(String),
     /// `--tools` or `-t`, as typed, with its list.
     Tools(&'static str, String),
     ExcludeTools(String),
@@ -219,9 +278,9 @@ impl Unsupported {
     }
 }
 
-/// The reference CLI's resource, prompt, session, network and trust flags,
-/// which Quip refuses until it implements them.
-const UNSUPPORTED: [Unsupported; 16] = [
+/// The reference CLI's resource, prompt, session and network flags, which
+/// Quip refuses until it implements them.
+const UNSUPPORTED: [Unsupported; 14] = [
     Unsupported::new("extension", true).short('e'),
     Unsupported::new("no-extensions", false),
     Unsupported::new("skill", true),
@@ -238,8 +297,6 @@ const UNSUPPORTED: [Unsupported; 16] = [
     Unsupported::new("verbose", false),
     Unsupported::new("api-key", true)
         .because("--api-key is not supported; configure the endpoint's auth in settings"),
-    Unsupported::new("approve", false).short('a'),
-    Unsupported::new("no-approve", false),
 ];
 
 impl Args for ChatFlags {
@@ -271,8 +328,9 @@ impl FromArgMatches for ChatFlags {
                 .map(Iterator::collect)
                 .unwrap_or_default()
         };
-        let (thinking_at, tools_at, short_at, exclude_at) = (
+        let (thinking_at, theme_at, tools_at, short_at, exclude_at) = (
             positions("thinking"),
+            positions("use_theme"),
             positions("tools"),
             positions("short_tools"),
             positions("exclude_tools"),
@@ -290,6 +348,12 @@ impl FromArgMatches for ChatFlags {
             thinking_at
                 .into_iter()
                 .zip(args.thinking.into_iter().map(OrderedFlag::Thinking)),
+        );
+        // clap numbers a `--use-theme` without its value too.
+        ordered.extend(
+            theme_at
+                .into_iter()
+                .zip(args.use_theme.into_iter().map(OrderedFlag::UseTheme)),
         );
         ordered.extend(
             tools_at.into_iter().zip(
@@ -318,6 +382,10 @@ impl FromArgMatches for ChatFlags {
             model: args.model,
             models: args.models,
             list_models: args.list_models,
+            approve: args.approve,
+            no_approve: args.no_approve,
+            theme_paths: args.theme_paths,
+            no_themes: args.no_themes,
             no_tools: args.no_tools,
             no_builtin_tools: args.no_builtin_tools,
             no_mcp: args.no_mcp,
@@ -398,13 +466,26 @@ impl ChatFlags {
 
     /// These flags followed by `later`'s, such as a subcommand's after the
     /// top-level ones: each value `later` gives wins, a switch either gives
-    /// is set, and `later`'s ordered flags follow these.
+    /// is set, `--theme` paths add up, and `later`'s ordered flags follow
+    /// these.
     pub fn then(self, later: Self) -> Self {
+        let (approve, no_approve) = match later.trust() {
+            Some(_) => (later.approve, later.no_approve),
+            None => (self.approve, self.no_approve),
+        };
         Self {
             provider: later.provider.or(self.provider),
             model: later.model.or(self.model),
             models: later.models.or(self.models),
             list_models: later.list_models.or(self.list_models),
+            approve,
+            no_approve,
+            theme_paths: self
+                .theme_paths
+                .into_iter()
+                .chain(later.theme_paths)
+                .collect(),
+            no_themes: self.no_themes || later.no_themes,
             no_tools: self.no_tools || later.no_tools,
             no_builtin_tools: self.no_builtin_tools || later.no_builtin_tools,
             no_mcp: self.no_mcp || later.no_mcp,
@@ -414,9 +495,29 @@ impl ChatFlags {
         }
     }
 
+    /// `--approve` as `Some(true)`, `--no-approve` as `Some(false)`.
+    fn trust(&self) -> Option<bool> {
+        if self.approve {
+            Some(true)
+        } else if self.no_approve {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Each `--use-theme` value, in command-line order.
+    pub fn use_themes(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.ordered.iter().filter_map(|flag| match flag {
+            OrderedFlag::UseTheme(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
     /// The chat setup the flags ask for, with the argument diagnostics in
     /// command-line order: an unknown thinking level is a warning, and that
-    /// occurrence is ignored; a tool list the selection refuses is an error
+    /// occurrence is ignored; each `--use-theme` without a theme name is an
+    /// error; a tool list the selection refuses is an error
     /// that names its flag as typed; a flag Quip does not implement is an
     /// error that says why. The last valid level and list win. Any tool flag
     /// asks for a whole selection, which replaces the one a chat saved; none
@@ -433,9 +534,15 @@ impl ChatFlags {
             // Each list is checked on its own, as the flag that gave it.
             let alone = match flag {
                 OrderedFlag::Thinking(level) => {
-                    match level.parse::<PiThinkingLevel>() {
+                    match level.parse::<ThinkingLevel>() {
                         Ok(level) => thinking = Some(level),
                         Err(error) => diagnostics.push(Diagnostic::warning(error.to_string())),
+                    }
+                    continue;
+                }
+                OrderedFlag::UseTheme(name) => {
+                    if let Err(error) = quip_tui::parse_use_theme(name) {
+                        diagnostics.push(Diagnostic::error(error));
                     }
                     continue;
                 }
@@ -505,8 +612,35 @@ impl ChatFlags {
             },
             name,
             tools,
+            approve: self.trust(),
         };
         (setup, diagnostics)
+    }
+
+    /// The terminal's theme options for this run. The last `--use-theme`
+    /// with a theme name wins; [`ChatFlags::setup`] reports the others.
+    /// `--theme` paths are read as the upstream `resolveCliPaths` reads them: a
+    /// leading `~` and a `file://` URL expand, and a relative path starts at
+    /// `cwd`, so the paths name the same files each time the terminal loads
+    /// its themes.
+    pub fn presentation(&self, cwd: &Path) -> quip_tui::Presentation {
+        quip_tui::Presentation {
+            theme_paths: self
+                .theme_paths
+                .iter()
+                .map(|path| {
+                    cwd.join(
+                        path.to_str()
+                            .map_or_else(|| path.clone(), quip_runtime::normalize_path),
+                    )
+                })
+                .collect(),
+            use_theme: self
+                .use_themes()
+                .rev()
+                .find_map(|name| quip_tui::parse_use_theme(name).ok()),
+            no_themes: self.no_themes,
+        }
     }
 }
 
@@ -544,7 +678,7 @@ mod tests {
         assert_eq!(flags.provider.as_deref(), Some("q"));
         let (setup, diagnostics) = parse(&["--thinking", "low", "--thinking", "max"]).setup();
         assert!(diagnostics.is_empty());
-        assert_eq!(setup.models.thinking, Some(PiThinkingLevel::Max));
+        assert_eq!(setup.models.thinking, Some(ThinkingLevel::Max));
     }
 
     /// `--fork` keeps its value as given, even one that starts with a dash,
@@ -593,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn values_may_start_with_a_dash_as_pi_takes_the_next_argument() {
+    fn values_may_start_with_a_dash_as_the_next_argument_is_taken() {
         let flags = parse(&["--model", "-x", "--provider", "--print"]);
         assert_eq!(flags.model.as_deref(), Some("-x"));
         assert_eq!(flags.provider.as_deref(), Some("--print"));
@@ -610,7 +744,7 @@ mod tests {
             "High",
         ])
         .setup();
-        assert_eq!(setup.models.thinking, Some(PiThinkingLevel::High));
+        assert_eq!(setup.models.thinking, Some(ThinkingLevel::High));
         assert_eq!(
             diagnostics
                 .iter()
@@ -627,16 +761,31 @@ mod tests {
     }
 
     #[test]
+    fn the_later_of_approve_and_no_approve_wins() {
+        let approve = |argv: &[&str]| parse(argv).setup().0.approve;
+        assert_eq!(approve(&[]), None);
+        assert_eq!(approve(&["-a"]), Some(true));
+        assert_eq!(approve(&["--approve", "--approve"]), Some(true));
+        assert_eq!(approve(&["--no-approve"]), Some(false));
+        assert_eq!(approve(&["-a", "--no-approve"]), Some(false));
+        assert_eq!(approve(&["--no-approve", "--approve"]), Some(true));
+        assert_eq!(approve(&["--no-approve", "--no-approve"]), Some(false));
+        let merged = |top: &[&str], later: &[&str]| parse(top).then(parse(later)).setup().0.approve;
+        assert_eq!(merged(&["-a"], &[]), Some(true));
+        assert_eq!(merged(&["-a"], &["--no-approve"]), Some(false));
+        assert_eq!(merged(&["--no-approve"], &["-a"]), Some(true));
+        assert_eq!(merged(&[], &["--no-approve"]), Some(false));
+        assert!(!parse(&["--no-approve"]).is_empty());
+    }
+
+    #[test]
     fn a_later_set_of_flags_overrides_each_value_it_gives() {
         let top = parse(&["--model", "a", "--provider", "p", "--thinking", "low"]);
         let later = parse(&["--model", "b", "--thinking", "high"]);
         let merged = top.clone().then(later);
         assert_eq!(merged.model.as_deref(), Some("b"));
         assert_eq!(merged.provider.as_deref(), Some("p"));
-        assert_eq!(
-            merged.setup().0.models.thinking,
-            Some(PiThinkingLevel::High)
-        );
+        assert_eq!(merged.setup().0.models.thinking, Some(ThinkingLevel::High));
         assert_eq!(top.clone().then(ChatFlags::default()), top);
         assert!(ChatFlags::default().is_empty() && !top.is_empty());
     }
@@ -945,9 +1094,6 @@ mod tests {
             (&["--session-id", "abc"], yet("--session-id")),
             (&["--offline"], yet("--offline")),
             (&["--verbose"], yet("--verbose")),
-            (&["-a"], yet("--approve")),
-            (&["--approve"], yet("--approve")),
-            (&["--no-approve"], yet("--no-approve")),
             (
                 &["--session-dir", "/tmp/s"],
                 "Error: --session-dir is not supported; use --state-dir".to_owned(),
@@ -1045,5 +1191,213 @@ mod tests {
                 .collect::<Vec<_>>(),
             [warning, error, warning]
         );
+    }
+
+    fn errors(flags: &ChatFlags) -> Vec<String> {
+        flags.setup().1.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn theme_flags_reach_the_terminal_as_upstream_reads_them() {
+        let cwd = Path::new("/work");
+        for setting in ["light", "light/dark"] {
+            let flags = parse(&["--use-theme", setting, "hello"]);
+            assert!(errors(&flags).is_empty());
+            assert_eq!(
+                flags.presentation(cwd),
+                quip_tui::Presentation {
+                    use_theme: Some(setting.into()),
+                    ..quip_tui::Presentation::default()
+                }
+            );
+        }
+        // Each --theme adds a path, which may start with a dash, as upstream takes
+        // the next argument. A relative path starts at the working directory
+        // and a file URL becomes its path; the terminal resolves `..` and
+        // trims each path when it loads, as the upstream resource loader does.
+        let flags = parse(&[
+            "--theme",
+            "solarized.json",
+            "--theme",
+            "../shared",
+            "--theme",
+            "/abs/dark.json",
+            "--theme",
+            "file:///abs/my%20theme.json",
+            "--theme",
+            "--no-themes",
+            "--no-themes",
+            "--no-themes",
+        ]);
+        assert!(errors(&flags).is_empty());
+        assert_eq!(
+            flags.presentation(cwd),
+            quip_tui::Presentation {
+                theme_paths: vec![
+                    "/work/solarized.json".into(),
+                    "/work/../shared".into(),
+                    "/abs/dark.json".into(),
+                    "/abs/my theme.json".into(),
+                    "/work/--no-themes".into(),
+                ],
+                use_theme: None,
+                no_themes: true,
+            }
+        );
+        // A leading `~` is the home directory, not a directory named `~`
+        // under the working directory; `~name` is not expanded, as in upstream.
+        let home = std::env::home_dir().expect("a home directory");
+        let flags = parse(&[
+            "--theme",
+            "~/name.json",
+            "--theme",
+            "~",
+            "--theme",
+            "~x.json",
+        ]);
+        assert_eq!(
+            flags.presentation(cwd).theme_paths,
+            [home.join("name.json"), home, "/work/~x.json".into()]
+        );
+        assert_eq!(
+            parse(&[]).presentation(cwd),
+            quip_tui::Presentation::default()
+        );
+    }
+
+    const NO_NAME: &str = "Error: --use-theme requires a theme name";
+
+    fn invalid_level(level: &str) -> String {
+        format!(
+            "Warning: Invalid thinking level \"{level}\". Valid values: off, minimal, low, medium, high, xhigh, max"
+        )
+    }
+
+    #[test]
+    fn each_use_theme_without_a_theme_name_is_the_upstream_error() {
+        // Upstream also reports `Unknown option: -` for `--use-theme -`, where
+        // clap takes the `-` as the name.
+        for argv in [
+            &["--use-theme"][..],
+            &["--use-theme", ""],
+            &["--use-theme", "-"],
+            &["--use-theme=-x"],
+            &["--use-theme", "dark", "--use-theme"],
+        ] {
+            assert_eq!(errors(&parse(argv)), [NO_NAME], "{argv:?}");
+        }
+        // A following flag is not the theme name, as in upstream, and still applies.
+        let flags = parse(&["--use-theme", "--no-themes"]);
+        assert_eq!(errors(&flags), [NO_NAME]);
+        assert!(flags.no_themes);
+    }
+
+    #[test]
+    fn flag_diagnostics_keep_command_line_order_as_upstream_reports_them() {
+        // The upstream parseArgs gives these, in this order, for the same arguments.
+        assert_eq!(
+            errors(&parse(&["--use-theme", "--thinking", "bogus"])),
+            [NO_NAME.to_owned(), invalid_level("bogus")]
+        );
+        assert_eq!(
+            errors(&parse(&[
+                "--thinking",
+                "bogus",
+                "--use-theme",
+                "--thinking",
+                "x",
+                "--use-theme",
+                "",
+                "--thinking",
+                "low",
+            ])),
+            [
+                invalid_level("bogus"),
+                NO_NAME.to_owned(),
+                invalid_level("x"),
+                NO_NAME.to_owned(),
+            ]
+        );
+        // The flags after `resume` follow the top-level ones on the command
+        // line, so their diagnostics follow too.
+        let top = parse(&["--thinking", "a", "--use-theme"]);
+        let later = parse(&["--use-theme", "", "--thinking", "b"]);
+        assert_eq!(
+            errors(&top.clone().then(later.clone())),
+            [
+                invalid_level("a"),
+                NO_NAME.to_owned(),
+                NO_NAME.to_owned(),
+                invalid_level("b"),
+            ]
+        );
+        assert_eq!(
+            errors(&later.then(top)),
+            [
+                NO_NAME.to_owned(),
+                invalid_level("b"),
+                invalid_level("a"),
+                NO_NAME.to_owned(),
+            ]
+        );
+        // Values added after parsing still get their diagnostics.
+        let mut flags = parse(&["--use-theme"]);
+        flags.ordered.push(OrderedFlag::Thinking("c".into()));
+        flags.ordered.push(OrderedFlag::UseTheme("-".into()));
+        assert_eq!(
+            errors(&flags),
+            [NO_NAME.to_owned(), invalid_level("c"), NO_NAME.to_owned()]
+        );
+        let (setup, diagnostics) = parse(&["--thinking", "low", "--use-theme", "dark"]).setup();
+        assert!(diagnostics.is_empty());
+        assert_eq!(setup.models.thinking, Some(ThinkingLevel::Low));
+    }
+
+    #[test]
+    fn theme_flags_repeat_as_upstream_reads_them() {
+        // Upstream takes the next argument as --theme's path even when it is a
+        // flag, and --no-themes may be given more than once.
+        let flags = parse(&[
+            "--theme",
+            "a.json",
+            "--theme",
+            "--no-themes",
+            "--no-themes",
+            "--no-themes",
+            "--use-theme",
+            "light/dark",
+            "hello",
+        ]);
+        assert!(errors(&flags).is_empty());
+        assert_eq!(
+            flags.theme_paths,
+            [PathBuf::from("a.json"), "--no-themes".into()]
+        );
+        assert_eq!(flags.use_themes().collect::<Vec<_>>(), ["light/dark"]);
+        assert!(flags.no_themes);
+    }
+
+    #[test]
+    fn theme_flags_after_resume_follow_the_top_level_ones() {
+        let top = parse(&["--theme", "a.json", "--use-theme", "dark"]);
+        let later = parse(&["--theme", "b.json", "--use-theme", "light", "--no-themes"]);
+        let merged = top.clone().then(later);
+        assert_eq!(
+            merged.theme_paths,
+            [PathBuf::from("a.json"), "b.json".into()]
+        );
+        assert_eq!(merged.use_themes().collect::<Vec<_>>(), ["dark", "light"]);
+        assert!(merged.no_themes);
+        assert_eq!(
+            merged.presentation(Path::new("/work")),
+            quip_tui::Presentation {
+                theme_paths: vec!["/work/a.json".into(), "/work/b.json".into()],
+                use_theme: Some("light".into()),
+                no_themes: true,
+            }
+        );
+        assert!(!top.clone().then(ChatFlags::default()).no_themes);
+        assert!(parse(&["--no-themes"]).then(top).no_themes);
+        assert!(!parse(&["--no-themes"]).is_empty() && !parse(&["--use-theme"]).is_empty());
     }
 }

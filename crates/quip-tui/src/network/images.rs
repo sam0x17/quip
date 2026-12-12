@@ -1,4 +1,4 @@
-//! Image sizes for Pi's tool-result fallback text, read from the start of each stored image.
+//! Image sizes for the upstream tool-result fallback text, read from the start of each stored image.
 
 use super::{Update, Worker};
 use crate::TuiError;
@@ -89,7 +89,7 @@ impl Worker {
     }
 }
 
-/// Pi reads the header of the format the media type names, so bytes of another format name no
+/// Upstream reads the header of the format the media type names, so bytes of another format name no
 /// dimensions.
 fn header_dimensions(media_type: &str, bytes: &[u8]) -> Option<ImageDimensions> {
     if image_media_type(bytes) != Some(media_type) {

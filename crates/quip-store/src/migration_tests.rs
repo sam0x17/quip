@@ -1,5 +1,6 @@
 use crate::{
-    BlobStore, GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport, Store, StoreError, schema,
+    BlobStore, GOAL_STATE_MEDIA_TYPE, LegacyImportRequest, PreparedImport, Store, StoreError,
+    schema,
 };
 use quip_types::{
     BlobRef, BranchId, Command, CommandId, CommandRequest, GoalCheckpoint, GoalId, GoalSlot,
@@ -149,14 +150,14 @@ fn a_new_journal_uses_the_current_schema_without_producing_a_backup() {
 }
 
 #[test]
-fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
+fn goal_schema_upgrade_retains_existing_legacy_records_and_receipts() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("journal.sqlite3");
     let mut connection = Connection::open(&path).unwrap();
     schema::initialize_with_migrations(
         &mut connection,
         Some(&path),
-        &[include_str!("pi_import/schema.sql")],
+        &[include_str!("legacy_import/schema.sql")],
     )
     .unwrap();
     assert_eq!(version(&connection), 2);
@@ -167,8 +168,8 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     };
     let (session, request) = create_session();
     let receipt = original.execute(&request, 1).unwrap();
-    let source_identity = "qwen-pi:goal-migration-fixture";
-    let pi_request = PiImportRequest {
+    let source_identity = "legacy:goal-migration-fixture";
+    let legacy_request = LegacyImportRequest {
         command_id: CommandId::new(),
         expected_revision: None,
         cwd_override: None,
@@ -182,7 +183,7 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
             byte_length: 64,
             media_type: "application/x-ndjson".into(),
         },
-        original_session_id: "pi-fixture".into(),
+        original_session_id: "legacy-fixture".into(),
         name: Some("Imported before goals".into()),
         source_cwd: Some("/tmp".into()),
         parent_session: None,
@@ -193,7 +194,9 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
         issue_counts: Default::default(),
         read_only: false,
     };
-    let pi_receipt = original.import_pi(&pi_request, prepared(), 2).unwrap();
+    let legacy_receipt = original
+        .import_legacy(&legacy_request, prepared(), 2)
+        .unwrap();
     let cursor = original.last_event_sequence().unwrap();
     drop(original);
 
@@ -202,9 +205,11 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     assert!(backups(directory.path()).is_empty());
     assert_eq!(migrated.last_event_sequence().unwrap(), cursor);
     assert_eq!(migrated.replay_command(&request).unwrap(), Some(receipt));
-    let replayed = migrated.import_pi(&pi_request, prepared(), 3).unwrap();
+    let replayed = migrated
+        .import_legacy(&legacy_request, prepared(), 3)
+        .unwrap();
     assert!(!replayed.applied);
-    assert_eq!(replayed.revision, pi_receipt.revision);
+    assert_eq!(replayed.revision, legacy_receipt.revision);
     assert!(migrated.active_goal(session).unwrap().is_none());
     assert!(migrated.active_goals(None, 10).unwrap().is_empty());
     assert!(migrated.goal_attempts(None, 10).unwrap().is_empty());
@@ -221,8 +226,8 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     assert_eq!(migrated.last_event_sequence().unwrap(), cursor + 1);
     assert_eq!(migrated.active_goal(session).unwrap().unwrap().id, goal);
     assert_eq!(
-        migrated.latest_pi_import(source_identity).unwrap(),
-        Some(pi_receipt.revision.clone()),
+        migrated.latest_legacy_import(source_identity).unwrap(),
+        Some(legacy_receipt.revision.clone()),
     );
 
     let backup = backups(directory.path());
@@ -237,8 +242,8 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     };
     assert_eq!(backup.last_event_sequence().unwrap(), cursor);
     assert_eq!(
-        backup.latest_pi_import(source_identity).unwrap(),
-        Some(pi_receipt.revision),
+        backup.latest_legacy_import(source_identity).unwrap(),
+        Some(legacy_receipt.revision),
     );
 }
 
@@ -264,7 +269,10 @@ fn first_goal_that_rolls_back_does_not_activate_schema_three() {
     assert_eq!(reopened.last_event_sequence().unwrap(), before);
     assert!(reopened.active_goal(session).unwrap().is_none());
     assert!(!table_exists(&reopened.connection, "goal_heads"));
-    assert!(!table_exists(&reopened.connection, "pi_import_sources"));
+    assert!(!table_exists(
+        &reopened.connection,
+        crate::legacy_import::SOURCES
+    ));
     assert_eq!(backups(directory.path()).len(), 1);
 }
 
@@ -333,4 +341,68 @@ fn table_exists(connection: &Connection, name: &str) -> bool {
         .unwrap()
         .exists([name])
         .unwrap()
+}
+
+/// A write that would change an import record of the shipped schema is
+/// refused by the trigger the journal keeps, and the store's error gives
+/// the refusal in Quip's words.
+#[test]
+fn a_refused_change_of_an_import_record_is_reported_in_quips_words() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("journal.sqlite3")).unwrap();
+    let request = LegacyImportRequest {
+        command_id: CommandId::new(),
+        expected_revision: None,
+        cwd_override: None,
+    };
+    let prepared = PreparedImport {
+        source_identity: "legacy:trigger-fixture".into(),
+        format_version: 3,
+        converter_version: 1,
+        source: BlobRef {
+            sha256: "cd".repeat(32),
+            byte_length: 64,
+            media_type: "application/x-ndjson".into(),
+        },
+        original_session_id: "trigger-fixture".into(),
+        name: None,
+        source_cwd: Some("/tmp".into()),
+        parent_session: None,
+        created_at: Some(1),
+        entries: Vec::new(),
+        reopened_head: None,
+        heads: Vec::new(),
+        issue_counts: Default::default(),
+        read_only: false,
+    };
+    store.import_legacy(&request, prepared, 1).unwrap();
+    let revisions = crate::legacy_import::REVISIONS;
+    for (statement, message) in [
+        (
+            format!("UPDATE {revisions} SET read_only = read_only"),
+            "Imported session revisions are immutable",
+        ),
+        (
+            format!("DELETE FROM {revisions}"),
+            "Imported session revisions are append-only",
+        ),
+    ] {
+        let error = StoreError::from(store.connection.execute(&statement, []).unwrap_err());
+        assert!(
+            matches!(
+                error,
+                StoreError::Database(rusqlite::Error::SqliteFailure(..))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string(), format!("database error: {message}"));
+    }
+    // Other database errors keep their own message.
+    let error = StoreError::from(
+        store
+            .connection
+            .execute("INSERT INTO missing VALUES (1)", [])
+            .unwrap_err(),
+    );
+    assert_eq!(error.to_string(), "database error: no such table: missing");
 }

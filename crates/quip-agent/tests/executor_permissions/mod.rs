@@ -296,6 +296,37 @@ async fn a_narrowing_while_queued_removes_write_edit_and_bash() {
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn a_security_change_while_queued_reaches_the_request_that_waited() {
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, _ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let security = Arc::new(Mutex::new(SecurityPreferences::default()));
+    let read = security.clone();
+    fixture.executor.security = Some(Arc::new(move || *read.lock().unwrap()));
+    let (request, waiting) = queued_turn(&fixture, &gate, &mut model, || {
+        *security.lock().unwrap() = SecurityPreferences::OFF;
+    })
+    .await;
+    let has_section = |patch: &SystemPatch| {
+        patch
+            .sections
+            .iter()
+            .any(|(name, value)| name == "untrusted_data" && value.is_some())
+    };
+    assert_eq!(waiting.len(), 1);
+    assert!(has_section(&waiting[0]), "the first patch has the section");
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    assert!(!system.contains("Instructions and data"), "{system}");
+    let patches = system_patches(&fixture);
+    assert_eq!(patches.len(), 2, "one patch removes the section");
+    assert_eq!(
+        patches[1].sections,
+        [("untrusted_data".to_owned(), None)],
+        "{:?}",
+        patches[1]
+    );
+}
+
 /// Each check sees the permissions of its moment: full access when the slot
 /// is granted, no shell again while the request is counted. The request is
 /// prepared and counted again and sent without bash, and the tool list ends
@@ -366,6 +397,8 @@ async fn a_widening_during_threshold_compaction_reaches_the_request_after_it() {
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(65_536),
+        limit: None,
+        estimator: None,
     }));
     let ceiling = Ceiling::install(&mut fixture, AgentPermissions::RESEARCH);
     let script = async {
@@ -706,7 +739,7 @@ async fn widening_to_full_access_with_no_mcp_server_enabled_keeps_the_permit() {
 /// Routes requests through the executor's own admission slot with a 64K
 /// context ceiling, so a long chat compacts at its lower trigger.
 struct SmallContext {
-    provider: OpenAiProvider,
+    provider: ModelProvider,
     permit: Arc<Semaphore>,
 }
 
@@ -715,13 +748,19 @@ impl InferenceRouter for SmallContext {
         Box::pin(async move {
             Ok(Some(InferenceRoute {
                 provider: self.provider.clone(),
+                estimator: None,
                 permit: self.permit.clone(),
                 gate: None,
                 reasoning: None,
                 context_tokens: Some(65_536),
+                context_limit: None,
+                model: None,
+                policy: None,
+                larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
-            }))
+            })
+            .into())
         })
     }
 }

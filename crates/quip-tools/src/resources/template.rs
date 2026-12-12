@@ -1,6 +1,7 @@
-//! Parsing and argument substitution for Pi-compatible Markdown prompt templates.
-//! The upstream Pi license accompanies this module in `PI-LICENSE`.
+//! Parsing and argument substitution for upstream-compatible Markdown prompt templates.
+//! The upstream license accompanies this module in `UPSTREAM-LICENSE`.
 
+use crate::js_whitespace;
 use regex::{Captures, Regex};
 use std::{collections::HashMap, sync::LazyLock};
 use yaml_rust2::{
@@ -28,7 +29,7 @@ pub(super) fn parse(raw: &str) -> Result<(String, Option<String>, String), &'sta
         .strip_prefix("---")
         .and_then(|text| text.split_once("\n---"))
     {
-        // Pi consumes the character following the opening dashes, normally a newline.
+        // The parser consumes the character following the opening dashes, normally a newline.
         let mut header_chars = header.chars();
         header_chars.next();
         let yaml = header_chars.as_str();
@@ -40,7 +41,7 @@ pub(super) fn parse(raw: &str) -> Result<(String, Option<String>, String), &'sta
             .split('\n')
             .find(|line| !line.trim_matches(js_whitespace).is_empty())
             .unwrap_or("");
-        // Pi's 60-character preview counts UTF-16 code units.
+        // The 60-character preview counts UTF-16 code units.
         let mut units = line.encode_utf16();
         let mut preview = String::from_utf16_lossy(&units.by_ref().take(60).collect::<Vec<_>>());
         if units.next().is_some() {
@@ -156,10 +157,6 @@ pub(super) fn expand(body: &str, raw_args: &str, max_bytes: usize) -> Result<Str
         append(&text[end..])?;
     }
     Ok(result)
-}
-
-pub(super) fn js_whitespace(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}'
 }
 
 // Keep the all-argument string and token boundaries once. Every positional
@@ -312,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn expands_pi_quoted_unquoted_and_unclosed_args_with_unicode_whitespace() {
+    fn expands_upstream_quoted_unquoted_and_unclosed_args_with_unicode_whitespace() {
         assert_eq!(
             expanded(
                 "$1|$2|$3|$4|$5|$6",

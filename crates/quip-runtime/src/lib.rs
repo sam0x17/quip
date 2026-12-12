@@ -3,6 +3,9 @@
 #[cfg(not(unix))]
 compile_error!("quip-runtime currently supports macOS and Linux");
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
 pub mod binding;
 mod environment;
 #[cfg(any(feature = "client", test))]
@@ -12,6 +15,7 @@ mod paths;
 
 #[cfg(feature = "server")]
 mod browser;
+mod build_identity;
 #[cfg(feature = "server")]
 pub mod capacity;
 #[cfg(feature = "client")]
@@ -50,14 +54,31 @@ mod mcp;
 pub mod migration;
 #[cfg(feature = "client")]
 pub mod model_select;
+#[cfg(feature = "client")]
+pub mod perf_trace;
 #[cfg(feature = "server")]
 mod preparation;
 #[cfg(feature = "client")]
 pub mod prompt;
 #[cfg(feature = "server")]
 mod resources;
+#[cfg(feature = "client")]
+pub mod rpc;
 #[cfg(feature = "server")]
 mod server;
+/// Claude as this process's environment and working directory resolve it,
+/// for `quip provider`, `quip doctor` and the CLI's model flags (EP §6.8,
+/// §8.2).
+#[cfg(feature = "server")]
+pub mod providers {
+    pub use crate::execution::external::checks::*;
+    pub use crate::execution::external::codex_report::*;
+    pub use crate::execution::external::report::*;
+    pub use quip_external_config::codex::catalog::CatalogSource;
+    pub use quip_external_config::command::stop_all as stop_credential_commands;
+    pub use quip_external_config::{EnvView, Notice, ProcessSpawner, Spawner};
+    pub use quip_models::wire::anthropic::Reachability;
+}
 #[cfg(feature = "server")]
 pub mod service;
 #[cfg(feature = "client")]
@@ -66,10 +87,14 @@ pub mod session_reference;
 pub mod settings;
 #[cfg(feature = "server")]
 mod state;
+#[cfg(all(test, feature = "server"))]
+mod test_support;
 #[cfg(feature = "server")]
 mod transfer;
 #[cfg(feature = "client")]
 mod transfer_client;
+#[cfg(feature = "server")]
+pub mod trust;
 #[cfg(feature = "client")]
 pub mod turn;
 #[cfg(feature = "server")]
@@ -77,16 +102,20 @@ pub mod update_queue;
 
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;
+pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
-pub use client::{Client, proxy_rpc, reconciliation, refused_unread};
+pub use client::{
+    Client, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_rpc, reconciliation,
+    refused_unread,
+};
 pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]
 pub use environment_purge::{SnapshotSurvey, list_offline, purge_offline, survey_offline};
 #[cfg(feature = "server")]
 pub use execution::{ExecutionConfig, JobConfig};
-pub use lifecycle::read_shutdown_receipt;
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
+pub use lifecycle::{goals_paused_notice, read_shutdown_receipt};
 pub use paths::RuntimePaths;
 pub use quip_types::AgentSettings;
 #[cfg(feature = "server")]
@@ -94,10 +123,11 @@ pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_
 #[cfg(feature = "server")]
 pub use settings::{
     APPLIED_RECORD_VERSION, AppliedSettings, AppliedState, ApplyClass, AuthReference,
-    CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings, MAX_SETTINGS_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION, Settings,
-    SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
-    SettingsStamp, SettingsStore, SkillPreferences, applied_state,
+    CapacitySettings, CredentialMode, ExecutionSettings, ExternalProtocol, ExternalQwenSettings,
+    LiveSettings, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings,
+    SETTINGS_SCHEMA_VERSION, Settings, SettingsBaseline, SettingsChange, SettingsError,
+    SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+    applied_state,
 };
 #[cfg(feature = "server")]
 pub use state::{RebindChange, RebindOptions, RebindReport, StateGuard};
@@ -131,7 +161,7 @@ pub enum RuntimeError {
     WorkerStopped,
     /// A persistent chat a client selected has no directory to run in: its
     /// stored working directory is gone and no directory override that
-    /// exists stands in for it. Each client words this as Pi does.
+    /// exists stands in for it. Each client words this for its user.
     #[error("stored session working directory does not exist: {cwd}")]
     MissingStoredDirectory {
         session_id: quip_types::SessionId,

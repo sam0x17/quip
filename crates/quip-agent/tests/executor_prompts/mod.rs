@@ -1,5 +1,5 @@
 use super::*;
-use quip_agent::context::SystemState;
+use quip_agent::context::{SYSTEM_OVERRIDE_SECTION, SystemState};
 
 fn section<'a>(system: &'a SystemState, name: &str) -> Option<&'a str> {
     system
@@ -9,7 +9,7 @@ fn section<'a>(system: &'a SystemState, name: &str) -> Option<&'a str> {
         .map(|(_, text)| text.as_str())
 }
 
-fn custom_updates(history: &[ConversationNode]) -> Vec<Option<&str>> {
+fn section_updates<'a>(history: &'a [ConversationNode], name: &str) -> Vec<Option<&'a str>> {
     history
         .iter()
         .filter_map(|node| match &node.payload {
@@ -17,9 +17,20 @@ fn custom_updates(history: &[ConversationNode]) -> Vec<Option<&str>> {
             _ => None,
         })
         .flatten()
-        .filter(|(name, _)| name == "custom_prompt")
+        .filter(|(section, _)| section == name)
         .map(|(_, text)| text.as_deref())
         .collect()
+}
+
+fn custom_updates(history: &[ConversationNode]) -> Vec<Option<&str>> {
+    section_updates(history, "custom_prompt")
+}
+
+fn system_patches(history: &[ConversationNode]) -> usize {
+    history
+        .iter()
+        .filter(|node| matches!(node.payload, NodePayload::SystemPatch(_)))
+        .count()
 }
 
 async fn execute(fixture: &Fixture) -> TurnOutcome {
@@ -260,4 +271,87 @@ async fn restarted_compacted_chat_reconciles_prompt_before_pending_tool_dispatch
         .unwrap();
     assert!(last_system.contains("After restart."));
     assert!(!last_system.contains("Before restart."));
+}
+
+#[tokio::test]
+async fn system_override_replaces_the_base_text_and_reconciles_once_per_change() {
+    let overrides = [
+        Some("User system prompt."),
+        Some("User system prompt."),
+        Some("Edited system prompt."),
+        None,
+    ];
+    let server = FakeServer::start(overrides.iter().map(|_| answer("Ready.")).collect()).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.custom_system_prompt = "Keep edits small.".into();
+    let product = fixture.executor.base_system_prompt.clone();
+    let mut expected_updates = Vec::new();
+    let mut patches = system_patches(&fixture.history());
+    let mut prior = None;
+    for (index, desired) in overrides.into_iter().enumerate() {
+        if index != 0 {
+            skill_execution::begin_followup(&mut fixture, "Continue this chat.");
+        }
+        fixture.executor.system_override = desired.map(str::to_owned);
+        assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
+        let history = fixture.history();
+        // The first turn reconciles the override and the custom prompt in one
+        // patch. Later turns add one patch for an edit or a removal, and none
+        // when nothing changed.
+        if index == 0 || desired != prior {
+            patches += 1;
+            expected_updates.push(desired);
+        }
+        prior = desired;
+        assert_eq!(system_patches(&history), patches);
+        assert_eq!(
+            section_updates(&history, SYSTEM_OVERRIDE_SECTION),
+            expected_updates
+        );
+        let projection = project_native(&history).unwrap();
+        assert_eq!(projection.system.content, product);
+        assert_eq!(
+            section(&projection.system, SYSTEM_OVERRIDE_SECTION),
+            desired
+        );
+        assert_eq!(projection.system.base_text(), desired.unwrap_or(&product));
+    }
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), overrides.len());
+    for (request, desired) in requests.iter().zip(overrides) {
+        let system = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "system")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let base = desired.unwrap_or(&product);
+        assert!(system.starts_with(&format!("{base}\n\nKeep edits small.")));
+        assert_eq!(system.matches(base).count(), 1);
+        if desired.is_some() {
+            assert!(!system.contains(&product), "{system}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_system_prompt_beyond_the_record_limit_blocks_before_any_request() {
+    let server = FakeServer::start(Vec::new()).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    // Control characters grow sixfold as JSON, past half a journal record.
+    let escaped = "\u{1}".repeat(48 * 1024);
+    fixture.executor.system_override = Some(escaped.clone());
+    fixture.executor.custom_system_prompt = escaped;
+    let before = fixture.history();
+    let TurnOutcome::Blocked { reason } = execute(&fixture).await else {
+        panic!("an oversized system prompt must block the turn");
+    };
+    assert_eq!(
+        reason,
+        "the system prompt exceeds the journal record limit; shorten SYSTEM.md, APPEND_SYSTEM.md, the project instructions or the custom prompt"
+    );
+    assert_eq!(system_patches(&fixture.history()), system_patches(&before));
+    assert!(server.finish().await.is_empty());
 }

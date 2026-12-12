@@ -83,6 +83,7 @@ impl Chat {
                 call_id: id,
                 name: (*name).into(),
                 arguments: arguments.clone(),
+                item: None,
             });
         }
         self.push(NodePayload::Message(Message {
@@ -570,9 +571,7 @@ fn images_become_placeholders_and_thinking_is_dropped() {
     chat.push(NodePayload::Message(Message {
         role: Role::Assistant,
         content: vec![
-            ContentBlock::Thinking {
-                text: "private reasoning".into(),
-            },
+            ContentBlock::thinking("private reasoning"),
             ContentBlock::text("They match."),
         ],
         tool_call_id: None,
@@ -604,7 +603,7 @@ fn images_become_placeholders_and_thinking_is_dropped() {
 fn notes_become_user_messages_and_a_model_is_written_only_when_named() {
     let mut chat = small_chat();
     chat.push(NodePayload::CustomMessage {
-        kind: "pi.note".into(),
+        kind: "other.note".into(),
         content: vec![ContentBlock::text("Remember the staging server.")],
         display: true,
     });
@@ -653,7 +652,7 @@ fn notes_become_user_messages_and_a_model_is_written_only_when_named() {
 fn requests_in_a_row_are_one_codex_turn_as_they_are_one_claude_message() {
     let mut chat = small_chat();
     chat.push(NodePayload::CustomMessage {
-        kind: "pi.note".into(),
+        kind: "other.note".into(),
         content: vec![ContentBlock::text("Remember the staging server.")],
         display: true,
     });
@@ -713,6 +712,7 @@ fn an_unanswered_trailing_step_is_dropped_as_in_flight() {
                 call_id: "call_running".into(),
                 name: "bash".into(),
                 arguments: json!({"command": "quip session export"}),
+                item: None,
             },
         ],
         tool_call_id: None,
@@ -784,6 +784,7 @@ fn an_export_the_chat_made_of_itself_ends_by_saying_it_was_made_there() {
                         call_id: "call_export".into(),
                         name: "bash".into(),
                         arguments: json!({"command": "quip session export \"$QUIP_SESSION_ID\" --yes"}),
+                        item: None,
                     }],
                     tool_call_id: None,
                     model: None,
@@ -1056,6 +1057,7 @@ fn an_earlier_unanswered_call_is_kept_when_anything_else_follows_it() {
                 call_id: id.into(),
                 name: "bash".into(),
                 arguments: json!({"command": "make migrate"}),
+                item: None,
             }],
             tool_call_id: None,
             model: None,
@@ -1086,7 +1088,7 @@ fn an_earlier_unanswered_call_is_kept_when_anything_else_follows_it() {
     let mut noted = small_chat();
     unanswered(&mut noted, "call_noted");
     noted.push(NodePayload::CustomMessage {
-        kind: "pi.note".into(),
+        kind: "other.note".into(),
         content: vec![ContentBlock::text("Remember the staging server.")],
         display: true,
     });
@@ -1106,11 +1108,13 @@ fn an_earlier_unanswered_call_is_kept_when_anything_else_follows_it() {
                 call_id: "call_a".into(),
                 name: "bash".into(),
                 arguments: json!({"command": "true"}),
+                item: None,
             },
             ContentBlock::ToolCall {
                 call_id: "call_b".into(),
                 name: "bash".into(),
                 arguments: json!({"command": "sleep 60"}),
+                item: None,
             },
         ],
         tool_call_id: None,
@@ -1265,6 +1269,7 @@ fn tool_output_images_stored_content_and_skills_get_placeholders() {
         call_id: id.into(),
         name: name.into(),
         arguments: Value::Null,
+        item: None,
     };
     let result = |id: &str, content: Vec<ContentBlock>| {
         NodePayload::Message(Message {
@@ -1402,6 +1407,8 @@ fn a_secret_cut_by_a_stored_preview_is_redacted() {
         },
         preview,
         kind: TextBlobKind::Text,
+        seal: None,
+        item: None,
     };
     let preview = format!("{}\nDATABASE_PASSWORD={partial}", "log line\n".repeat(20));
     let mut chat = Chat::new();
@@ -1421,6 +1428,7 @@ fn a_secret_cut_by_a_stored_preview_is_redacted() {
             call_id: "call_env".into(),
             name: "bash".into(),
             arguments: json!({"command": "env"}),
+            item: None,
         }],
         tool_call_id: None,
         model: None,

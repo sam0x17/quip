@@ -1,4 +1,4 @@
-//! Pi's path-prefix, quoting and ranking rules, with a native ignore-aware walker.
+//! The upstream path-prefix, quoting and ranking rules, with a native ignore-aware walker.
 
 use futures_util::future::BoxFuture;
 use ignore::WalkBuilder;
@@ -22,7 +22,6 @@ pub(super) struct Suggestion {
 
 pub(super) struct Search {
     pub prefix: String,
-    pub column: usize,
     pub forced: bool,
     pub insert_single: bool,
     pub items: Vec<Suggestion>,
@@ -47,7 +46,6 @@ impl Search {
         });
         Self {
             prefix: prefix.to_owned(),
-            column: 0,
             forced,
             insert_single: explicit_tab,
             items: Vec::new(),
@@ -197,7 +195,7 @@ fn fuzzy_paths(dir: &Path, query: &str, cancel: &CancellationToken) -> Vec<(Stri
     let query = query.to_lowercase();
     let mut seen = HashSet::new();
     let mut matches = Vec::new();
-    // Pi gives immediate children a separate result allowance before searching descendants.
+    // Upstream gives immediate children a separate result allowance before searching descendants.
     for depth in [Some(1), None] {
         let walk = WalkBuilder::new(dir)
             .hidden(false)

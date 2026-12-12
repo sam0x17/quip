@@ -26,6 +26,9 @@ pub(crate) struct EphemeralChat {
     pub previews: LivePreviews,
     pub summaries: crate::execution::SummaryHistory,
     pub environment: Vec<(OsString, OsString)>,
+    /// The chat's project trust grant, "this session only": kept in memory
+    /// and gone with the chat.
+    pub trust_grant: crate::trust::GrantCell,
     active: AtomicUsize,
 }
 
@@ -40,6 +43,22 @@ impl EphemeralChat {
 
     fn active(&self) -> bool {
         self.active.load(Ordering::Acquire) != 0
+    }
+
+    /// A chat with a journal that runs nothing, for tests of what it owns.
+    #[cfg(test)]
+    pub(crate) fn detached(id: SessionId, environment: Vec<(OsString, OsString)>) -> Arc<Self> {
+        let (sender, _) = mpsc::channel(1);
+        Arc::new(Self {
+            id,
+            journal: JournalHandle(sender, None, Default::default()),
+            blobs: Arc::new(BlobStore::in_memory()),
+            previews: LivePreviews::default(),
+            summaries: Default::default(),
+            environment,
+            trust_grant: Default::default(),
+            active: AtomicUsize::new(0),
+        })
     }
 }
 
@@ -143,6 +162,7 @@ impl EphemeralChats {
             previews: LivePreviews::default(),
             summaries: Default::default(),
             environment,
+            trust_grant: Default::default(),
             active: AtomicUsize::new(0),
         });
         chats.insert(id, Arc::downgrade(&chat));

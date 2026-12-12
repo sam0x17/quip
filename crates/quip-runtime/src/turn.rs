@@ -1,5 +1,5 @@
 //! Turn preparation that clients without a terminal share: choosing the chat
-//! a turn runs in, checking its stored directory as Pi does and giving it the
+//! a turn runs in, checking its stored directory and giving it the
 //! process's model and tool flags, freezing a prompt template's expansion
 //! against the branch revision it was read at, uploading large text and
 //! images, and reading stored text blobs back.
@@ -71,15 +71,15 @@ pub struct SelectedSession {
 /// found is left as it was, and so is one a check refuses between the two
 /// steps.
 ///
-/// That check is Pi's for a persistent chat's stored working directory, made
+/// That check is the one for a persistent chat's stored working directory, made
 /// here so that every client that selects a chat makes it before the flags
 /// change the chat's model or name. A chat whose stored directory is gone,
 /// with no directory override that exists, is refused with
-/// [`RuntimeError::MissingStoredDirectory`] for each client to word as Pi
-/// does. One whose stored directory exists again has the override an earlier
+/// [`RuntimeError::MissingStoredDirectory`] for each client to word. One
+/// whose stored directory exists again has the override an earlier
 /// "Continue in" left cleared, with those of the agent chats that share it,
-/// because Pi runs a chat in its stored directory whenever that exists. Pi
-/// has no stored directory for an in-memory chat, so an ephemeral chat is
+/// because a chat runs in its stored directory whenever that exists. There is
+/// no stored directory for an in-memory chat, so an ephemeral chat is
 /// not checked.
 pub async fn select_session(
     client: &mut Client,
@@ -153,43 +153,49 @@ async fn find_session(
             Ok((session, ephemeral))
         }
         SessionSelection::Existing(session_id) => bind_session(client, session_id).await,
-        SessionSelection::Continue { cwd } => {
-            let cwd = std::fs::canonicalize(cwd)?;
-            let mut before = None;
-            loop {
-                let ServerResult::Sessions(sessions) = request(
-                    client,
-                    ClientAction::ListSessionPage {
-                        before,
-                        limit: PAGE_SIZE,
-                    },
-                )
-                .await?
-                else {
-                    return Err(state("daemon returned the wrong session list"));
-                };
-                for session in &sessions {
-                    if !session.archived
-                        && session.parent_id.is_none()
-                        && std::fs::canonicalize(&session.cwd)
-                            .is_ok_and(|candidate| candidate == cwd)
-                    {
-                        return Ok((session.clone(), false));
-                    }
-                }
-                let Some(last) = sessions.last() else {
-                    return Err(state("no previous chat exists for this working directory"));
-                };
-                let next = SessionCursor {
-                    updated_at: last.updated_at,
-                    id: last.id,
-                };
-                if before.as_ref() == Some(&next) {
-                    return Err(state("daemon session pagination did not advance"));
-                }
-                before = Some(next);
+        SessionSelection::Continue { cwd } => newest_chat(client, &cwd)
+            .await?
+            .map(|session| (session, false))
+            .ok_or_else(|| state("no previous chat exists for this working directory")),
+    }
+}
+
+/// The most recently updated root chat in `cwd` that is not deleted, or
+/// `None` when the directory has none.
+pub async fn newest_chat(client: &mut Client, cwd: &Path) -> Result<Option<Session>> {
+    let cwd = std::fs::canonicalize(cwd)?;
+    let mut before = None;
+    loop {
+        let ServerResult::Sessions(sessions) = request(
+            client,
+            ClientAction::ListSessionPage {
+                before,
+                limit: PAGE_SIZE,
+            },
+        )
+        .await?
+        else {
+            return Err(state("daemon returned the wrong session list"));
+        };
+        for session in &sessions {
+            if !session.archived
+                && session.parent_id.is_none()
+                && std::fs::canonicalize(&session.cwd).is_ok_and(|candidate| candidate == cwd)
+            {
+                return Ok(Some(session.clone()));
             }
         }
+        let Some(last) = sessions.last() else {
+            return Ok(None);
+        };
+        let next = SessionCursor {
+            updated_at: last.updated_at,
+            id: last.id,
+        };
+        if before.as_ref() == Some(&next) {
+            return Err(state("daemon session pagination did not advance"));
+        }
+        before = Some(next);
     }
 }
 
@@ -204,8 +210,8 @@ pub async fn bind_session(client: &mut Client, session_id: SessionId) -> Result<
     }
 }
 
-/// Where a persistent chat runs. Pi runs a chat in its stored directory and
-/// refuses one whose stored directory no longer exists. A chat that the
+/// Where a persistent chat runs. A chat runs in its stored directory, which is
+/// refused once it no longer exists. A chat that the
 /// terminal client continued in another directory runs in that override
 /// while the stored directory is missing.
 #[derive(Debug, PartialEq, Eq)]
@@ -219,7 +225,7 @@ pub enum Directory<'a> {
     Missing,
 }
 
-/// Where `session` runs, by Pi's `existsSync` test of its stored directory.
+/// Where `session` runs, by an `existsSync` test of its stored directory.
 pub fn directory(session: &Session) -> Directory<'_> {
     let cwd_override = session
         .binding
@@ -322,12 +328,18 @@ pub fn template_candidate(input: &str) -> Option<&str> {
 ///
 /// `template` is [`template_candidate`] or a client's narrower check, such as
 /// one that leaves the client's built-in commands alone.
+///
+/// A `/skill:` command whose skill the daemon found but could not read gives
+/// `report` the daemon's message. The command is then expanded as a template
+/// only, and sent as typed when no template has its name, also by a daemon
+/// from before the `templates_only` field, which answers the same error.
 pub async fn prepare_turn(
     client: &mut Client,
     session: &Session,
     run_id: RunId,
     prompt: UserPrompt,
     template: fn(&str) -> Option<&str>,
+    report: impl FnOnce(&str),
 ) -> Result<CommandRequest> {
     prompt.validate_limits()?;
     let ServerResult::Branch(branch) = request(
@@ -347,15 +359,28 @@ pub async fn prepare_turn(
         .template_input()
         .filter(|input| template(input).is_some())
     {
-        let ServerResult::ExpandedPrompt(expansion) = request(
-            client,
-            ClientAction::ExpandPromptTemplate {
-                session_id: session.id,
-                input: input.to_owned(),
+        let ask = |templates_only| ClientAction::ExpandPromptTemplate {
+            session_id: session.id,
+            input: input.to_owned(),
+            templates_only,
+        };
+        let response = request(client, ask(false)).await;
+        let response = match (skill_block::split_skill_command(input), response) {
+            (Some((name, _)), Err(error)) => match skill_load_error(name, &error) {
+                Some(message) => {
+                    report(message);
+                    match request(client, ask(true)).await {
+                        Err(error) if skill_load_error(name, &error).is_some() => {
+                            ServerResult::ExpandedPrompt(None)
+                        }
+                        response => response?,
+                    }
+                }
+                None => return Err(error),
             },
-        )
-        .await?
-        else {
+            (_, response) => response?,
+        };
+        let ServerResult::ExpandedPrompt(expansion) = response else {
             return Err(state("daemon returned the wrong prompt expansion response"));
         };
         if let Some(expanded) = &expansion {
@@ -447,6 +472,20 @@ fn state(message: &str) -> RuntimeError {
     RuntimeError::State(message.into())
 }
 
+/// The daemon's message for a `/skill:` command whose skill `name` it found
+/// but could not read.
+fn skill_load_error<'a>(name: &str, error: &'a RuntimeError) -> Option<&'a str> {
+    match error {
+        RuntimeError::Remote(error)
+            if error.code == ErrorCode::InvalidRequest
+                && skill_block::is_skill_load_error(name, &error.message) =>
+        {
+            Some(&error.message)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::template_candidate;
@@ -462,7 +501,7 @@ mod tests {
             Some("review-λ")
         );
         assert_eq!(template_candidate("/Review-λ"), Some("Review-λ"));
-        // U+0085 is whitespace to Rust but not to Pi's template split, so it
+        // U+0085 is whitespace to Rust but not to the template split, so it
         // stays in the name, and a control character refuses the name.
         assert_eq!(template_candidate("/review\u{0085}main"), None);
     }

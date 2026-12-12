@@ -1,0 +1,1107 @@
+//! `quip probe --plan`: what a probe would decide on this host, computed
+//! without a daemon or an engine.
+
+use super::{
+    FallbackHost, InstanceCost, MacInstanceInputs, ProjectorPlacement, QWEN4_MAC_INSTANCE_ESTIMATE,
+    QuantizationInputs, conservative_fallback, instance_context, mib_floor, plan_linux_instances,
+    plan_mac_instances, plan_quantization,
+    vram::{OverheadEstimate, available_vram},
+};
+use crate::{
+    capacity::{
+        CapacityProbeReport, CapacityTarget, HostFact, ProbeAlternative, QuantizationCandidate,
+        ReceiptLookup, VramFit, fingerprint, grouped,
+        host::{Eligibility, EligibilityOptions, GpuInventory, HostFacts, gpu::GpuComputeApp},
+        read_report,
+        stale::{short, staleness_with_facts},
+        utc_date,
+    },
+    engine::{llama_weights::GgufTier, omlx::maximum_instances_for_memory},
+    settings::{
+        ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
+        Settings,
+    },
+};
+use quip_models::catalog::{catalog_entry, linux_ladder};
+use serde::Serialize;
+use std::{fmt::Write as _, path::Path};
+
+/// The `schema` of the JSON plan. A change to the meaning or type of a field
+/// gets a new schema; new fields may appear within one.
+pub const PROBE_PLAN_SCHEMA: &str = "quip-probe-plan-v1";
+
+/// Mac probe time: typically about 8 minutes and usually within the
+/// 20-minute soft budget, at which the probe skips optional steps; the
+/// 45-minute hard budget stops it.
+const MAC_EXPECTED_SECONDS: u64 = 8 * 60;
+const MAC_SOFT_SECONDS: u64 = 20 * 60;
+const MAC_WORST_SECONDS: u64 = 45 * 60;
+/// Linux probe time per quantization with the weights in the page cache;
+/// a cold first load adds 70 to 80 seconds.
+const LINUX_EXPECTED_SECONDS: u64 = 2 * 60;
+const LINUX_COLD_LOAD_SECONDS: u64 = 80;
+const LINUX_WORST_SECONDS: u64 = 20 * 60;
+
+/// How long a probe stops the model on `backend`, as the plan, settings
+/// and dialogs say it: `about 8 minutes, usually under 20, at most 45` on a
+/// Mac. A context-only probe runs the same steps under the same budgets
+/// and differs from a full one by at most a relaunch at another count, so
+/// both scopes take this long.
+pub fn probe_duration(backend: &str) -> String {
+    match backend {
+        "llama.cpp" => format!(
+            "about {} minutes, {LINUX_COLD_LOAD_SECONDS} seconds more if the weights are read \
+             from disk, at most {} minutes",
+            LINUX_EXPECTED_SECONDS / 60,
+            LINUX_WORST_SECONDS / 60
+        ),
+        _ => format!(
+            "about {} minutes, usually under {}, at most {}",
+            MAC_EXPECTED_SECONDS / 60,
+            MAC_SOFT_SECONDS / 60,
+            MAC_WORST_SECONDS / 60
+        ),
+    }
+}
+
+/// What the plan reads.
+pub struct PlanContext<'a> {
+    pub settings: &'a Settings,
+    pub state_dir: &'a Path,
+    pub config_dir: &'a Path,
+    pub facts: &'a HostFacts,
+    pub gpus: &'a dyn GpuInventory,
+    pub options: EligibilityOptions,
+    /// Whether a compute process on the GPU is Quip's own managed llama.cpp
+    /// router or worker. A probe stops it before it measures, so the plan
+    /// counts its GPU memory as free.
+    pub quip_process: &'a dyn Fn(u32) -> bool,
+}
+
+/// Everything `quip probe --plan` reports. The JSON field names are stable
+/// within [`PROBE_PLAN_SCHEMA`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProbePlan {
+    pub schema: &'static str,
+    /// `saved` for the saved managed or external profile, `setup` for the
+    /// profile `quip setup` would install, or `none`.
+    pub profile: &'static str,
+    /// `omlx`, `llama.cpp` or `external`.
+    pub backend: Option<String>,
+    pub model: Option<String>,
+    pub host: PlanHost,
+    pub eligibility: PlanEligibility,
+    pub receipt: PlanReceipt,
+    pub pins: PlanPins,
+    pub prediction: PlanPrediction,
+    pub fallback: PlanFallback,
+    pub duration: PlanDuration,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanHost {
+    pub os: String,
+    pub arch: String,
+    /// The first 8 hexadecimal digits of the host fingerprint a receipt's
+    /// profile must match, such as `sha256:0123abcd…`. Only the receipt files
+    /// keep the whole digest, so a pasted plan carries no stable host
+    /// identifier.
+    pub fingerprint: String,
+    pub facts: Vec<PlanFact>,
+}
+
+/// One host fact as people read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanFact {
+    /// The fact's name in the fingerprint, such as `gpu.0.uuid`.
+    pub name: String,
+    /// Its name for people, such as `GPU UUID`.
+    pub label: String,
+    /// Its value for people: byte counts in GiB, and GPU UUIDs cut to their
+    /// first 8 hexadecimal digits, such as `GPU-0b3c56a1…`, so the plan never
+    /// carries a whole hardware ID.
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanEligibility {
+    pub eligible: bool,
+    /// Each unmet requirement with the required and found values.
+    pub unmet: Vec<String>,
+    pub notices: Vec<String>,
+    pub gpu: Option<PlanGpu>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanGpu {
+    pub name: String,
+    pub memory_total_mib: Option<u64>,
+    /// `memory.free` now.
+    pub free_mib: Option<u64>,
+    /// It meets every requirement but is not a qualified model.
+    pub unqualified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanReceipt {
+    /// `missing`, `matched`, `stale`, `below_minimum`, `invalid` or
+    /// `not_applicable`.
+    pub state: &'static str,
+    pub context_tokens: Option<u64>,
+    pub instances: Option<u32>,
+    /// The UTC date of the measurement.
+    pub measured_on: Option<String>,
+    /// What changed since a stale receipt was measured, such as `driver
+    /// 595.91.07 → 600.12.01`.
+    pub changes: Vec<String>,
+    pub explanation: String,
+    /// The ceiling the saved settings and receipts give, and why. A managed
+    /// engine uses it at its next start once the daemon runs these settings;
+    /// the daemon reads settings when it starts. An external endpoint's
+    /// applies at the next daemon start.
+    pub effective_context_tokens: Option<u64>,
+    pub effective_cause: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanPins {
+    pub context_tokens: Option<u64>,
+    pub instances: Option<u32>,
+    pub output_tokens: Option<u32>,
+    /// No quantization setting exists in this release.
+    pub quantization: Option<String>,
+    pub ple_ssd_offload: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanPrediction {
+    pub quantization: Option<String>,
+    pub context_tokens: Option<u64>,
+    pub output_tokens: Option<u32>,
+    pub instances: u32,
+    /// Concurrent requests within one instance.
+    pub parallel: u32,
+    pub limited_by: Option<String>,
+    /// The probe measures at most this context. A Mac plan's budget leaves
+    /// out the 12% of memory the probe keeps free beside what other
+    /// applications use when it starts, so at the model limit or a measured
+    /// cost per token its context is an upper bound. At an estimated cost
+    /// below the model limit it is an estimate, which the measured cost can
+    /// raise or lower.
+    pub upper_bound: bool,
+    /// Why nothing can run, such as the exact GPU memory requirement setup
+    /// prints before any download.
+    pub error: Option<String>,
+    /// The quantization ladder, best quality first.
+    pub quantizations: Vec<QuantizationCandidate>,
+    /// Each instance count with its predicted context or why it is
+    /// unavailable.
+    pub instance_options: Vec<ProbeAlternative>,
+    pub reasons: Vec<String>,
+    pub vram: Option<PlanVram>,
+    /// Where the planning estimates come from.
+    pub estimate: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanVram {
+    /// The free memory the plan uses: `memory.free` with Quip's own worker
+    /// unloaded.
+    pub free_bytes: u64,
+    /// The GPU memory of Quip's own loaded worker, which `free_bytes`
+    /// counts as free because a probe stops it first.
+    pub quip_worker_bytes: u64,
+    /// Free memory less the 1,024 MiB reserve and 32 MiB creep allowance.
+    pub available_bytes: u64,
+    pub predicted_bytes: Option<u64>,
+    pub fit: Option<VramFit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanFallback {
+    /// The automatic ceiling without a matching receipt in this release.
+    pub current: u64,
+    /// The conservative fallback of this host class for an automatic
+    /// context, which `current` equals unless the context is pinned.
+    pub planned: u64,
+    /// The profile is automatic and has no matching receipt, so the
+    /// fallback sets its ceiling now.
+    pub applies: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanDuration {
+    pub expected_seconds: u64,
+    pub worst_seconds: u64,
+    pub disruption: String,
+}
+
+enum Profile {
+    Omlx(ManagedOmlxSettings),
+    Llama(ManagedLlamaSettings),
+    External(ExternalQwenSettings),
+    None,
+}
+
+impl ProbePlan {
+    pub fn build(context: &PlanContext<'_>) -> Self {
+        let facts = context.facts;
+        let fingerprint_facts = facts.fingerprint_facts();
+        let host = PlanHost {
+            os: facts.os.clone(),
+            arch: facts.arch.clone(),
+            fingerprint: short(&fingerprint(&fingerprint_facts)),
+            facts: fingerprint_facts
+                .iter()
+                .map(|fact| PlanFact {
+                    name: fact.name.clone(),
+                    label: HostFact::label(&fact.name),
+                    value: HostFact::display_value(&fact.name, &fact.value),
+                })
+                .collect(),
+        };
+        let (profile, source) = match &context.settings.execution {
+            ExecutionSettings::ManagedOmlx(managed) => (Profile::Omlx(managed.clone()), "saved"),
+            ExecutionSettings::ManagedLlamaCpp(managed) => {
+                (Profile::Llama(managed.clone()), "saved")
+            }
+            ExecutionSettings::ExternalQwen(external) => {
+                (Profile::External(external.clone()), "saved")
+            }
+            ExecutionSettings::JournalOnly => match facts.os.as_str() {
+                "macos" => (
+                    Profile::Omlx(ManagedOmlxSettings::new(Default::default())),
+                    "setup",
+                ),
+                "linux" => (Profile::Llama(ManagedLlamaSettings::default()), "setup"),
+                _ => (Profile::None, "none"),
+            },
+        };
+        let mut plan = match profile {
+            Profile::Omlx(managed) => omlx_plan(context, &managed),
+            Profile::Llama(managed) => llama_plan(context, &managed),
+            Profile::External(external) => external_plan(context, &external),
+            Profile::None => None,
+        }
+        .unwrap_or_else(|| unsupported(facts));
+        plan.host = host;
+        plan.profile = if plan.backend.is_some() {
+            source
+        } else {
+            "none"
+        };
+        if source == "setup" && plan.backend.is_some() {
+            plan.notes.insert(
+                0,
+                "No managed backend is saved; this plans the profile quip setup would install."
+                    .into(),
+            );
+        }
+        plan
+    }
+
+    /// The plan for people.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        let mut line = |text: String| {
+            out.push_str(&text);
+            out.push('\n');
+        };
+        line("Capacity plan (no daemon or engine was started)".into());
+        line(String::new());
+        line("Host".into());
+        for fact in &self.host.facts {
+            line(format!("  {}: {}", fact.label, fact.value));
+        }
+        line(String::new());
+        match (&self.backend, &self.model) {
+            (Some(backend), Some(model)) => {
+                let source = if self.profile == "setup" {
+                    "the profile quip setup would install"
+                } else {
+                    "saved settings"
+                };
+                line(format!("Profile: {backend}, {model} ({source})"));
+            }
+            _ => line("Profile: none".into()),
+        }
+        line(String::new());
+        line("Eligibility".into());
+        if self.eligibility.eligible {
+            line("  Eligible.".into());
+        } else {
+            line("  Not eligible:".into());
+            for unmet in &self.eligibility.unmet {
+                line(format!("  - {unmet}"));
+            }
+        }
+        if let Some(gpu) = &self.eligibility.gpu {
+            line(format!(
+                "  GPU: {}, {} total, {} free{}",
+                gpu.name,
+                optional_mib(gpu.memory_total_mib),
+                optional_mib(gpu.free_mib),
+                if gpu.unqualified {
+                    ", not a qualified model"
+                } else {
+                    ""
+                }
+            ));
+        }
+        for notice in &self.eligibility.notices {
+            line(format!("  Notice: {notice}"));
+        }
+        line(String::new());
+        line("Capacity receipt".into());
+        line(format!("  {}", self.receipt.explanation));
+        if let (Some(tokens), Some(cause)) = (
+            self.receipt.effective_context_tokens,
+            &self.receipt.effective_cause,
+        ) {
+            // The plan does not ask the daemon which settings it runs.
+            line(if self.backend.as_deref() == Some("external") {
+                format!(
+                    "  The next daemon start uses {} tokens ({cause}).",
+                    grouped(tokens)
+                )
+            } else {
+                format!(
+                    "  An engine start with these settings uses {} tokens ({cause}); the \
+                     daemon applies changed settings when it starts.",
+                    grouped(tokens)
+                )
+            });
+        }
+        line(String::new());
+        line("Pins".into());
+        let pin = |value: Option<u64>| value.map_or("automatic".into(), grouped);
+        line(format!("  Context: {}", pin(self.pins.context_tokens)));
+        if self.backend.as_deref() == Some("omlx") {
+            line(format!(
+                "  Instances: {}",
+                pin(self.pins.instances.map(u64::from))
+            ));
+            line(format!(
+                "  PLE SSD offload: {}",
+                if self.pins.ple_ssd_offload {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
+        }
+        if self.backend.as_deref() == Some("llama.cpp") {
+            line(format!(
+                "  Output tokens: {}",
+                self.pins
+                    .output_tokens
+                    .map_or("default".into(), |tokens| grouped(u64::from(tokens)))
+            ));
+            line("  Quantization: no setting in this release".into());
+        }
+        line(String::new());
+        let prediction = &self.prediction;
+        line("Predicted decision".into());
+        if let Some(error) = &prediction.error {
+            line(format!("  Cannot run: {error}"));
+        }
+        if let Some(tier) = &prediction.quantization {
+            line(format!("  Quantization: {tier}"));
+        }
+        if let Some(tokens) = prediction.context_tokens {
+            line(format!(
+                "  Context: {}{} tokens{}",
+                if prediction.upper_bound {
+                    "at most "
+                } else {
+                    ""
+                },
+                grouped(tokens),
+                prediction
+                    .limited_by
+                    .as_ref()
+                    .map_or(String::new(), |limit| format!(", limited by {limit}"))
+            ));
+        }
+        line(format!(
+            "  Instances: {} with {} inference slot{} each",
+            prediction.instances,
+            prediction.parallel,
+            if prediction.parallel == 1 { "" } else { "s" }
+        ));
+        if let Some(tokens) = prediction.output_tokens {
+            line(format!("  Output: {} tokens", grouped(u64::from(tokens))));
+        }
+        if let Some(vram) = &prediction.vram {
+            let free = if vram.quip_worker_bytes > 0 {
+                format!(
+                    "{} MiB free with Quip's worker unloaded ({} MiB free now)",
+                    grouped(mib_floor(vram.free_bytes)),
+                    grouped(mib_floor(
+                        vram.free_bytes.saturating_sub(vram.quip_worker_bytes)
+                    ))
+                )
+            } else {
+                format!("{} MiB free", grouped(mib_floor(vram.free_bytes)))
+            };
+            let mut text = format!(
+                "  GPU memory: {free}, {} MiB available to the worker",
+                grouped(mib_floor(vram.available_bytes))
+            );
+            if let Some(predicted) = vram.predicted_bytes {
+                let _ = write!(
+                    text,
+                    ", {} MiB predicted",
+                    grouped(predicted.div_ceil(1 << 20))
+                );
+            }
+            line(text);
+        }
+        if !prediction.quantizations.is_empty() {
+            line("  Quantization ladder, best quality first:".into());
+            for candidate in &prediction.quantizations {
+                let verdict = if prediction.quantization.as_deref() == Some(&candidate.tier) {
+                    format!(
+                        "chosen, {} tokens",
+                        grouped(candidate.predicted_context_tokens.unwrap_or(0))
+                    )
+                } else {
+                    candidate.reason.clone().unwrap_or_default()
+                };
+                line(format!(
+                    "  - {} (rank {}{}): {verdict}",
+                    candidate.tier,
+                    candidate.quality_rank,
+                    if candidate.downloadable {
+                        ""
+                    } else {
+                        ", planning data only"
+                    }
+                ));
+            }
+        }
+        if !prediction.instance_options.is_empty() {
+            line("  Instance counts:".into());
+            for option in &prediction.instance_options {
+                let count = option.instances.unwrap_or(1);
+                let verdict = match (option.context_tokens, &option.reason) {
+                    (_, Some(reason)) if !option.available => format!("unavailable: {reason}"),
+                    (Some(tokens), Some(reason)) => {
+                        format!("{} tokens each; {reason}", grouped(tokens))
+                    }
+                    (Some(tokens), None) => format!("{} tokens each", grouped(tokens)),
+                    (None, _) => "no prediction".into(),
+                };
+                line(format!("  - {count}: {verdict}"));
+            }
+        }
+        for reason in &prediction.reasons {
+            line(format!("  {reason}"));
+        }
+        if let Some(estimate) = &prediction.estimate {
+            line(format!(
+                "  Coefficients: {estimate}; a probe measures them."
+            ));
+        }
+        line(String::new());
+        let fallback = if self.fallback.applies {
+            format!(
+                "{} tokens, which sets this profile's ceiling until a probe measures it",
+                grouped(self.fallback.current)
+            )
+        } else if self.backend.as_deref() == Some("external") {
+            format!(
+                "{} tokens, the endpoint's configured context",
+                grouped(self.fallback.planned)
+            )
+        } else if self.pins.context_tokens.is_some() {
+            format!(
+                "{} tokens for an automatic context; the saved context pin sets this \
+                 profile's ceiling",
+                grouped(self.fallback.planned)
+            )
+        } else {
+            format!(
+                "{} tokens; the matching receipt sets this profile's ceiling",
+                grouped(self.fallback.planned)
+            )
+        };
+        line(format!("Fallback without a matching receipt: {fallback}."));
+        line(format!("Duration: {}", self.duration.disruption));
+        for note in &self.notes {
+            line(format!("Note: {note}"));
+        }
+        out
+    }
+}
+
+fn optional_mib(mib: Option<u64>) -> String {
+    mib.map_or("unknown".into(), |mib| format!("{} MiB", grouped(mib)))
+}
+
+fn eligibility_section(eligibility: &Eligibility, free_mib: Option<u64>) -> PlanEligibility {
+    PlanEligibility {
+        eligible: eligibility.unmet.is_empty(),
+        unmet: eligibility.unmet.iter().map(|unmet| unmet.line()).collect(),
+        notices: eligibility.notices.clone(),
+        gpu: eligibility.gpu.as_ref().map(|gpu| PlanGpu {
+            name: gpu.device.name.clone(),
+            memory_total_mib: gpu.device.memory_total_mib,
+            free_mib,
+            unqualified: gpu.unqualified,
+        }),
+    }
+}
+
+/// The receipt section and whether the profile has a matching receipt.
+/// `facts` are the plan's host facts, which a stale receipt's report is
+/// compared with.
+fn receipt_section(
+    target: &CapacityTarget,
+    lookup: ReceiptLookup,
+    report: Option<&CapacityProbeReport>,
+    facts: &[HostFact],
+) -> (PlanReceipt, bool) {
+    let mut section = PlanReceipt {
+        state: "missing",
+        context_tokens: None,
+        instances: None,
+        measured_on: None,
+        changes: Vec::new(),
+        explanation: "No capacity measurement for this host and profile.".into(),
+        effective_context_tokens: None,
+        effective_cause: None,
+    };
+    let mut matched = false;
+    match &lookup {
+        ReceiptLookup::Missing => {}
+        ReceiptLookup::Matched(receipt) => {
+            matched = true;
+            section.state = "matched";
+            section.explanation = format!(
+                "Measured {} tokens with {} instance{} on {}.",
+                grouped(receipt.context_tokens),
+                receipt.profile.instances,
+                if receipt.profile.instances == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                utc_date(receipt.measured_at_ms)
+            );
+        }
+        ReceiptLookup::Stale { receipt, .. } => {
+            section.state = "stale";
+            section.changes = staleness_with_facts(receipt, report, target, facts)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            section.explanation = format!(
+                "The saved measurement of {} tokens from {} is for another host or profile: {}. \
+                 Run quip probe to measure this one.",
+                grouped(receipt.context_tokens),
+                utc_date(receipt.measured_at_ms),
+                if section.changes.is_empty() {
+                    "the profile changed".into()
+                } else {
+                    section.changes.join("; ")
+                }
+            );
+        }
+        ReceiptLookup::BelowMinimum(receipt) => {
+            section.state = "below_minimum";
+            section.explanation = format!(
+                "The saved measurement of {} tokens is below the {}-token minimum and is ignored.",
+                grouped(receipt.context_tokens),
+                grouped(crate::capacity::MINIMUM_RECEIPT_TOKENS)
+            );
+        }
+        ReceiptLookup::Invalid(reason) => {
+            section.state = "invalid";
+            section.explanation = format!("The saved measurement cannot be used: {reason}.");
+        }
+    }
+    if let ReceiptLookup::Matched(receipt)
+    | ReceiptLookup::Stale { receipt, .. }
+    | ReceiptLookup::BelowMinimum(receipt) = &lookup
+    {
+        section.context_tokens = Some(receipt.context_tokens);
+        section.instances = Some(receipt.profile.instances);
+        section.measured_on = Some(utc_date(receipt.measured_at_ms));
+    }
+    let capacity = target.resolve_lookup(lookup);
+    section.effective_context_tokens = Some(capacity.limit);
+    section.effective_cause = Some(capacity.cause());
+    (section, matched)
+}
+
+fn empty_prediction() -> PlanPrediction {
+    PlanPrediction {
+        quantization: None,
+        context_tokens: None,
+        output_tokens: None,
+        instances: 1,
+        parallel: 1,
+        limited_by: None,
+        upper_bound: false,
+        error: None,
+        quantizations: Vec::new(),
+        instance_options: Vec::new(),
+        reasons: Vec::new(),
+        vram: None,
+        estimate: None,
+    }
+}
+
+/// The smaller of a prediction and a pin, and what limits it.
+fn limit(predicted: u64, pin: Option<u64>, model_limit: u64, predicted_by: &str) -> (u64, String) {
+    match pin {
+        Some(pin) if pin < predicted => (pin, "the context pin".into()),
+        _ if predicted >= model_limit => (model_limit, "the model limit".into()),
+        _ => (predicted, predicted_by.into()),
+    }
+}
+
+fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option<ProbePlan> {
+    let entry = catalog_entry(&managed.model)?;
+    let memory = context.facts.mac().and_then(|mac| mac.memory_bytes);
+    let maximum = maximum_instances_for_memory(memory.unwrap_or(0)).max(1);
+    // The plan shows `context.facts`, so the receipt lookup and the
+    // staleness diff use them instead of a second detection.
+    let target = CapacityTarget::omlx_with_maximum(managed, maximum, context.facts)?;
+    let report = read_report(context.state_dir, &target.profile.backend, entry.id)
+        .ok()
+        .flatten();
+    let (receipt, matched) = receipt_section(
+        &target,
+        target.lookup(context.state_dir),
+        report.as_ref(),
+        &context.facts.fingerprint_facts(),
+    );
+    let model_limit = u64::from(entry.mac_profile.context_tokens);
+    let cost = report
+        .as_ref()
+        .filter(|report| report.profile.host == target.profile.host)
+        .and_then(|report| report.memory_model.as_ref())
+        .map_or(QWEN4_MAC_INSTANCE_ESTIMATE, |model| InstanceCost {
+            resident_bytes: model.resident_bytes,
+            bytes_per_token: model.bytes_per_token,
+            measured: true,
+        });
+    let instances = plan_mac_instances(&MacInstanceInputs {
+        memory_bytes: memory.unwrap_or(0),
+        cost,
+        model_limit,
+        pinned: managed.instances.map(|count| count.get()),
+    });
+    let pin = managed.context_tokens.map(u64::from);
+    let mut prediction = empty_prediction();
+    prediction.instances = instances.instances;
+    prediction.parallel = instances.parallel;
+    prediction.instance_options = instances.alternatives;
+    prediction.reasons = instances.reasons;
+    let budget = instances.budget_bytes.unwrap_or(0);
+    match instance_context(instances.instances, budget, cost, model_limit) {
+        Some(predicted) => {
+            let predicted_by = if cost.measured {
+                "the memory budget at the measured cost per token"
+            } else {
+                "the memory budget at the estimated cost per token"
+            };
+            let (tokens, mut limited_by) = limit(predicted, pin, model_limit, predicted_by);
+            if pin.is_none_or(|pin| pin >= predicted) {
+                // The probe's own budget is at most the plan's. Only the
+                // cost per token can still raise its ceiling, and only while
+                // it is an estimate below the model limit.
+                limited_by.push_str("; the probe's 12% host reserve can lower it");
+                prediction.upper_bound = tokens == model_limit || cost.measured;
+            }
+            prediction.context_tokens = Some(tokens);
+            prediction.limited_by = Some(limited_by);
+            prediction.reasons.push(
+                "The plan's memory budget keeps only the 16 GiB OS reserve and a 5% margin. \
+                 The probe also keeps 12% of memory free beside what other applications use \
+                 when it starts, so its measured ceiling is lower on a busy desktop."
+                    .into(),
+            );
+        }
+        None if instances.instances == 0 => {
+            prediction.error = Some("no instance of the model fits this Mac's memory".into());
+        }
+        None => {
+            prediction.error = Some(format!(
+                "{} resident instance{} do not fit this Mac's memory budget",
+                instances.instances,
+                if instances.instances == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    if !cost.measured {
+        prediction.estimate = Some(
+            "planning estimates of the 8-bit profile's resident memory and cost per token".into(),
+        );
+    }
+    // The output limit follows the context a launch would stage: the
+    // predicted ceiling, or the fallback without a prediction.
+    let staged = prediction.context_tokens.unwrap_or(target.fallback);
+    prediction.output_tokens = Some(crate::engine::omlx::output_tokens(
+        entry.mac_profile.max_output_tokens,
+        u32::try_from(staged).unwrap_or(u32::MAX),
+    ));
+    let eligibility = Eligibility::omlx(context.facts);
+    Some(ProbePlan {
+        schema: PROBE_PLAN_SCHEMA,
+        profile: "saved",
+        backend: Some(target.profile.backend.clone()),
+        model: Some(entry.id.into()),
+        host: placeholder_host(),
+        eligibility: eligibility_section(&eligibility, None),
+        receipt,
+        pins: PlanPins {
+            context_tokens: pin,
+            instances: managed.instances.map(|count| count.get()),
+            output_tokens: None,
+            quantization: None,
+            ple_ssd_offload: managed.qwen4_ple_ssd_offload,
+        },
+        prediction,
+        fallback: PlanFallback {
+            current: target.fallback,
+            planned: conservative_fallback(
+                FallbackHost::Mac {
+                    memory_bytes: memory,
+                },
+                target.configured,
+            ),
+            applies: target.automatic && !matched,
+        },
+        duration: PlanDuration {
+            expected_seconds: MAC_EXPECTED_SECONDS,
+            worst_seconds: MAC_WORST_SECONDS,
+            disruption: format!(
+                "a probe stops the model for {} minutes; --plan stops nothing",
+                probe_duration("omlx")
+            ),
+        },
+        notes: vec![
+            "The Mac's ceiling is measured by the probe; this prediction only says where it \
+             starts."
+                .into(),
+        ],
+    })
+}
+
+fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Option<ProbePlan> {
+    let entry = catalog_entry(&managed.model)?;
+    let saved = matches!(
+        context.settings.execution,
+        ExecutionSettings::ManagedLlamaCpp(_)
+    );
+    let target = if saved {
+        CapacityTarget::for_installation_on(context.settings, context.config_dir, context.facts)?
+    } else {
+        CapacityTarget::llama(
+            managed,
+            GgufTier::setup(entry),
+            context.facts,
+            context.settings.capacity.allow_partial_offload,
+        )?
+    };
+    let report = read_report(context.state_dir, &target.profile.backend, entry.id)
+        .ok()
+        .flatten();
+    let (receipt, matched) = receipt_section(
+        &target,
+        target.lookup(context.state_dir),
+        report.as_ref(),
+        &context.facts.fingerprint_facts(),
+    );
+    let eligibility = Eligibility::llama(context.facts, context.gpus, context.options);
+    let mut notes = Vec::new();
+    let uuid = eligibility.gpu.as_ref().map(|gpu| gpu.device.uuid.clone());
+    let free_mib = uuid
+        .as_ref()
+        .and_then(|uuid| match context.gpus.free_memory() {
+            Ok(rows) => rows
+                .into_iter()
+                .find(|row| &row.uuid == uuid)
+                .and_then(|row| row.free_mib),
+            Err(error) => {
+                notes.push(format!("Could not read the GPU's free memory: {error}."));
+                None
+            }
+        });
+    // A probe stops Quip's own worker before it measures, so the plan
+    // counts the worker's memory as free. Other compute processes stay.
+    let mut quip_worker_mib = 0;
+    if let Some(uuid) = &uuid {
+        match context.gpus.compute_apps() {
+            Ok(apps) => {
+                let (quip, others): (Vec<_>, Vec<_>) = apps
+                    .iter()
+                    .filter(|app| &app.gpu_uuid == uuid)
+                    .partition(|app| (context.quip_process)(app.pid));
+                let used = |apps: &[&GpuComputeApp]| -> u64 {
+                    apps.iter().filter_map(|app| app.used_mib).sum()
+                };
+                if quip.iter().any(|app| app.used_mib.is_none()) {
+                    notes.push(
+                        "Quip's own llama.cpp worker is on the GPU, but the driver does not \
+                         report its memory, so the prediction uses the memory free now; more \
+                         is free once the worker unloads."
+                            .into(),
+                    );
+                } else if !quip.is_empty() {
+                    quip_worker_mib = used(&quip);
+                    notes.push(format!(
+                        "Quip's own llama.cpp worker uses {} MiB of GPU memory. A probe stops it \
+                         before measuring, so the prediction counts that memory as free.",
+                        grouped(quip_worker_mib)
+                    ));
+                }
+                if !others.is_empty() {
+                    let one = others.len() == 1;
+                    notes.push(format!(
+                        "{} compute process{} outside Quip use{} {} MiB of GPU memory; the \
+                         prediction uses the memory free beside {}.",
+                        others.len(),
+                        if one { "" } else { "es" },
+                        if one { "s" } else { "" },
+                        grouped(used(&others)),
+                        if one { "it" } else { "them" },
+                    ));
+                }
+            }
+            Err(error) => notes.push(format!("Could not list the GPU's processes: {error}.")),
+        }
+    }
+    let plan_free_mib = free_mib.map(|mib| mib.saturating_add(quip_worker_mib));
+
+    let model_limit = target.model_limit.unwrap_or(target.configured);
+    let pin = managed.context_tokens.map(u64::from);
+    let mut prediction = empty_prediction();
+    let candidate = entry.linux_candidate;
+    let overhead = OverheadEstimate::find(
+        candidate.gguf_architecture,
+        candidate.backend_source_revision,
+    );
+    let mut chosen_model = None;
+    match (plan_free_mib, overhead) {
+        (Some(free_mib), Some(overhead)) => {
+            let free_bytes = free_mib.saturating_mul(super::MIB);
+            let plan = plan_quantization(
+                linux_ladder(entry),
+                &QuantizationInputs {
+                    free_bytes,
+                    model_limit,
+                    projector: ProjectorPlacement::Pinned,
+                    overhead,
+                },
+            );
+            prediction.quantizations = plan.candidates;
+            prediction.estimate = Some(overhead.source.into());
+            let mut vram = PlanVram {
+                free_bytes,
+                quip_worker_bytes: quip_worker_mib.saturating_mul(super::MIB),
+                available_bytes: plan.available_bytes,
+                predicted_bytes: None,
+                fit: None,
+            };
+            match plan.chosen {
+                Ok(choice) => {
+                    let (tokens, limited_by) = limit(
+                        choice.context_tokens,
+                        pin,
+                        model_limit,
+                        "predicted GPU memory at full offload",
+                    );
+                    vram.predicted_bytes = Some(choice.model.predict(tokens));
+                    vram.fit = Some(choice.model.fit());
+                    chosen_model = Some(choice.model);
+                    prediction.quantization = Some(choice.tier);
+                    prediction.context_tokens = Some(tokens);
+                    prediction.limited_by = Some(limited_by);
+                    if pin.is_some_and(|pin| pin > choice.context_tokens) {
+                        notes.push(format!(
+                            "The context pin of {} tokens is above the predicted ceiling; a \
+                             load at the pin may fail for lack of GPU memory.",
+                            grouped(pin.unwrap_or(0))
+                        ));
+                    }
+                }
+                Err(requirement) => prediction.error = Some(requirement),
+            }
+            prediction.vram = Some(vram);
+        }
+        (None, _) => {
+            prediction.error = Some(if eligibility.gpu.is_none() {
+                "no NVIDIA GPU meets the requirements".into()
+            } else {
+                "the GPU's free memory is unknown".into()
+            });
+        }
+        (_, None) => {
+            prediction.error =
+                Some("Quip has no GPU memory estimate for this model and backend".into());
+        }
+    }
+    // The output limit follows the context a launch would stage: the
+    // predicted ceiling, or the fallback without a prediction.
+    let context = prediction.context_tokens.map_or_else(
+        || managed.configured_context_tokens(),
+        |tokens| u32::try_from(tokens).unwrap_or(u32::MAX),
+    );
+    prediction.output_tokens = Some(managed.output_tokens_for(context));
+    let instances = plan_linux_instances(
+        chosen_model.as_ref(),
+        plan_free_mib.map(|mib| mib.saturating_mul(super::MIB)),
+        prediction.context_tokens,
+    );
+    prediction.instances = instances.instances;
+    prediction.parallel = instances.parallel;
+    prediction.instance_options = instances.alternatives;
+    prediction.reasons = instances.reasons;
+    let available = plan_free_mib.map(|mib| available_vram(mib.saturating_mul(super::MIB)));
+    if available == Some(0) {
+        notes.push("The GPU has less free memory than the 1,056 MiB reserve.".into());
+    }
+
+    Some(ProbePlan {
+        schema: PROBE_PLAN_SCHEMA,
+        profile: "saved",
+        backend: Some(target.profile.backend.clone()),
+        model: Some(entry.id.into()),
+        host: placeholder_host(),
+        eligibility: eligibility_section(&eligibility, free_mib),
+        receipt,
+        pins: PlanPins {
+            context_tokens: pin,
+            instances: None,
+            output_tokens: managed.output_tokens,
+            quantization: None,
+            ple_ssd_offload: false,
+        },
+        prediction,
+        fallback: PlanFallback {
+            current: target.fallback,
+            planned: conservative_fallback(FallbackHost::Linux, target.configured),
+            applies: target.automatic && !matched,
+        },
+        duration: PlanDuration {
+            expected_seconds: LINUX_EXPECTED_SECONDS,
+            worst_seconds: LINUX_WORST_SECONDS,
+            disruption: format!(
+                "a probe stops the model for {}; --plan stops nothing",
+                probe_duration("llama.cpp")
+            ),
+        },
+        notes,
+    })
+}
+
+fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> Option<ProbePlan> {
+    let target = CapacityTarget::external(external, context.facts);
+    let (receipt, _) = receipt_section(
+        &target,
+        target.lookup(context.state_dir),
+        None,
+        &context.facts.fingerprint_facts(),
+    );
+    let mut prediction = empty_prediction();
+    prediction.context_tokens = Some(target.configured);
+    prediction.limited_by = Some("the configured endpoint limit".into());
+    prediction.instances = target.profile.instances;
+    Some(ProbePlan {
+        schema: PROBE_PLAN_SCHEMA,
+        profile: "saved",
+        backend: Some("external".into()),
+        model: Some(external.model.clone()),
+        host: placeholder_host(),
+        eligibility: PlanEligibility {
+            eligible: true,
+            unmet: Vec::new(),
+            notices: Vec::new(),
+            gpu: None,
+        },
+        receipt,
+        pins: PlanPins {
+            context_tokens: Some(target.configured),
+            instances: Some(target.profile.instances),
+            output_tokens: None,
+            quantization: None,
+            ple_ssd_offload: false,
+        },
+        prediction,
+        fallback: PlanFallback {
+            current: target.fallback,
+            planned: conservative_fallback(FallbackHost::External, target.configured),
+            applies: false,
+        },
+        duration: PlanDuration {
+            expected_seconds: 0,
+            worst_seconds: 0,
+            disruption: "Quip does not probe an external endpoint; its configured context \
+                         applies"
+                .into(),
+        },
+        notes: Vec::new(),
+    })
+}
+
+fn unsupported(facts: &HostFacts) -> ProbePlan {
+    ProbePlan {
+        schema: PROBE_PLAN_SCHEMA,
+        profile: "none",
+        backend: None,
+        model: None,
+        host: placeholder_host(),
+        eligibility: PlanEligibility {
+            eligible: false,
+            unmet: vec![format!(
+                "Platform: need native Apple Silicon macOS or x86_64 Linux; found {} {}",
+                facts.os, facts.arch
+            )],
+            notices: Vec::new(),
+            gpu: None,
+        },
+        receipt: PlanReceipt {
+            state: "not_applicable",
+            context_tokens: None,
+            instances: None,
+            measured_on: None,
+            changes: Vec::new(),
+            explanation: "No managed backend runs on this platform.".into(),
+            effective_context_tokens: None,
+            effective_cause: None,
+        },
+        pins: PlanPins {
+            context_tokens: None,
+            instances: None,
+            output_tokens: None,
+            quantization: None,
+            ple_ssd_offload: false,
+        },
+        prediction: empty_prediction(),
+        fallback: PlanFallback {
+            current: 0,
+            planned: 0,
+            applies: false,
+        },
+        duration: PlanDuration {
+            expected_seconds: 0,
+            worst_seconds: 0,
+            disruption: "nothing to probe".into(),
+        },
+        notes: Vec::new(),
+    }
+}
+
+fn placeholder_host() -> PlanHost {
+    PlanHost {
+        os: String::new(),
+        arch: String::new(),
+        fingerprint: String::new(),
+        facts: Vec::new(),
+    }
+}

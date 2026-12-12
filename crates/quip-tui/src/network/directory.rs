@@ -1,4 +1,4 @@
-//! Pi's question for a chat whose stored working directory is gone:
+//! The upstream question for a chat whose stored working directory is gone:
 //! "Continue in" another directory, "Fork into" it, or Cancel. The worker
 //! asks before it shows such a chat, and the user's choice comes back as
 //! [`Action::AnswerDirectory`]. Cancel never reaches the worker.
@@ -6,7 +6,7 @@
 use super::*;
 use std::path::Path;
 
-/// Pi's error when its own working directory was removed.
+/// The upstream error when its own working directory was removed.
 const PROCESS_CWD_GONE: &str = "Error: The current working directory no longer exists. Change to an existing directory and try again.";
 
 /// The choices that reach the worker.
@@ -22,12 +22,12 @@ pub(crate) enum DirectoryChoice {
 
 /// A chat whose directory is missing, waiting for the user's choice.
 pub(crate) struct DirectoryQuestion {
-    /// Pi's title: `Session cwd does not exist: <path>`.
+    /// The upstream title: `Session cwd does not exist: <path>`.
     pub(crate) title: String,
     /// The existing directory offered instead, canonical.
     pub(crate) fallback: String,
     /// No chat is shown yet. Cancel exits, and a refused choice ends the
-    /// client with Pi's error.
+    /// client with the upstream error.
     pub(crate) startup: bool,
     /// The command the daemon refused because the shown chat's directory is
     /// missing. The UI sends it again once the chosen chat is shown.
@@ -70,7 +70,7 @@ impl Refused {
 }
 
 /// The question for a command the daemon refused because the chat's
-/// directory is missing, offering this process's directory as Pi offers its
+/// directory is missing, offering this process's directory as upstream offers its
 /// own. `None` for any other refusal, for an ephemeral chat, whose directory
 /// cannot change, and when this process's directory is gone too: the
 /// refusal is then shown as before.
@@ -108,7 +108,7 @@ impl DirectoryQuestion {
         self.session_id
     }
 
-    /// Pi's three options, in its order and words.
+    /// The upstream three options, in its order and words.
     pub(crate) fn options(&self) -> Vec<String> {
         vec![
             format!("Continue in {} (asks again next time)", self.fallback),
@@ -153,9 +153,9 @@ impl DirectoryQuestion {
 #[derive(Default)]
 pub(super) struct State {
     /// The chat the user chose to continue in its override. Its next attach
-    /// shows it without asking; the one after asks again, as in Pi.
+    /// shows it without asking; the one after asks again, as upstream does.
     checked: Option<SessionId>,
-    /// The status Pi shows once the chosen chat is shown.
+    /// The status upstream shows once the chosen chat is shown.
     notice: Option<(SessionId, String)>,
 }
 
@@ -202,7 +202,7 @@ enum StepKind {
     Fork {
         snapshot: EnvironmentId,
     },
-    /// The chat had nothing to copy: a new empty chat with its name, as Pi
+    /// The chat had nothing to copy: a new empty chat with its name, as upstream
     /// forks an empty session file into an empty session.
     Empty {
         snapshot: EnvironmentId,
@@ -227,7 +227,7 @@ fn existing_directory(path: &Path) -> Option<String> {
     path.into_os_string().into_string().ok()
 }
 
-/// Pi offers its runtime directory: the shown chat's, or this process's
+/// Upstream offers its runtime directory: the shown chat's, or this process's
 /// (`process`) when no chat is shown or the chat's directory is gone too.
 pub(super) fn fallback_directory(
     attached: Option<&Session>,
@@ -239,7 +239,7 @@ pub(super) fn fallback_directory(
 }
 
 /// Whether a launch straight into a chat will ask about its missing stored
-/// directory before showing it. Pi asks before its interface starts, so the
+/// directory before showing it. Upstream asks before its interface starts, so the
 /// client then draws in place on the main screen, as it does for the launch
 /// picker, and enters fullscreen only once a chat is shown. A chat that
 /// cannot be read in time launches as usual, and the worker still asks.
@@ -271,10 +271,10 @@ pub(super) fn stale_revision(error: &ProtocolError) -> bool {
 
 impl Worker {
     /// Whether a persistent chat can be shown. When its stored directory is
-    /// gone (Pi's `existsSync` test, so a regular file counts as existing)
+    /// gone (the upstream `existsSync` test, so a regular file counts as existing)
     /// the user is asked instead, and the attach stops here. A chat the user
     /// just chose to continue is shown without asking, and so is the result
-    /// of a `/tree` move, fork or clone or a branch summary's jump: Pi asks
+    /// of a `/tree` move, fork or clone or a branch summary's jump: upstream asks
     /// when it switches or imports a session, never in `navigateTree` or
     /// `fork`, which keep the directory the chat runs in.
     pub(super) async fn directory_ready(&mut self, session: &mut Session) -> bool {
@@ -332,7 +332,7 @@ impl Worker {
         }
     }
 
-    /// Pi asks only while the stored directory is missing, so once it exists
+    /// Upstream asks only while the stored directory is missing, so once it exists
     /// again the override chosen meanwhile is cleared, also for the agent
     /// chats that share it, and the chat runs in its own directory again. A
     /// chat changed by another client is read again and cleared once more
@@ -378,7 +378,7 @@ impl Worker {
         }
     }
 
-    /// Reports a choice that could not be made. At startup Pi prints the
+    /// Reports a choice that could not be made. At startup upstream prints the
     /// error in red and exits 1; in a chat it is the status.
     async fn directory_failed(&self, question: &DirectoryQuestion, message: String) {
         let startup = question.startup;
@@ -429,7 +429,7 @@ impl Worker {
         };
         let kind = match choice {
             DirectoryChoice::Continue => StepKind::Continue,
-            // Pi forks in the launching process's environment, so the fork
+            // Upstream forks in the launching process's environment, so the fork
             // gets this client's, which also binds a chat that had none.
             DirectoryChoice::Fork => match EnvironmentStore::open(&self.paths.state)
                 .and_then(|store| store.capture_current())
@@ -592,8 +592,8 @@ impl Worker {
         }
     }
 
-    /// The choice committed: show the chosen chat, then Pi's status in a
-    /// chat. At startup Pi shows none.
+    /// The choice committed: show the chosen chat, then the upstream status in a
+    /// chat. At startup upstream shows none.
     pub(super) async fn directory_done(
         &mut self,
         step: Step,
@@ -638,7 +638,7 @@ impl Worker {
         self.attach(id).await
     }
 
-    /// Once a chat is shown, it asks again next time, and Pi's status for
+    /// Once a chat is shown, it asks again next time, and the upstream status for
     /// the choice that opened it follows.
     pub(super) async fn directory_shown(&mut self, id: SessionId) {
         if self.directory.checked == Some(id) {

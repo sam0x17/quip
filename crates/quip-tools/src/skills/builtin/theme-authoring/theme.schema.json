@@ -1,0 +1,353 @@
+{
+  "title": "Quip theme",
+  "description": "A color theme for Quip's terminal client, in the shape Quip's theme loader accepts. Unknown keys are errors.",
+  "type": "object",
+  "required": [
+    "name",
+    "colors"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Ignored. Quip's built-in themes leave it out."
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[^/]+$",
+      "description": "The name settings, /settings and --use-theme choose the theme by: not empty, without \"/\", at most 1024 bytes. A theme named \"system\" is never used, and one named \"dark\" or \"light\" replaces the built-in theme of that name. Name the file <name>.json."
+    },
+    "appearance": {
+      "enum": [
+        "dark",
+        "light"
+      ],
+      "description": "The terminal background the theme is made for. Without it, Quip judges it from the colors."
+    },
+    "vars": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/color"
+      },
+      "description": "Named colors. A color in colors, export or another variable that is not a color literal names one of these; chains are followed, and a cycle or a missing name is an error."
+    },
+    "colors": {
+      "type": "object",
+      "required": [
+        "accent",
+        "border",
+        "borderAccent",
+        "borderMuted",
+        "success",
+        "error",
+        "warning",
+        "muted",
+        "dim",
+        "text",
+        "thinkingText",
+        "selectedBg",
+        "userMessageBg",
+        "userMessageText",
+        "customMessageBg",
+        "customMessageText",
+        "customMessageLabel",
+        "toolPendingBg",
+        "toolSuccessBg",
+        "toolErrorBg",
+        "toolTitle",
+        "toolOutput",
+        "mdHeading",
+        "mdLink",
+        "mdLinkUrl",
+        "mdCode",
+        "mdCodeBlock",
+        "mdCodeBlockBorder",
+        "mdQuote",
+        "mdQuoteBorder",
+        "mdHr",
+        "mdListBullet",
+        "toolDiffAdded",
+        "toolDiffRemoved",
+        "toolDiffContext",
+        "syntaxComment",
+        "syntaxKeyword",
+        "syntaxFunction",
+        "syntaxVariable",
+        "syntaxString",
+        "syntaxNumber",
+        "syntaxType",
+        "syntaxOperator",
+        "syntaxPunctuation",
+        "thinkingOff",
+        "thinkingMinimal",
+        "thinkingLow",
+        "thinkingMedium",
+        "thinkingHigh",
+        "thinkingXhigh",
+        "bashMode"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "accent": {
+          "$ref": "#/$defs/color",
+          "description": "Primary accent color (logo, selected items, cursor)"
+        },
+        "border": {
+          "$ref": "#/$defs/color",
+          "description": "Normal borders"
+        },
+        "borderAccent": {
+          "$ref": "#/$defs/color",
+          "description": "Highlighted borders"
+        },
+        "borderMuted": {
+          "$ref": "#/$defs/color",
+          "description": "Subtle borders"
+        },
+        "success": {
+          "$ref": "#/$defs/color",
+          "description": "Success states"
+        },
+        "error": {
+          "$ref": "#/$defs/color",
+          "description": "Error states"
+        },
+        "warning": {
+          "$ref": "#/$defs/color",
+          "description": "Warning states"
+        },
+        "muted": {
+          "$ref": "#/$defs/color",
+          "description": "Secondary/dimmed text"
+        },
+        "dim": {
+          "$ref": "#/$defs/color",
+          "description": "Very dimmed text (more subtle than muted)"
+        },
+        "text": {
+          "$ref": "#/$defs/color",
+          "description": "Default text color (usually empty string)"
+        },
+        "thinkingText": {
+          "$ref": "#/$defs/color",
+          "description": "Thinking block text color"
+        },
+        "scrollbarTrack": {
+          "$ref": "#/$defs/color",
+          "description": "Fullscreen scrollbar track foreground (falls back to muted when omitted)"
+        },
+        "scrollbarThumb": {
+          "$ref": "#/$defs/color",
+          "description": "Fullscreen scrollbar thumb foreground (falls back to text when omitted)"
+        },
+        "selectedBg": {
+          "$ref": "#/$defs/color",
+          "description": "Selected item background"
+        },
+        "searchMatchBg": {
+          "$ref": "#/$defs/color",
+          "description": "Transcript search match background and current-match text (falls back to selectedBg when omitted)"
+        },
+        "searchMatchText": {
+          "$ref": "#/$defs/color",
+          "description": "Transcript search match text and current-match background (falls back to text when omitted)"
+        },
+        "userMessageBg": {
+          "$ref": "#/$defs/color",
+          "description": "User message background"
+        },
+        "userMessageText": {
+          "$ref": "#/$defs/color",
+          "description": "User message text color"
+        },
+        "customMessageBg": {
+          "$ref": "#/$defs/color",
+          "description": "Custom message background (hook-injected messages)"
+        },
+        "customMessageText": {
+          "$ref": "#/$defs/color",
+          "description": "Custom message text color"
+        },
+        "customMessageLabel": {
+          "$ref": "#/$defs/color",
+          "description": "Custom message type label color"
+        },
+        "toolPendingBg": {
+          "$ref": "#/$defs/color",
+          "description": "Tool execution box (pending state)"
+        },
+        "toolSuccessBg": {
+          "$ref": "#/$defs/color",
+          "description": "Tool execution box (success state)"
+        },
+        "toolErrorBg": {
+          "$ref": "#/$defs/color",
+          "description": "Tool execution box (error state)"
+        },
+        "toolTitle": {
+          "$ref": "#/$defs/color",
+          "description": "Tool execution box title color"
+        },
+        "toolOutput": {
+          "$ref": "#/$defs/color",
+          "description": "Tool execution box output text color"
+        },
+        "mdHeading": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown heading text"
+        },
+        "mdLink": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown link text"
+        },
+        "mdLinkUrl": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown link URL"
+        },
+        "mdCode": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown inline code"
+        },
+        "mdCodeBlock": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown code block content"
+        },
+        "mdCodeBlockBorder": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown code block fences"
+        },
+        "mdQuote": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown blockquote text"
+        },
+        "mdQuoteBorder": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown blockquote border"
+        },
+        "mdHr": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown horizontal rule"
+        },
+        "mdListBullet": {
+          "$ref": "#/$defs/color",
+          "description": "Markdown list bullets/numbers"
+        },
+        "toolDiffAdded": {
+          "$ref": "#/$defs/color",
+          "description": "Added lines in tool diffs"
+        },
+        "toolDiffRemoved": {
+          "$ref": "#/$defs/color",
+          "description": "Removed lines in tool diffs"
+        },
+        "toolDiffContext": {
+          "$ref": "#/$defs/color",
+          "description": "Context lines in tool diffs"
+        },
+        "syntaxComment": {
+          "$ref": "#/$defs/color",
+          "description": "Syntax highlighting: comments"
+        },
+        "syntaxKeyword": {
+          "$ref": "#/$defs/color",
+          "description": "Syntax highlighting: keywords"
+        },
+        "syntaxFunction": {
+          "$ref": "#/$defs/color",
+          "description": "Syntax highlighting: function names"
+        },
+        "syntaxVariable": {
+          "$ref": "#/$defs/color",
+          "description": "Syntax highlighting: variable names"
+        },
+        "syntaxString": {
+          "$ref": "#/$defs/color",
+          "description": "Syntax highlighting: string literals"
+        },
+        "syntaxNumber": {
+          "$ref": "#/$defs/color",
+          "description": "Syntax highlighting: number literals"
+        },
+        "syntaxType": {
+          "$ref": "#/$defs/color",
+          "description": "Syntax highlighting: type names"
+        },
+        "syntaxOperator": {
+          "$ref": "#/$defs/color",
+          "description": "Syntax highlighting: operators"
+        },
+        "syntaxPunctuation": {
+          "$ref": "#/$defs/color",
+          "description": "Syntax highlighting: punctuation"
+        },
+        "thinkingOff": {
+          "$ref": "#/$defs/color",
+          "description": "Thinking level border: off"
+        },
+        "thinkingMinimal": {
+          "$ref": "#/$defs/color",
+          "description": "Thinking level border: minimal"
+        },
+        "thinkingLow": {
+          "$ref": "#/$defs/color",
+          "description": "Thinking level border: low"
+        },
+        "thinkingMedium": {
+          "$ref": "#/$defs/color",
+          "description": "Thinking level border: medium"
+        },
+        "thinkingHigh": {
+          "$ref": "#/$defs/color",
+          "description": "Thinking level border: high"
+        },
+        "thinkingXhigh": {
+          "$ref": "#/$defs/color",
+          "description": "Thinking level border: xhigh"
+        },
+        "thinkingMax": {
+          "$ref": "#/$defs/color",
+          "description": "Thinking level border: max (falls back to thinkingXhigh when omitted)"
+        },
+        "bashMode": {
+          "$ref": "#/$defs/color",
+          "description": "Editor border color in bash mode"
+        }
+      },
+      "description": "One color per role. A role with a fallback takes that role's color when left out."
+    },
+    "export": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pageBg": {
+          "$ref": "#/$defs/color",
+          "description": "HTML export page background"
+        },
+        "cardBg": {
+          "$ref": "#/$defs/color",
+          "description": "HTML export card background"
+        },
+        "infoBg": {
+          "$ref": "#/$defs/color",
+          "description": "HTML export info background"
+        }
+      },
+      "description": "Colors for HTML exports. Quip checks them but does not use them yet."
+    }
+  },
+  "$defs": {
+    "color": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        }
+      ],
+      "description": "\"#rrggbb\" or \"#rgb\" hex; \"oklch(L C H)\" with L from 0 to 1 or a percentage, C at least 0 and H in degrees; \"okhsl(H S L)\" with H in degrees and S and L from 0 to 1 or percentages; an integer from 0 to 255, a 256-color palette index whose first 16 follow the terminal's palette; \"\" for the terminal's own color; or the name of a variable in vars."
+    }
+  }
+}

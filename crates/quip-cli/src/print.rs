@@ -2,7 +2,7 @@
 
 use crate::diagnostics::Failure;
 use crate::exit::ExitCode;
-use quip_runtime::chat_setup::PreparedSetup;
+use quip_runtime::chat_setup::{self, PreparedSetup};
 use quip_runtime::prompt::UserPrompt;
 use quip_runtime::turn::{self, BlobChunks};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
@@ -19,6 +19,9 @@ pub use quip_runtime::turn::SessionSelection;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const PAGE_SIZE: u32 = 128;
+/// How long print mode waits for the chat's project trust, which can wait
+/// for a new chat's baseline and hash its folder's files.
+const TRUST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct PrintOptions {
     pub selection: SessionSelection,
@@ -74,6 +77,16 @@ impl PrintExitError {
 
 impl fmt::Display for PrintExitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // An unusable provider names its code and guidance (EP §6.11).
+        if !self.detached
+            && let Some(unavailable) = self.reason.as_deref().and_then(ProviderUnavailable::parse)
+        {
+            write!(f, "provider unavailable ({})", unavailable.code)?;
+            if !unavailable.guidance.is_empty() {
+                write!(f, ": {}", unavailable.guidance)?;
+            }
+            return Ok(());
+        }
         if self.detached {
             f.write_str("print client detached after interruption; the daemon retains the run and any pending cleanup")?;
         } else if let Some(state) = self.state {
@@ -118,12 +131,26 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         Some(result) => result.map_err(|error| selection_error(&paths, error))?,
         None => return Err(before_turn_interrupt()),
     };
-    // Pi cannot record such a choice, so this case has no Pi text.
+    // The upstream session format cannot record such a choice, so this case
+    // has no upstream text.
     if !ephemeral && let turn::Directory::Override(cwd_override) = turn::directory(&session) {
         eprintln!(
             "Using working directory {} (stored directory is missing)",
             crate::terminal_safe(cwd_override)
         );
+    }
+    // Project resources that will not start are named on stderr, unless
+    // --approve or --no-approve decided them; stdout keeps only the answer.
+    if options.setup.approve.is_none() {
+        let notice = tokio::select! {
+            result = tokio::time::timeout(TRUST_TIMEOUT, chat_setup::read_trust_notice(&mut client, session.id)) => {
+                result.map_err(|_| "daemon request timed out while reading project trust")??
+            }
+            _ = interrupts.recv() => return Err(before_turn_interrupt()),
+        };
+        if let Some(notice) = notice {
+            eprintln!("{notice}");
+        }
     }
     let private_scope = ephemeral.then_some(session.id);
     let run_id = RunId::new();
@@ -137,22 +164,38 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     } else {
         format!("quip run show {run_id}")
     };
-    let response = tokio::select! {
-        result = request(&mut client, ClientAction::StartTurn(Box::new(command))) => result?,
-        _ = interrupts.recv() => {
-            let lease = RunLease { run_id, epoch: 1 };
-            let result = tokio::select! {
-                result = request_pause(&paths, lease, private_scope) => result,
-                _ = interrupts.recv() => {
-                    eprintln!("Turn acceptance and cancellation are unconfirmed for run {run_id} (command {command_id}); inspect `{inspect}`.");
-                    return Err(before_turn_interrupt());
+    // While a capacity probe holds new turns, nothing is accepted, and the
+    // same command goes again until the probe ends.
+    let mut held = ProbeWait::default();
+    let response = loop {
+        let result = tokio::select! {
+            result = request(&mut client, ClientAction::StartTurn(Box::new(command.clone()))) => result,
+            _ = interrupts.recv() => {
+                let lease = RunLease { run_id, epoch: 1 };
+                let result = tokio::select! {
+                    result = request_pause(&paths, lease, private_scope) => result,
+                    _ = interrupts.recv() => {
+                        eprintln!("Turn acceptance and cancellation are unconfirmed for run {run_id} (command {command_id}); inspect `{inspect}`.");
+                        return Err(before_turn_interrupt());
+                    }
+                };
+                match result {
+                    Ok(_) => eprintln!("Pause requested for possibly accepted run {run_id}; inspect `{inspect}` for cleanup status."),
+                    Err(error) => eprintln!("Cancellation is unconfirmed for possibly accepted run {run_id} (command {command_id}): {error}. Inspect `{inspect}`."),
                 }
-            };
-            match result {
-                Ok(_) => eprintln!("Pause requested for possibly accepted run {run_id}; inspect `{inspect}` for cleanup status."),
-                Err(error) => eprintln!("Cancellation is unconfirmed for possibly accepted run {run_id} (command {command_id}): {error}. Inspect `{inspect}`."),
+                return Err(before_turn_interrupt());
             }
-            return Err(before_turn_interrupt());
+        };
+        let Some(hold) = result
+            .as_ref()
+            .err()
+            .and_then(|error| probe_hold(error.as_ref()))
+        else {
+            break result?;
+        };
+        tokio::select! {
+            () = held.wait(hold) => {}
+            _ = interrupts.recv() => return Err(before_turn_interrupt()),
         }
     };
     let ServerResult::Command(receipt) = response else {
@@ -227,7 +270,62 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     }
 }
 
-/// Pi's error for a chat whose stored directory `cwd` no longer exists. The
+/// The daemon's refusal of a new turn while a capacity probe holds new
+/// work, if `error` is one.
+fn probe_hold<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a ProtocolError> {
+    match error.downcast_ref::<RuntimeError>() {
+        Some(RuntimeError::Remote(error)) if is_probe_hold(error) => Some(error),
+        _ => None,
+    }
+}
+
+/// Waits between sends of a turn that a capacity probe holds, saying what
+/// the probe is doing whenever that changes.
+#[derive(Default)]
+struct ProbeWait {
+    sends: u32,
+    shown: Option<String>,
+}
+
+impl ProbeWait {
+    /// Show `hold` unless it was shown last, then wait 1, 2 and 4 seconds,
+    /// and 5 seconds from then on.
+    async fn wait(&mut self, hold: &ProtocolError) {
+        let doing = hold
+            .message
+            .trim_end_matches("; retry the same command ID")
+            .to_owned();
+        if self.shown.as_ref() != Some(&doing) {
+            eprintln!("quip: {doing}; the prompt is sent when it ends.");
+            self.shown = Some(doing);
+        }
+        let seconds = match self.sends {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => 5,
+        };
+        self.sends = self.sends.saturating_add(1);
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+    }
+}
+
+/// Send `action`, and again while a capacity probe holds new turns, as
+/// `quip session prompt` and `quip run resume` do.
+pub(super) async fn request_past_probe(
+    client: &mut Client,
+    action: ClientAction,
+) -> std::result::Result<ServerResult, RuntimeError> {
+    let mut held = ProbeWait::default();
+    loop {
+        match client.request(action.clone()).await {
+            Err(RuntimeError::Remote(error)) if is_probe_hold(&error) => held.wait(&error).await,
+            result => return result,
+        }
+    }
+}
+
+/// The upstream error for a chat whose stored directory `cwd` no longer exists. The
 /// session file line names the journal, as `/session` does.
 fn missing_directory(paths: &RuntimePaths, cwd: &str) -> Box<dyn Error> {
     match crate::process_cwd() {
@@ -241,7 +339,7 @@ fn missing_directory(paths: &RuntimePaths, cwd: &str) -> Box<dyn Error> {
     }
 }
 
-/// A selection's error, with Pi's text for a missing stored directory.
+/// A selection's error, with the upstream text for a missing stored directory.
 fn selection_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error> {
     match error {
         RuntimeError::MissingStoredDirectory { cwd, .. } => missing_directory(paths, &cwd),
@@ -249,8 +347,8 @@ fn selection_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error> 
     }
 }
 
-/// Pi checks the stored directory of a chat it resumes before it resolves
-/// the model flags. When those fail, print mode looks the chat up and
+/// The stored directory of a resumed chat is checked before
+/// the model flags resolve. When those fail, print mode looks the chat up and
 /// reports a missing stored directory with no usable override in their
 /// place. A chat that cannot be looked up, or that could run, leaves the
 /// flags' error to be reported.
@@ -293,7 +391,9 @@ async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResu
 }
 
 /// Builds the turn as the terminal client would: a prompt naming one of its
-/// built-in commands is sent as written, not expanded as a template.
+/// built-in commands is sent as written, not expanded as a template. A
+/// `/skill:` command whose skill cannot be read writes the daemon's message
+/// to stderr.
 pub(super) async fn prepare_turn(
     client: &mut Client,
     session: &Session,
@@ -306,6 +406,7 @@ pub(super) async fn prepare_turn(
         run_id,
         prompt,
         quip_tui::prompt_template_name,
+        |message| eprintln!("{message}"),
     )
     .await?)
 }
@@ -527,13 +628,33 @@ async fn finish(
     user_interrupt: bool,
 ) -> Result<()> {
     if json {
+        // A typed error before the end of a run that an unusable provider
+        // blocked (EP §6.11).
+        if progress.run.state == RunState::Blocked
+            && let Some(unavailable) = progress
+                .run
+                .reason
+                .as_deref()
+                .and_then(ProviderUnavailable::parse)
+        {
+            output
+                .json(serde_json::json!({
+                    "version": 1,
+                    "type": "error",
+                    "run_id": progress.run.id,
+                    "error": "provider_unavailable",
+                    "code": unavailable.code,
+                    "guidance": unavailable.guidance,
+                }))
+                .await?;
+        }
         return output.json(serde_json::json!({"version":1,"type":"run_end","run_id":progress.run.id,"run":progress.run,"user_interrupt":user_interrupt})).await;
     }
     let mut wrote = false;
     let mut newline = false;
     for block in &progress.output {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text, .. } => {
                 if !text.is_empty() {
                     output.bytes(text.as_bytes().to_vec()).await?;
                     wrote = true;

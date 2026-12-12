@@ -83,16 +83,19 @@ fn window(family: &Family) -> Vec<ConversationNode> {
             call_id: "report".into(),
             name: "agent_send".into(),
             arguments: json!({ "recipient": family.main.id, "kind": "result", "body": "Done." }),
+            item: None,
         },
         ContentBlock::ToolCall {
             call_id: "spawn".into(),
             name: "agent_spawn".into(),
             arguments: json!({ "name": "Helper", "objective": "Help." }),
+            item: None,
         },
         ContentBlock::ToolCall {
             call_id: "stray".into(),
             name: "agent_send".into(),
             arguments: json!({ "recipient": family.stranger, "kind": "update", "body": "Hi." }),
+            item: None,
         },
     ];
     let result = |call_id: &str, text: String| {

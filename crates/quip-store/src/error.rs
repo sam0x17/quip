@@ -17,11 +17,19 @@ pub enum StoreError {
     #[error("corrupt journal: {0}")]
     Corrupt(String),
     #[error("database error: {0}")]
-    Database(#[from] rusqlite::Error),
+    Database(#[source] rusqlite::Error),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    /// A trigger of the shipped import schema refuses with the message its
+    /// journal stores; the error carries Quip's wording instead.
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(crate::legacy_import::trigger_message(error))
+    }
 }
 
 impl StoreError {

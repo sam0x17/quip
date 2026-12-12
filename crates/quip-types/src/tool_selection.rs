@@ -1,4 +1,4 @@
-//! Tool selection: Pi's `--tools`, `--exclude-tools`, `--no-tools`,
+//! Tool selection: `--tools`, `--exclude-tools`, `--no-tools`,
 //! `--no-builtin-tools` and `--no-mcp` intent for one chat, the global
 //! `[tools]` settings table, and the filter that combines them for a chat and
 //! its ancestors.
@@ -8,7 +8,7 @@
 //! is case-sensitive, and an unknown name matches nothing.
 //!
 //! Quip's seven built-in tools are all enabled by default. Agent, Git, MCP,
-//! Lightpanda and native extension tools are extension-class: like Pi's
+//! Lightpanda and native extension tools are extension-class: like upstream
 //! extension tools, they stay enabled unless an allowlist or an exclusion
 //! filters them.
 
@@ -16,7 +16,7 @@ use crate::Revision;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Quip's built-in tools. Pi enables only the first four by default; Quip
+/// Quip's built-in tools. Upstream enables only the first four by default; Quip
 /// enables all seven.
 pub const BUILTIN_TOOL_NAMES: [&str; 7] = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 /// Enabled with `read` or `bash`, unless excluded or selected explicitly.
@@ -75,7 +75,7 @@ pub enum NoTools {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSettings {
-    /// Pi's `defaultTools` over [`BUILTIN_TOOL_NAMES`]. Plain names replace
+    /// The upstream `defaultTools` over [`BUILTIN_TOOL_NAMES`]. Plain names replace
     /// the built-in set, an empty list means none, and `+name`/`-name` entries
     /// then apply in order. `None` keeps every built-in tool. Only a root
     /// chat's selection starts from it.
@@ -131,7 +131,7 @@ impl ToolFamily {
     }
 }
 
-/// Pi's tool name matcher: exact names, and anchored patterns in which `*`
+/// The tool name matcher: exact names, and anchored patterns in which `*`
 /// matches any run of characters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolNameMatcher {
@@ -213,7 +213,7 @@ fn is_modifier(entry: &str) -> bool {
     entry.starts_with('+') || entry.starts_with('-')
 }
 
-/// Pi's `applyToolModifiers`: `+name` appends a missing name and `-name`
+/// The upstream `applyToolModifiers`: `+name` appends a missing name and `-name`
 /// removes the first occurrence of a present one. Other entries are ignored.
 fn apply_modifiers(mut tools: Vec<String>, entries: &[String]) -> Vec<String> {
     for entry in entries {
@@ -232,7 +232,7 @@ fn apply_modifiers(mut tools: Vec<String>, entries: &[String]) -> Vec<String> {
     tools
 }
 
-/// JavaScript's `String.prototype.trim` whitespace, which Pi trims tool list
+/// JavaScript's `String.prototype.trim` whitespace, which upstream trims tool list
 /// entries with.
 fn is_js_whitespace(c: char) -> bool {
     matches!(
@@ -252,7 +252,7 @@ fn is_js_whitespace(c: char) -> bool {
 }
 
 /// Split a `--tools` or `--exclude-tools` value on commas, trim each entry and
-/// drop empty entries, as Pi does.
+/// drop empty entries.
 pub fn parse_tool_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|entry| entry.trim_matches(is_js_whitespace))
@@ -261,7 +261,7 @@ pub fn parse_tool_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Pi's `getToolListError` for a `--tools` list: either an allowlist of
+/// The upstream `getToolListError` for a `--tools` list: either an allowlist of
 /// names and patterns, or only `+name`/`-name` entries with exact names.
 pub fn tool_list_error(entries: &[String]) -> Option<String> {
     let modifiers = entries.iter().filter(|entry| is_modifier(entry)).count();
@@ -497,7 +497,7 @@ struct Level {
 }
 
 impl Level {
-    /// Pi's resolution of `--tools`, `--no-tools` and `--no-builtin-tools`
+    /// The resolution of `--tools`, `--no-tools` and `--no-builtin-tools`
     /// over `base`, the built-in tools enabled without flags.
     fn new(flags: &ToolFlags, base: Vec<String>) -> Self {
         let defaults = if flags.no_tools.is_some() {
@@ -743,7 +743,7 @@ mod tests {
         entries.iter().map(|entry| (*entry).to_owned()).collect()
     }
 
-    /// Tool flags as Pi's argument parser reads them, with the last
+    /// Tool flags as the argument parser reads them, with the last
     /// occurrence of a value flag winning and `--no-tools` beating
     /// `--no-builtin-tools`.
     fn cli(args: &[&str]) -> ToolFlags {
@@ -805,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_list_errors_use_pis_text() {
+    fn tool_list_errors_use_the_upstream_text() {
         let error = |entries: &[&str]| tool_list_error(&strings(entries));
         assert_eq!(error(&[]), None);
         assert_eq!(error(&["read", "mcp__github__*"]), None);
@@ -926,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn root_flags_select_tools_as_pi_does() {
+    fn root_flags_select_tools() {
         let cases: &[(&[&str], Vec<&str>)] = &[
             // Built-ins and load_skill off; extension-class tools stay.
             (&["-nbt"], only(EXTENSION_CLASS)),
@@ -950,7 +950,7 @@ mod tests {
             (&["--tools", "-bash"], universe_except(&["bash"])),
             (&["--tools", "+grep"], UNIVERSE.to_vec()),
             (&["--tools", "+nosuch,-nosuch"], UNIVERSE.to_vec()),
-            // A -name outside the defaults has no effect, as in Pi.
+            // A -name outside the defaults has no effect.
             (&["--tools", "-agent_spawn"], UNIVERSE.to_vec()),
             (&["--tools", "-mcp__github__issues"], UNIVERSE.to_vec()),
             // Modifiers with --no-tools make an allowlist of what they add.
@@ -974,7 +974,7 @@ mod tests {
             // --no-tools wins over --no-builtin-tools in either order.
             (&["-nt", "-nbt"], vec![]),
             (&["-nbt", "-nt"], vec![]),
-            // A plain allowlist ignores --no-builtin-tools, as in Pi.
+            // A plain allowlist ignores --no-builtin-tools.
             (&["-nbt", "--tools", "edit"], only(&["edit"])),
         ];
         for (args, expected) in cases {
@@ -1149,8 +1149,8 @@ mod tests {
 
     #[test]
     fn settings_default_starts_only_the_root_selection() {
-        // Pi's defaultTools: plain names replace, modifiers apply in order,
-        // and duplicates follow Pi's list operations.
+        // The upstream defaultTools: plain names replace, modifiers apply in order,
+        // and duplicates follow its list operations.
         let cases: &[(&[&str], &[&str])] = &[
             (&["read", "+grep", "-read"], &["grep"]),
             (&[], &[]),
@@ -1504,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_validate_entries_and_pis_list_rules() {
+    fn flags_validate_entries_and_the_upstream_list_rules() {
         assert_eq!(ToolFlags::default().validate(), Ok(()));
         let invalid = |flags: ToolFlags| flags.validate().unwrap_err();
         assert_eq!(
@@ -1578,7 +1578,7 @@ mod tests {
             ..ToolFlags::default()
         };
         assert_eq!(largest.validate(), Ok(()));
-        // Pi accepts unknown names and an empty allowlist.
+        // Unknown names and an empty allowlist are accepted.
         assert_eq!(
             cli(&["--tools", "nosuch", "-xt", "nosuch*"]).validate(),
             Ok(())

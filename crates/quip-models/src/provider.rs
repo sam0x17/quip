@@ -1,12 +1,13 @@
 use crate::{
-    AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelEvent, PartialResponse,
-    ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount, TokenCountExactness,
-    TransientCause,
+    AssistantResponse, CompletionRequest, ErrorKind, MemoryRejection, ModelError, ModelEvent,
+    PartialResponse, ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount,
+    TokenCountExactness, TransientCause,
     assembler::Assembler,
     classify::{self, ErrorBody},
     request::{encode_request, encode_tokenize_request},
     sse::{SseDecoder, SseError, SseEvent},
     token_count::{decode_count, decode_llama_count},
+    wire::{anthropic::AnthropicStream, responses::ResponsesStream},
 };
 use bytes::Bytes;
 use reqwest::{Client, Response, Url};
@@ -223,6 +224,31 @@ impl OpenAiProvider {
         &self.profile
     }
 
+    fn http_error(
+        &self,
+        status: u16,
+        bytes: &[u8],
+        redactor: &Redactor,
+        retry_after_ms: Option<u64>,
+    ) -> ModelError {
+        let protocol = self.profile.protocol;
+        let error = backend_error(Some(status), bytes, redactor, protocol, retry_after_ms);
+        if protocol == ProviderProtocol::LlamaCpp
+            && status == 400
+            && error.message == LLAMA_MODEL_NOT_LOADED
+        {
+            return ModelError {
+                status: Some(status),
+                ..ModelError::new(
+                    ErrorKind::Backend,
+                    "llama.cpp no longer has the model loaded; resume the run so Quip loads and \
+                     checks it again",
+                )
+            };
+        }
+        error
+    }
+
     pub fn supports_token_counting(&self) -> bool {
         self.config.tokenizer_endpoint.is_some()
     }
@@ -285,13 +311,7 @@ impl OpenAiProvider {
             let status = response.status().as_u16();
             let retry_after = retry_after(&response);
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
-            return Err(backend_error(
-                Some(status),
-                &bytes,
-                &Redactor::new(&self.config),
-                self.profile.protocol,
-                retry_after,
-            ));
+            return Err(self.http_error(status, &bytes, &Redactor::new(&self.config), retry_after));
         }
         let mut bytes = Vec::new();
         if response
@@ -348,6 +368,10 @@ impl OpenAiProvider {
 
     /// Dropping this future or the returned stream cancels its network work.
     pub async fn stream(&self, request: CompletionRequest) -> Result<CompletionStream> {
+        self.chat_stream(request).await.map(CompletionStream::from)
+    }
+
+    async fn chat_stream(&self, request: CompletionRequest) -> Result<ChatStream> {
         let body = encode_request(&request, &self.profile, &self.limits)?;
         let mut request = self
             .client
@@ -385,13 +409,7 @@ impl OpenAiProvider {
             let status = response.status().as_u16();
             let retry_after = retry_after(&response);
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
-            return Err(backend_error(
-                Some(status),
-                &bytes,
-                &redactor,
-                protocol,
-                retry_after,
-            ));
+            return Err(self.http_error(status, &bytes, &redactor, retry_after));
         }
         let sse = response
             .headers()
@@ -425,7 +443,7 @@ impl OpenAiProvider {
                 "model endpoint did not return an SSE response",
             ));
         }
-        Ok(CompletionStream {
+        Ok(ChatStream {
             response: Some(response),
             decoder: SseDecoder::new(self.limits.sse_line_bytes, self.limits.sse_event_bytes),
             assembler: Assembler::new(self.limits.clone()),
@@ -454,8 +472,115 @@ impl OpenAiProvider {
     }
 }
 
-/// Partial output remains inspectable after errors. Only `result` is executable.
+/// Partial output remains inspectable after errors. Only `result` is
+/// executable. Each provider streams its own wire format behind it.
 pub struct CompletionStream {
+    inner: StreamInner,
+}
+
+enum StreamInner {
+    Chat(Box<ChatStream>),
+    Anthropic(Box<AnthropicStream>),
+    Responses(Box<ResponsesStream>),
+}
+
+impl From<ChatStream> for CompletionStream {
+    fn from(stream: ChatStream) -> Self {
+        Self {
+            inner: StreamInner::Chat(Box::new(stream)),
+        }
+    }
+}
+
+impl From<AnthropicStream> for CompletionStream {
+    fn from(stream: AnthropicStream) -> Self {
+        Self {
+            inner: StreamInner::Anthropic(Box::new(stream)),
+        }
+    }
+}
+
+impl From<ResponsesStream> for CompletionStream {
+    fn from(stream: ResponsesStream) -> Self {
+        Self {
+            inner: StreamInner::Responses(Box::new(stream)),
+        }
+    }
+}
+
+impl fmt::Debug for CompletionStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inner {
+            StreamInner::Chat(stream) => stream.fmt(f),
+            StreamInner::Anthropic(stream) => stream.fmt(f),
+            StreamInner::Responses(stream) => stream.fmt(f),
+        }
+    }
+}
+
+impl CompletionStream {
+    pub fn partial(&self) -> &PartialResponse {
+        match &self.inner {
+            StreamInner::Chat(stream) => stream.partial(),
+            StreamInner::Anthropic(stream) => stream.partial(),
+            StreamInner::Responses(stream) => stream.partial(),
+        }
+    }
+
+    pub fn result(&self) -> Option<&AssistantResponse> {
+        match &self.inner {
+            StreamInner::Chat(stream) => stream.result(),
+            StreamInner::Anthropic(stream) => stream.result(),
+            StreamInner::Responses(stream) => stream.result(),
+        }
+    }
+
+    pub fn failure(&self) -> Option<&ModelError> {
+        match &self.inner {
+            StreamInner::Chat(stream) => stream.failure(),
+            StreamInner::Anthropic(stream) => stream.failure(),
+            StreamInner::Responses(stream) => stream.failure(),
+        }
+    }
+
+    pub fn into_result(self) -> Result<AssistantResponse> {
+        match self.inner {
+            StreamInner::Chat(stream) => stream.into_result(),
+            StreamInner::Anthropic(stream) => stream.into_result(),
+            StreamInner::Responses(stream) => stream.into_result(),
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        match &mut self.inner {
+            StreamInner::Chat(stream) => stream.cancel(),
+            StreamInner::Anthropic(stream) => stream.cancel(),
+            StreamInner::Responses(stream) => stream.cancel(),
+        }
+    }
+
+    /// Whether the response came from a request sent again without seals
+    /// after the sealed one failed (EP §5.4.3). Chat Completions never
+    /// strips.
+    pub fn seals_stripped(&self) -> bool {
+        match &self.inner {
+            StreamInner::Chat(_) => false,
+            StreamInner::Anthropic(stream) => stream.seals_stripped(),
+            StreamInner::Responses(stream) => stream.seals_stripped(),
+        }
+    }
+
+    pub async fn next_event(&mut self) -> Result<Option<ModelEvent>> {
+        match &mut self.inner {
+            StreamInner::Chat(stream) => stream.next_event().await,
+            StreamInner::Anthropic(stream) => stream.next_event().await,
+            StreamInner::Responses(stream) => stream.next_event().await,
+        }
+    }
+}
+
+/// A Chat Completions stream.
+pub(crate) struct ChatStream {
     response: Option<Response>,
     decoder: SseDecoder,
     assembler: Assembler,
@@ -476,7 +601,7 @@ pub struct CompletionStream {
     protocol: ProviderProtocol,
 }
 
-impl fmt::Debug for CompletionStream {
+impl fmt::Debug for ChatStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompletionStream")
             .field("wire_bytes", &self.wire_bytes)
@@ -486,7 +611,7 @@ impl fmt::Debug for CompletionStream {
     }
 }
 
-impl CompletionStream {
+impl ChatStream {
     pub fn partial(&self) -> &PartialResponse {
         self.assembler.partial()
     }
@@ -674,7 +799,7 @@ impl CompletionStream {
     }
 }
 
-fn sse_error(error: SseError) -> ModelError {
+pub(crate) fn sse_error(error: SseError) -> ModelError {
     match error {
         SseError::LineTooLarge | SseError::EventTooLarge => {
             ModelError::new(ErrorKind::LimitExceeded, error.to_string())
@@ -805,6 +930,11 @@ fn add_raw_query_secrets(secrets: &mut Vec<String>, url: &Url) {
     }
 }
 
+/// The managed llama.cpp router runs without autoload, so it loads the model
+/// only when Quip asks before dispatch and checks the load. It refuses a
+/// request for a model whose worker has stopped since with this message.
+const LLAMA_MODEL_NOT_LOADED: &str = "model is not loaded";
+
 fn backend_error(
     status: Option<u16>,
     bytes: &[u8],
@@ -822,13 +952,38 @@ fn backend_error(
     // matched but never shown. The redacted message stops at 4 KiB and hides
     // URLs, which would move capacity wording late in a body to a retry.
     let (kind, transient) = classify::backend(status, &body, protocol);
+    let memory = (kind == ErrorKind::MemoryAdmission)
+        .then(|| memory_rejection(bytes))
+        .flatten()
+        .map(Box::new);
     ModelError {
-        kind,
-        message,
         status,
         transient,
         retry_after_ms,
+        memory,
+        ..ModelError::new(kind, message)
     }
+}
+
+/// The byte counts oMLX's prefill memory guard sent with its refusal. Only
+/// numbers are kept from the guard's structured fields.
+fn memory_rejection(bytes: &[u8]) -> Option<MemoryRejection> {
+    let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let error = value.get("error").unwrap_or(&value);
+    let code = ["omlx_code", "code"]
+        .into_iter()
+        .find_map(|field| error.get(field).and_then(|value| value.as_str()))?;
+    let aborted = match code {
+        "prefill_memory_exceeded" => false,
+        "prefill_memory_aborted" => true,
+        _ => return None,
+    };
+    let bytes = |field: &str| error.get(field).and_then(serde_json::Value::as_u64);
+    Some(MemoryRejection {
+        aborted,
+        estimated_bytes: bytes("estimated_bytes"),
+        limit_bytes: bytes("limit_bytes"),
+    })
 }
 
 #[cfg(test)]
@@ -856,6 +1011,50 @@ mod tests {
             assert!(!format!("{config:?} {error:?} {error}").contains(secret));
         }
         assert!(error.message.contains("redacted"));
+    }
+
+    /// The pinned llama.cpp server's context overflows are capacity
+    /// errors, so the executor compacts and the engine's health counts
+    /// them. Its `code` is the HTTP status, so the type names the error.
+    #[test]
+    fn llama_cpp_context_overflows_are_typed() {
+        let redactor = Redactor::new(&EndpointConfig::new("http://localhost/v1").unwrap());
+        for message in [
+            "request (190000 tokens) exceeds the available context size (184320 tokens), try \
+             increasing it",
+            "input (190000 tokens) is larger than the max context size (184320 tokens). skipping",
+        ] {
+            let body = serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "message": message,
+                    "type": "exceed_context_size_error",
+                    "n_prompt_tokens": 190_000,
+                    "n_ctx": 184_320,
+                }
+            });
+            let error = backend_error(
+                Some(400),
+                body.to_string().as_bytes(),
+                &redactor,
+                ProviderProtocol::LlamaCpp,
+                None,
+            );
+            assert_eq!(error.kind, ErrorKind::ContextOverflow, "{message}");
+            assert_eq!(error.message, message);
+            // The type alone is enough.
+            let typed = serde_json::json!({
+                "error": {"code": 400, "message": "", "type": "exceed_context_size_error"}
+            });
+            let error = backend_error(
+                Some(400),
+                typed.to_string().as_bytes(),
+                &redactor,
+                ProviderProtocol::LlamaCpp,
+                None,
+            );
+            assert_eq!(error.kind, ErrorKind::ContextOverflow);
+        }
     }
 
     #[test]

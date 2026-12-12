@@ -7,7 +7,7 @@ use quip_models::{
 };
 use quip_runtime::{
     engine::omlx::{verified_model_path, verify_model_for_setup},
-    migration::{ExistingModel, QwenPiSource},
+    migration::{ExistingModel, LegacySource},
     settings::{ExecutionSettings, Settings},
 };
 use rustix::fs::{Mode, OFlags};
@@ -263,8 +263,8 @@ fn check_cancelled(cancellation: &DownloadCancellation) -> Result<(), String> {
     Ok(())
 }
 
-fn legacy_sources() -> Result<Option<(QwenPiSource, Vec<ExistingModel>)>, String> {
-    let source = match QwenPiSource::from_environment(None, None) {
+fn legacy_sources() -> Result<Option<(LegacySource, Vec<ExistingModel>)>, String> {
+    let source = match LegacySource::from_environment(None, None) {
         Ok(source) => source,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
@@ -278,7 +278,7 @@ fn legacy_sources() -> Result<Option<(QwenPiSource, Vec<ExistingModel>)>, String
 fn protected_model_path(
     config: &Path,
     destination: &Path,
-    legacy: Option<&(QwenPiSource, Vec<ExistingModel>)>,
+    legacy: Option<&(LegacySource, Vec<ExistingModel>)>,
 ) -> io::Result<bool> {
     if let Some((source, candidates)) = legacy {
         for path in [&source.runtime, &source.config] {
@@ -669,7 +669,7 @@ mod tests {
         let active = config.join("old-active");
         let legacy_weights = config.join("external-legacy-weights");
         let legacy = (
-            QwenPiSource {
+            LegacySource {
                 runtime: config.join("legacy-runtime"),
                 config: config.join("legacy-config"),
             },

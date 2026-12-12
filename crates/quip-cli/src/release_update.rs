@@ -250,10 +250,11 @@ async fn refresh(
 /// release without asking, whatever was skipped. Progress goes to stderr
 /// and the result to stdout as JSON. `None` for any other install, or a
 /// state directory no daemon has bound, so the caller keeps its Git and
-/// queue behaviour.
+/// queue behaviour. `Ok(true)` when the user service switched to the
+/// installed release.
 pub(crate) async fn update_command(
     paths: &RuntimePaths,
-) -> Option<Result<(), Box<dyn std::error::Error>>> {
+) -> Option<Result<bool, Box<dyn std::error::Error>>> {
     let current = running_version()?;
     let install = detect(&std::env::current_exe().ok()?, &current).ok()??;
     let store = Store::open(&paths.state)?;
@@ -266,7 +267,7 @@ pub(crate) async fn update_command(
     };
     Some(install::command(&request).await.and_then(|done| {
         println!("{}", done.json()?);
-        Ok(())
+        Ok(done.switched())
     }))
 }
 

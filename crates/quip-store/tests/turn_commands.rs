@@ -236,13 +236,12 @@ fn begin_turn_requires_user_content_selected_branch_and_no_live_run() {
     message.tool_call_id = Some("call-id".into());
     invalid.push(message);
     for content in [
-        ContentBlock::Thinking {
-            text: "private".into(),
-        },
+        ContentBlock::thinking("private"),
         ContentBlock::ToolCall {
             call_id: "call-id".into(),
             name: "synthetic".into(),
             arguments: json!({}),
+            item: None,
         },
     ] {
         let mut message = Message::text(Role::User, "user");
@@ -883,9 +882,7 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
         run_id: run.id,
         content: vec![
             ContentBlock::text("partial answer"),
-            ContentBlock::Thinking {
-                text: "partial reasoning".into(),
-            },
+            ContentBlock::thinking("partial reasoning"),
             ContentBlock::Resource {
                 source: blob(),
                 description: "provider diagnostic".into(),
@@ -923,6 +920,7 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
             call_id: "call".into(),
             name: "never_execute".into(),
             arguments: json!({}),
+            item: None,
         },
     ] {
         let mut request = make_request();

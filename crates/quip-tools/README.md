@@ -141,7 +141,12 @@ tool names under the server's `mcp__SERVER__` prefix. `call_if` checks the calle
 policy before connecting and before dispatch. It sends one tool request and
 reports lost or incomplete responses through `McpError::effect_uncertain`.
 Record those outcomes for reconciliation before issuing a replacement call.
-Stdio processes are reaped when the session closes. The caller owns server
+Stdio processes are reaped when the session closes. A stdio endpoint's `verify`
+list holds [launch check](#launch-checks) files: the executable, by the same
+path as `executable`, and then files its arguments name, each as the argument
+joined to `cwd`. `McpSession::new` refuses any other list. Every spawn, including a reconnect, checks them first
+on a blocking thread and fails with `McpError::LaunchCheck`, starting nothing,
+when one differs; an empty list skips the check. The caller owns server
 configuration, trust, credentials, and the tool journal.
 
 ## Native extensions
@@ -220,34 +225,75 @@ as six bytes, so a result within the output limit can still exceed a frame;
 
 With `native`, `native::extension::ExtensionSession` hosts one process.
 `start` spawns it in its own process group with a cleared environment plus the
-supplied variables and negotiates the session. Calls have the configured
-deadline. A call that times out, loses its process, or receives a malformed,
-mismatched, or undeclared reply stops and reaps the process group and returns
-an error for which `effect_uncertain` is true. A call cancelled while its
-request is still being written is not dispatched, but the process is stopped
-too, because part of the frame may already be in the pipe. The next request
-starts a new process. Startup has a 10-second deadline, a cancelled call gets 2 seconds to
-answer, and shutdown waits 1 second before stopping the group. Dropping a
-running session blocks while it reaps; async owners call `shutdown` or move
-`detach_process` to a blocking thread. Extension standard error is discarded.
+supplied variables and negotiates the session. `call_tool` and `run_command`
+take a `dispatch` check, which they run before starting a process and again
+just before writing the request, and refuse with
+`ExtensionHostError::Disabled` when it returns false, so a process started
+again for a request never receives it once the caller's access is withdrawn.
+Calls have the configured deadline. A call that times out, loses its process,
+or receives a malformed, mismatched, or undeclared reply stops and reaps the
+process group and returns an error for which `effect_uncertain` is true. A
+call cancelled while its request is still being written is not dispatched, but
+the process is stopped too, because part of the frame may already be in the
+pipe. The next request starts a new process. Startup has a 10-second deadline,
+a cancelled call gets 2 seconds to answer, and shutdown waits 1 second before
+stopping the group. Dropping a running session blocks while it reaps; async
+owners call `shutdown` or move `detach_process` to a blocking thread.
+Extension standard error is discarded. An `ExtensionLaunch` can list
+[launch check](#launch-checks) files in `verify`: the executable by the same
+path as `executable`, then arguments joined to `cwd`. `ExtensionSession::new`
+refuses any other list. Each start, including the replacement for a process
+that exited, checks them first on a blocking thread and fails with
+`ExtensionHostError::LaunchCheck`, starting nothing, when one differs; an
+empty list skips the check.
 
 The extension process is not a sandbox. It runs with the user's permissions,
 so only configure executables you trust.
 
+## Launch checks
+
+With `native`, `native::launch_check` lets a caller refuse to start a process
+whose files changed after the user approved them. `digest_file` resolves a path
+to its canonical file, which must be a regular file within the given size, and
+records its SHA-256, size, device, inode, and modification and status-change
+times as a `FileIdentity`. A `LaunchFile` pairs an identity with the absolute
+path the launch names: the executable, or an argument joined to the working
+directory. That path may pass through symlinks, such as a virtual
+environment's `bin/python`. `verify` checks a list of launch files, the
+executable first and then files its arguments name. Each path must still
+resolve to its identity's canonical path, so a symlink pointed at another file
+after the approval fails even when that file holds the same bytes. A file whose
+status is unchanged then passes after one `open` and `fstat`; any other file is
+read again and passes only with the same content. The canonical path's final
+component is never followed, so a symlink put in place of the file fails too.
+These failures read `executable changed since it was trusted` or `referenced
+file <path> changed since it was trusted`. A path that cannot be resolved,
+opened or read for another reason, such as a denied permission, too many open
+files or an I/O error, fails as `cannot read <path>: <reason>` instead.
+Filesystems with coarse timestamps can leave a file's status unchanged across a
+rewrite, so a file whose status changed less than two seconds before it was
+hashed is read again at every check. The check cannot stop a file from being
+replaced between the check and the spawn, and it does not cover code the
+process loads later, such as modules or packages.
+
 ## Skills
 
-The `skills` feature is included by `native` and can also be enabled on its own.
-It discovers global Codex and Claude skills, registered user Claude plugin
-skills, and explicit additional directories. The caller supplies home and config
-paths; discovery never reads the daemon's environment to choose them.
-`SkillPaths::from_environment_snapshot` selects these paths from captured
-`HOME`, `CODEX_HOME`, and `CLAUDE_CONFIG_DIR`. Values must be absolute. Without
-captured `HOME`, it returns no implicit global paths; a caller can still supply
-explicit `SkillPaths`. It never substitutes the daemon's home directory.
-`discover_with_cancellation` checks a supplied atomic cancellation flag between
-filesystem operations and returns no partial catalog on cancellation. An OS
-filesystem call can still block; async callers should use a bounded owned worker
-so a slow or unavailable filesystem does not block their control plane.
+The `skills` feature is included by `native` and can also be enabled on its
+own. It discovers global Codex and Claude skills, registered user Claude
+plugin skills, explicit additional directories, and the user and project
+roots. The caller supplies home and config paths; discovery never reads the
+daemon's environment to choose them. `SkillPaths::from_environment_snapshot`
+selects these paths from captured `HOME`, `CODEX_HOME`, and
+`CLAUDE_CONFIG_DIR`. Values must be absolute. Without captured `HOME`, it
+returns no implicit global paths; a caller can still supply explicit
+`SkillPaths`. It never substitutes the daemon's home directory.
+`SkillPaths::with_session` adds a chat's working directory, Quip's config
+directory and the compatible agent directory, for the user roots in the latter two
+and the chat's project roots. `discover_with_cancellation` checks a supplied
+atomic cancellation flag between filesystem operations and returns no partial
+catalog on cancellation. An OS filesystem call can still block; async callers
+should use a bounded owned worker so a slow or unavailable filesystem does not
+block their control plane.
 
 ```rust,no_run
 use quip_tools::skills::{discover, DiscoveryLimits, Invocation, SkillPaths, SkillSettings};
@@ -265,18 +311,32 @@ let selected = catalog.load("fix-slop", Invocation::Model)?;
 ```
 
 Additional directories have precedence in their configured order, followed by
-Codex, Claude, Claude plugins, and last the skills shipped with Quip
-(`SkillSource::Builtin`). Duplicate names keep the earlier source;
-canonical inode identity deduplicates symlinks and hard links. Directory entries
-are sorted, hidden directories are skipped except `.system`, and traversal has
-depth, entry, directory, path-byte, skill-count, and index-byte limits. A skill
+the user roots (`<config>/skills`, the compatible agent directory's `skills`,
+`~/.agents/skills`), Codex, Claude, Claude plugins, the project roots
+(`<cwd>/.quip/skills`, the legacy project directory's `skills`, and
+`.agents/skills` in the working directory and each ancestor up to the Git
+root), and last the skills shipped with Quip (`SkillSource::Builtin`).
+`SkillSettings::user` and `project` turn those roots off. User and project
+roots collect more than `SKILL.md` files: Markdown files directly in a
+`skills` root, or below an `.agents/skills` root, are skills when they have a
+description; only hidden entries and `node_modules` are skipped; `.gitignore`,
+`.ignore` and `.fdignore` apply, parent directories first; and directories and
+ignore files that cannot be read and symlinks that cannot be followed are
+passed over without a diagnostic. Project roots stop at a quarter of each
+traversal limit, and the skill limits count only skills that load. In every
+root, a skill without a `name` takes the name of the directory discovery found
+it in, before symlinks are resolved. Duplicate names keep the earlier source,
+and a skill that shadows a built-in one is not reported; canonical inode
+identity deduplicates symlinks and hard links. Directory entries are sorted,
+hidden directories are skipped except `.system`, and traversal has depth,
+entry, directory, path-byte, skill-count, and index-byte limits. A skill
 directory stops traversal below that directory. Limits and malformed metadata
 produce bounded diagnostics rather than an unbounded scan.
 
 Plugin discovery uses `plugins/installed_plugins.json` under the supplied Claude
 directory, with `settings.json` enable flags. Only `user` records qualify. An
-explicit `false` disables a plugin; an absent flag retains qwen-pi's enabled-by-
-installation behavior. Cache and marketplace directories are never scanned for
+explicit `false` disables a plugin; an absent flag leaves an installed plugin
+enabled. Cache and marketplace directories are never scanned for
 plugins. Malformed settings exclude plugin skills and report a diagnostic while
 other sources remain available. Loading rechecks the plugin registration.
 
@@ -301,6 +361,12 @@ returned root as `SkillPaths::builtin` (or `with_builtin`); discovery searches i
 last, so any other skill with the same name replaces the built-in one without a
 diagnostic.
 
+The frontmatter starts and ends where the reference agent's does. After at
+most one byte order mark the first line is `---`, and the next line that
+starts with `---` closes it, whatever follows those dashes; a YAML `...` line
+does not. A lone CR ends a line. So `body` strips exactly the frontmatter that
+discovery read.
+
 Loading checks the original path and canonical file identity, size, mtime, ctime,
 and frontmatter SHA256 against discovery. Changed sources require rediscovery.
 The body is read only at load time, bounded to 2 MiB by default, and returned as
@@ -310,6 +376,14 @@ boundary against an actor who controls the filesystem and its metadata. Relative
 references resolve against the canonical `SKILL.md` directory. The runtime owns
 instruction precedence and must record the exact loaded source before adding it
 to context. This module executes no scripts or resource hooks.
+
+For a user's `/skill:name` command, `body` strips a loaded skill's frontmatter
+and trims the rest as JavaScript trims, and `invocation_text` builds the
+`<skill name="…" location="…">` block around it, with the command's arguments
+after a blank line. The block names the path discovery found,
+`SkillDescriptor::origin`, and its parent rather than the canonical path, so a
+skill reached through a symlinked directory gives the reference agent's bytes.
+`quip_types::skill_block` parses the block back for display.
 
 `prompt_index` renders the model-visible metadata as escaped JSON with selection
 instructions. With `native` enabled, `load_skill_definition` and `load_tool`
@@ -340,8 +414,8 @@ cargo build -p quip-hello-extension
 
 Tests use synthetic temporary projects and processes. They do not run inference,
 install engines, or modify live user files. The behavior contract comes from the
-pinned Pi baseline recorded in the repository's implementation plan; the native
-implementation does not invoke Pi.
+pinned reference baseline recorded in the repository's implementation plan; the
+native implementation runs no upstream code.
 
 To exercise the installed Lightpanda binary and local web fixtures, set
 `QUIP_TEST_LIGHTPANDA` to the absolute binary path and run

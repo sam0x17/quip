@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{Cursor, Read, Seek, Write},
+    io::{BufWriter, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -65,8 +65,28 @@ pub(crate) enum DisplayMode {
 }
 
 enum CaptureBuffer {
-    File(File),
+    /// Buffered: a patch arrives a few bytes at a time, and a system call for
+    /// each made a long edit take seconds on a busy machine.
+    File(BufWriter<File>),
     Memory(Cursor<Vec<u8>>),
+}
+
+impl CaptureBuffer {
+    /// Everything written so far, from its start.
+    fn reader(&mut self) -> std::io::Result<&mut dyn Read> {
+        Ok(match self {
+            Self::File(file) => {
+                file.flush()?;
+                let file = file.get_mut();
+                file.rewind()?;
+                file
+            }
+            Self::Memory(buffer) => {
+                buffer.set_position(0);
+                buffer
+            }
+        })
+    }
 }
 
 /// Stage at most max_artifact_bytes of raw output under the sink's storage policy.
@@ -89,7 +109,7 @@ impl OutputCapture {
             raw: if context.artifacts.is_ephemeral() {
                 CaptureBuffer::Memory(Cursor::new(Vec::new()))
             } else {
-                CaptureBuffer::File(tempfile::tempfile()?)
+                CaptureBuffer::File(BufWriter::new(tempfile::tempfile()?))
             },
             artifacts: context.artifacts.clone(),
             display: VecDeque::new(),
@@ -184,16 +204,7 @@ impl OutputCapture {
 
     /// Write every captured byte to `writer`.
     pub(crate) fn copy_to(&mut self, writer: &mut dyn Write) -> std::io::Result<()> {
-        let reader: &mut dyn Read = match &mut self.raw {
-            CaptureBuffer::File(file) => {
-                file.rewind()?;
-                file
-            }
-            CaptureBuffer::Memory(buffer) => {
-                buffer.set_position(0);
-                buffer
-            }
-        };
+        let reader = self.raw.reader()?;
         std::io::copy(reader, writer)?;
         Ok(())
     }
@@ -205,16 +216,7 @@ impl OutputCapture {
 
     /// Store every captured byte as one artifact.
     pub(crate) fn store_all(&mut self) -> Result<BlobRef, ToolError> {
-        let reader: &mut dyn Read = match &mut self.raw {
-            CaptureBuffer::File(file) => {
-                file.rewind()?;
-                file
-            }
-            CaptureBuffer::Memory(buffer) => {
-                buffer.set_position(0);
-                buffer
-            }
-        };
+        let reader = self.raw.reader()?;
         self.artifacts.store(
             "application/octet-stream",
             reader,
@@ -288,16 +290,7 @@ impl OutputCapture {
             || shortened_bytes
             || self.limited;
         let full_output = if truncated || invalid_utf8 {
-            let reader: &mut dyn Read = match &mut self.raw {
-                CaptureBuffer::File(file) => {
-                    file.rewind()?;
-                    file
-                }
-                CaptureBuffer::Memory(buffer) => {
-                    buffer.set_position(0);
-                    buffer
-                }
-            };
+            let reader = self.raw.reader()?;
             Some(self.artifacts.store(
                 "application/octet-stream",
                 reader,

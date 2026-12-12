@@ -276,7 +276,7 @@ pub(crate) fn ls(
         }
         let entry = entry?;
         let Ok(metadata) = fs::metadata(entry.path()) else {
-            // Pi's ls omits dangling links and entries which cannot be statted.
+            // The listing omits dangling links and entries which cannot be statted.
             continue;
         };
         let mut name = entry.file_name().as_bytes().to_vec();
@@ -415,7 +415,7 @@ fn grep_row(
     let separator = if matched { ':' } else { '-' };
     let mut prefix = name.to_vec();
     prefix.extend_from_slice(format!("{separator}{number}{separator} ").as_bytes());
-    // Match Pi's display normalization of a trailing CR without changing the
+    // Match the upstream display normalization of a trailing CR without changing the
     // bytes against which the expression was matched.
     let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
     prefix.extend_from_slice(bytes);

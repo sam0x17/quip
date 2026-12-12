@@ -1,4 +1,4 @@
-use crate::{DisplayProfile, Revision, SessionId};
+use crate::{DisplayProfile, Revision, SessionId, TimestampMs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -39,13 +39,30 @@ impl ReasoningLevel {
     }
 }
 
-/// Pi's seven thinking levels, from least to most effort. Quip offers a
+/// How an external model counts image prompt tokens (EP §5.5, interchange
+/// S9). It says only how an image is charged; whether a model takes images at
+/// all is [`ChatModel::images`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageTier {
+    /// Claude 4.7 and later: fit 2576 px and 4,784 tokens. Also the bound for a
+    /// Claude model Quip does not know.
+    AnthropicHighRes,
+    /// Other Claude models: fit 1568 px and 1,568 tokens.
+    AnthropicStandard,
+    /// OpenAI Responses models. Interchange's first copy of this enum spelled
+    /// it `open_ai`, which is still read.
+    #[serde(rename = "openai", alias = "open_ai")]
+    OpenAi,
+}
+
+/// The seven thinking levels, from least to most effort. Quip offers a
 /// subset as [`ReasoningLevel`], and external models offer efforts;
-/// [`PiThinkingLevel::clamp`] and [`PiThinkingLevel::clamp_by`] map onto
-/// them. The wire form is Pi's spelling.
+/// [`ThinkingLevel::clamp`] and [`ThinkingLevel::clamp_by`] map onto
+/// them. The wire form is the lowercase name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PiThinkingLevel {
+pub enum ThinkingLevel {
     Off,
     Minimal,
     Low,
@@ -55,8 +72,8 @@ pub enum PiThinkingLevel {
     Max,
 }
 
-impl PiThinkingLevel {
-    /// Every level in Pi's order.
+impl ThinkingLevel {
+    /// Every level, from least to most effort.
     pub const ALL: [Self; 7] = [
         Self::Off,
         Self::Minimal,
@@ -79,7 +96,7 @@ impl PiThinkingLevel {
         }
     }
 
-    /// Pi's spelling only: names are lowercase and case-sensitive.
+    /// Exact names only: names are lowercase and case-sensitive.
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|level| level.as_str() == text)
     }
@@ -95,7 +112,7 @@ impl PiThinkingLevel {
         }
     }
 
-    /// The nearest level a model offers, as pi-ai's `clampThinkingLevel`:
+    /// The nearest level a model offers, as the upstream `clampThinkingLevel`:
     /// the requested level, else the first offered level above it, else the
     /// nearest below it. A model that offers no levels has no thinking
     /// setting, so the result is `None`.
@@ -104,8 +121,8 @@ impl PiThinkingLevel {
             .copied()
     }
 
-    /// [`PiThinkingLevel::clamp`] over any list of settings, such as an
-    /// external model's efforts: `level` names the Pi level each setting
+    /// [`ThinkingLevel::clamp`] over any list of settings, such as an
+    /// external model's efforts: `level` names the thinking level each setting
     /// stands for, and settings without one are never chosen. The first
     /// setting for the chosen level wins. `None` when no setting has a level.
     pub fn clamp_by<T>(self, offered: &[T], level: impl Fn(&T) -> Option<Self>) -> Option<&T> {
@@ -122,7 +139,7 @@ impl PiThinkingLevel {
     }
 }
 
-impl From<ReasoningLevel> for PiThinkingLevel {
+impl From<ReasoningLevel> for ThinkingLevel {
     fn from(level: ReasoningLevel) -> Self {
         match level {
             ReasoningLevel::Off => Self::Off,
@@ -133,20 +150,20 @@ impl From<ReasoningLevel> for PiThinkingLevel {
     }
 }
 
-impl std::fmt::Display for PiThinkingLevel {
+impl std::fmt::Display for ThinkingLevel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-/// Pi's diagnostic for a thinking level it does not know.
+/// The diagnostic for an unknown thinking level.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
     "Invalid thinking level \"{0}\". Valid values: off, minimal, low, medium, high, xhigh, max"
 )]
 pub struct InvalidThinkingLevel(pub String);
 
-impl std::str::FromStr for PiThinkingLevel {
+impl std::str::FromStr for ThinkingLevel {
     type Err = InvalidThinkingLevel;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
@@ -167,20 +184,34 @@ pub struct ChatModelPreferences {
     pub revision: Revision,
     pub model: Option<String>,
     pub thinking: Option<ReasoningLevel>,
-    /// Requested per-chat context ceiling. `None` follows the daemon's
-    /// effective ceiling. A value above a later, smaller ceiling is kept but
-    /// clamped when displayed and routed.
+    /// Requested per-chat context ceiling. `None` follows the effective
+    /// ceiling of the backend generation that serves the chat. A value above
+    /// a later, smaller ceiling is kept but clamped when displayed and
+    /// routed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     pub scoped_models: Vec<String>,
     /// Thinking levels that model cycling applies with particular scoped
-    /// models, as Pi's `--models a:high`. Every key is in `scoped_models`.
+    /// models, as `--models a:high` gives them. Every key is in `scoped_models`.
     /// Each level is stored as requested and clamped to its model's levels
-    /// or efforts where it applies, as Pi clamps it when cycling. Omitted
+    /// or efforts where it applies, when cycling. Omitted
     /// when empty, so older binaries ignore it; one that rewrites the record
     /// drops it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub scoped_thinking: BTreeMap<String, PiThinkingLevel>,
+    pub scoped_thinking: BTreeMap<String, ThinkingLevel>,
+    /// The effort an external model uses: one of its
+    /// [`ExternalModelInfo::efforts`]. `None` uses the effort
+    /// `[thinking.models]` saves for the model when the model offers it, else
+    /// the model's default. Local models ignore it. Omitted when `None`, so
+    /// older binaries ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Requested context ceilings for external models, keyed by internal
+    /// model id. Each value was one of that model's [`ModelContext::choices`]
+    /// when it was set; a missing entry uses the model's default. Local models
+    /// keep using `context_tokens`. Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_by_model: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +231,384 @@ pub struct ChatModel {
     /// Whether the model accepts image input. False from older daemons.
     #[serde(default)]
     pub images: bool,
+    /// The row label and search key when it differs from `id`, such as
+    /// `claude-opus-5-5` for `claude/claude-opus-5-5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    /// This model's own context choices. `None` from older daemons, whose
+    /// clients use the chat-level fields of [`ChatModelState`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ModelContext>,
+    /// Set for a model that a Claude or Codex endpoint serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalModelInfo>,
+}
+
+impl ChatModel {
+    /// The label a model row shows.
+    pub fn label(&self) -> &str {
+        self.display_id.as_deref().unwrap_or(&self.id)
+    }
+}
+
+/// A model's selectable context ceilings. `choices` ascend and end at
+/// [`ChatModel::context_tokens`]; `default` is one of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelContext {
+    pub choices: Vec<u64>,
+    pub default: u64,
+    /// Why the choices and default are what they are, for the panel's hint.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+impl ModelContext {
+    /// The ceiling a request uses: `requested` when it is a choice, else the
+    /// default, clamped to the largest choice not above it.
+    pub fn effective(&self, requested: Option<u64>) -> u64 {
+        let wanted = requested
+            .filter(|value| self.choices.contains(value))
+            .unwrap_or(self.default);
+        self.choices
+            .iter()
+            .copied()
+            .filter(|&choice| choice <= wanted)
+            .max()
+            .or_else(|| self.choices.first().copied())
+            .unwrap_or(wanted)
+    }
+}
+
+/// Which external provider serves a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalProviderId {
+    Claude,
+    Codex,
+}
+
+impl ExternalProviderId {
+    /// The reserved id prefix and settings key, such as `claude`.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// The badge text, such as `Claude`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
+/// How an endpoint charges for requests, as far as Quip can tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    /// Per-token API billing, such as `api.anthropic.com` with an API key.
+    Metered,
+    /// A gateway or other host whose billing Quip cannot see.
+    #[default]
+    Unknown,
+    /// No charge to the user, such as a local Codex provider.
+    Free,
+}
+
+/// One effort an external model offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffortOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// What a client needs to show and configure a model an external provider
+/// serves. Limits stay in [`ChatModel`]: `context_tokens`, `output_tokens`
+/// and `images` (EP §6.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalModelInfo {
+    pub provider_id: ExternalProviderId,
+    /// The model id sent on the wire.
+    pub wire_model: String,
+    /// The provider's context window, which `context_tokens` never exceeds.
+    pub api_window: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<EffortOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    /// How an image is counted; `Some` exactly when [`ChatModel::images`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tier: Option<ImageTier>,
+    #[serde(default)]
+    pub billing: Billing,
+    /// The endpoint's host, never its path or query.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// A Codex model Quip may not drive yet (Responses Lite or
+    /// code-mode-only), listed because `[providers.codex] untested_models`
+    /// asks for it (EP §5.3.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untested: bool,
+}
+
+impl ExternalModelInfo {
+    /// Whether `id` is one of this model's efforts.
+    pub fn offers_effort(&self, id: &str) -> bool {
+        self.efforts.iter().any(|effort| effort.id == id)
+    }
+}
+
+/// Whether an external provider serves a chat (EP §6.2, §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderState {
+    /// Its models are listed and route.
+    Ready,
+    /// Enabled but unusable; the status's code and guidance say why.
+    Unavailable,
+    /// Off in settings, or `auto` with nothing configured.
+    Disabled,
+    /// A state a newer daemon reports.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One credential header a provider fills, as labels: never a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialSlot {
+    /// `authorization` (a Bearer token) or `x-api-key`.
+    pub header: String,
+    /// The variable it comes from, such as `ANTHROPIC_AUTH_TOKEN`.
+    pub source: String,
+    /// Where that variable is set, such as `user settings env`.
+    pub layer: String,
+}
+
+impl CredentialSlot {
+    /// `Bearer token` or `API key`.
+    pub fn kind(&self) -> &'static str {
+        if self.header == "x-api-key" {
+            "API key"
+        } else {
+            "Bearer token"
+        }
+    }
+
+    /// `Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env)`.
+    pub fn label(&self) -> String {
+        format!("{} ({}, {})", self.kind(), self.source, self.layer)
+    }
+}
+
+/// One external provider's status for a chat, as labels only (EP §6.2,
+/// §6.5): what `/login` and the model panel's status line show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStatus {
+    pub provider_id: ExternalProviderId,
+    pub state: ProviderState,
+    /// The reason code when unavailable, such as
+    /// `claude.no_usable_credential`. A disabled provider says why it is
+    /// hidden: `claude.disabled` (or `codex.disabled`) when it is off in
+    /// settings, else what `auto` found missing. Older daemons leave it
+    /// empty for a disabled provider.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// The guidance for `code` (EP §4.5).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub guidance: String,
+    /// The credential headers a ready provider fills.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<CredentialSlot>,
+    /// A ready endpoint's host, never its path or query.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+}
+
+impl ProviderStatus {
+    /// The provider's credential, such as `Bearer token
+    /// (ANTHROPIC_AUTH_TOKEN, user settings env)`; slots join with `and`.
+    pub fn credential_label(&self) -> String {
+        self.credentials
+            .iter()
+            .map(CredentialSlot::label)
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+
+    /// Whether the provider is off in Quip's settings, as opposed to hidden
+    /// by `auto` because nothing is configured.
+    pub fn off_in_settings(&self) -> bool {
+        self.state == ProviderState::Disabled
+            && self.code == format!("{}.disabled", self.provider_id.key())
+    }
+
+    /// How the provider authenticates, for `/login`'s tag (EP §6.5): from
+    /// the slots a ready provider fills, or from the reason an unusable one
+    /// names. `None` when there is no credential to describe: a provider
+    /// that needs none, nothing configured, or a reason about something
+    /// else.
+    pub fn auth(&self) -> Option<ProviderAuth> {
+        if self.state == ProviderState::Ready {
+            if self.credentials.is_empty() {
+                return None;
+            }
+            // A ready provider never sends a subscription credential: the
+            // resolver refuses those.
+            let command = self
+                .credentials
+                .iter()
+                .any(|slot| COMMAND_SOURCES.contains(&slot.source.as_str()));
+            return Some(if command {
+                ProviderAuth::Account
+            } else {
+                ProviderAuth::ApiKey
+            });
+        }
+        let (_, reason) = self.code.split_once('.')?;
+        Some(match reason {
+            "subscription"
+            | "subscription_gateway"
+            | "setup_token"
+            | "oauth_shaped_token"
+            | "chatgpt"
+            | "chatgpt_token"
+            | "chatgpt_backend"
+            | "token_login"
+            // The provider needs Codex's own login, which is a ChatGPT login
+            // unless `codex login status` says otherwise.
+            | "needs_codex_login"
+            | "not_logged_in" => ProviderAuth::Subscription,
+            "keychain_key" | "api_key_login" | "missing_env_key" => ProviderAuth::ApiKey,
+            "helper_relative"
+            | "helper_failed"
+            | "helper_not_yet"
+            | "profile_not_yet"
+            | "auth_command_not_yet"
+            | "ant_missing"
+            | "ant_failed"
+            | "profile_unreadable"
+            | "profile_unconfirmed"
+            | "federation_incomplete"
+            | "command_no_home"
+            | "auth_command_failed" => ProviderAuth::Account,
+            _ => return None,
+        })
+    }
+}
+
+/// The slot sources whose value a command prints: `apiKeyHelper`, the `ant`
+/// CLI's token, and a Codex provider's `[auth]` command.
+const COMMAND_SOURCES: [&str; 3] = ["apiKeyHelper", "ant", "auth.command"];
+
+/// How a provider authenticates, as `/login` tags it (EP §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderAuth {
+    /// An API key or a bearer token, from the environment or settings.
+    ApiKey,
+    /// A credential a command prints: `apiKeyHelper`, an Anthropic profile's
+    /// `ant` token, or a Codex `[auth]` command.
+    Account,
+    /// A Claude subscription or a ChatGPT login, or a Codex provider that
+    /// needs Codex's own login.
+    Subscription,
+}
+
+impl ProviderAuth {
+    /// The tag text: `API key`, `account` or `subscription`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ApiKey => "API key",
+            Self::Account => "account",
+            Self::Subscription => "subscription",
+        }
+    }
+}
+
+/// One provider's explicit checks for a chat (EP §6.5, §8.2), as `/login`'s
+/// detail panel shows them: labels only, never a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCheckReport {
+    pub session_id: SessionId,
+    pub provider: ExternalProviderId,
+    /// Where the endpoint, credential and default model come from, as
+    /// `quip provider show` names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<ProviderField>,
+    /// `quip provider check`'s lines, in its order: the CLI and its version,
+    /// the credential, the CLI's own cross-check, reachability, then
+    /// notices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<ProviderCheckLine>,
+    pub checked_at: TimestampMs,
+}
+
+/// One `name  value` line of a provider's provenance. A continuation line,
+/// such as a second credential slot, has an empty name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderField {
+    pub name: String,
+    pub value: String,
+}
+
+/// One check, as `quip provider check` prints it: `[level] name  detail`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCheckLine {
+    /// Such as `providers.claude.reachable`.
+    pub name: String,
+    pub level: CheckLevel,
+    pub detail: String,
+}
+
+/// How a check went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckLevel {
+    Ok,
+    Notice,
+    Failed,
+    /// A level a newer daemon reports.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a run stopped before its first model request: the provider of the
+/// chat's model is unusable (EP §6.11, §9.4). A blocked run's reason holds
+/// it as `provider_unavailable: <code>. <guidance>`, which print, JSON and
+/// RPC clients read back with [`ProviderUnavailable::parse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderUnavailable<'a> {
+    /// The reason code, such as `claude.disabled`.
+    pub code: &'a str,
+    /// The guidance, which names labels only.
+    pub guidance: &'a str,
+}
+
+impl<'a> ProviderUnavailable<'a> {
+    /// The prefix of a blocked run's reason.
+    pub const PREFIX: &'static str = "provider_unavailable: ";
+
+    /// The code and guidance of a `provider_unavailable` reason, or `None`
+    /// for any other reason. A code is lowercase ASCII words joined by `.`
+    /// or `_`.
+    pub fn parse(reason: &'a str) -> Option<Self> {
+        let rest = reason.strip_prefix(Self::PREFIX)?;
+        let (code, guidance) = match rest.split_once(". ") {
+            Some((code, guidance)) => (code, guidance),
+            None => (rest.strip_suffix('.').unwrap_or(rest), ""),
+        };
+        let valid = !code.is_empty()
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || b"._0123456789".contains(&byte));
+        valid.then_some(Self { code, guidance })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,8 +619,9 @@ pub struct ChatModelState {
     /// `display.context_tokens` is the chat's effective ceiling: the requested
     /// value clamped to `context_limit`.
     pub display: DisplayProfile,
-    /// The daemon's effective context ceiling for this backend and host. Zero
-    /// when an older daemon omits it.
+    /// The effective context ceiling of the current backend generation on
+    /// this host. A managed engine's changes when it restarts with a new
+    /// capacity measurement. Zero when an older daemon omits it.
     #[serde(default)]
     pub context_limit: u64,
     /// Selectable per-chat ceilings in ascending order. The last entry is
@@ -226,11 +636,42 @@ pub struct ChatModelState {
     /// backend limit or a new capacity measurement. Empty from older daemons.
     #[serde(default)]
     pub context_hint: String,
-    /// The level a chat without a saved thinking preference uses when the
-    /// selected model offers it; otherwise it uses that model's first level.
-    /// `None` when the daemon has no default or is older than this field.
+    /// `context_limit` is the conservative automatic ceiling of a host
+    /// without a capacity measurement, below the configured limit, so a chat
+    /// longer than it compacts at its next turn until `quip probe` measures
+    /// the host. False from older daemons.
+    #[serde(default)]
+    pub context_conservative: bool,
+    /// The level this chat gets on its current model without a level of its
+    /// own: the level saved for that model in `[thinking.models]`, else the
+    /// saved `[thinking].default`, else the daemon's default, clamped to the
+    /// model's levels as [`ThinkingLevel::clamp`] clamps them, else the model's first level.
+    /// `None` when the model offers no levels or the daemon is older than
+    /// this field. Daemons from before saved thinking levels send their own
+    /// default when the model offers it.
     #[serde(default)]
     pub default_thinking: Option<ReasoningLevel>,
+    /// The global default level, which the thinking selector marks
+    /// ` · default`: the saved `[thinking].default` as a [`ThinkingLevel`] name, as
+    /// saved and unclamped, else the daemon's default. A level this chat's
+    /// model lacks marks no level. `None` when the daemon has no default or
+    /// is older than this field; omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_default: Option<String>,
+    /// The level this chat gets when it switches to each other model without
+    /// choosing a level, by model ID, as the daemon's switch rule gives it:
+    /// the level saved for that model or the saved default when one applies,
+    /// else the chat's own level clamped to the model, else the level the
+    /// model gets by default. Models without levels are left out. Empty from
+    /// daemons older than this field, which keep the chat's own level on a
+    /// model that offers it; omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub switch_thinking: BTreeMap<String, ReasoningLevel>,
+    /// The external providers this chat's configuration resolves, ready or
+    /// not, as labels. Empty from older daemons and for a chat without an
+    /// environment snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ProviderStatus>,
 }
 
 /// The models a daemon routes, independent of any chat.
@@ -255,17 +696,23 @@ pub struct ChatModelUpdate {
 pub enum ChatModelChange {
     Model(String),
     Thinking(ReasoningLevel),
-    /// `None` follows the daemon's effective ceiling.
+    /// `None` follows the backend generation's effective ceiling.
     Context(Option<u64>),
     /// Also drops the scoped thinking levels of models it removes.
     Scope(Vec<String>),
     /// Replaces the scoped thinking levels. Each model must be in the scope
     /// that results from the whole change, so a batch may set the scope
-    /// before or after this. Any Pi level is accepted for any model, as Pi
-    /// accepts `--models a:max`; it is clamped where it applies.
-    ScopedThinking(BTreeMap<String, PiThinkingLevel>),
+    /// before or after this. Any thinking level is accepted for any model, as
+    /// `--models a:max` is; it is clamped where it applies.
+    ScopedThinking(BTreeMap<String, ThinkingLevel>),
+    /// Sets the effort of the selected external model; `None` returns to
+    /// the effort `[thinking.models]` saves for the model when the model
+    /// offers it, else the model's default. Protocol 9 added it, so an older
+    /// daemon answers it with a version mismatch.
+    Effort(Option<String>),
     /// Applies several non-batch changes in order as one revision. A thinking
-    /// level is validated against the model selected earlier in the batch.
+    /// level or effort is validated against the model selected earlier in the
+    /// batch.
     Batch(Vec<ChatModelChange>),
 }
 
@@ -304,7 +751,91 @@ mod tests {
         assert!(state.context_choices.is_empty());
         assert!(state.context_reason.is_empty());
         assert!(state.context_hint.is_empty());
+        assert!(!state.context_conservative);
         assert_eq!(state.default_thinking, None);
+        assert_eq!(state.thinking_default, None);
+        assert!(state.switch_thinking.is_empty());
+        let wire = serde_json::to_string(&state).unwrap();
+        assert!(!wire.contains("thinking_default"));
+        assert!(!wire.contains("switch_thinking"));
+    }
+
+    #[test]
+    fn saved_level_fields_keep_their_spelling_and_older_clients_ignore_them() {
+        let state = ChatModelState {
+            session_id: SessionId::new(),
+            preferences: ChatModelPreferences {
+                revision: 2,
+                thinking: Some(ReasoningLevel::High),
+                ..ChatModelPreferences::default()
+            },
+            models: vec![ChatModel {
+                id: "local-qwen4-standard".into(),
+                thinking_levels: vec![ReasoningLevel::Off, ReasoningLevel::Low],
+                ..ChatModel::default()
+            }],
+            display: DisplayProfile {
+                model: "local-qwen4".into(),
+                thinking: "high".into(),
+                context_tokens: 65_536,
+                automatic_compaction: true,
+                context_policy: None,
+            },
+            context_limit: 65_536,
+            context_choices: vec![65_536],
+            context_reason: String::new(),
+            context_hint: String::new(),
+            context_conservative: false,
+            default_thinking: Some(ReasoningLevel::High),
+            thinking_default: Some("medium".into()),
+            switch_thinking: BTreeMap::from([("local-qwen4-standard".into(), ReasoningLevel::Low)]),
+            providers: Vec::new(),
+        };
+        let wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(wire["thinking_default"], "medium");
+        assert_eq!(
+            wire["switch_thinking"],
+            serde_json::json!({"local-qwen4-standard": "low"})
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatModelState>(wire.clone()).unwrap(),
+            state
+        );
+
+        /// `ChatModelState` as a client from before these fields has it,
+        /// with the same serde attributes.
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct BeforeSavedLevels {
+            session_id: SessionId,
+            preferences: ChatModelPreferences,
+            models: Vec<ChatModel>,
+            display: DisplayProfile,
+            #[serde(default)]
+            context_limit: u64,
+            #[serde(default)]
+            context_choices: Vec<u64>,
+            #[serde(default)]
+            context_reason: String,
+            #[serde(default)]
+            context_hint: String,
+            #[serde(default)]
+            default_thinking: Option<ReasoningLevel>,
+        }
+        let older: BeforeSavedLevels = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            older,
+            BeforeSavedLevels {
+                session_id: state.session_id,
+                preferences: state.preferences,
+                models: state.models,
+                display: state.display,
+                context_limit: state.context_limit,
+                context_choices: state.context_choices,
+                context_reason: state.context_reason,
+                context_hint: state.context_hint,
+                default_thinking: state.default_thinking,
+            }
+        );
     }
 
     #[test]
@@ -319,11 +850,11 @@ mod tests {
                 .unwrap()
                 .contains("scoped_thinking")
         );
-        // Levels Quip's local models lack keep Pi's spelling.
+        // Levels Quip's local models lack keep their spelling.
         let scoped = ChatModelPreferences {
             scoped_thinking: BTreeMap::from([
-                ("a".into(), PiThinkingLevel::Medium),
-                ("b".into(), PiThinkingLevel::Max),
+                ("a".into(), ThinkingLevel::Medium),
+                ("b".into(), ThinkingLevel::Max),
             ]),
             ..older
         };
@@ -352,15 +883,15 @@ mod tests {
             serde_json::from_value::<ChatModelChange>(wire).unwrap(),
             change
         );
-        for level in PiThinkingLevel::ALL {
+        for level in ThinkingLevel::ALL {
             let wire = serde_json::to_value(level).unwrap();
             assert_eq!(wire, level.as_str());
             assert_eq!(
-                serde_json::from_value::<PiThinkingLevel>(wire).unwrap(),
+                serde_json::from_value::<ThinkingLevel>(wire).unwrap(),
                 level
             );
         }
-        assert!(serde_json::from_str::<PiThinkingLevel>(r#""High""#).is_err());
+        assert!(serde_json::from_str::<ThinkingLevel>(r#""High""#).is_err());
     }
 
     #[test]
@@ -454,5 +985,381 @@ mod tests {
             serde_json::from_value::<ChatModelChange>(wire).unwrap(),
             change
         );
+    }
+    #[test]
+    fn external_model_fields_are_optional_in_both_directions() {
+        // An older daemon sends none of them; a newer one fills them.
+        let older: ChatModel = serde_json::from_value(serde_json::json!({
+            "id": "local-qwen4",
+            "name": "Qwen4",
+            "provider": "oMLX",
+            "thinking_levels": [],
+            "context_tokens": 131_072,
+        }))
+        .unwrap();
+        assert_eq!(older.display_id, None);
+        assert_eq!(older.context, None);
+        assert_eq!(older.external, None);
+        assert_eq!(older.label(), "local-qwen4");
+        let local = serde_json::to_value(&older).unwrap();
+        for key in ["display_id", "context", "external"] {
+            assert!(local.get(key).is_none(), "{key} in {local}");
+        }
+
+        let claude = ChatModel {
+            id: "claude/claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            provider: "Claude".into(),
+            thinking_levels: Vec::new(),
+            context_tokens: 1_000_000,
+            output_tokens: 128_000,
+            images: true,
+            display_id: Some("claude-opus-5-5".into()),
+            context: Some(ModelContext {
+                choices: vec![200_000, 400_000, 1_000_000],
+                default: 400_000,
+                reason: "400K is Quip's default for 1M models".into(),
+            }),
+            external: Some(ExternalModelInfo {
+                provider_id: ExternalProviderId::Claude,
+                wire_model: "claude-opus-5-5".into(),
+                api_window: 1_000_000,
+                efforts: vec![EffortOption {
+                    id: "high".into(),
+                    label: "high".into(),
+                    description: String::new(),
+                }],
+                default_effort: Some("high".into()),
+                image_tier: Some(ImageTier::AnthropicHighRes),
+                billing: Billing::Unknown,
+                endpoint_label: "llm-gateway.example.com".into(),
+                via: None,
+                untested: false,
+            }),
+        };
+        assert_eq!(claude.label(), "claude-opus-5-5");
+        let wire = serde_json::to_value(&claude).unwrap();
+        assert_eq!(wire["external"]["provider_id"], "claude");
+        assert_eq!(wire["external"]["image_tier"], "anthropic_high_res");
+        assert_eq!(wire["external"]["billing"], "unknown");
+        assert!(wire["external"].get("untested").is_none());
+        assert!(wire["external"]["efforts"][0].get("description").is_none());
+        // A client from before these fields reads the row as it always did.
+        #[derive(Deserialize)]
+        struct BeforeExternal {
+            id: String,
+            provider: String,
+            context_tokens: u64,
+            images: bool,
+        }
+        let decoded: BeforeExternal = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded.id, "claude/claude-opus-5-5");
+        assert_eq!(decoded.provider, "Claude");
+        assert_eq!(decoded.context_tokens, 1_000_000);
+        assert!(decoded.images);
+        assert_eq!(serde_json::from_value::<ChatModel>(wire).unwrap(), claude);
+    }
+
+    #[test]
+    fn effort_and_per_model_context_preferences_are_omitted_when_unset() {
+        let preferences = ChatModelPreferences {
+            revision: 2,
+            model: Some("claude/claude-opus-5-5".into()),
+            effort: Some("max".into()),
+            context_by_model: BTreeMap::from([("claude/claude-opus-5-5".into(), 1_000_000)]),
+            ..ChatModelPreferences::default()
+        };
+        let wire = serde_json::to_value(&preferences).unwrap();
+        assert_eq!(wire["effort"], "max");
+        assert_eq!(
+            wire["context_by_model"]["claude/claude-opus-5-5"],
+            1_000_000
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatModelPreferences>(wire).unwrap(),
+            preferences
+        );
+        let plain = serde_json::to_value(ChatModelPreferences::default()).unwrap();
+        assert!(plain.get("effort").is_none());
+        assert!(plain.get("context_by_model").is_none());
+        // Records written before these fields load with them empty.
+        let older: ChatModelPreferences = serde_json::from_str(
+            r#"{"revision":1,"model":null,"thinking":null,"scoped_models":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(older.effort, None);
+        assert!(older.context_by_model.is_empty());
+        let change = ChatModelChange::Batch(vec![
+            ChatModelChange::Model("claude/claude-opus-5-5".into()),
+            ChatModelChange::Effort(Some("max".into())),
+            ChatModelChange::Effort(None),
+        ]);
+        let wire = serde_json::to_value(&change).unwrap();
+        assert_eq!(
+            wire["data"][1],
+            serde_json::json!({"type": "effort", "data": "max"})
+        );
+        assert_eq!(
+            wire["data"][2],
+            serde_json::json!({"type": "effort", "data": null})
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatModelChange>(wire).unwrap(),
+            change
+        );
+    }
+
+    #[test]
+    fn model_context_uses_a_listed_request_or_the_default_and_clamps() {
+        let context = ModelContext {
+            choices: vec![200_000, 400_000, 1_000_000],
+            default: 400_000,
+            reason: String::new(),
+        };
+        assert_eq!(context.effective(None), 400_000);
+        assert_eq!(context.effective(Some(1_000_000)), 1_000_000);
+        // A request that is no longer a choice uses the default.
+        assert_eq!(context.effective(Some(300_000)), 400_000);
+        // A default above the choices (the 1M choice was withdrawn) clamps.
+        let capped = ModelContext {
+            choices: vec![200_000],
+            default: 400_000,
+            reason: String::new(),
+        };
+        assert_eq!(capped.effective(Some(1_000_000)), 200_000);
+    }
+
+    #[test]
+    fn provider_statuses_are_optional_labels_and_tolerate_newer_states() {
+        let status = ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: vec![CredentialSlot {
+                header: "authorization".into(),
+                source: "ANTHROPIC_AUTH_TOKEN".into(),
+                layer: "user settings env".into(),
+            }],
+            endpoint: "gateway.example".into(),
+        };
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "provider_id": "claude",
+                "state": "ready",
+                "credentials": [{
+                    "header": "authorization",
+                    "source": "ANTHROPIC_AUTH_TOKEN",
+                    "layer": "user settings env",
+                }],
+                "endpoint": "gateway.example",
+            })
+        );
+        assert_eq!(
+            status.credential_label(),
+            "Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env)"
+        );
+        let newer: ProviderStatus = serde_json::from_value(serde_json::json!({
+            "provider_id": "claude", "state": "warming", "extra": true,
+        }))
+        .unwrap();
+        assert_eq!(newer.state, ProviderState::Unknown);
+        assert!(newer.credentials.is_empty());
+        let key = CredentialSlot {
+            header: "x-api-key".into(),
+            source: "ANTHROPIC_API_KEY".into(),
+            layer: "environment".into(),
+        };
+        assert_eq!(key.label(), "API key (ANTHROPIC_API_KEY, environment)");
+    }
+
+    #[test]
+    fn provider_statuses_name_their_auth_type_and_whether_they_are_off() {
+        let status = |provider_id, state, code: &str, sources: &[&str]| ProviderStatus {
+            provider_id,
+            state,
+            code: code.into(),
+            guidance: String::new(),
+            credentials: sources
+                .iter()
+                .map(|source| CredentialSlot {
+                    header: "authorization".into(),
+                    source: (*source).into(),
+                    layer: "environment".into(),
+                })
+                .collect(),
+            endpoint: String::new(),
+        };
+        use ExternalProviderId::{Claude, Codex};
+        use ProviderState::{Disabled, Ready, Unavailable};
+        let cases = [
+            (
+                status(Claude, Ready, "", &["ANTHROPIC_AUTH_TOKEN"]),
+                Some(ProviderAuth::ApiKey),
+            ),
+            (
+                status(Claude, Ready, "", &["apiKeyHelper"]),
+                Some(ProviderAuth::Account),
+            ),
+            (
+                status(Claude, Ready, "", &["ant"]),
+                Some(ProviderAuth::Account),
+            ),
+            (
+                status(Codex, Ready, "", &["auth.command"]),
+                Some(ProviderAuth::Account),
+            ),
+            (status(Codex, Ready, "", &[]), None),
+            (
+                status(Claude, Unavailable, "claude.subscription", &[]),
+                Some(ProviderAuth::Subscription),
+            ),
+            (
+                status(Codex, Disabled, "codex.chatgpt", &[]),
+                Some(ProviderAuth::Subscription),
+            ),
+            // What the daemon lists for a ChatGPT login before a Recheck
+            // narrows it.
+            (
+                status(Codex, Unavailable, "codex.needs_codex_login", &[]),
+                Some(ProviderAuth::Subscription),
+            ),
+            (
+                status(Codex, Disabled, "codex.not_logged_in", &[]),
+                Some(ProviderAuth::Subscription),
+            ),
+            (
+                status(Codex, Unavailable, "codex.api_key_login", &[]),
+                Some(ProviderAuth::ApiKey),
+            ),
+            (
+                status(Claude, Unavailable, "claude.keychain_key", &[]),
+                Some(ProviderAuth::ApiKey),
+            ),
+            (
+                status(Claude, Unavailable, "claude.ant_failed", &[]),
+                Some(ProviderAuth::Account),
+            ),
+            (status(Claude, Disabled, "claude.disabled", &[]), None),
+            (
+                status(Claude, Disabled, "claude.no_usable_credential", &[]),
+                None,
+            ),
+            (status(Codex, Disabled, "", &[]), None),
+        ];
+        for (status, auth) in cases {
+            assert_eq!(status.auth(), auth, "{status:?}");
+        }
+        assert_eq!(ProviderAuth::ApiKey.label(), "API key");
+        assert_eq!(ProviderAuth::Account.label(), "account");
+        assert_eq!(ProviderAuth::Subscription.label(), "subscription");
+
+        assert!(status(Claude, Disabled, "claude.disabled", &[]).off_in_settings());
+        assert!(status(Codex, Disabled, "codex.disabled", &[]).off_in_settings());
+        assert!(!status(Codex, Disabled, "claude.disabled", &[]).off_in_settings());
+        assert!(!status(Claude, Disabled, "claude.no_home", &[]).off_in_settings());
+        // An older daemon leaves a disabled provider's code empty.
+        assert!(!status(Claude, Disabled, "", &[]).off_in_settings());
+    }
+
+    #[test]
+    fn provider_check_reports_have_a_stable_wire_form() {
+        let report = ProviderCheckReport {
+            session_id: SessionId::new(),
+            provider: ExternalProviderId::Codex,
+            provenance: vec![ProviderField {
+                name: "endpoint".into(),
+                value: "https://api.openai.com/v1  (built-in openai)".into(),
+            }],
+            checks: vec![ProviderCheckLine {
+                name: "providers.codex.reachable".into(),
+                level: CheckLevel::Ok,
+                detail: "GET /models 200".into(),
+            }],
+            checked_at: 7,
+        };
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "session_id": report.session_id,
+                "provider": "codex",
+                "provenance": [{
+                    "name": "endpoint",
+                    "value": "https://api.openai.com/v1  (built-in openai)",
+                }],
+                "checks": [{
+                    "name": "providers.codex.reachable",
+                    "level": "ok",
+                    "detail": "GET /models 200",
+                }],
+                "checked_at": 7,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ProviderCheckReport>(wire).unwrap(),
+            report
+        );
+        let newer: ProviderCheckReport = serde_json::from_value(serde_json::json!({
+            "session_id": report.session_id,
+            "provider": "claude",
+            "checks": [{"name": "providers.claude.x", "level": "skipped", "detail": ""}],
+            "checked_at": 1,
+            "extra": true,
+        }))
+        .unwrap();
+        assert!(newer.provenance.is_empty());
+        assert_eq!(newer.checks[0].level, CheckLevel::Unknown);
+
+        let request = serde_json::to_value(crate::ClientAction::CheckProvider {
+            session_id: report.session_id,
+            provider: ExternalProviderId::Claude,
+        })
+        .unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({
+                "type": "check_provider",
+                "data": {"session_id": report.session_id, "provider": "claude"},
+            })
+        );
+        let reply =
+            serde_json::to_value(crate::ServerResult::ProviderCheck(Box::new(report.clone())))
+                .unwrap();
+        assert_eq!(reply["type"], "provider_check");
+        let crate::ServerResult::ProviderCheck(decoded) = serde_json::from_value(reply).unwrap()
+        else {
+            panic!("expected a provider check");
+        };
+        assert_eq!(*decoded, report);
+    }
+
+    #[test]
+    fn a_provider_unavailable_reason_parses_into_its_code_and_guidance() {
+        assert_eq!(
+            ProviderUnavailable::parse(
+                "provider_unavailable: claude.disabled. Claude models are off; choose another."
+            ),
+            Some(ProviderUnavailable {
+                code: "claude.disabled",
+                guidance: "Claude models are off; choose another.",
+            })
+        );
+        assert_eq!(
+            ProviderUnavailable::parse("provider_unavailable: claude.no_home."),
+            Some(ProviderUnavailable {
+                code: "claude.no_home",
+                guidance: "",
+            })
+        );
+        for other in [
+            "the 40000-token context ceiling cannot hold a Claude request",
+            "provider_unavailable: Not A Code. text",
+            "provider_unavailable: ",
+        ] {
+            assert_eq!(ProviderUnavailable::parse(other), None, "{other}");
+        }
     }
 }

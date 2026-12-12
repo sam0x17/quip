@@ -31,6 +31,7 @@ fn session(cwd: &Path, args: &[&str], timeout: Duration) -> ExtensionSession {
             cwd: cwd.to_path_buf(),
             environment: vec![("PWD".into(), cwd.into())],
             call_timeout: timeout,
+            verify: Vec::new(),
         },
     )
     .unwrap()
@@ -38,7 +39,7 @@ fn session(cwd: &Path, args: &[&str], timeout: Duration) -> ExtensionSession {
 
 fn text(result: &quip_tools::ToolResult) -> &str {
     match &result.content[..] {
-        [ContentBlock::Text { text }] => text,
+        [ContentBlock::Text { text, .. }] => text,
         other => panic!("unexpected content {other:?}"),
     }
 }
@@ -86,7 +87,7 @@ async fn tool_command_and_panel_share_one_process_per_session() {
     assert!(!invalid.effect_uncertain());
 
     let reply = session
-        .run_command("hello", " Grace ", &cancellation)
+        .run_command("hello", " Grace ", &cancellation, || true)
         .await
         .unwrap();
     assert_eq!(
@@ -169,7 +170,7 @@ async fn host_failures_are_typed_and_stop_the_process() {
         Duration::from_secs(10),
     );
     let error = session
-        .run_command("hello", "", &cancellation)
+        .run_command("hello", "", &cancellation, || true)
         .await
         .unwrap_err();
     assert!(
@@ -192,7 +193,10 @@ async fn host_failures_are_typed_and_stop_the_process() {
         trigger.cancel();
     });
     let started = std::time::Instant::now();
-    let error = session.run_command("hello", "", &cancel).await.unwrap_err();
+    let error = session
+        .run_command("hello", "", &cancel, || true)
+        .await
+        .unwrap_err();
     assert!(error.effect_uncertain(), "{error}");
     assert!(error.to_string().contains("after cancellation"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(10));

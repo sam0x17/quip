@@ -610,6 +610,65 @@ fn image_token_estimates_follow_the_backend_quip_manages() {
     );
 }
 
+/// A capacity status names the chats a probe would affect from the
+/// journal, on a task of its own: while the journal is busy the daemon's
+/// loop has moved on, so it keeps polling a running probe and its
+/// watchdog, and the client gets its answer once the journal reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capacity_status_waits_for_the_journal_off_the_daemon_loop() {
+    let fixture = Fixture::new().await;
+    let (started, running) = std::sync::mpsc::channel::<()>();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let journal = fixture.journal.clone();
+    let busy = tokio::spawn(async move {
+        journal
+            .call(move |_| {
+                let _ = started.send(());
+                let _ = held.recv();
+                Ok(())
+            })
+            .await
+    });
+    tokio::task::spawn_blocking(move || running.recv().unwrap())
+        .await
+        .unwrap();
+
+    let (reply, mut answer) = oneshot::channel();
+    let status = CapacityStatus {
+        backend: EngineBackend::Omlx,
+        current: None,
+        run: None,
+        work: None,
+        health: None,
+        auto_probe: Default::default(),
+    };
+    fixture
+        .supervisor
+        .answer_capacity_status(status.clone(), reply);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(matches!(
+        answer.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    release.send(()).unwrap();
+    busy.await.unwrap().unwrap();
+    let answered = timeout(Duration::from_secs(5), answer)
+        .await
+        .unwrap()
+        .unwrap();
+    let Ok(ServerResult::Capacity(answered)) = answered else {
+        panic!("expected a capacity status, got {answered:?}");
+    };
+    assert_eq!(
+        *answered,
+        CapacityStatus {
+            work: Some(CapacityWork::default()),
+            ..status
+        }
+    );
+}
+
 /// Whether `signal` holds a notification, which this takes.
 async fn take_notification(signal: &tokio::sync::Notify) -> bool {
     tokio::select! {
@@ -663,15 +722,21 @@ done
         },
     );
     let cancellation = Cancellation::new();
+    let trust = crate::trust::TrustContext {
+        session_id: session,
+        cwd: cwd.clone(),
+        environment: environment.to_vec(),
+        ephemeral: None,
+    };
     let mcp = fixture
         .supervisor
         .mcp
-        .for_turn(session, lease, &environment, false);
+        .for_turn(session, lease, &environment, false, trust);
     let extensions =
         fixture
             .supervisor
             .extensions
-            .for_turn(session, lease, &cwd, &environment, false);
+            .for_turn(session, lease, &cwd, &environment, None);
     for tools in [&mcp, &extensions] {
         assert!(tools.definitions(&cancellation).await.is_empty());
         assert_eq!(tools.revision(), None);
@@ -1333,7 +1398,7 @@ async fn agent_mail_read_returns_whole_messages_the_session_may_read() {
             .content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<String>();
@@ -1358,7 +1423,7 @@ async fn agent_mail_read_returns_whole_messages_the_session_may_read() {
                 text,
                 format!(
                     "Not read: {} is not a message you sent or received. Nothing was read.",
-                    &stranger.to_string()[..8]
+                    &stranger.to_string()[28..]
                 )
             ),
             other => panic!("expected a refusal, got {other:?}"),

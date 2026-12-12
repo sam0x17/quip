@@ -18,9 +18,9 @@ mod error;
 mod foreign_import;
 mod goals;
 mod input_queue;
+mod legacy_import;
 mod migration;
 mod model_retry;
-mod pi_import;
 mod schema;
 mod session_stats;
 mod session_tree;
@@ -55,9 +55,9 @@ pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
 };
 pub use input_queue::{InputAdvance, InputBoundary};
-pub use pi_import::{
-    PiImportBranch, PiImportEntryMapping, PiImportOutcome, PiImportRequest, PiImportRevision,
-    PreparedImport, PreparedImportEntry,
+pub use legacy_import::{
+    LegacyImportBranch, LegacyImportEntryMapping, LegacyImportOutcome, LegacyImportRequest,
+    LegacyImportRevision, PreparedImport, PreparedImportEntry,
 };
 pub use quip_types::AgentTurnTrigger;
 pub use schema::SCHEMA_VERSION;
@@ -80,6 +80,8 @@ use std::{
 
 /// Larger content needs references to bytes stored in [`BlobStore`].
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+// An assistant message may use half a record, so one seal always can.
+const _: () = assert!(MAX_SEAL_PAYLOAD_BYTES <= MAX_RECORD_BYTES / 2);
 /// Queries may return fewer rows than the requested item count. Continue from
 /// the last returned cursor; no row is skipped when a byte boundary is reached.
 pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -255,7 +257,7 @@ impl Store {
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
                         ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
                         _ => None,
                     })
@@ -891,7 +893,22 @@ fn json<T: Serialize>(value: &T) -> Result<String> {
     }
     Ok(json)
 }
+std::thread_local! {
+    /// Bytes of stored records read on this thread (performance design 4.11).
+    static RECORD_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes of stored records this thread has read so far: every record a
+/// query reads into Rust counts once, whether or not its page keeps it. The
+/// daemon's performance trace reads it before and after each journal job.
+/// It never resets and wraps at `u64::MAX`, so take differences with
+/// `wrapping_sub`.
+pub fn record_bytes_read() -> u64 {
+    RECORD_BYTES_READ.with(std::cell::Cell::get)
+}
+
 fn check_record(value: &str) -> Result<()> {
+    RECORD_BYTES_READ.with(|read| read.set(read.get().wrapping_add(value.len() as u64)));
     if value.len() > MAX_RECORD_BYTES {
         return Err(StoreError::Corrupt(
             "stored record exceeds its size limit".into(),

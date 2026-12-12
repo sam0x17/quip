@@ -1,5 +1,5 @@
-//! Pi's theme color grammar (`pi-tui` `colors.js`): `#rgb`, `#rrggbb`, `oklch(L C H)`,
-//! `okhsl(H S L)` and palette indexes 0-255, with Pi's error messages.
+//! The upstream theme color grammar (upstream TUI `colors.js`): `#rgb`, `#rrggbb`, `oklch(L C H)`,
+//! `okhsl(H S L)` and palette indexes 0-255, with the upstream error messages.
 
 use crate::palette::{self, Rgb};
 use ratatui::style::Color;
@@ -11,15 +11,15 @@ pub(crate) enum ColorValue {
     Default,
     /// A 256-color palette index, emitted as is in every color mode.
     Indexed(u8),
-    /// Hex or OKHSL. Pi rounds OKHSL to whole sRGB channels when it parses it.
+    /// Hex or OKHSL. Upstream rounds OKHSL to whole sRGB channels when it parses it.
     Rgb(Rgb),
-    /// OKLCH, rounded the same way. The declared lightness is kept, because Pi detects a theme's
+    /// OKLCH, rounded the same way. The declared lightness is kept, because upstream detects a theme's
     /// appearance from it rather than from the gamut-mapped color.
     Oklch { lightness: f64, rgb: Rgb },
 }
 
 impl ColorValue {
-    /// The sRGB channels Pi renders, or `None` for the terminal default.
+    /// The sRGB channels upstream renders, or `None` for the terminal default.
     pub(crate) fn rgb(self) -> Option<Rgb> {
         match self {
             Self::Default => None,
@@ -28,13 +28,13 @@ impl ColorValue {
         }
     }
 
-    /// Pi's `colorToHex`.
+    /// The upstream `colorToHex`.
     pub(crate) fn hex(self) -> Option<String> {
         self.rgb()
             .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
     }
 
-    /// Pi's `colorToOklch(color).l`, from which a theme's appearance is detected.
+    /// The upstream `colorToOklch(color).l`, from which a theme's appearance is detected.
     pub(crate) fn lightness(self) -> Option<f64> {
         match self {
             Self::Default => None,
@@ -43,7 +43,7 @@ impl ColorValue {
         }
     }
 
-    /// The terminal color Pi emits: palette indexes pass through, RGB maps to the 256-color
+    /// The terminal color upstream emits: palette indexes pass through, RGB maps to the 256-color
     /// cube without truecolor, and the terminal default resets the color.
     pub(crate) fn terminal(self, truecolor: bool) -> Color {
         match self {
@@ -54,7 +54,7 @@ impl ColorValue {
     }
 }
 
-/// Pi's `indexedColor`, for a number in a theme file.
+/// The upstream `indexedColor`, for a number in a theme file.
 pub(crate) fn indexed(value: f64) -> Result<ColorValue, String> {
     if value.fract() == 0.0 && (0.0..=255.0).contains(&value) {
         Ok(ColorValue::Indexed(value as u8))
@@ -66,8 +66,8 @@ pub(crate) fn indexed(value: f64) -> Result<ColorValue, String> {
     }
 }
 
-/// Pi's `parseColor` for a string. The empty string, meaning the terminal default, is handled
-/// before this, as Pi's theme loader does.
+/// The upstream `parseColor` for a string. The empty string, meaning the terminal default, is handled
+/// before this, as the upstream theme loader does.
 pub(crate) fn parse(value: &str) -> Result<ColorValue, String> {
     if let Some(rgb) = parse_hex(value) {
         Ok(ColorValue::Rgb(rgb))
@@ -130,7 +130,7 @@ fn parse_hex(value: &str) -> Option<Rgb> {
     Some([channel(0)?, channel(1)?, channel(2)?])
 }
 
-/// Pi's `OKLCH_PATTERN`, `/^oklch\(\s*(N)(%)?\s+(N)\s+(N)(?:deg)?\s*\)$/i`, with the lightness
+/// The upstream `OKLCH_PATTERN`, `/^oklch\(\s*(N)(%)?\s+(N)\s+(N)(?:deg)?\s*\)$/i`, with the lightness
 /// percentage applied.
 fn oklch_arguments(value: &str) -> Option<(f64, f64, f64)> {
     let mut scanner = Scanner::function(value, "oklch")?;
@@ -147,7 +147,7 @@ fn oklch_arguments(value: &str) -> Option<(f64, f64, f64)> {
     Some((lightness, chroma, hue))
 }
 
-/// Pi's `OKHSL_PATTERN`, `/^okhsl\(\s*(N)(?:deg)?\s+(N)(%)?\s+(N)(%)?\s*\)$/i`, with the
+/// The upstream `OKHSL_PATTERN`, `/^okhsl\(\s*(N)(?:deg)?\s+(N)(%)?\s+(N)(%)?\s*\)$/i`, with the
 /// percentages applied.
 fn okhsl_arguments(value: &str) -> Option<(f64, f64, f64)> {
     let mut scanner = Scanner::function(value, "okhsl")?;
@@ -167,7 +167,7 @@ fn okhsl_arguments(value: &str) -> Option<(f64, f64, f64)> {
     Some((hue, saturation, lightness))
 }
 
-/// A left-to-right matcher for Pi's two color function patterns. Each optional part of those
+/// A left-to-right matcher for the two upstream color function patterns. Each optional part of those
 /// patterns is followed by something it cannot start, so matching greedily never needs the
 /// backtracking a regular expression would do.
 struct Scanner<'a>(&'a str);
@@ -251,7 +251,7 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// The xterm colors Pi's `indexedToRgb` assumes for palette indexes.
+/// The xterm colors the upstream `indexedToRgb` assumes for palette indexes.
 fn indexed_rgb(index: u8) -> Rgb {
     const BASIC: [Rgb; 16] = [
         [0, 0, 0],
@@ -282,7 +282,7 @@ fn indexed_rgb(index: u8) -> Rgb {
     }
 }
 
-/// JavaScript's `Number.prototype.toString()`, for numbers quoted in Pi's error messages.
+/// JavaScript's `Number.prototype.toString()`, for numbers quoted in the upstream error messages.
 pub(crate) fn js_number(value: f64) -> String {
     if value.is_nan() {
         return "NaN".into();

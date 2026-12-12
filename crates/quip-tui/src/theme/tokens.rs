@@ -1,4 +1,4 @@
-//! Pi's theme tokens (`theme-tokens.js`), in the order theme files and Pi's schema use.
+//! The upstream theme tokens (`theme-tokens.js`), in the order theme files and the upstream schema use.
 
 use crate::palette;
 use Slot::{Background as Bg, Foreground as Fg};
@@ -16,6 +16,7 @@ pub(crate) struct Token {
     pub(crate) slot: Slot,
     /// The token whose color an omitted optional token takes. Required tokens have none.
     pub(crate) fallback: Option<&'static str>,
+    /// The upstream description of the token, checked against upstream's.
     pub(crate) description: &'static str,
 }
 

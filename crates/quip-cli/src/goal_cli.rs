@@ -1,8 +1,8 @@
 use clap::{Args, Subcommand};
 use quip_runtime::{Client, RuntimePaths};
 use quip_types::{
-    ClientAction, CommandId, GoalId, GoalRequest, GoalSpec, GoalTarget, GoalUserCommand,
-    ServerResult, SessionId,
+    Billing, ChatModelState, ClientAction, CommandId, GoalId, GoalRequest, GoalSpec, GoalTarget,
+    GoalUserCommand, ServerResult, SessionId,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -91,6 +91,10 @@ pub(crate) async fn run(paths: RuntimePaths, args: GoalArgs) -> Result<()> {
     let session_id = args.session_id;
     let request_id = CommandId::new();
     let new_goal_id = GoalId(request_id.0);
+    let starts = matches!(
+        args.command,
+        GoalAction::Create(_) | GoalAction::Queue(_) | GoalAction::Replace { .. }
+    );
     let (goal_id, command) = match args.command {
         GoalAction::Status(target) => {
             let result = client
@@ -103,6 +107,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: GoalArgs) -> Result<()> {
                 return Err("daemon returned the wrong goal response".into());
             };
             println!("{}", serde_json::to_string_pretty(&view)?);
+            spend_notice(&mut client, session_id).await;
             return Ok(());
         }
         GoalAction::List { after, limit } => {
@@ -173,7 +178,39 @@ pub(crate) async fn run(paths: RuntimePaths, args: GoalArgs) -> Result<()> {
     }
     let output = serde_json::json!({ "goal_id": goal_id, "receipt": receipt });
     println!("{}", serde_json::to_string_pretty(&output)?);
+    if starts {
+        spend_notice(&mut client, session_id).await;
+    }
     Ok(())
+}
+
+/// Names the external model an unattended goal spends on (EP §7.5), on
+/// standard error so the JSON on standard output stays parseable. Nothing
+/// for a local model or a free endpoint, or when the chat's models cannot
+/// be read.
+async fn spend_notice(client: &mut Client, session_id: SessionId) {
+    if let Ok(ServerResult::ChatModels(state)) = client
+        .request(ClientAction::GetChatModels { session_id })
+        .await
+        && let Some(notice) = goal_notice(&state)
+    {
+        eprintln!("{notice}");
+    }
+}
+
+fn goal_notice(state: &ChatModelState) -> Option<String> {
+    let model = state
+        .models
+        .iter()
+        .find(|model| model.id == state.display.model)?;
+    match model.external.as_ref()?.billing {
+        Billing::Metered | Billing::Unknown => Some(format!(
+            "Goal runs on {} {} (metered API usage)",
+            model.provider,
+            model.label()
+        )),
+        Billing::Free => None,
+    }
 }
 
 async fn resolve(
@@ -194,4 +231,67 @@ async fn resolve(
         id: goal.record.id,
         revision: goal.record.revision,
     })
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use quip_types::{ChatModel, ChatModelPreferences, DisplayProfile, ExternalModelInfo};
+
+    #[test]
+    fn a_goal_on_a_billed_external_model_names_it_once() {
+        let external = |billing| ExternalModelInfo {
+            provider_id: quip_types::ExternalProviderId::Claude,
+            wire_model: "claude-opus-5-5".into(),
+            api_window: 1_000_000,
+            efforts: Vec::new(),
+            default_effort: None,
+            image_tier: None,
+            billing,
+            endpoint_label: "llm-gateway.example.com".into(),
+            via: None,
+            untested: false,
+        };
+        let state = |model: ChatModel| ChatModelState {
+            session_id: SessionId::new(),
+            preferences: ChatModelPreferences::default(),
+            display: DisplayProfile {
+                model: model.id.clone(),
+                thinking: "medium".into(),
+                context_tokens: 400_000,
+                automatic_compaction: true,
+                context_policy: None,
+            },
+            models: vec![model],
+            context_limit: 0,
+            context_choices: Vec::new(),
+            context_reason: String::new(),
+            context_hint: String::new(),
+            context_conservative: false,
+            default_thinking: None,
+            thinking_default: None,
+            switch_thinking: Default::default(),
+            providers: Vec::new(),
+        };
+        let claude = |billing| ChatModel {
+            id: "claude/claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            provider: "Claude".into(),
+            display_id: Some("claude-opus-5-5".into()),
+            external: Some(external(billing)),
+            ..ChatModel::default()
+        };
+        for billing in [Billing::Metered, Billing::Unknown] {
+            assert_eq!(
+                goal_notice(&state(claude(billing))).as_deref(),
+                Some("Goal runs on Claude claude-opus-5-5 (metered API usage)")
+            );
+        }
+        assert_eq!(goal_notice(&state(claude(Billing::Free))), None);
+        let local = ChatModel {
+            id: "qwen4".into(),
+            ..ChatModel::default()
+        };
+        assert_eq!(goal_notice(&state(local)), None);
+    }
 }

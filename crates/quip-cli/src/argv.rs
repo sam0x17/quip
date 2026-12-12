@@ -1,5 +1,5 @@
-//! Rewrites Pi's spellings that clap cannot read into ones it can, before
-//! parsing. Pi's multi-character short flags become their long flags, since
+//! Rewrites the upstream spellings that clap cannot read into ones it can, before
+//! parsing. The upstream multi-character short flags become their long flags, since
 //! clap would read `-nt` as `-n t`, and `--list-models SEARCH` becomes
 //! `--list-models=SEARCH`, since clap cannot make an option's value optional
 //! and still take it from the next argument.
@@ -23,10 +23,10 @@ use std::{
     ops::Range,
 };
 
-/// Pi's multi-character short flags and the long flags they stand for. Each
+/// The upstream multi-character short flags and the long flags they stand for. Each
 /// is rewritten only when its long flag exists, so the table can name flags
 /// that Quip does not define yet.
-const PI_SHORT_FLAGS: [(&str, &str); 8] = [
+const MULTI_CHAR_SHORT_FLAGS: [(&str, &str); 8] = [
     ("-nt", "no-tools"),
     ("-nbt", "no-builtin-tools"),
     ("-xt", "exclude-tools"),
@@ -111,7 +111,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
             };
             match find_long(scope, name) {
                 Some(_) if name == LIST_MODELS && !attached => {
-                    // Pi's rule: the next argument is the search unless it
+                    // The upstream rule: the next argument is the search unless it
                     // looks like a flag or a file attachment.
                     match args.next_if(|next| is_search(next)) {
                         Some(search) => {
@@ -131,7 +131,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
             continue;
         }
         if text.len() > 1 && text.starts_with('-') {
-            if let Some(flag) = PI_SHORT_FLAGS
+            if let Some(flag) = MULTI_CHAR_SHORT_FLAGS
                 .iter()
                 .find(|(short, _)| *short == text)
                 .and_then(|(_, long)| find_long(scope, long))
@@ -178,7 +178,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
 /// Whether `short` is the first letter of a multi-character short flag, as
 /// the `n` of `-nt` is.
 fn begins_multi_character_short(short: char) -> bool {
-    PI_SHORT_FLAGS
+    MULTI_CHAR_SHORT_FLAGS
         .iter()
         .any(|(flag, _)| flag[1..].starts_with(short))
 }
@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn rewrites_the_chat_arguments_and_leaves_the_rest() {
         let table: &[(&[&str], &[&str])] = &[
-            // Pi's search argument, unless it looks like a flag or a file.
+            // The search argument, unless it looks like a flag or a file.
             (&["--list-models", "qwen"], &["--list-models=qwen"]),
             (&["--list-models"], &["--list-models"]),
             (&["--list-models", "-p"], &["--list-models", "-p"]),
@@ -549,13 +549,18 @@ mod tests {
             // flags too, so the refusal names them.
             (&["-ne", "hello"], &["--no-extensions", "hello"]),
             (
-                &["-ns", "-np", "-nc", "-na"],
-                &[
-                    "--no-skills",
-                    "--no-prompt-templates",
-                    "--no-context-files",
-                    "--no-approve",
-                ],
+                &["-ns", "-np", "-nc"],
+                &["--no-skills", "--no-prompt-templates", "--no-context-files"],
+            ),
+            // `-na` is `--no-approve` wherever the chat flags are read.
+            (&["-na", "hello"], &["--no-approve", "hello"]),
+            (&["-a", "-na"], &["-a", "--no-approve"]),
+            (&["continue", "-na"], &["continue", "--no-approve"]),
+            (&["--model", "-na"], &["--model", "-na"]),
+            (&["-p", "--", "-na"], &["-p", "--", "-na"]),
+            (
+                &["session", "rename", "ID", "-na"],
+                &["session", "rename", "ID", "-na"],
             ),
             // Other short flags stay as typed.
             (&["-x", "@file.md"], &["-x", "@file.md"]),
@@ -567,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_pis_multi_character_short_flags_where_the_long_flag_exists() {
+    fn rewrites_upstream_multi_character_short_flags_where_the_long_flag_exists() {
         let table: &[(&[&str], &[&str])] = &[
             (&["-nt", "hello"], &["--no-tools", "hello"]),
             (&["-nbt"], &["--no-builtin-tools"]),
@@ -579,6 +584,17 @@ mod tests {
             // `-n` takes a value, so `-nt` after it is the name.
             (&["-n", "-nt"], &["-n", "-nt"]),
             (&["--name", "-nt", "-nt"], &["--name", "-nt", "--no-tools"]),
+            // Upstream takes any next argument as --theme's path, but none that
+            // starts with a dash as --use-theme's name.
+            (
+                &["--theme", "-nt", "-nt"],
+                &["--theme", "-nt", "--no-tools"],
+            ),
+            (&["--use-theme", "-nt"], &["--use-theme", "--no-tools"]),
+            (
+                &["--use-theme", "dark", "-nt"],
+                &["--use-theme", "dark", "--no-tools"],
+            ),
             (&["-pn", "-nt"], &["-pn", "-nt"]),
             (&["--", "-nt"], &["--", "-nt"]),
             (&["resume", "-nt"], &["resume", "--no-tools"]),
@@ -861,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rewritten_arguments_parse_as_pi_reads_them() {
+    fn the_rewritten_arguments_parse_as_upstream_reads_them() {
         let parse = |argv: &[&str]| {
             use clap::FromArgMatches;
             let matches = crate::Arguments::command()
@@ -905,5 +921,10 @@ mod tests {
         assert!(named.chat.no_tools);
         assert_eq!(named.chat.name.as_deref(), Some("-nt"));
         assert_eq!(named.chat_flags().name.as_deref(), Some("-na"));
+        let approved = parse(&["-na", "resume", "-a"]);
+        assert_eq!(approved.chat_flags().setup().0.approve, Some(true));
+        let refused = parse(&["-a", "-na", "hello"]);
+        assert_eq!(refused.chat_flags().setup().0.approve, Some(false));
+        assert_eq!(refused.prompt, ["hello"]);
     }
 }

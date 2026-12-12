@@ -23,7 +23,7 @@ Line numbers are those of the supplied copies.
 
 ## Overall impression
 
-This is a pre-implementation plan (L3) for a Rust rewrite of qwen-pi with a daemon, goal loops and coordinated subagents. Each §1 decision is picked up by a contract and a gate. Deferred choices are stated as gates, and inherited measurements are kept apart from strapon evidence (L28). In the four focus areas the contracts are specific enough to write fixtures from, with one exception in §8.
+This is a pre-implementation plan (L3) for a Rust rewrite of the legacy Qwen harness with a daemon, goal loops and coordinated subagents. Each §1 decision is picked up by a contract and a gate. Deferred choices are stated as gates, and inherited measurements are kept apart from strapon evidence (L28). In the four focus areas the contracts are specific enough to write fixtures from, with one exception in §8.
 
 ## What works
 

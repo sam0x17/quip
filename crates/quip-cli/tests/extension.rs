@@ -1,5 +1,7 @@
 use quip_runtime::{Settings, SettingsStore};
-use quip_types::{ClientAction, ClientRequest, ExtensionStatus, ServerResponse, ServerResult};
+use quip_types::{
+    ClientAction, ClientRequest, ExtensionStatus, ResourceSource, ServerResponse, ServerResult,
+};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -114,22 +116,30 @@ async fn offline_commands_edit_only_the_selected_extension() {
 }
 
 #[tokio::test]
-async fn status_queries_the_daemon_and_selects_an_extension() {
+async fn status_queries_the_daemon_and_selects_every_extension_of_a_name() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let state = root.path().join("state");
     std::fs::create_dir(&state).unwrap();
     let listener = UnixListener::bind(state.join("daemon.sock")).unwrap();
-    let statuses = vec![
-        ExtensionStatus {
-            name: "hello".into(),
-            enabled: true,
-            running_sessions: 2,
-            identity: Some("quip-hello-extension 0.1.0".into()),
-            tools: vec!["ext__hello__greet".into()],
-            commands: vec!["hello".into()],
-            panels: vec!["status".into()],
-            last_error: None,
+    let hello = |project_root: Option<&str>| ExtensionStatus {
+        name: "hello".into(),
+        enabled: true,
+        running_sessions: 2,
+        identity: Some("quip-hello-extension 0.1.0".into()),
+        tools: vec!["ext__hello__greet".into()],
+        commands: vec!["hello".into()],
+        panels: vec!["status".into()],
+        last_error: None,
+        source: if project_root.is_some() {
+            ResourceSource::Project
+        } else {
+            ResourceSource::Global
         },
+        project_root: project_root.map(str::to_owned),
+    };
+    // A project extension shares its name with the global one.
+    let statuses = vec![
+        hello(None),
         ExtensionStatus {
             name: "other".into(),
             enabled: false,
@@ -139,10 +149,14 @@ async fn status_queries_the_daemon_and_selects_an_extension() {
             commands: Vec::new(),
             panels: Vec::new(),
             last_error: Some("extension request timed out".into()),
+            source: ResourceSource::Global,
+            project_root: None,
         },
+        hello(Some("/work/project")),
     ];
-    let (_, result) = tokio::join!(
-        async {
+    let daemon = async {
+        // One connection for each command below.
+        for _ in 0..2 {
             tokio::time::timeout(Duration::from_secs(8), async {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
@@ -161,8 +175,25 @@ async fn status_queries_the_daemon_and_selects_an_extension() {
             })
             .await
             .unwrap();
-        },
-        output(root.path(), &["status", "hello"]),
+        }
+    };
+    let commands = async {
+        let found = output(root.path(), &["status", "hello"]).await;
+        let unknown = command(root.path(), &["status", "missing"])
+            .output()
+            .await
+            .unwrap();
+        (found, unknown)
+    };
+    let (_, (found, unknown)) = tokio::join!(daemon, commands);
+    assert_eq!(
+        found,
+        serde_json::to_value([&statuses[0], &statuses[2]]).unwrap()
     );
-    assert_eq!(result, serde_json::to_value(&statuses[0]).unwrap());
+    assert!(!unknown.status.success());
+    assert!(unknown.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&unknown.stderr),
+        "quip: unknown extension\n"
+    );
 }

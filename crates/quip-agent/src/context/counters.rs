@@ -119,6 +119,7 @@ mod tests {
                 call_id: "imp_1".into(),
                 name: "Read".into(),
                 arguments: serde_json::json!({"path": "a"}),
+                item: None,
             }],
             tool_call_id: None,
             model: None,

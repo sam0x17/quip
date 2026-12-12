@@ -31,6 +31,20 @@ pub enum ModelVerificationError {
     Io(#[from] io::Error),
     #[error("could not encode the model verification receipt")]
     Json(#[from] serde_json::Error),
+    /// A verified file's content disagrees with a static fact of its pin,
+    /// such as the GPU-resident bytes of a GGUF file.
+    #[error("{0}")]
+    Content(String),
+}
+
+/// A check of each verified file's content beyond its digest. It gets the
+/// artifact and a descriptor opened relative to the verified directory.
+pub(super) type ContentCheck<'a> =
+    &'a dyn Fn(&Artifact, File) -> Result<(), ModelVerificationError>;
+
+/// The check of a format without content facts.
+pub(super) fn no_content_check(_: &Artifact, _: File) -> Result<(), ModelVerificationError> {
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -131,7 +145,7 @@ impl Inode {
 
 impl FileStamp {
     fn checked(metadata: &Metadata, expected_size: u64) -> io::Result<Self> {
-        // Older qwen-pi weights may be readable by other users. Quip can reuse
+        // Weights from the earlier install may be readable by other users. Quip can reuse
         // them when only their owner can change them.
         if !metadata.is_file()
             || metadata.nlink() != 1
@@ -161,17 +175,57 @@ struct ModelDirectory<'a> {
     manifest: &'a ArtifactManifest,
 }
 
+/// Verify every file's digest, run `check` on each verified file, and only
+/// then record the receipt. A directory whose receipt already matches is
+/// checked again without rehashing.
 pub(super) fn verify_model_for_setup(
     config: &Path,
     weights: &Path,
     pin: ModelPin,
     manifest: &ArtifactManifest,
+    check: ContentCheck<'_>,
     cancellation: &DownloadCancellation,
     mut progress: impl FnMut(DownloadProgress),
 ) -> Result<PathBuf, ModelVerificationError> {
     let directory = ModelDirectory::open(weights, pin, manifest)?;
-    directory.record_with_progress(&config_directory(config)?, cancellation, &mut progress)?;
+    directory.record_with_progress(
+        &config_directory(config)?,
+        check,
+        cancellation,
+        &mut progress,
+    )?;
     Ok(directory.canonical)
+}
+
+/// Check a directory against its receipt without rehashing, then run
+/// `check` on each file.
+pub(super) fn check_verified_contents(
+    config: &Path,
+    weights: &Path,
+    pin: ModelPin,
+    manifest: &ArtifactManifest,
+    check: ContentCheck<'_>,
+) -> Result<PathBuf, ModelVerificationError> {
+    let source = ModelDirectory::open(weights, pin, manifest)?;
+    source.check_receipt(&config_directory(config)?)?;
+    source.check_contents(check)?;
+    Ok(source.canonical)
+}
+
+/// Record a receipt from the files' identities without hashing their
+/// contents, for tests whose sparse files stand in for pinned weights.
+#[cfg(test)]
+pub(super) fn record_identities_for_test(
+    config: &Path,
+    weights: &Path,
+    pin: ModelPin,
+    manifest: &ArtifactManifest,
+) -> Result<(), ModelVerificationError> {
+    let source = ModelDirectory::open(weights, pin, manifest)?;
+    let bytes = serde_json::to_vec(&source.snapshot(false)?)?;
+    config_directory(config)?
+        .write(&source.receipt_name(), &bytes, || Ok(()))
+        .map_err(receipt_error)
 }
 
 pub(super) fn verified_model_path(
@@ -407,23 +461,43 @@ impl<'a> ModelDirectory<'a> {
 
     #[cfg(test)]
     fn record(&self, config: &Directory) -> Result<(), ModelVerificationError> {
-        self.record_with_progress(config, &DownloadCancellation::new(), &mut |_| {})
+        self.record_with_progress(
+            config,
+            &no_content_check,
+            &DownloadCancellation::new(),
+            &mut |_| {},
+        )
+    }
+
+    /// Run `check` on each pinned file through a descriptor opened relative
+    /// to the directory.
+    fn check_contents(&self, check: ContentCheck<'_>) -> Result<(), ModelVerificationError> {
+        for artifact in self.manifest.artifacts() {
+            let (file, _) = self.open_artifact(artifact)?;
+            check(artifact, file)?;
+        }
+        Ok(())
     }
 
     fn record_with_progress(
         &self,
         config: &Directory,
+        check: ContentCheck<'_>,
         cancel: &DownloadCancellation,
         progress: &mut impl FnMut(DownloadProgress),
     ) -> Result<(), ModelVerificationError> {
         check_cancelled(cancel)?;
         if self.check_receipt(config).is_ok() {
-            return Ok(());
+            return self.check_contents(check);
         }
         // Hash the same descriptors whose identities are recorded. The
         // downloader's completion alone does not bind this later path lookup.
         let receipt = self.snapshot_with_progress(true, cancel, progress)?;
         check_cancelled(cancel)?;
+        // The content facts are checked on verified bytes, and a file that
+        // fails them gets no receipt. The publication below still refuses a
+        // file that changed since it was hashed.
+        self.check_contents(check)?;
         let bytes = serde_json::to_vec(&receipt)?;
         if bytes.len() > MAX_RECEIPT_BYTES {
             return Err(ModelVerificationError::Invalid(
@@ -636,6 +710,7 @@ mod tests {
             &weights,
             gguf_pin(),
             &manifest,
+            &no_content_check,
             &cancel,
             |sample| {
                 assert_eq!(sample.verified_bytes, manifest.total_bytes());

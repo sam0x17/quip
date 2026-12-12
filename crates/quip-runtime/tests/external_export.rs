@@ -273,6 +273,7 @@ fn call(id: &str, command: &str) -> NodePayload {
                 call_id: id.into(),
                 name: "bash".into(),
                 arguments: json!({"command": command}),
+                item: None,
             },
         ],
         tool_call_id: None,

@@ -1,7 +1,12 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
+mod mcp;
 mod prompt_text;
+mod resources;
+
+pub use mcp::*;
+pub use resources::*;
 
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -22,21 +27,6 @@ pub struct SessionCursor {
     pub id: SessionId,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceInventory {
-    pub instructions: Vec<String>,
-    pub templates: Vec<PromptTemplateInfo>,
-    pub diagnostics: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptTemplateInfo {
-    pub name: String,
-    pub description: String,
-    pub argument_hint: Option<String>,
-    pub path: String,
-}
-
 /// Active inference settings safe to display in terminal clients.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayProfile {
@@ -44,6 +34,65 @@ pub struct DisplayProfile {
     pub thinking: String,
     pub context_tokens: u64,
     pub automatic_compaction: bool,
+    /// The compaction budgets a turn starting now gets at `context_tokens`.
+    /// Daemons from before the `[context]` settings send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_policy: Option<ContextPolicyView>,
+}
+
+/// The compaction policy a turn starting now would use, with the `[context]`
+/// settings applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPolicyView {
+    /// The same as [`DisplayProfile::automatic_compaction`].
+    pub automatic: bool,
+    /// Automatic compaction starts above this many tokens.
+    pub trigger_tokens: u64,
+    /// Tokens kept free for the reply and compaction.
+    pub reserve: ContextBudget,
+    /// Recent tokens kept verbatim when compacting.
+    pub keep_recent: ContextBudget,
+    /// The tokens of the system prompt and tool schemas every request
+    /// carries, which compaction cannot remove. Daemons from before the
+    /// measured system cost send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_tokens: Option<u64>,
+    /// Whether the backend's tokenizer counted `fixed_tokens`; otherwise
+    /// they are a conservative estimate from their bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fixed_counted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One compaction budget: the tokens in effect and the configured value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBudget {
+    pub tokens: u64,
+    /// `None` when the budget is sized automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured: Option<u64>,
+    /// Set when `tokens` differs from `configured`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp: Option<ContextClamp>,
+}
+
+/// Why an effective budget differs from its configured value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextClamp {
+    /// The context window bounds it: a reserve stays between the output
+    /// limit and a quarter of the window, a recent tail between one token
+    /// and a sixteenth of the window.
+    Backend,
+    /// The configured reserve leaves no room for the system prompt and tool
+    /// schemas, so the request uses the automatic reserve.
+    SystemPrompt,
+    /// A reason written by a newer Quip.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +111,14 @@ pub struct EngineStatus {
     pub process_id: Option<u32>,
     pub activity: Option<EngineActivity>,
     pub affected_runs: Vec<RunId>,
+    /// Why a dispatch is waiting for GPU memory or for another compute job
+    /// to finish, while one is. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait: Option<String>,
+    /// The capacity probe that runs as the engine's transition, which a
+    /// held model request waits for. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Box<CapacityRun>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,12 +160,19 @@ pub struct McpServerStatus {
     pub enabled: bool,
     pub connected_sessions: u32,
     pub last_error: Option<String>,
+    /// Global settings, or a project folder's definition.
+    #[serde(default, skip_serializing_if = "ResourceSource::is_global")]
+    pub source: ResourceSource,
+    /// The folder of a project row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// Raw text after an extension command's name.
 pub const MAX_EXTENSION_COMMAND_ARGUMENT_BYTES: usize = 16 * 1024;
 
-/// A globally configured native extension and its processes across chats.
+/// A native extension, from global settings or one project folder, and its
+/// processes across chats.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionStatus {
     pub name: String,
@@ -122,6 +186,12 @@ pub struct ExtensionStatus {
     pub commands: Vec<String>,
     pub panels: Vec<String>,
     pub last_error: Option<String>,
+    /// Global settings, or a project folder's executable.
+    #[serde(default, skip_serializing_if = "ResourceSource::is_global")]
+    pub source: ResourceSource,
+    /// The folder of a project row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// A slash command offered by an extension in one chat.
@@ -382,6 +452,17 @@ pub struct UserShellRecord {
     /// continues no running tail and has 0. Older daemons omit it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub output_offset: u64,
+    /// Once the command ends, how many bytes at the start of `output` are
+    /// its output; the notes Quip adds about how it ended follow them.
+    /// Running commands and older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printed_bytes: Option<u64>,
+    /// While the command runs, the bytes of its raw output that its decoded
+    /// output up to the end of `output` came from. It differs from
+    /// `output_offset + output.len()` only where invalid bytes became
+    /// U+FFFD. Finished commands and older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_raw_end: Option<u64>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -418,6 +499,13 @@ pub enum ClientAction {
         session_id: SessionId,
         #[serde(with = "prompt_text")]
         input: String,
+        /// Expand `input` as a prompt template only, never as a `/skill:`
+        /// command. A `/skill:` command expands as a template after the
+        /// client reports that the named skill could not be loaded, so the
+        /// client asks again with this set. A daemon from before the field ignores it and
+        /// answers with the same error.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        templates_only: bool,
     },
     /// Create a memory-only root chat and bind this connection to its journal.
     OpenEphemeral {
@@ -456,6 +544,15 @@ pub enum ClientAction {
     SetChatModels(ChatModelUpdate),
     /// The daemon's routable models and its default, without a chat.
     ListChatModels,
+    /// Resolve one of the chat's external providers again and run its
+    /// explicit checks with the chat's environment snapshot (EP §6.5's
+    /// Recheck): the CLI's version, its own login cross-check and a free
+    /// reachability request. Protocol 9 added it, so an older daemon
+    /// answers it with a version mismatch.
+    CheckProvider {
+        session_id: SessionId,
+        provider: ExternalProviderId,
+    },
     GetSessionStats {
         session_id: SessionId,
     },
@@ -679,6 +776,31 @@ pub enum ClientAction {
     /// They belong to the persistent store, so a connection bound to an
     /// ephemeral chat reaches them too.
     Environments(EnvironmentAction),
+    // mcp-reload
+    /// Read or change one chat's MCP connections.
+    Mcp(Box<McpSessionRequest>),
+    // project-trust
+    /// Read the trust of a chat's folder and the resources it defines. Never
+    /// writes. The handshake does not say whether a daemon serves this
+    /// request and the next: one of this protocol version may refuse both
+    /// with `InvalidRequest`, and a client then reports project trust as
+    /// unavailable from that daemon.
+    GetProjectTrust {
+        session_id: SessionId,
+    },
+    /// Save a trust choice for a chat's folder, or for the chat alone.
+    SetProjectTrust(Box<ProjectTrustUpdate>),
+    // mcp-reload
+    /// Reload a chat's resources for `/reload`: restart its MCP connections
+    /// unless a turn runs in it, then read its inventory. Busy while the
+    /// daemon stops.
+    ReloadSessionResources {
+        session_id: SessionId,
+    },
+    // auto-probe
+    /// Start, watch or cancel a capacity probe. Daemons from before it
+    /// answer `invalid_request`.
+    Capacity(Box<CapacityCommand>),
     // cli-flags
     /// A chat's saved tool selection and its ancestors', as the daemon
     /// reads them at the chat's next check. A journal read: a daemon without
@@ -734,6 +856,7 @@ pub enum ServerResult {
     DisplayProfile(Option<DisplayProfile>),
     ChatModels(ChatModelState),
     ChatModelCatalog(ChatModelCatalog),
+    ProviderCheck(Box<ProviderCheckReport>),
     SessionCard(SessionCard),
     SessionStats(SessionStats),
     GoalCard(Option<GoalCard>),
@@ -786,8 +909,8 @@ pub enum ServerResult {
     /// only the head of its patch or the reply was cut at `max_bytes`; `blob`
     /// is the artifact holding the edit's whole patch, when it saved one.
     /// `display` holds the edit's display facts, sent with a patch so a
-    /// client can number its lines as Pi numbers an edit's diff; an older
-    /// daemon or edit has none.
+    /// client can number an edit's diff lines; an older daemon or edit has
+    /// none.
     ToolPatch {
         patch: Option<String>,
         truncated: bool,
@@ -806,6 +929,17 @@ pub enum ServerResult {
     // env-robustness
     EnvironmentPurge(PurgeReport),
     EnvironmentList(EnvironmentPage),
+    // mcp-reload
+    /// The chat's MCP servers after the requested action.
+    McpSession(Box<McpSessionView>),
+    // project-trust
+    /// A chat folder's trust, also after a choice was saved.
+    ProjectTrust(Box<ProjectTrustView>),
+    // mcp-reload
+    /// A chat's resources after a reload.
+    ResourcesReloaded(Box<ResourceReload>),
+    // auto-probe
+    Capacity(Box<CapacityStatus>),
     // cli-flags
     ChatTools(ChatToolsState),
     /// The chat a [`ClientAction::ResolveSession`] reference names, if any.

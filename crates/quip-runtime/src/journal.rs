@@ -33,9 +33,11 @@ impl JournalHandle {
         action: impl FnOnce(&mut Store) -> quip_store::Result<T> + Send + 'static,
     ) -> quip_store::Result<T> {
         let (reply, receive) = oneshot::channel();
+        let job = crate::perf_trace::daemon::Job::begin();
         self.0
             .send(Box::new(move |store| {
-                let _ = reply.send(action(store));
+                let result = crate::perf_trace::daemon::Job::run(job, || action(store));
+                let _ = reply.send(result);
             }))
             .await
             .map_err(|_| stopped())?;

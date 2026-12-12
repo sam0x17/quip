@@ -15,26 +15,27 @@ follows `main` and is not affected by releases.
 
 ## What is published
 
-Every crate in the workspace shares one version, and a release publishes all
-of them together, dependencies first. `cargo publish --workspace` works out
-this order itself:
+Every crate in the workspace shares one version, and a release publishes the
+eleven crates below together, dependencies first. `cargo publish --workspace`
+works out this order itself:
 
 | Order | Crate | Workspace dependencies |
 | --- | --- | --- |
 | 1 | `quip-types` | none |
 | 2 | `quip-secrets` | none |
 | 3 | `quip-external-session` | none |
-| 4 | `quip-external-config` | `quip-types` |
+| 4 | `quip-external-config` | `quip-types`, `quip-secrets` |
 | 5 | `quip-store` | `quip-types` |
-| 6 | `quip-models` | `quip-types` |
+| 6 | `quip-models` | `quip-types`, `quip-external-config`, `quip-secrets` |
 | 7 | `quip-tools` | `quip-types` |
-| 8 | `quip-agent` | `quip-types`, `quip-external-session`, `quip-secrets`, `quip-store`, `quip-models`, `quip-tools` |
+| 8 | `quip-agent` | `quip-types`, `quip-external-session`, `quip-secrets`, `quip-store`, `quip-models`, `quip-tools`; for tests, `quip-external-config` |
 | 9 | `quip-runtime` | every crate above |
 | 10 | `quip-tui` | `quip-types`, `quip-runtime` |
 | 11 | `quip-cli` | `quip-types`, `quip-runtime`, `quip-tools`, `quip-models`, `quip-tui`; for tests, `quip-external-session` and `quip-store` |
 
 The crates in rows 1 to 3 have no workspace dependencies and can go in any
-order among themselves, as can rows 4 to 7.
+order among themselves, as can rows 4, 5 and 7. `quip-models` (row 6) needs
+`quip-external-config`.
 
 `quip-cli` builds the `quip` command, which is the whole product: the daemon,
 the terminal client and the exec helper are the same binary, and setup
@@ -49,27 +50,41 @@ release profile. That binary is larger and may be slightly slower. The fresh
 install in step 7 checks the build crates.io users get.
 
 Each package ships its unit tests and the integration tests that run from the
-package alone. Integration tests that read the repository's shared `fixtures/`
-or build the example extension need the workspace, so the crate's `include`
+package alone. Integration tests that read the repository's shared
+`fixtures/`, build the example extension, share another crate's test support
+or scan the repository's files need the workspace, so the crate's `include`
 list leaves them out with a `!tests/...` pattern, and Cargo drops their targets
 from the packaged manifest; CI runs them from the workspace. A unit test that
 reads a shared fixture returns early when the fixture is missing outside a Git
-checkout. CI checks that every `include_str!` and `include_bytes!` in a package
-names a file in that package, and the package rehearsal in step 3 runs each
-package's tests from its archive.
+checkout. CI checks that every `include_str!`, `include_bytes!` and `#[path]`
+module in a package names a file in that package, and the package rehearsal in
+step 3 runs each package's tests from its archive.
 
 `examples/hello-extension` (`quip-hello-extension`) is not published. It is an
 example for extension authors to copy, no published crate depends on it, and
 it builds against the published `quip-tools` SDK like any other extension.
+`crates/quip-inject-eval` (`quip-inject-eval`), the prompt-injection
+evaluation harness, is not published either; `publish = false` keeps
+`cargo publish --workspace` from packaging it.
+
+The workspace's test harnesses, `quip-test-support` and `quip-bench`, are not
+published either. They take the workspace version but set `publish = false`,
+so `cargo publish --workspace` skips them, and the package rehearsal in step 3
+never packages them. A published crate may name a harness only as a
+development dependency with a path and no version, which Cargo strips when it
+packages the crate; CI refuses any other dependency on one.
 
 ## Before a release
 
 1. The owner has approved this version.
-2. The Checks workflow passed on all four jobs for the `main` commit being
-   released:
+2. The Checks workflow passed on every job, macOS included, for the `main`
+   commit being released. Pushes run only the Linux jobs, so start a run by
+   hand for that commit, which runs both platforms, and wait for it:
 
    ```sh
-   gh run list --repo sam0x17/quip --workflow checks.yml --branch main --limit 1
+   gh workflow run checks.yml --repo sam0x17/quip --ref main
+   gh run list --repo sam0x17/quip --workflow checks.yml --branch main \
+     --event workflow_dispatch --limit 1
    ```
 
 3. You are on a clean checkout of that commit, and the owner has run
@@ -100,22 +115,33 @@ it builds against the published `quip-tools` SDK like any other extension.
    copies it into the GitHub release, where relative links do not resolve.
 
 3. **Commit and check.** Commit both as `Release X.Y.Z`, push it to `main`,
-   and wait for the Checks workflow to pass. Then rehearse the packages and the
-   upload:
+   start the Checks workflow by hand for it as in step 2 of the list above,
+   and wait for every job, macOS included, to pass. Then rehearse the
+   packages and the upload:
 
    ```sh
    python3 scripts/rehearse-packages.py
    RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/rehearse-packages.py
-   cargo publish --workspace --dry-run --locked
+   dry_run="$(mktemp -d)"
+   CARGO_TARGET_DIR="$dry_run" cargo publish --workspace --dry-run --locked
+   rm -rf "$dry_run"
    ```
 
-   The rehearsal packages every crate, runs each package's tests from its
-   archive and installs `quip-cli` from a temporary local registry. The dry run
-   packages each crate, builds its library and binaries (not its tests) against
-   the packages before it, and stops short of uploading. Fix any warning, such
-   as a yanked dependency in `Cargo.lock`, before going on. The exception is
-   Cargo's "ignoring test ... is not included in the published package" for
-   each test that a crate's `include` list leaves out.
+   The rehearsal packages every published crate, runs each package's tests from
+   its archive and installs `quip-cli` from a temporary local registry. The dry
+   run packages each crate, builds its library and binaries (not its tests)
+   against the packages before it, and stops short of uploading. Fix any
+   warning, such as a yanked dependency in `Cargo.lock`, before going on. The
+   exception is Cargo's "ignoring test ... is not included in the published
+   package" for each test that a crate's `include` list leaves out.
+
+   The dry run unpacks the packages under `~/.cargo/registry/src/`, in a
+   directory whose name Cargo derives from the target directory's path, and a
+   later dry run in the same target directory reuses those sources even when
+   the packages changed since. It can then build a crate against an older copy
+   of its dependency and fail, or pass, on it. Run the dry run in a target
+   directory that no earlier dry run used, as the commands above do, or first
+   delete the `quip-*` directories under `~/.cargo/registry/src/-*/`.
 
 4. **Publish.**
 

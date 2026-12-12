@@ -1,5 +1,6 @@
 use crate::{
-    ErrorKind, ModelError, ProviderProfile, ProviderProtocol, Result, StreamLimits, ToolCall,
+    AssistantPart, ErrorKind, ModelError, ProviderProfile, ProviderProtocol, Result, StreamLimits,
+    ToolCall,
     catalog::{ReasoningLevel, Sampling},
     types::{valid_tool_call_id, valid_tool_name},
     vision,
@@ -22,6 +23,13 @@ pub struct CompletionRequest {
     pub reasoning: Option<ReasoningLevel>,
     pub sampling: Option<Sampling>,
     pub max_output_tokens: Option<u32>,
+    /// Keep generating past the end-of-sequence token until the output limit,
+    /// so every response has the same length. Only llama.cpp accepts it. A
+    /// capacity probe sets it to measure decode speed on a fixed number of
+    /// tokens. llama.cpp refuses it beside the grammar it builds for tool
+    /// calls, so such a request offered tools also says `tool_choice: none`:
+    /// the tools stay in the prompt and the model answers in text.
+    pub ignore_eos: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -32,16 +40,39 @@ pub enum RequestMessage {
     User {
         content: Vec<UserContent>,
     },
+    /// Each block in the order it was produced. A provider with separate
+    /// blocks keeps that order; Chat Completions flattens it (see
+    /// [`RequestMessage::chat_assistant`]).
     Assistant {
-        text: String,
-        thinking: Option<String>,
-        tool_calls: Vec<ToolCall>,
+        parts: Vec<AssistantPart>,
     },
     Tool {
         call_id: String,
         content: String,
         images: Vec<ImageSource>,
+        /// When set, images that the protocol moves out of the tool message
+        /// (into a user message after the tool results) are enclosed in this
+        /// header and footer, so they stay labelled as data.
+        image_frame: Option<ImageFrame>,
     },
+}
+
+/// The provenance header and footer of a wrapped tool result, repeated
+/// around its images when a protocol sends them separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageFrame {
+    pub header: String,
+    pub footer: String,
+}
+
+/// An assistant message as Chat Completions sends it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatAssistant<'a> {
+    /// Every text part, concatenated.
+    pub text: Cow<'a, str>,
+    /// Every unsealed thinking part, joined by newlines; `None` when empty.
+    pub thinking: Option<Cow<'a, str>>,
+    pub tool_calls: Vec<&'a ToolCall>,
 }
 
 impl RequestMessage {
@@ -62,6 +93,80 @@ impl RequestMessage {
             call_id: call_id.into(),
             content: text.into(),
             images: Vec::new(),
+            image_frame: None,
+        }
+    }
+
+    /// An assistant message of unsealed thinking, then text, then tool calls.
+    pub fn assistant(
+        text: impl Into<String>,
+        thinking: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    ) -> Self {
+        let mut parts = Vec::with_capacity(tool_calls.len() + 2);
+        parts.extend(thinking.map(AssistantPart::thinking));
+        parts.push(AssistantPart::text(text));
+        parts.extend(tool_calls.into_iter().map(AssistantPart::tool_call));
+        Self::Assistant { parts }
+    }
+
+    /// The assistant message as Chat Completions sends it, or `None` for
+    /// another role. Its text parts are concatenated and its thinking parts
+    /// joined by newlines, as one `content` and one `reasoning_content`
+    /// field. A sealed thinking part belongs to the hosted provider that
+    /// issued it and is left out, so a local model never sees it.
+    pub fn chat_assistant(&self) -> Option<ChatAssistant<'_>> {
+        let Self::Assistant { parts } = self else {
+            return None;
+        };
+        let mut text = Pieces::default();
+        let mut thinking = Pieces::default();
+        let mut tool_calls = Vec::new();
+        for part in parts {
+            match part {
+                AssistantPart::Text { text: value, .. } => text.push(value, ""),
+                AssistantPart::Thinking { text: value, seal } if seal.is_none() => {
+                    thinking.push(value, "\n")
+                }
+                AssistantPart::Thinking { .. } => {}
+                AssistantPart::ToolCall { call, .. } => tool_calls.push(call),
+            }
+        }
+        let thinking = thinking.join();
+        Some(ChatAssistant {
+            text: text.join(),
+            thinking: (!thinking.is_empty()).then_some(thinking),
+            tool_calls,
+        })
+    }
+}
+
+/// Borrows a single piece and joins several only when needed.
+#[derive(Default)]
+struct Pieces<'a> {
+    first: Option<&'a str>,
+    joined: Option<String>,
+}
+
+impl<'a> Pieces<'a> {
+    fn push(&mut self, piece: &'a str, separator: &str) {
+        match (&mut self.joined, self.first) {
+            (Some(joined), _) => {
+                joined.push_str(separator);
+                joined.push_str(piece);
+            }
+            (None, Some(first)) => {
+                self.joined = Some([first, separator, piece].concat());
+            }
+            (None, None) => self.first = Some(piece),
+        }
+    }
+
+    fn join(self) -> Cow<'a, str> {
+        match (self.joined, self.first) {
+            (Some(joined), _) => Cow::Owned(joined),
+            (None, Some(first)) => Cow::Borrowed(first),
+            (None, None) => Cow::Borrowed(""),
         }
     }
 }
@@ -109,6 +214,8 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<WireToolDefinition<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_format: Option<&'static str>,
@@ -120,6 +227,8 @@ struct WireRequest<'a> {
     top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignore_eos: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -163,9 +272,9 @@ enum WireMessage<'a> {
         content: Vec<WireUserContent<'a>>,
     },
     Assistant {
-        content: Option<&'a str>,
+        content: Option<Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        reasoning_content: Option<&'a str>,
+        reasoning_content: Option<Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_calls: Option<Vec<WireToolCall<'a>>>,
     },
@@ -295,6 +404,11 @@ fn prepare_wire<'a>(
     if max_tokens == 0 || max_tokens > profile.max_output_tokens {
         return Err(invalid("output token limit exceeds the configured profile"));
     }
+    if request.ignore_eos && profile.protocol != ProviderProtocol::LlamaCpp {
+        return Err(invalid(
+            "only llama.cpp can generate past the end-of-sequence token",
+        ));
+    }
     let reasoning = if profile.qwen_reasoning {
         Some(request.reasoning.unwrap_or_default())
     } else if request.reasoning.is_some() {
@@ -377,14 +491,14 @@ fn prepare_wire<'a>(
                 }
                 messages.push(WireMessage::User { content: parts });
             }
-            RequestMessage::Assistant {
-                text,
-                thinking,
-                tool_calls,
-            } => {
+            RequestMessage::Assistant { .. } => {
+                let ChatAssistant {
+                    text,
+                    thinking,
+                    tool_calls,
+                } = message.chat_assistant().expect("an assistant message");
                 budget.charge(text.len())?;
-                let thinking = thinking.as_deref().filter(|value| !value.is_empty());
-                if let Some(thinking) = thinking {
+                if let Some(thinking) = &thinking {
                     if !profile.qwen_reasoning {
                         return Err(invalid(
                             "the endpoint has no configured reasoning replay support",
@@ -442,6 +556,7 @@ fn prepare_wire<'a>(
                 call_id,
                 content,
                 images,
+                image_frame,
             } => {
                 if !profile.supports_tools {
                     return Err(invalid("the endpoint has no configured tool support"));
@@ -504,10 +619,12 @@ fn prepare_wire<'a>(
                     content: WireToolContent::Text(text),
                 });
                 if !images.is_empty() {
-                    budget.charge(32 + "Images from tool call ".len() + call_id.len() + 1)?;
-                    tool_images.push(WireUserContent::Text {
-                        text: format!("Images from tool call {call_id}:").into(),
-                    });
+                    let label = match image_frame {
+                        Some(frame) => format!("{}(images from tool call {call_id})", frame.header),
+                        None => format!("Images from tool call {call_id}:"),
+                    };
+                    budget.charge(32 + label.len())?;
+                    tool_images.push(WireUserContent::Text { text: label.into() });
                 }
                 for image in images {
                     budget.charge(32)?;
@@ -518,6 +635,12 @@ fn prepare_wire<'a>(
                         &mut budget,
                         image_parts,
                     )?);
+                }
+                if let (Some(frame), false) = (image_frame, images.is_empty()) {
+                    budget.charge(32 + frame.footer.len())?;
+                    tool_images.push(WireUserContent::Text {
+                        text: frame.footer.clone().into(),
+                    });
                 }
             }
         }
@@ -545,6 +668,10 @@ fn prepare_wire<'a>(
                 })
                 .collect()
         }),
+        // b13085 fails such a request with "EOG tokens cannot be banned when
+        // a grammar is set" (HTTP 400). Without a tool choice of none it
+        // builds a tool-call grammar for any request that offers tools.
+        tool_choice: (request.ignore_eos && !request.tools.is_empty()).then_some("none"),
         reasoning_effort: reasoning.map(ReasoningLevel::as_str),
         reasoning_format: (profile.protocol == ProviderProtocol::LlamaCpp).then_some("deepseek"),
         chat_template_kwargs: reasoning
@@ -555,6 +682,7 @@ fn prepare_wire<'a>(
         temperature: sampling.map(|value| value.temperature),
         top_p: sampling.map(|value| value.top_p),
         top_k: sampling.and_then(|value| value.top_k),
+        ignore_eos: request.ignore_eos.then_some(true),
     })
 }
 
@@ -685,7 +813,7 @@ fn prepare_image<'a>(
 }
 
 /// Validate a base64 image data URL and return its decoded bytes.
-fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
+pub(crate) fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
     let (header, encoded) = url
         .strip_prefix("data:")
         .and_then(|value| value.split_once(','))
@@ -710,7 +838,7 @@ fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
-fn validate_media_type(value: &str) -> Result<()> {
+pub(crate) fn validate_media_type(value: &str) -> Result<()> {
     if !matches!(
         value,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -754,7 +882,7 @@ fn validate_call_id(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn encode_bounded(value: &impl Serialize, maximum: usize) -> Result<Vec<u8>> {
+pub(crate) fn encode_bounded(value: &impl Serialize, maximum: usize) -> Result<Vec<u8>> {
     struct Writer {
         bytes: Vec<u8>,
         maximum: usize,
@@ -829,17 +957,178 @@ mod tests {
     }
 
     fn assistant(calls: Vec<ToolCall>) -> RequestMessage {
-        RequestMessage::Assistant {
-            text: String::new(),
-            thinking: Some("inspect files".into()),
-            tool_calls: calls,
-        }
+        RequestMessage::assistant(String::new(), Some("inspect files".into()), calls)
     }
 
     fn image() -> ImageSource {
         ImageSource::Inline {
             media_type: "image/png".into(),
             bytes: vec![1, 2, 3],
+        }
+    }
+
+    fn sealed(text: &str, payload: &str) -> AssistantPart {
+        AssistantPart::Thinking {
+            text: text.into(),
+            seal: Some(Box::new(quip_types::ReasoningSeal {
+                family: quip_types::SealFamily::Anthropic,
+                model: "claude-opus-5-5".into(),
+                endpoint: "3f9c0a61d2b84e07".into(),
+                kind: quip_types::SealKind::Signature,
+                payload: payload.into(),
+                item_id: None,
+                summary: Vec::new(),
+            })),
+        }
+    }
+
+    fn with_history(history: Vec<RequestMessage>) -> CompletionRequest {
+        let mut request = request();
+        request.messages.extend(history);
+        request.tools.push(ToolDefinition {
+            name: "read".into(),
+            description: "Read a file.".into(),
+            parameters: json!({"type": "object"}),
+        });
+        request
+    }
+
+    fn wire(request: &CompletionRequest, profile: &ProviderProfile) -> Vec<u8> {
+        encode_request(request, profile, &StreamLimits::default()).unwrap()
+    }
+
+    #[test]
+    fn chat_completions_send_ordered_parts_as_the_joined_fields_they_replace() {
+        // Blocks interleaved as a provider with separate blocks returns them.
+        let ordered = RequestMessage::Assistant {
+            parts: vec![
+                AssistantPart::thinking("first thought"),
+                AssistantPart::text("Let me "),
+                AssistantPart::tool_call(tool_call("call1")),
+                AssistantPart::thinking("second thought"),
+                AssistantPart::text("look."),
+                AssistantPart::tool_call(tool_call("call2")),
+            ],
+        };
+        let flat = ordered.chat_assistant().unwrap();
+        assert_eq!(flat.text, "Let me look.");
+        assert_eq!(
+            flat.thinking.as_deref(),
+            Some("first thought\nsecond thought")
+        );
+        assert_eq!(flat.tool_calls, [&tool_call("call1"), &tool_call("call2")]);
+        let joined = RequestMessage::assistant(
+            "Let me look.",
+            Some("first thought\nsecond thought".into()),
+            vec![tool_call("call1"), tool_call("call2")],
+        );
+        let replies = || {
+            vec![
+                RequestMessage::tool("call1", "one"),
+                RequestMessage::tool("call2", "two"),
+            ]
+        };
+        for profile in [
+            ProviderProfile::qwen_omlx("local-qwen4"),
+            ProviderProfile::qwen_llama_cpp("local-qwen4"),
+        ] {
+            let mut ordered_request = with_history(vec![ordered.clone()]);
+            ordered_request.messages.extend(replies());
+            let mut joined_request = with_history(vec![joined.clone()]);
+            joined_request.messages.extend(replies());
+            assert_eq!(
+                wire(&ordered_request, &profile),
+                wire(&joined_request, &profile)
+            );
+            assert_eq!(
+                encode_tokenize_request(&ordered_request, &profile, &StreamLimits::default())
+                    .unwrap(),
+                encode_tokenize_request(&joined_request, &profile, &StreamLimits::default())
+                    .unwrap()
+            );
+        }
+
+        // Each empty thinking part still adds its separator, as joining did.
+        let empty = RequestMessage::Assistant {
+            parts: vec![
+                AssistantPart::thinking(""),
+                AssistantPart::thinking(""),
+                AssistantPart::text("answer"),
+            ],
+        };
+        assert_eq!(
+            empty.chat_assistant().unwrap().thinking.as_deref(),
+            Some("\n")
+        );
+        let single = RequestMessage::assistant("answer", Some(String::new()), Vec::new());
+        assert_eq!(single.chat_assistant().unwrap().thinking, None);
+        assert!(matches!(
+            single.chat_assistant().unwrap().text,
+            Cow::Borrowed("answer")
+        ));
+        assert!(RequestMessage::user("question").chat_assistant().is_none());
+    }
+
+    /// Reasoning whose seal a newer build wrote, as this build loads it.
+    fn foreign(text: &str) -> AssistantPart {
+        let block: quip_types::ContentBlock = serde_json::from_value(json!({
+            "type": "thinking",
+            "text": text,
+            "seal": {"family": "gemini", "model": "gemini-9", "endpoint": "0123456789abcdef",
+                     "kind": "thought_signature", "payload": "FOREIGN-SEAL"},
+        }))
+        .unwrap();
+        let quip_types::ContentBlock::Thinking { text, seal } = block else {
+            panic!("thinking block expected");
+        };
+        AssistantPart::Thinking { text, seal }
+    }
+
+    #[test]
+    fn chat_completions_never_receive_a_sealed_thinking_part() {
+        let history = vec![RequestMessage::Assistant {
+            parts: vec![
+                sealed("signed reasoning", "SIG-NEVER-LOCAL"),
+                AssistantPart::thinking("local reasoning"),
+                sealed("", "REDACTED-NEVER-LOCAL"),
+                foreign("FOREIGN-REASONING"),
+                AssistantPart::text("answer"),
+            ],
+        }];
+        let request = with_history(history);
+        let body =
+            String::from_utf8(wire(&request, &ProviderProfile::qwen_omlx("local-qwen4"))).unwrap();
+        for hidden in [
+            "SIG-NEVER-LOCAL",
+            "REDACTED-NEVER-LOCAL",
+            "signed reasoning",
+            "FOREIGN-REASONING",
+            "FOREIGN-SEAL",
+        ] {
+            assert!(!body.contains(hidden), "{hidden}");
+        }
+        assert_eq!(
+            encoded(&request)["messages"][2]["reasoning_content"],
+            "local reasoning"
+        );
+
+        // A model without reasoning replay accepts history whose only
+        // reasoning is sealed, because none of it is sent. A seal this build
+        // cannot read is still a seal.
+        for seal in [
+            sealed("signed reasoning", "SIG-NEVER-LOCAL"),
+            foreign("FOREIGN-REASONING"),
+        ] {
+            let sealed_only = with_history(vec![RequestMessage::Assistant {
+                parts: vec![seal, AssistantPart::text("answer")],
+            }]);
+            let mut generic = ProviderProfile::generic("generic", 4096);
+            generic.supports_tools = true;
+            let value = encoded_with(&sealed_only, &generic);
+            assert_eq!(
+                value["messages"][2],
+                json!({"role": "assistant", "content": "answer"})
+            );
         }
     }
 
@@ -869,6 +1158,63 @@ mod tests {
                 "reasoning_effort": "high", "temperature": 1.0, "top_p": 0.95, "top_k": 20
             })
         );
+    }
+
+    #[test]
+    fn only_llama_cpp_requests_generate_past_the_end_of_sequence_token() {
+        let llama = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let mut request = request();
+        assert!(encoded_with(&request, &llama).get("ignore_eos").is_none());
+        request.ignore_eos = true;
+        let wire = encoded_with(&request, &llama);
+        assert_eq!(wire["ignore_eos"], true);
+        // The counted body is the generation body, so it carries the flag too.
+        let (counted, _) =
+            encode_tokenize_request(&request, &llama, &StreamLimits::default()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&counted).unwrap()["ignore_eos"],
+            true
+        );
+        // Without tools there is no tool choice to make.
+        assert!(wire.get("tool_choice").is_none());
+        for profile in [
+            ProviderProfile::qwen_omlx("local-qwen4"),
+            ProviderProfile::generic("model", 1024),
+        ] {
+            assert_eq!(
+                encode_request(&request, &profile, &StreamLimits::default())
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::InvalidRequest,
+                "{}",
+                profile.model
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_past_the_end_of_sequence_token_keeps_its_tools_but_calls_none() {
+        let llama = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let mut request = request();
+        request.tools = vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }];
+        // An ordinary request leaves the choice to the model.
+        let wire = encoded_with(&request, &llama);
+        assert_eq!(wire["tools"][0]["function"]["name"], "read");
+        assert!(wire.get("tool_choice").is_none());
+        request.ignore_eos = true;
+        let wire = encoded_with(&request, &llama);
+        assert_eq!(wire["tools"][0]["function"]["name"], "read");
+        assert_eq!(wire["ignore_eos"], true);
+        assert_eq!(wire["tool_choice"], "none");
+        let (counted, _) =
+            encode_tokenize_request(&request, &llama, &StreamLimits::default()).unwrap();
+        let counted = serde_json::from_slice::<Value>(&counted).unwrap();
+        assert_eq!(counted["tools"], wire["tools"]);
+        assert_eq!(counted["tool_choice"], "none");
     }
 
     #[test]
@@ -1009,20 +1355,22 @@ mod tests {
                 RequestMessage::User {
                     content: vec![UserContent::Image(screenshot())],
                 },
-                RequestMessage::Assistant {
-                    text: String::new(),
-                    thinking: None,
-                    tool_calls: vec![tool_call("call1"), tool_call("call2")],
-                },
+                RequestMessage::assistant(
+                    String::new(),
+                    None,
+                    vec![tool_call("call1"), tool_call("call2")],
+                ),
                 RequestMessage::Tool {
                     call_id: "call1".into(),
                     content: "Image result".into(),
                     images: vec![photo.clone(), image()],
+                    image_frame: None,
                 },
                 RequestMessage::Tool {
                     call_id: "call2".into(),
                     content: String::new(),
                     images: vec![screenshot()],
+                    image_frame: None,
                 },
             ],
             ..Default::default()
@@ -1267,6 +1615,7 @@ mod tests {
                     image(),
                     ImageSource::DataUrl("data:image/png;base64,BAUG".into()),
                 ],
+                image_frame: None,
             },
             RequestMessage::Tool {
                 call_id: "call2".into(),
@@ -1275,6 +1624,7 @@ mod tests {
                     media_type: "image/png".into(),
                     bytes: vec![7, 8, 9],
                 }],
+                image_frame: None,
             },
             RequestMessage::user("Continue"),
         ]);
@@ -1304,6 +1654,35 @@ mod tests {
             ])
         );
         assert_eq!(messages[6]["content"][0]["text"], "Continue");
+    }
+
+    #[test]
+    fn framed_tool_images_carry_the_results_provenance_header_and_footer() {
+        let mut request = request();
+        request.messages.extend([
+            assistant(vec![tool_call("call1")]),
+            RequestMessage::Tool {
+                call_id: "call1".into(),
+                content: "<untrusted-abc source=\"read\">\n(image)\n</untrusted-abc>".into(),
+                images: vec![image()],
+                image_frame: Some(ImageFrame {
+                    header: "<untrusted-abc source=\"read\" ref=\"d.png\">\n".into(),
+                    footer: "\n</untrusted-abc>".into(),
+                }),
+            },
+            RequestMessage::user("Continue"),
+        ]);
+        let value = encoded(&request);
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[4]["content"],
+            json!([
+                {"type": "text", "text": "Attached image(s) from tool result:"},
+                {"type": "text", "text": "<untrusted-abc source=\"read\" ref=\"d.png\">\n(images from tool call call1)"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}},
+                {"type": "text", "text": "\n</untrusted-abc>"}
+            ])
+        );
     }
 
     #[test]

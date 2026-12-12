@@ -27,14 +27,15 @@ pub use coordinated::{
     CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, MAIL_READ_LIMIT,
     NOT_RUN, coordinated_tool_definitions,
 };
-pub use fixed::FixedPromptCounts;
 use fixed::{FixedCount, FixedPrompt};
+pub use fixed::{SystemCount, measure_system_costs};
 pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 use model::{Compacted, has_partial, is_capacity};
-pub use model::{ImageSizes, context_costs};
+pub use model::{ImageSizes, blocked_image_costs, context_costs};
 use notice::Notice;
 pub use notice::PERMISSIONS_NOTE;
+pub(crate) use notice::appends_note;
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
@@ -50,12 +51,17 @@ use tools::{latest_tool_group, pending_calls};
 use crate::{
     bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
     compaction::{
-        self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, FixedContextCosts,
+        self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, EstimateMethod,
+        FixedContextCosts, SystemTokenCache,
     },
-    context::{NativeProjection, ProjectionBuilder},
+    context::{
+        CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
+        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION,
+    },
+    perf,
 };
 use quip_models::{
-    AssistantResponse, CompletionRequest, ErrorKind, ModelError, OpenAiProvider, PartialResponse,
+    AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelProvider, PartialResponse,
     vision::{ImageDimensions, ImageTokenProfile},
 };
 use quip_store::{
@@ -74,6 +80,10 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::Semaphore;
+
+/// The reason a run blocks when its context needs compaction and automatic
+/// compaction is off, as upstream stops with `compaction.enabled = false`.
+pub const AUTO_COMPACTION_OFF_REASON: &str = "Context exceeds the model's capacity and auto-compaction is off. Run /compact, or turn on Automatic compaction under Context policy in /settings.";
 
 /// Why a run stopped at its boundary: its generation ended or never began,
 /// and the tools it started finished.
@@ -115,7 +125,7 @@ pub trait Journal: Send + Sync {
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(async { Ok((MailboxCursor::default(), Vec::new())) })
     }
-    /// The format 2 envelope of a mail batch the session is about to read.
+    /// The envelope of a mail batch the session is about to read.
     /// `None` stages the batch in format 1.
     fn mail_envelope(
         &self,
@@ -148,24 +158,76 @@ pub trait InferenceGate: Send + Sync {
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// A request of `prompt_tokens`, counted or estimated, met a capacity
+    /// error: the backend's memory guard refused it or it overflowed the
+    /// context. The engine keeps count so a ceiling too high for current
+    /// memory use can be lowered. Each model request reports its first
+    /// error only, across its retries, so the smaller retry after a capacity
+    /// compaction never counts as a second error. It must not block.
+    fn capacity_error(&self, _prompt_tokens: u64, _error: &ModelError) {}
 }
 
 /// Managed routes are selected again when execution returns from a tool group.
 /// Any leases retained by the route belong to one backend generation.
 pub struct InferenceRoute {
-    pub provider: OpenAiProvider,
+    /// The provider this chat's selected model uses for every request,
+    /// summaries included.
+    pub provider: ModelProvider,
+    /// How this model's requests are sized for compaction. `None` uses
+    /// [`LocalEstimator`] with the executor's thinking replay.
+    pub estimator: Option<Arc<dyn ContextEstimator>>,
     pub permit: Arc<Semaphore>,
     pub gate: Option<Arc<dyn InferenceGate>>,
     pub reasoning: Option<ReasoningLevel>,
     /// Per-chat context ceiling, bounded by the backend generation profile.
     /// `None` uses the executor's configured maximum.
     pub context_tokens: Option<u64>,
+    /// The backend generation's context ceiling, which bounds
+    /// `context_tokens` and the larger ceiling a chat is told to choose
+    /// when its own cannot hold the fixed prompt. `None` uses the
+    /// executor's configured maximum. A route with its own `policy` ignores
+    /// it: capacity applies to the managed local engine only.
+    pub context_limit: Option<u64>,
+    /// The chat model this route serves, which keys counted system prompt
+    /// costs. `None` uses the provider's model name.
+    pub model: Option<String>,
+    /// The whole compaction policy of a route whose model is not the
+    /// executor's, such as an external model's
+    /// [`CompactionPolicy::for_external`] at the chat's ceiling. It replaces
+    /// the executor's policy and `context_tokens`.
+    pub policy: Option<CompactionPolicy>,
+    /// With `policy`, the policies at the model's larger context choices. A
+    /// request whose system prompt and tool schemas do not fit below
+    /// `policy`'s trigger blocks, naming the smallest of these that holds
+    /// them ([`CompactionPolicy::choice_shortfall`]).
+    pub larger_policies: Vec<CompactionPolicy>,
     pub revoked: Cancellation,
     pub assignment: Box<dyn Send>,
 }
 
+/// What a router decided for one request.
+pub enum Routing {
+    Ready(Box<InferenceRoute>),
+    /// No route: the run blocks with this reason, such as
+    /// [`ENGINE_DISABLED_RUN_REASON`] or an external provider's
+    /// `provider_unavailable: <code>` and its guidance. Never a fallback to
+    /// another model.
+    Blocked(String),
+}
+
+impl From<Option<InferenceRoute>> for Routing {
+    /// `None` is a disabled engine.
+    fn from(route: Option<InferenceRoute>) -> Self {
+        match route {
+            Some(route) => Self::Ready(Box::new(route)),
+            None => Self::Blocked(ENGINE_DISABLED_RUN_REASON.into()),
+        }
+    }
+}
+
 pub type InferenceFuture<'a> =
-    Pin<Box<dyn Future<Output = quip_store::Result<Option<InferenceRoute>>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = quip_store::Result<Routing>> + Send + 'a>>;
 
 pub trait InferenceRouter: Send + Sync {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_>;
@@ -222,7 +284,9 @@ pub enum ExecutorError {
 #[derive(Clone)]
 pub struct Executor {
     pub journal: Arc<dyn Journal>,
-    pub provider: OpenAiProvider,
+    /// Used when there is no router. A route's provider replaces it for
+    /// every request and names the model of the output it keeps.
+    pub provider: ModelProvider,
     pub tools: Arc<NativeTools>,
     pub blobs: Arc<BlobStore>,
     pub admission: Arc<Semaphore>,
@@ -236,6 +300,20 @@ pub struct Executor {
     /// Reconciled as a named section at the start of each accepted execution.
     /// An empty value removes the prior section without changing the base text.
     pub custom_system_prompt: String,
+    /// The user's global `SYSTEM.md`, which replaces the chat's base text
+    /// through the [`SYSTEM_OVERRIDE_SECTION`] section. Reconciled with the
+    /// custom prompt; `None` removes the section and restores the base text.
+    pub system_override: Option<String>,
+    /// Whether the chat is a delegated agent, whose `untrusted_data`
+    /// section ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+    /// so the sentence comes and goes with the section as `[security]`
+    /// changes before each model request.
+    pub delegated: bool,
+    /// The project instruction files, which follow `custom_system_prompt` in
+    /// its section. Their secured form, with each body's
+    /// `</project_instructions>` escaped, is sent while `[security]` marks
+    /// data, chosen before each model request.
+    pub project_instructions: crate::untrusted::SecuredText,
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
@@ -261,13 +339,29 @@ pub struct Executor {
     /// sub-agents' worktrees in the state. `None` refuses nothing.
     pub quip_paths: Option<QuipPaths>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
+    /// Whether to block images, sampled before each model request, so a
+    /// changed setting applies to the next one, even within a turn. `true`
+    /// sends each image as [`bridge::BLOCKED_IMAGE_TEXT`]. `None` uses
+    /// `request_options.block_images`.
+    pub image_policy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Sampled at each model failure, so a changed setting applies to the next
     /// one. `None` uses [`RetryPolicy::DISABLED`].
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
-    /// The engine's counts of fixed prompts, shared by the daemon's runs.
-    pub fixed_counts: FixedPromptCounts,
+    /// `[security]`, sampled before each model request and each tool
+    /// dispatch, so a change applies at the next check. `None` turns every
+    /// defense off (the 0.1.0 request bytes).
+    pub security: Option<Arc<dyn Fn() -> SecurityPreferences + Send + Sync>>,
+    /// The secret behind delimiter IDs. `None` uses a key made for this
+    /// process, so IDs change after a restart.
+    pub marker_key: Option<crate::untrusted::MarkerKey>,
+    /// a daemon shares between its runs so each prompt is counted once per
+    /// model and request settings. See [`measure_system_costs`].
+    pub system_tokens: SystemTokenCache,
+    /// Removes the chat's credential values from tool results before they
+    /// are journaled (EP §10.3). `None` removes nothing.
+    pub secrets: Option<Arc<crate::redact::SecretRedactor>>,
 }
 
 pub struct LoadedContext {
@@ -306,6 +400,8 @@ fn attempt_failure(error: &ModelError, retry_attempt: Option<u32>) -> AttemptFai
         message: bound_retry_error(&error.message),
         cause: error.transient,
         retry_attempt,
+        status: error.status,
+        provider_code: error.provider_code.clone(),
     }
 }
 
@@ -343,9 +439,8 @@ impl Executor {
         options: RunOptions<'_>,
     ) -> Result<TurnOutcome, ExecutorError> {
         let mut progress = Progress::new(lease, self.observer.clone());
-        let result = self
-            .execute_inner(lease, cancellation, options, &mut progress)
-            .await;
+        let execution = || self.execute_inner(lease, cancellation, options, &mut progress);
+        let result = perf::run(perf::Kind::Run, execution).await;
         progress.finish(&result);
         result
     }
@@ -397,6 +492,18 @@ impl Executor {
         // The permissions and tool selection the context's tools were last
         // patched for.
         let mut initialized_scope = None;
+        let mut initialized_security = None;
+        // The control-token spellings the request that wrote the pending
+        // calls neutralised, which their arguments get back before dispatch:
+        // none on a route whose provider neutralises nothing, such as Claude
+        // or Codex. Calls an earlier execution's request wrote, as after a
+        // restart, take the executor's own provider's, since their route is
+        // not known until this execution routes a request.
+        let mut neutralised = if self.current_security().marks() {
+            self.provider.control_tokens()
+        } else {
+            None
+        };
         let mut skills_refreshed = false;
         let mut steering_checked = false;
         let mut notice = Notice::default();
@@ -442,6 +549,7 @@ impl Executor {
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
+            let security = self.current_security();
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -471,7 +579,9 @@ impl Executor {
                         .await;
                 }
             }
-            if initialized_scope.as_ref() != Some(&(permissions, filter.clone())) {
+            if initialized_scope.as_ref() != Some(&(permissions, filter.clone()))
+                || initialized_security != Some(security)
+            {
                 let mut patch = if loaded.initialized {
                     SystemPatch::default()
                 } else {
@@ -481,7 +591,17 @@ impl Executor {
                         ..SystemPatch::default()
                     }
                 };
-                self.custom_prompt_patch(&loaded.projection, &mut patch);
+                self.system_override_patch(&loaded.projection, &mut patch);
+                self.custom_prompt_patch(&loaded.projection, &mut patch, &security);
+                untrusted_section_patch(&loaded.projection, &mut patch, &security, self.delegated);
+                if serialized_size(&patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
+                    return self
+                        .block(
+                            lease,
+                            "the system prompt exceeds the journal record limit; shorten SYSTEM.md, APPEND_SYSTEM.md, the project instructions or the custom prompt",
+                        )
+                        .await;
+                }
                 let previous_goal = loaded
                     .projection
                     .system
@@ -507,6 +627,7 @@ impl Executor {
                     initialized_scope.as_ref(),
                 );
                 initialized_scope = Some((permissions, filter.clone()));
+                initialized_security = Some(security);
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                         .await?;
@@ -547,6 +668,7 @@ impl Executor {
                             prior_tools.pending.get(&call_id),
                             (cancellation.clone(), &stop),
                             answer_tools,
+                            neutralised,
                             progress,
                         )
                         .await?
@@ -605,9 +727,10 @@ impl Executor {
                     .last()
                     .is_some_and(|message| message.role != Role::User)
                     && matches!(
-                        self.journal
-                            .advance_input(lease, InputBoundary::Request)
-                            .await?,
+                        perf::timed(perf::Kind::Commit, || {
+                            self.journal.advance_input(lease, InputBoundary::Request)
+                        })
+                        .await?,
                         InputAdvance::Appended
                     )
                 {
@@ -618,6 +741,7 @@ impl Executor {
                 return self.end_answer(lease).await;
             }
             progress.phase(TurnPhase::WaitingForModel);
+            let admission_span = perf::span(perf::Kind::Admission);
             // A boundary pause that arrives while the request waits for the
             // engine or a slot stops it there, before it stages mail it would
             // not answer.
@@ -630,8 +754,8 @@ impl Executor {
                     _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
                     route = router.route(run.session_id, Some(run.id), self.private) => {
                         match route? {
-                            Some(route) => Some(route),
-                            None => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
+                            Routing::Ready(route) => Some(route),
+                            Routing::Blocked(reason) => return self.block(lease, reason).await,
                         }
                     }
                 },
@@ -640,6 +764,11 @@ impl Executor {
             let provider = route
                 .as_ref()
                 .map_or(&self.provider, |route| &route.provider);
+            let local_estimator = LocalEstimator::new(self.request_options.replay_thinking);
+            let estimator = route
+                .as_ref()
+                .and_then(|route| route.estimator.as_deref())
+                .unwrap_or(&local_estimator);
             let admission = route
                 .as_ref()
                 .map_or(&self.admission, |route| &route.permit);
@@ -701,6 +830,13 @@ impl Executor {
                 drop(permit);
                 continue;
             }
+            // A `[security]` change made while the request waited reaches it
+            // too: the loop top reconciles the system section first, and the
+            // request then queues again.
+            if self.current_security() != security {
+                drop(permit);
+                continue;
+            }
             if let Some(gate) = gate {
                 let dispatch = tokio::select! {
                     biased;
@@ -715,6 +851,7 @@ impl Executor {
                     return self.block(lease, reason).await;
                 }
             }
+            admission_span.finish();
             if stop.is_cancelled() {
                 drop(permit);
                 return self.pause(lease, BOUNDARY_PAUSE).await;
@@ -801,19 +938,28 @@ impl Executor {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
-                // The route can change between retries, so the ceiling and
-                // the fixed prompt costs are recomputed on every pass.
-                let mut policy = self.policy;
-                policy.replay_thinking = self.request_options.replay_thinking;
-                policy = match policy
-                    .with_ceiling(route.as_ref().and_then(|route| route.context_tokens))
-                {
-                    Ok(policy) => policy,
-                    Err(error) => {
-                        drop(permit);
-                        return self.block(lease, error.to_string()).await;
-                    }
+                // The route can change between retries, so the ceilings and
+                // the fixed prompt costs are recomputed on every pass. A
+                // local route's generation ceiling bounds the chat's, and a
+                // chat is never told to choose a ceiling the generation
+                // cannot offer. A route with its own policy, such as an
+                // external model's, keeps its own window.
+                let mut base = self.policy;
+                base.replay_thinking = self.request_options.replay_thinking;
+                let (maximum, mut policy) = match route.as_ref().and_then(|route| route.policy) {
+                    Some(policy) => (base, policy),
+                    None => match base.with_ceilings(
+                        route.as_ref().and_then(|route| route.context_limit),
+                        route.as_ref().and_then(|route| route.context_tokens),
+                    ) {
+                        Ok(ceilings) => ceilings,
+                        Err(error) => {
+                            drop(permit);
+                            return self.block(lease, error.to_string()).await;
+                        }
+                    },
                 };
+                policy.replay_thinking = self.request_options.replay_thinking;
                 // Every pass: after admission, after a compaction and after a
                 // capacity retry, so a change made while the request waited
                 // reaches it.
@@ -850,31 +996,64 @@ impl Executor {
                 // request are computed from the context.
                 self.tell(lease, &mut loaded, &mut notice, prepared_permissions)
                     .await?;
+                // The request and its costs read the setting once per pass.
+                let block_images = self.images_blocked();
+                let mut costs = perf::time(perf::Kind::ContextCosts, || {
+                    if block_images {
+                        blocked_image_costs(&loaded.projection, estimator)
+                    } else {
+                        context_costs(
+                            &loaded.projection,
+                            &self.blobs,
+                            provider.image_tokens(),
+                            estimator,
+                            &mut image_sizes,
+                        )
+                    }
+                });
                 let mut options = self.request_options.clone();
+                options.block_images = block_images;
                 if let Some(route) = &route {
                     options.reasoning = route.reasoning;
                 }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
-                let mut costs = context_costs(
-                    &loaded.projection,
-                    &self.blobs,
-                    provider.profile().image_tokens,
-                    &mut image_sizes,
+                self.mark_options(&mut options, &security, provider);
+                neutralised = options.control_tokens;
+                let fixed = FixedPrompt::new(
+                    provider,
+                    route
+                        .as_ref()
+                        .and_then(|route| route.model.as_deref())
+                        .unwrap_or(provider.model()),
+                    &loaded.projection.system,
+                    &options,
                 );
-                let fixed = FixedPrompt::new(provider, &loaded.projection.system, &options);
-                let mut counted = false;
-                if let Some(tokens) = self.fixed_counts.get(&fixed) {
-                    costs.fixed = costs.fixed.with_counted_prompt(tokens);
-                    counted = true;
-                } else if policy.ceiling_shortfall(self.policy, costs.fixed).is_some() {
-                    // The estimate leaves no room for a summary. Where the
-                    // engine counts tokens, count before refusing the chat.
+                // A route with its own policy suggests among its model's
+                // choices; a local ceiling among powers of two up to the
+                // generation's ceiling.
+                let choices = route
+                    .as_ref()
+                    .filter(|route| route.policy.is_some())
+                    .map(|route| route.larger_policies.as_slice());
+                let shortfall = |policy: CompactionPolicy, fixed: FixedContextCosts| match choices {
+                    Some(larger) => policy.choice_shortfall(larger, fixed),
+                    None => policy.ceiling_shortfall(maximum, fixed),
+                };
+                if let Some(tokens) = fixed.cached(&self.system_tokens) {
+                    costs.count_system(tokens);
+                } else if costs.fixed.prompt_and_tools() > compaction::MEASURED_SYSTEM_TOKENS
+                    || shortfall(policy, costs.fixed).is_some()
+                {
+                    // A large prompt is counted once, under this permit, so
+                    // compaction plans with what it really costs, and one
+                    // whose estimate leaves no room for a summary is counted
+                    // before the chat is refused. Only a local engine counts.
+                    if provider.supports_token_counting() {
+                        progress.phase(TurnPhase::CountingTokens);
+                    }
                     match self.count_fixed(provider, &fixed, signals).await {
-                        FixedCount::Counted(tokens) => {
-                            costs.fixed = costs.fixed.with_counted_prompt(tokens);
-                            counted = true;
-                        }
+                        FixedCount::Counted(tokens) => costs.count_system(tokens),
                         FixedCount::Unavailable => {}
                         FixedCount::Cancelled => {
                             drop(permit);
@@ -887,24 +1066,33 @@ impl Executor {
                         }
                     }
                 }
+                policy = policy.with_fixed_costs(costs.fixed);
                 // Before any request or compaction: compaction never removes
                 // these costs, so a chat they leave no room in cannot run.
-                if let Some(reason) = policy.ceiling_shortfall(self.policy, costs.fixed) {
+                if let Some(reason) = shortfall(policy, costs.fixed) {
                     drop(permit);
                     let reason = self.fixed_shortfall_reason(
                         reason,
                         &loaded.projection.system,
                         costs.fixed,
-                        counted,
+                        // A route with its own policy serves a model other
+                        // than the executor's, which `[execution]` does not
+                        // configure.
+                        (costs.system_counted, choices.is_none()),
                     );
                     return self.block(lease, reason).await;
                 }
-                if retry.compact_first && !retry.recovered_capacity {
+                // Only a compaction started this; without automatic
+                // compaction an overflow blocks before one begins. The
+                // policy is fixed for the whole run, so the last check is
+                // defensive: it keeps a policy that turned automatic
+                // compaction off between passes from compacting here.
+                if retry.compact_first && !retry.recovered_capacity && policy.automatic() {
                     retry.compact_first = false;
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, &fixed),
+                            (lease, provider, estimator, &fixed),
                             &loaded,
                             policy,
                             &costs,
@@ -931,17 +1119,37 @@ impl Executor {
                         }
                     }
                 }
+                let mut prepare_span = perf::span(perf::Kind::PrepareRequest);
                 let request =
                     match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
                         Ok(request) => request,
                         Err(error) => {
+                            drop(prepare_span);
                             if matches!(error, bridge::BridgeError::Limit(_))
                                 && !retry.recovered_capacity
                             {
+                                if !policy.automatic() {
+                                    drop(permit);
+                                    // Compaction is the advice only where it
+                                    // would remove the excess; a newest
+                                    // message over the limit blocks with the
+                                    // limit, as it does after compaction.
+                                    let reason = if self.compaction_clears_limit(
+                                        &loaded,
+                                        policy,
+                                        &costs,
+                                        (estimator, &options),
+                                    ) {
+                                        AUTO_COMPACTION_OFF_REASON.to_owned()
+                                    } else {
+                                        error.to_string()
+                                    };
+                                    return self.block(lease, reason).await;
+                                }
                                 progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
-                                        (lease, provider, &fixed),
+                                        (lease, provider, estimator, &fixed),
                                         &loaded,
                                         policy,
                                         &costs,
@@ -972,47 +1180,56 @@ impl Executor {
                             return self.block(lease, error.to_string()).await;
                         }
                     };
-                let fallback = compaction::estimate_messages_for_context(
-                    &loaded.projection.messages,
-                    policy.replay_thinking,
-                )
-                .tokens
-                .saturating_add(costs.total());
+                let estimate = estimator.request_tokens(&loaded.projection, &costs);
+                let fallback = estimate.tokens;
+                prepare_span.items(usize::try_from(fallback).unwrap_or(usize::MAX));
+                prepare_span.finish();
                 let mut input_tokens = fallback;
-                if provider.supports_token_counting() {
+                // An external model is counted only without a usage anchor,
+                // and a failed count falls back to the estimate (EP §5.5).
+                let on_demand = !provider.supports_token_counting()
+                    && estimate.method != EstimateMethod::Anchored
+                    && provider.counts_unanchored();
+                if provider.supports_token_counting() || on_demand {
                     progress.phase(TurnPhase::CountingTokens);
                     let count = tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => { drop(permit); return self.pause(lease, "turn cancelled during token counting").await; }
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
-                        count = provider.count_tokens(&request) => count,
+                        count = perf::timed_with(perf::Kind::CountTokens, || provider.count_tokens(&request), |count| count.input_tokens) => count,
                     };
+                    if let (Err(error), Some(gate)) = (&count, gate)
+                        && is_capacity(error)
+                        && !std::mem::replace(&mut retry.reported_capacity, true)
+                    {
+                        gate.capacity_error(fallback, error);
+                    }
                     match count {
                         Ok(count) => {
                             input_tokens = count.input_tokens;
-                            if let Some(capacity) = count
-                                .backend_max_model_len
-                                .filter(|limit| *limit < policy.context_window)
-                            {
-                                policy = match CompactionPolicy::for_capacity(
-                                    capacity,
-                                    policy.provider_max_output_tokens,
-                                ) {
-                                    Ok(policy) => policy,
-                                    Err(error) => {
-                                        drop(permit);
-                                        return self.block(lease, error.to_string()).await;
-                                    }
-                                };
-                                policy.replay_thinking = self.request_options.replay_thinking;
-                            }
+                            // A smaller real window keeps the overrides.
+                            policy = match policy.with_ceiling(count.backend_max_model_len) {
+                                Ok(policy) => policy.with_fixed_costs(costs.fixed),
+                                Err(error) => {
+                                    drop(permit);
+                                    return self.block(lease, error.to_string()).await;
+                                }
+                            };
                         }
-                        Err(error) if error.kind == ErrorKind::Unsupported => {}
+                        // A count that finds the request over the window
+                        // compacts at once, also for an external model,
+                        // rather than sending a request that must fail.
                         Err(error) if is_capacity(&error) && !retry.recovered_capacity => {
+                            if !policy.automatic() {
+                                drop(permit);
+                                return self
+                                    .block(lease, compaction_off_reason(policy, &costs))
+                                    .await;
+                            }
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
-                                    (lease, provider, &fixed),
+                                    (lease, provider, estimator, &fixed),
                                     &loaded,
                                     policy,
                                     &costs,
@@ -1040,6 +1257,18 @@ impl Executor {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
+                        // A credential command that failed would fail the
+                        // request too, after running again: the turn ends
+                        // here, after the command's own attempts (EP §4.2.5).
+                        Err(error) if on_demand && error.is_credential_command_failure() => {
+                            break Attempt::Generated(Generation::Interrupted {
+                                partial: PartialResponse::default(),
+                                error,
+                            });
+                        }
+                        // Otherwise an external model's failed count falls
+                        // back to the estimate (EP §5.5).
+                        Err(error) if error.kind == ErrorKind::Unsupported || on_demand => {}
                         // Counting belongs to the request, so any other
                         // failure is a failed attempt without output, kept
                         // and retried or finished as a generation's would be.
@@ -1051,8 +1280,18 @@ impl Executor {
                         }
                     }
                 }
-                if input_tokens > policy.trigger_tokens() && !retry.recovered_capacity {
-                    let reason = if fallback > policy.trigger_tokens() {
+                // A Responses chat also compacts at its item trigger, well
+                // below the API's item cap (EP §7.4), summarizing all but
+                // the newest message or tool group, as for any other bound
+                // that is not a token count.
+                let over_items = provider.reaches_item_trigger(&request);
+                if (input_tokens > policy.trigger_tokens() || over_items)
+                    && !retry.recovered_capacity
+                    && policy.automatic()
+                {
+                    let reason = if over_items {
+                        CompactionReason::RequestLimit
+                    } else if fallback > policy.trigger_tokens() {
                         CompactionReason::Threshold
                     } else {
                         CompactionReason::CapacityRecovery
@@ -1060,7 +1299,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, &fixed),
+                            (lease, provider, estimator, &fixed),
                             &loaded,
                             policy,
                             &costs,
@@ -1084,12 +1323,12 @@ impl Executor {
                 }
                 if input_tokens.saturating_add(policy.output_tokens) > policy.context_window {
                     drop(permit);
-                    return self
-                        .block(
-                            lease,
-                            "context still exceeds model capacity after compaction",
-                        )
-                        .await;
+                    let reason = if policy.automatic() {
+                        "context still exceeds model capacity after compaction".to_owned()
+                    } else {
+                        compaction_off_reason(policy, &costs)
+                    };
+                    return self.block(lease, reason).await;
                 }
                 if !self
                     .still_prepared(&loaded, prepared_permissions, &prepared_filter)
@@ -1099,13 +1338,20 @@ impl Executor {
                     continue;
                 }
                 let mut request = request;
-                request.max_output_tokens =
-                    Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                request.max_output_tokens = provider
+                    .request_output_tokens(policy.output_tokens, input_tokens)
+                    .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
                 notice.sent();
                 requests = requests.saturating_add(1);
                 let generation = self
                     .generate(provider, request, &stop, revoked, progress)
                     .await;
+                if let (Generation::Interrupted { error, .. }, Some(gate)) = (&generation, gate)
+                    && is_capacity(error)
+                    && !std::mem::replace(&mut retry.reported_capacity, true)
+                {
+                    gate.capacity_error(input_tokens, error);
+                }
                 if let Generation::Interrupted { partial, error } = &generation
                     && is_capacity(error)
                     && !retry.recovered_capacity
@@ -1114,16 +1360,22 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            partial,
+                            (partial, provider.model()),
                             &error.to_string(),
                             Some(attempt_failure(error, None)),
                         )
                         .await?;
                     }
+                    if !policy.automatic() {
+                        drop(permit);
+                        return self
+                            .block(lease, compaction_off_reason(policy, &costs))
+                            .await;
+                    }
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, &fixed),
+                            (lease, provider, estimator, &fixed),
                             &loaded,
                             policy,
                             &costs,
@@ -1161,8 +1413,7 @@ impl Executor {
                     }
                     let has_tools = !response.tool_calls.is_empty();
                     let mut message =
-                        match bridge::assistant_message(response, provider.profile().model.clone())
-                        {
+                        match bridge::assistant_message(response, provider.model().to_owned()) {
                             Ok(message) => message,
                             Err(error) => return self.block(lease, error.to_string()).await,
                         };
@@ -1217,8 +1468,14 @@ impl Executor {
                         } else {
                             error.to_string()
                         };
-                        self.persist_partial(lease, &mut loaded.branch, &partial, &reason, None)
-                            .await?;
+                        self.persist_partial(
+                            lease,
+                            &mut loaded.branch,
+                            (&partial, provider.model()),
+                            &reason,
+                            None,
+                        )
+                        .await?;
                         return if engine_stopped {
                             self.block(lease, reason).await
                         } else {
@@ -1248,7 +1505,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            partial,
+                            (partial, provider.model()),
                             &failure.reason,
                             Some(attempt_failure(&failure.error, None)),
                         )
@@ -1274,7 +1531,7 @@ impl Executor {
                 self.persist_partial(
                     lease,
                     &mut loaded.branch,
-                    partial,
+                    (partial, provider.model()),
                     &failure.reason,
                     Some(attempt_failure(&failure.error, retry_attempt)),
                 )
@@ -1303,11 +1560,8 @@ impl Executor {
     /// The store checks both and completes the run in one transaction, and
     /// counts the step that ended toward update-only exchanges.
     async fn final_boundary(&self, lease: RunLease) -> Result<FinalBoundary, ExecutorError> {
-        match self
-            .journal
-            .advance_input(lease, InputBoundary::Final)
-            .await?
-        {
+        let advance = || self.journal.advance_input(lease, InputBoundary::Final);
+        match perf::timed(perf::Kind::Commit, advance).await? {
             InputAdvance::Appended => Ok(FinalBoundary::Steered),
             InputAdvance::Mail => Ok(FinalBoundary::Mail),
             InputAdvance::Finished(run) => Self::completed(run).map(FinalBoundary::Finished),
@@ -1407,19 +1661,118 @@ impl Executor {
         }
     }
 
-    fn custom_prompt_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+    /// `[security]` now: the sampler's value, or every defense off.
+    pub(crate) fn current_security(&self) -> SecurityPreferences {
+        self.security
+            .as_ref()
+            .map_or(SecurityPreferences::OFF, |current| current())
+    }
+
+    fn marker_key(&self) -> crate::untrusted::MarkerKey {
+        static PROCESS_KEY: std::sync::OnceLock<crate::untrusted::MarkerKey> =
+            std::sync::OnceLock::new();
+        self.marker_key.clone().unwrap_or_else(|| {
+            PROCESS_KEY
+                .get_or_init(crate::untrusted::MarkerKey::random)
+                .clone()
+        })
+    }
+
+    /// Adds data marking and control-token neutralisation to a request's
+    /// options under `[security]`.
+    fn mark_options(
+        &self,
+        options: &mut RequestOptions,
+        security: &SecurityPreferences,
+        provider: &ModelProvider,
+    ) {
+        options.marking = crate::untrusted::Marking::from_preferences(security, &self.marker_key());
+        options.control_tokens = if security.marks() {
+            provider.control_tokens()
+        } else {
+            None
+        };
+    }
+
+    fn system_override_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
         let previous = projection
             .system
             .sections
             .iter()
-            .find(|(name, _)| name == "custom_prompt")
+            .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
             .map(|(_, value)| value);
-        let desired = (!self.custom_system_prompt.is_empty()).then_some(&self.custom_system_prompt);
+        let desired = self
+            .system_override
+            .as_ref()
+            .filter(|text| !text.is_empty());
         if previous != desired {
             patch
                 .sections
-                .push(("custom_prompt".into(), desired.cloned()));
+                .push((SYSTEM_OVERRIDE_SECTION.into(), desired.cloned()));
         }
+    }
+
+    fn custom_prompt_patch(
+        &self,
+        projection: &NativeProjection,
+        patch: &mut SystemPatch,
+        security: &SecurityPreferences,
+    ) {
+        let previous = projection
+            .system
+            .sections
+            .iter()
+            .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
+            .map(|(_, value)| value.as_str());
+        let instructions = self.project_instructions.form(security.marks());
+        let desired = [self.custom_system_prompt.as_str(), instructions]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let desired = (!desired.is_empty()).then_some(desired);
+        if previous != desired.as_deref() {
+            patch.sections.push((CUSTOM_PROMPT_SECTION.into(), desired));
+        }
+    }
+}
+
+/// Reconciles the `untrusted_data` section with `[security]`. A delegated
+/// agent's ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+/// so the sentence comes and goes with the section.
+fn untrusted_section_patch(
+    projection: &NativeProjection,
+    patch: &mut SystemPatch,
+    security: &SecurityPreferences,
+    delegated: bool,
+) {
+    let name = crate::untrusted::SECTION_NAME;
+    let previous = projection
+        .system
+        .sections
+        .iter()
+        .find(|(section, _)| section == name)
+        .map(|(_, value)| value.as_str());
+    let desired = security.section().then(|| {
+        let mut text = crate::untrusted::section_text(security.marks());
+        if delegated {
+            text.push_str("\n\n");
+            text.push_str(crate::untrusted::CHILD_SENTENCE);
+        }
+        text
+    });
+    if previous != desired.as_deref() {
+        patch.sections.push((name.into(), desired));
+    }
+}
+
+/// Why a request that needs compaction blocks while automatic compaction is
+/// off: the system prompt and tools, when no compaction could make room for
+/// them, else the setting.
+fn compaction_off_reason(policy: CompactionPolicy, costs: &ContextCosts) -> String {
+    match policy.check_fixed_fit(costs) {
+        Ok(()) => AUTO_COMPACTION_OFF_REASON.to_owned(),
+        Err(error) => error.to_string(),
     }
 }
 
@@ -1441,7 +1794,7 @@ fn framed_since_reply(projection: &NativeProjection, framing: &str) -> bool {
         if message
             .content
             .iter()
-            .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(framing)))
+            .any(|block| matches!(block, ContentBlock::Text { text, .. } if text.contains(framing)))
         {
             return true;
         }

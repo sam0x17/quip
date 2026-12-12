@@ -361,6 +361,7 @@ fn start<F: FnMut(Visit<'_>, &mut App)>(
                 thinking: "high".into(),
                 context_tokens: 1_048_576,
                 automatic_compaction: true,
+                context_policy: None,
             }),
             clock: Clock::Fixed {
                 since_start: Duration::ZERO,
@@ -401,7 +402,7 @@ fn walk(
     appearance: Appearance,
     visit: impl FnMut(Visit<'_>, &mut App),
 ) {
-    let (fixture, root, child, mut walk) = start(palette, fullscreen, appearance, visit);
+    let (fixture, root, child, mut walk) = start(palette, fullscreen, appearance.clone(), visit);
     // An edit on a change row needs no patch until Ctrl+O shows its box.
     let boxed = !appearance.collapse.changes;
 
@@ -539,14 +540,14 @@ fn baseline_screens_match_their_goldens() {
     let mut goldens = Goldens::new();
     let mut painted = 0;
     for (width, height) in SIZES {
-        walk(TestPalette::Dark, true, Appearance::pi(), |visit, app| {
+        walk(TestPalette::Dark, true, Appearance::full(), |visit, app| {
             if let Visit::Screen(name) = visit {
                 let styles = goldens.check(&format!("baseline-{name}"), app, width, height);
                 painted += assert_backgrounds(name, (width, height), &styles);
             }
         });
     }
-    walk(TestPalette::Dark, true, Appearance::pi(), |visit, app| {
+    walk(TestPalette::Dark, true, Appearance::full(), |visit, app| {
         if let Visit::Screen(name) = visit
             && let Some((_, (width, height))) = TALL.iter().find(|(tall, _)| *tall == name)
         {
@@ -559,7 +560,7 @@ fn baseline_screens_match_their_goldens() {
     walk(
         TestPalette::Fallback,
         true,
-        Appearance::pi(),
+        Appearance::full(),
         |visit, app| {
             if let Visit::Screen(name) = visit {
                 goldens.check(&format!("baseline-{name}"), app, width, height);
@@ -583,7 +584,7 @@ const COMPACT: [&str; 6] = [
 /// The same walk with the default appearance: calls are rows, an edit has
 /// its counts and no diff until Ctrl+O shows its box, and hidden thinking in
 /// messages of folded calls draws nothing. The running build is a live row;
-/// the agent tools keep Pi's boxes until a later batch.
+/// the agent tools keep their full boxes until a later batch.
 #[test]
 fn compact_screens_match_their_goldens() {
     let mut goldens = Goldens::new();
@@ -610,7 +611,7 @@ fn compact_screens_match_their_goldens() {
 /// Ctrl+T, the child's chat and a terminal resize (TX-16). After every draw
 /// the terminal, scrollback included, shows exactly the document. Changes
 /// above the rewind window, such as Ctrl+O or a diff that grows an edit
-/// drawn earlier, and the resize take Pi's full render.
+/// drawn earlier, and the resize take the upstream full render.
 #[test]
 fn regular_mode_shows_the_document_after_every_draw() {
     for ((size, resized), appearance) in [
@@ -619,14 +620,14 @@ fn regular_mode_shows_the_document_after_every_draw() {
         ((120, 240), (120, 200)),
     ]
     .into_iter()
-    .flat_map(|sizes| [(sizes, Appearance::pi()), (sizes, Appearance::default())])
+    .flat_map(|sizes| [(sizes, Appearance::full()), (sizes, Appearance::default())])
     {
         let mut replay = Replay::new(size.0, size.1);
         let (mut current, mut draws, mut full) = (size, 0, 0);
         walk(
             TestPalette::Dark,
             false,
-            appearance,
+            appearance.clone(),
             |visit, app| match visit {
                 Visit::Step => {
                     let (width, height) = current;
@@ -660,14 +661,17 @@ fn regular_mode_shows_the_document_after_every_draw() {
 /// Closing a long picker shrinks the document, so fewer than `height - 1`
 /// of its rows stay on screen. Typing then changes rows inside that smaller
 /// window and is drawn exactly. Ctrl+T then changes rows in scrollback,
-/// which takes Pi's full render, and typing after it is drawn in place.
+/// which takes the upstream full render, and typing after it is drawn in place.
 #[test]
 fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
     let (width, height) = (80, 24);
     let replay = RefCell::new(Replay::new(width, height));
     let last = RefCell::new(None);
-    let (fixture, root, child, mut walk) =
-        start(TestPalette::Dark, false, Appearance::pi(), |visit, app| {
+    let (fixture, root, child, mut walk) = start(
+        TestPalette::Dark,
+        false,
+        Appearance::full(),
+        |visit, app| {
             let Visit::Step = visit else {
                 return;
             };
@@ -679,7 +683,8 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
                 panic!("{plan:?}: {problem}");
             }
             last.replace(Some(plan));
-        });
+        },
+    );
     walk.attach(&child, &fixture.child);
     let mut rows = vec![picker_row(
         &root,
@@ -718,14 +723,17 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
 /// back to its front face, while its rows can still be rewritten, so no
 /// turned frame freezes into scrollback. Quitting then rewrites no row in
 /// scrollback and takes no full render, which would clear the terminal's
-/// scrollback; Pi does not draw on exit at all.
+/// scrollback; upstream does not draw on exit at all.
 #[test]
 fn regular_mode_rests_the_logo_before_it_leaves_the_screen_and_quits_without_a_full_render() {
     let (width, height) = (100, 30);
     let replay = RefCell::new(Replay::new(width, height));
     let last = RefCell::new(None);
-    let (fixture, root, _child, mut walk) =
-        start(TestPalette::Dark, false, Appearance::pi(), |visit, app| {
+    let (fixture, root, _child, mut walk) = start(
+        TestPalette::Dark,
+        false,
+        Appearance::full(),
+        |visit, app| {
             let Visit::Step = visit else {
                 return;
             };
@@ -737,7 +745,8 @@ fn regular_mode_rests_the_logo_before_it_leaves_the_screen_and_quits_without_a_f
                 panic!("{plan:?}: {problem}");
             }
             last.replace(Some(plan));
-        });
+        },
+    );
     walk.attach(&root, &[]);
     let front = walk.app.inline_document(width, height)[..5].to_vec();
     assert!(walk.app.logo_visible);
@@ -774,8 +783,11 @@ fn regular_mode_rests_the_logo_before_it_leaves_the_screen_and_quits_without_a_f
 fn regular_mode_rests_a_turning_logo_on_exit_in_place() {
     let (width, height) = (100, 30);
     let replay = RefCell::new(Replay::new(width, height));
-    let (_fixture, root, _child, mut walk) =
-        start(TestPalette::Dark, false, Appearance::pi(), |visit, app| {
+    let (_fixture, root, _child, mut walk) = start(
+        TestPalette::Dark,
+        false,
+        Appearance::full(),
+        |visit, app| {
             let Visit::Step = visit else {
                 return;
             };
@@ -783,7 +795,8 @@ fn regular_mode_rests_a_turning_logo_on_exit_in_place() {
             let mut replay = replay.borrow_mut();
             replay.draw(lines.clone());
             app.inline_drawn(width, lines.len() - replay.rows_on_screen());
-        });
+        },
+    );
     walk.attach(&root, &[]);
     walk.app.logo_frame = render::LOGO_FRAMES / 2;
     walk.step();

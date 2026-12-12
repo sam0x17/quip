@@ -19,9 +19,11 @@ impl Executor {
         existing: Option<&ToolInvocation>,
         (cancellation, stop): (Cancellation, &Cancellation),
         answer: Option<AnswerTools>,
+        neutralised: Option<&'static [&'static str]>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
+        let mut dispatch_span = perf::span(perf::Kind::ToolDispatch);
         let active_skills = if name == "load_skill" {
             self.active_skills(branch.id).await?
         } else {
@@ -125,13 +127,18 @@ impl Executor {
                     return Ok(None);
                 }
                 // Nothing has started, so a boundary pause ends the wait.
+                // The wait is not dispatch work: it lies outside the span,
+                // as a model request's wait for the settings does, and the
+                // dispatch goes on in a new span.
                 Dispatch::Hold { keys, .. } => {
+                    dispatch_span.finish();
                     if let Some(outcome) = self
                         .hold(lease, keys, (&cancellation, Some(stop), None), progress)
                         .await?
                     {
                         return Ok(Some(outcome));
                     }
+                    dispatch_span = perf::span(perf::Kind::ToolDispatch);
                 }
             }
         };
@@ -152,7 +159,17 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        dispatch_span.finish();
         progress.tool(&tool.call_id, &name, &arguments);
+        // The model saw the spellings its request neutralised and may copy
+        // them into its arguments; the tool gets the raw text. A route that
+        // neutralised nothing restores nothing, so a Claude or Codex argument
+        // keeps a zero-width space it really holds. The journal keeps the
+        // arguments as generated.
+        let mut arguments = arguments;
+        if let Some(tokens) = neutralised {
+            quip_models::control_tokens::restore_json(&mut arguments, tokens);
+        }
         let mut context = self.tool_context.clone();
         context.artifacts = Arc::new(StoredArtifacts(self.blobs.clone()));
         context.process_observer = Arc::new(JournalObserver {
@@ -165,11 +182,13 @@ impl Executor {
         let worker_cancellation = cancellation.child_token();
         let guard = ToolDropGuard(worker_cancellation.clone());
         let handle = tokio::runtime::Handle::current();
+        let handoff = perf::Handoff::current();
         // The worker owns the journal through effect cleanup AND settlement.
         // Dropping its caller cancels the token; the worker still records its
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
-            handle.block_on(async move {
+            handle.block_on(handoff.scope(move || async move {
+                let execute_span = perf::span(perf::Kind::ToolExecute);
                 // Again, for a change in the moment since the check above.
                 // An answer run's own limits come first, as they did there.
                 let refused = if let Some(tools) = answer
@@ -220,11 +239,14 @@ impl Executor {
                         .execute(&name, arguments, &context, worker_cancellation)
                         .await
                 };
+                execute_span.end(result.is_ok());
+                let settle_span = perf::span(perf::Kind::ToolSettle);
                 let outcome = owner
                     .finish_tool(lease, &mut worker_branch, tool, result)
                     .await;
+                settle_span.end(outcome.is_ok());
                 (worker_branch, outcome)
-            })
+            }))
         });
         let (updated, outcome) = worker
             .await
@@ -316,6 +338,9 @@ impl Executor {
         id: ToolInvocationId,
         mut outcome: ToolOutcome,
     ) -> Result<(), ExecutorError> {
+        if let Some(secrets) = &self.secrets {
+            secrets.redact_outcome(&mut outcome);
+        }
         outcome.content = self.bound_content(outcome.content)?;
         if serialized_size(&outcome.structured_content, 32 * 1024).is_none() {
             let bytes = serde_json::to_vec(&outcome.structured_content)
@@ -363,7 +388,12 @@ impl Executor {
         tool: &ToolInvocation,
         result: &ToolResult,
     ) -> Result<(), ExecutorError> {
-        let bytes = serde_json::to_vec(result)
+        let mut result = result.clone();
+        if let Some(secrets) = &self.secrets {
+            secrets.redact_content(&mut result.content);
+            secrets.redact_json(&mut result.structured_content);
+        }
+        let bytes = serde_json::to_vec(&result)
             .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
         let source = self
             .blobs
@@ -577,6 +607,7 @@ pub(super) fn pending_calls(
                 call_id,
                 name,
                 arguments,
+                ..
             } if !results.contains(call_id.as_str()) => {
                 Some((call_id.clone(), name.clone(), arguments.clone()))
             }

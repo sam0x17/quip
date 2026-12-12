@@ -667,11 +667,11 @@ fn turn(store: &mut Store, session: &Session, call_id: &str, name: &str, structu
         session,
         Some(&run),
         Message {
-            content: vec![ContentBlock::ToolCall {
-                call_id: call_id.into(),
-                name: name.into(),
-                arguments: json!({"path": "src/lib.rs"}),
-            }],
+            content: vec![ContentBlock::tool_call(
+                call_id,
+                name,
+                json!({"path": "src/lib.rs"}),
+            )],
             ..Message::text(Role::Assistant, "")
         },
     );

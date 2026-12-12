@@ -899,6 +899,8 @@ fn failed_attempt_nodes_need_bounded_diagnostics() {
         message: "Service Unavailable".into(),
         cause: Some(TransientCause::ServerError),
         retry_attempt: Some(1),
+        status: Some(529),
+        provider_code: Some("overloaded_error".into()),
     };
     let CommandResult::Node { node, .. } = store
         .execute(&append(accepted.clone(), 0), 20)
@@ -922,6 +924,26 @@ fn failed_attempt_nodes_need_bounded_diagnostics() {
         },
         AttemptFailure {
             retry_attempt: Some(MAX_MODEL_RETRIES + 1),
+            ..accepted.clone()
+        },
+        AttemptFailure {
+            provider_code: Some(String::new()),
+            ..accepted.clone()
+        },
+        AttemptFailure {
+            provider_code: Some("x".repeat(MAX_PROVIDER_CODE_CHARS + 1)),
+            ..accepted.clone()
+        },
+        AttemptFailure {
+            provider_code: Some("two words".into()),
+            ..accepted.clone()
+        },
+        AttemptFailure {
+            provider_code: Some("\u{1b}[2Jcleared".into()),
+            ..accepted.clone()
+        },
+        AttemptFailure {
+            provider_code: Some("café".into()),
             ..accepted.clone()
         },
     ] {

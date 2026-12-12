@@ -1,15 +1,19 @@
-//! Chat-local model controls based on Pi 1.8.0's selectors and shortcuts.
-//! See ../../PI-LICENSE for the upstream MIT notice.
+//! Chat-local model controls based on the upstream 1.8.0 selectors and shortcuts.
+//! See ../../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
 //! `/model` opens one panel for the model, its reasoning effort, and the
 //! chat's context ceiling. `/effort` opens the same panel on the effort row.
+//! `/thinking` opens the thinking selector, where Ctrl+S sets the chat's
+//! level, as Enter does, and opens the default thinking level for new chats
+//! in `/settings` on that level.
 
-use super::{App, input::dialog_key, render::format_tokens};
-use crate::{editor::Editor, network::Action, palette::role, transcript::safe_text};
+use super::{App, input::dialog_key, keys, render::format_tokens};
+use crate::{editor::Editor, network::Action, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
-    ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile, ReasoningLevel,
-    SessionId, fuzzy::fuzzy_filter,
+    ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile,
+    ExternalProviderId, ProviderState, ReasoningLevel, SessionId, ThinkingLevel,
+    fuzzy::fuzzy_filter,
 };
 use ratatui::{
     style::Modifier,
@@ -17,6 +21,14 @@ use ratatui::{
 };
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
+
+// Without a probed terminal, the fallback styles give `dim`, `muted` and
+// every other neutral role the same DIM style, so unit tests resolve each
+// role to a color of its own to tell which role a line uses.
+#[cfg(not(test))]
+use crate::palette::role;
+#[cfg(test)]
+use tests::role;
 
 const VISIBLE_ITEMS: usize = 10;
 /// Rows the panel draws besides its model list, plus the surrounding dock.
@@ -32,6 +44,16 @@ pub(super) struct Controls {
     effort_alias: bool,
     /// The pending model change came from Ctrl+P, so report it as a switch.
     cycled: bool,
+    /// A hardware probe runs, so the context row is read-only.
+    pub(super) probing: bool,
+    /// The memory mode production runs, from the daemon's capacity status.
+    pub(super) memory: Option<quip_types::MemoryMode>,
+    /// The pending level or effort change came from a level `/settings`
+    /// saved for the chat's model, which reports only a refusal.
+    quiet: bool,
+    /// Why Ctrl+S in `/thinking` could not open `/settings`, which the
+    /// receipt of the chat change it sent reports beside the chat's level.
+    default_refused: Option<String>,
 }
 
 pub(super) enum Request {
@@ -71,16 +93,24 @@ struct Panel {
     /// chat's model. `None` follows the chat's model, including a switch
     /// saved by another client while the panel is open.
     model: Option<String>,
-    effort: ReasoningLevel,
+    /// The effort or level the user moved to, which applies to every model
+    /// clamped to what it offers.
+    effort: String,
     effort_changed: bool,
-    context: usize,
-    context_changed: bool,
+    /// The ceiling the user moved to and the model it is for. Each model has
+    /// its own choices, so a draft for another model is ignored.
+    context: Option<(String, u64)>,
 }
 
 enum Effect {
     Stay,
     Close,
     Change(ChatModelChange),
+    /// Re-run the hardware probe from the context row.
+    Probe,
+    /// Ctrl+S in the thinking selector: the chat's level or effort, and
+    /// where `/settings` saves it as a default.
+    OpenDefault(ChatModelChange),
 }
 
 struct Item {
@@ -100,12 +130,31 @@ impl Controls {
         self.state.as_deref()
     }
 
+    /// Shows a changed `[context].auto_compaction` in the footer at once,
+    /// until the chat's model state is read again.
+    pub(super) fn show_automatic_compaction(&mut self, automatic: bool) {
+        if let Some(state) = &mut self.state {
+            state.display.automatic_compaction = automatic;
+            if let Some(policy) = &mut state.display.context_policy {
+                policy.automatic = automatic;
+            }
+        }
+    }
+
     pub(super) fn reasoning_visible(&self) -> bool {
         self.state.as_ref().is_none_or(|state| {
-            thinking_levels(state)
-                .iter()
-                .any(|level| *level != ReasoningLevel::Off)
+            !current_efforts(state).is_empty()
+                || thinking_levels(state)
+                    .iter()
+                    .any(|level| *level != ReasoningLevel::Off)
         })
+    }
+
+    /// The row label of the chat's model, `claude-opus-5-5` for
+    /// `claude/claude-opus-5-5` (EP §6.1, §6.6).
+    pub(super) fn model_label(&self) -> Option<&str> {
+        let state = self.state.as_ref()?;
+        current_model(state).map(ChatModel::label)
     }
 
     pub(super) fn multiple_providers(&self) -> bool {
@@ -168,6 +217,28 @@ impl App {
             Request::Thinking(query) if query.is_empty() => {
                 self.open_model_modal(Mode::Thinking, "");
                 return;
+            }
+            Request::Effort(query) | Request::Thinking(query)
+                if current_model(state).is_some_and(|model| model.external.is_some()) =>
+            {
+                let noun = if effort_request { "effort" } else { "thinking" };
+                let efforts = current_efforts(state);
+                let Some(effort) = efforts
+                    .iter()
+                    .find(|effort| effort.eq_ignore_ascii_case(&query))
+                else {
+                    self.status = if efforts.is_empty() {
+                        "Current model does not support reasoning effort.".into()
+                    } else {
+                        format!(
+                            "Unknown {noun} level \"{}\". Available levels: {}.",
+                            safe_text(&query),
+                            efforts.join(", ")
+                        )
+                    };
+                    return;
+                };
+                ChatModelChange::Effort(Some(effort.clone()))
             }
             Request::Effort(query) | Request::Thinking(query) => {
                 let noun = if effort_request { "effort" } else { "thinking" };
@@ -236,6 +307,20 @@ impl App {
                     None => switch,
                 }
             }
+            Request::CycleThinking
+                if current_model(state).is_some_and(|model| model.external.is_some()) =>
+            {
+                // Shift+Tab walks the model's efforts (EP §6.3).
+                let efforts = current_efforts(state);
+                let selected = efforts
+                    .iter()
+                    .position(|effort| *effort == state.display.thinking);
+                let Some(next) = cycle_index(selected, efforts.len(), false) else {
+                    self.status = "Current model does not support thinking.".into();
+                    return;
+                };
+                ChatModelChange::Effort(Some(efforts[next].clone()))
+            }
             Request::CycleThinking => {
                 let levels = thinking_levels(state);
                 let selected = levels
@@ -290,6 +375,9 @@ impl App {
         modal.select_current(state);
         self.models.modal = Some(modal);
         self.status.clear();
+        // The context row shows whether a probe runs, which may have
+        // started elsewhere.
+        self.probe.check = true;
     }
 
     fn set_chat_model(&mut self, actions: &mpsc::Sender<Action>, change: ChatModelChange) {
@@ -304,6 +392,62 @@ impl App {
         self.models.saving = self.send(actions, action);
         if self.models.saving {
             self.status = "Saving chat model preferences...".into();
+        }
+    }
+
+    /// Whether a change of the chat's model or level, or another request,
+    /// waits for its answer, which a quiet level change does not cut into.
+    pub(super) fn chat_change_pending(&self) -> bool {
+        self.models.saving || self.pending
+    }
+
+    /// Sets the chat's level or effort, `change`, without a status of its
+    /// own, as a level `/settings` saves for the chat's model applies, and
+    /// says whether it sent the change. A change already waiting for its
+    /// receipt keeps the chat's level; the saved level still applies to the
+    /// chats that follow it.
+    pub(super) fn set_chat_thinking_quietly(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        change: ChatModelChange,
+    ) -> bool {
+        if self.chat_change_pending() {
+            return false;
+        }
+        let status = self.status.clone();
+        self.set_chat_model(actions, change);
+        if self.models.saving {
+            self.status = status;
+            self.models.quiet = true;
+        }
+        self.models.saving
+    }
+
+    /// Ctrl+S in the thinking selector: sets the chat's level at once, as
+    /// Enter does, and opens `/settings` on the default thinking level with
+    /// that level selected, so the panel's save stays the only writer of
+    /// `[thinking].default`. A Claude or Codex model's effort, which that
+    /// default does not reach, goes as `ChatModelChange::Effort` and opens
+    /// the model's own page of the thinking level per model instead. When
+    /// `/settings` cannot open, the selector stays until the receipt, and
+    /// the status says why, then adds the chat's level once the receipt is
+    /// in.
+    fn set_default_thinking(&mut self, actions: &mpsc::Sender<Action>, change: ChatModelChange) {
+        let opened = match &change {
+            ChatModelChange::Thinking(level) => self.open_default_thinking((*level).into()),
+            ChatModelChange::Effort(Some(effort)) => {
+                let model = self.models.state().map(|state| state.display.model.clone());
+                model.is_some_and(|model| self.open_model_effort(&model, effort))
+            }
+            _ => false,
+        };
+        let refused = (!opened).then(|| std::mem::take(&mut self.status));
+        self.set_chat_model(actions, change);
+        if let Some(reason) = refused
+            && self.models.saving
+        {
+            self.status = reason.clone();
+            self.models.default_refused = Some(reason);
         }
     }
 
@@ -337,6 +481,10 @@ impl App {
         // another client can arrive first.
         let effort_alias = change.is_some() && std::mem::take(&mut self.models.effort_alias);
         let cycled = change.is_some() && std::mem::take(&mut self.models.cycled);
+        let quiet = change.is_some() && std::mem::take(&mut self.models.quiet);
+        let refused = change
+            .as_ref()
+            .and_then(|_| self.models.default_refused.take());
         if change.is_some() {
             self.models.saving = false;
         }
@@ -357,6 +505,7 @@ impl App {
             }
             return;
         }
+        self.announce_conservative_context();
         let Some(state) = &self.models.state else {
             return;
         };
@@ -367,16 +516,25 @@ impl App {
             }
             Some(ChatModelChange::Model(_)) => {
                 self.models.modal = None;
-                self.status = format!("Model: {}", safe_text(&state.display.model));
+                self.status = format!("Model: {}", safe_text(display_label(state)));
             }
+            Some(ChatModelChange::Thinking(_) | ChatModelChange::Effort(_)) if quiet => {}
             Some(ChatModelChange::Thinking(_)) => {
                 self.models.modal = None;
-                let noun = if effort_alias {
-                    "Effort"
-                } else {
-                    "Thinking level"
+                let level = safe_text(&state.display.thinking);
+                self.status = match refused {
+                    Some(reason) => format!("Thinking level: {level} · {reason}"),
+                    None if effort_alias => format!("Effort: {level}"),
+                    None => format!("Thinking level: {level}"),
                 };
-                self.status = format!("{noun}: {}", safe_text(&state.display.thinking));
+            }
+            Some(ChatModelChange::Effort(_)) => {
+                self.models.modal = None;
+                let effort = safe_text(&state.display.thinking);
+                self.status = match refused {
+                    Some(reason) => format!("Effort: {effort} · {reason}"),
+                    None => format!("Effort: {effort}"),
+                };
             }
             Some(ChatModelChange::Context(_)) => {
                 self.models.modal = None;
@@ -386,7 +544,7 @@ impl App {
                 self.models.modal = None;
                 self.status = format!(
                     "Model: {} · effort {} · context {}",
-                    safe_text(&state.display.model),
+                    safe_text(display_label(state)),
                     safe_text(&state.display.thinking),
                     context_summary(state)
                 );
@@ -396,6 +554,37 @@ impl App {
             }
             None => {}
         }
+    }
+
+    /// Say once per ceiling and reason that the daemon runs an unmeasured
+    /// host's conservative automatic context, what it does to a longer chat
+    /// and how to measure. A daemon that an automatic update restarted with
+    /// a lower ceiling is announced at the next refresh, before the chat's
+    /// next turn compacts it.
+    fn announce_conservative_context(&mut self) {
+        let Some(state) = self.models.state.as_ref() else {
+            return;
+        };
+        if !state.context_conservative || state.context_limit == 0 {
+            // A later return to the fallback is announced again.
+            self.conservative_context = None;
+            return;
+        }
+        let announced = (state.context_limit, state.context_reason.clone());
+        if self.conservative_context.as_ref() == Some(&announced) {
+            return;
+        }
+        let limit = grouped(state.context_limit);
+        let message = format!(
+            "Context ceiling: {limit} tokens, a conservative default until `quip probe` \
+             measures this hardware ({}). A chat longer than {limit} tokens compacts at its \
+             next turn, which replaces older messages with a summary. Run `quip probe` in a \
+             terminal to measure the largest context this hardware holds; the model stops \
+             while it measures.",
+            safe_text(&state.context_reason)
+        );
+        self.conservative_context = Some(announced);
+        self.notice(message);
     }
 
     pub(super) fn apply_requested_chat_model(&mut self, actions: &mpsc::Sender<Action>) {
@@ -412,14 +601,16 @@ impl App {
         };
         let previous = modal.scope_draft().map(<[String]>::to_vec);
         let panel = matches!(modal.mode, Mode::Panel(_));
-        match modal.key(key, state, self.models.saving) {
+        match modal.key(key, state, self.models.saving, self.models.probing) {
             Effect::Stay => {}
+            Effect::Probe => self.open_probe_plan(actions),
             Effect::Close => {
                 self.models.modal = None;
                 if !self.models.saving {
                     self.status.clear();
                 }
             }
+            Effect::OpenDefault(change) => self.set_default_thinking(actions, change),
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
                 // The panel labels thinking as effort.
@@ -444,7 +635,13 @@ impl App {
     ) -> Option<(Vec<Line<'static>>, (u16, u16))> {
         let modal = self.models.modal.as_ref()?;
         let state = self.models.state.as_ref()?;
-        Some(modal.rows(state, width, height))
+        Some(modal.rows(
+            state,
+            width,
+            height,
+            self.models.probing,
+            self.models.memory,
+        ))
     }
 
     pub(super) fn paste_model_search(&mut self, text: &str) {
@@ -474,10 +671,9 @@ impl Panel {
             scoped: !state.preferences.scoped_models.is_empty(),
             focus,
             model: None,
-            effort: parse_level(&state.display.thinking).unwrap_or_default(),
+            effort: state.display.thinking.clone(),
             effort_changed: false,
-            context: current_context_index(state),
-            context_changed: false,
+            context: None,
         }
     }
 
@@ -491,12 +687,13 @@ impl Panel {
         }) {
             self.model = None;
         }
-        if !self.context_changed {
-            self.context = current_context_index(state);
-        }
-        self.context = self
+        if self
             .context
-            .min(state.context_choices.len().saturating_sub(1));
+            .as_ref()
+            .is_some_and(|(id, _)| !state.models.iter().any(|model| model.id == *id))
+        {
+            self.context = None;
+        }
     }
 
     /// The model the effort and context rows apply to and Enter saves.
@@ -507,99 +704,231 @@ impl Panel {
             .or_else(|| current_model(state))
     }
 
-    /// The level shown for `model`: the user's draft clamped to its levels,
-    /// or the level the daemon would choose after switching to it.
-    fn effort_for(&self, state: &ChatModelState, model: &ChatModel) -> Option<ReasoningLevel> {
+    /// The effort shown for `model`: the user's draft clamped to what it
+    /// offers, or what the daemon would choose after switching to it.
+    fn effort_for(&self, state: &ChatModelState, model: &ChatModel) -> Option<String> {
         if self.effort_changed {
-            clamp_level(self.effort, &model.thinking_levels)
+            clamp_effort(&self.effort, model)
         } else {
-            resolved_level(state, model)
+            resolved_effort(state, model)
         }
-    }
-
-    fn has_context(state: &ChatModelState) -> bool {
-        !state.context_choices.is_empty() && state.context_limit > 0
     }
 
     fn step_effort(&mut self, state: &ChatModelState, model: Option<&ChatModel>, forward: bool) {
         let Some(model) = model else {
             return;
         };
-        let levels = &model.thinking_levels;
+        let options = effort_ids(model);
         let Some(current) = self.effort_for(state, model) else {
             return;
         };
-        let index = levels
+        let index = options
             .iter()
-            .position(|level| *level == current)
+            .position(|option| *option == current)
             .unwrap_or(0);
         let next = if forward {
-            (index + 1).min(levels.len() - 1)
+            (index + 1).min(options.len() - 1)
         } else {
             index.saturating_sub(1)
         };
-        if levels[next] != current {
-            self.effort = levels[next];
+        if options[next] != current {
+            self.effort.clone_from(&options[next]);
             self.effort_changed = true;
         }
     }
 
-    fn step_context(&mut self, state: &ChatModelState, forward: bool) {
-        let count = state.context_choices.len();
-        if count == 0 {
+    /// The ceiling the slider shows for `model`: the draft for it, else the
+    /// chat's current one.
+    fn context_tokens(&self, view: &ContextView, model: Option<&ChatModel>) -> u64 {
+        self.context
+            .as_ref()
+            .filter(|(id, _)| model.is_some_and(|model| model.id == *id))
+            .map_or(view.current, |(_, tokens)| *tokens)
+    }
+
+    fn step_context(&mut self, state: &ChatModelState, model: Option<&ChatModel>, forward: bool) {
+        let (Some(model), Some(view)) = (model, context_view(state, model)) else {
             return;
-        }
-        let next = if forward {
-            (self.context + 1).min(count - 1)
-        } else {
-            self.context.saturating_sub(1)
         };
-        if next != self.context {
-            self.context = next;
-            self.context_changed = true;
+        let index = view.index(self.context_tokens(&view, Some(model)));
+        let next = if forward {
+            (index + 1).min(view.choices.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        if next != index {
+            self.context = Some((model.id.clone(), view.choices[next]));
         }
     }
 
-    fn automatic_context(&mut self, state: &ChatModelState) {
-        // Mark the draft even when the slider already shows the ceiling: a
+    /// Home: the default, which is max (automatic) for a local model.
+    fn automatic_context(&mut self, state: &ChatModelState, model: Option<&ChatModel>) {
+        // Mark the draft even when the slider already shows the default: a
         // stored request above a lowered ceiling looks the same until cleared.
-        if !state.context_choices.is_empty() {
-            self.context = state.context_choices.len() - 1;
-            self.context_changed = true;
+        if let (Some(model), Some(view)) = (model, context_view(state, model)) {
+            self.context = Some((model.id.clone(), view.default));
         }
     }
 
     /// The rows the user changed, in an order the daemon can validate: the
-    /// model before the effort that depends on it. Untouched rows send
-    /// nothing, so they keep following the daemon's defaults.
+    /// model before the effort and context that depend on it. Untouched rows
+    /// send nothing, so they keep following the daemon's defaults.
     fn changes(&self, state: &ChatModelState) -> Vec<ChatModelChange> {
         let mut changes = Vec::new();
         let Some(model) = self.target(state) else {
             return changes;
         };
-        if model.id != state.display.model {
+        let switching = model.id != state.display.model;
+        if switching {
             changes.push(ChatModelChange::Model(model.id.clone()));
         }
-        // The saved preference survives a model switch, so a level the daemon
-        // would choose anyway needs no change.
+        // A switch to a local model without a level takes the level saved
+        // for the new model, as upstream does, and a switch to a Claude or
+        // Codex model can take an effort `[thinking.models]` saves for it,
+        // which the preview does not show. So a level or effort the user
+        // chose on a model that offers a choice goes with the switch even
+        // when it matches the preview. Otherwise an effort or level the
+        // daemon would choose anyway needs no change.
+        let offered = model
+            .external
+            .as_ref()
+            .map_or(model.thinking_levels.len(), |external| {
+                external.efforts.len()
+            });
+        let chosen = switching && offered > 1;
         if self.effort_changed
-            && let Some(level) = clamp_level(self.effort, &model.thinking_levels)
-            && Some(level) != resolved_level(state, model)
+            && let Some(effort) = clamp_effort(&self.effort, model)
+            && (chosen || Some(&effort) != resolved_effort(state, model).as_ref())
         {
-            changes.push(ChatModelChange::Thinking(level));
+            if model.external.is_some() {
+                changes.push(ChatModelChange::Effort(Some(effort)));
+            } else if let Some(level) = parse_level(&effort) {
+                changes.push(ChatModelChange::Thinking(level));
+            }
         }
-        if self.context_changed
-            && Self::has_context(state)
-            && let Some(&tokens) = state.context_choices.get(self.context)
+        if let Some(view) = context_view(state, Some(model))
+            && self.context.as_ref().is_some_and(|(id, _)| *id == model.id)
         {
+            let tokens = view.choices[view.index(self.context_tokens(&view, Some(model)))];
+            // The default is sent as `None`: automatic for a local model, and
+            // for an external one the model's default, which may change later.
             // Compare with the stored request, not its clamped value: choosing
-            // max after the ceiling fell below a saved choice clears it.
-            let requested = (tokens != state.context_limit).then_some(tokens);
-            if requested != state.preferences.context_tokens {
+            // the default after the ceiling fell below a saved choice clears it.
+            let requested = (tokens != view.default).then_some(tokens);
+            let stored = if view.external {
+                state.preferences.context_by_model.get(&model.id).copied()
+            } else {
+                state.preferences.context_tokens
+            };
+            if requested != stored {
                 changes.push(ChatModelChange::Context(requested));
             }
         }
         changes
+    }
+}
+
+/// A model's context slider (EP §6.4).
+struct ContextView {
+    /// Ascending; the last is the largest ceiling.
+    choices: Vec<u64>,
+    /// The position Home selects and `Context(None)` means: the model's
+    /// default for an external model, max (automatic) for a local one.
+    default: u64,
+    external: bool,
+    /// The default of a 1M Claude model is labelled `(Recommended)` (§19 D2).
+    recommended: bool,
+    reason: String,
+    /// The chat's ceiling on this model.
+    current: u64,
+}
+
+impl ContextView {
+    /// The tick for `tokens`: the largest choice not above it.
+    fn index(&self, tokens: u64) -> usize {
+        self.choices
+            .iter()
+            .rposition(|choice| *choice <= tokens)
+            .unwrap_or(0)
+    }
+
+    fn label(&self, tokens: u64) -> String {
+        if self.external {
+            let suffix = match (tokens == self.default, self.recommended) {
+                (true, true) => " (Recommended)",
+                (true, false) => " (default)",
+                (false, _) => "",
+            };
+            format!("{}{suffix}", short_tokens(tokens))
+        } else {
+            let max = if Some(&tokens) == self.choices.last() {
+                " (max)"
+            } else {
+                ""
+            };
+            format!("{}{max}", format_tokens(tokens))
+        }
+    }
+}
+
+/// The slider for `model`: an external model's own choices, and for a local
+/// model its own choices or, from an older daemon, the chat's.
+fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<ContextView> {
+    let own = model
+        .and_then(|model| model.context.as_ref())
+        .filter(|context| !context.choices.is_empty());
+    if let Some(model) = model
+        && let Some(external) = &model.external
+    {
+        let context = own?;
+        let largest = *context.choices.last()?;
+        return Some(ContextView {
+            choices: context.choices.clone(),
+            default: context.default,
+            external: true,
+            recommended: external.provider_id == ExternalProviderId::Claude
+                && largest >= ONE_MILLION
+                && context.default < largest,
+            reason: context.reason.clone(),
+            current: context.effective(state.preferences.context_by_model.get(&model.id).copied()),
+        });
+    }
+    let (choices, reason) = match own {
+        Some(context) => (context.choices.clone(), context.reason.clone()),
+        None if state.context_limit > 0 => {
+            (state.context_choices.clone(), state.context_reason.clone())
+        }
+        None => return None,
+    };
+    let last = *choices.last()?;
+    let current = match state.preferences.context_tokens {
+        None => last,
+        Some(_) if model.is_some_and(|model| model.id == state.display.model) => {
+            state.display.context_tokens
+        }
+        Some(requested) => requested.min(last),
+    };
+    Some(ContextView {
+        choices,
+        default: last,
+        external: false,
+        recommended: false,
+        reason,
+        current,
+    })
+}
+
+/// 1,000,000 tokens, the window that earns a `(Recommended)` default.
+const ONE_MILLION: u64 = 1_000_000;
+
+/// `200K`, `400K` and `1M`, as Claude Code labels windows.
+fn short_tokens(tokens: u64) -> String {
+    if tokens >= ONE_MILLION && tokens.is_multiple_of(ONE_MILLION) {
+        format!("{}M", tokens / ONE_MILLION)
+    } else if tokens >= 1_000 {
+        format!("{}K", tokens / 1_000)
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -619,6 +948,9 @@ impl Modal {
                 .position(|item| match &item.value {
                     ChatModelChange::Model(id) => id == &state.display.model,
                     ChatModelChange::Thinking(level) => level.as_str() == state.display.thinking,
+                    ChatModelChange::Effort(effort) => {
+                        effort.as_deref() == Some(state.display.thinking.as_str())
+                    }
                     ChatModelChange::Scope(_)
                     | ChatModelChange::ScopedThinking(_)
                     | ChatModelChange::Context(_)
@@ -719,16 +1051,37 @@ impl Modal {
                 )
                 .map(|model| model_item(model, enabled.contains(&model.id)))
                 .collect(),
+            Mode::Thinking
+                if current_model(state).is_some_and(|model| model.external.is_some()) =>
+            {
+                current_model(state)
+                    .and_then(|model| model.external.as_ref())
+                    .map(|external| external.efforts.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|effort| Item {
+                        value: ChatModelChange::Effort(Some(effort.id.clone())),
+                        label: effort.label.clone(),
+                        description: effort.description.clone(),
+                        marked: effort.id == state.display.thinking,
+                        search: format!("{} {}", effort.id, effort.description).to_lowercase(),
+                    })
+                    .collect()
+            }
             Mode::Thinking => thinking_levels(state)
                 .iter()
                 .map(|level| {
-                    let description = level_description(*level);
+                    // Upstream marks the global default, which the daemon reports.
+                    let mut description = level_description(*level).to_owned();
+                    if state.thinking_default.as_deref() == Some(level.as_str()) {
+                        description.push_str(" · default");
+                    }
                     Item {
                         value: ChatModelChange::Thinking(*level),
                         label: level.as_str().into(),
-                        description: description.into(),
-                        marked: level.as_str() == state.display.thinking,
                         search: format!("{} {description}", level.as_str()).to_lowercase(),
+                        description,
+                        marked: level.as_str() == state.display.thinking,
                     }
                 })
                 .collect(),
@@ -736,7 +1089,13 @@ impl Modal {
         fuzzy_filter(items, self.search.text(), |item| item.search.clone())
     }
 
-    fn key(&mut self, key: KeyEvent, state: &ChatModelState, saving: bool) -> Effect {
+    fn key(
+        &mut self,
+        key: KeyEvent,
+        state: &ChatModelState,
+        saving: bool,
+        probing: bool,
+    ) -> Effect {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
@@ -751,7 +1110,7 @@ impl Modal {
             return Effect::Stay;
         }
         if matches!(self.mode, Mode::Panel(_)) {
-            return self.panel_key(key, state);
+            return self.panel_key(key, state, probing);
         }
         let items = self.items(state);
         let count = items.len();
@@ -770,6 +1129,16 @@ impl Modal {
                 return Effect::Stay;
             }
             _ => {}
+        }
+        // `app.thinking.save` (keys::THINKING_SAVE) sets the chat's level and
+        // opens the default level for new chats in `/settings` on it.
+        if matches!(self.mode, Mode::Thinking) && ctrl && !alt && key.code == KeyCode::Char('s') {
+            return match items.get(selected).map(|item| &item.value) {
+                Some(
+                    change @ (ChatModelChange::Thinking(_) | ChatModelChange::Effort(Some(_))),
+                ) => Effect::OpenDefault(change.clone()),
+                _ => Effect::Stay,
+            };
         }
         if let Mode::Scope { enabled } = &mut self.mode
             && let Some(change) = edit_scope(enabled, state, &items, selected, key)
@@ -797,22 +1166,24 @@ impl Modal {
         Effect::Stay
     }
 
-    fn panel_key(&mut self, key: KeyEvent, state: &ChatModelState) -> Effect {
+    fn panel_key(&mut self, key: KeyEvent, state: &ChatModelState, probing: bool) -> Effect {
         let before = self.highlighted_id(state);
-        let effect = self.panel_action(key, state);
+        let effect = self.panel_action(key, state, probing);
         if self.highlighted_id(state) != before {
             self.choose_highlighted(state);
         }
         effect
     }
 
-    fn panel_action(&mut self, key: KeyEvent, state: &ChatModelState) -> Effect {
+    fn panel_action(&mut self, key: KeyEvent, state: &ChatModelState, probing: bool) -> Effect {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let count = self.items(state).len();
         let selected = self.selected.min(count.saturating_sub(1));
         let target = self.panel_target(state).cloned();
-        let has_context = Panel::has_context(state);
+        let has_context = context_view(state, target.as_ref()).is_some();
+        // A probe measures the local engine only.
+        let local_context = target.as_ref().is_none_or(|model| model.external.is_none());
         let Mode::Panel(panel) = &mut self.mode else {
             unreachable!("panel keys require the panel");
         };
@@ -872,12 +1243,45 @@ impl Modal {
             KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Effort => {
                 panel.step_effort(state, target.as_ref(), key.code == KeyCode::Right);
             }
-            KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Context => {
-                panel.step_context(state, key.code == KeyCode::Right);
+            // While a probe measures, the ceiling it will set is unknown,
+            // so the context row only shows that it is probing.
+            KeyCode::Left | KeyCode::Right | KeyCode::Home
+                if probing && local_context && panel.focus == Focus::Context => {}
+            // `p` asks for the probe's plan, which starts nothing before
+            // Enter, and does nothing while a probe runs. With a search
+            // typed, it types.
+            KeyCode::Char('p')
+                if !ctrl
+                    && !alt
+                    && local_context
+                    && panel.focus == Focus::Context
+                    && self.search.is_empty() =>
+            {
+                if !probing {
+                    return Effect::Probe;
+                }
             }
-            KeyCode::Home if panel.focus == Focus::Context => panel.automatic_context(state),
+            KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Context => {
+                panel.step_context(state, target.as_ref(), key.code == KeyCode::Right);
+            }
+            KeyCode::Home if panel.focus == Focus::Context => {
+                panel.automatic_context(state, target.as_ref());
+            }
             KeyCode::Home | KeyCode::End if panel.focus == Focus::Effort => {}
             KeyCode::Enter => {
+                // A probe sets the local ceiling, so a local ceiling chosen
+                // while it runs is dropped.
+                if probing
+                    && panel.context.as_ref().is_some_and(|(id, _)| {
+                        state
+                            .models
+                            .iter()
+                            .find(|model| model.id == *id)
+                            .is_none_or(|model| model.external.is_none())
+                    })
+                {
+                    panel.context = None;
+                }
                 let mut changes = panel.changes(state);
                 return match changes.len() {
                     0 => Effect::Close,
@@ -911,11 +1315,19 @@ impl Modal {
         state: &ChatModelState,
         width: u16,
         height: u16,
+        probing: bool,
+        memory: Option<quip_types::MemoryMode>,
     ) -> (Vec<Line<'static>>, (u16, u16)) {
         let panel = match &self.mode {
             Mode::Panel(panel) => Some(panel),
             _ => None,
         };
+        let muted = role("muted");
+        let accent = role("accent");
+        // A probe measures the local engine only.
+        let local_context = panel
+            .and_then(|panel| panel.target(state))
+            .is_none_or(|model| model.external.is_none());
         let (title, context, hint) = match &self.mode {
             Mode::Panel(panel) => (
                 "Select Model",
@@ -925,26 +1337,50 @@ impl Modal {
                     "All models · tab for scoped models"
                 } else {
                     "Models available from this daemon"
-                },
-                if panel.focus == Focus::List {
-                    "↑↓ navigate · enter apply · escape cancel"
-                } else {
-                    "←→ adjust · ↑↓ navigate · enter apply · escape cancel"
-                },
+                }
+                .to_owned(),
+                Line::styled(
+                    match panel.focus {
+                        Focus::List => " ↑↓ navigate · enter apply · escape cancel",
+                        Focus::Context if local_context && probing => {
+                            " probing… · ↑↓ navigate · enter apply · escape cancel"
+                        }
+                        Focus::Context if local_context => {
+                            " ←/→ ceiling · Home automatic · p re-probe hardware"
+                        }
+                        Focus::Context | Focus::Effort => {
+                            " ←→ adjust · ↑↓ navigate · enter apply · escape cancel"
+                        }
+                    },
+                    muted,
+                ),
             ),
+            // Both lines are built from the keybindings.
             Mode::Thinking => (
                 "Thinking Level",
-                "Shift+Tab cycles thinking levels in this chat",
-                "↑↓ navigate · enter select · escape cancel",
+                format!(
+                    "{} cycles thinking levels in-session",
+                    keys::display(keys::THINKING_CYCLE)
+                ),
+                Line::styled(
+                    format!(
+                        "  {} to select · {} to set as default in /settings · {} to cancel",
+                        keys::display(keys::SELECT_CONFIRM),
+                        keys::display(keys::THINKING_SAVE),
+                        keys::display(keys::SELECT_CANCEL)
+                    ),
+                    role("dim"),
+                ),
             ),
             Mode::Scope { .. } => (
                 "Scoped Models",
-                "Choose which models Ctrl+P cycles in this chat",
-                "enter toggle · ctrl+a all · ctrl+x clear · ctrl+p provider · alt+↑/↓ reorder · escape close",
+                "Choose which models Ctrl+P cycles in this chat".to_owned(),
+                Line::styled(
+                    " enter toggle · ctrl+a all · ctrl+x clear · ctrl+p provider · alt+↑/↓ reorder · escape close",
+                    muted,
+                ),
             ),
         };
-        let muted = role("muted");
-        let accent = role("accent");
         let view = self.search.display(width.saturating_sub(3).max(1), 1);
         let mut rows = vec![
             Line::raw(""),
@@ -1019,10 +1455,10 @@ impl Modal {
         }
         if let Some(panel) = panel {
             rows.push(Line::raw(""));
-            self.panel_rows(panel, state, width, &mut rows);
+            self.panel_rows(panel, state, width, probing, memory, &mut rows);
         }
         rows.push(Line::raw(""));
-        rows.push(Line::styled(format!(" {hint}"), muted));
+        rows.push(hint);
         (rows, cursor)
     }
 
@@ -1031,6 +1467,8 @@ impl Modal {
         panel: &Panel,
         state: &ChatModelState,
         width: u16,
+        probing: bool,
+        memory: Option<quip_types::MemoryMode>,
         rows: &mut Vec<Line<'static>>,
     ) {
         let muted = role("muted");
@@ -1051,66 +1489,128 @@ impl Modal {
         };
         let model = panel.target(state);
         let mut effort = vec![cursor(Focus::Effort), label("Effort", Focus::Effort)];
-        match model.and_then(|model| panel.effort_for(state, model).map(|level| (model, level))) {
+        match model.and_then(|model| panel.effort_for(state, model).map(|chosen| (model, chosen))) {
             Some((model, chosen)) => {
-                for (index, level) in model.thinking_levels.iter().enumerate() {
+                for (index, option) in effort_ids(model).into_iter().enumerate() {
                     if index > 0 {
                         effort.push(Span::styled(" · ", muted));
                     }
-                    effort.push(if *level == chosen {
-                        Span::styled(format!("●{}", level.as_str()), selected_style)
+                    effort.push(if option == chosen {
+                        Span::styled(format!("●{}", safe_text(&option)), selected_style)
                     } else {
-                        Span::styled(level.as_str().to_owned(), muted)
+                        Span::styled(safe_text(&option), muted)
                     });
                 }
             }
             None => effort.push(Span::styled("not supported by this model", muted)),
         }
         rows.push(Line::from(effort));
-        if Panel::has_context(state) {
+        let context = context_view(state, model);
+        if let Some(view) = &context {
             let mut slider = vec![cursor(Focus::Context), label("Context", Focus::Context)];
-            slider.extend(context_slider(
-                state,
-                panel.context,
-                width.saturating_sub(11),
-            ));
+            // While a probe measures, a local ceiling is unknown. An
+            // external model's context has no measurement.
+            if probing && !view.external {
+                slider.push(Span::styled("probing…", muted));
+            } else {
+                let tag = (!view.external)
+                    .then(|| measurement_tag(&state.context_reason))
+                    .flatten();
+                let tag_width = tag.as_ref().map_or(0, |tag| tag.width() + 1);
+                slider.extend(context_slider(
+                    view,
+                    view.index(panel.context_tokens(view, model)),
+                    width.saturating_sub(11 + tag_width),
+                ));
+                if let Some(tag) = tag {
+                    slider.push(Span::styled(format!(" {tag}"), muted));
+                }
+            }
             rows.push(Line::from(slider));
         }
         rows.push(Line::raw(""));
         let detail = match panel.focus {
             Focus::List => model.map(|model| {
+                let via = model
+                    .external
+                    .as_ref()
+                    .filter(|external| !external.endpoint_label.is_empty())
+                    .map(|external| format!(" via {}", external.endpoint_label))
+                    .unwrap_or_default();
                 format!(
-                    "Model Name: {}. Enter applies the model, effort and context together.",
+                    "Model Name: {}{via}. Enter applies the model, effort and context together.",
                     model.name
                 )
             }),
             Focus::Effort => model.map(|model| {
                 format!(
                     "Reasoning effort for {}. Shift+Tab cycles it in the chat.",
-                    model.id
+                    model.label()
                 )
             }),
-            Focus::Context => Some(
-                "Home selects max, which follows the effective ceiling. Lower ceilings compact this chat sooner."
-                    .into(),
-            ),
+            Focus::Context => context.as_ref().map(|view| {
+                if view.external {
+                    format!(
+                        "Home selects the default, {}. Lower ceilings compact this chat sooner.",
+                        short_tokens(view.default)
+                    )
+                } else {
+                    "Home selects max, which follows the effective ceiling. Lower ceilings compact this chat sooner."
+                        .into()
+                }
+            }),
         };
         let mut notes: Vec<String> = detail.into_iter().collect();
-        if Panel::has_context(state) {
-            let mut note = format!(
-                "Effective ceiling {} tokens ({}).",
-                grouped(state.context_limit),
-                state.context_reason
-            );
-            if !state.context_hint.is_empty() {
-                note.push(' ');
-                note.push_str(&state.context_hint);
+        match &context {
+            Some(view) if view.external => notes.push(view.reason.clone()),
+            Some(view) => {
+                // The chat-level fields describe the chat's current model.
+                let current = model.is_none_or(|model| model.id == state.display.model);
+                let (limit, reason) = if current {
+                    (state.context_limit, state.context_reason.as_str())
+                } else {
+                    (view.default, view.reason.as_str())
+                };
+                let mut note = format!("Effective ceiling {} tokens ({reason}).", grouped(limit));
+                if current && !state.context_hint.is_empty() {
+                    note.push(' ');
+                    note.push_str(&state.context_hint);
+                }
+                notes.push(note);
+                if let Some(memory) = memory {
+                    notes.push(format!(
+                        "Model memory: {}. Change it in /settings.",
+                        memory.label()
+                    ));
+                }
             }
-            notes.push(note);
+            None => {}
         }
         for note in notes {
             for line in wrap(&safe_text(&note), width.saturating_sub(4).max(16)) {
                 rows.push(Line::styled(format!("  {line}"), muted));
+            }
+        }
+        // A status line under the list: an enabled provider that is
+        // unusable lists no models, so say why (EP §6.2).
+        for status in &state.providers {
+            if status.state != ProviderState::Unavailable {
+                continue;
+            }
+            let mut line = format!(
+                "{} unavailable: {}",
+                status.provider_id.label(),
+                status.guidance
+            );
+            if !status.guidance.contains("quip provider check") {
+                line.push_str(&format!(
+                    " Run `quip provider check {}`.",
+                    status.provider_id.label().to_lowercase()
+                ));
+            }
+            rows.push(Line::raw(""));
+            for line in wrap(&safe_text(&line), width.saturating_sub(4).max(16)) {
+                rows.push(Line::styled(format!("  {line}"), role("dim")));
             }
         }
     }
@@ -1126,18 +1626,17 @@ fn page(selected: usize, count: usize, up: bool) -> usize {
 
 /// Tick labels joined by rules, the chosen one marked. Narrow terminals show
 /// a window around the choice with ellipses.
-fn context_slider(state: &ChatModelState, chosen: usize, width: usize) -> Vec<Span<'static>> {
+fn context_slider(view: &ContextView, chosen: usize, width: usize) -> Vec<Span<'static>> {
     let muted = role("muted");
     let selected = role("accent").add_modifier(Modifier::BOLD);
-    let last = state.context_choices.len().saturating_sub(1);
-    let labels: Vec<String> = state
-        .context_choices
+    let last = view.choices.len().saturating_sub(1);
+    let labels: Vec<String> = view
+        .choices
         .iter()
         .enumerate()
         .map(|(index, tokens)| {
             let mark = if index == chosen { "●" } else { "" };
-            let max = if index == last { " (max)" } else { "" };
-            format!("{mark}{}{max}", format_tokens(*tokens))
+            format!("{mark}{}", view.label(*tokens))
         })
         .collect();
     let fits = |start: usize, end: usize| {
@@ -1185,7 +1684,22 @@ fn context_slider(state: &ChatModelState, chosen: usize, width: usize) -> Vec<Sp
     spans
 }
 
-fn grouped(value: u64) -> String {
+/// `(not measured)` or `(stale: host changed)`, from the reason the
+/// effective ceiling has its value, when no measurement sets it.
+fn measurement_tag(reason: &str) -> Option<String> {
+    if reason.contains("not measured on this host") {
+        return Some("(not measured)".into());
+    }
+    let (_, stale) = reason.split_once("the saved measurement is for another host or profile")?;
+    let changed = stale
+        .strip_prefix(" (")
+        .and_then(|rest| rest.split_once(')'))
+        .map_or("another host or profile", |(changed, _)| changed);
+    Some(format!("(stale: {changed})"))
+}
+
+/// `262,144`.
+pub(super) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {
@@ -1215,29 +1729,22 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// "66k" or "max (1.0M)" for status lines, in the footer's token format.
+/// "66k" or "max (1.0M)" for status lines, in the footer's token format;
+/// "1M" or "default (400K)" for an external model.
 fn context_summary(state: &ChatModelState) -> String {
+    if let Some(model) = current_model(state).filter(|model| model.external.is_some()) {
+        let tokens = short_tokens(state.display.context_tokens);
+        return if state.preferences.context_by_model.contains_key(&model.id) {
+            tokens
+        } else {
+            format!("default ({tokens})")
+        };
+    }
     let tokens = format_tokens(state.display.context_tokens);
     if state.preferences.context_tokens.is_none() {
         format!("max ({tokens})")
     } else {
         tokens
-    }
-}
-
-/// The slider position for the saved request; max (automatic) is the last tick.
-fn current_context_index(state: &ChatModelState) -> usize {
-    let choices = &state.context_choices;
-    let last = choices.len().saturating_sub(1);
-    match state.preferences.context_tokens {
-        None => last,
-        Some(_) => {
-            let effective = state.display.context_tokens;
-            choices
-                .iter()
-                .rposition(|tokens| *tokens <= effective)
-                .unwrap_or(0)
-        }
     }
 }
 
@@ -1250,7 +1757,7 @@ fn level_rank(level: ReasoningLevel) -> u8 {
     }
 }
 
-fn level_description(level: ReasoningLevel) -> &'static str {
+pub(super) fn level_description(level: ReasoningLevel) -> &'static str {
     match level {
         ReasoningLevel::Off => "No reasoning",
         ReasoningLevel::Low => "Light reasoning",
@@ -1289,14 +1796,19 @@ fn clamp_level(level: ReasoningLevel, levels: &[ReasoningLevel]) -> Option<Reaso
         })
 }
 
-/// The level the daemon selects for `model` from the chat's saved
-/// preference and the daemon default, as in its own model selection.
+/// The level the daemon selects for `model`: the chat's level on its
+/// current model, or the level the daemon reports a switch to another model
+/// gives. A daemon from before `switch_thinking` keeps the chat's saved
+/// level on a model that offers it, else uses its default there, else the
+/// model's first level.
 fn resolved_level(state: &ChatModelState, model: &ChatModel) -> Option<ReasoningLevel> {
     let levels = &model.thinking_levels;
-    if model.id == state.display.model
-        && let Some(level) =
-            parse_level(&state.display.thinking).filter(|level| levels.contains(level))
-    {
+    let reported = if model.id == state.display.model {
+        parse_level(&state.display.thinking)
+    } else {
+        state.switch_thinking.get(&model.id).copied()
+    };
+    if let Some(level) = reported.filter(|level| levels.contains(level)) {
         return Some(level);
     }
     state
@@ -1309,6 +1821,79 @@ fn resolved_level(state: &ChatModelState, model: &ChatModel) -> Option<Reasoning
                 .filter(|level| levels.contains(level))
         })
         .or_else(|| levels.first().copied())
+}
+
+/// The efforts a model offers, as ids: an external model's own, else its
+/// thinking levels (EP §6.3).
+fn effort_ids(model: &ChatModel) -> Vec<String> {
+    match &model.external {
+        Some(external) => external
+            .efforts
+            .iter()
+            .map(|effort| effort.id.clone())
+            .collect(),
+        None => model
+            .thinking_levels
+            .iter()
+            .map(|level| level.as_str().to_owned())
+            .collect(),
+    }
+}
+
+/// The thinking level an effort id stands for; Codex's `none` is `off`.
+fn effort_level(effort: &str) -> Option<ThinkingLevel> {
+    match effort {
+        "none" => Some(ThinkingLevel::Off),
+        effort => ThinkingLevel::parse(effort),
+    }
+}
+
+/// `effort` on `model`: itself when offered, else clamped as a thinking
+/// level is clamped (the local panel keeps its own clamp for its four levels).
+fn clamp_effort(effort: &str, model: &ChatModel) -> Option<String> {
+    match &model.external {
+        Some(external) => {
+            if external.offers_effort(effort) {
+                return Some(effort.to_owned());
+            }
+            effort_level(effort)?
+                .clamp_by(&external.efforts, |option| effort_level(&option.id))
+                .map(|option| option.id.clone())
+        }
+        None => {
+            let level = match parse_level(effort) {
+                Some(level) => clamp_level(level, &model.thinking_levels),
+                None => effort_level(effort)?.clamp(&model.thinking_levels),
+            };
+            level.map(|level| level.as_str().to_owned())
+        }
+    }
+}
+
+/// The effort the daemon selects for `model`: the chat's shown one for its
+/// own model, else the saved preference when offered, else the model's
+/// default (EP §6.3). The chat model state does not carry the efforts
+/// `[thinking.models]` saves, so for another Claude or Codex model this
+/// predicts the model's default where the daemon applies a saved effort.
+fn resolved_effort(state: &ChatModelState, model: &ChatModel) -> Option<String> {
+    let Some(external) = &model.external else {
+        return resolved_level(state, model).map(|level| level.as_str().to_owned());
+    };
+    if model.id == state.display.model && external.offers_effort(&state.display.thinking) {
+        return Some(state.display.thinking.clone());
+    }
+    state
+        .preferences
+        .effort
+        .clone()
+        .filter(|effort| external.offers_effort(effort))
+        .or_else(|| external.default_effort.clone())
+        .or_else(|| external.efforts.first().map(|effort| effort.id.clone()))
+}
+
+/// The chat's model by its row label, or its id when it is not listed.
+fn display_label(state: &ChatModelState) -> &str {
+    current_model(state).map_or(&state.display.model, ChatModel::label)
 }
 
 fn current_model(state: &ChatModelState) -> Option<&ChatModel> {
@@ -1345,6 +1930,20 @@ fn switched(state: &ChatModelState) -> String {
     }
 }
 
+/// The efforts of the chat's model when it is external; empty otherwise.
+fn current_efforts(state: &ChatModelState) -> Vec<String> {
+    current_model(state)
+        .and_then(|model| model.external.as_ref())
+        .map(|external| {
+            external
+                .efforts
+                .iter()
+                .map(|effort| effort.id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn thinking_levels(state: &ChatModelState) -> &[ReasoningLevel] {
     current_model(state).map_or(&[], |model| model.thinking_levels.as_slice())
 }
@@ -1373,27 +1972,43 @@ fn cycle_index(current: Option<usize>, count: usize, backwards: bool) -> Option<
 }
 
 fn model_item(model: &ChatModel, marked: bool) -> Item {
-    let name = if model.name == model.id {
+    let label = model.label();
+    let name = if model.name == model.id || model.name == label {
         ""
     } else {
         &model.name
     };
+    // A Codex model Quip may not drive is listed only on request, marked
+    // (EP §5.3.4).
+    let untested = if model
+        .external
+        .as_ref()
+        .is_some_and(|external| external.untested)
+    {
+        "  untested"
+    } else {
+        ""
+    };
     Item {
         value: ChatModelChange::Model(model.id.clone()),
-        label: model.id.clone(),
+        label: label.to_owned(),
         description: if name.is_empty() {
-            format!("[{}]", model.provider)
+            format!("[{}]{untested}", model.provider)
         } else {
-            format!("{name}  [{}]", model.provider)
+            format!("{name}  [{}]{untested}", model.provider)
         },
         marked,
-        search: format!("{}/{} {}", model.provider, model.id, model.name).to_lowercase(),
+        // The search covers `provider/label` and the name (EP §6.1).
+        search: format!("{}/{} {}", model.provider, label, model.name).to_lowercase(),
     }
 }
 
+/// An exact id or label, alone or after the provider (EP §6.1).
 fn exact_model(query: &str, model: &ChatModel) -> bool {
-    query.eq_ignore_ascii_case(&model.id)
-        || query.eq_ignore_ascii_case(&format!("{}/{}", model.provider, model.id))
+    [model.id.as_str(), model.label()].into_iter().any(|name| {
+        query.eq_ignore_ascii_case(name)
+            || query.eq_ignore_ascii_case(&format!("{}/{name}", model.provider))
+    })
 }
 
 fn scope_selection(state: &ChatModelState) -> Vec<String> {
@@ -1484,4 +2099,4 @@ fn model_id(item: &Item) -> Option<&String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

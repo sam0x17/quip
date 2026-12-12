@@ -121,6 +121,12 @@ impl Fixture {
     }
 }
 
+/// The eight characters Quip's prose shows for an ID: its random end.
+fn short_id(id: impl std::fmt::Display) -> String {
+    let id = id.to_string();
+    id[id.len() - 8..].to_owned()
+}
+
 fn child_request(parent: SessionId) -> AgentRequest {
     AgentRequest {
         id: CommandId::new(),
@@ -269,6 +275,92 @@ fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
         fixture.operation(actor, &child_request(root)),
         Err(StoreError::Conflict(_))
     ));
+}
+
+#[test]
+fn a_spawned_child_runs_on_its_parents_selected_model() {
+    let mut fixture = Fixture::new();
+    // A parent with no selection leaves its child on the first listed model.
+    let first = fixture.spawn(fixture.root);
+    assert_eq!(
+        fixture.store.chat_model_preferences(first.id).unwrap(),
+        ChatModelPreferences::default()
+    );
+    let opus = "claude/claude-opus-5-5";
+    fixture
+        .store
+        .set_chat_model_preferences(
+            fixture.root,
+            ChatModelPreferences {
+                revision: 0,
+                model: Some(opus.into()),
+                thinking: Some(ReasoningLevel::Low),
+                context_tokens: Some(32_768),
+                scoped_models: vec![opus.into(), "fixture-qwen".into()],
+                scoped_thinking: [("fixture-qwen".into(), ThinkingLevel::High)].into(),
+                effort: Some("max".into()),
+                context_by_model: [
+                    (opus.into(), 1_000_000),
+                    ("claude/claude-haiku-4-5".into(), 200_000),
+                ]
+                .into(),
+            },
+            3,
+        )
+        .unwrap();
+    let child = fixture.spawn(fixture.root);
+    let inherited = ChatModelPreferences {
+        revision: 0,
+        model: Some(opus.into()),
+        thinking: Some(ReasoningLevel::Low),
+        context_tokens: Some(32_768),
+        scoped_models: Vec::new(),
+        scoped_thinking: Default::default(),
+        effort: Some("max".into()),
+        context_by_model: [(opus.into(), 1_000_000)].into(),
+    };
+    assert_eq!(
+        fixture.store.chat_model_preferences(child.id).unwrap(),
+        inherited
+    );
+    // The scheduler's claim check still reads the daemon's model (CM 3.5).
+    assert_eq!(child.model, fixture.policy.model);
+    // A grandchild inherits through its parent, and a replayed spawn writes
+    // nothing new.
+    let grandchild = fixture.spawn(child.id);
+    assert_eq!(
+        fixture.store.chat_model_preferences(grandchild.id).unwrap(),
+        inherited
+    );
+    // A child that names the daemon's model runs on it.
+    let mut named = child_request(fixture.root);
+    let AgentCommand::Spawn(spec) = &mut named.command else {
+        unreachable!()
+    };
+    spec.model = Some(fixture.policy.model.clone());
+    let named_id = spec.id;
+    fixture.operation(AgentActor::User, &named).unwrap();
+    assert_eq!(
+        fixture.store.chat_model_preferences(named_id).unwrap(),
+        ChatModelPreferences::default()
+    );
+    // The parent's later change does not move a running child.
+    let parent = fixture.store.chat_model_preferences(fixture.root).unwrap();
+    fixture
+        .store
+        .set_chat_model_preferences(
+            fixture.root,
+            ChatModelPreferences {
+                model: Some("fixture-qwen".into()),
+                ..parent
+            },
+            4,
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.store.chat_model_preferences(child.id).unwrap(),
+        inherited
+    );
 }
 
 #[test]
@@ -1839,7 +1931,7 @@ fn settled_error(fixture: &Fixture, id: ToolInvocationId) -> String {
     assert_eq!(tool.state, ToolState::Settled, "{}", tool.name);
     let outcome = tool.outcome.unwrap();
     assert!(outcome.is_error, "{}", tool.name);
-    let [ContentBlock::Text { text }] = &outcome.content[..] else {
+    let [ContentBlock::Text { text, .. }] = &outcome.content[..] else {
         panic!("expected one text block: {outcome:?}");
     };
     text.clone()
@@ -2195,7 +2287,15 @@ fn child_wait_is_admitted_while_the_question_is_unread() {
         .register_agent_wait(root_lease, read, &wait, 10)
         .unwrap_err();
     let id = question.context.id;
-    let short: String = id.to_string().chars().take(8).collect();
+    let short = short_id(id);
+    // The question and the child were made within the same minute, so the
+    // first eight characters of their IDs, the time, are the same; the
+    // short ID is the random end of the question's.
+    assert!(
+        !child.id.to_string().contains(&short),
+        "{short} {}",
+        child.id
+    );
     assert!(
         matches!(&error, StoreError::Conflict(text) if *text == format!(
             "Not waiting: answer question {short} from Research child first. Research child is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{id}\", \"body\": \"...\"}}.",
@@ -2646,7 +2746,7 @@ fn cycle_notice(
 /// The first cycle notice's text: what the recipient owes, why nothing else
 /// would wake either side, and the call that answers.
 fn first_notice(asker: &str, asker_id: SessionId, question: MailId) -> String {
-    let short: String = question.to_string().chars().take(8).collect();
+    let short = short_id(question);
     format!(
         "Question {short} from {asker} is still unanswered. {asker} is waiting for your answer, and you are waiting for {asker}, so neither of you would run again. Reply with agent_send {{\"recipient\": \"{asker_id}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}."
     )
@@ -3247,7 +3347,7 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
         .store
         .register_agent_wait(lease, refused, &wrong, 9)
         .unwrap_err();
-    let short: String = update.context.id.to_string().chars().take(8).collect();
+    let short = short_id(update.context.id);
     assert!(
         matches!(&error, StoreError::Invalid(text) if *text == format!(
             "Not waiting: {short} is not a question you sent. Your open questions: {}.",

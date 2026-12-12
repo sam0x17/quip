@@ -1,7 +1,7 @@
 use quip_store::{
     AgentActor, AgentPolicy, AgentWorktree, BlobStore, CommandDisposition, DirectoryRewrite,
-    DirectoryUse, EnvironmentReferences, GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport,
-    Store, StoreError, sessions_under, worktrees_under,
+    DirectoryUse, EnvironmentReferences, GOAL_STATE_MEDIA_TYPE, LegacyImportRequest,
+    PreparedImport, Store, StoreError, sessions_under, worktrees_under,
 };
 use quip_types::*;
 use std::{
@@ -413,14 +413,14 @@ fn stale_revisions_and_deleted_chats_are_refused() {
 fn an_imported_chat_that_was_never_bound_takes_its_first_binding_as_imported() {
     let mut store = Store::in_memory().unwrap();
     let imported = store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
             },
             PreparedImport {
-                source_identity: "qwen-pi:binding".into(),
+                source_identity: "legacy:binding".into(),
                 format_version: 3,
                 converter_version: 1,
                 source: BlobRef {
@@ -428,9 +428,9 @@ fn an_imported_chat_that_was_never_bound_takes_its_first_binding_as_imported() {
                     byte_length: 64,
                     media_type: "application/x-ndjson".into(),
                 },
-                original_session_id: "pi-binding".into(),
+                original_session_id: "legacy-binding".into(),
                 name: Some("Imported chat".into()),
-                source_cwd: Some("/pi/project".into()),
+                source_cwd: Some("/legacy/project".into()),
                 parent_session: None,
                 created_at: Some(2),
                 entries: Vec::new(),
@@ -495,14 +495,14 @@ fn an_imported_chat_that_was_never_bound_takes_its_first_binding_as_imported() {
 /// An imported chat with no transcript, not yet bound to a snapshot.
 fn import_unbound(store: &mut Store, label: &str, now: TimestampMs) -> Session {
     let imported = store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
             },
             PreparedImport {
-                source_identity: format!("qwen-pi:{label}"),
+                source_identity: format!("legacy:{label}"),
                 format_version: 3,
                 converter_version: 1,
                 source: BlobRef {
@@ -510,9 +510,9 @@ fn import_unbound(store: &mut Store, label: &str, now: TimestampMs) -> Session {
                     byte_length: 64,
                     media_type: "application/x-ndjson".into(),
                 },
-                original_session_id: format!("pi-{label}"),
+                original_session_id: format!("legacy-{label}"),
                 name: Some("Imported chat".into()),
-                source_cwd: Some("/pi/project".into()),
+                source_cwd: Some("/legacy/project".into()),
                 parent_session: None,
                 created_at: Some(now),
                 entries: Vec::new(),
@@ -1037,14 +1037,14 @@ fn an_imported_chat_that_was_never_bound_forks_only_with_a_snapshot() {
     let mut store = Store::in_memory().unwrap();
     let node = NodeId::new();
     let imported = store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
             },
             PreparedImport {
-                source_identity: "qwen-pi:fork".into(),
+                source_identity: "legacy:fork".into(),
                 format_version: 3,
                 converter_version: 1,
                 source: BlobRef {
@@ -1052,9 +1052,9 @@ fn an_imported_chat_that_was_never_bound_forks_only_with_a_snapshot() {
                     byte_length: 64,
                     media_type: "application/x-ndjson".into(),
                 },
-                original_session_id: "pi-fork".into(),
+                original_session_id: "legacy-fork".into(),
                 name: Some("Imported chat".into()),
-                source_cwd: Some("/pi/project".into()),
+                source_cwd: Some("/legacy/project".into()),
                 parent_session: None,
                 created_at: Some(2),
                 entries: vec![quip_store::PreparedImportEntry {
@@ -1170,14 +1170,14 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
     // An imported chat that was never bound names no snapshot.
     fixture
         .store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
             },
             PreparedImport {
-                source_identity: "qwen-pi:references".into(),
+                source_identity: "legacy:references".into(),
                 format_version: 3,
                 converter_version: 1,
                 source: BlobRef {
@@ -1185,7 +1185,7 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
                     byte_length: 64,
                     media_type: "application/x-ndjson".into(),
                 },
-                original_session_id: "pi-references".into(),
+                original_session_id: "legacy-references".into(),
                 name: None,
                 source_cwd: None,
                 parent_session: None,

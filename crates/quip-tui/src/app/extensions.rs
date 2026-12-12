@@ -1,5 +1,5 @@
-//! Slash commands from native extensions, following Pi's extension command UI.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! Slash commands from native extensions, following the upstream extension command UI.
+//! See ../UPSTREAM-LICENSE for the upstream MIT notice.
 
 use super::{App, completion};
 use crate::{network::Action, transcript::safe_text};
@@ -10,7 +10,7 @@ use quip_types::{
 use tokio::sync::mpsc;
 
 impl App {
-    /// Built-ins keep their names. Pi skips a colliding extension command in
+    /// Built-ins keep their names. Upstream skips a colliding extension command in
     /// autocomplete and reports it instead of letting it shadow the built-in.
     /// A list the client could not fetch is recorded under `[Extension issues]`
     /// without replacing the status line.
@@ -43,11 +43,16 @@ impl App {
         if menu_open {
             self.refresh_completion();
         }
-        self.extension_issues = diagnostics.iter().map(|issue| safe_text(issue)).collect();
+        // A tab becomes three spaces, as the reference agent's listing draws
+        // it.
+        self.extension_issues = diagnostics
+            .iter()
+            .map(|issue| safe_text(&issue.replace('\t', "   ")))
+            .collect();
         if !quiet && let Some(issue) = self.extension_issues.first() {
             self.status = match self.extension_issues.len() {
                 1 => issue.clone(),
-                count => format!("{issue} ({} more under ctrl+o)", count - 1),
+                count => format!("{issue} ({} more under [Extension issues])", count - 1),
             };
         }
     }
@@ -217,7 +222,7 @@ mod tests {
             }),
         });
         assert_eq!(app.extension_commands, [hello()]);
-        // Pi's wording for a command that collides with a built-in.
+        // The upstream wording for a command that collides with a built-in.
         assert_eq!(
             app.status,
             "Extension command '/reload' conflicts with built-in interactive command. Skipping in autocomplete."
@@ -228,6 +233,7 @@ mod tests {
             description: String::new(),
             argument_hint: None,
             path: "hello.md".into(),
+            scope: None,
         }];
 
         let (actions, mut messages) = mpsc::channel(4);
@@ -354,7 +360,7 @@ mod tests {
         });
         assert_eq!(
             app.status,
-            "Extension broken: extension could not start: NotFound (1 more under ctrl+o)"
+            "Extension broken: extension could not start: NotFound (1 more under [Extension issues])"
         );
         assert_eq!(app.extension_issues.len(), 2);
     }

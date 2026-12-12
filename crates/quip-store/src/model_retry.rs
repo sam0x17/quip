@@ -111,7 +111,7 @@ pub(super) fn record(
             }
             // The policy is sampled at every failure, so a ceiling lowered or
             // disabled during a retried request may fall below the retries
-            // already scheduled (Pi's final `attempt >= maxAttempts`).
+            // already scheduled (the final `attempt >= maxAttempts`).
             bounds(*attempt, *max_attempts, error)?;
             run.model_retry = Some(ModelRetry {
                 attempt: *attempt,
@@ -200,15 +200,20 @@ fn bounds(attempt: u32, max_attempts: u32, error: &str) -> Result<()> {
 }
 
 /// Bounds for a failed attempt kept as history, for native appends and
-/// imported records alike.
+/// imported records alike. Clients show the provider code as is, so it must
+/// be the short printable token the providers produce.
 pub(super) fn validate_failure(failure: &AttemptFailure) -> Result<()> {
     if failure.message.len() > MAX_RETRY_ERROR_BYTES
         || failure
             .retry_attempt
             .is_some_and(|attempt| attempt == 0 || attempt > MAX_MODEL_RETRIES)
+        || failure
+            .provider_code
+            .as_deref()
+            .is_some_and(|code| !is_provider_code(code))
     {
         return Err(StoreError::Invalid(
-            "a failed attempt needs a bounded diagnostic and retry number".into(),
+            "a failed attempt needs a bounded diagnostic, retry number and provider code".into(),
         ));
     }
     Ok(())

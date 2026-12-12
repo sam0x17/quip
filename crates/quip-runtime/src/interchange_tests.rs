@@ -493,7 +493,7 @@ async fn a_corrupted_upload_is_refused_whole() {
     );
     assert_eq!(fixture.conversions(), 0);
 
-    // A bundle is never inspected or rendered as a Quip or Pi file.
+    // A bundle is never inspected or rendered as a Quip or version 3 session file.
     let bytes = claude_bundle(&claude_lines(&conversation()), &[]);
     fixture.upload(&mut transfer, &bytes).await;
     let error = transfer

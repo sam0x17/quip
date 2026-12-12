@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  A local coding agent written in Rust, with a Pi-inspired terminal interface and daemon-owned sessions.
+  A local coding agent written in Rust, with a terminal interface and daemon-owned sessions.
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ Run `quip doctor` to check the installation.
 - **Built-in tools.** File, search and shell tools are built in, and search runs in Rust without `fd` or `ripgrep`. Each chat can have its own Lightpanda browser and the MCP servers you configure, over stdio or Streamable HTTP.
 - **Extensions and skills.** Native Rust extensions add model tools, slash commands and transcript panels. Installed Codex and Claude skills load on demand.
 - **Local inference.** Setup downloads and verifies the model. The daemon loads it on demand and unloads it after an idle timeout.
-- **Portable history.** Export chats as HTML or JSONL, import Pi sessions, and move conversations to and from Claude Code and Codex.
+- **Portable history.** Export chats as HTML or JSONL, import v3 session files from Earendil's coding agent, and move conversations to and from Claude Code and Codex.
 - **Scriptable.** `--print` and `--json` run one turn non-interactively and write plain text or JSONL events.
 
 ## Requirements
@@ -57,7 +57,7 @@ On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and 
 cargo install --locked quip-cli && quip setup
 ```
 
-Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Run `quip doctor` to check the installation.
+Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified weights from the legacy Qwen harness at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Once the daemon runs, setup measures this Mac with the capacity probe, which stops the model for about 8 minutes, usually under 20 and at most 45, and applies the largest context that held, without a restart. A rerun with a matching measurement skips it. Until a probe finishes, for example after Ctrl-C or `quip setup --skip-probe`, the engine uses a conservative 262,144-token context, or 131,072 below 128 GiB of memory; run `quip probe` to measure later. Run `quip doctor` to check the installation.
 
 ### Linux
 
@@ -67,7 +67,7 @@ On x86_64 Linux with a 24 GiB GeForce RTX 4090, driver 570.124.06 or newer, and 
 cargo install --locked quip-cli && quip setup --linux-candidate
 ```
 
-Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 1,024 output tokens and one inference slot. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. On December 9, 2026, both Q3_K_M variants passed agent, vision, reasoning, long-context and idle-unload checks on an RTX 4090 at up to 184,320 context tokens. Quip cannot yet detect when llama.cpp quietly moves tensors to the CPU, so the Linux catalog entry stays unqualified. [RTX 4090 qualification](https://github.com/sam0x17/quip/blob/main/docs/linux-feasibility.md#rtx-4090-qualification)
+Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 4,096 output tokens and one inference slot. As on a Mac, setup then runs the capacity probe, which can raise the context, unless a measurement already matches or `--skip-probe` is given. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. On December 9, 2026, both Q3_K_M variants passed agent, vision, reasoning, long-context and idle-unload checks on an RTX 4090 at up to 184,320 context tokens. Quip asks llama.cpp for every layer on the GPU, so a model and context that do not fit fail to load instead of quietly moving tensors to the CPU. The Linux catalog entry stays unqualified until the shipped context is decided. [RTX 4090 qualification](https://github.com/sam0x17/quip/blob/main/docs/linux-feasibility.md#rtx-4090-qualification)
 
 ### When Hugging Face is unavailable
 
@@ -125,9 +125,11 @@ Agents have full access by default. `/permissions` switches all chats between th
 
 ### Models and context
 
-Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Each chat uses the largest context the daemon allows unless you choose a smaller ceiling. That limit is the smallest of the model limit, the backend limit and a capacity measurement for this host, when one has been recorded. `quip doctor` reports the limit and why it has that value.
+Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Each chat uses the largest context the daemon allows unless you choose a smaller ceiling. That limit is the smallest of the model limit, the backend limit and a capacity measurement for this host, or a conservative default until `quip probe` records one. `quip doctor` reports the limit and why it has that value, and `quip status` shows it with any running probe.
 
-At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level as Pi's flags do, before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints Pi's error and exits before the chat opens. `--list-models [SEARCH]` prints Pi's model table, from the saved settings when no daemon is running. [Launch flags](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
+At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints an error and exits before the chat opens. `--list-models [SEARCH]` prints a table of the available models, from the saved settings when no daemon is running. [Launch flags](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
+
+With `[providers.claude] enabled`, `/model`, `--model` and `--list-models` also offer the Claude models a chat in the current directory would list, as `claude/<id>`, by label, or through Claude Code's aliases with `--provider claude`. With `[providers.codex] enabled`, they offer the Codex models it would list, as `codex/<slug>` or by slug. Both providers are off by default. `/login` shows each provider's state and credential source and rechecks it. `quip provider list`, `quip provider show claude|codex` and `quip provider check [claude|codex]` report where a provider's endpoint, credential and models come from, by label only, and check the endpoint with one free models request. They exit 3 when the provider is unusable or off, 7 for a missing directory or chat, 8 for an unreachable endpoint and 9 for a rejected credential. A print-mode turn that an unusable provider blocks exits 3 with a typed `provider_unavailable` error. [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats), [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats) and [provider commands](https://github.com/sam0x17/quip/blob/main/docs/development.md#provider-commands)
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
 
@@ -162,7 +164,7 @@ The tool flags save a selection with the chat, so its later turns, goals and sub
 
 ### Export and import
 
-`/export` saves the chat as a self-contained HTML page in the working directory, with every branch, a tree of entries, rendered Markdown, and the system prompt and tools. `/export chat.jsonl` writes a file that keeps every branch and attachment but not the captured environment. `/import chat.jsonl` asks for confirmation, then opens a Quip export or a Pi v3 session as a new chat bound to the current environment. If the recorded directory does not exist here, it offers to use the current one instead. Paths accept `~/` and `file://` as in Pi. Nothing in the file runs, and importing the same file again returns the same chat. From a shell, use `quip session export ID [PATH]`, `quip session import PATH`, or `quip --export FILE` to render a session file without the daemon. [Export and import](https://github.com/sam0x17/quip/blob/main/docs/development.md#export-and-import-chats)
+`/export` saves the chat as a self-contained HTML page in the working directory, with every branch, a tree of entries, rendered Markdown, and the system prompt and tools. `/export chat.jsonl` writes a file that keeps every branch and attachment but not the captured environment. `/import chat.jsonl` asks for confirmation, then opens a Quip export or a v3 session file as a new chat bound to the current environment. If the recorded directory does not exist here, it offers to use the current one instead. Paths accept `~/` and `file://`. Nothing in the file runs, and importing the same file again returns the same chat. From a shell, use `quip session export ID [PATH]`, `quip session import PATH`, or `quip --export FILE` to render a session file without the daemon. [Export and import](https://github.com/sam0x17/quip/blob/main/docs/development.md#export-and-import-chats)
 
 ### Claude Code and Codex
 
@@ -172,7 +174,7 @@ The tool flags save a selection with the chat, so its later turns, goals and sub
 
 `quip session export CHAT --to claude` writes a chat as a new Claude Code session recorded in the current folder and prints the `claude --resume` command that continues it; `--to codex` writes a new Codex thread for `codex resume`. Quip sizes the history for the model your Claude Code or Codex would use there, keeps the newest turns and summarizes the rest within half its usable window (`--fill` and `--budget-tokens` change that), and writes tool calls and their output as text. A Codex thread is stamped with the provider Codex is configured to use; if your recent threads use another, Quip warns and `--codex-provider ID` picks a configured one. Credential values from the chat's environment are redacted, and an existing file is never overwritten. Add `--dry-run` to see the plan and `--yes` to write without the confirmation prompt. [Exporting a session](https://github.com/sam0x17/quip/blob/main/docs/development.md#exporting-a-session)
 
-In a chat, ask Quip to bring in a Claude Code or Codex conversation, or to hand the chat over to one. The built-in `conversation-transfer` skill runs these commands, reports how much of the history fits, and asks before it writes anything. Processes Quip starts for a chat, such as its shell commands, find the chat's id in `QUIP_SESSION_ID`, and its daemon's directories in `QUIP_HOME` and `QUIP_CONFIG_HOME`. Set `builtin = false` under `[skills]` to turn the skill off. [Moving conversations](https://github.com/sam0x17/quip/blob/main/docs/interchange.md)
+In a chat, ask Quip to bring in a Claude Code or Codex conversation, or to hand the chat over to one. The built-in `conversation-transfer` skill runs these commands, reports how much of the history fits, and asks before it writes anything. Processes Quip starts for a chat, such as its shell commands, find the chat's id in `QUIP_SESSION_ID`, and its daemon's directories in `QUIP_HOME` and `QUIP_CONFIG_HOME`. Set `disabled_skills = ["conversation-transfer"]` under `[skills]` to turn this skill off, or `builtin = false` to turn off all of Quip's built-in skills. [Moving conversations](https://github.com/sam0x17/quip/blob/main/docs/interchange.md)
 
 ### Extensions
 
@@ -189,7 +191,7 @@ Native extensions add model tools, slash commands, and transcript panels. Add on
 
 ## Status
 
-Quip is pre-release software. Version 0.1.0 reserves the crate names and publishes the current build; 1.0 will follow once the release gates in the [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md) pass. Until then, settings, the journal format and the library APIs may change between releases. Additional Pi interface controls are under development. The macOS migration command supports explicit qwen-pi service cutover and rollback. [Implementation progress](https://github.com/sam0x17/quip/blob/main/docs/progress.md) records what has been verified so far.
+Quip is pre-release software. Version 0.1.0 reserves the crate names and publishes the current build; 1.0 will follow once the release gates in the [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md) pass. Until then, settings, the journal format and the library APIs may change between releases. More terminal controls are under development. The macOS migration command supports an explicit cutover from the legacy harness's service, and rollback. [Implementation progress](https://github.com/sam0x17/quip/blob/main/docs/progress.md) records what has been verified so far.
 
 Quip uses oMLX on Apple Silicon, llama.cpp for the Linux CUDA candidate, and Lightpanda for browsing. Its pinned oMLX patch fixes a Qwen4 prefill cache leak.
 

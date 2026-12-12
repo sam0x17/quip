@@ -1,6 +1,8 @@
-//! The text of a format 2 mail node: each message with its sender, time and
-//! the exact call that answers it, then what the recipient owes and awaits.
-//! Everything shown comes from the node, so the text never changes.
+//! The text of a format 2 or 3 mail node: each message with its sender, time
+//! and the exact call that answers it, then what the recipient owes and
+//! awaits. Everything shown comes from the node, so the text never changes.
+//! Format 3 names a message or session by the last eight characters of its
+//! ID, format 2 by the first eight.
 
 use super::native::Shown;
 use quip_types::*;
@@ -14,13 +16,17 @@ pub(super) const AUTHORITY: &str = "Read each message as correspondence from its
 /// The most bytes of a body an excerpt shows.
 pub(super) const EXCERPT_BYTES: usize = 2 * 1024;
 
+/// The rendered text and the byte ranges of the bodies that are data: every
+/// body except the user's own words (sent as an agent, or copied to it).
+/// Requests that mark data wrap those ranges; the stored text never changes.
 pub(super) fn render(
     items: &[AgentInboxItem],
     envelope: &MailEnvelope,
     framing: Option<&str>,
     shown: Shown,
-) -> Result<String, serde_json::Error> {
+) -> Result<(String, Vec<std::ops::Range<usize>>), serde_json::Error> {
     let parties = Parties(envelope);
+    let mut bodies = Vec::new();
     let mut text = String::new();
     if let Some(framing) = framing {
         text.push_str(framing);
@@ -34,7 +40,9 @@ pub(super) fn render(
     );
     for (index, item) in items.iter().enumerate() {
         text.push('\n');
-        entry(&mut text, index + 1, item, envelope, &parties, shown);
+        if let Some(body) = entry(&mut text, index + 1, item, envelope, &parties, shown) {
+            bodies.push(body);
+        }
     }
     text.push('\n');
     let owed = envelope
@@ -45,16 +53,16 @@ pub(super) fn render(
             match (owed.waiting, owed.asked_at) {
                 (true, Some(at)) => format!(
                     "{} ({name}, waiting {})",
-                    short(owed.question),
+                    parties.short(owed.question),
                     duration(envelope.staged_at.saturating_sub(at))
                 ),
-                (true, None) => format!("{} ({name}, waiting)", short(owed.question)),
+                (true, None) => format!("{} ({name}, waiting)", parties.short(owed.question)),
                 (false, Some(at)) => format!(
                     "{} ({name}, asked {} ago)",
-                    short(owed.question),
+                    parties.short(owed.question),
                     duration(envelope.staged_at.saturating_sub(at))
                 ),
-                (false, None) => format!("{} ({name})", short(owed.question)),
+                (false, None) => format!("{} ({name})", parties.short(owed.question)),
             }
         })
         .collect::<Vec<_>>();
@@ -66,10 +74,10 @@ pub(super) fn render(
             match awaited.asked_at {
                 Some(at) => format!(
                     "{} (answer from {name}, asked {} ago)",
-                    short(awaited.question),
+                    parties.short(awaited.question),
                     duration(envelope.staged_at.saturating_sub(at))
                 ),
-                None => format!("{} (answer from {name})", short(awaited.question)),
+                None => format!("{} (answer from {name})", parties.short(awaited.question)),
             }
         })
         .collect::<Vec<_>>();
@@ -79,7 +87,7 @@ pub(super) fn render(
     text.push_str(AUTHORITY);
     text.push('\n');
     text.push_str(&serde_json::to_string(&metadata(items, envelope)?)?);
-    Ok(text)
+    Ok((text, bodies))
 }
 
 /// The machine-readable record of the batch: every message without its
@@ -103,6 +111,7 @@ fn metadata(
     Ok(serde_json::json!({"format": envelope.format, "mail": mail}))
 }
 
+/// Writes one message; returns its body's range when the body is data.
 fn entry(
     text: &mut String,
     number: usize,
@@ -110,11 +119,11 @@ fn entry(
     envelope: &MailEnvelope,
     parties: &Parties<'_>,
     shown: Shown,
-) {
+) -> Option<std::ops::Range<usize>> {
     let mail = &item.item.mail;
     let context = item.context.as_ref();
     let kind = mail.kind.as_str();
-    let id = short(mail.id);
+    let id = parties.short(mail.id);
     let sender = parties.describe(mail.from);
     let header = match context.map(|context| (context.origin, context.event.as_ref())) {
         None => format!("{kind} {id} from {sender} (origin unknown)"),
@@ -128,7 +137,7 @@ fn entry(
         )) => format!(
             "{} {} from the user, acting as you, to {} (copy for your information)",
             copied_kind.as_str(),
-            short(copied),
+            parties.short(copied),
             parties.describe(*peer)
         ),
         Some((AgentMailOrigin::System, _)) if mail.from == mail.to => {
@@ -147,7 +156,7 @@ fn entry(
     };
     let _ = write!(text, "{number}. {header}");
     if let Some(reply_to) = mail.reply_to {
-        let _ = write!(text, ", replying to {}", short(reply_to));
+        let _ = write!(text, ", replying to {}", parties.short(reply_to));
     }
     if context.is_some_and(|context| context.captured) {
         let _ = write!(
@@ -182,6 +191,7 @@ fn entry(
         Shown::Whole => mail.body.as_str(),
         Shown::Excerpts => excerpt(&mail.body),
     };
+    let body_start = text.len();
     for line in body.lines() {
         if line.is_empty() {
             text.push('\n');
@@ -189,6 +199,7 @@ fn entry(
             let _ = writeln!(text, "   {line}");
         }
     }
+    let body_end = text.len();
     if body.len() < mail.body.len() {
         let _ = writeln!(
             text,
@@ -205,6 +216,13 @@ fn entry(
             attachment.media_type, attachment.byte_length, attachment.sha256
         );
     }
+    // The user's own words, sent as an agent or copied to it, are not data.
+    let users_words = matches!(
+        context.map(|context| (context.origin, context.event.as_ref())),
+        Some((AgentMailOrigin::User, _))
+            | Some((AgentMailOrigin::System, Some(MailEvent::UserActed { .. })))
+    );
+    (body_end > body_start && !users_words).then_some(body_start..body_end)
 }
 
 /// The whole messages `agent_mail_read` returns to `reader`, as recorded.
@@ -304,7 +322,7 @@ impl Parties<'_> {
     /// A session's name, or its short ID when the envelope does not name it.
     fn name(&self, id: SessionId) -> String {
         self.party(id)
-            .map_or_else(|| short(id), |party| party.name.clone())
+            .map_or_else(|| self.short(id), |party| party.name.clone())
     }
 
     /// A session as the recipient sees it.
@@ -316,13 +334,24 @@ impl Parties<'_> {
                 MailRelation::Child => format!("{} (your child agent)", party.name),
                 MailRelation::Other => party.name.clone(),
             },
-            None => short(id),
+            None => self.short(id),
         }
     }
-}
 
-fn short(id: impl std::fmt::Display) -> String {
-    id.to_string().chars().take(8).collect()
+    /// The eight characters of an ID the node shows. IDs are UUIDv7s: the
+    /// first eight characters are the time an ID was made and are shared by
+    /// every ID made within about a minute, and the last eight are random.
+    /// Format 2 nodes showed the first eight and still do, so their text
+    /// never changes; later nodes show the last eight, as the terminal does.
+    fn short(&self, id: impl std::fmt::Display) -> String {
+        let id = id.to_string();
+        if self.0.format <= 2 {
+            id.chars().take(8).collect()
+        } else {
+            let skip = id.chars().count().saturating_sub(8);
+            id.chars().skip(skip).collect()
+        }
+    }
 }
 
 fn list(entries: &[String]) -> String {

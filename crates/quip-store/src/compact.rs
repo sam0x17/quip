@@ -145,8 +145,8 @@ fn source(c: &Connection, request: &CompactionRequest) -> Result<(Branch, bool)>
                 .into(),
         ));
     }
-    pi_import::require_executable(c, &session, &branch)?;
-    pi_import::require_editable(c, &branch)?;
+    legacy_import::require_executable(c, &session, &branch)?;
+    legacy_import::require_editable(c, &branch)?;
     commands::unused(c, "nodes", &request.summary_node_id.to_string())?;
     let checkpoint_at_head = match branch.head {
         Some(id) => matches!(

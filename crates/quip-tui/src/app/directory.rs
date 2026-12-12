@@ -1,6 +1,6 @@
-//! Pi's question for a chat whose working directory is missing. In a chat it
+//! The upstream question for a chat whose working directory is missing. In a chat it
 //! replaces the editor dock, as `/import`'s questions do. At launch the
-//! client shows only the question, as Pi's startup selector does, and then
+//! client shows only the question, as the upstream startup selector does, and then
 //! nothing until the chosen chat is shown.
 
 use super::{
@@ -36,9 +36,9 @@ pub(super) struct Resend {
 /// is shown.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LaunchEnd {
-    /// Cancel: exit 0 with nothing left on the screen, as Pi does.
+    /// Cancel: exit 0 with nothing left on the screen, as upstream does.
     Cancelled,
-    /// Pi's red error, and exit 1.
+    /// The upstream red error, and exit 1.
     Failed(String),
 }
 
@@ -51,8 +51,8 @@ impl Prompt {
 impl App {
     /// The question's part in the client's loop, after each event or update.
     /// A refused command goes again once the chat chosen for it is shown. A
-    /// launch the question ended clears the question from the screen, as Pi
-    /// does, and the client exits: quietly after Cancel, otherwise with Pi's
+    /// launch the question ended clears the question from the screen, as upstream
+    /// does, and the client exits: quietly after Cancel, otherwise with the upstream
     /// error. Returns whether the client exits.
     pub(super) fn directory_step(
         &mut self,
@@ -226,7 +226,7 @@ impl App {
         self.directory_resend = resend.filter(|_| self.pending);
     }
 
-    /// Pi exits 0 at launch and keeps the chat shown otherwise.
+    /// Upstream exits 0 at launch and keeps the chat shown otherwise.
     fn cancel_directory(&mut self) {
         let Some(prompt) = self.directory_prompt.take() else {
             return;
@@ -357,7 +357,7 @@ impl App {
         }
     }
 
-    /// Pi's status after the chosen chat is shown.
+    /// The upstream status after the chosen chat is shown.
     pub(super) fn directory_notice(&mut self, message: String) {
         self.status.clear();
         self.transcript.add_notice(message, true);
@@ -550,7 +550,7 @@ mod tests {
         );
         assert!(!shown.contains("half-written prompt"), "{shown}");
 
-        // Ctrl+O still toggles tool output, as in Pi's in-chat selector.
+        // Ctrl+O still toggles tool output, as in the upstream in-chat selector.
         let tools = app.tools;
         app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
         assert_eq!(app.tools, !tools);
@@ -611,14 +611,14 @@ mod tests {
         );
 
         app.update(Update::DirectoryFailed {
-            message: "branch contains unresolved read-only Pi history".into(),
+            message: "branch contains unresolved read-only imported history".into(),
             startup: false,
         });
         assert!(app.launch_end.is_none());
         assert!(!app.pending && !app.switching);
         assert_eq!(
             app.status,
-            "branch contains unresolved read-only Pi history"
+            "branch contains unresolved read-only imported history"
         );
         assert_eq!(app.editor.text(), "keep me");
 
@@ -708,7 +708,8 @@ mod tests {
             name: "review".into(),
             description: "Review changes".into(),
             argument_hint: None,
-            path: "/project/.pi/prompts/review.md".into(),
+            path: "/project/.quip/prompts/review.md".into(),
+            scope: Default::default(),
         }];
     }
 
@@ -926,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_continued_without_an_environment_shows_pis_status_and_the_binding_hint() {
+    fn a_chat_continued_without_an_environment_shows_the_upstream_status_and_the_binding_hint() {
         let mut app = attached();
         let session = app.session.clone().unwrap();
         show(&mut app, session, None);

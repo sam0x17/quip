@@ -1,0 +1,1390 @@
+{
+  "generator": "reference-list-models.mjs",
+  "source": {
+    "package": "@earendil-works/<name>-coding-agent",
+    "version": "1.8.0",
+    "file": "dist/cli/list-models.js",
+    "sha256": "ba0582acb959f52e79859993910ed44517d20b99384187da606b61336d1cc1b0"
+  },
+  "node": "v26.14.0",
+  "icu": "79.1",
+  "cases": [
+    {
+      "name": "every model",
+      "search": null,
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "provider           model              context  max-out  thinking  images\nclaude             claude-opus-5-5    1M       128K     yes       yes   \nclaude             shared-id          1.3M     64K      yes       no    \ncodex              gpt-6.2-sol        2M       1.0M     no        yes   \ncodex              shared-id          400K     128K     yes       yes   \ngateway            model-x            1.5K     1.0K     yes       yes   \ngateway/eu         model-x            12.3M    7        yes       yes   \nllama.cpp          qwen4-standard     32.8K    4.1K     yes       yes   \noMLX               qwen4-abliterated  1.0M     32.8K    yes       yes   \noMLX               qwen4-standard     1.0M     32.8K    yes       yes   \nOpenAI-compatible  alternate          200K     25K      no        no    \nOpenAI-compatible  emoji-😀-model     1000.0K  1000.0K  yes       yes   \nOpenAI-compatible  Mixed_Case-Model   1M       0        yes       no    \nOpenAI-compatible  mixed-case-model   999      1K       yes       yes   \nOpenAI-compatible  primary            262.1K   32.8K    yes       yes   \nOpenAI-compatible  qwen-λ-модель      2.1K     65.5K    yes       yes   \nOpenAI-compatible  zai/glm-5          2.3K     2.0K     yes       yes   \n"
+    },
+    {
+      "name": "an empty search lists every model",
+      "search": "",
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "provider           model              context  max-out  thinking  images\nclaude             claude-opus-5-5    1M       128K     yes       yes   \nclaude             shared-id          1.3M     64K      yes       no    \ncodex              gpt-6.2-sol        2M       1.0M     no        yes   \ncodex              shared-id          400K     128K     yes       yes   \ngateway            model-x            1.5K     1.0K     yes       yes   \ngateway/eu         model-x            12.3M    7        yes       yes   \nllama.cpp          qwen4-standard     32.8K    4.1K     yes       yes   \noMLX               qwen4-abliterated  1.0M     32.8K    yes       yes   \noMLX               qwen4-standard     1.0M     32.8K    yes       yes   \nOpenAI-compatible  alternate          200K     25K      no        no    \nOpenAI-compatible  emoji-😀-model     1000.0K  1000.0K  yes       yes   \nOpenAI-compatible  Mixed_Case-Model   1M       0        yes       no    \nOpenAI-compatible  mixed-case-model   999      1K       yes       yes   \nOpenAI-compatible  primary            262.1K   32.8K    yes       yes   \nOpenAI-compatible  qwen-λ-модель      2.1K     65.5K    yes       yes   \nOpenAI-compatible  zai/glm-5          2.3K     2.0K     yes       yes   \n"
+    },
+    {
+      "name": "one token",
+      "search": "qwen",
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "provider           model              context  max-out  thinking  images\nllama.cpp          qwen4-standard     32.8K    4.1K     yes       yes   \noMLX               qwen4-abliterated  1.0M     32.8K    yes       yes   \noMLX               qwen4-standard     1.0M     32.8K    yes       yes   \nOpenAI-compatible  qwen-λ-модель      2.1K     65.5K    yes       yes   \n"
+    },
+    {
+      "name": "two tokens",
+      "search": "omlx standard",
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "provider  model           context  max-out  thinking  images\noMLX      qwen4-standard  1.0M     32.8K    yes       yes   \n"
+    },
+    {
+      "name": "a provider and an id",
+      "search": "claude/opus",
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "provider  model            context  max-out  thinking  images\nclaude    claude-opus-5-5  1M       128K     yes       yes   \n"
+    },
+    {
+      "name": "a provider",
+      "search": "OpenAI",
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "provider           model             context  max-out  thinking  images\nOpenAI-compatible  alternate         200K     25K      no        no    \nOpenAI-compatible  emoji-😀-model    1000.0K  1000.0K  yes       yes   \nOpenAI-compatible  Mixed_Case-Model  1M       0        yes       no    \nOpenAI-compatible  mixed-case-model  999      1K       yes       yes   \nOpenAI-compatible  primary           262.1K   32.8K    yes       yes   \nOpenAI-compatible  qwen-λ-модель     2.1K     65.5K    yes       yes   \nOpenAI-compatible  zai/glm-5         2.3K     2.0K     yes       yes   \n"
+    },
+    {
+      "name": "a nested provider",
+      "search": "gateway",
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "provider    model    context  max-out  thinking  images\ngateway     model-x  1.5K     1.0K     yes       yes   \ngateway/eu  model-x  12.3M    7        yes       yes   \n"
+    },
+    {
+      "name": "non-ASCII",
+      "search": "модель",
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "provider           model          context  max-out  thinking  images\nOpenAI-compatible  qwen-λ-модель  2.1K     65.5K    yes       yes   \n"
+    },
+    {
+      "name": "no match",
+      "search": "nosuch",
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "No models matching \"nosuch\"\n"
+    },
+    {
+      "name": "no match with quotes",
+      "search": "say \"hi\"",
+      "models": [
+        {
+          "provider": "oMLX",
+          "id": "qwen4-standard",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "oMLX",
+          "id": "qwen4-abliterated",
+          "context": 1048576,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "llama.cpp",
+          "id": "qwen4-standard",
+          "context": 32768,
+          "max_out": 4096,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "primary",
+          "context": 262144,
+          "max_out": 32768,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "alternate",
+          "context": 200000,
+          "max_out": 25000,
+          "reasoning": false,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "mixed-case-model",
+          "context": 999,
+          "max_out": 1000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "Mixed_Case-Model",
+          "context": 1000000,
+          "max_out": 0,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "zai/glm-5",
+          "context": 2250,
+          "max_out": 2050,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "qwen-λ-модель",
+          "context": 2150,
+          "max_out": 65536,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "OpenAI-compatible",
+          "id": "emoji-😀-model",
+          "context": 999950,
+          "max_out": 999999,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "claude",
+          "id": "shared-id",
+          "context": 1250000,
+          "max_out": 64000,
+          "reasoning": true,
+          "images": false
+        },
+        {
+          "provider": "codex",
+          "id": "shared-id",
+          "context": 400000,
+          "max_out": 128000,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "codex",
+          "id": "gpt-6.2-sol",
+          "context": 2000000,
+          "max_out": 1048576,
+          "reasoning": false,
+          "images": true
+        },
+        {
+          "provider": "gateway/eu",
+          "id": "model-x",
+          "context": 12345678,
+          "max_out": 7,
+          "reasoning": true,
+          "images": true
+        },
+        {
+          "provider": "gateway",
+          "id": "model-x",
+          "context": 1500,
+          "max_out": 1001,
+          "reasoning": true,
+          "images": true
+        }
+      ],
+      "output": "No models matching \"say \"hi\"\"\n"
+    },
+    {
+      "name": "short names keep the header widths",
+      "search": null,
+      "models": [
+        {
+          "provider": "p",
+          "id": "m",
+          "context": 5,
+          "max_out": 5,
+          "reasoning": false,
+          "images": false
+        }
+      ],
+      "output": "provider  model  context  max-out  thinking  images\np         m      5        5        no        no    \n"
+    },
+    {
+      "name": "no models",
+      "search": null,
+      "models": [],
+      "output": "No models available. Use /login to log into a provider via OAuth or API key. See:\n  <agent>/docs/providers.md\n  <agent>/docs/models.md\n"
+    },
+    {
+      "name": "no models and a search",
+      "search": "qwen",
+      "models": [],
+      "output": "No models available. Use /login to log into a provider via OAuth or API key. See:\n  <agent>/docs/providers.md\n  <agent>/docs/models.md\n"
+    }
+  ]
+}

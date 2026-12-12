@@ -142,7 +142,7 @@ pub enum Command {
         descendants: bool,
     },
     /// Run a chat in another directory while its stored one stays its
-    /// identity, as Pi's "Continue in" does. Accepted only through the runtime.
+    /// identity, as the "Continue in" choice does. Accepted only through the runtime.
     SetSessionCwdOverride {
         session_id: SessionId,
         expected_revision: Revision,

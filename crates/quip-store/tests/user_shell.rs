@@ -47,6 +47,8 @@ fn result(request: &UserShellRequest, output: &str) -> UserShellRecord {
         truncated: false,
         artifact: None,
         output_offset: 0,
+        printed_bytes: Some(output.len() as u64),
+        output_raw_end: None,
     }
 }
 
@@ -299,6 +301,7 @@ fn deferred_outcomes_survive_pause_recovery_and_a_partial_tool_group() {
             call_id: call.into(),
             name: "read".into(),
             arguments: serde_json::json!({}),
+            item: None,
         })
         .to_vec();
     append(&mut store, scope, &current, calls);

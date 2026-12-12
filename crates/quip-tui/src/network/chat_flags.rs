@@ -314,6 +314,38 @@ impl Worker {
         }
         applied
     }
+
+    /// Gives the just-bound chat `session_id` the trust decision of
+    /// `--approve` (`trusted`) or `--no-approve`, on the connection that
+    /// bound it, before its trust is read.
+    pub(super) async fn apply_trust_flags(
+        &mut self,
+        session_id: SessionId,
+        trusted: bool,
+    ) -> Result<(), TuiError> {
+        let Some(client) = self.client.as_mut() else {
+            return Err(TuiError::Message(
+                "the daemon connection closed before the trust flags applied".into(),
+            ));
+        };
+        let setup = PreparedSetup {
+            approve: Some(trusted),
+            ..PreparedSetup::default()
+        };
+        let deadline = tokio::time::Instant::now() + APPLY_TIMEOUT;
+        let applied = within(
+            deadline,
+            chat_setup::apply_model_and_name(client, session_id, &setup, false),
+        )
+        .await;
+        if applied
+            .as_ref()
+            .is_err_and(|error| !matches!(error, TuiError::Runtime(RuntimeError::Remote(_))))
+        {
+            self.client = None;
+        }
+        applied
+    }
 }
 
 /// Runs one step of applying the flags, which must end by `deadline`.

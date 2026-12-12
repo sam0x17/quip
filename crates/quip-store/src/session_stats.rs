@@ -1,7 +1,10 @@
 //! Session statistics use the immutable tree, including abandoned branches and
 //! pre-compaction messages. No message text or tool arguments leave the store.
 
-use crate::*;
+use crate::{
+    legacy_import::{ENTRIES, SOURCES},
+    *,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -46,7 +49,7 @@ impl Store {
                     count_message(&mut stats, Some("assistant"), calls)
                 }
                 "user_shell" => count_message(&mut stats, None, 0),
-                // A separate Pi-format usage entry can also be appended as native metadata.
+                // A separate session-format usage entry can also be appended as native metadata.
                 _ => true,
             };
             if usage && let Some(json) = row.get::<_, Option<String>>(3)? {
@@ -64,23 +67,23 @@ impl Store {
                 revisions.entry(rev).or_default().insert(line);
             }
             for (revision, lines) in revisions {
-                let source = self.get_pi_import(&identity, revision)?.source;
+                let source = self.get_legacy_import(&identity, revision)?.source;
                 sources.push((source, lines));
             }
         }
         snapshot.commit()?;
         for (source, lines) in sources {
-            read_pi_stats(blobs, &source, lines, &mut stats)?;
+            read_legacy_stats(blobs, &source, lines, &mut stats)?;
         }
         Ok(stats)
     }
 
-    /// Pi messages can be converted into a differently classified native node
+    /// Imported session messages can be converted into a differently classified native node
     /// (e.g. a shell execution), and summary usage lives only in the source.
     /// Reconverted nodes can have new native IDs for the same original record.
     fn imported_stats_lines(&self, mut session: Session) -> Result<(Option<String>, SourceLines)> {
         let c = &self.connection;
-        if !pi_import::schema_available(c)? {
+        if !legacy_import::schema_available(c)? {
             return Ok((None, HashMap::new()));
         }
         let mut copies = Vec::new();
@@ -90,7 +93,7 @@ impl Store {
         }
         let identity: Option<String> = c
             .query_row(
-                "SELECT identity FROM pi_import_sources WHERE session_id = ?1",
+                &format!("SELECT identity FROM {SOURCES} WHERE session_id = ?1"),
                 [session.id.to_string()],
                 |row| row.get(0),
             )
@@ -99,12 +102,12 @@ impl Store {
             return Ok((None, HashMap::new()));
         };
         let mut stmt = c.prepare(
-            "SELECT n.id, first_value(e.revision) OVER original, first_value(e.source_line) OVER original
+            &format!("SELECT n.id, first_value(e.revision) OVER original, first_value(e.source_line) OVER original
              FROM nodes n
-             JOIN pi_import_entries e ON e.rowid = (
-                 SELECT rowid FROM pi_import_entries WHERE node_id = n.id ORDER BY rowid DESC LIMIT 1
+             JOIN {ENTRIES} e ON e.rowid = (
+                 SELECT rowid FROM {ENTRIES} WHERE node_id = n.id ORDER BY rowid DESC LIMIT 1
              ) WHERE n.session_id = ?1
-             WINDOW original AS (PARTITION BY e.source_id, e.source_sha256 ORDER BY e.revision DESC)",
+             WINDOW original AS (PARTITION BY e.source_id, e.source_sha256 ORDER BY e.revision DESC)"),
         )?;
         let mut lines: SourceLines = stmt
             .query_map([session.id.to_string()], |row| {
@@ -149,7 +152,7 @@ impl Store {
 
 type SourceLines = HashMap<String, (Revision, u64)>;
 
-/// Pi includes system, shell, and other message roles in the total, and gives
+/// Session statistics include system, shell, and other message roles in the total, and gives
 /// only assistant and tool-result messages a usage contribution.
 fn count_message(stats: &mut SessionStats, role: Option<&str>, calls: u64) -> bool {
     stats.total_messages = stats.total_messages.saturating_add(1);
@@ -169,11 +172,11 @@ fn count_message(stats: &mut SessionStats, role: Option<&str>, calls: u64) -> bo
     false
 }
 
-fn add_usage(totals: &mut TokenUsage, usage: TokenUsage, pi: bool) {
-    // Pi stores disjoint prompt buckets. Quip's native OpenAI prompt_tokens
+fn add_usage(totals: &mut TokenUsage, usage: TokenUsage, imported: bool) {
+    // Session files store disjoint prompt buckets. Quip's native OpenAI prompt_tokens
     // already includes the cache and must be added exactly once.
     let cache = usage.cache_read.saturating_add(usage.cache_write);
-    let prompt = if pi {
+    let prompt = if imported {
         usage.input.saturating_add(cache)
     } else {
         // An interrupted stream can deliver cache detail before its prompt total.
@@ -185,7 +188,7 @@ fn add_usage(totals: &mut TokenUsage, usage: TokenUsage, pi: bool) {
     totals.cache_write = totals.cache_write.saturating_add(usage.cache_write);
 }
 
-fn read_pi_stats(
+fn read_legacy_stats(
     blobs: &BlobStore,
     source: &BlobRef,
     mut selected: HashSet<u64>,
@@ -197,7 +200,7 @@ fn read_pi_stats(
     for line in 1.. {
         if !selected.remove(&line) {
             if reader.skip_until(b'\n')? == 0 {
-                return Err(StoreError::Corrupt("missing Pi source line".into()));
+                return Err(StoreError::Corrupt("missing session source line".into()));
             }
             continue;
         }
@@ -207,18 +210,18 @@ fn read_pi_stats(
             .take(MAX_ENTRY_BYTES + 3)
             .read_until(b'\n', &mut bytes)?;
         if read == 0 {
-            return Err(StoreError::Corrupt("missing Pi source line".into()));
+            return Err(StoreError::Corrupt("missing session source line".into()));
         }
         // Match the importer's line byte limit, including support for CRLF.
         let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
         let body = body.strip_suffix(b"\r").unwrap_or(body);
         if body.len() as u64 > MAX_ENTRY_BYTES {
             return Err(StoreError::Corrupt(
-                "Pi entry exceeds the import limit".into(),
+                "session entry exceeds the import limit".into(),
             ));
         }
         let entry: Value = serde_json::from_slice(body)?;
-        add_pi_entry(stats, &entry);
+        add_legacy_entry(stats, &entry);
         if selected.is_empty() {
             break;
         }
@@ -226,7 +229,7 @@ fn read_pi_stats(
     Ok(())
 }
 
-fn add_pi_entry(stats: &mut SessionStats, entry: &Value) {
+fn add_legacy_entry(stats: &mut SessionStats, entry: &Value) {
     let usage = match entry["type"].as_str() {
         Some("message") => {
             let message = &entry["message"];

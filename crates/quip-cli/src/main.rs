@@ -2,11 +2,16 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use quip_runtime::chat_setup::{self, ChatSetup, PreparedSetup};
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
-use std::{io::IsTerminal, path::PathBuf, sync::Arc};
+use std::{
+    io::IsTerminal,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
 
 mod agent_cli;
 mod argv;
 mod asset_download;
+mod capacity_view;
 mod cargo_install;
 mod chat_flags;
 mod daemon_cli;
@@ -18,6 +23,8 @@ mod exit;
 mod export_cli;
 mod extension_cli;
 mod external_cli;
+#[cfg(test)]
+mod fake_daemon;
 mod goal_cli;
 mod import_cli;
 mod list_models;
@@ -25,6 +32,8 @@ mod mcp_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
+mod probe_cli;
+mod provider_cli;
 mod release_update;
 mod session_env_cli;
 mod session_flags;
@@ -33,16 +42,33 @@ mod settings_cli;
 mod settings_tui;
 mod setup_cli;
 mod source_update;
+mod theme_cli;
+mod trust_cli;
 mod update_cli;
 
 use chat_flags::ChatFlags;
 use daemon_cli::DaemonAction;
 use settings_cli::SettingsAction;
 
+/// `<version> (<commit>)`: the release and the source commit this build
+/// names, or `unknown` when it was built outside a Git checkout without
+/// `QUIP_BUILD_COMMIT`. The doctor's `version` check prints the same. A test
+/// build with fault points adds ` (fault-injection)`, so a fixture can refuse
+/// a binary that would ignore its plan and the package rehearsal can prove the
+/// installed one has none.
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    let version = quip_runtime::build_identity().version_text();
+    if quip_types::fault::ENABLED {
+        format!("{version} (fault-injection)")
+    } else {
+        version
+    }
+});
+
 #[derive(Parser)]
 #[command(
     name = "quip",
-    version,
+    version = VERSION.as_str(),
     about = "Local agent runtime (development build)",
     long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. Run quip setup on a supported Mac to install the model and start the daemon. On x86_64 Linux, quip setup --linux-candidate installs the experimental RTX 4090 profile. Use quip doctor to check the installation.",
     subcommand_precedence_over_arg = true
@@ -54,15 +80,10 @@ struct Arguments {
     /// Override the global configuration directory.
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
-    /// Choose how chat uses the terminal screen.
-    #[arg(
-        long,
-        global = true,
-        value_enum,
-        default_value = "fullscreen",
-        overrides_with = "tui_mode"
-    )]
-    tui_mode: TuiMode,
+    /// Choose how chat uses the terminal screen. Without it, chat uses the
+    /// saved ui.tui_mode setting, which defaults to fullscreen.
+    #[arg(long, global = true, value_enum, overrides_with = "tui_mode")]
+    tui_mode: Option<TuiMode>,
     /// Initial prompt and any @file attachments. Quote paths or prompts containing spaces.
     #[arg(value_name = "PROMPT_OR_@FILE")]
     prompt: Vec<String>,
@@ -106,7 +127,7 @@ struct Arguments {
         conflicts_with_all = ["resume", "continue_last"]
     )]
     session: Option<String>,
-    /// Export a Quip or Pi session file to HTML and exit.
+    /// Export a Quip or version 3 session file to HTML and exit.
     #[arg(
         long,
         num_args = 1..=2,
@@ -171,7 +192,7 @@ impl From<ExportFormat> for SessionExportFormat {
     }
 }
 
-/// Pi's rule: a `.jsonl` destination selects JSONL, and anything else is HTML.
+/// A `.jsonl` destination selects JSONL, and anything else is HTML.
 /// An explicit format wins; without a path the file is named after the chat.
 fn export_destination(
     id: SessionId,
@@ -269,6 +290,8 @@ enum Action {
     },
     /// Install and start managed inference on Apple Silicon or an NVIDIA RTX 4090.
     Setup(setup_cli::SetupArgs),
+    /// Measure this host's model capacity, or plan it with --plan.
+    Probe(probe_cli::ProbeArgs),
     /// Inspect and update global settings.
     Settings {
         #[command(subcommand)]
@@ -285,9 +308,15 @@ enum Action {
         #[command(subcommand)]
         command: extension_cli::ExtensionAction,
     },
+    /// Review and save which folders may start their project MCP servers and
+    /// extensions and put their project skills first.
+    Trust {
+        #[command(subcommand)]
+        command: trust_cli::TrustAction,
+    },
     /// Check for updates and switch the installed CLI and daemon together.
     Update(update_cli::UpdateArgs),
-    /// Inspect qwen-pi sources before migration.
+    /// Inspect the chats and settings of your previous setup before migration.
     Migration {
         #[command(subcommand)]
         command: migration_cli::MigrationAction,
@@ -299,11 +328,24 @@ enum Action {
     },
     /// Show the running daemon and its durable event cursor.
     Status,
+    /// Inspect the external model providers: Claude Code's configuration as Quip uses it.
+    Provider {
+        #[command(subcommand)]
+        command: provider_cli::ProviderAction,
+    },
     /// Check local configuration, service status, and startup prerequisites.
     Doctor {
         /// Print the diagnostic report as JSON.
         #[arg(long)]
         json: bool,
+        /// Run `quip probe` with its defaults first, then the full report.
+        #[arg(long)]
+        probe: bool,
+    },
+    /// Check theme files for the terminal.
+    Theme {
+        #[command(subcommand)]
+        command: theme_cli::ThemeAction,
     },
     /// Manage persistent sessions.
     Session {
@@ -496,7 +538,7 @@ enum SessionAction {
     /// with `--to` as a new Claude Code session or Codex thread.
     #[command(after_long_help = export_cli::AFTER_HELP)]
     Export(export_cli::ExportArgs),
-    /// Create a new chat from a Quip JSONL export, a Pi v3 session file, or
+    /// Create a new chat from a Quip JSONL export, a version 3 session file, or
     /// a Claude Code session or Codex rollout (`--from`).
     #[command(after_long_help = import_cli::AFTER_HELP)]
     Import(import_cli::ImportArgs),
@@ -531,13 +573,17 @@ fn terminal_safe(text: &str) -> String {
 fn main() {
     install_tls_provider();
     if let Err(error) = launch() {
-        if error.is::<doctor_cli::ChecksFailed>() {
+        if error.is::<doctor_cli::ChecksFailed>() || error.is::<theme_cli::ProblemsFound>() {
             std::process::exit(1);
         }
-        // Pi's diagnostics are printed as they are, without the `quip:` prefix.
+        // Argument diagnostics are printed as they are, without the `quip:` prefix.
         if let Some(diagnostics) = error.downcast_ref::<diagnostics::CliDiagnostics>() {
             diagnostics.print();
             std::process::exit(exit::code_for(error.as_ref()).code());
+        }
+        // The probe command said how its run ended.
+        if let Some(exit) = error.downcast_ref::<probe_cli::ProbeExit>() {
+            std::process::exit(exit.0);
         }
         if let Some(failure) = error.downcast_ref::<diagnostics::Failure>() {
             failure.print();
@@ -608,6 +654,16 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         quip_tools::run_job_spool(limit)?;
         return Ok(());
     }
+    // Test builds read their fault plan here, after the helpers above, which
+    // must never act on one. Other builds read nothing.
+    let role = match &arguments.command {
+        Some(Action::Daemon {
+            command: DaemonAction::Run(_) | DaemonAction::ServeManaged { .. },
+        }) => quip_types::fault::Role::Daemon,
+        _ => quip_types::fault::Role::Cli,
+    };
+    quip_types::fault::init_from_env(role)
+        .map_err(|error| format!("{}: {error}", quip_types::fault::FAULTS_VARIABLE))?;
     if matches!(
         &arguments.command,
         Some(Action::Session {
@@ -616,10 +672,16 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         export_cli::capture_local_offset();
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run(arguments))
+        .build()?;
+    let result = runtime.block_on(run(arguments));
+    // A credential command still running, such as a hung `apiKeyHelper`
+    // whose request was dropped, holds a thread of the blocking pool, and
+    // dropping the runtime waits for it: stop it first.
+    quip_runtime::providers::stop_credential_commands();
+    drop(runtime);
+    result
 }
 
 /// The diagnostics of a chat command line clap refused, that holds an
@@ -704,12 +766,12 @@ fn chat_line_diagnostics(line: &argv::Line) -> Option<Vec<chat_setup::Diagnostic
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
-    // A chat needs the directory it starts in. Pi checks it before it reads
-    // any flag.
+    // A chat needs the directory it starts in. It is checked before any flag
+    // is read.
     if arguments.export.is_none() && matches!(chat_target(&arguments), Ok(Some(_))) {
         process_cwd()?;
     }
-    // Argument diagnostics come first, as in Pi: an invalid --thinking level
+    // Argument diagnostics come first: an invalid --thinking level
     // is a warning and is ignored.
     let chat_flags = arguments.chat_flags();
     let (setup, flag_diagnostics) = chat_flags.setup();
@@ -718,14 +780,14 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         if arguments.command.is_some() || !arguments.prompt.is_empty() {
             return Err("--export takes a session file and an optional output path only".into());
         }
-        // Pi expands `~` and `file://` in both paths and prints the output as given.
+        // `~` and `file://` expand in both paths, and the output prints as given.
         let normalize = |path: &PathBuf| {
             path.to_str()
                 .map_or_else(|| path.clone(), quip_runtime::normalize_path)
         };
         let input = normalize(&export[0]);
         let output = offline_export_destination(&input, export.get(1).map(normalize));
-        // Pi's wording and exit status for `--export`.
+        // The upstream wording and exit status for `--export`.
         match tokio::task::spawn_blocking(move || {
             quip_runtime::render_session_file(&input, &output)
         })
@@ -741,9 +803,6 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     diagnostics::report(arguments.session_diagnostics())?;
     let chat = chat_target(&arguments)?;
-    if let Some(Action::Setup(args)) = &arguments.command {
-        setup_cli::preflight(args).await?;
-    }
     if let Some(Action::Migration {
         command: migration_cli::MigrationAction::Inventory(source),
     }) = &arguments.command
@@ -774,22 +833,26 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             )?
         }
     };
-    // Pi lists the models before it reads piped input or opens a chat, and
-    // exits 0 even when a model flag is wrong.
+    // The models are listed before piped input is read or a chat opens, and
+    // the command exits 0 even when a model flag is wrong.
     if let (Some(_), Some(search)) = (&chat, &chat_flags.list_models) {
         let print_mode = arguments.print || arguments.json;
         list_models::run(&paths, &setup, search.as_deref(), print_mode).await;
         return Ok(());
+    }
+    if let Some(Action::Setup(args)) = &arguments.command {
+        setup_cli::preflight(&paths, args).await?;
     }
     if let Some(chat) = chat {
         return run_chat(
             paths,
             chat,
             &setup,
+            &chat_flags,
             arguments.prompt,
             arguments.print,
             arguments.json,
-            arguments.tui_mode.into(),
+            arguments.tui_mode.map(Into::into),
             arguments.updated_from.is_some(),
         )
         .await;
@@ -811,16 +874,30 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             daemon_cli::run(paths, DaemonAction::Restart { force }).await?
         }
         Action::Engine { command } => engine_cli::run(paths, command).await?,
-        Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
+        Action::Doctor { json, probe } => {
+            let probed = if probe {
+                probe_cli::before_doctor(&paths, json).await
+            } else {
+                0
+            };
+            doctor_cli::run(&paths, json).await?;
+            if probed != 0 {
+                return Err(probe_cli::ProbeExit(probed).into());
+            }
+        }
+        Action::Provider { command } => provider_cli::run(&paths, command).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
+        Action::Probe(args) => probe_cli::run(&paths, &args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
         Action::Extension { command } => extension_cli::run(paths, command).await?,
+        Action::Trust { command } => trust_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
         Action::Migration { command } => migration_cli::run(paths, command).await?,
         Action::Env { command } => env_cli::run(&paths, command).await?,
+        Action::Theme { command } => theme_cli::run(&paths, command)?,
         Action::Path => println!(
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
@@ -836,6 +913,31 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Session {
             command: SessionAction::Export(args),
         } => export_cli::run(&paths, args).await?,
+        Action::Status => {
+            let mut client = exit::connect(&paths).await?;
+            let mut status = serde_json::to_value(client.request(ClientAction::Status).await?)?;
+            let gpu_wait = engine_gpu_wait(&mut client).await;
+            let capacity = capacity_line(&paths, &mut client).await;
+            if let Some(data) = status
+                .get_mut("data")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                if let Some(wait) = gpu_wait {
+                    data.insert("gpu_wait".into(), wait.into());
+                }
+                if let Some(line) = &capacity {
+                    data.insert("capacity".into(), line.clone().into());
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            // The JSON stays parseable; a person at a terminal also sees
+            // the line.
+            if let Some(line) = capacity
+                && std::io::IsTerminal::is_terminal(&std::io::stderr())
+            {
+                eprintln!("{line}");
+            }
+        }
         Action::Session {
             command: SessionAction::Import(args),
         } => import_cli::run(&paths, args).await?,
@@ -850,7 +952,6 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             let request = match action {
                 #[cfg(target_os = "macos")]
                 Action::ClipboardRead { .. } => unreachable!("handled before runtime startup"),
-                Action::Status => ClientAction::Status,
                 Action::Events { after, limit } => ClientAction::ReadEvents { after, limit },
                 Action::Session { command } => session_action(command, &paths, &mut client).await?,
                 Action::Run { command } => match run_action(command, &mut client).await? {
@@ -867,20 +968,25 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 Action::Daemon { .. }
+                | Action::Status
                 | Action::Start
                 | Action::Stop { .. }
                 | Action::Restart { .. }
                 | Action::Engine { .. }
                 | Action::Doctor { .. }
+                | Action::Provider { .. }
                 | Action::Setup(_)
+                | Action::Probe(_)
                 | Action::Settings { .. }
                 | Action::Mcp { .. }
                 | Action::Extension { .. }
+                | Action::Trust { .. }
                 | Action::Update(_)
                 | Action::Goal(_)
                 | Action::Agents(_)
                 | Action::Migration { .. }
                 | Action::Env { .. }
+                | Action::Theme { .. }
                 | Action::Model { .. }
                 | Action::Path
                 | Action::ExecGate
@@ -889,17 +995,52 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Resume { .. }
                 | Action::Continue { .. } => unreachable!(),
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&client.request(request).await?)?
-            );
+            // A prompt or resume waits while a capacity probe holds new turns.
+            let result = print::request_past_probe(&mut client, request).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }
     Ok(())
 }
 
+/// How long `quip status` waits for the engine's status.
+const ENGINE_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Why a model dispatch waits for the GPU. The daemon answers its own status
+/// from the journal, so this asks the engine. A transition in progress, an
+/// external backend or a daemon from before the GPU wait shows nothing.
+async fn engine_gpu_wait(client: &mut Client) -> Option<String> {
+    let status = client.request(ClientAction::Engine(EngineCommand::Status));
+    match tokio::time::timeout(ENGINE_STATUS_TIMEOUT, status).await {
+        Ok(Ok(ServerResult::Engine(status))) => status.gpu_wait,
+        _ => None,
+    }
+}
+
+/// `quip status`'s capacity line: the daemon's capacity and running probe,
+/// or what the saved settings and receipts give when the daemon does not
+/// answer, as a daemon from before the capacity protocol does not.
+async fn capacity_line(paths: &RuntimePaths, client: &mut Client) -> Option<String> {
+    let request = client.request(ClientAction::Capacity(Box::new(CapacityCommand::Status)));
+    let live = match tokio::time::timeout(ENGINE_STATUS_TIMEOUT, request).await {
+        Ok(Ok(ServerResult::Capacity(status))) => Some(*status),
+        _ => None,
+    };
+    let view = if live.as_ref().is_some_and(|status| status.current.is_some()) {
+        None
+    } else {
+        quip_runtime::SettingsStore::open(&paths.config)
+            .and_then(|store| store.load())
+            .ok()
+            .and_then(|snapshot| {
+                capacity_view::CapacityView::read(&snapshot.settings, &paths.state, &paths.config)
+            })
+    };
+    capacity_view::status_line(live.as_ref(), view.as_ref())
+}
+
 /// This process's working directory. When it was removed, the error is
-/// Pi's, which `main` prints in red before exiting 1.
+/// the upstream one, which `main` prints in red before exiting 1.
 fn process_cwd() -> Result<PathBuf, Box<dyn std::error::Error>> {
     std::env::current_dir().map_err(|error| -> Box<dyn std::error::Error> {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -958,10 +1099,11 @@ async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
     setup: &ChatSetup,
+    flags: &ChatFlags,
     arguments: Vec<String>,
     print_requested: bool,
     json: bool,
-    terminal_mode: quip_tui::TerminalMode,
+    terminal_mode: Option<quip_tui::TerminalMode>,
     updated: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stdin_is_terminal = std::io::stdin().is_terminal();
@@ -979,12 +1121,12 @@ async fn run_chat(
         _ => None,
     };
     // The model flags resolve before any file, piped input or chat is read,
-    // so a bad --model stops with Pi's error before the terminal changes.
+    // so a bad --model stops with its error before the terminal changes.
     let (chat_setup, warnings) = match prepare_chat_setup(&paths, setup).await {
         Ok(prepared) => prepared,
         Err(error) => {
-            // A resumed chat's missing stored directory stops the process
-            // before the model flags resolve, as in the reference CLI.
+            // A resumed chat's missing stored directory stops the launch before
+            // the model flags resolve.
             let resumed = match (&target, &named) {
                 (ChatTarget::Resume(Some(session_id)), _) => Some(*session_id),
                 (ChatTarget::Session(_), Some(named)) => named.chat().map(|chat| chat.id),
@@ -1017,6 +1159,8 @@ async fn run_chat(
     }
     // Capture attachments before creating a session. Paths are never opened by the daemon.
     let cwd = process_cwd()?;
+    // Print mode ignores the theme flags, which apply only to the terminal.
+    let presentation = flags.presentation(&cwd);
     let mut content = tokio::task::spawn_blocking(move || {
         quip_runtime::prompt::UserPrompt::with_files(&paths_to_read, &cwd)
     })
@@ -1110,6 +1254,7 @@ async fn run_chat(
         },
         terminal_mode,
         Arc::new(settings_tui::SettingsSource),
+        presentation,
     )
     .await
     .map_err(chat_error)?;
@@ -1128,7 +1273,7 @@ async fn open_named(
     session_flags::open(paths, named, fork, &process_cwd()?).await
 }
 
-/// A launch the chat refused prints Pi's red error and exits 1.
+/// A launch the chat refused prints a red error and exits 1.
 fn chat_error(error: quip_tui::TuiError) -> Box<dyn std::error::Error> {
     match error {
         quip_tui::TuiError::Failure(message) => Box::new(diagnostics::Failure::new(message)),
@@ -1140,20 +1285,32 @@ fn chat_error(error: quip_tui::TuiError) -> Box<dyn std::error::Error> {
 const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Resolves `--provider`, `--model`, `--thinking` and `--models` once for
-/// the process, as the reference CLI does before it opens a session. Only a
-/// named model or a model scope needs the daemon's catalog. Errors print as
-/// the reference CLI prints them and exit 1.
-/// Warnings, such as a model pattern's, wait for the client that opens the
-/// chat.
+/// the process, before a session opens. Only a named model or a model scope
+/// needs the daemon's catalog. Errors print in red and exit 1. Warnings,
+/// such as a model pattern's, wait for the client that opens the chat.
 async fn prepare_chat_setup(
     paths: &RuntimePaths,
     setup: &ChatSetup,
 ) -> Result<(PreparedSetup, diagnostics::Deferred), Box<dyn std::error::Error>> {
     let (prepared, diagnostics) = if setup.needs_catalog() {
         let mut client = exit::connect(paths).await?;
-        tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::prepare(&mut client, setup))
+        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client))
             .await
-            .map_err(|_| "the daemon did not list its models in time")??
+            .map_err(|_| "the daemon did not list its models in time")??;
+        // A new chat here resolves Claude and Codex with this environment,
+        // so the flags see the rows it will list (EP §6.1).
+        let claude = provider_cli::flags_claude(paths);
+        let models = provider_cli::with_claude(catalog.models, claude.as_ref());
+        let codex = provider_cli::flags_codex(paths);
+        let catalog = ChatModelCatalog {
+            models: provider_cli::with_codex(models, codex.as_ref()),
+            default_model: catalog.default_model,
+        };
+        let setup = ChatSetup {
+            models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
+            ..setup.clone()
+        };
+        chat_setup::resolve(&setup, &catalog)
     } else {
         chat_setup::resolve(setup, &ChatModelCatalog::default())
     };
@@ -1559,7 +1716,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_chat_launch_prints_as_a_pi_failure_and_exits_one() {
+    fn a_refused_chat_launch_prints_as_a_startup_failure_and_exits_one() {
         let message =
             "Error: wait for the current response to finish before changing the session tree";
         let error = chat_error(quip_tui::TuiError::Failure(message.into()));
@@ -1580,7 +1737,7 @@ mod tests {
     }
 
     #[test]
-    fn export_destinations_follow_pi_extension_rules() {
+    fn export_destinations_follow_the_extension_rules() {
         let id = SessionId::new();
         assert_eq!(
             export_destination(id, None, None),
@@ -1876,7 +2033,11 @@ mod tests {
             chat_target(&Arguments::try_parse_from(["quip", "-c", "status"]).unwrap()).is_err()
         );
         let regular = Arguments::try_parse_from(["quip", "resume", "--tui-mode=regular"]).unwrap();
-        assert_eq!(regular.tui_mode, TuiMode::Regular);
+        assert_eq!(regular.tui_mode, Some(TuiMode::Regular));
+        // Without the flag, the terminal reads `[ui].tui_mode`; the flag is
+        // never saved.
+        let saved = Arguments::try_parse_from(["quip", "resume"]).unwrap();
+        assert_eq!(saved.tui_mode, None);
         assert_eq!(
             chat_target(&regular).unwrap(),
             Some(ChatTarget::Resume(None))

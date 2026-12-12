@@ -28,8 +28,8 @@ impl MarkdownOptions {
         }
     }
 
-    /// Pi's default text style: `text` is drawn over plain text only. Headings, quotes and code
-    /// keep their own styles, as in Pi's `Markdown` with a default text color.
+    /// The upstream default text style: `text` is drawn over plain text only. Headings, quotes and code
+    /// keep their own styles, as in the upstream `Markdown` with a default text color.
     pub(crate) fn text(self, text: Style) -> Self {
         Self { text, ..self }
     }
@@ -242,7 +242,7 @@ impl Renderer<'_> {
         }
     }
 
-    /// Render without the default text style, as Pi does inside headings and quotes.
+    /// Render without the default text style, as upstream does inside headings and quotes.
     fn without_text<R>(&self, render: impl FnOnce() -> R) -> R {
         let text = self.text.replace(Style::default());
         let rendered = render();
@@ -828,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_blocks_and_inline_syntax() {
+    fn upstream_blocks_and_inline_syntax() {
         let text = "# Title\n\n## Subtitle\n### Heading 3\n\nFirst **bold** _italic_ ~~strike~~ `code` and [site](https://example.invalid).\nSecond physical line.\n\n- alpha\n- beta\n  - nested\n\n> a quote\n>\n> another line\n\n---";
         assert_eq!(
             plain(text, 70, MarkdownOptions::default()),
@@ -883,7 +883,7 @@ mod tests {
     #[test]
     fn a_default_text_style_colors_text_but_not_headings_quotes_or_code() {
         use ratatui::style::Color;
-        // Pi's Markdown draws its default text color over plain text only. Headings and quotes
+        // The upstream Markdown draws its default text color over plain text only. Headings and quotes
         // have their own style, and code never takes it.
         let base = Style::new().bg(Color::Indexed(100));
         let text = Style::new()
@@ -914,7 +914,7 @@ mod tests {
             base.patch(text).add_modifier(Modifier::BOLD)
         );
         assert_eq!(style("Code"), base.patch(role("mdCode")));
-        // A link's text keeps the default text color inside the link's underline, as Pi's
+        // A link's text keeps the default text color inside the link's underline, as the upstream
         // nested escapes draw it.
         assert_eq!(
             style("Link"),
@@ -934,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_list_markers_and_backslash_escapes() {
+    fn upstream_list_markers_and_backslash_escapes() {
         let list = "Top\n\n+ alpha\n+ beta\n\n7) one\n8) two\n10) three\n\n- [x] done\n- [ ] todo";
         assert_eq!(
             plain(list, 50, MarkdownOptions::default()),
@@ -980,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_code_and_partial_fences() {
+    fn upstream_code_and_partial_fences() {
         let text = "Text\n\n```rust\nfn main() {\n    let x = 42;\n}\n```\n\n    indented\n\nlast";
         assert_eq!(
             plain(text, 40, MarkdownOptions::default()),
@@ -1028,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_tables_and_unicode_wrapping() {
+    fn upstream_tables_and_unicode_wrapping() {
         let table = "Overview\n\n| City | Score |\n| --- | ---: |\n| New York | 13 |\n| Québec | 99 |\n\nDone.";
         assert_eq!(
             plain(table, 45, MarkdownOptions::default()),
@@ -1071,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_blank_lines_html_and_terminal_safety() {
+    fn upstream_blank_lines_html_and_terminal_safety() {
         let options = MarkdownOptions::default();
         let text = "a <!-- comment --> b\n\n<!-- block comment -->\n\n<script>alert(1)</script>\n\n![caption](https://example.invalid/hidden.png)\n\nA &amp; B";
         assert_eq!(

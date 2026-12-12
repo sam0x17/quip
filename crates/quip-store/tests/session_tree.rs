@@ -657,6 +657,7 @@ fn tree_tool_preview_finds_the_call_on_its_own_ancestry() {
             call_id: "reused-id".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path": path}),
+            item: None,
         }];
         NodePayload::Message(message)
     };
@@ -781,6 +782,7 @@ fn stats_count_every_native_branch_once_and_keep_cache_inside_prompt_volume() {
             call_id: call.into(),
             name: "read".into(),
             arguments: serde_json::json!({}),
+            item: None,
         });
     }
     assistant.usage = Some(TokenUsage {
