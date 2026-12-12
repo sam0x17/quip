@@ -1346,6 +1346,7 @@ async fn a_chat_answers_while_a_model_installs() {
             cwd: cwd.to_string_lossy().into_owned(),
             name: String::new(),
             environment: None,
+            tools: None,
         })),
         environment: InlineEnvironment(String::new()),
     }))

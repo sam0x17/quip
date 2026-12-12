@@ -371,6 +371,7 @@ async fn a_chats_tool_selection_is_read_by_the_journal_worker_without_admission(
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
         state: guard.paths.state.clone(),
+        models: ModelService::start(&guard.paths, ModelEnvironment::system()).await,
     };
     let mut store = Store::in_memory().unwrap();
     let session_id = SessionId::new();
@@ -476,6 +477,7 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
         state: guard.paths.state.clone(),
+        models: ModelService::start(&guard.paths, ModelEnvironment::system()).await,
     };
     let mut store = Store::in_memory().unwrap();
     let session_id = SessionId::new();
