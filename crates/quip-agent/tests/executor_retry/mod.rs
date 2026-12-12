@@ -158,13 +158,20 @@ fn checkpoints(fixture: &Fixture) -> usize {
         .count()
 }
 
+/// How long one execution may take before a test calls it hung. A backoff
+/// on [`TestClock`] returns at once, and the tests that expect one check the
+/// delays the clock recorded: that, not this bound, shows that no backoff
+/// was waited out in real time. On a loaded machine an execution of a few
+/// milliseconds has taken over 10 seconds.
+const HANG: Duration = Duration::from_secs(60);
+
 async fn run(fixture: &Fixture, cancellation: Cancellation) -> TurnOutcome {
     tokio::time::timeout(
-        Duration::from_secs(10),
+        HANG,
         fixture.executor.execute(fixture.run.lease(), cancellation),
     )
     .await
-    .expect("the executor must not wait out a real backoff")
+    .expect("the execution hung")
     .unwrap()
 }
 
@@ -806,7 +813,7 @@ async fn without_a_clock_the_backoff_sleeps_in_real_time() {
     fixture.executor.observer = Some(observer.clone());
     let started = std::time::Instant::now();
     let outcome = tokio::time::timeout(
-        Duration::from_secs(10),
+        HANG,
         fixture
             .executor
             .execute(fixture.run.lease(), Cancellation::new()),
@@ -1246,13 +1253,10 @@ async fn mail_that_continues_a_run_survives_a_retry_of_its_request() {
         };
         run.lease()
     };
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(10),
-        fixture.executor.execute(resume, Cancellation::new()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let outcome = tokio::time::timeout(HANG, fixture.executor.execute(resume, Cancellation::new()))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(outcome, TurnOutcome::Completed);
     assert_eq!(clock.delays(), [2_000]);
     assert_eq!(mail_nodes(&fixture), 1);
@@ -1306,7 +1310,7 @@ async fn a_boundary_pause_during_the_backoff_sends_no_retry() {
         };
         let execution = async {
             tokio::time::timeout(
-                Duration::from_secs(10),
+                HANG,
                 fixture.executor.execute_with(
                     fixture.run.lease(),
                     cancellation.clone(),
