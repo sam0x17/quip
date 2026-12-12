@@ -1407,3 +1407,44 @@ fn the_footer_says_when_the_service_is_away() {
         Some("models: qwen4-standard 19% · 9m")
     );
 }
+
+/// In fullscreen an install screen keeps the mouse from the editor and the
+/// transcript behind it, as the other dock modals do: a click, a drag or a
+/// right click on it moves no cursor and selects or copies nothing, and the
+/// screen still takes the keys.
+#[test]
+fn the_mouse_on_an_install_screen_leaves_the_editor_alone() {
+    use crate::app::tests::{redraw, screen as drawn, wheel};
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let (mut app, actions, mut messages, _) = installing(ModelJobPhase::Downloading);
+    sent(&mut messages);
+    app.fullscreen = true;
+    app.editor.set_text("keep this draft").unwrap();
+    let cursor = app.editor.cursor();
+    let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
+    redraw(&mut app, &mut terminal);
+    let rows = drawn(&terminal);
+    let title = rows
+        .iter()
+        .position(|row| row.contains("Downloading model"))
+        .unwrap_or_else(|| panic!("no progress screen: {rows:#?}")) as u16;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+        MouseEventKind::Down(MouseButton::Right),
+    ] {
+        app.event(wheel(kind, 4, title + 1), &actions);
+        redraw(&mut app, &mut terminal);
+    }
+    assert_eq!(app.editor.text(), "keep this draft");
+    assert_eq!(app.editor.cursor(), cursor);
+    assert_eq!(app.editor.selection(), None);
+    assert!(app.selection.bounds().is_none());
+    assert_eq!(sent(&mut messages), Sent::default());
+    assert!(screen(&app, 110).contains("Downloading model"));
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(screen(&app, 110).contains(" Stop download?"));
+}
