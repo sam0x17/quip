@@ -29,6 +29,8 @@ pub(crate) struct DiffLine {
     /// The columns after the sign that hold the line number and the space after it, which a
     /// copy leaves out.
     pub(crate) gutter: usize,
+    /// The ` ... ` row for lines the diff skips, which holds no text of the file.
+    pub(crate) skip: bool,
 }
 
 /// What an edit recorded about its file, which its patch does not carry.
@@ -298,6 +300,7 @@ fn plain((mark, number, text): &(Mark, usize, String), width: usize) -> DiffLine
         text,
         inverse: Vec::new(),
         gutter: width + 1,
+        skip: *mark == Mark::Skip,
     }
 }
 
@@ -323,6 +326,7 @@ fn paired(
             text,
             inverse: Vec::new(),
             gutter: width + 1,
+            skip: false,
         }
     });
     let mut first = [true, true];

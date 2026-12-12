@@ -278,10 +278,21 @@ fn render_diff(rows: &mut Rows, width: u16, view: &DiffView, base: Style) {
         }
         let first = rows.pushed;
         rows.styled(&spans, width, base, true);
-        // The line number after the sign is not part of the line.
+        if line.skip {
+            rows.synthetic_since(first);
+            continue;
+        }
+        // The line number after the sign is not part of the line. When the code's first word
+        // did not fit beside it, the row ends inside the number's space, which the wrap
+        // dropped: the copy must not put it back.
+        let drawn = rows.row_width(first);
         if let Some(source) = rows.source_mut(first) {
             let gutter = (source.start + 1, source.start + 1 + line.gutter as u16);
             source.hole = gutter;
+            if let (Some(gap), Some(drawn)) = (source.wraps, drawn) {
+                let inside = usize::from(gutter.1).saturating_sub(drawn);
+                source.wraps = Some(gap.saturating_sub(inside as u16));
+            }
         }
     }
     if let Some(end) = &view.truncated {
@@ -334,7 +345,10 @@ pub(super) fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) 
         Span::styled(" to expand", muted),
         Span::styled(")", muted),
     ];
+    // A hint about the box, not text of it, which a copy leaves out.
+    let first = rows.pushed;
     rows.styled(&spans, width, base, true);
+    rows.synthetic_since(first);
 }
 
 /// The preview of a write's content: its lines without the empty ones at

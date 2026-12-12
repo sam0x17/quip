@@ -26,6 +26,7 @@ impl App {
         self.poll_prefetch();
         self.sync_patches(actions);
         self.read_image_dimensions(actions);
+        self.send_next_copy(actions);
     }
 
     /// A draw tick after its terminal events and palette reports: the checks

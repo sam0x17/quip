@@ -105,8 +105,10 @@ impl App {
                 if mouse.modifiers != KeyModifiers::NONE {
                     return Some(false);
                 }
-                // A press here ends the transcript's selection.
+                // A press here ends the transcript's selection, and the completion menu,
+                // which was for the text before the cursor's old place.
                 self.selection.clear();
+                self.input.menu.close();
                 let hit = self.composer_hit(&composer, mouse, false);
                 let text = self.editor.text();
                 let word = (!hit.past_end)
@@ -131,6 +133,7 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) if self.composer_pointer.pressed => {
                 let composer = composer?;
                 self.composer_pointer.clicks = None;
+                self.input.menu.close();
                 let hit = self.composer_hit(&composer, mouse, true);
                 if let Some(initial) = self.composer_pointer.initial.clone() {
                     let text = self.editor.text();

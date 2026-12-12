@@ -137,7 +137,7 @@ fn lists_keep_their_markers_and_join_their_wrapped_items() {
     let drawn = Drawn::new(&[text(Role::Assistant, source)], 26);
     assert_eq!(
         drawn.copy_all(),
-        "Steps:\n\n- first item that is long enough to wrap\n- second\n    1. nested one\n\na quoted line that also wraps around"
+        "Steps:\n\n- first item that is long enough to wrap\n- second\n  1. nested one\n\n> a quoted line that also wraps around"
     );
 }
 
@@ -251,4 +251,234 @@ fn rows_without_sources_copy_as_drawn() {
     selection.press(DocPoint::at(0, 0), &rows, Instant::now());
     selection.drag(DocPoint::at(1, 10), &rows);
     assert_eq!(selection.text(&rows).as_deref(), Some("  ⏺ a row\nnext"));
+}
+
+/// A diff of `patch` drawn in an edit's box `width` columns wide.
+fn diff(patch: &str, width: u16) -> Drawn {
+    Drawn::with(
+        &[
+            call(
+                "edit-1",
+                "edit",
+                serde_json::json!({"path": "src/a.rs", "old_string": "old", "new_string": "new"}),
+            ),
+            result("edit-1", "Edited src/a.rs"),
+        ],
+        width,
+        |transcript| {
+            transcript.set_diffs(HashMap::from([(
+                "edit-1".to_owned(),
+                EditDiff::ready(patch),
+            )]));
+        },
+    )
+}
+
+#[test]
+fn code_lines_wider_than_their_row_copy_every_character_at_any_width() {
+    let lines = [
+        r#"{"key":"value","another_key":"another_value","list":[1,2,3]}"#,
+        "    averyverylongidentifier_that_exceeds_the_width = 1;",
+        "\tindented_by_tab();",
+        "        let deeply_indented = some_function(argument);",
+        "  short",
+    ];
+    for width in [20, 30, 50, 80] {
+        for line in lines {
+            let source = format!("```\n{line}\n```");
+            let drawn = Drawn::new(&[text(Role::Assistant, &source)], width);
+            // A tab is drawn, and copied, as four spaces.
+            assert_eq!(
+                drawn.copy_all(),
+                line.replace('\t', "    "),
+                "{width} columns: {:#?}",
+                drawn.screen()
+            );
+        }
+    }
+}
+
+#[test]
+fn tables_copy_their_cells_a_tab_apart_without_borders_or_padding() {
+    let source = "| name | value |\n| --- | --- |\n| alpha | one two three four |\n| beta | 2 |";
+    for width in [60, 24] {
+        let drawn = Drawn::new(&[text(Role::Assistant, source)], width);
+        assert!(drawn.screen().iter().any(|row| row.contains('│')));
+        assert_eq!(
+            drawn.copy_all(),
+            "name\tvalue\nalpha\tone two three four\nbeta\t2",
+            "{width} columns: {:#?}",
+            drawn.screen()
+        );
+    }
+    // A drag inside one cell copies its text alone.
+    let drawn = Drawn::new(&[text(Role::Assistant, source)], 60);
+    assert_eq!(
+        drawn.copy(drawn.find("one"), drawn.find_end("three")),
+        "one two three"
+    );
+}
+
+#[test]
+fn quotes_and_nested_lists_copy_as_their_source_spells_them() {
+    let source = "Intro\n\n> a\n>\n> b\n>\n> > nested\n\n- top\n  - inner\n    - deepest";
+    let drawn = Drawn::new(&[text(Role::Assistant, source)], 40);
+    assert_eq!(drawn.copy_all(), source);
+    // Inside one quote, its own marker is left out; a single line copies its text alone.
+    assert_eq!(
+        drawn.copy(drawn.find("a"), drawn.find_end("nested")),
+        "a\n\nb\n\n> nested"
+    );
+    assert_eq!(
+        drawn.copy(drawn.find("nested"), drawn.find_end("nested")),
+        "nested"
+    );
+    // The shallowest selected item sets the indent.
+    assert_eq!(
+        drawn.copy(drawn.find("- inner"), drawn.find_end("deepest")),
+        "- inner\n  - deepest"
+    );
+}
+
+#[test]
+fn hints_and_labels_of_collapsed_items_are_not_copied() {
+    let output: Vec<String> = (1..=30).map(|n| format!("output line {n}")).collect();
+    let drawn = Drawn::new(
+        &[
+            call("call-1", "bash", serde_json::json!({"command": "seq"})),
+            result("call-1", &output.join("\n")),
+            text(Role::Assistant, "Done."),
+        ],
+        60,
+    );
+    assert!(
+        drawn
+            .screen()
+            .iter()
+            .any(|row| row.contains("ctrl+o to expand")),
+        "{:#?}",
+        drawn.screen()
+    );
+    let copied = drawn.copy_all();
+    assert!(!copied.contains("ctrl+o"), "{copied}");
+    assert!(copied.starts_with("$ seq\n"), "{copied}");
+    assert!(copied.ends_with("output line 30\nDone."), "{copied}");
+
+    // A closed thinking block's label.
+    let mut message = Message::text(Role::Assistant, "final text");
+    message
+        .content
+        .insert(0, ContentBlock::thinking("private reasoning"));
+    let drawn = Drawn::with(&[node(NodePayload::Message(message))], 60, |transcript| {
+        transcript.set_visibility(false, false)
+    });
+    assert!(drawn.screen().iter().any(|row| row.contains("Thinking...")));
+    assert_eq!(drawn.copy_all(), "final text");
+}
+
+#[test]
+fn diffs_leave_out_skipped_lines_and_never_add_a_space_after_the_sign() {
+    let patch = "@@ -1,2 +1,2 @@\n a\n-b\n+c\n@@ -20,2 +20,2 @@\n x\n-y\n+z\n";
+    let drawn = diff(patch, 60);
+    assert!(
+        drawn.screen().iter().any(|row| row.trim() == "..."),
+        "{:#?}",
+        drawn.screen()
+    );
+    let first = DocPoint::at(drawn.find("1 a").row, 0);
+    let copied = drawn.copy(first, drawn.find_end("z"));
+    assert_eq!(copied, " a\n-b\n+c\n x\n-y\n+z");
+    // A line whose first word does not fit beside its number wraps at the number's space.
+    let line = "averyverylongtoken_that_does_not_fit rest";
+    let patch = format!("@@ -1,1 +1,1 @@\n-{line}\n+short\n");
+    for width in [20, 30, 60] {
+        let drawn = diff(&patch, width);
+        let copied = drawn.copy(drawn.find("-1"), drawn.find_end("short"));
+        assert_eq!(
+            copied,
+            format!("-{line}\n+short"),
+            "{width} columns: {:#?}",
+            drawn.screen()
+        );
+    }
+}
+
+#[test]
+fn a_drag_that_starts_right_of_a_wrapped_row_adds_no_space() {
+    let paragraph = "one two three four five six";
+    let drawn = Drawn::new(&[text(Role::Assistant, paragraph)], 16);
+    let three = drawn.find_end("three");
+    let copied = drawn.copy(
+        DocPoint::at(three.row, three.col + 2),
+        drawn.find_end("six"),
+    );
+    assert_eq!(copied, "four five six", "{:#?}", drawn.screen());
+}
+
+#[test]
+fn a_double_click_selects_a_word_that_a_wrap_split_whole() {
+    let path = "/Users/someone/workspace/project/src/deeply/nested/file.rs";
+    let drawn = Drawn::new(
+        &[
+            call("call-1", "bash", serde_json::json!({"command": "pwd"})),
+            result("call-1", path),
+        ],
+        30,
+    );
+    // The path takes several rows.
+    assert!(
+        drawn
+            .screen()
+            .iter()
+            .filter(|row| row.contains('/'))
+            .count()
+            > 1
+    );
+    let rows = drawn.rows();
+    // On its first, middle and last rows.
+    let nested = drawn.find("nested");
+    for at in [
+        drawn.find("/Users"),
+        nested,
+        DocPoint::at(nested.row + 1, 1),
+    ] {
+        let mut selection = Selection::default();
+        let now = Instant::now();
+        for press in 0..2 {
+            selection.press(at, &rows, now + Duration::from_millis(50 * press));
+            selection.release(at, &rows);
+        }
+        assert_eq!(selection.text(&rows).as_deref(), Some(path));
+    }
+}
+
+#[test]
+fn a_running_shell_card_copies_its_command_and_output_alone() {
+    let record = UserShellRecord {
+        request: UserShellRequest {
+            id: CommandId::new(),
+            session_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            command: "make check".into(),
+            exclude_from_context: false,
+        },
+        status: UserShellStatus::Running,
+        output: "first output\n  second output".into(),
+        truncated: false,
+        artifact: None,
+        output_offset: 0,
+        printed_bytes: None,
+        output_raw_end: None,
+    };
+    let (lines, sources) = Transcript::new().shell_preview_sourced(&record, '⠙', 40);
+    let drawn = Drawn {
+        lines,
+        sources,
+        width: 40,
+    };
+    assert!(drawn.screen().iter().any(|row| row.contains("Running...")));
+    assert_eq!(
+        drawn.copy_all(),
+        "$ make check\nfirst output\n  second output"
+    );
 }

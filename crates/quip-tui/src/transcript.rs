@@ -597,6 +597,8 @@ struct Overlay {
     ends_with_row: bool,
     /// Each call's ID and the first of its rows, counted from `at`.
     calls: Vec<(String, usize)>,
+    /// Where the text of each of its rows comes from.
+    sources: Vec<RowSource>,
 }
 
 impl Default for Transcript {
@@ -1045,7 +1047,7 @@ impl Transcript {
         spaced: bool,
         live: &Live<'_>,
         call_id: &str,
-    ) -> (Vec<Line<'static>>, bool) {
+    ) -> (Vec<Line<'static>>, Vec<RowSource>, bool) {
         let mut rows = Rows::new(self.theme);
         let name = fragment(name);
         let arguments = safe_text(arguments);
@@ -1096,7 +1098,8 @@ impl Transcript {
             (live.spinner)(Some(call_id)),
             (live.elapsed)(call_id),
         );
-        (rows.finish(width.max(1)), row)
+        let finished = rows.finish_with_marks(width.max(1));
+        (finished.rows, finished.sources, row)
     }
 
     /// The calls of the window's last message that have not settled while
@@ -1121,15 +1124,32 @@ impl Transcript {
         &self.overlay.calls
     }
 
+    /// Where the text of each row of the last [`Transcript::live_rows`] comes from.
+    pub(crate) fn live_row_sources(&self) -> &[RowSource] {
+        &self.overlay.sources
+    }
+
+    #[cfg(test)]
     pub(crate) fn shell_preview_rows(
         &self,
         record: &quip_types::UserShellRecord,
         spinner: char,
         width: u16,
     ) -> Vec<Line<'static>> {
+        self.shell_preview_sourced(record, spinner, width).0
+    }
+
+    /// A running `!` command's card, with where each row's text comes from.
+    pub(crate) fn shell_preview_sourced(
+        &self,
+        record: &quip_types::UserShellRecord,
+        spinner: char,
+        width: u16,
+    ) -> (Vec<Line<'static>>, Vec<RowSource>) {
         let mut rows = Rows::new(self.theme);
         shell::Card::live(record).render(&mut rows, width, self.tools, spinner);
-        rows.finish(width)
+        let finished = rows.finish_with_marks(width);
+        (finished.rows, finished.sources)
     }
 
     /// Redraw cached rows when the styles or their generation change. The terminal may report
@@ -1619,7 +1639,10 @@ impl Entry {
                                     false,
                                 );
                             } else {
+                                // A label for the closed block, which a copy leaves out.
+                                let label = rows.pushed;
                                 rows.padded("Thinking...", width, rows.theme.thinking, base, false);
+                                rows.synthetic_since(label);
                             }
                             rows.region(start..rows.pushed, false, item, open);
                             needs_spacer = true;
@@ -1885,6 +1908,21 @@ impl Rows {
     fn source_mut(&mut self, row: usize) -> Option<&mut RowSource> {
         let dropped = self.pushed - self.sources.len();
         self.sources.get_mut(row.checked_sub(dropped)?)
+    }
+
+    /// The display width of a row pushed when `pushed` was `row`, if it is still kept.
+    fn row_width(&self, row: usize) -> Option<usize> {
+        let dropped = self.pushed - self.rows.len();
+        self.rows.get(row.checked_sub(dropped)?).map(Line::width)
+    }
+
+    /// Mark the rows pushed since `pushed` was `row` as labels without source text.
+    fn synthetic_since(&mut self, row: usize) {
+        for row in row..self.pushed {
+            if let Some(source) = self.source_mut(row) {
+                *source = RowSource::SYNTHETIC;
+            }
+        }
     }
 
     fn wrapped(&mut self, text: &str, width: u16, style: Style) {

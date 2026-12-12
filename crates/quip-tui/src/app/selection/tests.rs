@@ -437,7 +437,7 @@ fn dragging_onto_the_edge_rows_scrolls_one_row_per_interval() {
 }
 
 #[test]
-fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
+fn a_new_transcript_a_suspend_or_a_new_width_drops_the_selection() {
     let (mut app, mut terminal) = fullscreen_chat(6, 60, 20);
     let (tx, _rx) = mpsc::channel(4);
     let select = |app: &mut App| {
@@ -447,15 +447,16 @@ fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
         assert!(app.selection.bounds().is_some());
     };
     select(&mut app);
-    // Upstream keeps the selection's rows and columns through any resize, even one that wraps the
-    // transcript again and so moves its text out from under them.
+    // A shorter terminal draws the same rows, which keep the selection. A narrower one wraps
+    // the transcript again, which would move its text out from under the selected cells, so
+    // the selection goes rather than cover, and copy, text nobody selected.
     let selected = app.selection.bounds();
     let mut shorter = Terminal::new(TestBackend::new(60, 18)).unwrap();
     redraw(&mut app, &mut shorter);
     assert_eq!(app.selection.bounds(), selected);
     let mut narrow = Terminal::new(TestBackend::new(50, 18)).unwrap();
     redraw(&mut app, &mut narrow);
-    assert_eq!(app.selection.bounds(), selected);
+    assert_eq!(app.selection.bounds(), None);
 
     redraw(&mut app, &mut terminal);
     app.selection.reset();
@@ -504,12 +505,33 @@ fn a_release_copies_the_selection_through_the_worker() {
     assert!(rx.try_recv().is_err());
     app.event(mouse(UP, column + 1, row), &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "Reply"));
-    // One copy runs at a time.
+    // One copy runs at a time: a third click's line waits for the word's copy, and then
+    // replaces it, while only the line's copy is reported.
     app.event(mouse(DOWN, column + 1, row), &tx);
     app.event(mouse(UP, column + 1, row), &tx);
     assert!(rx.try_recv().is_err());
+    assert!(flash_texts(&app).is_empty());
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    app.send_next_copy(&tx);
+    assert!(flash_texts(&app).is_empty());
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "Reply 02 line one"));
+    // A copy key while it runs only says so.
+    app.key(
+        key(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(rx.try_recv().is_err());
     assert_eq!(flash_texts(&app), ["Copy already in progress"]);
     app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    app.send_next_copy(&tx);
+    assert_eq!(
+        flash_texts(&app),
+        ["Copy already in progress", "Copied 17 chars"]
+    );
+    app.flashes.clear();
     app.event(mouse(DOWN, column + 6, row), &tx);
     app.event(mouse(DRAG, column + 3, row + 2), &tx);
     app.event(mouse(UP, column + 3, row + 2), &tx);
@@ -842,4 +864,85 @@ fn focus_loss_drops_the_hover_on_a_search_label() {
     redraw(&mut app, &mut terminal);
     assert!(!underlined(&terminal));
     assert_eq!(app.event(Event::FocusLost, &tx), (false, false));
+}
+
+#[test]
+fn a_selection_follows_its_text_to_other_rows_and_goes_when_the_text_does() {
+    let before = lines(&["alpha", "bravo charlie", "⠋ running", "delta echo"]);
+    let rows = Rows::new(&before, 20);
+    let mut selection = dragged(&rows, point(1, 6), point(3, 4));
+    assert_eq!(
+        selection.text(&rows).as_deref(),
+        Some("charlie\n⠋ running\ndelta")
+    );
+    selection.hold(&rows);
+    // Rows added above move it with its text, and a spinner inside it may move on.
+    let after = lines(&[
+        "new one",
+        "new two",
+        "alpha",
+        "bravo charlie",
+        "⠙ running",
+        "delta echo",
+    ]);
+    let rows = Rows::new(&after, 20);
+    selection.follow(&rows);
+    assert_eq!(
+        selection.text(&rows).as_deref(),
+        Some("charlie\n⠙ running\ndelta")
+    );
+    // The same rows keep it in place.
+    selection.hold(&rows);
+    selection.follow(&rows);
+    assert_eq!(selection.bounds().map(|bounds| bounds.0.row), Some(3));
+    // When its text is gone, it goes, so a later copy cannot take other text.
+    let gone = lines(&["new one", "something else"]);
+    selection.hold(&rows);
+    selection.follow(&Rows::new(&gone, 20));
+    assert_eq!(selection.bounds(), None);
+    // So it does at another width, while a drag in progress keeps its place.
+    let rows = Rows::new(&before, 20);
+    let mut selection = dragged(&rows, point(1, 6), point(3, 4));
+    selection.hold(&rows);
+    selection.follow(&Rows::new(&before, 30));
+    assert_eq!(selection.bounds(), None);
+    let mut selection = Selection::default();
+    selection.press(point(1, 6), &rows, Instant::now());
+    assert!(selection.drag(point(3, 4), &rows));
+    selection.hold(&rows);
+    selection.follow(&Rows::new(&gone, 20));
+    assert!(selection.bounds().is_some());
+}
+
+#[test]
+fn a_running_shell_card_on_screen_copies_without_its_borders_or_spinner() {
+    let (mut app, mut terminal) = fullscreen_chat(1, 60, 24);
+    let branch = app.branch.clone().unwrap();
+    app.update_shell(UserShellRecord {
+        request: UserShellRequest {
+            id: CommandId::new(),
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            command: "make check".into(),
+            exclude_from_context: false,
+        },
+        status: UserShellStatus::Running,
+        output: "first output\n  second output".into(),
+        truncated: false,
+        artifact: None,
+        output_offset: 0,
+        printed_bytes: None,
+        output_raw_end: None,
+    });
+    redraw(&mut app, &mut terminal);
+    let (tx, mut rx) = mpsc::channel(4);
+    let top = find_row(&terminal, "$ make check");
+    let bottom = find_row(&terminal, "Running...");
+    app.event(mouse(DOWN, 0, top - 1), &tx);
+    app.event(mouse(DRAG, 59, bottom + 1), &tx);
+    app.event(mouse(UP, 59, bottom + 1), &tx);
+    assert_eq!(
+        copied_text(&mut rx).as_deref(),
+        Some("$ make check\nfirst output\n  second output")
+    );
 }

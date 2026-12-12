@@ -121,6 +121,8 @@ pub(crate) fn is_builtin(name: &str) -> bool {
 
 pub(super) struct Menu {
     start: usize,
+    /// The command text the matches are for, from `start` to the cursor.
+    typed: String,
     matches: Vec<usize>,
     selected: usize,
     /// Rows shown at once, which page keys move by.
@@ -145,6 +147,7 @@ impl Default for Menu {
     fn default() -> Self {
         Self {
             start: 0,
+            typed: String::new(),
             matches: Vec::new(),
             selected: 0,
             max_visible: Default::default(),
@@ -380,6 +383,7 @@ impl Menu {
             return;
         };
         self.start = before_cursor.len() - trimmed.len();
+        trimmed.clone_into(&mut self.typed);
         let needle = prefix.to_lowercase();
         let count = COMMANDS.len()
             + self.templates.len()
@@ -556,6 +560,12 @@ impl Menu {
         let Some(&index) = self.matches.get(self.selected) else {
             return Ok(false);
         };
+        // The matches are for the command typed before the cursor; a cursor moved since, as
+        // a click moves it, leaves nothing to complete.
+        if editor.text().get(self.start..editor.cursor()) != Some(self.typed.as_str()) {
+            self.close();
+            return Ok(false);
+        }
         let value = format!("/{} ", self.command(index).0);
         self.close();
         editor.complete(self.start, &value, false, false)?;
@@ -674,6 +684,20 @@ mod tests {
         editor.set_text(draft).unwrap();
         assert!(menu.apply(&mut editor).unwrap());
         editor.take()
+    }
+
+    #[test]
+    fn a_command_menu_completes_nothing_once_the_cursor_left_the_typed_name() {
+        let mut menu = Menu::default();
+        menu.refresh("/mod");
+        assert!(menu.open());
+        let mut editor = Editor::new();
+        editor.set_text("/mod").unwrap();
+        // A click between `/` and `mod` moved the cursor.
+        editor.click((20, 1, false), 0, 1, false);
+        assert!(!menu.apply(&mut editor).unwrap());
+        assert_eq!(editor.text(), "/mod");
+        assert!(!menu.open());
     }
 
     #[test]

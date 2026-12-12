@@ -79,6 +79,8 @@ pub(super) struct TranscriptView {
     /// The editor's text rows in the dock the surface built, before the frame placed them:
     /// the first dock row and how many follow.
     composer_dock: Option<(u16, u16)>,
+    /// The frame drew the editor taking keys: no dialog, picker or focus replaced it.
+    pub editor_keys: bool,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -153,8 +155,23 @@ impl App {
         self.view.jump_button = None;
         self.view.shown = top.min(rows)..(top + height).min(rows);
         (self.view.width, self.view.scrollbar) = (area.width, scrollbar);
+        // The selection remembers its text on the document it was made on, then finds it in
+        // the new one.
+        self.selection.hold(&super::selection::Rows::new(
+            &self.view.document,
+            usize::from(self.view.area.width),
+        ));
         self.view.area = Rect::new(area.x, area.y, area.width, document_height);
         self.view.document = std::mem::take(&mut surface.document);
+        self.selection.follow(&super::selection::Rows::new(
+            &self.view.document,
+            usize::from(area.width),
+        ));
+        // A dialog, the picker or the focus that replaced the editor ends its selection.
+        if !self.view.editor_keys {
+            self.editor.clear_selection();
+            self.composer_pointer.release();
+        }
         render_rows(frame, area, 0, document);
         // Upstream highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
@@ -173,13 +190,25 @@ impl App {
         if dock_height > 0 {
             let dock_y = area.y + document_height;
             render_rows(frame, area, document_height, surface.dock.split_off(from));
+            // The cursor is a reversed cell, or an underlined one beside an editor selection,
+            // which is reversed itself.
+            let selecting = self
+                .view
+                .composer
+                .as_ref()
+                .is_some_and(|composer| !composer.selected.is_empty());
+            let cursor = if selecting {
+                Modifier::UNDERLINED
+            } else {
+                Modifier::REVERSED
+            };
             if let Some((column, row)) = surface.cursor
                 && usize::from(row) >= from
             {
                 let column = area.x + column.min(area.width - 1);
                 let row = dock_y + row - from as u16;
                 if let Some(cell) = frame.buffer_mut().cell_mut((column, row)) {
-                    cell.modifier.insert(Modifier::REVERSED);
+                    cell.modifier.insert(cursor);
                 }
             }
             self.place_composer(frame.buffer_mut(), dock_y, from as u16);
@@ -267,6 +296,7 @@ impl App {
     fn surface(&mut self, width: u16, height: u16) -> Surface {
         self.view.composer = None;
         self.view.composer_dock = None;
+        self.view.editor_keys = false;
         // Before any chat is shown, the trust question is the whole screen.
         if self.trust_startup() {
             return Surface {
@@ -573,6 +603,7 @@ impl App {
             view.cursor.1.saturating_add(editor_row),
         ));
         if self.focus.is_none() {
+            self.view.editor_keys = true;
             self.view.composer = Some(super::selection::ComposerArea {
                 area: Rect::new(0, 0, width, 0),
                 text_x: columns.padding,
@@ -640,13 +671,14 @@ impl App {
         let shift = overlay.len();
         lines.extend(overlay);
         lines.extend_from_slice(&rows[at..]);
-        // Rows without a source of their own, such as the header's and the live calls', are
-        // copied as they are drawn.
+        // Rows without a source of their own, such as the header's, are copied as they are
+        // drawn.
         let mut sources = std::mem::take(&mut self.view.sources);
         sources.clear();
         sources.resize(offset, RowSource::default());
         let transcript = self.transcript.row_sources();
         sources.extend_from_slice(&transcript[..at.min(transcript.len())]);
+        sources.extend_from_slice(self.transcript.live_row_sources());
         sources.resize(offset + at + shift, RowSource::default());
         sources.extend_from_slice(&transcript[at.min(transcript.len())..]);
         self.view.transcript = offset..lines.len();
@@ -680,10 +712,12 @@ impl App {
             );
             lines.extend(preview);
             for shell in &self.shells {
-                lines.extend(
+                let (rows, shell_sources) =
                     self.transcript
-                        .shell_preview_rows(shell, self.spinner(), width),
-                );
+                        .shell_preview_sourced(shell, self.spinner(), width);
+                sources.resize(lines.len(), RowSource::default());
+                sources.extend(shell_sources);
+                lines.extend(rows);
             }
         }
         // The picker draws the status under its list; the transcript behind
@@ -1063,6 +1097,7 @@ impl App {
         };
         let mut lines = Vec::new();
         let mut calls = Vec::new();
+        let mut sources = Vec::new();
         // Every generation starts by clearing the preview, and only a
         // generating stream holds text no window row shows yet. In any other
         // phase the text, thinking and calls are left over from a generation
@@ -1078,7 +1113,7 @@ impl App {
                 .filter(|tool| !self.transcript.shows_call(&tool.call_id))
             {
                 let spaced = !self.transcript.ends_with_row();
-                let (rows, _) = self.transcript.tool_preview_rows(
+                let (rows, row_sources, _) = self.transcript.tool_preview_rows(
                     &tool.name,
                     &tool.arguments,
                     width,
@@ -1088,11 +1123,14 @@ impl App {
                 );
                 calls.push((tool.call_id.clone(), usize::from(spaced)));
                 lines.extend(rows);
+                sources = row_sources;
             }
             lines.extend(self.transcript.streaming_notice_rows(width, ..));
+            sources.resize(lines.len(), RowSource::default());
             return Preview {
                 lines,
                 calls,
+                sources,
                 ..Preview::default()
             };
         }
@@ -1109,7 +1147,7 @@ impl App {
             self.thinking,
             width,
         );
-        let mut sources = vec![RowSource::default(); first];
+        sources.resize(first, RowSource::default());
         sources.extend(reply_sources);
         lines.extend(reply);
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
@@ -1120,7 +1158,7 @@ impl App {
                 lines.extend(notices);
                 spaced = true;
             }
-            let (rows, row) = self.transcript.tool_preview_rows(
+            let (rows, row_sources, row) = self.transcript.tool_preview_rows(
                 &tool.name,
                 &tool.arguments,
                 width,
@@ -1129,6 +1167,8 @@ impl App {
                 &tool.call_id,
             );
             calls.push((tool.call_id.clone(), lines.len() + usize::from(spaced)));
+            sources.resize(lines.len(), RowSource::default());
+            sources.extend(row_sources);
             lines.extend(rows);
             spaced = !row;
         }

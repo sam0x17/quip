@@ -152,6 +152,20 @@ impl Editor {
         range
     }
 
+    /// Kill the selection onto the kill ring, as a kill key does with a selection. Returns
+    /// whether there was one.
+    fn kill_selection(&mut self) -> bool {
+        let Some(range) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.anchor = None;
+        // The selection is a kill of its own, not more of the last one.
+        self.edits.last = LastEdit::Other;
+        self.kill(range.start, range.end, false);
+        true
+    }
+
     /// Delete the selection, if there is one. Returns whether there was.
     fn delete_selection(&mut self) -> bool {
         let Some(range) = self.selection() else {
@@ -327,21 +341,21 @@ impl Editor {
     }
 
     pub fn kill_word_left(&mut self) {
-        if self.delete_selection() {
+        if self.kill_selection() {
             return;
         }
         self.kill(word_left(&self.text, self.cursor), self.cursor, true);
     }
 
     pub fn kill_word_right(&mut self) {
-        if self.delete_selection() {
+        if self.kill_selection() {
             return;
         }
         self.kill(self.cursor, word_right(&self.text, self.cursor), false);
     }
 
     pub fn kill_to_start(&mut self) {
-        if self.delete_selection() {
+        if self.kill_selection() {
             return;
         }
         let start = line_start(&self.text, self.cursor);
@@ -354,7 +368,7 @@ impl Editor {
     }
 
     pub fn kill_to_end(&mut self) {
-        if self.delete_selection() {
+        if self.kill_selection() {
             return;
         }
         let end = line_end(&self.text, self.cursor);
@@ -390,17 +404,20 @@ impl Editor {
         self.edits.last = LastEdit::Other;
     }
 
+    /// Insert the last kill, in place of the selection as a paste goes.
     pub fn yank(&mut self) -> Result<(), EditError> {
-        self.anchor = None;
         let Some(text) = self.edits.kills.back() else {
+            self.anchor = None;
             return Ok(());
         };
-        if self.text.len() + text.len() > MAX_INPUT_BYTES {
+        let removed = self.selection().map_or(0, |range| range.len());
+        if self.text.len() - removed + text.len() > MAX_INPUT_BYTES {
             return Err(EditError::TooLong);
         }
         let text = text.clone();
-        let start = self.cursor;
-        self.replace(start, start, &text, false);
+        let target = self.target();
+        let start = target.start;
+        self.replace(start, target.end, &text, false);
         self.edits.last = LastEdit::Yank {
             start,
             end: start + text.len(),
@@ -786,9 +803,14 @@ impl Editor {
         cursor_column: bool,
     ) -> ((usize, usize), usize) {
         cache.cursor_column = cursor_column;
-        let pin = self.pin.get().filter(|&pin| {
-            pin <= self.cursor && pin <= self.text.len() && self.text.is_char_boundary(pin)
-        });
+        let pin = self
+            .pin
+            .get()
+            .filter(|&pin| pin <= self.text.len() && self.text.is_char_boundary(pin));
+        // A cursor that left a pinned window upward scrolls it by the fewest rows: the
+        // cursor's row becomes its top.
+        let above = pin.is_some_and(|pin| pin > self.cursor);
+        let pin = pin.filter(|_| !above);
         let low = pin.unwrap_or(self.cursor);
         let restart =
             cache.width != width || cache.points.first().is_none_or(|point| point.byte > low);
@@ -820,6 +842,10 @@ impl Editor {
             }
         }
         let start = cursor.0.saturating_sub(height - 1);
+        if above {
+            self.pin.set(Some(self.row_start(cache, width, cursor.0)));
+            return (cursor, cursor.0);
+        }
         let pinned = pin
             .filter(|&pin| pin >= cache.points[0].byte)
             .map(|pin| cache.locate(&self.text, pin).cursor(width).0)
@@ -878,9 +904,11 @@ impl Editor {
         } else {
             start + row as usize
         };
-        // As the arrow keys pick a column: the last position on the row at or before it.
+        // The grapheme drawn in the cell, from any of its cells; past the row's text, as the
+        // arrow keys pick a column, the last position on the row at or before it.
         let checkpoint = cache.points.partition_point(|point| point.row < target);
         let mut position = cache.points[checkpoint.saturating_sub(1)];
+        let mut exact = None;
         let mut hit = None;
         // The column after the row's last grapheme.
         let mut row_end = 0;
@@ -889,24 +917,31 @@ impl Editor {
             if line > target {
                 break;
             }
-            let grapheme = (position.byte < self.text.len())
-                .then(|| cache.grapheme(&self.text, position.byte));
-            if line == target {
-                if at <= column || hit.is_none() {
-                    hit = Some(position.byte);
-                }
-                if let Some(grapheme) = grapheme.filter(|grapheme| *grapheme != "\n") {
-                    row_end = row_end.max(at + cell_width(grapheme, at));
-                }
+            if line == target && (at <= column || hit.is_none()) {
+                hit = Some(position.byte);
             }
-            let Some(grapheme) = grapheme else {
+            let Some(grapheme) = (position.byte < self.text.len())
+                .then(|| cache.grapheme(&self.text, position.byte))
+            else {
                 break;
             };
+            if grapheme != "\n" {
+                // A grapheme that did not fit at a row's end is drawn on the next row.
+                for (row, cells) in position.drawn(grapheme, width) {
+                    if row == target {
+                        exact = exact.or(cells.contains(&column).then_some(position.byte));
+                        row_end = row_end.max(cells.end);
+                    }
+                }
+                if exact.is_some() {
+                    break;
+                }
+            }
             position.advance(grapheme, width, |_, _| {});
         }
         // Below the last row: the end of the text.
-        let byte = hit.unwrap_or(self.text.len());
-        let past_end = hit.is_none() || column >= row_end;
+        let byte = exact.or(hit).unwrap_or(self.text.len());
+        let past_end = exact.is_none() && (hit.is_none() || column >= row_end);
         // A row outside the window scrolls it by one.
         let top = if target < start {
             target
@@ -1103,6 +1138,32 @@ impl Position {
         } else {
             self.cursor(width)
         }
+    }
+
+    /// The cells where [`Position::advance`] draws `grapheme`: a row and its columns, and a
+    /// second row for a tab that wraps.
+    fn drawn(self, grapheme: &str, width: usize) -> [(usize, Range<usize>); 2] {
+        let (mut row, mut column) = (self.row, self.column);
+        if column == width {
+            row += 1;
+            column = 0;
+        }
+        if grapheme == "\t" {
+            let spaces = cell_width(grapheme, column);
+            let first = spaces.min(width - column);
+            return [(row, column..column + first), (row + 1, 0..spaces - first)];
+        }
+        let cells = cell_width(grapheme, column);
+        let cells = if grapheme.len() > MAX_RENDER_GRAPHEME_BYTES || cells > width {
+            1
+        } else {
+            cells
+        };
+        if column + cells > width {
+            row += 1;
+            column = 0;
+        }
+        [(row, column..column + cells), (row, column..column)]
     }
 
     fn advance(&mut self, grapheme: &str, width: usize, mut write: impl FnMut(usize, &str)) {
@@ -1884,5 +1945,71 @@ mod tests {
         assert_eq!(editor.selected_text(), None);
         editor.backspace();
         assert_eq!(editor.text(), " eta");
+    }
+
+    #[test]
+    fn a_wide_character_or_tab_that_wrapped_takes_clicks_on_its_cells() {
+        for cursor_column in [false, true] {
+            let mut editor = Editor::new();
+            // 界 does not fit in the last cell of the first row.
+            editor.set_text("abcde界f").unwrap();
+            assert_eq!(editor.display(6, 3).lines, ["abcde", "界f"]);
+            for column in 0..2 {
+                let hit = editor.click((6, 3, cursor_column), 1, column, false);
+                assert_eq!((hit.byte, hit.past_end), (5, false));
+            }
+            assert_eq!(editor.click((6, 3, cursor_column), 1, 2, false).byte, 8);
+            // The blank cell it left is past the first row's end, before it.
+            let hit = editor.click((6, 3, cursor_column), 0, 5, false);
+            assert_eq!((hit.byte, hit.past_end), (5, true));
+            // A tab's spaces that spill onto the next row are the tab's.
+            editor.set_text("abcd\tz").unwrap();
+            assert_eq!(editor.display(6, 3).lines, ["abcd  ", "  z"]);
+            for column in 0..2 {
+                assert_eq!(
+                    editor.click((6, 3, cursor_column), 1, column, false).byte,
+                    4
+                );
+            }
+            assert_eq!(editor.click((6, 3, cursor_column), 1, 2, false).byte, 5);
+        }
+    }
+
+    #[test]
+    fn the_cursor_leaving_a_pinned_window_upward_scrolls_it_one_row() {
+        let mut editor = Editor::new();
+        let lines: Vec<String> = (0..30).map(|n| format!("line {n}")).collect();
+        editor.set_text(&lines.join("\n")).unwrap();
+        let size = (10, 5);
+        assert_eq!(editor.display(size.0, size.1).lines[0], "line 25");
+        click(&mut editor, size, 0, 0);
+        editor.navigate_up(size.0);
+        let view = editor.display(size.0, size.1);
+        assert_eq!(
+            view.lines,
+            ["line 24", "line 25", "line 26", "line 27", "line 28"]
+        );
+        assert_eq!(view.cursor, (0, 0));
+        editor.navigate_up(size.0);
+        assert_eq!(editor.display(size.0, size.1).lines[0], "line 23");
+        // Down inside the window keeps it.
+        editor.navigate_down(size.0);
+        assert_eq!(editor.display(size.0, size.1).lines[0], "line 23");
+    }
+
+    #[test]
+    fn a_yank_replaces_the_selection_and_a_kill_key_kills_it_to_the_ring() {
+        let mut editor = Editor::new();
+        editor.set_text("alpha beta gamma").unwrap();
+        editor.select(6, 10);
+        editor.kill_word_left();
+        assert_eq!(editor.text(), "alpha  gamma");
+        // The killed selection is the last kill, which a yank puts back over another one.
+        editor.select(0, 5);
+        editor.yank().unwrap();
+        assert_eq!(editor.text(), "beta  gamma");
+        assert_eq!(editor.selection(), None);
+        editor.undo();
+        assert_eq!(editor.text(), "alpha  gamma");
     }
 }

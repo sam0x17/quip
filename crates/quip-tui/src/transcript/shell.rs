@@ -144,6 +144,8 @@ impl Card {
             }
         }
         if self.status == UserShellStatus::Running {
+            // The spinner's label, which a copy leaves out.
+            let label = rows.pushed;
             rows.styled(
                 &[
                     Span::styled(format!("{spinner} "), color),
@@ -153,6 +155,7 @@ impl Card {
                 base,
                 true,
             );
+            rows.synthetic_since(label);
         } else {
             let mut notes = Vec::new();
             if hidden > 0 {
@@ -183,8 +186,13 @@ impl Card {
             }
             if !notes.is_empty() {
                 rows.blank(base);
-                for (note, color) in notes {
+                for (index, (note, color)) in notes.into_iter().enumerate() {
+                    let label = rows.pushed;
                     rows.padded(&note, width, color, base, true);
+                    // The hint to expand or collapse is about the card, not its output.
+                    if index == 0 && hidden > 0 {
+                        rows.synthetic_since(label);
+                    }
                 }
             }
         }

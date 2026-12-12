@@ -369,7 +369,7 @@ impl Rows {
     fn extend_rendered(&mut self, rendered: &Rendered) {
         let base = self.pushed;
         for (row, source) in rendered.rows.iter().zip(&rendered.sources) {
-            self.push_with(row.clone(), *source);
+            self.push_with(row.clone(), source.clone());
         }
         self.omitted |= rendered.omitted;
         self.marks
@@ -1399,6 +1399,7 @@ impl Transcript {
             regions: rendered.regions,
             ends_with_row,
             calls: starts,
+            sources: rendered.sources,
         };
         (rendered.rows, overlay)
     }

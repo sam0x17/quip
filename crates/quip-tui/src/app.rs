@@ -4437,6 +4437,22 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_over_an_editor_selection_replaces_it_and_pads_from_its_edges() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.editor.set_text("see this file now").unwrap();
+        // Selecting `this file` leaves spaces on both sides, so the label needs none.
+        app.editor.select(4, 13);
+        let file = quip_runtime::prompt::Attachment::text("a.txt".into(), "contents".into());
+        assert!(app.finish_paste(id, attachments::Pasted::Files("a.txt".into(), vec![file])));
+        assert_eq!(app.editor.text(), "see a.txt now");
+        // Text replaces a selection too.
+        app.editor.select(4, 9);
+        assert!(app.finish_paste(id, attachments::Pasted::Text("b.txt".into())));
+        assert_eq!(app.editor.text(), "see b.txt now");
+    }
+
+    #[test]
     fn attached_path_at_the_start_of_the_draft_can_match_a_command_name() {
         let mut app = attached();
         let id = app.session.as_ref().unwrap().id;

@@ -635,7 +635,9 @@ fn failure_line(rows: &mut Rows, width: u16, command: Option<&str>, facts: &str)
     spans.push(Span::styled(ELBOW, style));
     spans.push(Span::styled(text, style));
     let spans = clip(spans, usize::from(width.max(1)));
-    rows.push_with(Line::from(spans), RowSource::from(u16::from(pad)));
+    // The elbow is the tree's, not the failure's.
+    let start = u16::from(pad) + ELBOW.width() as u16;
+    rows.push_with(Line::from(spans), RowSource::from(start));
 }
 
 /// `text` in at most `columns` columns, ending with `…` when it was cut.

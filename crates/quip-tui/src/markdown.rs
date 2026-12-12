@@ -1,6 +1,10 @@
 //! Styled, bounded Markdown previews for the interactive transcript.
 
-use crate::{palette::role, row_source::RowSource, transcript::safe_text};
+use crate::{
+    palette::role,
+    row_source::{RowSource, TableCell},
+    transcript::safe_text,
+};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 use ratatui::{
     style::{Modifier, Style},
@@ -269,7 +273,12 @@ impl Renderer<'_> {
             Event::Start(Tag::BlockQuote(_)) => {
                 let quote = style.patch(role("mdQuote")).add_modifier(Modifier::ITALIC);
                 if width < 3 {
-                    return self.without_text(|| self.blocks(&node.children, width, quote, false));
+                    let mut lines =
+                        self.without_text(|| self.blocks(&node.children, width, quote, false));
+                    for (_, source) in lines.iter_mut() {
+                        source.quote = source.quote.saturating_add(1);
+                    }
+                    return lines;
                 }
                 let mut lines =
                     self.without_text(|| self.blocks(&node.children, width - 2, quote, false));
@@ -277,11 +286,14 @@ impl Renderer<'_> {
                     let border = if line.spans.is_empty() { "│" } else { "│ " };
                     line.spans
                         .insert(0, Span::styled(border, style.patch(role("mdQuoteBorder"))));
-                    *source = source.shifted(border.width() as u16);
+                    // The border is the quote's, which a copy over several lines spells `> `.
+                    let mut shifted = std::mem::take(source).shifted(border.width() as u16);
+                    shifted.quote = shifted.quote.saturating_add(1);
+                    *source = shifted;
                 }
                 lines
             }
-            Event::Start(Tag::List(_)) => self.list(node, width, style, 0),
+            Event::Start(Tag::List(_)) => self.list(node, width, style, 0, 0),
             Event::Start(Tag::Table(columns)) => self.table(node, columns.len(), width, style),
             Event::Start(Tag::HtmlBlock) => {
                 let html = strip_comments(&self.source[node.range.clone()]);
@@ -428,9 +440,15 @@ impl Renderer<'_> {
                 )],
                 width,
             );
-            // The first row's two-column indent is the block's, not the code's.
+            // The first row's two-column indent is the block's, not the code's. When the
+            // code's first word did not fit beside the indent, the wrap dropped the indent
+            // from the screen, the code's own with it, and a copy puts the code's back.
             if let Some(first) = next.sources.first_mut() {
-                first.start = 2.min(width as u16);
+                if first.lead >= 2 {
+                    first.lead -= 2;
+                } else {
+                    first.start = 2.min(width as u16);
+                }
             }
             next.truncate(MAX_ROWS - lines.len());
             lines.append(&mut next);
@@ -443,7 +461,9 @@ impl Renderer<'_> {
         lines
     }
 
-    fn list(&self, node: &Node<'_>, width: usize, style: Style, depth: usize) -> Rows {
+    /// A list `depth` lists deep, whose items the source nests under `nest` columns of the
+    /// markers of the items around it.
+    fn list(&self, node: &Node<'_>, width: usize, style: Style, depth: usize, nest: u16) -> Rows {
         let Event::Start(Tag::List(start)) = node.event else {
             return Rows::default();
         };
@@ -475,6 +495,8 @@ impl Renderer<'_> {
                 str::to_owned,
             );
             marker.push(' ');
+            // A list in this item is nested under its marker, as its source indents it.
+            let inner_nest = nest.saturating_add(marker.width() as u16);
             if let Some(checked) = task_marker(&item.children) {
                 marker.push_str(if checked { "[x] " } else { "[ ] " });
             }
@@ -492,25 +514,41 @@ impl Renderer<'_> {
                 let mut next = if from == next_list {
                     from += 1;
                     pending = false;
-                    self.list(&item.children[next_list], width, style, depth + 1)
+                    self.list(
+                        &item.children[next_list],
+                        width,
+                        style,
+                        depth + 1,
+                        inner_nest,
+                    )
                 } else {
                     let mut body =
                         self.blocks(&item.children[from..next_list], item_width, style, false);
                     from = next_list;
                     for (line, source) in body.iter_mut() {
-                        // The item's marker is part of its text; the indent of its later rows
-                        // is not.
+                        // The item's marker is part of its text, while its indent, and that of
+                        // its later rows, is not. A copy indents the item as its source nests
+                        // it instead.
+                        let inner = std::mem::take(source);
                         let lead = if pending {
+                            let decoration = inner.start;
                             *source = RowSource {
-                                start: 0,
-                                ..*source
+                                start: indent as u16,
+                                hole: if decoration > 0 {
+                                    let marker = prefix_width as u16;
+                                    (marker, marker.saturating_add(decoration))
+                                } else {
+                                    (0, 0)
+                                },
+                                nest: Some(nest),
+                                ..inner.shifted(prefix_width as u16)
                             };
                             Span::styled(
                                 prefix[..prefix_width].to_owned(),
                                 style.patch(role("mdListBullet")),
                             )
                         } else {
-                            *source = source.shifted(prefix_width as u16);
+                            *source = inner.shifted(prefix_width as u16);
                             Span::styled(" ".repeat(prefix_width), style)
                         };
                         line.spans.insert(0, lead);
@@ -522,10 +560,16 @@ impl Renderer<'_> {
                 lines.append(&mut next);
             }
             if pending && lines.len() < MAX_ROWS {
-                lines.push(Line::styled(
-                    prefix.trim_end()[..prefix.trim_end().len().min(width)].to_owned(),
-                    style.patch(role("mdCode")),
-                ));
+                lines.push_with(
+                    Line::styled(
+                        prefix.trim_end()[..prefix.trim_end().len().min(width)].to_owned(),
+                        style.patch(role("mdCode")),
+                    ),
+                    RowSource {
+                        nest: Some(nest),
+                        ..RowSource::from(indent as u16)
+                    },
+                );
             }
         }
         lines
@@ -665,7 +709,10 @@ impl Renderer<'_> {
             let mut wrapped: Vec<_> = row
                 .into_iter()
                 .zip(&widths)
-                .map(|(cell, &width)| wrap(cell, width).lines.into_iter())
+                .map(|(cell, &width)| {
+                    let cell = wrap(cell, width);
+                    cell.lines.into_iter().zip(cell.sources)
+                })
                 .collect();
             let height = wrapped
                 .iter()
@@ -677,14 +724,24 @@ impl Renderer<'_> {
             {
                 return self.raw_table(node, width, style);
             }
-            for _ in 0..height {
+            for line_index in 0..height {
                 let mut output = vec![Span::styled("│ ", style)];
+                // Each cell's columns, which a copy takes without the borders.
+                let mut sourced = Vec::with_capacity(widths.len());
+                let mut column = 2;
                 for (index, &width) in widths.iter().enumerate() {
                     let mut padding = width;
-                    if let Some(line) = wrapped.get_mut(index).and_then(Iterator::next) {
+                    let mut wraps = None;
+                    if let Some((line, source)) = wrapped.get_mut(index).and_then(Iterator::next) {
                         padding -= line.width();
                         output.extend(line.spans);
+                        wraps = source.wraps;
                     }
+                    sourced.push(TableCell {
+                        columns: (column as u16, (column + width) as u16),
+                        wraps,
+                    });
+                    column += width + 3;
                     let pad_style = if row_index == 0 {
                         style.add_modifier(Modifier::BOLD)
                     } else {
@@ -698,7 +755,15 @@ impl Renderer<'_> {
                     };
                     push(&mut output, separator, style);
                 }
-                rows.push(Line::from(output));
+                rows.push_with(
+                    Line::from(output),
+                    RowSource {
+                        // The rows of one table row make one line of a copy.
+                        wraps: (line_index + 1 < height).then_some(0),
+                        cells: Some(sourced.into()),
+                        ..RowSource::default()
+                    },
+                );
             }
         }
         if rows.len() == 2 {
@@ -831,6 +896,9 @@ fn wrap(cells: Cells, width: usize) -> Rows {
 }
 
 fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
+    let first_row = rows.len();
+    // Leading spaces that did not fit beside the first word, which the screen leaves out.
+    let mut dropped = 0;
     let mut line = Segment::default();
     let fits = tokens
         .iter()
@@ -862,6 +930,8 @@ fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
                 );
             } else if pending_space.width + token.width <= width {
                 line.append(std::mem::take(&mut pending_space));
+            } else if line.width == 0 && rows.len() == first_row {
+                dropped += pending_space.width;
             }
             pending_space = Segment::default();
             if token.width <= width {
@@ -897,6 +967,9 @@ fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
     }
     if rows.len() < MAX_ROWS {
         rows.push(Line::from(line.cells));
+    }
+    if let Some(first) = rows.sources.get_mut(first_row) {
+        first.lead = dropped as u16;
     }
 }
 
