@@ -470,10 +470,14 @@ async fn a_daemon_restart_mid_stream_loses_and_restores_the_connection_without_l
         &json!({"type": "connection_state", "state": "lost", "daemon": "updating"})
     );
     records.extend(updating);
-    std::fs::remove_dir_all(&service).unwrap();
 
+    // The update keeps its record until the new daemon answers, so the
+    // stream reconnects without a record in between. Removed before the
+    // daemon listened, the records would leave a moment with no service
+    // activity, which a retry reports as another `lost`.
     let (daemon, mut client) = fixture.start(&endpoint, None).await;
     let (back, _) = until(&mut host, settled).await;
+    std::fs::remove_dir_all(&service).unwrap();
     let sessions = session_events(&back);
     assert_eq!(
         sessions[..2],
