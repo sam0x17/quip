@@ -936,6 +936,7 @@ where
             }
             .into(),
             method_summary,
+            split: None,
         }
     }
 }

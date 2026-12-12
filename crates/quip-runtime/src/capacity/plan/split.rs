@@ -24,6 +24,7 @@ use super::{
     vram::{DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, VramModel},
 };
 pub use quip_models::catalog::LayerLayout;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 #[cfg(test)]
@@ -48,7 +49,8 @@ pub const PIPELINE_FIXED_BYTES: u64 = 64 * MIB;
 /// Whether llama.cpp runs a split with pipeline parallelism, which overlaps
 /// micro-batches across the GPUs during prefill at the cost of keeping
 /// copies of the inputs passed between them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PipelineMode {
     /// llama.cpp's default for a full-offload layer split.
     On,

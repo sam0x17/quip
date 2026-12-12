@@ -188,6 +188,9 @@ pub(crate) struct GpuLayout {
     /// Each GPU's part of the model with full offload, which sizes the free
     /// memory a load needs on it. Empty for one GPU.
     loads: Vec<DeviceLoad>,
+    /// The allocated blocks each GPU holds, such as `20..40`. Empty for one
+    /// GPU.
+    blocks: Vec<std::ops::Range<u32>>,
     /// The weights' layer layout the split divides; `None` for one GPU.
     layer_layout: Option<LayerLayout>,
     pipeline: PipelineMode,
@@ -205,6 +208,7 @@ impl GpuLayout {
             counts: Vec::new(),
             shares: Vec::new(),
             loads: Vec::new(),
+            blocks: Vec::new(),
             layer_layout: None,
             pipeline: PIPELINE_MODE,
             static_ceiling: None,
@@ -252,6 +256,11 @@ impl GpuLayout {
             counts: plan.counts,
             shares,
             loads: plan.devices.iter().map(|device| device.load).collect(),
+            blocks: plan
+                .devices
+                .iter()
+                .map(|device| device.blocks.clone())
+                .collect(),
             layer_layout: Some(*layout),
             pipeline: PIPELINE_MODE,
             static_ceiling: plan.static_ceiling,
@@ -460,21 +469,25 @@ impl GpuSet {
     /// The GPUs as the split planner reads them, each with its total
     /// memory.
     fn split_devices(&self) -> Result<Vec<SplitDevice>, String> {
-        self.gpus
-            .iter()
-            .map(|gpu| {
-                Ok(SplitDevice {
-                    uuid: gpu.uuid.clone(),
-                    memory_total_mib: gpu.memory_total_mib.ok_or_else(|| {
-                        format!(
-                            "nvidia-smi does not report the total memory of {}",
-                            gpu.label
-                        )
-                    })?,
-                })
-            })
-            .collect()
+        split_devices(&self.gpus)
     }
+}
+
+/// `gpus` as a split plans them, each with its total memory.
+fn split_devices(gpus: &[LaunchedGpu]) -> Result<Vec<SplitDevice>, String> {
+    gpus.iter()
+        .map(|gpu| {
+            Ok(SplitDevice {
+                uuid: gpu.uuid.clone(),
+                memory_total_mib: gpu.memory_total_mib.ok_or_else(|| {
+                    format!(
+                        "nvidia-smi does not report the total memory of {}",
+                        gpu.label
+                    )
+                })?,
+            })
+        })
+        .collect()
 }
 
 /// The GPUs a probe router loads on from `reading`, the inventory the probe
@@ -482,6 +495,40 @@ impl GpuSet {
 /// whether each is a qualified model goes into the receipt's method.
 pub(crate) fn probe_gpus(reading: Option<&DetectedGpus>) -> Result<Vec<LaunchedGpu>, LlamaError> {
     Ok(GpuSet::launched_on(reading)?.gpus)
+}
+
+/// The split a probe on `gpus` measures for the catalog model `entry` with
+/// the tier files `files`: the plan its routers' presets carry, from each
+/// GPU's total memory. `None` on one GPU.
+pub(crate) fn probe_split(
+    entry: &quip_models::catalog::CatalogEntry,
+    files: quip_models::catalog::LinuxModelFiles,
+    gpus: &[LaunchedGpu],
+) -> Result<Option<crate::capacity::probe::ProbeSplit>, String> {
+    if gpus.len() <= 1 {
+        return Ok(None);
+    }
+    let layout = GpuLayout::for_tier(entry, files, &split_devices(gpus)?)?;
+    let layer_layout = layout
+        .layer_layout
+        .ok_or("the installed weights pin no layer layout")?;
+    Ok(Some(crate::capacity::probe::ProbeSplit {
+        layout: layer_layout,
+        counts: layout.counts.clone(),
+        pipeline: layout.pipeline,
+        devices: gpus
+            .iter()
+            .zip(&layout.blocks)
+            .zip(&layout.loads)
+            .map(|((gpu, blocks), load)| crate::capacity::probe::SplitGpu {
+                uuid: gpu.uuid.clone(),
+                label: gpu.label.clone(),
+                memory_total_mib: gpu.memory_total_mib,
+                blocks: blocks.clone(),
+                load: *load,
+            })
+            .collect(),
+    }))
 }
 
 /// A staged generation, ready to start.

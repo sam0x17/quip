@@ -58,8 +58,8 @@ pub use image::ProbeImage;
 pub use measure::{
     DeferReason, EngineSpec, LinuxMeasurement, LinuxProbeInputs, Loaded, MacMeasurement,
     MacProbeInputs, MeasureContext, MeasureRecorder, Measured, Measurement, ProbeCancel,
-    ProbeEngines, ProbeResult, ProbeSampler, ProbeSession, RecallSession, StartedEngine,
-    StepProgress, Watched,
+    ProbeEngines, ProbeResult, ProbeSampler, ProbeSession, ProbeSplit, RecallSession, SplitFacts,
+    SplitGpu, StartedEngine, StepProgress, Watched,
 };
 pub use recall::{
     CALIBRATION_SAMPLE_TOKENS, Calibration, MAX_SIZING_COUNTS, Markers, RECALL_OUTPUT_TOKENS,

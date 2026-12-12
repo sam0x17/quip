@@ -347,11 +347,7 @@ fn q3() -> VramModel {
 const QUALIFIED_FREE: u64 = 24_066 * MIB;
 
 fn linux_inputs() -> LinuxSearchInputs {
-    LinuxSearchInputs {
-        model: q3(),
-        free_bytes: QUALIFIED_FREE,
-        model_limit: LIMIT,
-    }
+    LinuxSearchInputs::one(q3(), QUALIFIED_FREE, LIMIT)
 }
 
 /// A GPU whose worker really needs `percent` of the planning prediction.
@@ -362,10 +358,7 @@ fn gpu(percent: u64) -> impl Fn(u64) -> LinuxLoad {
         if vram > QUALIFIED_FREE {
             LinuxLoad::Failed
         } else {
-            LinuxLoad::Measured {
-                vram_bytes: vram,
-                free_bytes: QUALIFIED_FREE - vram,
-            }
+            LinuxLoad::measured(vram, QUALIFIED_FREE - vram)
         }
     }
 }
@@ -398,7 +391,10 @@ fn a_linux_search_on_the_qualification_coefficients_loads_once_at_184_320() {
     assert_eq!(search.validation(), None);
     let result = search.result().unwrap();
     assert_eq!(result.context_tokens, 184_320);
-    assert_eq!(result.vram_bytes, Some(q3().predict(184_320) / 100 * 100));
+    assert_eq!(
+        result.vram_bytes,
+        Some(vec![q3().predict(184_320) / 100 * 100])
+    );
     assert!(result.limited_by.starts_with("GPU memory: 1,122 MiB free"));
 }
 
@@ -426,7 +422,7 @@ fn optimistic_coefficients_fail_a_load_then_refit_and_converge_within_four_loads
     assert_eq!(last, real);
     assert_eq!(search.validation(), Some(real));
     // The measured points are what a resumed run starts from.
-    let resumed = LinuxSearch::resume(linux_inputs(), search.points());
+    let resumed = LinuxSearch::resume(linux_inputs(), &search.points());
     assert_eq!(resumed.next_load(), Some((real, LoadPurpose::Ceiling)));
 }
 
@@ -467,10 +463,11 @@ fn a_failed_linux_validation_steps_down_4_096_tokens_once() {
 
 #[test]
 fn a_gpu_too_small_for_the_minimum_never_loads() {
-    let search = LinuxSearch::new(LinuxSearchInputs {
-        free_bytes: q3().predict(20_480) + 1_056 * MIB,
-        ..linux_inputs()
-    });
+    let search = LinuxSearch::new(LinuxSearchInputs::one(
+        q3(),
+        q3().predict(20_480) + 1_056 * MIB,
+        LIMIT,
+    ));
     assert_eq!(search.next_load(), None);
     assert_eq!(search.validation(), None);
     assert_eq!(
@@ -524,6 +521,7 @@ fn measured_points_refit_only_past_three_percent() {
     let point = |context: u64, percent: u64| VramPoint {
         context_tokens: context,
         bytes: model.predict(context) / 100 * percent,
+        cuda_index: None,
     };
     // One point within 3% moves the prediction by its error.
     let search = LinuxSearch::resume(linux_inputs(), &[point(184_320, 101)]);
@@ -534,4 +532,269 @@ fn measured_points_refit_only_past_three_percent() {
     let predicted = search.predict(143_360);
     let real = model.predict(143_360) / 100 * 105;
     assert!(predicted.abs_diff(real) < MIB, "{predicted} {real}");
+}
+
+// A split across two GPUs.
+
+const FIRST_GPU: &str = "GPU 0 (GPU-e97ced9a…)";
+const SECOND_GPU: &str = "GPU 1 (GPU-f3a81c52…)";
+
+/// The Q3_K_M weights split 20 and 22 layer slots across two RTX 4090s
+/// with `free` MiB free, as the probe's routers launch them.
+fn split_inputs(free: [u64; 2]) -> LinuxSearchInputs {
+    use crate::capacity::plan::split::{PipelineMode, SplitDevice, plan_split};
+    let layout = *quip_models::catalog::linux_model_files(&MODEL_CATALOG[0])
+        .weights_bytes
+        .layer_layout
+        .unwrap();
+    let devices: Vec<SplitDevice> = (0..2)
+        .map(|index| SplitDevice {
+            uuid: format!("GPU-{index}"),
+            memory_total_mib: 24_564,
+        })
+        .collect();
+    let plan = plan_split(
+        &devices,
+        &layout,
+        q3().projector_bytes,
+        &QWEN4_B13085_OVERHEAD,
+        PipelineMode::On,
+        LIMIT,
+    );
+    assert_eq!(plan.counts, [20, 22]);
+    LinuxSearchInputs {
+        model: q3(),
+        model_limit: LIMIT,
+        devices: plan
+            .devices
+            .iter()
+            .zip(free)
+            .zip([FIRST_GPU, SECOND_GPU])
+            .map(|((share, free), label)| DeviceTrack {
+                label: Some(label.into()),
+                free_bytes: free * MIB,
+                share: Some(share.load),
+            })
+            .collect(),
+        layout: Some(layout),
+    }
+}
+
+/// What the planning model predicts on each GPU of `inputs` at `context`.
+fn planned_shares(inputs: &LinuxSearchInputs, context: u64) -> Vec<u64> {
+    inputs
+        .devices
+        .iter()
+        .map(|device| {
+            inputs.model.predict_device(
+                inputs.layout.as_ref().unwrap(),
+                device.share.as_ref().unwrap(),
+                context,
+            )
+        })
+        .collect()
+}
+
+/// Two GPUs whose worker shares really need `per_mille` of the planning
+/// prediction. A load that does not fit a GPU fails to allocate.
+fn split_gpus(inputs: &LinuxSearchInputs, per_mille: [u64; 2]) -> impl Fn(u64) -> LinuxLoad {
+    let inputs = inputs.clone();
+    move |context| {
+        planned_shares(&inputs, context)
+            .into_iter()
+            .zip(per_mille)
+            .zip(&inputs.devices)
+            .map(|((planned, per_mille), device)| {
+                let vram = planned / 1_000 * per_mille;
+                (vram <= device.free_bytes).then(|| DeviceReading {
+                    vram_bytes: vram,
+                    free_bytes: device.free_bytes - vram,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .map_or(LinuxLoad::Failed, LinuxLoad::Measured)
+    }
+}
+
+/// The largest context at which `per_mille` of each GPU's planned share
+/// leaves the reserve and the creep allowance free on it.
+fn real_split_ceiling(inputs: &LinuxSearchInputs, per_mille: [u64; 2]) -> u64 {
+    largest_context(LIMIT, |context| {
+        planned_shares(inputs, context)
+            .into_iter()
+            .zip(per_mille)
+            .zip(&inputs.devices)
+            .all(|((planned, per_mille), device)| {
+                planned / 1_000 * per_mille <= available_vram(device.free_bytes)
+            })
+    })
+    .unwrap()
+}
+
+/// On the planning coefficients the first load runs at the live ceiling,
+/// the largest context both GPUs hold, and the GPU that binds limits it:
+/// GPU 0, which has less free memory and holds the projector.
+#[test]
+fn a_split_search_loads_at_the_live_ceiling_and_names_the_binding_gpu() {
+    let inputs = split_inputs([24_066, 24_210]);
+    let mut search = LinuxSearch::new(inputs.clone());
+    assert_eq!(search.planned_ceiling(), Some(765_952));
+    let loads = search_loads(&mut search, &split_gpus(&inputs, [1_000, 1_000]));
+    assert_eq!(loads, [(765_952, LoadPurpose::Ceiling, true)]);
+    assert_eq!(search.validation(), Some(765_952));
+    search.record_validation(765_952, true);
+    let result = search.result().unwrap();
+    assert_eq!(result.context_tokens, 765_952);
+    assert_eq!(result.vram_bytes.as_ref().map(Vec::len), Some(2));
+    assert!(
+        result
+            .limited_by
+            .starts_with("GPU memory: GPU 0 (GPU-e97ced9a…) has "),
+        "{}",
+        result.limited_by
+    );
+    // Points name their GPU, so a resumed run refits each from its own.
+    let points = search.points();
+    assert_eq!(
+        points
+            .iter()
+            .map(|point| (point.context_tokens, point.cuda_index))
+            .collect::<Vec<_>>(),
+        [(765_952, Some(0)), (765_952, Some(1))]
+    );
+
+    // With less free memory on GPU 1, it binds instead.
+    let inputs = split_inputs([24_066, 23_000]);
+    let mut search = LinuxSearch::new(inputs.clone());
+    let ceiling = search.planned_ceiling().unwrap();
+    assert!(ceiling < 765_952);
+    let loads = search_loads(&mut search, &split_gpus(&inputs, [1_000, 1_000]));
+    assert_eq!(loads, [(ceiling, LoadPurpose::Ceiling, true)]);
+    search.record_validation(ceiling, true);
+    let limited_by = search.result().unwrap().limited_by;
+    assert!(
+        limited_by.starts_with("GPU memory: GPU 1 (GPU-f3a81c52…) has "),
+        "{limited_by}"
+    );
+}
+
+/// A load that leaves GPU 1 short of the reserve corrects GPU 1's
+/// prediction from its own reading, which moves its intercept while GPU
+/// 0's stays, and the search steps down on GPU 1 until both hold. Missing
+/// by more than 3% also loads a second point, which refits each GPU's line.
+#[test]
+fn a_split_search_refits_each_gpu_and_steps_down_on_the_binding_one() {
+    let inputs = split_inputs([24_066, 24_210]);
+    let truth = [1_000, 1_060];
+    let gpus = split_gpus(&inputs, truth);
+    let mut search = LinuxSearch::new(inputs.clone());
+    let (first, _) = search.next_load().unwrap();
+    assert_eq!(first, 765_952);
+    let LinuxLoad::Measured(readings) = gpus(first) else {
+        panic!("both GPUs hold the load");
+    };
+    assert!(readings[0].free_bytes >= 1_056 * MIB);
+    assert!(readings[1].free_bytes < 1_056 * MIB);
+    assert!(!search.record_load(LinuxLoad::Measured(readings.clone())));
+    // Each GPU's prediction at the measured context is its own reading.
+    assert_eq!(
+        search.predict_devices(first),
+        readings
+            .iter()
+            .map(|reading| reading.vram_bytes)
+            .collect::<Vec<_>>()
+    );
+    let mut loads = vec![(first, LoadPurpose::Ceiling, false)];
+    loads.extend(search_loads(&mut search, &gpus));
+    assert!(
+        loads
+            .iter()
+            .any(|(context, purpose, _)| *context == SECOND_POINT_TOKENS
+                && *purpose == LoadPurpose::SecondPoint)
+    );
+    let (last, _, passed) = *loads.last().unwrap();
+    assert!(passed);
+    assert_eq!(last, real_split_ceiling(&inputs, truth));
+    search.record_validation(last, true);
+    let limited_by = search.result().unwrap().limited_by;
+    assert!(
+        limited_by.starts_with("GPU memory: GPU 1 (GPU-f3a81c52…) has "),
+        "{limited_by}"
+    );
+}
+
+/// A split load that fit only after llama.cpp turned pipeline parallelism
+/// off is Failed, as an out-of-memory load is: it adds no point to either
+/// GPU and the search steps down below it.
+#[test]
+fn a_split_load_whose_pipeline_fell_back_fails_without_a_point() {
+    let inputs = split_inputs([24_066, 24_210]);
+    let mut search = LinuxSearch::new(inputs.clone());
+    assert_eq!(search.next_load(), Some((765_952, LoadPurpose::Ceiling)));
+    assert!(!search.record_load(LinuxLoad::Failed));
+    assert!(search.points().is_empty());
+    let (next, purpose) = search.next_load().unwrap();
+    assert_eq!(purpose, LoadPurpose::Ceiling);
+    assert!(next < 765_952);
+    assert!(search.record_load(split_gpus(&inputs, [1_000, 1_000])(next)));
+    assert!(
+        search
+            .points()
+            .iter()
+            .all(|point| point.context_tokens == next)
+    );
+}
+
+/// A split passes only with the reserve and the creep allowance free on
+/// every GPU, for a search load and a validation's reload alike; readings
+/// of another count of GPUs pass nothing.
+#[test]
+fn a_split_load_needs_the_reserve_free_on_both_gpus() {
+    let inputs = split_inputs([24_066, 24_210]);
+    let reading = |free_mib: u64| DeviceReading {
+        vram_bytes: 22_000 * MIB,
+        free_bytes: free_mib * MIB,
+    };
+    let short = LinuxLoad::Measured(vec![reading(2_000), reading(1_055)]);
+    let held = LinuxLoad::Measured(vec![reading(2_000), reading(1_056)]);
+    let mut search = LinuxSearch::new(inputs.clone());
+    assert!(!search.record_load(short.clone()));
+    let mut search = LinuxSearch::new(inputs.clone());
+    assert!(search.record_load(held.clone()));
+    let mut search = LinuxSearch::new(inputs.clone());
+    assert!(!search.record_load(LinuxLoad::measured(22_000 * MIB, 2_000 * MIB)));
+    assert!(search.points().is_empty());
+
+    let mut search = LinuxSearch::new(inputs);
+    assert!(!search.record_validation_load(761_856, short));
+    assert!(search.record_validation_load(757_760, held));
+}
+
+/// A resumed split refits each GPU from the points that name it; a point
+/// of one GPU, which names none, is left out, and a one-GPU search leaves
+/// a split's points out.
+#[test]
+fn a_resumed_split_takes_only_points_that_name_their_gpu() {
+    let inputs = split_inputs([24_066, 24_210]);
+    let planned = planned_shares(&inputs, 262_144);
+    let point = |index: Option<u32>, bytes: u64| VramPoint {
+        context_tokens: 262_144,
+        bytes,
+        cuda_index: index,
+    };
+    let search = LinuxSearch::resume(
+        inputs.clone(),
+        &[
+            point(Some(0), planned[0] + 100 * MIB),
+            point(Some(1), planned[1] + 200 * MIB),
+            point(None, 1),
+            point(Some(2), 1),
+        ],
+    );
+    assert_eq!(
+        search.predict_devices(262_144),
+        [planned[0] + 100 * MIB, planned[1] + 200 * MIB]
+    );
+    let one = LinuxSearch::resume(linux_inputs(), &[point(Some(0), 1)]);
+    assert!(one.points().is_empty());
 }

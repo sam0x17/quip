@@ -11,7 +11,9 @@
 mod linux;
 mod mac;
 
-pub use linux::{LinuxMeasurement, LinuxProbeInputs, partial_offload_context};
+pub use linux::{
+    LinuxMeasurement, LinuxProbeInputs, ProbeSplit, SplitGpu, partial_offload_context,
+};
 pub use mac::{MacMeasurement, MacProbeInputs};
 
 use super::{
@@ -24,7 +26,8 @@ use super::{
 use crate::{
     capacity::{
         CapacityProfile, MemoryModel, PlacementFacts, ProbeAlternative, ProbeConditions,
-        ProbeEngine, ProbeMeasurements, ProbeStep, QuantizationCandidate, VramFit,
+        ProbeDevice, ProbeDeviceMemory, ProbeEngine, ProbeMeasurements, ProbeStep,
+        QuantizationCandidate, VramFit, plan::split::PipelineMode,
     },
     engine::{llama::LlamaLoad, omlx::OmlxLoad},
 };
@@ -50,6 +53,11 @@ pub struct Loaded {
     /// The llama.cpp worker and its verified placement.
     pub worker_pid: Option<u32>,
     pub placement: Option<PlacementFacts>,
+    /// The router's memory report row of each GPU, in CUDA order, without
+    /// `nvidia-smi`'s figures; empty when there was no report.
+    pub device_memory: Vec<ProbeDeviceMemory>,
+    /// The report's host compute bytes.
+    pub host_compute: Option<u64>,
 }
 
 impl From<OmlxLoad> for Loaded {
@@ -60,6 +68,8 @@ impl From<OmlxLoad> for Loaded {
             guard_ceiling_bytes: load.guard_ceiling_bytes,
             worker_pid: None,
             placement: None,
+            device_memory: Vec::new(),
+            host_compute: None,
         }
     }
 }
@@ -72,6 +82,8 @@ impl From<LlamaLoad> for Loaded {
             guard_ceiling_bytes: None,
             worker_pid: load.worker_pid,
             placement: Some(load.placement),
+            device_memory: load.device_memory,
+            host_compute: load.host_compute,
         }
     }
 }
@@ -299,6 +311,17 @@ pub struct ProbeResult {
     /// The receipt method's account of the validation, such as
     /// `validated 589824 (recall 4/4, peak 101.2 GiB of B 104.9 GiB)`.
     pub method_summary: String,
+    /// The GPUs of a split by layers, which the report lists; `None` on one
+    /// GPU and on a Mac.
+    pub split: Option<SplitFacts>,
+}
+
+/// What a report keeps of a probe split by layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitFacts {
+    pub devices: Vec<ProbeDevice>,
+    pub tensor_split: Vec<u32>,
+    pub pipeline: PipelineMode,
 }
 
 /// How a measurement ended.

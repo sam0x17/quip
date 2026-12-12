@@ -11,8 +11,8 @@ use super::process_identity;
 use crate::{
     RuntimePaths,
     capacity::{
-        CapacityTarget, HostFact, InstancePolicy, ProbeEngine,
-        host::{DetectedGpus, GpuInventory, NvidiaSmi, SelectedGpu, linux::Fincore},
+        CapacityTarget, InstancePolicy, ProbeEngine,
+        host::{DetectedGpus, GpuInventory, NvidiaSmi, linux::Fincore},
         plan::{
             DeviceFree, InstanceCost, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement,
             QWEN4_MAC_INSTANCE_ESTIMATE, QuantizationInputs, VramModel, plan_quantization,
@@ -147,7 +147,9 @@ impl DaemonMeasurement {
                 let launched =
                     llama::probe_gpus(gpus.as_deref()).map_err(|error| error.to_string())?;
                 let qualified_gpu = launched.iter().all(|gpu| gpu.qualified);
-                let gpu = launched[0].uuid.clone();
+                // The split the probe's routers launch with, which its
+                // search measures a track of per GPU.
+                let split = llama::probe_split(entry, tier.files, &launched)?;
                 // A split names each GPU by its label; one GPU is `the GPU`.
                 let sampled = launched
                     .iter()
@@ -157,41 +159,37 @@ impl DaemonMeasurement {
                     })
                     .collect();
                 let model_limit = target.model_limit.unwrap_or(target.configured);
-                let free_bytes = tokio::task::spawn_blocking({
-                    let gpu = gpu.clone();
-                    move || {
-                        NvidiaSmi::system().free_memory().ok().and_then(|rows| {
-                            rows.into_iter()
-                                .find(|row| row.uuid == gpu)
+                let uuids: Vec<String> = launched.iter().map(|gpu| gpu.uuid.clone()).collect();
+                // Every GPU's free memory, or nothing when one is unknown.
+                let free_bytes: Option<Vec<u64>> = tokio::task::spawn_blocking(move || {
+                    let rows = NvidiaSmi::system().free_memory().ok()?;
+                    uuids
+                        .iter()
+                        .map(|uuid| {
+                            rows.iter()
+                                .find(|row| &row.uuid == uuid)
                                 .and_then(|row| row.free_mib)
+                                .map(|mib| mib.saturating_mul(1 << 20))
                         })
-                    }
+                        .collect()
                 })
                 .await
                 .ok()
-                .flatten()
-                .map(|mib| mib.saturating_mul(1 << 20));
-                let selected = gpus.as_deref().and_then(|reading| {
-                    reading
-                        .selection
-                        .used
-                        .iter()
-                        .find(|used| used.device.uuid == gpu)
-                });
+                .flatten();
                 let quantizations = free_bytes.map_or_else(Vec::new, |free_bytes| {
                     plan_quantization(
                         ladder,
                         &QuantizationInputs {
-                            devices: vec![DeviceFree {
-                                uuid: gpu.clone(),
-                                label: selected.map_or_else(
-                                    || HostFact::gpu_label(None, &gpu),
-                                    SelectedGpu::label,
-                                ),
-                                memory_total_mib: selected
-                                    .and_then(|used| used.device.memory_total_mib),
-                                free_bytes,
-                            }],
+                            devices: launched
+                                .iter()
+                                .zip(free_bytes)
+                                .map(|(gpu, free_bytes)| DeviceFree {
+                                    uuid: gpu.uuid.clone(),
+                                    label: gpu.label.clone(),
+                                    memory_total_mib: gpu.memory_total_mib,
+                                    free_bytes,
+                                })
+                                .collect(),
                             // The model's own limit, never a pin, which a
                             // split's counts would follow.
                             model_limit: u64::from(entry.mac_profile.context_tokens),
@@ -231,6 +229,7 @@ impl DaemonMeasurement {
                     last_swap_out_bytes,
                     qualified_gpu,
                     partial_offload: request.allow_partial_offload,
+                    split,
                 };
                 let engines = LlamaProbeEngines {
                     plan: plan.clone(),

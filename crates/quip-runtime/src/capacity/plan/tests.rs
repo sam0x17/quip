@@ -531,7 +531,7 @@ fn the_heuristic_caps_and_pins_are_reported_not_changed() {
 #[test]
 fn linux_runs_one_instance_with_one_slot_and_says_why() {
     let q3 = model("Q3_K_M", ProjectorPlacement::Pinned);
-    let plan = plan_linux_instances(Some(&q3), Some(QUALIFIED_FREE), Some(184_320));
+    let plan = plan_linux_instances(Some(&q3), Some(QUALIFIED_FREE), Some(184_320), 1);
     assert_eq!(
         (
             plan.recommended,
@@ -557,9 +557,24 @@ fn linux_runs_one_instance_with_one_slot_and_says_why() {
         Some(plan.reasons[1].as_str())
     );
 
-    let unknown = plan_linux_instances(None, None, None);
+    let unknown = plan_linux_instances(None, None, None, 1);
     assert_eq!(unknown.instances, 1);
     assert!(!unknown.alternatives[0].available);
+}
+
+/// One copy split by layers across several GPUs is still one instance with
+/// one slot, and the plan says how the copy is shaped.
+#[test]
+fn linux_names_one_copy_split_across_several_gpus() {
+    let q3 = model("Q3_K_M", ProjectorPlacement::Pinned);
+    let plan = plan_linux_instances(Some(&q3), Some(2 * QUALIFIED_FREE), Some(765_952), 2);
+    assert_eq!((plan.instances, plan.parallel), (1, 1));
+    assert_eq!(
+        plan.reasons[0],
+        "One copy is split by layers across 2 GPUs; a copy per GPU is not supported yet."
+    );
+    assert_eq!(plan.alternatives[0].context_tokens, Some(765_952));
+    assert!(plan.reasons[2].contains("--parallel 1"));
 }
 
 #[test]
@@ -1016,6 +1031,9 @@ fn report_for(receipt: &CapacityReceipt, facts: &HostFacts) -> CapacityProbeRepo
         },
         alternatives: Vec::new(),
         quantizations: Vec::new(),
+        devices: Vec::new(),
+        tensor_split: Vec::new(),
+        pipeline: None,
     }
 }
 

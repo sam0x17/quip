@@ -134,6 +134,15 @@ pub fn decide(
             })
             .collect(),
         quantizations: result.quantizations.clone(),
+        devices: result
+            .split
+            .as_ref()
+            .map_or_else(Vec::new, |split| split.devices.clone()),
+        tensor_split: result
+            .split
+            .as_ref()
+            .map_or_else(Vec::new, |split| split.tensor_split.clone()),
+        pipeline: result.split.as_ref().map(|split| split.pipeline),
     };
     let alternatives = result
         .alternatives

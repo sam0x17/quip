@@ -1055,6 +1055,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         chosen_model.as_ref(),
         plan_free_mib.map(|mib| mib.saturating_mul(super::MIB)),
         prediction.context_tokens,
+        1,
     );
     prediction.instances = instances.instances;
     prediction.parallel = instances.parallel;

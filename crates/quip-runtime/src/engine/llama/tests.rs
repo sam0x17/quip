@@ -639,6 +639,47 @@ fn a_split_without_a_gpus_total_memory_does_not_launch() {
     );
 }
 
+/// A probe on two GPUs measures the split its routers launch: each GPU's
+/// blocks and share in CUDA order, the counts and the pipeline mode. One
+/// GPU has no split, and a GPU without its total memory cannot be split.
+#[test]
+fn a_probe_on_two_gpus_measures_the_split_its_routers_launch() {
+    let entry =
+        quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+    let files = quip_models::catalog::linux_model_files(entry);
+    let gpus = two_gpus(unreadable_gpu()).gpus;
+    let split = probe_split(entry, files, &gpus).unwrap().unwrap();
+    let layout = GpuLayout::for_tier(entry, files, &two_4090s()).unwrap();
+    assert_eq!(split.counts, [20, 22]);
+    assert_eq!(split.counts, layout.counts);
+    assert_eq!(split.pipeline, layout.pipeline);
+    assert_eq!(Some(split.layout), layout.layer_layout);
+    assert_eq!(
+        split
+            .devices
+            .iter()
+            .map(|gpu| (
+                gpu.label.as_str(),
+                gpu.blocks.clone(),
+                gpu.load.projector,
+                gpu.load.output,
+                gpu.memory_total_mib,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("GPU 0 (GPU-00000001…)", 0..20, true, false, Some(24_564)),
+            ("GPU 1 (GPU-00000002…)", 20..40, false, true, Some(24_564)),
+        ]
+    );
+    assert!(probe_split(entry, files, &gpus[..1]).unwrap().is_none());
+    let mut unknown = gpus;
+    unknown[1].memory_total_mib = None;
+    assert_eq!(
+        probe_split(entry, files, &unknown).unwrap_err(),
+        "nvidia-smi does not report the total memory of GPU 1 (GPU-00000002…)"
+    );
+}
+
 /// The fixture's RTX 4090 and a second one, in CUDA order, whose first GPU
 /// `read` reads.
 pub(super) fn two_gpus(read: GpuRead) -> GpuSet {

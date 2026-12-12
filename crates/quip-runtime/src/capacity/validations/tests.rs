@@ -148,6 +148,9 @@ pub(crate) fn report(receipt: &CapacityReceipt, facts: &[HostFact]) -> CapacityP
         },
         alternatives: Vec::new(),
         quantizations: Vec::new(),
+        devices: Vec::new(),
+        tensor_split: Vec::new(),
+        pipeline: None,
     }
 }
 

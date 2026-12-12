@@ -22,7 +22,7 @@ use super::{
     MAX_CAPACITY_RECEIPT_BYTES, MeasuredCapacity, ProfileChanges, RECEIPT_DIRECTORY, ReceiptLookup,
     fingerprint, profile_file_stem, settings_io,
 };
-use crate::settings::filesystem::Directory;
+use crate::{capacity::plan::split::PipelineMode, settings::filesystem::Directory};
 use quip_types::TimestampMs;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -85,6 +85,54 @@ pub struct CapacityProbeReport {
     /// Each quantization tier's predicted ceiling or why it is ineligible.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quantizations: Vec<QuantizationCandidate>,
+    /// Each GPU of a split by layers, in CUDA order; empty on one GPU.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<ProbeDevice>,
+    /// The split's `tensor-split` counts; empty on one GPU.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tensor_split: Vec<u32>,
+    /// The split's pipeline parallelism, `on` or `off`; absent on one GPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<PipelineMode>,
+}
+
+/// One GPU of a probe split by layers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeDevice {
+    pub cuda_index: u32,
+    pub uuid: String,
+    /// Such as `GPU 1 (GPU-f3a81c52…)`.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_mib: Option<u64>,
+    /// `memory.free` with no Quip worker: the lowest over the start gate.
+    pub free_idle_mib: u64,
+    /// The first and last block the GPU holds.
+    pub layers: [u32; 2],
+    /// The GPU holds the vision projector.
+    pub projector: bool,
+    /// The GPU holds the output layer.
+    pub output: bool,
+}
+
+/// One GPU's memory after a load of a split: the router's memory report
+/// row in bytes, and the worker's memory and the GPU's free memory from
+/// `nvidia-smi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeDeviceMemory {
+    pub cuda_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_mib: Option<u64>,
 }
 
 /// Host conditions when the probe started.
@@ -174,6 +222,18 @@ pub struct ProbeStep {
     pub placement: Option<PlacementFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<ProbeLoad>,
+    /// Each GPU's memory after a load of a split, in CUDA order; empty on
+    /// one GPU.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_memory: Vec<ProbeDeviceMemory>,
+    /// The router report's host compute bytes after a load of a split,
+    /// which holds the pinned copies of its graph inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_compute: Option<u64>,
+    /// A load of a split fit only after llama.cpp turned pipeline
+    /// parallelism off, so it failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pipeline_fell_back: bool,
     /// A short reason without prompt or response text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -197,6 +257,9 @@ impl ProbeStep {
             limit_bytes: None,
             placement: None,
             load: None,
+            device_memory: Vec::new(),
+            host_compute: None,
+            pipeline_fell_back: false,
             detail: None,
         }
     }
@@ -638,6 +701,10 @@ pub struct CalibrationPoint {
 pub struct VramPoint {
     pub context_tokens: u64,
     pub bytes: u64,
+    /// The GPU of a split the worker's memory was on, by its CUDA index;
+    /// absent on one GPU, where the point is the whole worker's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_index: Option<u32>,
 }
 
 impl ProbeRun {
@@ -1327,6 +1394,9 @@ mod tests {
                 predicted_context_tokens: None,
                 reason: Some("23,156 MiB at 8,192 tokens; 23,010 MiB available".into()),
             }],
+            devices: Vec::new(),
+            tensor_split: Vec::new(),
+            pipeline: None,
         }
     }
 

@@ -2,26 +2,35 @@
 
 use super::{
     DeferReason, End, EngineSpec, MeasureContext, Measured, Measurement, ProbeEngines, ProbeResult,
-    ProbeSampler, ProbeSession, StepProgress, Stepped, Stepper, Watched, millis, prefill_rate,
-    rate,
+    ProbeSampler, ProbeSession, SplitFacts, StepProgress, Stepped, Stepper, Watched, millis,
+    prefill_rate, rate,
 };
 use crate::capacity::{
     OverheadPoint, PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementVerdict, ProbeAlternative,
-    ProbeConditions, ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome,
-    QuantizationCandidate, VramFit, grouped,
-    plan::{GPU_CREEP_BYTES, GPU_RESERVE_BYTES, MIB, VramModel, plan_linux_instances},
+    ProbeConditions, ProbeDevice, ProbeDeviceMemory, ProbeMeasurements, ProbeStep, ProbeStepKind,
+    ProbeStepOutcome, QuantizationCandidate, VramFit, grouped,
+    host::eligibility::and_list,
+    plan::{
+        GPU_CREEP_BYTES, GPU_RESERVE_BYTES, MIB, VramModel, plan_linux_instances,
+        split::{LayerLayout, PipelineMode},
+        vram::DeviceLoad,
+    },
     probe::{
         Abort, Clock, GpuRefusal, LinuxContract, LinuxSample, LinuxWatch, LoadCosts, LoadMeter,
         LoadPrediction, OracleError, TimeBudget,
         contract::GATE_WINDOW,
         linux_start_gate,
+        sample::GpuSample,
         search::{
-            LinuxLoad, LinuxPlan, LinuxSearch, LinuxSearchInputs, LoadPurpose, MAX_LINUX_LOADS,
-            MAX_LINUX_VALIDATIONS, VALIDATION_MARGIN_TOKENS, decode_holds,
+            DeviceReading, DeviceTrack, LinuxLoad, LinuxPlan, LinuxSearch, LinuxSearchInputs,
+            LoadPurpose, MAX_LINUX_LOADS, MAX_LINUX_VALIDATIONS, VALIDATION_MARGIN_TOKENS,
+            decode_holds,
         },
     },
 };
 use std::{
+    collections::BTreeMap,
+    ops::Range,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -58,13 +67,42 @@ pub struct LinuxProbeInputs {
     pub prediction: LoadPrediction,
     /// The swap the last cold load caused, from the previous report.
     pub last_swap_out_bytes: Option<u64>,
-    /// The GPU is a qualified model. A measurement on a GPU that
+    /// Every GPU is a qualified model. A measurement on a GPU that
     /// `allow_unqualified_gpu` accepted says so in its receipt's method.
     pub qualified_gpu: bool,
     /// `--allow-partial-offload`: after the full-offload ceiling, also
     /// measure the next context with llama.cpp's fit, which may put part of
     /// the model on the CPU, as an alternative the receipt does not apply.
     pub partial_offload: bool,
+    /// The split by layers the probe's routers launch with across several
+    /// GPUs; `None` on one GPU.
+    pub split: Option<ProbeSplit>,
+}
+
+/// One model copy split by layers across several GPUs, as the probe's
+/// routers launch it: the plan its preset carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeSplit {
+    /// The weights' layer layout.
+    pub layout: LayerLayout,
+    /// The `tensor-split` counts, in CUDA order.
+    pub counts: Vec<u32>,
+    pub pipeline: PipelineMode,
+    /// Each GPU, in CUDA order.
+    pub devices: Vec<SplitGpu>,
+}
+
+/// One GPU of a [`ProbeSplit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitGpu {
+    pub uuid: String,
+    /// Such as `GPU 1 (GPU-f3a81c52…)`.
+    pub label: String,
+    pub memory_total_mib: Option<u64>,
+    /// The allocated blocks it holds, such as `20..40`.
+    pub blocks: Range<u32>,
+    /// What it holds with full offload, which sizes its share.
+    pub load: DeviceLoad,
 }
 
 /// Measures a GPU's ceiling with probe llama.cpp routers, one load each.
@@ -85,7 +123,9 @@ struct LinuxState<Session> {
     loaded_at: Option<u64>,
     /// Decode tokens per second of the running load's short request.
     shallow: Option<f64>,
-    free_idle: u64,
+    /// Each GPU's free memory with no Quip worker, in CUDA order: the
+    /// lowest over the start gate.
+    free_idle: Vec<u64>,
     steps: Vec<ProbeStep>,
     costs: LoadCosts,
     loads: u32,
@@ -100,7 +140,7 @@ impl<Session> LinuxState<Session> {
             processes: Watched::default(),
             loaded_at: None,
             shallow: None,
-            free_idle: 0,
+            free_idle: Vec::new(),
             steps: Vec::new(),
             costs: LoadCosts::default(),
             loads: 0,
@@ -127,6 +167,45 @@ where
 
     pub fn engines(&self) -> &E {
         &self.engines
+    }
+
+    /// The GPUs the probe measures on.
+    fn gpus(&self) -> usize {
+        self.inputs
+            .split
+            .as_ref()
+            .map_or(1, |split| split.devices.len())
+    }
+
+    /// The label of a split's GPU `index`; `None` on one GPU.
+    fn label(&self, index: usize) -> Option<&str> {
+        let split = self.inputs.split.as_ref()?;
+        Some(split.devices.get(index)?.label.as_str())
+    }
+
+    /// Each GPU's free memory and the worker's memory on it in `sample`,
+    /// in bytes and CUDA order: the worker's compute process when the
+    /// driver reports its memory, else the free memory it took since the
+    /// start gate. A GPU the sample lacks reads as unknown.
+    fn readings(&self, sample: &LinuxSample) -> Vec<(Option<u64>, Option<u64>)> {
+        let gpus = sample.gpu_samples();
+        self.state
+            .free_idle
+            .iter()
+            .enumerate()
+            .map(|(index, idle)| {
+                let gpu = gpus.get(index);
+                let free = gpu
+                    .and_then(|gpu| gpu.free_mib)
+                    .map(|mib| mib.saturating_mul(MIB));
+                let vram = free.map(|free| {
+                    gpu.and_then(GpuSample::owned_mib)
+                        .filter(|mib| *mib > 0)
+                        .map_or(idle.saturating_sub(free), |mib| mib.saturating_mul(MIB))
+                });
+                (free, vram)
+            })
+            .collect()
     }
 
     /// The gate, at most four loads, and two validations.
@@ -234,17 +313,28 @@ where
                 let cost = meter.finish(&after);
                 cost.record(&mut step);
                 self.state.costs.record(&cost);
-                let gpu = after.gpu_samples().first();
-                let free = gpu
-                    .and_then(|gpu| gpu.free_mib)
-                    .map(|mib| mib.saturating_mul(MIB));
-                let vram = free.map(|free| {
-                    gpu.and_then(|gpu| gpu.owned_mib())
-                        .filter(|mib| *mib > 0)
-                        .map_or(self.state.free_idle.saturating_sub(free), |mib| {
-                            mib.saturating_mul(MIB)
+                let readings = self.readings(&after);
+                let free: Option<u64> = readings.iter().map(|(free, _)| *free).sum();
+                let vram: Option<u64> = readings.iter().map(|(_, vram)| *vram).sum();
+                let split = self.inputs.split.is_some();
+                if split {
+                    step.device_memory = readings
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (free, vram))| {
+                            let row = loaded.device_memory.get(index);
+                            ProbeDeviceMemory {
+                                cuda_index: index as u32,
+                                model: row.and_then(|row| row.model),
+                                context: row.and_then(|row| row.context),
+                                compute: row.and_then(|row| row.compute),
+                                worker_mib: vram.map(|bytes| bytes / MIB),
+                                free_mib: free.map(|bytes| bytes / MIB),
+                            }
                         })
-                });
+                        .collect();
+                    step.host_compute = loaded.host_compute;
+                }
                 // A session that verified no placement is unknown.
                 let mut placement = loaded.placement.unwrap_or(PlacementFacts {
                     verdict: PlacementVerdict::Unknown,
@@ -258,7 +348,10 @@ where
                     placement.worker_vram_bytes.get_or_insert(vram);
                 }
                 placement.expected_vram_bytes.get_or_insert(expected_vram);
-                placement.gpu_free_bytes = free.or(placement.gpu_free_bytes);
+                // A split's free memory is each GPU's, in its device rows.
+                if !split {
+                    placement.gpu_free_bytes = free.or(placement.gpu_free_bytes);
+                }
                 let verdict = placement.verdict;
                 step.placement = Some(placement);
                 if partial {
@@ -268,10 +361,15 @@ where
                     self.state.steps.push(step);
                     self.state.loaded_at = Some(context);
                     self.state.shallow = loaded.warmup.decode_tokens_per_second();
-                    return Ok(LinuxLoad::Measured {
-                        vram_bytes: vram.unwrap_or_default(),
-                        free_bytes: free.unwrap_or_default(),
-                    });
+                    return Ok(LinuxLoad::Measured(
+                        readings
+                            .iter()
+                            .map(|(free, vram)| DeviceReading {
+                                vram_bytes: vram.unwrap_or_default(),
+                                free_bytes: free.unwrap_or_default(),
+                            })
+                            .collect(),
+                    ));
                 }
                 if verdict != PlacementVerdict::Full {
                     // In the probe, anything other than a load verified
@@ -289,29 +387,50 @@ where
                     self.stop_engine(cx).await;
                     return Ok(LinuxLoad::Failed);
                 }
-                let (Some(free), Some(vram)) = (free, vram) else {
+                let measured: Option<Vec<DeviceReading>> = readings
+                    .iter()
+                    .map(|(free, vram)| {
+                        Some(DeviceReading {
+                            vram_bytes: (*vram)?,
+                            free_bytes: (*free)?,
+                        })
+                    })
+                    .collect();
+                let Some(measured) = measured else {
                     self.state.steps.push(step);
-                    return Err(End::Failed(
-                        "the GPU's free memory could not be read after the load".into(),
-                    ));
+                    let unread = readings
+                        .iter()
+                        .position(|(free, _)| free.is_none())
+                        .unwrap_or_default();
+                    return Err(End::Failed(match self.label(unread) {
+                        Some(label) => {
+                            format!("the free memory of {label} could not be read after the load")
+                        }
+                        None => "the GPU's free memory could not be read after the load".into(),
+                    }));
                 };
                 step.first_token_ms = loaded.warmup.first_token.map(millis);
                 step.decode_tokens_per_second = rate(loaded.warmup.decode_tokens_per_second());
-                if free < GPU_RESERVE_BYTES + GPU_CREEP_BYTES {
+                if measured
+                    .iter()
+                    .any(|reading| reading.free_bytes < GPU_RESERVE_BYTES + GPU_CREEP_BYTES)
+                {
                     step.outcome = ProbeStepOutcome::ReserveShort;
                 }
                 self.state.steps.push(step);
                 self.state.loaded_at = Some(context);
                 self.state.shallow = loaded.warmup.decode_tokens_per_second();
-                Ok(LinuxLoad::Measured {
-                    vram_bytes: vram,
-                    free_bytes: free,
-                })
+                Ok(LinuxLoad::Measured(measured))
             }
             Stepped::Done(Err(error)) => {
                 step.detail = Some(error.to_string());
+                // A split that fit only without pipeline parallelism did not
+                // fit: the search fails the load and never refits from it.
+                step.pipeline_fell_back = error == OracleError::PipelineFellBack;
                 let end = match &error {
-                    OracleError::Gpu(GpuRefusal::ForeignCompute { .. }) => Some(foreign(&error)),
+                    OracleError::Gpu(GpuRefusal::ForeignCompute { .. }) => {
+                        Some(foreign(&error, self.gpus()))
+                    }
                     OracleError::Gpu(GpuRefusal::HostMemory { .. }) => Some(End::Deferred(
                         DeferReason::MemoryPressure,
                         error.to_string(),
@@ -351,7 +470,7 @@ where
                 self.stop_engine(cx).await;
                 match abort {
                     Abort::GpuReserve { .. } => Ok(LinuxLoad::Failed),
-                    abort => Err(deferral(&abort)),
+                    abort => Err(deferral(&abort, self.gpus())),
                 }
             }
             Stepped::Cancelled => Err(End::Cancelled),
@@ -423,7 +542,9 @@ where
                     step.outcome = ProbeStepOutcome::Error;
                     self.state.steps.push(step);
                     return match error {
-                        OracleError::Gpu(GpuRefusal::ForeignCompute { .. }) => Err(foreign(&error)),
+                        OracleError::Gpu(GpuRefusal::ForeignCompute { .. }) => {
+                            Err(foreign(&error, self.gpus()))
+                        }
                         OracleError::OutOfMemory(_)
                         | OracleError::WorkerExited { .. }
                         | OracleError::Evicted
@@ -446,7 +567,7 @@ where
                     }
                     return match abort {
                         Abort::GpuReserve { .. } => Ok(false),
-                        abort => Err(deferral(&abort)),
+                        abort => Err(deferral(&abort, self.gpus())),
                     };
                 }
                 Stepped::Cancelled => return Err(End::Cancelled),
@@ -477,7 +598,7 @@ where
             let load = self
                 .load(stepper, cx, context, LoadPurpose::PartialOffload, 0)
                 .await?;
-            if !matches!(load, LinuxLoad::Measured { .. }) {
+            if !matches!(load, LinuxLoad::Measured(_)) {
                 return Ok(format!("{tokens} did not load"));
             }
             if !self.validate(stepper, cx, context).await? {
@@ -555,7 +676,7 @@ where
                 profile_digest: cx.profile.digest(),
                 measured_at_ms,
                 calibrations: Vec::new(),
-                vram: search.points().to_vec(),
+                vram: search.points(),
             })
             .map_err(End::record)
     }
@@ -565,28 +686,55 @@ where
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
     ) -> Result<ProbeResult, End> {
-        self.progress(cx, "Checking that the GPU is idle".into(), None);
+        let split = self.inputs.split.is_some();
+        let gpus = self.gpus();
+        let checking = if split {
+            "Checking that the GPUs are idle"
+        } else {
+            "Checking that the GPU is idle"
+        };
+        self.progress(cx, checking.into(), None);
         let gate = stepper
             .collect(GATE_WINDOW)
             .await
             .ok_or_else(|| End::interrupted(&cx.cancel))?;
         linux_start_gate(&gate, cx.trigger, &self.inputs.prediction)
             .map_err(|refusal| End::gate(&refusal))?;
-        let Some(free_mib) = gate
-            .iter()
-            .filter_map(|sample| sample.gpu_samples().first()?.free_mib)
-            .min()
-        else {
-            return Err(End::Failed(
-                "the GPU's free memory could not be read".into(),
-            ));
-        };
-        self.state.free_idle = free_mib.saturating_mul(MIB);
+        let mut free_idle = Vec::with_capacity(gpus);
+        for index in 0..gpus {
+            let Some(free_mib) = gate
+                .iter()
+                .filter_map(|sample| sample.gpu_samples().get(index)?.free_mib)
+                .min()
+            else {
+                return Err(End::Failed(match self.label(index) {
+                    Some(label) => format!("the free memory of {label} could not be read"),
+                    None => "the GPU's free memory could not be read".into(),
+                }));
+            };
+            free_idle.push(free_mib.saturating_mul(MIB));
+        }
+        self.state.free_idle = free_idle;
 
         let inputs = LinuxSearchInputs {
             model: self.inputs.model,
-            free_bytes: self.state.free_idle,
             model_limit: self.inputs.model_limit,
+            devices: self
+                .state
+                .free_idle
+                .iter()
+                .enumerate()
+                .map(|(index, free)| DeviceTrack {
+                    label: self.label(index).map(str::to_owned),
+                    free_bytes: *free,
+                    share: self
+                        .inputs
+                        .split
+                        .as_ref()
+                        .map(|split| split.devices[index].load),
+                })
+                .collect(),
+            layout: self.inputs.split.as_ref().map(|split| split.layout),
         };
         let reused = cx
             .reusable
@@ -659,27 +807,48 @@ where
 
         let context = result.context_tokens;
         let model = self.inputs.model;
-        let plan = plan_linux_instances(Some(&model), Some(self.state.free_idle), Some(context));
-        let mut overhead_points: Vec<OverheadPoint> = search
-            .points()
-            .iter()
-            .map(|point| OverheadPoint {
-                context_tokens: point.context_tokens,
-                bytes: point.bytes.saturating_sub(model.resident_bytes()),
+        let free_idle: u64 = self.state.free_idle.iter().sum();
+        let plan = plan_linux_instances(Some(&model), Some(free_idle), Some(context), gpus);
+        // The whole worker's VRAM at each context measured on every GPU.
+        let mut totals: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
+        for point in search.points() {
+            let total = totals.entry(point.context_tokens).or_default();
+            *total = (total.0 + 1, total.1.saturating_add(point.bytes));
+        }
+        let overhead_points: Vec<OverheadPoint> = totals
+            .into_iter()
+            .filter(|(_, (count, _))| *count == gpus)
+            .map(|(context_tokens, (_, bytes))| OverheadPoint {
+                context_tokens,
+                bytes: bytes.saturating_sub(model.resident_bytes()),
             })
             .collect();
-        overhead_points.sort_by_key(|point| point.context_tokens);
         let passed = self.state.steps.iter().rev().find(|step| {
             step.kind == ProbeStepKind::Validate
                 && step.outcome == ProbeStepOutcome::Passed
                 && step.context_tokens == Some(context)
         });
+        // One GPU's figures are plain, as its receipts have always said
+        // them; a split's are grouped and listed in CUDA order.
+        let figures = |values: &[u64]| {
+            let mib: Vec<String> = values
+                .iter()
+                .map(|bytes| {
+                    if split {
+                        grouped(bytes / MIB)
+                    } else {
+                        (bytes / MIB).to_string()
+                    }
+                })
+                .collect();
+            and_list(&mib)
+        };
         let mut method_summary = format!("validated {context} (recall 4/4");
-        if let Some(vram) = result.vram_bytes {
-            method_summary.push_str(&format!(", worker {} MiB", vram / MIB));
+        if let Some(vram) = &result.vram_bytes {
+            method_summary.push_str(&format!(", worker {} MiB", figures(vram)));
         }
-        if let Some(free) = result.free_bytes {
-            method_summary.push_str(&format!(", {} MiB free", free / MIB));
+        if let Some(free) = &result.free_bytes {
+            method_summary.push_str(&format!(", {} MiB free", figures(free)));
         }
         if let (Some(deep), Some(shallow)) = (
             passed.and_then(|step| step.decode_tokens_per_second),
@@ -716,8 +885,9 @@ where
             alternatives,
             quantizations: self.inputs.quantizations.clone(),
             steps: std::mem::take(&mut self.state.steps),
+            // A split's free memory is each GPU's, in its devices.
             conditions: ProbeConditions {
-                gpu_free_bytes: Some(self.state.free_idle),
+                gpu_free_bytes: (!split).then_some(free_idle),
                 ..ProbeConditions::default()
             },
             memory_model: None,
@@ -727,31 +897,69 @@ where
                 overhead_points,
                 bytes_per_token: search.bytes_per_token(),
             }),
-            method_label: if self.inputs.qualified_gpu {
-                format!("llama {}", self.inputs.quantization)
-            } else {
-                format!("llama {} on an unqualified GPU", self.inputs.quantization)
+            method_label: match (split, self.inputs.qualified_gpu) {
+                (false, true) => format!("llama {}", self.inputs.quantization),
+                (false, false) => {
+                    format!("llama {} on an unqualified GPU", self.inputs.quantization)
+                }
+                (true, true) => format!("llama {} on {gpus} GPUs", self.inputs.quantization),
+                (true, false) => format!(
+                    "llama {} on {gpus} GPUs with an unqualified GPU",
+                    self.inputs.quantization
+                ),
             },
             method_summary,
+            split: self.split_facts(),
+        })
+    }
+
+    /// What the report keeps of a split: each GPU with its free memory at
+    /// the start gate, the counts and the pipeline mode.
+    fn split_facts(&self) -> Option<SplitFacts> {
+        let split = self.inputs.split.as_ref()?;
+        Some(SplitFacts {
+            devices: split
+                .devices
+                .iter()
+                .enumerate()
+                .map(|(index, gpu)| ProbeDevice {
+                    cuda_index: index as u32,
+                    uuid: gpu.uuid.clone(),
+                    label: gpu.label.clone(),
+                    memory_total_mib: gpu.memory_total_mib,
+                    free_idle_mib: self.state.free_idle.get(index).copied().unwrap_or_default()
+                        / MIB,
+                    layers: [gpu.blocks.start, gpu.blocks.end.saturating_sub(1)],
+                    projector: gpu.load.projector,
+                    output: gpu.load.output,
+                })
+                .collect(),
+            tensor_split: split.counts.clone(),
+            pipeline: split.pipeline,
         })
     }
 }
 
-/// Another compute job on the GPU: the probe yields.
-fn foreign(cause: &dyn std::fmt::Display) -> End {
+/// Another compute job on a GPU of the probe's `gpus`: the probe yields.
+fn foreign(cause: &dyn std::fmt::Display, gpus: usize) -> End {
+    let idle = if gpus > 1 {
+        "the GPUs are idle"
+    } else {
+        "the GPU is idle"
+    };
     End::Deferred(
         DeferReason::GpuBusy,
         format!(
             "Stopped the capacity probe: {cause}. Quip does not compete with other GPU jobs. The \
-             previous limits stay in place. Run `quip probe` again when the GPU is idle."
+             previous limits stay in place. Run `quip probe` again when {idle}."
         ),
     )
 }
 
-/// A contract abort that is not the probe's own doing.
-fn deferral(abort: &Abort) -> End {
+/// A contract abort that is not the probe's own doing, on `gpus` GPUs.
+fn deferral(abort: &Abort, gpus: usize) -> End {
     match abort {
-        Abort::ForeignCompute(_) => foreign(abort),
+        Abort::ForeignCompute(_) => foreign(abort, gpus),
         Abort::HostMemory { .. } | Abort::MemoryPressure { .. } | Abort::SwapIn { .. } => {
             End::Deferred(DeferReason::MemoryPressure, abort.to_string())
         }

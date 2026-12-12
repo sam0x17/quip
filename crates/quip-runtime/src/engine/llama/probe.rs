@@ -32,7 +32,7 @@ use super::{
 };
 use crate::{
     capacity::{
-        PlacementFacts, PlacementSignal, PlacementVerdict,
+        PlacementFacts, PlacementSignal, PlacementVerdict, ProbeDeviceMemory,
         probe::{Answer, GpuRefusal, Oracle, OracleError, RecallPrompt, collect},
     },
     engine::{ProbeEngineClaim, ProbeGenerations},
@@ -533,7 +533,7 @@ pub struct RouterMemory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceMemory {
     pub context_tokens: u64,
-    /// Model, context and compute bytes on `CUDA0`.
+    /// Model, context and compute bytes on every GPU together.
     pub gpu_bytes: u64,
     /// Model, context and compute bytes in host memory.
     pub host_bytes: u64,
@@ -550,6 +550,10 @@ pub struct LlamaLoad {
     /// host memory.
     pub reported_gpu_model_bytes: Option<u64>,
     pub reported_host_model_bytes: Option<u64>,
+    /// The memory report's row of each GPU, in CUDA order, and its host
+    /// compute bytes; empty and `None` without a report.
+    pub device_memory: Vec<ProbeDeviceMemory>,
+    pub host_compute: Option<u64>,
     pub memory: RouterMemory,
     /// The short request after the load.
     pub warmup: Answer,
@@ -848,6 +852,22 @@ impl Oracle for LlamaOracle {
             placement: facts,
             reported_gpu_model_bytes: report.as_ref().map(MemoryReport::gpu_model),
             reported_host_model_bytes: report.as_ref().map(MemoryReport::host_model),
+            device_memory: report.as_ref().map_or_else(Vec::new, |report| {
+                report
+                    .devices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| ProbeDeviceMemory {
+                        cuda_index: index as u32,
+                        model: Some(row.model),
+                        context: row.context,
+                        compute: row.compute,
+                        worker_mib: None,
+                        free_mib: None,
+                    })
+                    .collect()
+            }),
+            host_compute: report.as_ref().and_then(|report| report.host.compute),
             memory,
             warmup,
         })
@@ -916,7 +936,9 @@ fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
                 .saturating_add(device.context)
                 .saturating_add(device.compute);
             match (device.kind.as_str(), device.name.as_str()) {
-                ("device", "CUDA0") => figures.gpu_bytes = figures.gpu_bytes.saturating_add(bytes),
+                ("device", name) if name.starts_with("CUDA") => {
+                    figures.gpu_bytes = figures.gpu_bytes.saturating_add(bytes);
+                }
                 ("host", _) => figures.host_bytes = figures.host_bytes.saturating_add(bytes),
                 _ => {}
             }

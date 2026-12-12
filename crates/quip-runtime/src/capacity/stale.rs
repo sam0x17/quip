@@ -375,6 +375,9 @@ mod tests {
             },
             alternatives: Vec::new(),
             quantizations: Vec::new(),
+            devices: Vec::new(),
+            tensor_split: Vec::new(),
+            pipeline: None,
         }
     }
 
