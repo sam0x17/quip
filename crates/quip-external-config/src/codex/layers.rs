@@ -84,6 +84,12 @@ pub struct LayerValues {
     pub model_catalog_json: Option<String>,
     pub project_root_markers: Option<Vec<String>>,
     pub projects: Vec<(String, TrustLevel)>,
+    /// The names of `[mcp_servers.<name>]` tables, never their contents:
+    /// the Codex pipe turns each off for its threads (CP §9.2).
+    pub mcp_servers: Vec<String>,
+    /// Whether the layer has an `[otel]` table, which observes the daemon's
+    /// threads, the pipe's among them (CP §14.4).
+    pub otel: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,6 +387,26 @@ impl CodexConfigView {
         }
     }
 
+    /// The MCP servers the base layers define, by name, sorted: the ones a
+    /// Codex pipe thread, which loads no project layer, would start.
+    pub fn mcp_server_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .base_layers()
+            .flat_map(|layer| layer.values.mcp_servers.iter().cloned())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// The highest base layer with an `[otel]` table.
+    pub fn otel_layer(&self) -> Option<&PathLabel> {
+        self.base_layers()
+            .filter(|layer| layer.values.otel)
+            .map(|layer| &layer.file)
+            .last()
+    }
+
     /// `model_catalog_json` from the highest base layer, resolved against
     /// that layer's directory.
     pub fn model_catalog_json(&self) -> Option<PathBuf> {
@@ -574,6 +600,13 @@ fn parse_document(
         values.model_catalog_json = reader.string(root, "model_catalog_json", "model_catalog_json");
         values.project_root_markers = reader.strings(root, "project_root_markers");
         values.projects = reader.projects(root);
+        // Read leniently: these only inform the pipe and doctor.
+        values.mcp_servers = root
+            .get("mcp_servers")
+            .and_then(Item::as_table_like)
+            .map(|servers| servers.iter().map(|(name, _)| name.to_owned()).collect())
+            .unwrap_or_default();
+        values.otel = root.get("otel").is_some_and(Item::is_table_like);
     }
     Parsed {
         values,

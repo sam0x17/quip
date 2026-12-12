@@ -8,7 +8,7 @@
 //! answers with its receipt. A snapshot is never deleted while the outcome is
 //! unknown; `quip env purge` removes what is left.
 
-use crate::exit::{CliExit, ExitCode};
+use crate::exit::{CliExit, ExitCode, refusal};
 use clap::Args;
 use quip_runtime::{Client, EnvironmentStore, NameDiff, RuntimeError, RuntimePaths};
 use quip_types::*;
@@ -232,19 +232,6 @@ fn definite(error: &ProtocolError, unanswered: bool) -> bool {
         | ErrorCode::VersionMismatch => !(unanswered && quip_runtime::refused_unread(error)),
         ErrorCode::Busy | ErrorCode::Internal => false,
     }
-}
-
-/// A daemon refusal as this command exits with it: 7 for an unknown chat,
-/// 3 for any other refusal.
-fn refusal(error: ProtocolError) -> Box<dyn Error> {
-    let code = match error.code {
-        ErrorCode::NotFound => ExitCode::NotFound,
-        ErrorCode::InvalidRequest | ErrorCode::Conflict | ErrorCode::VersionMismatch => {
-            ExitCode::Blocked
-        }
-        ErrorCode::Busy | ErrorCode::Internal => ExitCode::Error,
-    };
-    CliExit::new(code, error.message).into()
 }
 
 /// What a refresh would change, by variable name, from this process's

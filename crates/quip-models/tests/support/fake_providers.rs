@@ -576,6 +576,14 @@ pub mod anthropic {
         Scripted::sse(frames)
     }
 
+    /// Text that ends with `stop_reason`, such as `max_tokens`.
+    pub fn stopped(model: &str, text: &str, stop_reason: &str) -> Scripted {
+        let mut frames = vec![message_start(model)];
+        frames.extend(text_block(0, text));
+        frames.extend(finish(stop_reason, 5));
+        Scripted::sse(frames)
+    }
+
     /// Thinking with a signature, then text.
     pub fn thinking(model: &str, thinking: &str, signature: &str, text: &str) -> Scripted {
         let mut frames = vec![

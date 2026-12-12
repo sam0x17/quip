@@ -28,6 +28,8 @@ mod browser;
 mod builtin_skills;
 #[path = "turn_execution/chat_models.rs"]
 mod chat_models;
+#[path = "turn_execution/chat_references.rs"]
+mod chat_references;
 #[path = "turn_execution/chat_setup.rs"]
 mod chat_setup;
 #[path = "turn_execution/child_permissions.rs"]
@@ -78,10 +80,14 @@ mod retry;
 mod settings;
 #[path = "turn_execution/settings_reads.rs"]
 mod settings_reads;
+#[path = "turn_execution/supersede.rs"]
+mod supersede;
 #[path = "turn_execution/system_files.rs"]
 mod system_files;
 #[path = "turn_execution/tool_patch.rs"]
 mod tool_patch;
+#[path = "turn_execution/tool_selection.rs"]
+mod tool_selection;
 #[path = "turn_execution/tool_summaries.rs"]
 mod tool_summaries;
 
@@ -234,6 +240,7 @@ impl Fixture {
                 cwd: self.cwd.to_string_lossy().into_owned(),
                 name: String::new(),
                 environment: None,
+                tools: None,
             })),
             environment: InlineEnvironment(String::new()),
         }
@@ -272,6 +279,7 @@ impl Fixture {
                 cwd: self.cwd.to_str().unwrap().into(),
                 name: "daemon turn fixture".into(),
                 environment: Some(environment),
+                tools: None,
             }))),
         )
         .await;

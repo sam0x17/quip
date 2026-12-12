@@ -1,7 +1,9 @@
 //! Child admission, terminal settlement, and executor recovery.
 
 use super::*;
-use quip_store::{AgentClaim, AgentTurnClaim, AgentTurnTrigger, FinalReply, RunFence};
+use quip_store::{
+    AgentClaim, AgentTurnClaim, AgentTurnTrigger, BindingProblem, FinalReply, RunFence,
+};
 
 impl Supervisor {
     pub(crate) fn notify_agent_scheduler(&self) {
@@ -126,12 +128,21 @@ impl Supervisor {
                 {
                     continue;
                 }
-                let session = self.journal.get_session(id).await.map_err(runtime_error)?;
                 let child = self
                     .coordination
                     .registered(id)
                     .await
                     .map_err(runtime_error)?;
+                // An agent paused because its chat could not run waits for a
+                // refresh, an override or the binding check to resume it, as
+                // does the mail that woke it.
+                if child
+                    .as_ref()
+                    .is_some_and(|child| child.paused_by() == Some(PauseCause::Environment))
+                {
+                    continue;
+                }
+                let session = self.journal.get_session(id).await.map_err(runtime_error)?;
                 // A finished child only answers mail. When its directory is
                 // gone it answers with mail tools from where its root runs:
                 // the root's override when it has one that exists, else the
@@ -167,25 +178,13 @@ impl Supervisor {
                         }
                     }
                     Err(error) => {
-                        if let Some(child) =
-                            child.filter(|child| child.state == AgentState::Pending)
-                        {
-                            self.coordination
-                                .apply(
-                                    AgentActor::Controller,
-                                    child_update(
-                                        &child,
-                                        AgentState::Failed,
-                                        Some(error.message),
-                                        None,
-                                    ),
-                                )
-                                .await
-                                .map_err(runtime_error)?;
-                        }
+                        self.unprepared(session.id, child, error).await?;
                         continue;
                     }
                 };
+                if !self.binding_skips.is_empty() {
+                    self.binding_skips.retain(|(session, _)| *session != id);
+                }
                 prepared.child = child;
                 // A one-turn answer run only reads and sends mail, so it may
                 // run while its shared workspace is busy, and mail that would
@@ -224,6 +223,78 @@ impl Supervisor {
                     Err(error) => return Err(runtime_error(error)),
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// What the scheduler does with a chat it could not prepare. An agent
+    /// whose chat cannot run, because its directory is missing or its
+    /// snapshot cannot be used, pauses for that, and its parent hears how to
+    /// fix it; nothing is made terminal. A root's wake waits for the fix,
+    /// and the daemon logs the chat and the problem kind once. A pending
+    /// agent refused for another reason fails.
+    async fn unprepared(
+        &mut self,
+        session_id: SessionId,
+        child: Option<AgentRecord>,
+        error: ProtocolError,
+    ) -> Result<()> {
+        let problem = error.detail.as_ref().and_then(BindingProblem::from_detail);
+        match (child, problem) {
+            (Some(child), Some(problem)) => self
+                .pause_for_environment(&child, problem)
+                .await
+                .map_err(runtime_error),
+            (None, Some(problem)) => {
+                if self.binding_skips.insert((session_id, problem.kind())) {
+                    eprintln!(
+                        "quip: chat {session_id} cannot take the turn it was woken for: {}",
+                        problem.kind()
+                    );
+                }
+                Ok(())
+            }
+            (Some(child), None) if child.state == AgentState::Pending => {
+                self.coordination
+                    .apply(
+                        AgentActor::Controller,
+                        child_update(&child, AgentState::Failed, Some(error.message), None),
+                    )
+                    .await
+                    .map_err(runtime_error)?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Pause `child` because its chat cannot run, or record a problem that
+    /// changed, and check again in thirty seconds whether it can. A new
+    /// pause sends status mail, which may wake the parent, so the scheduler
+    /// looks again.
+    pub(in crate::execution) async fn pause_for_environment(
+        &mut self,
+        child: &AgentRecord,
+        problem: BindingProblem,
+    ) -> quip_store::Result<()> {
+        let (id, revision) = (child.id, child.revision);
+        let paused = self
+            .journal
+            .call(move |store| {
+                store.pause_agent_for_environment(id, revision, &problem, crate::now_ms())
+            })
+            .await;
+        match paused {
+            Ok(Some(_)) => {
+                self.arm_binding_recheck();
+                self.notify_agent_scheduler();
+            }
+            Ok(None) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {
+                if child.paused_by() == Some(PauseCause::Environment) {
+                    self.arm_binding_recheck();
+                }
+            }
+            Err(error) => return Err(error),
         }
         Ok(())
     }

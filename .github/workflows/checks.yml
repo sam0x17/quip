@@ -103,8 +103,8 @@ jobs:
           if not rows or rows[0].split()[0] != "quip-hello-extension":
               raise SystemExit("example extension dependency tree is missing its root")
           forbidden = {
-              "quip-runtime", "quip-agent", "quip-store", "quip-models", "rmcp", "tokio",
-              "ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2",
+              "quip-runtime", "quip-agent", "quip-store", "quip-models", "quip-codex-pipe",
+              "rmcp", "tokio", "ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2",
           }
           tools_found = False
           for row in rows:
@@ -135,7 +135,7 @@ jobs:
           rows = output.splitlines()
           if not rows or rows[0].split()[0] != "quip-tui":
               raise SystemExit("TUI dependency tree is missing its root")
-          forbidden = {"quip-agent", "quip-store", "quip-models", "quip-tools"}
+          forbidden = {"quip-agent", "quip-store", "quip-models", "quip-tools", "quip-codex-pipe"}
           runtime_found = False
           config_found = False
           for row in rows:
@@ -185,7 +185,9 @@ jobs:
                       assert banned not in enabled, f"{package}: {name} enables {banned}: {row}"
               print(f"{package} ({feature}): dependency boundary passed")
 
-          server = {"quip-store", "quip-agent", "quip-models"}
+          # The daemon's crates: client builds never link them. quip-codex-pipe
+          # talks to the user's Codex daemon, which only Quip's daemon may do.
+          server = {"quip-store", "quip-agent", "quip-models", "quip-codex-pipe"}
           check_tree("quip-runtime", "client", server, {"quip-external-config": "credentials"})
           native = {"ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2"}
           check_tree("quip-tools", "sdk", server | native | {"quip-runtime", "rmcp"})

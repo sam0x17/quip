@@ -3046,6 +3046,43 @@ mod tests {
         assert_eq!(rows.iter().filter(|row| row.contains(url)).count(), 2);
     }
 
+    /// A warning, such as the line for a chat's saved tool selection, is
+    /// one blank row, then `Warning: ` and the text in the warning color,
+    /// wrapped at word boundaries with every row padded by one column.
+    #[test]
+    fn warning_notices_follow_a_blank_row_in_the_warning_color() {
+        let mut transcript = Transcript::new();
+        transcript.add_warning(
+            "Saved tool selection for this chat replaced: --exclude-tools foo \u{2192} \
+             --no-tools\u{1b}[2J"
+                .into(),
+        );
+        let rows = transcript.rows(40).to_vec();
+        let text: Vec<String> = rows
+            .iter()
+            .map(|row| row.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "",
+                " Warning: Saved tool selection for this",
+                " chat replaced: --exclude-tools foo \u{2192}",
+                " --no-tools",
+            ]
+        );
+        let warning = crate::palette::role("warning").fg;
+        for row in &rows[1..] {
+            assert!(
+                row.spans
+                    .iter()
+                    .filter(|span| !span.content.trim().is_empty())
+                    .all(|span| row.style.patch(span.style).fg == warning),
+                "{row:?}"
+            );
+        }
+    }
+
     #[test]
     fn warnings_are_padded_warning_lines_that_never_coalesce() {
         let warning = Style::new().fg(Color::Indexed(3));

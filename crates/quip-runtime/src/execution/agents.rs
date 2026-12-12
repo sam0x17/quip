@@ -16,7 +16,7 @@ use quip_tools::ToolResult;
 use serde::Serialize;
 use tokio::sync::{Mutex, Notify};
 
-const PAGE: u32 = 32;
+pub(super) const PAGE: u32 = 32;
 
 /// Gives reads of agent mail the current policy: whether the engine admits
 /// turns and what child mail does to a paused root.
@@ -37,8 +37,11 @@ pub(super) struct Coordination {
     journal: JournalHandle,
     model: String,
     initial_settings: AgentSettings,
-    /// The daemon's settings readers, when the agent settings come from the
-    /// saved file.
+    /// The `[tools]` table the daemon started with, in force while the
+    /// settings do not come from the saved file.
+    initial_tools: ToolSettings,
+    /// The daemon's settings readers, when the agent and tool settings come
+    /// from the saved file.
     saved_settings: Option<crate::SettingsStore>,
     blobs: Arc<BlobStore>,
     workspaces: workspace::Workspaces,
@@ -63,6 +66,7 @@ impl Coordination {
             journal,
             model: config.provider.profile().model.clone(),
             initial_settings: config.agents,
+            initial_tools: config.tools.clone(),
             saved_settings: config.agents_from_settings.then(|| settings.clone()),
             blobs,
             signal: Arc::new(Notify::new()),
@@ -78,10 +82,37 @@ impl Coordination {
         self.spawn_lock.lock().await
     }
 
-    /// The ceiling for a turn: while the agent tables cannot be read, it
-    /// waits instead of losing its tools, and while part of the file cannot
-    /// be read, it says what.
+    /// The ceiling for a turn: while the agent tables or `[tools]` cannot
+    /// be read, it waits instead of losing its tools, and while part of the
+    /// file cannot be read, it says what. The agent tables are named first.
     pub(super) fn ceiling(&self) -> quip_agent::executor::Ceiling {
+        use quip_agent::executor::Ceiling;
+        let ceiling = self.agent_ceiling();
+        if matches!(ceiling, Ceiling::Held { .. }) {
+            return ceiling;
+        }
+        match self
+            .saved_settings
+            .as_ref()
+            .map(crate::SettingsStore::load_tools)
+        {
+            Some(Err(keys)) => Ceiling::Held { keys },
+            Some(Ok(_)) | None => ceiling,
+        }
+    }
+
+    /// The `[tools]` settings for a chat's tool selection: the saved table
+    /// in force, never wider than that of the last file read whole, which
+    /// stays what it was while it cannot be read, as the ceiling then holds
+    /// the work.
+    pub(super) fn tools(&self) -> ToolSettings {
+        self.saved_settings.as_ref().map_or_else(
+            || self.initial_tools.clone(),
+            crate::SettingsStore::tools_in_force,
+        )
+    }
+
+    fn agent_ceiling(&self) -> quip_agent::executor::Ceiling {
         use crate::settings::AgentsRead;
         use quip_agent::executor::Ceiling;
         let Some(store) = &self.saved_settings else {

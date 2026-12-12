@@ -4,9 +4,10 @@ mod status;
 
 use crate::diagnostics::Failure;
 use crate::exit::ExitCode;
-use quip_runtime::chat_setup::{self, PreparedSetup};
+use quip_runtime::chat_setup::{self, Diagnostic, PreparedSetup};
 use quip_runtime::daemon_state::{
-    DaemonWait, connect_once, is_connection_dropped, is_daemon_absent, is_draining,
+    DaemonTransition, DaemonWait, connect_once, is_connection_dropped, is_daemon_absent,
+    is_draining,
 };
 use quip_runtime::prompt::UserPrompt;
 use quip_runtime::turn::{self, BlobChunks};
@@ -35,7 +36,8 @@ pub struct PrintOptions {
     pub json: bool,
     /// Report waits on stderr even when it is not a terminal.
     pub verbose: bool,
-    /// The model flags, applied to the selected chat before the turn.
+    /// The model and tool flags, applied to the selected chat before the
+    /// turn.
     pub setup: PreparedSetup,
 }
 
@@ -134,10 +136,12 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     // turn built again on the daemon that starts next. A new saved chat is
     // created by the same command, which a daemon that took it answers from
     // its receipt.
-    let selection = turn::PreparedSelection::new(&paths, options.selection.clone())
-        .map_err(|error| selection_error(&paths, error))?;
+    let selection =
+        turn::PreparedSelection::new(&paths, options.selection.clone(), &options.setup, true)
+            .map_err(|error| selection_error(&paths, error))?;
     let run_id = RunId::new();
     let mut outage: Option<DaemonWait> = None;
+    let mut warnings = Warnings::default();
     let Prepared {
         session,
         ephemeral,
@@ -145,13 +149,17 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         notice,
     } = loop {
         let result = tokio::select! {
-            result = select_and_prepare(&mut client, &paths, &selection, &options, run_id) => result,
-            _ = interrupts.recv() => return Err(before_turn_interrupt()),
+            result = select_and_prepare(&mut client, &paths, &selection, &options, run_id, &mut warnings) => Some(result),
+            _ = interrupts.recv() => None,
         };
+        // A saved tool selection replaced before an interrupt is told too,
+        // ahead of the error.
+        warnings.tell();
         let error = match result {
-            Ok(prepared) => break prepared,
-            Err(error) if is_outage(&error) => error,
-            Err(error) => return Err(selection_error(&paths, error)),
+            Some(Ok(prepared)) => break prepared,
+            Some(Err(error)) if is_outage(&error) => error,
+            Some(Err(error)) => return Err(selection_error(&paths, error)),
+            None => return Err(before_turn_interrupt()),
         };
         let wait = outage.get_or_insert_with(DaemonWait::default);
         client = tokio::select! {
@@ -249,6 +257,8 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         completed_barrier: None,
         completed_run: None,
         header_pending: options.json,
+        notices: Vec::new(),
+        polled: false,
         wait: None,
     };
     let mut user_interrupt = false;
@@ -293,6 +303,13 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
                     },
                     result => {
                         result.map_err(|error| observation_error(error, user_interrupt))?;
+                        if progress.polled {
+                            // A notice published after the last look is
+                            // still shown; the daemon keeps a finished run's
+                            // preview a while.
+                            let last = poll_preview(&mut client, &mut progress, &mut output, options.json, false);
+                            let _ = tokio::time::timeout(Duration::from_millis(500), last).await;
+                        }
                         break;
                     }
                 };
@@ -330,8 +347,31 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
 
 /// Whether `error` says the daemon is gone or going: none listens, it
 /// drains to stop, or it dropped the connection.
-fn is_outage(error: &RuntimeError) -> bool {
+pub(crate) fn is_outage(error: &RuntimeError) -> bool {
     is_daemon_absent(error) || is_draining(error) || is_connection_dropped(error)
+}
+
+/// Where a launch step that runs before print mode's own connection, such
+/// as the `--session` lookup, reports the daemon states it waits through:
+/// as print mode reports its own, on stderr at a terminal or with
+/// `--verbose`, and as `status` records in JSON mode, which then come
+/// before every other record.
+pub(crate) struct LaunchStatus(StatusLines);
+
+impl LaunchStatus {
+    pub(crate) fn new(json: bool, verbose: bool) -> Self {
+        Self(StatusLines::new(json, verbose, io::stderr().is_terminal()))
+    }
+
+    /// No daemon answers, and its user service is doing `transition`.
+    pub(crate) fn waiting(&mut self, transition: DaemonTransition) -> io::Result<()> {
+        self.0.report_now(State::Daemon(transition))
+    }
+
+    /// A daemon answers again.
+    pub(crate) fn reconnected(&mut self) -> io::Result<()> {
+        self.0.report_now(State::Reconnected)
+    }
 }
 
 /// Connects to the daemon, waiting while the user service updates,
@@ -499,6 +539,24 @@ struct Prepared {
     notice: Option<&'static str>,
 }
 
+/// The warnings applying the flags makes, each told on stderr once: a chat
+/// selected again after the daemon went away can make one again.
+#[derive(Default)]
+struct Warnings {
+    pending: Vec<Diagnostic>,
+    told: Vec<Diagnostic>,
+}
+
+impl Warnings {
+    /// Tells the pending warnings that were not told before.
+    fn tell(&mut self) {
+        let told = &self.told;
+        self.pending.retain(|warning| !told.contains(warning));
+        crate::diagnostics::print(&self.pending);
+        self.told.append(&mut self.pending);
+    }
+}
+
 /// Selects the chat, reads its project trust and builds its turn on
 /// `client`, as one attempt that a daemon going away ends with its
 /// connection error or its drain refusal.
@@ -508,9 +566,22 @@ async fn select_and_prepare(
     selection: &turn::PreparedSelection,
     options: &PrintOptions,
     run_id: RunId,
+    warnings: &mut Warnings,
 ) -> std::result::Result<Prepared, RuntimeError> {
-    let (session, ephemeral) =
-        turn::select_prepared(client, paths, selection, &options.setup, true).await?;
+    let selected = turn::select_prepared(
+        client,
+        paths,
+        selection,
+        &options.setup,
+        true,
+        &mut warnings.pending,
+    )
+    .await;
+    // A saved tool selection the flags replaced or the chat keeps is told on
+    // stderr, which leaves stdout to the answer or the records. A selection
+    // replaced before a later step failed is told too, ahead of the error.
+    warnings.tell();
+    let turn::SelectedSession { session, ephemeral } = selected?;
     // Project resources that will not start are named on stderr, unless
     // --approve or --no-approve decided them; stdout keeps only the answer.
     let notice = match options.setup.approve {
@@ -564,6 +635,10 @@ struct Progress {
     completed_barrier: Option<EventSequence>,
     completed_run: Option<Run>,
     header_pending: bool,
+    /// The provider notices already shown (CP §3.4), each once.
+    notices: Vec<String>,
+    /// Whether a preview was asked for while the run was running.
+    polled: bool,
     /// What the run waits for before its model request, from its latest
     /// preview.
     wait: Option<TurnWait>,
@@ -683,40 +758,71 @@ async fn monitor(
                 progress.completed_run = Some(run);
                 continue;
             }
-            if json || status.follows_turn() {
-                let ServerResult::TurnPreview(preview) = request(
-                    client,
-                    ClientAction::GetTurnPreview {
-                        run_id: progress.run.id,
-                        after: progress.preview.clone(),
-                    },
-                )
-                .await?
-                else {
-                    return Err("daemon returned the wrong preview response".into());
-                };
-                if let Some(preview) = preview.filter(|preview| preview.lease == progress.lease) {
-                    progress.preview = Some(PreviewCursor {
-                        stream_id: preview.stream_id.clone(),
-                        revision: preview.revision,
-                    });
-                    progress.wait = (preview.phase == TurnPhase::WaitingForModel)
-                        .then_some(preview.wait)
-                        .flatten();
-                    if json {
-                        output.json(serde_json::json!({"version":1,"type":"preview","run_id":progress.run.id,"preview":preview})).await?;
-                    }
-                }
-                if status.follows_turn() {
-                    let state = State::of_turn(&progress.run, progress.wait);
-                    status.report(state, output).await?;
-                }
+            // Previews are read in every mode: a provider notice is shown
+            // whatever the output (CP §3.4).
+            progress.polled = true;
+            poll_preview(client, progress, output, json, true).await?;
+            if status.follows_turn() {
+                let state = State::of_turn(&progress.run, progress.wait);
+                status.report(state, output).await?;
             }
         }
         if empty {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// Asks for the run's live preview and keeps what the run waits for from a
+/// new one: in JSON mode it is a `preview` record when `emit_preview`, and
+/// in every mode each provider notice it carries is shown once, as a
+/// `notice` record in JSON mode and a `Warning:` line on stderr in print
+/// mode (CP §3.4).
+async fn poll_preview(
+    client: &mut Client,
+    progress: &mut Progress,
+    output: &mut Output,
+    json: bool,
+    emit_preview: bool,
+) -> Result<()> {
+    let ServerResult::TurnPreview(preview) = request(
+        client,
+        ClientAction::GetTurnPreview {
+            run_id: progress.run.id,
+            after: progress.preview.clone(),
+        },
+    )
+    .await?
+    else {
+        return Err("daemon returned the wrong preview response".into());
+    };
+    let Some(preview) = preview.filter(|preview| preview.lease == progress.lease) else {
+        return Ok(());
+    };
+    progress.preview = Some(PreviewCursor {
+        stream_id: preview.stream_id.clone(),
+        revision: preview.revision,
+    });
+    progress.wait = (preview.phase == TurnPhase::WaitingForModel)
+        .then_some(preview.wait)
+        .flatten();
+    if json && emit_preview {
+        output.json(serde_json::json!({"version":1,"type":"preview","run_id":progress.run.id,"preview":preview})).await?;
+    }
+    for notice in &preview.notices {
+        if progress.notices.contains(notice) {
+            continue;
+        }
+        progress.notices.push(notice.clone());
+        if json {
+            output
+                .json(serde_json::json!({"version":1,"type":"notice","run_id":progress.run.id,"text":notice}))
+                .await?;
+        } else {
+            eprintln!("Warning: {notice}");
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn bind(client: &mut Client, session_id: SessionId) -> Result<(Session, bool)> {

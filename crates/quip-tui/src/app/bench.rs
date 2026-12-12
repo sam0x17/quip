@@ -551,6 +551,7 @@ pub async fn attach_headless(
         paths,
         LaunchMode::Resume {
             session: Some(session),
+            initial_prompt: None,
         },
         width,
         height,
@@ -561,7 +562,7 @@ pub async fn attach_headless(
 }
 
 /// Opens a headless fullscreen client as [`attach_headless`] does, for any
-/// launch: `LaunchMode::Resume { session: None }` opens the standalone
+/// launch: `LaunchMode::Resume { session: None, .. }` opens the standalone
 /// picker, which draws inline until a chat attaches.
 pub async fn open_headless(
     paths: RuntimePaths,
@@ -585,7 +586,7 @@ pub async fn open_headless(
         _ => None,
     };
     drop(client);
-    let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
+    let standalone_picker = matches!(mode, LaunchMode::Resume { session: None, .. });
     let layout = if standalone_picker {
         TerminalMode::Regular
     } else {
@@ -800,6 +801,7 @@ mod tests {
             tools: Vec::new(),
             usage: Default::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,

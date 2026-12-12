@@ -11,12 +11,13 @@
 
 use super::*;
 use crate::{
-    app::tests::{attached, key},
+    app::tests::{attached, fullscreen_chat, key, redraw, screen, wheel},
     network::Update,
 };
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use quip_types::{EnvironmentSource, ExtensionInfo, PromptTemplateInfo, SessionBinding, SkillInfo};
 use ratatui::style::Color;
+use ratatui::{Terminal, backend::TestBackend};
 
 type Expected = &'static [&'static [(&'static str, &'static str)]];
 
@@ -191,6 +192,7 @@ fn listing<'a>(
         home: Some(Path::new(HOME)),
         agent: None,
         quiet: false,
+        fullscreen: false,
     }
 }
 
@@ -716,6 +718,7 @@ fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
             home: Some(Path::new(HOME)),
             agent: None,
             quiet: false,
+            fullscreen: false,
         }
         .rows(30, true),
     );
@@ -1532,6 +1535,7 @@ fn listing_follows_the_header_and_ctrl_o() {
             .map(Path::new),
         agent: None,
         quiet: false,
+        fullscreen: false,
     }
     .display("/project with spaces/AGENTS.md");
     assert_eq!(
@@ -1930,4 +1934,444 @@ fn legacy_directories_show_by_their_labels() {
         listing.display("/home/u/proj/tools/agent/AGENTS.md"),
         "compatible agent directory/AGENTS.md"
     );
+}
+
+/// Two skills and a skill that could not be read, which collapse to a count
+/// row and a row of problems, for an attached chat.
+fn clickable_inventory() -> ResourceInventory {
+    ResourceInventory {
+        skills: vec![
+            skill(
+                "alpha",
+                "/home/u/.codex/skills/alpha/SKILL.md",
+                ResourceScope::User,
+                None,
+            ),
+            skill(
+                "beta",
+                "/home/u/.codex/skills/beta/SKILL.md",
+                ResourceScope::User,
+                None,
+            ),
+        ],
+        skill_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some("/home/u/.codex/skills/gone"),
+            "broken link: /home/u/old/gone does not exist; remove the link or restore its target",
+        )],
+        ..Default::default()
+    }
+}
+
+/// The skill warnings for a broken link and for frontmatter that is not
+/// valid YAML, as discovery words them, count as problems collapsed and show
+/// under their paths expanded.
+#[test]
+fn skill_warnings_show_broken_links_and_invalid_yaml() {
+    let inventory = ResourceInventory {
+        skill_diagnostics: vec![
+            diagnostic(
+                DiagnosticSeverity::Warning,
+                Some("/home/u/.codex/skills/gone"),
+                "broken link: /home/u/old/gone does not exist; remove the link or restore its \
+                 target",
+            ),
+            diagnostic(
+                DiagnosticSeverity::Warning,
+                Some("/home/u/.claude/skills/colon/SKILL.md"),
+                "invalid YAML frontmatter at line 3: a value contains ': '; quote the value",
+            ),
+        ],
+        ..clickable_inventory()
+    };
+    let rows = |expanded| text(&listing(&inventory, &[], &NO_CLIENT).rows(100, expanded));
+    assert_eq!(
+        rows(false),
+        [
+            " Loaded 2 skills",
+            " 2 problems loading skills · ctrl+o for details",
+            "",
+        ]
+    );
+    let expanded = rows(true);
+    let heading = expanded
+        .iter()
+        .position(|row| row == "[Skill warnings]")
+        .unwrap_or_else(|| panic!("{expanded:#?}"));
+    assert_eq!(
+        expanded[heading..],
+        [
+            "[Skill warnings]",
+            "  ~/.codex/skills/gone",
+            "    broken link: /home/u/old/gone does not exist; remove the link or restore its target",
+            "  ~/.claude/skills/colon/SKILL.md",
+            "    invalid YAML frontmatter at line 3: a value contains ': '; quote the value",
+            "",
+        ]
+    );
+}
+
+/// In fullscreen, where the mouse is captured, the last collapsed row names
+/// the click beside Ctrl+O. Regular mode captures no mouse and names the key
+/// alone. A row that holds the counts and the hint stays one row, short of
+/// the last column in fullscreen, which the scrollbar takes.
+#[test]
+fn fullscreen_names_the_click_beside_ctrl_o() {
+    let inventory = clickable_inventory();
+    let rows = |fullscreen, width| {
+        text(
+            &Listing {
+                fullscreen,
+                ..listing(&inventory, &[], &NO_CLIENT)
+            }
+            .rows(width, false),
+        )
+    };
+    assert_eq!(
+        rows(true, 80),
+        [
+            " Loaded 2 skills",
+            " 1 problem loading skills · ctrl+o or click for details",
+            "",
+        ]
+    );
+    // The row of problems takes 55 columns, so on a 55-column screen the
+    // hint starts a row of its own and the last column stays free.
+    assert_eq!(
+        rows(true, 56)[1],
+        " 1 problem loading skills · ctrl+o or click for details"
+    );
+    assert_eq!(
+        rows(true, 55),
+        [
+            " Loaded 2 skills",
+            " 1 problem loading skills",
+            " ctrl+o or click for details",
+            "",
+        ]
+    );
+    // Regular mode, which draws no scrollbar, fills the last column.
+    assert_eq!(
+        rows(false, 47)[1],
+        " 1 problem loading skills · ctrl+o for details"
+    );
+    assert_eq!(
+        rows(false, 80),
+        [
+            " Loaded 2 skills",
+            " 1 problem loading skills · ctrl+o for details",
+            "",
+        ]
+    );
+    let loaded = ResourceInventory {
+        skill_diagnostics: Vec::new(),
+        ..clickable_inventory()
+    };
+    assert_eq!(
+        text(
+            &Listing {
+                fullscreen: true,
+                ..listing(&loaded, &[], &NO_CLIENT)
+            }
+            .rows(80, false)
+        ),
+        [" Loaded 2 skills · ctrl+o or click to list", ""]
+    );
+    // Expanded, no row names a key.
+    assert!(
+        !text(
+            &Listing {
+                fullscreen: true,
+                ..listing(&inventory, &[], &NO_CLIENT)
+            }
+            .rows(80, true)
+        )
+        .iter()
+        .any(|row| row.contains("ctrl+o"))
+    );
+
+    // The terminal draws the hint its mode allows, in a fullscreen frame
+    // and in the regular-mode document.
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(Update::Resources {
+        session_id,
+        inventory: clickable_inventory(),
+    });
+    let problems = |rows: Vec<String>| {
+        rows.into_iter()
+            .find(|row| row.starts_with(" 1 problem loading skills"))
+            .unwrap_or_else(|| panic!("no row of problems"))
+    };
+    let regular = problems(text(&app.inline_document(80, 24)));
+    assert_eq!(regular, " 1 problem loading skills · ctrl+o for details");
+    app.fullscreen = true;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    redraw(&mut app, &mut terminal);
+    let fullscreen = problems(
+        screen(&terminal)
+            .iter()
+            .map(|row| row.trim_end().to_owned())
+            .collect(),
+    );
+    assert_eq!(
+        fullscreen,
+        " 1 problem loading skills · ctrl+o or click for details"
+    );
+}
+
+/// The screen row that starts with `prefix`.
+fn screen_row(terminal: &Terminal<TestBackend>, prefix: &str) -> u16 {
+    let rows = screen(terminal);
+    let row = rows
+        .iter()
+        .position(|row| row.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no row starts with {prefix:?}: {rows:#?}"));
+    u16::try_from(row).unwrap()
+}
+
+/// In fullscreen, a click on a row of the collapsed listing expands it as
+/// Ctrl+O does, and a click on a row of the expanded listing collapses it
+/// again. The rows are the ones the frame drew, wherever the view is
+/// scrolled. A click on the header or on a blank row, a drag across a row,
+/// which selects its text, and a click where the listing was before the
+/// transcript scrolled it off the screen change nothing.
+#[test]
+fn a_click_on_a_listing_row_expands_or_collapses_it_in_fullscreen() {
+    // Tall enough for the expanded header and listing.
+    let (mut app, mut terminal) = fullscreen_chat(30, 80, 60);
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(Update::Resources {
+        session_id,
+        inventory: clickable_inventory(),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let left = MouseButton::Left;
+    let click = |app: &mut App, terminal: &mut Terminal<TestBackend>, column, row| {
+        app.event(wheel(MouseEventKind::Down(left), column, row), &tx);
+        app.event(wheel(MouseEventKind::Up(left), column, row), &tx);
+        redraw(app, terminal);
+    };
+
+    // The chat follows its end, below the listing.
+    redraw(&mut app, &mut terminal);
+    assert!(
+        !screen(&terminal)
+            .iter()
+            .any(|row| row.starts_with(" Loaded 2 skills"))
+    );
+    app.scroll.scroll_to(0, true);
+    redraw(&mut app, &mut terminal);
+    let loaded = screen_row(&terminal, " Loaded 2 skills");
+    let problems = screen_row(&terminal, " 1 problem loading skills");
+    assert_eq!(problems, loaded + 1);
+    // The scrollbar takes the last column.
+    assert!(
+        screen(&terminal)[usize::from(problems)].contains("skills · ctrl+o or click for details ")
+    );
+
+    // The header above the listing and the blank row after it are not
+    // listing rows.
+    let intro = screen_row(&terminal, " Quip can explain its own features");
+    click(&mut app, &mut terminal, 3, intro);
+    click(&mut app, &mut terminal, 3, problems + 1);
+    assert!(!app.startup_expanded);
+    // A drag across a row selects its text instead.
+    app.event(wheel(MouseEventKind::Down(left), 2, loaded), &tx);
+    app.event(wheel(MouseEventKind::Drag(left), 9, loaded), &tx);
+    app.event(wheel(MouseEventKind::Up(left), 9, loaded), &tx);
+    redraw(&mut app, &mut terminal);
+    assert!(!app.startup_expanded);
+
+    // A click on either row expands the listing, and the tool output with
+    // it, as Ctrl+O does.
+    click(&mut app, &mut terminal, 40, problems);
+    assert!(app.startup_expanded && app.tools);
+    let heading = screen_row(&terminal, "[Skill warnings]");
+    assert!(
+        screen(&terminal)
+            .iter()
+            .any(|row| row.contains("broken link: /home/u/old/gone does not exist"))
+    );
+    // A click on an expanded row collapses it again.
+    click(&mut app, &mut terminal, 1, heading);
+    assert!(!app.startup_expanded && !app.tools);
+    assert_eq!(screen_row(&terminal, " Loaded 2 skills"), loaded);
+
+    // Scrolled two rows down, the listing's rows are two rows higher.
+    app.scroll.scroll_to(2, true);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(screen_row(&terminal, " Loaded 2 skills"), loaded - 2);
+    click(&mut app, &mut terminal, 3, loaded);
+    assert!(!app.startup_expanded);
+    click(&mut app, &mut terminal, 5, loaded - 2);
+    assert!(app.startup_expanded);
+    app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+    assert!(!app.startup_expanded);
+
+    // Once the transcript scrolls the listing off the screen, a click where
+    // its rows were reaches the transcript instead.
+    app.scroll.scroll_to_end();
+    redraw(&mut app, &mut terminal);
+    assert!(
+        !screen(&terminal)
+            .iter()
+            .any(|row| row.starts_with(" Loaded 2 skills"))
+    );
+    for row in [loaded, problems] {
+        click(&mut app, &mut terminal, 7, row);
+        assert!(!app.startup_expanded, "row {row}");
+    }
+
+    // Regular mode captures no mouse, so a click does nothing there.
+    app.scroll.scroll_to(0, true);
+    redraw(&mut app, &mut terminal);
+    app.fullscreen = false;
+    app.event(wheel(MouseEventKind::Down(left), 3, loaded), &tx);
+    app.event(wheel(MouseEventKind::Up(left), 3, loaded), &tx);
+    assert!(!app.startup_expanded);
+}
+
+/// A project folder no trust decision trusts, whose one project MCP server
+/// waits for a decision, and with more resources than its trust view holds.
+fn untrusted_with_more(session_id: quip_types::SessionId) -> quip_types::ProjectTrustView {
+    use quip_types::{
+        DecisionSource, DefaultProjectTrust, FolderDecision, ProjectResourceInfo,
+        ProjectResourceKind, ResourceTrustState, TrustPromptReason,
+    };
+    quip_types::ProjectTrustView {
+        session_id,
+        root: "/work/foo".into(),
+        parent: Some("/work".into()),
+        saved: None,
+        session_grant: None,
+        folder: FolderDecision {
+            trusted: false,
+            source: DecisionSource::Undecided,
+        },
+        effective_trusted: false,
+        child_of: None,
+        policy: DefaultProjectTrust::Ask,
+        prompt: Some(TrustPromptReason::FirstSeen),
+        manifest_digest: "sha256:one".into(),
+        resources: vec![ProjectResourceInfo {
+            id: "mcp/notes".into(),
+            kind: ProjectResourceKind::McpStdio,
+            name: "notes".into(),
+            source: ".quip/mcp.json".into(),
+            summary: "./server.sh --stdio".into(),
+            state: ResourceTrustState::New,
+            admitted: false,
+        }],
+        omitted_resources: 3,
+        diagnostics: Vec::new(),
+        store_problem: None,
+    }
+}
+
+/// The project trust's row is one of the collapsed rows. As the last one in
+/// fullscreen it ends with the hint, after the count of resources the trust
+/// view left out, and a click on it expands the listing as Ctrl+O does,
+/// while a click on the expanded listing collapses it again. The progress
+/// row of a daemon restart, drawn above the editor, and the trust notice
+/// after the listing do not move the rows a click reaches, and a click on
+/// the progress row changes nothing.
+#[test]
+fn a_click_on_the_trust_row_toggles_the_listing_beside_a_progress_row() {
+    let (mut app, mut terminal) = fullscreen_chat(30, 80, 60);
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(Update::Resources {
+        session_id,
+        inventory: clickable_inventory(),
+    });
+    app.update(Update::Trust {
+        view: Box::new(untrusted_with_more(session_id)),
+        read: crate::network::trust::Read::Attached,
+    });
+    // A stopped clock, so the progress row's elapsed time stays `(0s)`
+    // however long the test takes.
+    const NOW: u64 = 1_800_000_000_000;
+    app.clock = super::super::render::Clock::Fixed {
+        since_start: std::time::Duration::ZERO,
+        now_ms: NOW,
+    };
+    app.connection = Some(crate::network::ConnectionView {
+        transition: quip_runtime::daemon_state::DaemonTransition::Restarting,
+        since_ms: NOW,
+        draining: false,
+    });
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let left = MouseButton::Left;
+    let click = |app: &mut App, terminal: &mut Terminal<TestBackend>, column, row| {
+        app.event(wheel(MouseEventKind::Down(left), column, row), &tx);
+        app.event(wheel(MouseEventKind::Up(left), column, row), &tx);
+        redraw(app, terminal);
+    };
+
+    app.scroll.scroll_to(0, true);
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal);
+    let progress = |terminal: &Terminal<TestBackend>| {
+        let rows = screen(terminal);
+        let row = rows
+            .iter()
+            .position(|row| row.contains(" Restarting the daemon… (0s)"))
+            .unwrap_or_else(|| panic!("no progress row: {rows:#?}"));
+        u16::try_from(row).unwrap()
+    };
+    // The trust notice follows the transcript, after the listing's rows.
+    let notice = app
+        .view
+        .document
+        .iter()
+        .position(|line| line.to_string().contains("This project is not trusted."))
+        .unwrap_or_else(|| panic!("no trust notice"));
+    assert!(notice >= app.view.transcript.start && app.view.listing.end <= notice);
+    // A row as drawn, without the scrollbar's column.
+    let body = |row: u16| {
+        rows[usize::from(row)]
+            .chars()
+            .take(79)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    // The count row, the skill warnings' row, then the trust row, which
+    // breaks between its counts; the hint follows the count of resources
+    // the trust view left out. These rows are too short to reach the
+    // scrollbar's column, which the 80x24 golden covers.
+    let loaded = screen_row(&terminal, " Loaded 2 skills");
+    let problems = screen_row(&terminal, " 1 problem loading skills");
+    let trust = screen_row(&terminal, " Project resources ignored until trusted");
+    assert_eq!((problems, trust), (loaded + 1, loaded + 2), "{rows:#?}");
+    assert_eq!(body(problems), " 1 problem loading skills");
+    assert_eq!(
+        body(trust),
+        " Project resources ignored until trusted: 1 MCP server (/trust)"
+    );
+    let last = trust + 1;
+    assert_eq!(
+        body(last),
+        " 3 more project resources not listed · ctrl+o or click for details"
+    );
+    assert_eq!(body(last + 1), "");
+
+    // The progress row is not a listing row.
+    let progress_row = progress(&terminal);
+    click(&mut app, &mut terminal, 3, progress_row);
+    assert!(!app.startup_expanded);
+    // Either trust row expands the listing, with the trust view's lines.
+    click(&mut app, &mut terminal, 3, last);
+    assert!(app.startup_expanded && app.tools);
+    let more = screen_row(&terminal, "  3 more project resources not listed;");
+    assert_eq!(screen_row(&terminal, "[Resource diagnostics]"), more - 2);
+    assert!(progress(&terminal) > more);
+    click(&mut app, &mut terminal, 3, more);
+    assert!(!app.startup_expanded && !app.tools);
+    assert_eq!(
+        screen_row(&terminal, " Project resources ignored until trusted"),
+        trust
+    );
+    click(&mut app, &mut terminal, 3, trust);
+    assert!(app.startup_expanded);
 }

@@ -1,3 +1,4 @@
+use super::selection::Scope;
 use super::{
     Executor, ExecutorError, Future, LoadedContext, NativeProjection, NodePayload, Pin, ToolError,
     ToolResult,
@@ -6,7 +7,7 @@ use quip_tools::native::Cancellation;
 use quip_types::{
     AGENT_REASON_BYTES, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
     AgentWorkspaceChange, AgentWorkspaceChangeKind, MailId, RunLease, SystemPatch, ToolDefinition,
-    ToolInvocation, ToolInvocationId,
+    ToolFilter, ToolInvocation, ToolInvocationId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -304,8 +305,9 @@ pub(super) fn refusal(message: impl Into<String>) -> ToolResult {
 
 /// What the permission check before a model request found.
 pub(super) enum Recheck {
-    /// The context's tools match these permissions; prepare the request.
-    Ready(Option<AgentPermissions>),
+    /// The context's tools match these permissions and this tool
+    /// selection; prepare the request.
+    Ready(Option<AgentPermissions>, ToolFilter),
     /// The tool list cannot be patched; block the run with this reason.
     Blocked(String),
     /// The settings cannot be read for these keys; nothing was patched.
@@ -313,11 +315,12 @@ pub(super) enum Recheck {
 }
 
 impl Executor {
-    /// Sample the permissions again before a model request, which may have
-    /// waited for admission, a compaction or token counting. When they differ
-    /// from `initialized`, the permissions the context's tools were last
-    /// computed for, patch the tools in place. Any number of changes since
-    /// then give one patch for the net state, or none when nothing differs.
+    /// Sample the permissions and the tool selection again before a model
+    /// request, which may have waited for admission, a compaction or token
+    /// counting. When either differs from `initialized`, what the context's
+    /// tools were last computed for, patch the tools in place. Any number of
+    /// changes since then give one patch for the net state, or none when
+    /// nothing differs.
     /// The same patch removes the tools of Lightpanda, or of the only MCP
     /// server or extension, switched off in settings since they were
     /// discovered.
@@ -332,11 +335,16 @@ impl Executor {
         &self,
         lease: RunLease,
         loaded: &mut LoadedContext,
-        initialized: &mut Option<Option<AgentPermissions>>,
+        initialized: &mut Option<Scope>,
     ) -> Result<Recheck, ExecutorError> {
         let latest = match self.current_permissions() {
             Ok(latest) => latest,
             Err(keys) => return Ok(Recheck::Held(keys)),
+        };
+        let filter = match self.current_tool_filter(loaded.branch.session_id).await {
+            Ok(filter) => filter,
+            Err(ExecutorError::Invariant(reason)) => return Ok(Recheck::Blocked(reason)),
+            Err(error) => return Err(error),
         };
         let off = self.switched_off_patch(&loaded.projection, latest);
         // One that reads as off because the settings broke since `latest`
@@ -347,12 +355,19 @@ impl Executor {
             return Ok(Recheck::Held(keys));
         }
         let mut patch = SystemPatch::default();
-        if *initialized != Some(latest) {
-            if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch, latest) {
+        if initialized.as_ref() != Some(&(latest, filter.clone())) {
+            if let Err(error) =
+                self.skill_index_patch(&loaded.projection, &mut patch, latest, &filter)
+            {
                 return Ok(Recheck::Blocked(error.to_string()));
             }
-            self.tool_scope_patch(&loaded.projection, &mut patch, latest);
-            *initialized = Some(latest);
+            self.tool_scope_patch(
+                &loaded.projection,
+                &mut patch,
+                (latest, &filter),
+                initialized.as_ref(),
+            );
+            *initialized = Some((latest, filter.clone()));
         }
         for name in off.into_iter().flat_map(|off| off.tools_removed) {
             if !patch.tools_removed.contains(&name) {
@@ -364,19 +379,7 @@ impl Executor {
                 .await?;
             *loaded = self.load_context(loaded.branch.id).await?;
         }
-        Ok(Recheck::Ready(latest))
-    }
-
-    /// Whether a request prepared under `prepared` may still be sent: the
-    /// permissions are the same, and no external family with tools in
-    /// `projection` was switched off while it was prepared or counted.
-    pub(super) fn still_prepared(
-        &self,
-        projection: &NativeProjection,
-        prepared: Option<AgentPermissions>,
-    ) -> bool {
-        self.current_permissions() == Ok(prepared)
-            && self.switched_off_patch(projection, prepared).is_none()
+        Ok(Recheck::Ready(latest, filter))
     }
 
     /// The chat's cap within the global ceiling, or the settings keys that
@@ -418,20 +421,33 @@ impl Executor {
             .is_some_and(|needs| needs.iter().all(|need| need.allowed_by(permissions)))
     }
 
-    /// Patches the tools `permissions` add or remove, and the section that
-    /// describes them while they are restricted.
+    /// Patches the tools `permissions` and `filter` add or remove, and the
+    /// section that describes the permissions while they are restricted.
+    /// `previous` is the scope this turn last patched the tools for. An
+    /// executor without permissions, as an SDK's may be, keeps the native
+    /// tools its context has while its selection is unrestricted, except
+    /// that a selection relaxed during the turn adds back what it removed.
+    /// Every production executor has permissions, so it always adds them.
     pub(super) fn tool_scope_patch(
         &self,
         projection: &NativeProjection,
         patch: &mut SystemPatch,
-        permissions: Option<AgentPermissions>,
+        (permissions, filter): (Option<AgentPermissions>, &ToolFilter),
+        previous: Option<&Scope>,
     ) {
         let existing = &projection.system.tools;
-        if permissions.is_some() {
+        let relaxed = previous.is_some_and(|(_, previous)| !previous.is_unrestricted());
+        if permissions.is_some() || !filter.is_unrestricted() || relaxed {
             patch
                 .tools_added
-                .retain(|tool| self.tool_permitted(&tool.name, permissions));
-            self.add_tool_changes(self.tools.definitions(), existing, patch, permissions);
+                .retain(|tool| self.tool_enabled(&tool.name, permissions, filter));
+            self.add_tool_changes(
+                self.tools.definitions(),
+                existing,
+                patch,
+                permissions,
+                filter,
+            );
         }
         if self.coordinated.is_some() {
             self.add_tool_changes(
@@ -439,11 +455,12 @@ impl Executor {
                 existing,
                 patch,
                 permissions,
+                filter,
             );
         }
 
         for tool in existing {
-            if (!self.tool_permitted(&tool.name, permissions)
+            if (!self.tool_enabled(&tool.name, permissions, filter)
                 || (self.coordinated.is_none() && ModelTool::named(&tool.name).is_some()))
                 && !patch.tools_removed.contains(&tool.name)
             {
@@ -463,9 +480,10 @@ impl Executor {
         existing: &[ToolDefinition],
         patch: &mut SystemPatch,
         permissions: Option<AgentPermissions>,
+        filter: &ToolFilter,
     ) {
         for tool in definitions {
-            if self.tool_permitted(&tool.name, permissions)
+            if self.tool_enabled(&tool.name, permissions, filter)
                 && !existing.contains(&tool)
                 && !patch
                     .tools_added

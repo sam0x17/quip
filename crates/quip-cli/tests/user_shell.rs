@@ -129,6 +129,7 @@ async fn a_running_shell_decodes_split_and_invalid_bytes_with_exact_offsets() {
             cwd: fixture.work().to_str().unwrap().into(),
             name: "shell output".into(),
             environment: Some(environment),
+            tools: None,
         }))),
     )
     .await

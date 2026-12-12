@@ -258,6 +258,29 @@ pub struct CatalogLoad {
     pub entries: Vec<CatalogEntry>,
     pub source: CatalogSource,
     pub errors: Vec<ConfigError>,
+    /// The bytes the entries came from, which the Codex pipe's pure catalog
+    /// is built from (CP §4.4); empty when no catalog was found.
+    pub bytes: CatalogBytes,
+}
+
+/// A catalog's bytes: model metadata, never a credential. Shown by length.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CatalogBytes(pub std::sync::Arc<[u8]>);
+
+impl CatalogBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for CatalogBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CatalogBytes({} bytes)", self.0.len())
+    }
 }
 
 /// Loads the catalog as Codex would see it: `model_catalog_json` if a layer
@@ -284,6 +307,7 @@ pub fn load(
                         entries: catalog.entries,
                         source: CatalogSource::ModelCatalogJson,
                         errors,
+                        bytes: CatalogBytes(bytes.into()),
                     };
                 }
                 Err(error) => errors.push(error),
@@ -301,6 +325,7 @@ pub fn load(
                         entries: cache.catalog.entries,
                         source: CatalogSource::ModelsCache,
                         errors,
+                        bytes: CatalogBytes(bytes.into()),
                     };
                 }
                 Ok(_) => {}
@@ -318,6 +343,7 @@ pub fn load(
                     entries: catalog.entries,
                     source: CatalogSource::Bundled,
                     errors,
+                    bytes: CatalogBytes(output.stdout.into()),
                 };
             }
             Ok(_) => errors.push(ConfigError::new(command, ConfigErrorKind::NoModels)),
@@ -331,6 +357,7 @@ pub fn load(
         entries: Vec::new(),
         source: CatalogSource::Unavailable,
         errors,
+        bytes: CatalogBytes::default(),
     }
 }
 

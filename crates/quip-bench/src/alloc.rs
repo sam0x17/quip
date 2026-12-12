@@ -471,7 +471,10 @@ async fn picker_open(
     let (width, height) = options.size;
     let (_chat, marks) = open_headless(
         options.paths.clone(),
-        quip_tui::LaunchMode::Resume { session: None },
+        quip_tui::LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        },
         width,
         height,
         &mut hooks,
@@ -566,6 +569,7 @@ async fn after_attach(
                     tools: Vec::new(),
                     usage: Default::default(),
                     truncated: streamed.text_offset != 0 || streamed.thinking_offset != 0,
+                    notices: Vec::new(),
                     text_offset: streamed.text_offset,
                     thinking_offset: streamed.thinking_offset,
                     settings_keys: None,

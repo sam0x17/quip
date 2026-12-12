@@ -399,7 +399,8 @@ fn the_probe_banner_shows_once_per_daemon_generation() {
     app.probe = crate::app::probe::Probe::new(Some(state.path()));
     let (actions, _messages) = mpsc::channel(8);
     capacity(&mut app, status(None));
-    let banner = "This host's capacity is not measured: chats use a conservative 262,144-token";
+    let banner = "Capacity not measured: conservative 262,144-token context. /probe measures it \
+                  (about 8 min).";
     let screen = drawn_screen(&mut app, 120, 30);
     assert!(screen.contains(banner), "{screen}");
     assert!(screen.contains(" /probe measure  esc dismiss"), "{screen}");
@@ -426,6 +427,70 @@ fn the_probe_banner_shows_once_per_daemon_generation() {
     assert!(later.probe.banner.is_none());
 }
 
+/// The offer takes one row at 120 columns and two at 80, which break
+/// between words, above its keys, with `auto_probe = "idle"` and on
+/// llama.cpp too.
+#[test]
+fn the_probe_offer_takes_one_row_at_120_columns_and_two_at_80() {
+    let rows = |auto_probe, backend, width| {
+        let mut app = attached();
+        let mut offer = status(None);
+        offer.auto_probe = auto_probe;
+        offer.backend = backend;
+        capacity(&mut app, offer);
+        let screen = drawn_screen(&mut app, width, 30);
+        let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        let start = rows
+            .iter()
+            .position(|row| row.starts_with(" Capacity not measured: "))
+            .unwrap_or_else(|| panic!("{screen}"));
+        let end = rows
+            .iter()
+            .position(|row| *row == " /probe measure  esc dismiss")
+            .unwrap_or_else(|| panic!("{screen}"));
+        rows[start..end]
+            .iter()
+            .map(|row| (*row).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let (prompt, idle) = (AutoProbe::Prompt, AutoProbe::Idle);
+    assert_eq!(
+        rows(prompt, EngineBackend::Omlx, 120),
+        [
+            " Capacity not measured: conservative 262,144-token context. /probe measures it \
+             (about 8 min)."
+        ]
+    );
+    assert_eq!(
+        rows(idle, EngineBackend::Omlx, 120),
+        [
+            " Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
+             idle min; /probe now (about 8 min)."
+        ]
+    );
+    assert_eq!(
+        rows(idle, EngineBackend::LlamaCpp, 120),
+        [
+            " Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
+             idle min; /probe now (about 2 min)."
+        ]
+    );
+    assert_eq!(
+        rows(prompt, EngineBackend::Omlx, 80),
+        [
+            " Capacity not measured: conservative 262,144-token context. /probe measures it",
+            " (about 8 min).",
+        ]
+    );
+    assert_eq!(
+        rows(idle, EngineBackend::Omlx, 80),
+        [
+            " Capacity not measured: conservative 262,144-token context. Daemon probes after",
+            " 10 idle min; /probe now (about 8 min).",
+        ]
+    );
+}
+
 /// `auto_probe = "off"` shows no offer and `"idle"` says the daemon
 /// measures by itself, then reports the automatic run once. The engine's
 /// capacity health shows first, each notice until dismissed; a suspect
@@ -445,9 +510,8 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
     assert_eq!(
         app.probe.banner.as_deref(),
         Some(
-            "This host's capacity is not measured: chats use a conservative 262,144-token \
-             context. The daemon measures it once nothing has run for 10 minutes; /probe \
-             measures it now (about 8 minutes, usually under 20, at most 45)."
+            "Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
+             idle min; /probe now (about 8 min)."
         )
     );
     let mut measured = idle.clone();
@@ -558,14 +622,195 @@ fn an_automatic_outcome_is_dismissed_for_every_terminal_and_ends_with_its_daemon
         requested: false,
     });
     let banner = next.probe.banner.clone().unwrap();
-    assert!(
-        banner.starts_with("This host's capacity is not measured"),
-        "{banner}"
-    );
+    assert!(banner.starts_with("Capacity not measured: "), "{banner}");
     // The dismissals before it are kept beside the offer's.
     press(&mut next, &actions, KeyCode::Esc);
     let saved = std::fs::read_to_string(state.path().join("probe-banner-dismissed")).unwrap();
     assert_eq!(saved, "r1\n0193a0b0-0000-7000-8000-00000000000b\n");
+}
+
+/// The chat's state at the unmeasured host's conservative ceiling.
+fn conservative_state(app: &App) -> ChatModelState {
+    let mut state = model_state(app);
+    conservative(&mut state);
+    state
+}
+
+/// Attach the app's chat again, as a terminal starts on it, with a last
+/// reply whose request used `used` tokens of context.
+fn attach_with_context(app: &mut App, used: u64) {
+    let session = app.session.clone().unwrap();
+    let branch = app.branch.clone().unwrap();
+    let mut reply = Message::text(Role::Assistant, "Done.");
+    reply.usage = Some(TokenUsage {
+        input: used,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+    });
+    let node = ConversationNode {
+        id: NodeId::new(),
+        session_id: session.id,
+        branch_id: branch.id,
+        parent: None,
+        payload: NodePayload::Message(reply),
+        created_at: 1,
+    };
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session),
+        branch,
+        nodes: vec![node],
+        run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
+    });
+}
+
+/// A terminal that starts on an unmeasured host leaves the ceiling to the
+/// banner, whether the chat's limits or the capacity arrive first, and
+/// stays quiet as the same state is read again. A lower ceiling later in
+/// the session is still said.
+#[test]
+fn startup_on_an_unmeasured_host_leaves_the_ceiling_to_the_banner() {
+    for capacity_first in [false, true] {
+        let mut app = attached();
+        let mut state = conservative_state(&app);
+        if capacity_first {
+            capacity(&mut app, status(None));
+        }
+        chat_model_update(&mut app, &state, None);
+        if !capacity_first {
+            capacity(&mut app, status(None));
+        }
+        assert!(app.probe.banner.is_some());
+        assert!(ceiling_notice(&mut app, 120).is_empty());
+        chat_model_update(&mut app, &state, None);
+        capacity(&mut app, status(None));
+        let screen = drawn_screen(&mut app, 120, 30);
+        assert!(!screen.contains("Context ceiling:"), "{screen}");
+
+        state.context_limit = 131_072;
+        state.display.context_tokens = 131_072;
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(
+            ceiling_notice(&mut app, 120),
+            [
+                " Context ceiling: 131,072 tokens, a conservative default until /probe measures \
+                 it. A longer chat compacts next turn."
+            ]
+        );
+    }
+}
+
+/// Whether a terminal that starts on the chat at the conservative ceiling,
+/// changed by `change`, with a last request of `used` tokens, adds the
+/// ceiling notice.
+fn told_at_startup(used: u64, change: impl Fn(&mut ChatModelState)) -> bool {
+    let mut app = attached();
+    attach_with_context(&mut app, used);
+    let mut state = conservative_state(&app);
+    change(&mut state);
+    chat_model_update(&mut app, &state, None);
+    !ceiling_notice(&mut app, 120).is_empty()
+}
+
+/// A chat already past its compaction point is told at startup, once,
+/// since its next turn compacts it. The point is the one `/probe` names:
+/// the one the daemon reports for the chat, or else the chat's window, its
+/// own ceiling within the host's, less the agent's reserve. A chat below it
+/// is not told, nor one with automatic compaction off.
+#[test]
+fn startup_with_a_chat_past_its_compaction_point_says_it_compacts() {
+    let mut app = attached();
+    attach_with_context(&mut app, 200_000);
+    let state = conservative_state(&app);
+    chat_model_update(&mut app, &state, None);
+    capacity(&mut app, status(None));
+    assert!(app.probe.banner.is_some());
+    assert_eq!(
+        ceiling_notice(&mut app, 120),
+        [
+            " Context ceiling: 262,144 tokens, a conservative default until /probe measures it. \
+             A longer chat compacts next turn."
+        ]
+    );
+    chat_model_update(&mut app, &state, None);
+    let said = app
+        .transcript
+        .rows(120)
+        .iter()
+        .filter(|row| row.to_string().contains("Context ceiling:"))
+        .count();
+    assert_eq!(said, 1);
+
+    // 262,144 tokens less the 65,536 reserve: compacts past 196,608.
+    let unchanged = |_: &mut ChatModelState| {};
+    assert!(!told_at_startup(190_000, unchanged));
+    assert!(!told_at_startup(196_608, unchanged));
+    assert!(told_at_startup(196_609, unchanged));
+    assert!(told_at_startup(300_000, unchanged));
+    // The chat's own 131,072-token ceiling compacts past 98,304.
+    let own = |state: &mut ChatModelState| {
+        state.preferences.context_tokens = Some(131_072);
+        state.display.context_tokens = 131_072;
+    };
+    assert!(!told_at_startup(98_304, own));
+    assert!(told_at_startup(100_000, own));
+    // The point the daemon reports wins, here with a 32,768-token reserve.
+    let reported = |state: &mut ChatModelState| {
+        state.display.context_policy = Some(quip_types::ContextPolicyView {
+            automatic: true,
+            trigger_tokens: 229_376,
+            reserve: quip_types::ContextBudget {
+                tokens: 32_768,
+                configured: Some(32_768),
+                clamp: None,
+            },
+            keep_recent: quip_types::ContextBudget {
+                tokens: 20_000,
+                configured: None,
+                clamp: None,
+            },
+            fixed_tokens: None,
+            fixed_counted: false,
+        });
+    };
+    assert!(!told_at_startup(200_000, reported));
+    assert!(told_at_startup(230_000, reported));
+    // With automatic compaction off, nothing compacts the chat.
+    let off = |state: &mut ChatModelState| state.display.automatic_compaction = false;
+    assert!(!told_at_startup(300_000, off));
+}
+
+/// Once an earlier terminal dismissed the banner, a later one starts
+/// without it and without the notice, unless its chat is already past its
+/// compaction point.
+#[test]
+fn startup_after_the_banner_was_dismissed_stays_quiet_unless_the_chat_compacts() {
+    let state = tempfile::tempdir().unwrap();
+    let (actions, _messages) = mpsc::channel(8);
+    let mut first = attached();
+    first.probe = crate::app::probe::Probe::new(Some(state.path()));
+    capacity(&mut first, status(None));
+    press(&mut first, &actions, KeyCode::Esc);
+    assert!(first.probe.banner.is_none());
+
+    for (used, told) in [
+        (0, false),
+        (190_000, false),
+        (200_000, true),
+        (300_000, true),
+    ] {
+        let mut later = attached();
+        later.probe = crate::app::probe::Probe::new(Some(state.path()));
+        attach_with_context(&mut later, used);
+        let models = conservative_state(&later);
+        chat_model_update(&mut later, &models, None);
+        capacity(&mut later, status(None));
+        assert!(later.probe.banner.is_none());
+        assert_eq!(!ceiling_notice(&mut later, 120).is_empty(), told, "{used}");
+    }
 }
 
 /// The context row names an unmeasured or stale ceiling and offers a

@@ -9,6 +9,8 @@ use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::
 mod answers;
 #[path = "agents/comms.rs"]
 mod comms;
+#[path = "agents/environment.rs"]
+mod environment;
 #[path = "agents/external.rs"]
 mod external;
 #[path = "agents/jobs.rs"]
@@ -57,6 +59,7 @@ impl Fixture {
                     cwd: "/tmp".into(),
                     name: "Parent chat".into(),
                     environment: Some(environment),
+                    tools: None,
                 }),
                 1,
             )
@@ -3611,6 +3614,7 @@ fn final_boundary_check_is_atomic() {
                     cwd: "/tmp".into(),
                     name: "Racing parent".into(),
                     environment: Some(fixture.environment),
+                    tools: None,
                 }),
                 3,
             )

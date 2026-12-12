@@ -1,5 +1,5 @@
-//! `quip provider list|show|check` (EP §6.8) and the provider lines of
-//! `quip doctor` (EP §8.2).
+//! `quip provider list|show|check|session` (EP §6.8, CT §3) and the
+//! provider lines of `quip doctor` (EP §8.2).
 //!
 //! Without `--session`, Claude and Codex resolve in this process with the
 //! invoking shell's environment and working directory, which is what a chat
@@ -14,8 +14,9 @@ use quip_runtime::{
     RuntimeError, RuntimePaths,
     chat_setup::ModelRequest,
     providers::{
-        ClaudeReport, ClaudeVerdict, CodexReport, CodexVerdict, EnvView, ProcessSpawner, Spawner,
-        codex_credential, credential_label, wire_label,
+        CLAUDE_SESSION_STATE_DIR, ClaudeReport, ClaudeSessionEnabled, ClaudeTransportChoice,
+        ClaudeVerdict, CodexReport, CodexVerdict, EnvView, ProcessSpawner, SessionHint, Spawner,
+        claude_session_lines, codex_credential, credential_label, session_profile, wire_label,
     },
     settings::{ProviderEnabled, ProvidersSettings, SettingsError, SettingsStore},
 };
@@ -71,6 +72,31 @@ pub enum ProviderAction {
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
     },
+    /// Show the Claude-session transport: whether it serves your Claude
+    /// Code login, how, its calibration and notice, and how to turn it on
+    /// or off.
+    Session {
+        #[arg(value_enum)]
+        provider: ProviderName,
+        /// Resolve as a chat started in this directory would.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report what a provider leaves or changes outside Quip: for Codex,
+    /// the Codex pipe's daemon, originator, AGENTS.md block, otel table
+    /// and leftover threads.
+    Doctor {
+        #[arg(value_enum)]
+        provider: ProviderName,
+        /// Resolve as a chat started in this directory would.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Release the threads an ended Quip left in the Codex daemon.
+        #[arg(long)]
+        release: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -110,7 +136,141 @@ pub async fn run(paths: &RuntimePaths, action: ProviderAction) -> Result<()> {
             ..
         } => show_codex(paths, cwd, json),
         ProviderAction::Check { provider, cwd } => check(paths, cwd, provider).await,
+        ProviderAction::Session {
+            provider: ProviderName::Claude,
+            cwd,
+            json,
+        } => session(paths, cwd, json),
+        ProviderAction::Session {
+            provider: ProviderName::Codex,
+            ..
+        } => Err(CliExit::new(
+            ExitCode::Usage,
+            "`quip provider session` shows the Claude-session transport; `quip provider show \
+             codex` shows the Codex pipe",
+        )
+        .into()),
+        ProviderAction::Doctor {
+            provider,
+            cwd,
+            release,
+        } => doctor(paths, provider, cwd, release).await,
     }
+}
+
+/// `$QUIP_STATE/codex-pipe`, where the Codex pipe keeps its leases.
+pub fn pipe_state(paths: &RuntimePaths) -> PathBuf {
+    paths.state.join("codex-pipe")
+}
+
+/// `$QUIP_STATE/claude-session`, where the Claude-session transport keeps
+/// its calibration records and step directories.
+pub fn session_state(paths: &RuntimePaths) -> PathBuf {
+    paths.state.join(CLAUDE_SESSION_STATE_DIR)
+}
+
+/// Names a login the Claude-session transport serves as blocked when its
+/// gate would refuse every request (CT §12.3): a Claude Code older than the
+/// minimum or a failed calibration of the binary. `cli` is the report's
+/// `claude` and version when the caller has them; otherwise `claude
+/// --version` runs here, only for a login the transport serves.
+pub fn gate_session(
+    report: &mut ClaudeReport,
+    paths: &RuntimePaths,
+    cli: Option<&quip_runtime::providers::ClaudeCli>,
+) {
+    report.set_session_state(session_state(paths));
+    if !report.session_serves() {
+        return;
+    }
+    match cli {
+        Some(cli) => report.gate_session(Some(cli)),
+        None => {
+            let cli = report.cli(&spawner());
+            report.gate_session(cli.as_ref())
+        }
+    };
+}
+
+/// `quip provider doctor <name> [--release]`: the provider's doctor lines.
+/// For Codex, `--release` releases the threads an ended Quip left in the
+/// daemon (CP §14.2) and lists what it released; it connects only through
+/// the daemon's socket, and never to anything else.
+async fn doctor(
+    paths: &RuntimePaths,
+    provider: ProviderName,
+    cwd: Option<PathBuf>,
+    release: bool,
+) -> Result<()> {
+    let settings = saved_providers(paths)?;
+    let spawner = spawner();
+    let mut text = String::new();
+    match provider {
+        ProviderName::Claude => {
+            if release {
+                return Err(CliExit::new(
+                    ExitCode::Usage,
+                    "--release applies to the Codex pipe only",
+                )
+                .into());
+            }
+            let mut report = resolve(&settings, cwd)?;
+            report.set_session_state(session_state(paths));
+            let (lines, _) = claude_checks(&mut report, &spawner, Mode::Doctor).await;
+            for line in &lines {
+                text.push_str(&check_line(line));
+            }
+        }
+        ProviderName::Codex => {
+            let mut report = resolve_codex(&settings, cwd, &spawner)?;
+            report.set_pipe_state(pipe_state(paths));
+            let (lines, _) = codex_checks(&mut report, &spawner, Mode::Doctor).await;
+            for line in &lines {
+                if !(release && line.name == "providers.codex.leftovers") {
+                    text.push_str(&check_line(line));
+                }
+            }
+            if release {
+                let line = match report.release().await {
+                    Some(Ok(swept)) => ProviderCheck {
+                        name: "providers.codex.release",
+                        level: if swept.kept == 0 {
+                            Level::Ok
+                        } else {
+                            Level::Notice
+                        },
+                        detail: format!(
+                            "released {} leftover thread(s){}",
+                            swept.released,
+                            if swept.kept == 0 {
+                                String::new()
+                            } else {
+                                format!("; {} kept for the next sweep", swept.kept)
+                            }
+                        ),
+                    },
+                    Some(Err(error)) => ProviderCheck {
+                        name: "providers.codex.release",
+                        level: Level::Failed,
+                        detail: format!("Quip couldn't use the Codex daemon: {error}"),
+                    },
+                    None => ProviderCheck {
+                        name: "providers.codex.release",
+                        level: Level::Notice,
+                        detail: if report.leftovers() {
+                            "leftover threads remain, but the Codex daemon isn't running; they \
+                             go when it runs and Quip connects"
+                                .into()
+                        } else {
+                            "nothing to release: the Codex daemon isn't running".into()
+                        },
+                    },
+                };
+                text.push_str(&check_line(&line));
+            }
+        }
+    }
+    write_text(&text)
 }
 
 /// `[providers]` from the saved settings; the defaults without a settings
@@ -341,7 +501,8 @@ fn phrase(key: &str, state: ProviderState, enabled: ProviderEnabled, code: Optio
 
 fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
     let settings = saved_providers(paths)?;
-    let report = resolve(&settings, None)?;
+    let mut report = resolve(&settings, None)?;
+    gate_session(&mut report, paths, None);
     // Off hides Codex everywhere, so its catalog, which may run `codex`, is
     // not read for it.
     let codex = if settings.codex.enabled == ProviderEnabled::Off {
@@ -385,6 +546,10 @@ fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
         _ => codex_phrase(&codex),
     };
     let claude_detail = match (&host, report.verdict) {
+        (_, ClaudeVerdict::Ready) if report.session_serves() && report.credentials.is_empty() => {
+            let kind = report.session.as_ref().map(|session| session.kind.label());
+            format!("{} via Claude session", kind.unwrap_or_default())
+        }
         (Some(host), ClaudeVerdict::Ready) => {
             format!("{} via {host}", credential_label(&report.credentials))
         }
@@ -584,8 +749,9 @@ fn heading(cli: Option<&quip_runtime::providers::ClaudeCli>) -> String {
 
 fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
     let settings = saved_providers(paths)?;
-    let report = resolve(&settings, cwd)?;
+    let mut report = resolve(&settings, cwd)?;
     let cli = report.cli(&spawner());
+    gate_session(&mut report, paths, cli.as_ref());
     let models: Vec<ModelLine<'_>> = report
         .models
         .iter()
@@ -621,6 +787,7 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
             "default_model_source": report.default_model.as_ref().map(|(_, source)| source),
             "models": models.iter().map(ModelLine::json).collect::<Vec<_>>(),
             "notices": report.notices.iter().map(|notice| &notice.text).collect::<Vec<_>>(),
+            "session": session_json(&report),
         }))?;
     } else {
         let mut text = heading(cli.as_ref());
@@ -642,6 +809,15 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
                 text.push_str(&field("notice", &notice.text));
             }
         }
+        // The one-time notice, repeated on request (CT §3.3).
+        if let Some(notice) = report
+            .session
+            .as_ref()
+            .filter(|session| session.serves())
+            .and_then(|session| session.notice.as_ref())
+        {
+            text.push_str(&field("notice", notice));
+        }
         write_text(&text)?;
     }
     // What a chat started here sees: off in settings is not ready either.
@@ -650,6 +826,201 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
     } else {
         Err(CliExit::new(ExitCode::Blocked, status_phrase(&report)).into())
     }
+}
+
+/// The Claude-session transport as `quip provider show claude --json` and
+/// `quip provider session claude --json` give it (CT §3): the rule's
+/// choice, the login kind, the profile, the binary and the notice; labels
+/// only. `null` when the rule didn't run, as with Claude off.
+fn session_json(report: &ClaudeReport) -> Value {
+    let Some(session) = &report.session else {
+        return Value::Null;
+    };
+    let plan = session.plan();
+    json!({
+        "choice": match session.choice {
+            ClaudeTransportChoice::Direct => "direct",
+            ClaudeTransportChoice::Session(_) => "claude-session",
+            ClaudeTransportChoice::Refine => "refine",
+            ClaudeTransportChoice::Guidance { .. } => "guidance",
+        },
+        "hint": match session.choice {
+            ClaudeTransportChoice::Guidance { hint: Some(hint) } => Some(hint.guidance().code),
+            _ => None,
+        },
+        "serves": session.serves(),
+        "kind": session.kind.key(),
+        "login": session.kind.label(),
+        "profile": plan.map(|plan| plan.profile),
+        "setting_sources": plan.map(|plan| plan.setting_sources),
+        "user_settings": plan.and_then(|plan| plan.user_settings),
+        "claude": session.program.as_ref().map(|program| program.display().to_string()),
+        "notice": session.notice,
+    })
+}
+
+/// `quip provider session claude`: the Claude-session transport for a chat
+/// started here (CT §3, §16): whether it serves the login and how, the
+/// binary's calibration, the one-time notice, and how to turn it off or
+/// on. It sends nothing and runs only `claude --version` and, for a login
+/// only Claude Code can name, `claude auth status --json`.
+fn session(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
+    let providers = saved_providers(paths)?;
+    let settings = &providers.claude;
+    let spawner = spawner();
+    let mut report = resolve(&providers, cwd)?;
+    let cli = report.cli(&spawner);
+    gate_session(&mut report, paths, cli.as_ref());
+    let lines = claude_session_lines(&report, &spawner);
+    let enabled = match settings.session.enabled {
+        ClaudeSessionEnabled::Auto => "auto",
+        ClaudeSessionEnabled::On => "on",
+        ClaudeSessionEnabled::Off => "off",
+    };
+    let transport = match settings.transport {
+        quip_runtime::settings::ClaudeTransportSetting::Auto => "auto",
+        quip_runtime::settings::ClaudeTransportSetting::Direct => "direct",
+        quip_runtime::settings::ClaudeTransportSetting::ClaudeSession => "claude-session",
+    };
+    let permits = match settings.session.max_concurrent {
+        0 => report
+            .session
+            .as_ref()
+            .map_or(4, |session| session.kind.default_permits()),
+        size => size,
+    };
+    let audit = match settings.session.audit {
+        quip_runtime::settings::ClaudeSessionAudit::Records => "records",
+        quip_runtime::settings::ClaudeSessionAudit::DebugLog => "debug-log",
+    };
+    if json {
+        return print_json(&json!({
+            "provider": "claude",
+            "enabled": enabled_label(report.enabled),
+            "session_enabled": enabled,
+            "transport": transport,
+            "status": state_label(report.state()),
+            "reason": report.code.map(|code| json!({
+                "code": code,
+                "guidance": report.guidance,
+            })),
+            "session": session_json(&report),
+            "cli_version": cli.as_ref().and_then(|cli| cli.version.as_deref()),
+            "permits": permits,
+            "audit": audit,
+            "lines": lines.iter().map(|line| json!({
+                "name": line.name,
+                "level": match line.level {
+                    Level::Ok => "ok",
+                    Level::Notice => "notice",
+                    Level::Failed => "failed",
+                },
+                "detail": line.detail,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    let mut text = String::from("Claude-session transport\n");
+    let status = match &report.session {
+        _ if report.enabled == ProviderEnabled::Off => {
+            "not used: Claude models are off ([providers.claude] enabled = \"off\")".to_owned()
+        }
+        // The kill switch, whatever login Claude Code has: with it, Quip
+        // doesn't ask Claude Code which login that is.
+        _ if settings.session.enabled == ClaudeSessionEnabled::Off => {
+            "off ([providers.claude.session] enabled = \"off\")".to_owned()
+        }
+        Some(session) if report.session_blocked() => format!(
+            "blocked for {}: every request is refused ({})",
+            session.kind.label(),
+            report.code.unwrap_or_default()
+        ),
+        Some(session) if session.serves() => format!("in use for {}", session.kind.label()),
+        Some(session) => match session.choice {
+            ClaudeTransportChoice::Guidance {
+                hint: Some(SessionHint::Off),
+            } => "off ([providers.claude.session] enabled = \"off\")".to_owned(),
+            ClaudeTransportChoice::Guidance {
+                hint: Some(SessionHint::Available),
+            } => format!(
+                "available for {}: [providers.claude.session] enabled = \"on\" turns it on",
+                session.kind.label()
+            ),
+            ClaudeTransportChoice::Direct => {
+                "not used: Quip calls the Messages API with your credential".to_owned()
+            }
+            _ => format!("not used: {}", status_phrase(&report)),
+        },
+        None => format!("not used: {}", status_phrase(&report)),
+    };
+    text.push_str(&field("status", status));
+    if let Some(guidance) = &report.guidance {
+        text.push_str(&field("reason", guidance));
+    }
+    text.push_str(&field(
+        "enabled",
+        format!("{enabled}  ([providers.claude.session] enabled)"),
+    ));
+    if transport != "auto" {
+        text.push_str(&field(
+            "transport",
+            format!("{transport}  ([providers.claude] transport)"),
+        ));
+    }
+    if let Some(session) = &report.session
+        && let Some(plan) = session.plan()
+    {
+        text.push_str(&field("login", session.kind.label()));
+        text.push_str(&field(
+            "profile",
+            session_profile(plan.profile, plan.setting_sources),
+        ));
+        if let Some(program) = &session.program {
+            let version = cli
+                .as_ref()
+                .and_then(|cli| cli.version.as_deref())
+                .map_or_else(String::new, |version| format!("  (Claude Code {version})"));
+            text.push_str(&field("claude", format!("{}{version}", program.display())));
+        }
+        text.push_str(&field(
+            "permits",
+            format!(
+                "{permits}  ([providers.claude.session] max_concurrent = {})",
+                settings.session.max_concurrent
+            ),
+        ));
+        text.push_str(&field("audit", audit));
+    }
+    for line in &lines {
+        if line.name == "providers.claude.session_notice" {
+            text.push_str(&field("notice", &line.detail));
+        } else if line.name != "providers.claude.transport" {
+            text.push_str(&check_line(line));
+        }
+    }
+    match settings.session.enabled {
+        ClaudeSessionEnabled::Off => text.push_str(&field(
+            "turn on",
+            "set [providers.claude.session] enabled = \"auto\" to use subscription logins \
+             again, or \"on\" to also serve an API key Claude Code keeps in its credential \
+             store (for example with `quip settings edit`); it applies from the chat's next \
+             model request",
+        )),
+        enabled => {
+            text.push_str(&field(
+                "turn off",
+                "set [providers.claude.session] enabled = \"off\" (for example with `quip \
+                 settings edit`); it applies from the chat's next model request",
+            ));
+            if enabled != ClaudeSessionEnabled::On {
+                text.push_str(&field(
+                    "turn on",
+                    "[providers.claude.session] enabled = \"on\" also serves an API key Claude \
+                     Code keeps in its credential store",
+                ));
+            }
+        }
+    }
+    write_text(&text)
 }
 
 async fn show_session(
@@ -682,6 +1053,7 @@ async fn show_session(
             guidance: String::new(),
             credentials: Vec::new(),
             endpoint: String::new(),
+            transport: None,
         });
     let rows: Vec<&ChatModel> = state
         .models
@@ -717,6 +1089,7 @@ async fn show_session(
                 "guidance": status.guidance,
             })),
             "endpoint": (!status.endpoint.is_empty()).then_some(&status.endpoint),
+            "transport": status.transport,
             "credential": {"slots": status.credentials},
             "billing": rows.first().and_then(|row| row.external.as_ref()).map(|external| external.billing),
             "model": current,
@@ -818,6 +1191,7 @@ fn show_codex(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<
             "models": models.iter().map(ModelLine::json).collect::<Vec<_>>(),
             "not_drivable": report.not_drivable,
             "notices": report.notices.iter().map(|notice| &notice.text).collect::<Vec<_>>(),
+            "pipe": pipe_json(&report),
         }))?;
     } else {
         let mut text = codex_heading(cli.as_ref());
@@ -855,6 +1229,30 @@ fn show_codex(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<
     }
 }
 
+/// The Codex pipe as `quip provider show codex --json` gives it (CP §3.2,
+/// §9.3, §14.4): the transport rule's choice, the login kind, the daemon
+/// socket, the login, and while the pipe is in play the AGENTS.md block and
+/// the `[otel]` layer; labels only, from files. `null` when the rule
+/// didn't run, as with Codex off.
+fn pipe_json(report: &CodexReport) -> Value {
+    let Some(pipe) = &report.pipe else {
+        return Value::Null;
+    };
+    let in_play = report.pipe_in_play();
+    json!({
+        "choice": pipe.choice,
+        "kind": pipe.kind,
+        "daemon": pipe.daemon,
+        "login": pipe.login,
+        "agents_md": pipe.agents.as_ref().filter(|_| in_play).map(|agents| json!({
+            "path": agents.path,
+            "bytes": agents.bytes,
+            "sha256_prefix": agents.digest,
+        })),
+        "otel": pipe.otel.as_ref().filter(|_| in_play),
+    })
+}
+
 /// One provider's lines and what it makes `quip provider check` exit with.
 struct Checked {
     lines: Vec<ProviderCheck>,
@@ -885,10 +1283,24 @@ async fn check(
     for name in names {
         let result = match name {
             ProviderName::Claude => {
-                check_claude(&settings, cwd.clone(), named.is_some(), &spawner).await?
+                check_claude(
+                    &settings,
+                    cwd.clone(),
+                    named.is_some(),
+                    &spawner,
+                    session_state(paths),
+                )
+                .await?
             }
             ProviderName::Codex => {
-                check_codex(&settings, cwd.clone(), named.is_some(), &spawner).await?
+                check_codex(
+                    &settings,
+                    cwd.clone(),
+                    named.is_some(),
+                    &spawner,
+                    pipe_state(paths),
+                )
+                .await?
             }
         };
         for line in &result.lines {
@@ -966,8 +1378,10 @@ async fn check_claude(
     cwd: Option<PathBuf>,
     named: bool,
     spawner: &dyn Spawner,
+    session_state: PathBuf,
 ) -> Result<Checked> {
     let mut report = resolve(settings, cwd)?;
+    report.set_session_state(session_state);
     let off = report.enabled == ProviderEnabled::Off;
     let mut lines = Vec::new();
     if off {
@@ -990,6 +1404,7 @@ async fn check_codex(
     cwd: Option<PathBuf>,
     named: bool,
     spawner: &dyn Spawner,
+    pipe_state: PathBuf,
 ) -> Result<Checked> {
     let off = settings.codex.enabled == ProviderEnabled::Off;
     let mut lines = Vec::new();
@@ -1000,6 +1415,7 @@ async fn check_codex(
         }
     }
     let mut report = resolve_codex(settings, cwd, spawner)?;
+    report.set_pipe_state(pipe_state);
     let (more, outcome) = codex_checks(&mut report, spawner, Mode::Check).await;
     lines.extend(more);
     let ready = report.state() == ProviderState::Ready;

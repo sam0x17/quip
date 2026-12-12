@@ -87,14 +87,18 @@ pub(crate) const SERVED_CAPABILITIES: &[RpcCapability] = &[
 #[derive(Clone, Debug)]
 pub struct RpcOptions {
     pub selection: RpcSelection,
-    /// The model flags, chat name and trust choice, resolved with
+    /// The tool and model flags, chat name and trust choice, resolved with
     /// [`crate::chat_setup::prepare`] before the call. Every chat the process
-    /// binds gets the flags, as print mode gives them to its chat; only the
-    /// chat it starts with gets the name. The trust choice
-    /// ([`PreparedSetup::approve`]) also goes to every chat it binds, each
-    /// time it binds it, a `switch_session` back to the same chat included,
-    /// where the terminal applies it once per chat. Nothing sets it yet:
-    /// `quip rpc --approve` (JR10) decides whether it applies once per chat.
+    /// binds gets the flags, as print mode gives them to its chat: a chat it
+    /// creates is created with their tool selection, and an existing one
+    /// has its saved selection replaced by theirs, or keeps it without tool
+    /// flags, with a `Warning:` line on stderr for a saved selection they
+    /// replace or the chat keeps. Only the chat it starts with gets the
+    /// name. The trust choice ([`PreparedSetup::approve`]) also goes to
+    /// every chat it binds, each time it binds it, a `switch_session` back
+    /// to the same chat included, where the terminal applies it once per
+    /// chat. Nothing sets it yet: `quip rpc --approve` (JR10) decides whether
+    /// it applies once per chat.
     pub setup: PreparedSetup,
     /// Where a new chat works, and where `Continue` looks.
     pub cwd: PathBuf,

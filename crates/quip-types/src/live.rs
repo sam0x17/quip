@@ -14,6 +14,11 @@ pub struct TurnPreview {
     pub tools: Vec<PreviewToolCall>,
     pub usage: TokenUsage,
     pub truncated: bool,
+    /// One-time notices for the user, such as the Codex pipe's first-use
+    /// notice (CP §3.4), in order, kept for the whole attempt. Clients show
+    /// each once; none blocks the turn. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// Bytes dropped from the front of `text` since this stream began, so
     /// `text` covers bytes `text_offset..text_offset + text.len()` of the
     /// stream's text. A new `stream_id` starts at 0. Older daemons omit it.

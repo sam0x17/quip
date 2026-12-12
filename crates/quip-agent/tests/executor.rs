@@ -90,6 +90,9 @@ mod perf_execution;
 #[path = "executor_budget/mod.rs"]
 mod budget_execution;
 
+#[path = "executor_tools/mod.rs"]
+mod tool_selection_execution;
+
 #[path = "executor_context/mod.rs"]
 mod context_execution;
 
@@ -108,9 +111,23 @@ struct MemoryJournal {
     cancel_after_start: Mutex<Option<Cancellation>>,
     /// Runs once on the store just before the next retry schedule commits.
     before_retry_schedule: Mutex<Option<StoreHook>>,
+    /// Each runs once on the store, in order, just after the first later
+    /// command its test matches commits.
+    after_command: Mutex<std::collections::VecDeque<CommandHook>>,
+    /// Reading a tool flag chain fails with this error: always, or with
+    /// `true`, only while some tool invocation is prepared and not yet
+    /// started.
+    chain_failure: Mutex<Option<ChainFailure>>,
+    /// How many tool starts committed.
+    starts: AtomicUsize,
 }
 
 type StoreHook = Box<dyn FnOnce(&mut Store, RunLease) + Send>;
+/// Whether a tool flag chain read fails only while a call is prepared, and
+/// the error it fails with.
+type ChainFailure = (bool, fn() -> quip_store::StoreError);
+/// Runs once on the store after a command its test matches commits.
+type CommandHook = (fn(&Command) -> bool, Box<dyn FnOnce(&mut Store) + Send>);
 
 impl Journal for MemoryJournal {
     fn advance_input(
@@ -221,6 +238,18 @@ impl Journal for MemoryJournal {
                 )?;
             }
             let applied = store.execute_with_disposition(&request, 1_000)?;
+            if matches!(request.command, Command::StartTool { .. }) {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut hooks = self.after_command.lock().unwrap();
+            if hooks
+                .front()
+                .is_some_and(|(matches, _)| matches(&request.command))
+                && let Some((_, hook)) = hooks.pop_front()
+            {
+                hook(&mut store);
+            }
+            drop(hooks);
             if matches!(request.command, Command::StartTool { .. })
                 && let Some(cancellation) = self.cancel_after_start.lock().unwrap().take()
             {
@@ -288,6 +317,25 @@ impl Journal for MemoryJournal {
 
     fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(async move { self.store.lock().unwrap().checkpoint_notes(id) })
+    }
+
+    fn tool_flag_chain(&self, id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {
+        Box::pin(async move {
+            let store = self.store.lock().unwrap();
+            if let Some((while_prepared, error)) = *self.chain_failure.lock().unwrap() {
+                let prepared = match store.active_run(id)? {
+                    Some(run) => store
+                        .list_run_tools(run.id, None, 100)?
+                        .iter()
+                        .any(|tool| tool.state == ToolState::Prepared),
+                    None => false,
+                };
+                if prepared || !while_prepared {
+                    return Err(error());
+                }
+            }
+            store.tool_flag_chain(id)
+        })
     }
 }
 
@@ -472,6 +520,7 @@ impl Fixture {
                 cwd: cwd.to_string_lossy().into_owned(),
                 name: "Executor fixture".into(),
                 environment: None,
+                tools: None,
             },
         );
         let mut payloads = Vec::new();
@@ -521,6 +570,9 @@ impl Fixture {
             expected_custom_prompt_before_tool: Mutex::new(None),
             cancel_after_start: Mutex::new(None),
             before_retry_schedule: Mutex::new(None),
+            after_command: Mutex::new(Default::default()),
+            chain_failure: Mutex::new(None),
+            starts: AtomicUsize::new(0),
         });
         let executor = Executor {
             journal: journal.clone(),
@@ -563,6 +615,7 @@ impl Fixture {
             permissions: None,
             research_workspace: false,
             permission_ceiling: None,
+            tool_settings: None,
             quip_paths: None,
             coordinated: None,
             image_policy: None,
@@ -1832,6 +1885,7 @@ impl InferenceRouter for CeilingRouter {
                 larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
+                notices: Vec::new(),
             })
             .into())
         })
@@ -2202,6 +2256,7 @@ impl InferenceRouter for PolicyRouter {
                 larger_policies: self.larger.clone(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
+                notices: Vec::new(),
             })
             .into())
         })

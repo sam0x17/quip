@@ -5,7 +5,8 @@
 //! runs. Every proxy variable names a local listener that records and drops
 //! each request, so **Update now**'s confirmation request fails locally and
 //! nothing reaches the network. A listening socket stands in for the daemon:
-//! the chat enters the alternate screen without an answer.
+//! the chat enters the alternate screen without an answer. The one case with
+//! `--models` answers the model catalog request that comes before the prompt.
 
 // The print tests also use `drain`.
 #[allow(dead_code)]
@@ -13,9 +14,13 @@
 mod pty;
 
 use pty::terminal;
+use quip_types::{
+    ChatModel, ChatModelCatalog, ClientAction, ClientRequest, PROTOCOL_VERSION, ServerResponse,
+    ServerResult,
+};
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     net::TcpListener,
     os::{
         fd::OwnedFd,
@@ -74,7 +79,7 @@ struct Fixture {
     root: tempfile::TempDir,
     /// The state directory, short enough for a socket path.
     state: tempfile::TempDir,
-    _listener: UnixListener,
+    listener: UnixListener,
     checked_at: u64,
     proxy: String,
     /// The first line of each request the proxy dropped.
@@ -111,7 +116,7 @@ impl Fixture {
         let fixture = Self {
             root,
             state,
-            _listener: listener,
+            listener,
             checked_at: now_ms(),
             proxy: format!("http://{address}"),
             proxied,
@@ -663,4 +668,130 @@ fn update_now_builds_installs_and_continues_on_the_new_binary() {
     );
     assert!(!Path::new(target).exists(), "the build is removed");
     assert_eq!(fixture.proxied(), ["CONNECT index.crates.io:443 HTTP/1.1"]);
+}
+
+/// Answers the model catalog request on the stand-in daemon's socket with
+/// one model, then closes the connection.
+fn serve_catalog(listener: &UnixListener) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "no catalog request");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    stream.read_line(&mut line).unwrap();
+    let request: ClientRequest = serde_json::from_str(&line).unwrap();
+    assert!(matches!(request.action, ClientAction::ListChatModels));
+    let catalog = ChatModelCatalog {
+        models: vec![ChatModel {
+            id: "standard".into(),
+            name: "standard".into(),
+            provider: "oMLX".into(),
+            ..ChatModel::default()
+        }],
+        default_model: None,
+    };
+    let response = ServerResponse {
+        version: PROTOCOL_VERSION,
+        request_id: request.request_id,
+        result: Ok(ServerResult::ChatModelCatalog(catalog)),
+    };
+    serde_json::to_writer(stream.get_mut(), &response).unwrap();
+    stream.get_mut().write_all(b"\n").unwrap();
+}
+
+/// Ctrl-C at the prompt leaves Quip before the chat starts, so a launch
+/// warning the chat would have shown prints as Quip exits.
+#[test]
+fn ctrl_c_at_the_prompt_prints_the_launch_warnings_before_exiting() {
+    let fixture = Fixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let daemon = std::thread::spawn(move || serve_catalog(&listener));
+    let mut command = fixture.command();
+    command.args(["--models", "nomatch*"]);
+    let mut session = Session::start(command);
+    session.wait_for("Skip this version");
+    daemon.join().unwrap();
+    let warning = "No models match pattern \"nomatch*\"";
+    assert!(!session.text().contains(warning), "{:?}", session.text());
+    std::thread::sleep(SETTLE);
+    session.type_keys("\u{3}");
+    session.wait_for(warning);
+    let mut child = session.child.take().unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    while session.read() {}
+    let text = session.text();
+    assert!(!text.contains(ALTERNATE_SCREEN), "{text:?}");
+    assert_eq!(text.matches(warning).count(), 1, "{text:?}");
+    assert!(fixture.cargo_calls().is_empty());
+    assert!(fixture.proxied().is_empty());
+}
+
+/// Once the prompt has listened for Ctrl-C, a press no longer ends the
+/// process by itself. A `--session` launch that the user lets go on with
+/// **Not now** and that then waits for a daemon an update has stopped
+/// still ends on Ctrl-C, with exit 130, instead of waiting out the
+/// update's patience.
+#[test]
+fn ctrl_c_ends_a_wait_for_the_daemon_after_the_prompt() {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new();
+    // No daemon listens, and an update is replacing it.
+    fs::remove_file(fixture.state.path().join("daemon.sock")).unwrap();
+    let config = fixture.root.path().join("config");
+    let service = config.join("service");
+    fs::create_dir_all(&service).unwrap();
+    // The settings store reads only a private configuration directory.
+    for directory in [&config, &service] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        service.join("update.json"),
+        serde_json::json!({"candidate": {"executable": service.join("bin/quip")}}).to_string(),
+    )
+    .unwrap();
+    let mut command = fixture.command();
+    command
+        .args(["--session", "3f2a9c1e-0000-4000-8000-000000000000"])
+        .process_group(0);
+    let mut session = Session::start(command);
+    session.wait_for("Skip this version");
+    std::thread::sleep(SETTLE);
+    session.type_keys("2");
+    session.wait_for("quip: Updating Quip…");
+    let mut child = session.child.take().unwrap();
+    let group = Pid::from_raw(child.id() as i32).unwrap();
+    kill_process_group(group, Signal::INT).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Ctrl-C did not end the wait: {:?}", session.text());
+        }
+        session.read();
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(130), "{:?}", session.text());
+    while session.read() {}
+    assert!(
+        session
+            .text()
+            .contains("quip: interrupted while waiting for the Quip daemon"),
+        "{:?}",
+        session.text()
+    );
+    assert!(fixture.cargo_calls().is_empty());
 }

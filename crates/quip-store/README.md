@@ -174,7 +174,45 @@ refresh into the new directory.
 `ForkSession` can name the copy's directory and snapshot. Without them the copy
 takes the source's effective directory, override included, and its snapshot.
 Naming a snapshot lets an imported chat that was never bound be copied. A fork
-writes no binding and takes no schema step.
+writes no binding and takes no schema step. A deleted chat can be copied too,
+as it can be exported: the copy is a new chat, and the deleted one stays as it
+is.
+
+`resolve_session` finds the chat a command line names by its ID or the start
+of it, ignoring case: the chat with that ID, deleted or not, else the most
+recently updated chat that is not deleted and whose ID starts with it, a root
+chat before a sub-agent's, then one stored in the given directory. A root and
+the chats it spawns within about a minute share the start of their IDs, so the
+start of the user's own chat never names a newer sub-agent chat. A reference
+with a character no ID has names none.
+
+`SetChatTools` saves a chat's tool flags (`ToolFlags`: the reference CLI's `--tools`,
+`--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`) under
+the revision of its tool flag record, which starts at 0 and is separate from
+the metadata revision. It refuses deleted chats, invalid flags and a stale
+revision. Unchanged flags are returned without a write or an event. Changed
+flags advance the revision and record `ChatToolsChanged`, also when they are
+cleared, so the revision never goes back. A saved record this build cannot
+decode, as a later build or a hand edit can leave, makes every read of the
+chat and of the chats below it fail; default flags clear it whatever revision
+is expected, with a revision past the one the record names, while other flags
+are refused as the read is. `CreateSession` can carry flags,
+saved at revision 0 in the same transaction; without them its request keeps
+its earlier shape and hash. A fork or clone copies the source's own flags at
+revision 0 but not its ancestors', since the copy is a root chat.
+`tool_flag_chain` reads the flags of a chat and of each of its ancestors, the
+chat first, in one recursive query of at most 17 levels; a level without
+saved flags is `None`, and every level is listed even on a journal that never
+saved any. Agent trees stop at that depth, and creating any other chat that
+would sit more than 17 levels deep, root included, is refused, so the bound
+holds. `chat_tools` reads, in the same query, a chat's own record with its
+revision and the flags of each ancestor, the parent first; it reads a deleted
+chat too, which only a change refuses.
+
+The first non-default flags take the tool flag schema step, 18, after a
+backup, with any earlier step the journal lacks, so older builds refuse the
+journal instead of ignoring the flags. Refused, unchanged and default flags
+take no step.
 
 `environment_references` counts the live and deleted chats that name each
 snapshot, and the root chats among the live ones. Runs, tools and goals hold no

@@ -122,6 +122,7 @@ impl Fixture {
                 cwd: self.directory.path().to_str().unwrap().into(),
                 name: "supervisor test".into(),
                 environment: Some(environment),
+                tools: None,
             })
             .await
         else {
@@ -853,6 +854,7 @@ impl PermissionGoal {
                 cwd: fixture.directory.path().to_str().unwrap().into(),
                 name: "permission watch".into(),
                 environment: None,
+                tools: None,
             })
             .await
         else {

@@ -261,7 +261,8 @@ pub(in crate::agents) fn broken(c: &Connection, id: SessionId) -> Result<Option<
 /// work turn: `id` is a finished or paused child, a child below a paused
 /// chat, a root the user paused with one-turn answers on, or a root whose
 /// goal is paused with one-turn answers on or blocked other than by an
-/// unknown effect.
+/// unknown effect. A child paused because its chat could not run answers
+/// nothing: it reads its mail in the turn that resumes it.
 pub(in crate::agents) fn answers_mail(
     c: &Connection,
     id: SessionId,
@@ -283,9 +284,11 @@ pub(in crate::agents) fn answers_mail(
         },
         Some(child) => match child.state {
             AgentState::Complete | AgentState::Failed => true,
-            AgentState::Paused => {
-                child.paused_by() != Some(PauseCause::Ancestor) || paused_ancestor(c, id)?.is_some()
-            }
+            AgentState::Paused => match child.paused_by() {
+                Some(PauseCause::Environment) => false,
+                Some(PauseCause::Ancestor) => paused_ancestor(c, id)?.is_some(),
+                _ => true,
+            },
             AgentState::Pending | AgentState::Waiting => paused_ancestor(c, id)?.is_some(),
             _ => false,
         },
@@ -390,6 +393,10 @@ pub(in crate::agents) fn framing(
                 Some(PauseCause::User | PauseCause::Unknown) => "paused by the user".to_owned(),
                 Some(PauseCause::System) => {
                     "paused after a tool call with an unknown outcome".to_owned()
+                }
+                Some(PauseCause::Environment) => {
+                    "paused because your working directory or environment snapshot cannot be used"
+                        .to_owned()
                 }
                 Some(PauseCause::Ancestor) | None => match paused_ancestor(c, id)? {
                     Some(ancestor) => {

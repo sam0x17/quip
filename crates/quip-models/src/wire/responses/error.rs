@@ -479,7 +479,7 @@ impl ApiError {
 
 /// `(?i)try again in\s*(\d+(?:\.\d+)?)\s*(s|ms|seconds?)`, in
 /// milliseconds.
-fn try_again_in(message: &str) -> Option<u64> {
+pub(crate) fn try_again_in(message: &str) -> Option<u64> {
     const PHRASE: &str = "try again in";
     let lower = message.to_ascii_lowercase();
     let mut from = 0;

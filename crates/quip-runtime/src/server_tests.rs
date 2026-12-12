@@ -97,6 +97,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
             cwd: directory.path().to_str().unwrap().into(),
             name: "queued".into(),
             environment: None,
+            tools: None,
         }))),
     };
     framing::write_frame(&mut client, &request).await.unwrap();
@@ -321,4 +322,215 @@ fn clients_cannot_send_executor_retry_records() {
             })));
         assert!(actor_command(&action));
     }
+}
+
+/// A chat's tool selection is a journal read, as `GetSession` is: even a
+/// daemon with an execution supervisor answers it from the journal worker,
+/// without asking the supervisor, and it takes no admission, so it is
+/// answered while admission is closed for shutdown.
+#[tokio::test]
+async fn a_chats_tool_selection_is_read_by_the_journal_worker_without_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(
+        directory.path().join("state"),
+        directory.path().join("config"),
+    )
+    .unwrap();
+    let guard = StateGuard::acquire(&paths).unwrap();
+    let (sender, mut jobs) = mpsc::channel::<Job>(4);
+    let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
+    let (control, mut controls) = mpsc::channel(4);
+    let admission = Admission::new();
+    admission.set_open(false);
+    let services = ConnectionServices {
+        resources: crate::resources::SessionResources::new(&paths, None),
+        ephemeral_chats: EphemeralChats::default(),
+        journal: JournalHandle::new(sender),
+        display_profile: None,
+        control: Some(control),
+        mail_views: None,
+        previews: None,
+        settings_hold: None,
+        blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
+        blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        admission: admission.clone(),
+        lifecycle,
+        engine: mpsc::channel(1).0,
+        idle_limit: None,
+        transfer: TransferServices {
+            database: guard.paths.database(),
+            state: guard.paths.state.clone(),
+            staging: guard.paths.state.clone(),
+            journal: JournalHandle::new(mpsc::channel(1).0),
+            blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
+            ephemeral: EphemeralChats::default(),
+            permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            foreign: crate::interchange::ForeignServices::new(None, None),
+        },
+        state: guard.paths.state.clone(),
+    };
+    let mut store = Store::in_memory().unwrap();
+    let session_id = SessionId::new();
+    let flags = ToolFlags {
+        no_tools: Some(NoTools::Builtin),
+        ..ToolFlags::default()
+    };
+    store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: session_id,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: directory.path().to_str().unwrap().into(),
+                name: String::new(),
+                environment: None,
+                tools: Some(flags.clone()),
+            }),
+            1,
+        )
+        .unwrap();
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let connection = tokio::spawn(connection(server, services));
+    let mut client = BufReader::new(client);
+    let request = ClientRequest {
+        version: PROTOCOL_VERSION,
+        request_id: CommandId::new(),
+        action: ClientAction::GetChatTools { session_id },
+    };
+    framing::write_frame(client.get_mut(), &request)
+        .await
+        .unwrap();
+    let job = tokio::time::timeout(Duration::from_secs(5), jobs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(controls.try_recv().is_err(), "the supervisor is not asked");
+    job(&mut store);
+    let frame = tokio::time::timeout(Duration::from_secs(5), framing::read_frame(&mut client))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let response: ServerResponse = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(response.request_id, request.request_id);
+    let Ok(ServerResult::ChatTools(state)) = response.result else {
+        panic!("expected a chat's tool state, got {:?}", response.result);
+    };
+    assert_eq!(
+        state,
+        ChatToolsState {
+            session_id,
+            record: ToolFlagRecord { revision: 0, flags },
+            ancestors: Vec::new(),
+        }
+    );
+    assert_eq!(mutation_session(&request.action), None);
+    assert!(!unsupported_ephemeral(&request.action));
+    connection.abort();
+}
+
+/// A command line's chat reference is resolved by the persistent journal's
+/// worker, without admission and without asking the supervisor, so a daemon
+/// that runs no model answers it too.
+#[tokio::test]
+async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(
+        directory.path().join("state"),
+        directory.path().join("config"),
+    )
+    .unwrap();
+    let guard = StateGuard::acquire(&paths).unwrap();
+    let (sender, mut jobs) = mpsc::channel::<Job>(4);
+    let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
+    let (control, mut controls) = mpsc::channel(4);
+    let admission = Admission::new();
+    admission.set_open(false);
+    let services = ConnectionServices {
+        resources: crate::resources::SessionResources::new(&paths, None),
+        ephemeral_chats: EphemeralChats::default(),
+        journal: JournalHandle::new(sender),
+        display_profile: None,
+        control: Some(control),
+        mail_views: None,
+        previews: None,
+        settings_hold: None,
+        blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
+        blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        admission: admission.clone(),
+        lifecycle,
+        engine: mpsc::channel(1).0,
+        idle_limit: None,
+        transfer: TransferServices {
+            database: guard.paths.database(),
+            state: guard.paths.state.clone(),
+            staging: guard.paths.state.clone(),
+            journal: JournalHandle::new(mpsc::channel(1).0),
+            blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
+            ephemeral: EphemeralChats::default(),
+            permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            foreign: crate::interchange::ForeignServices::new(None, None),
+        },
+        state: guard.paths.state.clone(),
+    };
+    let mut store = Store::in_memory().unwrap();
+    let session_id = SessionId::new();
+    let cwd = directory.path().to_str().unwrap().to_owned();
+    store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: session_id,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: cwd.clone(),
+                name: "Earlier work".into(),
+                environment: None,
+                tools: None,
+            }),
+            1,
+        )
+        .unwrap();
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let connection = tokio::spawn(connection(server, services));
+    let mut client = BufReader::new(client);
+    let mut resolve = async |reference: String| {
+        let request = ClientRequest {
+            version: PROTOCOL_VERSION,
+            request_id: CommandId::new(),
+            action: ClientAction::ResolveSession {
+                reference,
+                cwd: cwd.clone(),
+            },
+        };
+        framing::write_frame(client.get_mut(), &request)
+            .await
+            .unwrap();
+        let job = tokio::time::timeout(Duration::from_secs(5), jobs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(controls.try_recv().is_err(), "the supervisor is not asked");
+        job(&mut store);
+        let frame = tokio::time::timeout(Duration::from_secs(5), framing::read_frame(&mut client))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: ServerResponse = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(response.request_id, request.request_id);
+        assert_eq!(mutation_session(&request.action), None);
+        // A connection bound to an ephemeral chat reads that chat's journal,
+        // so it is refused there.
+        assert!(unsupported_ephemeral(&request.action));
+        match response.result {
+            Ok(ServerResult::SessionMatch(found)) => found.map(|session| session.id),
+            result => panic!("expected a session match, got {result:?}"),
+        }
+    };
+    let prefix = session_id.to_string()[..6].to_uppercase();
+    assert_eq!(resolve(prefix).await, Some(session_id));
+    assert_eq!(resolve("not-an-id".into()).await, None);
+    connection.abort();
 }

@@ -9,6 +9,7 @@ use super::Output;
 use quip_runtime::daemon_state::DaemonTransition;
 use quip_types::*;
 use serde_json::{Value, json};
+use std::io::{self, Write};
 
 /// A state print mode reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,24 +142,39 @@ impl StatusLines {
         state: Option<State>,
         output: &mut Output,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(record) = self.line_and_record(state) {
+            output.json(record).await?;
+        }
+        Ok(())
+    }
+
+    /// Reports `state` as [`report`](Self::report) does, for a launch step
+    /// that runs before print mode writes anything else, so its record goes
+    /// to stdout at once.
+    pub(super) fn report_now(&mut self, state: State) -> io::Result<()> {
+        if let Some(record) = self.line_and_record(Some(state)) {
+            let mut stdout = io::stdout().lock();
+            serde_json::to_writer(&mut stdout, &record)?;
+            stdout.write_all(b"\n")?;
+            stdout.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Writes the line for `state` unless it was reported last, and returns
+    /// the record to write.
+    fn line_and_record(&mut self, state: Option<State>) -> Option<Value> {
         if state == self.last {
-            return Ok(());
+            return None;
         }
         self.last.clone_from(&state);
-        let Some(state) = state else {
-            return Ok(());
-        };
+        let state = state?;
         if self.lines
             && let Some(line) = state.line()
         {
             eprintln!("{line}");
         }
-        if self.records
-            && let Some(record) = state.record()
-        {
-            output.json(record).await?;
-        }
-        Ok(())
+        self.records.then(|| state.record()).flatten()
     }
 }
 

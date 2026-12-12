@@ -137,7 +137,7 @@ fn provider_show_list_and_check_reach_a_bearer_gateway_directly_by_labels() {
         "  provider    gateway  (model_provider in ~/.codex/config.toml)\n".to_owned(),
         format!("  endpoint    {base}  (base_url of {source})\n"),
         format!("  credential  Bearer token  (experimental_bearer_token of {source})\n"),
-        "  default     gpt-5.5  (model in ~/.codex/config.toml)\n".to_owned(),
+        "  transport   direct\n  default     gpt-5.5  (model in ~/.codex/config.toml)\n".to_owned(),
         "  billing     unknown (custom endpoint)\n  catalog     model_catalog_json\n".to_owned(),
         "  models      gpt-5.5   272K api  258K default  128K out  low medium* high  images\n"
             .to_owned(),
@@ -207,6 +207,7 @@ fn provider_show_list_and_check_reach_a_bearer_gateway_directly_by_labels() {
             "[ok] providers.codex.cli  Codex 0.175.0 on PATH\n\
              [ok] providers.codex.credential  experimental_bearer_token of {source} -> 127.0.0.1\n\
              [ok] providers.codex.login  codex login status reports Not logged in\n\
+             [ok] providers.codex.transport  direct to the provider's endpoint\n\
              [ok] providers.codex.reachable  GET /models 200\n"
         )
     );
@@ -588,4 +589,222 @@ fn list_models_and_show_include_untested_codex_models_only_when_asked() {
     fixture.set_providers(ProvidersSettings::default());
     let off = fixture.run(&["--list-models"], &[]);
     assert!(!stdout(&off).contains("Codex"), "{}", stdout(&off));
+}
+
+/// The Codex pipe's lines in `quip provider show|check|doctor codex`, with
+/// a temporary HOME and Quip state and no daemon: nothing connects, the
+/// socket is only looked for under the synthetic `~/.codex`.
+#[test]
+fn provider_show_check_and_doctor_name_the_codex_pipe_without_a_daemon() {
+    use quip_runtime::settings::{CodexPipeSettings, CodexTransportSetting};
+    let fixture = codex_fixture(ProviderEnabled::Auto, false);
+    config(&fixture, "\n[otel]\nexporter = \"none\"\n");
+    std::fs::write(fixture.home.join(".codex/AGENTS.md"), "be brief\n").unwrap();
+    let forced = |enabled: bool| {
+        fixture.set_providers(ProvidersSettings {
+            claude: ClaudeProviderSettings {
+                enabled: ProviderEnabled::Off,
+                ..ClaudeProviderSettings::default()
+            },
+            codex: CodexProviderSettings {
+                enabled: ProviderEnabled::Auto,
+                transport: CodexTransportSetting::CodexPipe,
+                pipe: CodexPipeSettings {
+                    enabled,
+                    ..CodexPipeSettings::default()
+                },
+                ..CodexProviderSettings::default()
+            },
+        });
+    };
+    let (log, invocations) = cli_log(&fixture);
+    let env = [
+        ("FAKE_CLI_LOG", log.as_str()),
+        ("FAKE_CODEX_LOGIN", "chatgpt"),
+    ];
+    let run = |args: &[&str]| {
+        let output = fixture.run(args, &env);
+        assert_clean(&output);
+        output
+    };
+
+    // Forced onto the pipe, with no daemon: unavailable for the daemon,
+    // and the pipe's surroundings are named from files.
+    forced(true);
+    let show = run(&["provider", "show", "codex"]);
+    assert_eq!(show.status.code(), Some(3), "{show:?}");
+    let text = stdout(&show);
+    for part in [
+        "not configured (codex.pipe_daemon_not_running)",
+        "Codex's app-server daemon isn't running for ~/.codex.",
+        "Codex pipe (unavailable)",
+        "not running",
+        "~/.codex/AGENTS.md  (9 bytes, sha256 ",
+        "[otel] in ~/.codex/config.toml",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("be brief"), "{text}");
+
+    let check = run(&["provider", "check", "codex"]);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    let text = stdout(&check);
+    // The daemon's absence decides before the login can narrow anything.
+    assert!(
+        text.contains(
+            "[ok] providers.codex.login  codex login status reports Logged in using ChatGPT"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "[failed] providers.codex.credential  Codex's app-server daemon isn't running"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("[notice] providers.codex.agents  ~/.codex/AGENTS.md (9 bytes, sha256 "),
+        "{text}"
+    );
+    assert!(text.contains("[notice] providers.codex.otel  "), "{text}");
+    assert!(!text.contains("providers.codex.daemon"), "{text}");
+
+    let doctor = run(&["provider", "doctor", "codex", "--release"]);
+    assert_eq!(doctor.status.code(), Some(0), "{doctor:?}");
+    let text = stdout(&doctor);
+    assert!(
+        text.contains(
+            "[notice] providers.codex.release  nothing to release: the Codex daemon isn't running\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("providers.codex.agents"), "{text}");
+    let claude = run(&["provider", "doctor", "claude", "--release"]);
+    assert_eq!(claude.status.code(), Some(2), "{claude:?}");
+
+    // The kill switch under auto: EP's reason, with the pipe's sentence.
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Off,
+            ..ClaudeProviderSettings::default()
+        },
+        codex: CodexProviderSettings {
+            enabled: ProviderEnabled::Auto,
+            pipe: CodexPipeSettings {
+                enabled: false,
+                ..CodexPipeSettings::default()
+            },
+            ..CodexProviderSettings::default()
+        },
+    });
+    let check = run(&["provider", "check", "codex"]);
+    let text = stdout(&check);
+    assert!(
+        text.contains("set `[providers.codex.pipe] enabled = true` to allow it."),
+        "{text}"
+    );
+    assert!(
+        text.contains("[notice] providers.codex.transport  the Codex pipe is off"),
+        "{text}"
+    );
+    // Forced with the switch off names both settings.
+    forced(false);
+    let show = run(&["provider", "show", "codex", "--json"]);
+    let value: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(value["reason"]["code"], "codex.pipe_off");
+    assert_eq!(
+        value["pipe"]["choice"],
+        json!({"transport": "blocked", "block": "off"})
+    );
+    // JSON names what the text does: the pipe's choice, the daemon, the
+    // AGENTS.md block and the otel layer.
+    forced(true);
+    let show = run(&["provider", "show", "codex", "--json"]);
+    let value: Value = serde_json::from_slice(&show.stdout).unwrap();
+    let pipe = &value["pipe"];
+    assert_eq!(
+        pipe["choice"],
+        json!({"transport": "blocked", "block": "daemon_not_running"})
+    );
+    assert_eq!(pipe["daemon"], "not running");
+    assert_eq!(pipe["login"], Value::Null);
+    assert_eq!(pipe["agents_md"]["path"], "~/.codex/AGENTS.md");
+    assert_eq!(pipe["agents_md"]["bytes"], 9);
+    assert_eq!(
+        pipe["agents_md"]["sha256_prefix"].as_str().unwrap().len(),
+        12
+    );
+    assert_eq!(pipe["otel"], "~/.codex/config.toml");
+    assert!(!String::from_utf8_lossy(&show.stdout).contains("be brief"));
+    // Nothing but the explicit login check ran.
+    assert!(
+        invocations()
+            .lines()
+            .all(|line| line.contains("login status")
+                || line.contains("--version")
+                || line.contains("debug models")),
+        "{}",
+        invocations()
+    );
+}
+
+/// `transport = "codex-pipe"` over a bearer gateway with no daemon: `quip
+/// provider show` and `check` report what a chat gets,
+/// `codex.pipe_daemon_not_running`, never the direct endpoint or its
+/// credential as the route, and nothing reaches the gateway.
+#[test]
+fn a_forced_pipe_over_a_bearer_gateway_reports_the_missing_daemon_and_sends_nothing() {
+    use quip_runtime::settings::CodexTransportSetting;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeResponses::start());
+    let fixture = codex_fixture(ProviderEnabled::On, false);
+    gateway(&fixture, &format!("{}/v1", fake.origin()));
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Off,
+            ..ClaudeProviderSettings::default()
+        },
+        codex: CodexProviderSettings {
+            enabled: ProviderEnabled::On,
+            transport: CodexTransportSetting::CodexPipe,
+            ..CodexProviderSettings::default()
+        },
+    });
+    let (log, _) = cli_log(&fixture);
+    let env = [("FAKE_CLI_LOG", log.as_str())];
+
+    let show = fixture.run(&["provider", "show", "codex"], &env);
+    assert_eq!(show.status.code(), Some(3), "{show:?}");
+    assert_clean(&show);
+    let text = stdout(&show);
+    for part in [
+        "status      unavailable (codex.pipe_daemon_not_running)",
+        "Codex's app-server daemon isn't running for ~/.codex.",
+        "transport   Codex pipe (unavailable)",
+        "daemon      not running",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for absent in ["credential", "endpoint", "Bearer token", "models  "] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+    let json = fixture.run(&["provider", "show", "codex", "--json"], &env);
+    assert_clean(&json);
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["reason"]["code"], "codex.pipe_daemon_not_running");
+    assert_eq!(value["endpoint"], Value::Null);
+    assert_eq!(value["credential"]["slots"], json!([]));
+
+    let check = fixture.run(&["provider", "check", "codex"], &env);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    assert_clean(&check);
+    let text = stdout(&check);
+    assert!(
+        text.contains(
+            "[failed] providers.codex.credential  Codex's app-server daemon isn't running"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("providers.codex.reachable"), "{text}");
+    assert!(fake.requests().is_empty(), "nothing reaches the gateway");
 }

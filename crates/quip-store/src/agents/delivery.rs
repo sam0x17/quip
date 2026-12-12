@@ -160,8 +160,9 @@ pub(in crate::agents) fn reset_chatter(c: &Connection, a: SessionId, b: SessionI
 /// Whether `mail`, with the status `event` it reports, counts toward
 /// update-only exchanges: an update, or a status that reports neither an
 /// outcome nor a stop, that the user did not write. A child's completion,
-/// failure or cancellation, a pause by Quip and mail that will not be read
-/// need their recipient's attention, so the limit never holds them back. See
+/// failure or cancellation, a pause by Quip, after an unknown outcome or
+/// because its chat could not run, and mail that will not be read need their
+/// recipient's attention, so the limit never holds them back. See
 /// `chatter_mail!`, which must agree.
 fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEvent>) -> bool {
     let attention = matches!(
@@ -173,7 +174,7 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                 | MailEvent::Undelivered { .. }
                 | MailEvent::Held { .. }
                 | MailEvent::Paused {
-                    cause: PauseCause::System
+                    cause: PauseCause::System | PauseCause::Environment
                 }
                 | MailEvent::WaitTimedOut { .. }
                 | MailEvent::Cycle { .. }
@@ -553,6 +554,12 @@ pub(in crate::agents) fn decide(
             }
         }
         Some(agent) => match agent.state {
+            // It reads mail once its chat can run again and it resumes.
+            AgentState::Paused if agent.paused_by() == Some(PauseCause::Environment) => {
+                return Ok(queued(format!(
+                    "{subject} is paused until its working directory and environment snapshot can be used, and reads this when it resumes."
+                )));
+            }
             AgentState::Paused
                 if agent.paused_by() != Some(PauseCause::Ancestor)
                     || answers::paused_ancestor(c, agent.id)?.is_some() =>
@@ -707,6 +714,7 @@ mod tests {
                 PauseCause::Parent,
                 PauseCause::Ancestor,
                 PauseCause::System,
+                PauseCause::Environment,
             ]
             .map(|cause| Some(MailEvent::Paused { cause })),
         );
@@ -760,6 +768,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 16 * 6 * 4);
+        assert_eq!(checked, 17 * 6 * 4);
     }
 }

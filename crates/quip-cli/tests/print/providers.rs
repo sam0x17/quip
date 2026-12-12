@@ -7,7 +7,8 @@ use super::*;
 use quip_runtime::{
     RuntimePaths,
     settings::{
-        ClaudeProviderSettings, ProviderEnabled, ProvidersSettings, Settings, SettingsStore,
+        ClaudeProviderSettings, ClaudeSessionEnabled, ClaudeSessionSettings, ProviderEnabled,
+        ProvidersSettings, Settings, SettingsStore,
     },
 };
 use serde_json::{Value, json};
@@ -394,9 +395,21 @@ fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
         stdout(&unreachable)
     );
 
-    // Without a credential nothing is sent; Claude Code's answer narrows
-    // the reason.
+    // Without a credential nothing is sent; with the Claude-session
+    // transport off, Claude Code's answer narrows the reason, and the
+    // guidance says the transport is off.
     std::fs::remove_file(fixture.home.join(".claude/settings.json")).unwrap();
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Auto,
+            session: ClaudeSessionSettings {
+                enabled: ClaudeSessionEnabled::Off,
+                ..ClaudeSessionSettings::default()
+            },
+            ..ClaudeProviderSettings::default()
+        },
+        ..ProvidersSettings::default()
+    });
     let before = fake.requests().len();
     let subscription = fixture.run(
         &["provider", "check", "claude"],
@@ -412,14 +425,25 @@ fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
         text.contains("[notice] providers.claude.login  claude auth status narrows the reason to claude.subscription\n"),
         "{text}"
     );
+    assert!(
+        text.contains(
+            "[providers.claude.session] enabled = \"off\". See `quip provider session claude`"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("[notice] providers.claude.transport  the Claude-session transport is off"),
+        "{text}"
+    );
     assert!(!text.contains("reachable"), "{text}");
     assert_eq!(fake.requests().len(), before);
 }
 
 /// An Anthropic profile on disk comes after Claude Code's claude.ai login:
 /// `quip provider show` and `check` ask `claude auth status --json`, as the
-/// daemon does, and with that login give `claude.subscription`; without it
-/// they use the profile's `ant` token and base_url (EP §4.2.4 step 3, §4.4).
+/// daemon does, and with that login use it through the Claude-session
+/// transport (CT §3.1); without it they use the profile's `ant` token and
+/// base_url (EP §4.2.4 step 3, §4.4).
 #[test]
 fn provider_show_and_check_put_a_claude_ai_login_ahead_of_a_profile_on_disk() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -452,20 +476,21 @@ fn provider_show_and_check_put_a_claude_ai_login_ahead_of_a_profile_on_disk() {
     ];
 
     let show = fixture.run(&["provider", "show", "claude"], &signed_in);
-    assert_eq!(show.status.code(), Some(3), "{show:?}");
+    assert_eq!(show.status.code(), Some(0), "{show:?}");
     let text = stdout(&show);
-    assert!(
-        text.contains("  reason      Claude Code is signed in with a Claude subscription"),
-        "{text}"
-    );
+    assert!(text.contains("  status      ready\n"), "{text}");
+    assert!(text.contains("  transport   Claude session  ("), "{text}");
     let check = fixture.run(&["provider", "check", "claude"], &signed_in);
-    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
     let text = stdout(&check);
     assert!(
         text.contains(
-            "[notice] providers.claude.login  claude auth status narrows the reason to \
-             claude.subscription\n"
+            "[ok] providers.claude.login  claude auth status reports authMethod claude.ai"
         ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Quip uses this login through the Claude-session transport\n"),
         "{text}"
     );
     assert!(!text.contains("reachable"), "{text}");
@@ -520,6 +545,328 @@ fn provider_show_and_check_put_a_claude_ai_login_ahead_of_a_profile_on_disk() {
     assert_eq!(
         requests.last().unwrap().header("authorization"),
         Some(format!("Bearer {TOKEN}").as_str())
+    );
+}
+
+/// A Claude subscription goes through the Claude-session transport by
+/// default (CT §3.1): `quip provider show`, `list`, `check`, `session` and
+/// doctor say so by labels, repeat the one-time notice on request (CT
+/// §3.3), name the calibration still to run, and send nothing and run no
+/// `claude -p`; with the kill switch, `session` says it is off.
+#[test]
+fn provider_show_check_session_and_doctor_describe_the_claude_session_transport() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    let log = fixture.home.join("fake-cli.log");
+    let log_text = log.display().to_string();
+    let claude_ai = auth_fixture("claude-ai");
+    let env = [
+        ("FAKE_CLAUDE_AUTH", claude_ai.as_str()),
+        ("FAKE_CLI_LOG", log_text.as_str()),
+    ];
+
+    let show = fixture.run(&["provider", "show", "claude"], &env);
+    assert_eq!(show.status.code(), Some(0), "{show:?}");
+    let text = stdout(&show);
+    for line in [
+        "  status      ready",
+        "  credential  Claude Code's own login  (Claude subscription, through the Claude-session transport)",
+        "  transport   Claude session  (your Claude Code config dir, no setting sources)",
+        "  billing     your Claude plan's usage limits (Claude session)",
+    ] {
+        assert!(
+            text.lines().any(|candidate| candidate == line),
+            "{line}\n{text}"
+        );
+    }
+    assert!(text.contains("claude-opus-5-5"), "{text}");
+    let notice = text
+        .lines()
+        .find(|line| line.starts_with("  notice      Quip is using your Claude Code login"))
+        .unwrap_or_else(|| panic!("{text}"));
+    for part in [
+        "Claude subscription, ~/.claude",
+        "https://code.claude.com/docs/en/legal-and-compliance",
+        "[providers.claude.session] enabled = \"off\"",
+    ] {
+        assert!(notice.contains(part), "{part}: {notice}");
+    }
+
+    let json_show = fixture.run(&["provider", "show", "claude", "--json"], &env);
+    let value: Value = serde_json::from_slice(&json_show.stdout).unwrap();
+    assert_eq!(value["status"], "ready");
+    assert_eq!(value["session"]["choice"], "claude-session");
+    assert_eq!(value["session"]["kind"], "subscription");
+    assert_eq!(value["session"]["serves"], true);
+    assert_eq!(value["session"]["profile"], "user-config");
+
+    let list = fixture.run(&["provider", "list"], &env);
+    assert!(
+        stdout(&list).contains("Claude subscription via Claude session"),
+        "{}",
+        stdout(&list)
+    );
+
+    let check = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    let text = stdout(&check);
+    for line in [
+        "[ok] providers.claude.credential  Claude Code's own login (Claude subscription) -> Claude session\n",
+        "[ok] providers.claude.transport  Claude session: one `claude -p` per model request with Quip's prompt and tools; your Claude Code config dir, no setting sources\n",
+        "[notice] providers.claude.calibration  not calibrated yet: the first request calibrates this binary against a loopback server, with no tokens\n",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+    assert!(!text.contains("reachable"), "{text}");
+    // The notice is repeated by show and doctor, not by every check.
+    assert!(!text.contains("session_notice"), "{text}");
+
+    let session = fixture.run(&["provider", "session", "claude"], &env);
+    assert_eq!(session.status.code(), Some(0), "{session:?}");
+    let text = stdout(&session);
+    for line in [
+        "Claude-session transport",
+        "  status      in use for Claude subscription",
+        "  enabled     auto  ([providers.claude.session] enabled)",
+        "  login       Claude subscription",
+        "  permits     2  ([providers.claude.session] max_concurrent = 0)",
+        "  audit       records",
+    ] {
+        assert!(
+            text.lines().any(|candidate| candidate == line),
+            "{line}\n{text}"
+        );
+    }
+    assert!(text.contains("  claude      "), "{text}");
+    assert!(text.contains("(Claude Code 2.1.340)"), "{text}");
+    assert!(
+        text.contains("  notice      Quip is using your Claude Code login"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  turn off    set [providers.claude.session] enabled = \"off\""),
+        "{text}"
+    );
+    let json_session = fixture.run(&["provider", "session", "claude", "--json"], &env);
+    let value: Value = serde_json::from_slice(&json_session.stdout).unwrap();
+    assert_eq!(value["session_enabled"], "auto");
+    assert_eq!(value["permits"], 2);
+    assert_eq!(value["session"]["kind"], "subscription");
+    assert!(
+        value["session"]["notice"]
+            .as_str()
+            .unwrap()
+            .contains("https://code.claude.com/docs/en/agent-sdk/overview")
+    );
+
+    let doctor = fixture.run(&["provider", "doctor", "claude"], &env);
+    let text = stdout(&doctor);
+    assert!(
+        text.contains(
+            "[notice] providers.claude.session_notice  Quip is using your Claude Code login"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("[notice] providers.claude.calibration"),
+        "{text}"
+    );
+
+    // Nothing was sent, and the fake ran only the allowlisted queries: it
+    // fails anything else, `claude -p` included.
+    assert!(fake.requests().is_empty());
+    let invocations = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        invocations
+            .lines()
+            .all(|line| line.ends_with("\tauth status --json") || line.ends_with("\t--version")),
+        "{invocations}"
+    );
+
+    // The kill switch: guidance with its sentence, and `session` says off.
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Auto,
+            session: ClaudeSessionSettings {
+                enabled: ClaudeSessionEnabled::Off,
+                ..ClaudeSessionSettings::default()
+            },
+            ..ClaudeProviderSettings::default()
+        },
+        ..ProvidersSettings::default()
+    });
+    let session = fixture.run(&["provider", "session", "claude"], &env);
+    let text = stdout(&session);
+    for line in [
+        "  status      off ([providers.claude.session] enabled = \"off\")",
+        "  enabled     off  ([providers.claude.session] enabled)",
+    ] {
+        assert!(
+            text.lines().any(|candidate| candidate == line),
+            "{line}\n{text}"
+        );
+    }
+    assert!(!text.contains("in use"), "{text}");
+    // Already off: only how to turn it on again.
+    assert!(!text.contains("turn off"), "{text}");
+    assert!(
+        text.contains("  turn on     set [providers.claude.session] enabled = \"auto\""),
+        "{text}"
+    );
+    // An ended daemon's steps are named whatever the settings say: the next
+    // daemon start removes them, the off switch included.
+    std::fs::create_dir_all(fixture.paths.state.join("claude-session/run/ended-daemon")).unwrap();
+    let check = stdout(&fixture.run(&["provider", "check", "claude"], &env));
+    assert!(
+        check.contains("[notice] providers.claude.leftovers  an ended Quip daemon left"),
+        "{check}"
+    );
+    let usage = fixture.run(&["provider", "session", "codex"], &env);
+    assert_eq!(usage.status.code(), Some(2), "{usage:?}");
+}
+
+/// A login the Claude-session transport serves but whose every request its
+/// gate refuses (CT §12.3) is named as blocked, not ready: a Claude Code
+/// older than the minimum, or a failed calibration of the binary, fails the
+/// check with exit 3, and show, list and session name the code.
+#[test]
+fn a_blocked_claude_session_is_unavailable_and_fails_the_check() {
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    let claude_ai = auth_fixture("claude-ai");
+    let old = [
+        ("FAKE_CLAUDE_AUTH", claude_ai.as_str()),
+        ("FAKE_CLAUDE_VERSION", "2.1.100"),
+    ];
+
+    let check = fixture.run(&["provider", "check", "claude"], &old);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    let text = stdout(&check);
+    for line in [
+        "[ok] providers.claude.credential  Claude Code's own login (Claude subscription) -> Claude session\n",
+        "[failed] providers.claude.session_version  Claude Code 2.1.100 is older than 2.1.299",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+    // A version too old to run is never calibrated.
+    assert!(!text.contains("calibrat"), "{text}");
+
+    let show = fixture.run(&["provider", "show", "claude"], &old);
+    assert_eq!(show.status.code(), Some(3), "{show:?}");
+    let text = stdout(&show);
+    assert!(
+        text.lines()
+            .any(|line| line == "  status      unavailable (claude.session_version)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  reason      Claude Code 2.1.100 is older than 2.1.299"),
+        "{text}"
+    );
+    let value: Value = serde_json::from_slice(
+        &fixture
+            .run(&["provider", "show", "claude", "--json"], &old)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(value["status"], "unavailable");
+    assert_eq!(value["reason"]["code"], "claude.session_version");
+    assert_eq!(value["session"]["serves"], true);
+
+    let list = stdout(&fixture.run(&["provider", "list"], &old));
+    assert!(
+        list.contains("unavailable  unavailable (claude.session_version)"),
+        "{list}"
+    );
+    let session = stdout(&fixture.run(&["provider", "session", "claude"], &old));
+    assert!(
+        session.lines().any(|line| line
+            == "  status      blocked for Claude subscription: every request is refused (claude.session_version)"),
+        "{session}"
+    );
+
+    // A failed calibration of this binary blocks it until another version
+    // calibrates.
+    let binary = std::fs::canonicalize(fixture.bin.join("claude")).unwrap();
+    let identity = quip_models::wire::claude_session::BinaryIdentity::of(&binary).unwrap();
+    let store = quip_models::wire::claude_session::CalibrationStore::new(
+        &fixture.paths.state.join("claude-session"),
+    );
+    std::fs::create_dir_all(store.directory()).unwrap();
+    store
+        .save(&quip_models::wire::claude_session::CalibrationRecord {
+            version: "2.1.340".into(),
+            identity: identity.hash,
+            path_hash: identity.path_hash,
+            quip: env!("CARGO_PKG_VERSION").into(),
+            passed: false,
+            failures: vec!["resend probe".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let env = [("FAKE_CLAUDE_AUTH", claude_ai.as_str())];
+    let check = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    assert!(
+        stdout(&check).contains(
+            "[failed] providers.claude.calibration  calibration of Claude Code 2.1.340 failed"
+        ),
+        "{}",
+        stdout(&check)
+    );
+    let show = stdout(&fixture.run(&["provider", "show", "claude"], &env));
+    assert!(
+        show.lines()
+            .any(|line| line == "  status      unavailable (claude.session_calibration_failed)"),
+        "{show}"
+    );
+    let newer = [
+        ("FAKE_CLAUDE_AUTH", claude_ai.as_str()),
+        ("FAKE_CLAUDE_VERSION", "2.1.341"),
+    ];
+    let check = fixture.run(&["provider", "check", "claude"], &newer);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    assert!(
+        stdout(&check).contains(
+            "[notice] providers.claude.calibration  calibration of Claude Code 2.1.340 failed; Claude Code 2.1.341 calibrates again before its first request"
+        ),
+        "{}",
+        stdout(&check)
+    );
+}
+
+/// A forced session for the `apiKeyHelper` of user settings loads user
+/// settings, where Claude Code finds the helper, and says so; without them
+/// Claude Code would use another login (CT §3.1).
+#[test]
+fn a_forced_session_loads_user_settings_for_their_api_key_helper() {
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    std::fs::write(
+        fixture.home.join(".claude/settings.json"),
+        json!({"apiKeyHelper": "/opt/bin/user-key"}).to_string(),
+    )
+    .unwrap();
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Auto,
+            transport: quip_runtime::settings::ClaudeTransportSetting::ClaudeSession,
+            ..ClaudeProviderSettings::default()
+        },
+        ..ProvidersSettings::default()
+    });
+    let show = fixture.run(&["provider", "show", "claude", "--json"], &[]);
+    assert_eq!(show.status.code(), Some(0), "{show:?}");
+    let value: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(value["session"]["kind"], "forced");
+    assert_eq!(value["session"]["profile"], "user-config");
+    assert_eq!(value["session"]["setting_sources"], "user");
+    assert_eq!(value["session"]["user_settings"], "apiKeyHelper");
+    let session = fixture.run(&["provider", "session", "claude"], &[]);
+    let text = stdout(&session);
+    assert!(
+        text.lines().any(|line| line
+            == "  profile     your Claude Code config dir, user settings with hooks and plugins off"),
+        "{text}"
     );
 }
 
@@ -1001,6 +1348,7 @@ fn provider_show_session_reports_the_chats_resolution_and_7_for_an_unknown_chat(
             layer: "user settings env".into(),
         }],
         endpoint: "llm-gateway.example.com".into(),
+        transport: None,
     });
     let server = std::thread::spawn(move || {
         let mut stream = accept(&fixture.listener);
@@ -1040,6 +1388,57 @@ fn provider_show_session_reports_the_chats_resolution_and_7_for_an_unknown_chat(
     let fixture = server.join().unwrap();
     drop(fixture);
     assert_eq!(missing.status.code(), Some(7), "{missing:?}");
+}
+
+/// `--session --json` names the chat's Codex transport as the daemon
+/// resolved it: the pipe, the login kind and the login label.
+#[test]
+fn provider_show_session_json_names_the_chats_codex_transport() {
+    let fixture = Fixture::new();
+    let session_id = fixture.session.id;
+    let mut command = fixture.base_command();
+    command.args([
+        "provider",
+        "show",
+        "codex",
+        "--session",
+        &session_id.to_string(),
+        "--json",
+    ]);
+    let mut state = super::model_flags::chat_models(session_id, ChatModelPreferences::default());
+    state.providers.push(ProviderStatus {
+        provider_id: ExternalProviderId::Codex,
+        state: ProviderState::Ready,
+        code: String::new(),
+        guidance: String::new(),
+        credentials: Vec::new(),
+        endpoint: "Codex pipe".into(),
+        transport: Some(ProviderTransport {
+            transport: "codex-pipe".into(),
+            kind: "chatgpt".into(),
+            login: "ChatGPT login (plus)".into(),
+            plan_usage: None,
+        }),
+    });
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetChatModels { session_id: id } if id == session_id)
+        );
+        reply(&mut stream, &request, ServerResult::ChatModels(state));
+        fixture
+    });
+    let output = command.output().unwrap();
+    drop(server.join().unwrap());
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["provider"], "codex");
+    assert_eq!(value["endpoint"], "Codex pipe");
+    assert_eq!(
+        value["transport"],
+        json!({"transport": "codex-pipe", "kind": "chatgpt", "login": "ChatGPT login (plus)"})
+    );
 }
 
 /// A ready Claude gateway in `~/.claude/settings.json` and the environment.
@@ -1157,9 +1556,13 @@ fn a_claude_model_and_effort_apply_to_the_chat_as_one_revision() {
         json!(["low", "medium", "high", "xhigh", "max"])
     );
     let server = std::thread::spawn(move || {
+        // The chat `--session` names is found before the catalog is read,
+        // and its tool selection is read before its models.
+        fixture.resolve();
         super::model_flags::serve_catalog(&fixture.listener);
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
         let id = fixture.session.id;
         let request = read(&mut stream);
         assert!(matches!(request.action, ClientAction::GetChatModels { .. }));

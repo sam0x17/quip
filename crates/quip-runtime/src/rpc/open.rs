@@ -6,7 +6,7 @@
 use super::{daemon_error, pool::Binding, unexpected};
 use crate::{
     Client, EnvironmentStore, RuntimePaths, SessionCreation,
-    chat_setup::{self, PreparedSetup},
+    chat_setup::{self, ChatOrigin, PreparedSetup},
     turn,
 };
 use quip_types::{
@@ -35,8 +35,11 @@ pub(crate) struct Opened {
 }
 
 /// Opens `target` on `control`, a connection to the daemon with process ID
-/// `daemon_pid`, as the process's `generation`th binding. The setup's model
-/// flags apply to the chat, and its name only when `first`.
+/// `daemon_pid`, as the process's `generation`th binding. The setup's tool
+/// and model flags apply to the chat, and its name only when `first`: a chat
+/// this call creates gets the name in the command that creates it, and an
+/// existing one by a rename. Their warnings go to stderr, since stdout
+/// carries only the protocol.
 pub(crate) async fn open(
     control: &mut Client,
     paths: &RuntimePaths,
@@ -46,9 +49,11 @@ pub(crate) async fn open(
     daemon_pid: u32,
     generation: u64,
 ) -> Result<Opened, RpcError> {
-    let (session, open) = match target {
+    // Whether this process created the chat, with the setup's tools.
+    let (session, open, created_here) = match target {
         Target::New { ephemeral, cwd } => {
-            create(control, paths, ephemeral, &cwd, setup, first).await?
+            let (session, open) = create(control, paths, ephemeral, &cwd, setup, first).await?;
+            (session, open, true)
         }
         Target::Existing(session_id) => {
             let (session, ephemeral) = turn::bind_session(control, session_id)
@@ -62,7 +67,7 @@ pub(crate) async fn open(
                     ),
                 ));
             }
-            (session, None)
+            (session, None, false)
         }
         // Continuing where there is no saved chat starts a new saved one
         // there, as upstream's `--continue` does.
@@ -70,14 +75,36 @@ pub(crate) async fn open(
             .await
             .map_err(daemon_error)?
         {
-            Some(session) => (session, None),
-            None => create(control, paths, false, &cwd, setup, first).await?,
+            Some(session) => (session, None, false),
+            None => {
+                let (session, open) = create(control, paths, false, &cwd, setup, first).await?;
+                (session, open, true)
+            }
         },
     };
     let session_id = session.id;
-    chat_setup::apply(control, session_id, setup, first)
-        .await
-        .map_err(daemon_error)?;
+    let origin = if created_here {
+        ChatOrigin::Created
+    } else {
+        ChatOrigin::Existing
+    };
+    let mut warnings = Vec::new();
+    // A chat this call created has the name already, and naming it again
+    // could undo a rename another client made since.
+    let apply_name = first && !created_here;
+    let applied = chat_setup::apply(
+        control,
+        session_id,
+        setup,
+        apply_name,
+        origin,
+        &mut warnings,
+    )
+    .await;
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    applied.map_err(daemon_error)?;
     let ServerResult::Session(session) = control
         .request(ClientAction::GetSession { session_id })
         .await
@@ -118,6 +145,7 @@ async fn create(
             } else {
                 String::new()
             },
+            tools: setup.tools.clone(),
         },
     )
     .map_err(|error| RpcError::new(RpcErrorCode::Internal, error.to_string()))?;

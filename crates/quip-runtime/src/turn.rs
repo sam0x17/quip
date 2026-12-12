@@ -1,14 +1,14 @@
 //! Turn preparation that clients without a terminal share: choosing the chat
 //! a turn runs in, checking its stored directory and giving it the
-//! process's model flags, freezing a prompt template's expansion against the
-//! branch revision it was read at, uploading large text and images, and
-//! reading stored text blobs back.
+//! process's model and tool flags, freezing a prompt template's expansion
+//! against the branch revision it was read at, uploading large text and
+//! images, and reading stored text blobs back.
 //!
 //! Print mode builds its turns here; the session RPC will too.
 
-use crate::chat_setup::{self, PreparedSetup};
+use crate::chat_setup::{self, ChatOrigin, Diagnostic, PreparedSetup};
 use crate::prompt::UserPrompt;
-use crate::{Client, EnvironmentStore, Result, RuntimeError, RuntimePaths};
+use crate::{Client, EnvironmentStore, Result, RuntimeError, RuntimePaths, SessionCreation};
 use quip_types::*;
 use std::{
     path::{Path, PathBuf},
@@ -41,12 +41,29 @@ pub async fn request(client: &mut Client, action: ClientAction) -> Result<Server
         })?
 }
 
+/// The chat [`select_session`] chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedSession {
+    pub session: Session,
+    pub ephemeral: bool,
+}
+
 /// Creates the selected chat or finds it, binding the connection to a chat
 /// named by ID, then gives it the model and thinking level the flags chose,
-/// as one revision. Returns the chat and whether it is ephemeral.
+/// as one revision, and their tool selection. A new chat gets the tool
+/// selection in the command that creates it; an existing one keeps its saved
+/// selection without tool flags, and a warning says so when it restricts the
+/// chat.
+///
+/// What applying the flags reports, such as a saved tool selection the
+/// flags replaced or the chat keeps, goes to `warnings` as it happens, for
+/// the client to show before the turn. A warning for a change already made
+/// stays there when a later step fails or the caller stops waiting, so the
+/// client shows it with the error.
 ///
 /// `first` marks the chat the process opened first, which alone gets the
-/// flags' name, as in [`chat_setup::apply`]. Print mode opens one chat, its
+/// flags' name: a new chat in the command that creates it, an existing one
+/// by the rename [`chat_setup::apply`] makes. Print mode opens one chat, its
 /// first; a client that later switches to another chat passes `false`, so
 /// the chat it switches to keeps its own name.
 ///
@@ -70,46 +87,78 @@ pub async fn select_session(
     selection: SessionSelection,
     setup: &PreparedSetup,
     first: bool,
-) -> Result<(Session, bool)> {
-    let selection = PreparedSelection::new(paths, selection)?;
-    select_prepared(client, paths, &selection, setup, first).await
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<SelectedSession> {
+    let selection = PreparedSelection::new(paths, selection, setup, first)?;
+    select_prepared(client, paths, &selection, setup, first, warnings).await
 }
 
 /// A selection that can be sent again on a new connection. A new saved
-/// chat keeps the command that creates it, so a daemon that took the
-/// command answers from its receipt rather than creating a second chat. A
-/// new ephemeral chat lives only in the daemon that opened it, and is
-/// opened afresh each time.
+/// chat keeps the command that creates it, with the flags' tool selection
+/// and the name a first chat takes, so a daemon that took the command
+/// answers from its receipt rather than creating a second chat. A new
+/// ephemeral chat lives only in the daemon that opened it, and is opened
+/// afresh each time, with the same choices.
 #[derive(Clone, Debug)]
 pub struct PreparedSelection {
     selection: SessionSelection,
+    /// What a new chat is created with.
+    creation: SessionCreation,
     create: Option<ClientAction>,
 }
 
 impl PreparedSelection {
     /// Builds the command that creates a new saved chat, capturing this
-    /// process's environment for it once.
-    pub fn new(paths: &RuntimePaths, selection: SessionSelection) -> Result<Self> {
+    /// process's environment for it once. `setup` and `first` are the ones
+    /// later given to [`select_prepared`]: a new chat is created with the
+    /// flags' tool selection, and with their name when it is the process's
+    /// first chat.
+    pub fn new(
+        paths: &RuntimePaths,
+        selection: SessionSelection,
+        setup: &PreparedSetup,
+        first: bool,
+    ) -> Result<Self> {
+        let creation = SessionCreation {
+            tools: setup.tools.clone(),
+            name: setup.name.clone().filter(|_| first).unwrap_or_default(),
+            ..SessionCreation::default()
+        };
         let create = match &selection {
             SessionSelection::New {
                 cwd,
                 ephemeral: false,
-            } => Some(EnvironmentStore::create_session(&paths.state, cwd, false)?),
+            } => Some(EnvironmentStore::create_session_with(
+                &paths.state,
+                cwd,
+                false,
+                creation.clone(),
+            )?),
             _ => None,
         };
-        Ok(Self { selection, create })
+        Ok(Self {
+            selection,
+            creation,
+            create,
+        })
     }
 }
 
 /// [`select_session`] for a selection prepared beforehand, which a client
-/// sends again after the daemon went away before it answered.
+/// sends again after the daemon went away before it answered. A warning
+/// already given for an earlier attempt can be given again.
 pub async fn select_prepared(
     client: &mut Client,
     paths: &RuntimePaths,
     selection: &PreparedSelection,
     setup: &PreparedSetup,
     first: bool,
-) -> Result<(Session, bool)> {
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<SelectedSession> {
+    let origin = match selection.selection {
+        SessionSelection::New { .. } => ChatOrigin::Created,
+        SessionSelection::Existing(_) | SessionSelection::Continue { .. } => ChatOrigin::Existing,
+    };
     let (mut session, ephemeral) = find_session(client, paths, selection).await?;
     if !ephemeral {
         match directory(&session) {
@@ -128,17 +177,22 @@ pub async fn select_prepared(
             }
         }
     }
+    // A chat this call created has the name already.
+    let rename = first && origin == ChatOrigin::Existing;
     tokio::time::timeout(
         REQUEST_TIMEOUT,
-        chat_setup::apply(client, session.id, setup, first),
+        chat_setup::apply(client, session.id, setup, rename, origin, warnings),
     )
     .await
     .map_err(|_| {
-        RuntimeError::State("daemon request timed out while applying the model flags".into())
+        RuntimeError::State("daemon request timed out while applying the chat flags".into())
     })??;
-    Ok((session, ephemeral))
+    Ok(SelectedSession { session, ephemeral })
 }
 
+/// Finds or creates the selected chat. A new chat is created with the
+/// flags' tool selection, and with their name when it is the process's
+/// first chat.
 async fn find_session(
     client: &mut Client,
     paths: &RuntimePaths,
@@ -149,7 +203,12 @@ async fn find_session(
             let ephemeral = *ephemeral;
             let action = match &prepared.create {
                 Some(action) => action.clone(),
-                None => EnvironmentStore::create_session(&paths.state, cwd, ephemeral)?,
+                None => EnvironmentStore::create_session_with(
+                    &paths.state,
+                    cwd,
+                    ephemeral,
+                    prepared.creation.clone(),
+                )?,
             };
             let response = request(client, action).await?;
             let ServerResult::Command(receipt) = response else {
