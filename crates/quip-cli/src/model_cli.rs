@@ -14,6 +14,7 @@ use std::{
 };
 
 mod inventory;
+pub(crate) mod jobs;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod settings_transfer;
 pub(crate) use inventory::{Host, Platform, inventory};
@@ -46,6 +47,39 @@ pub(crate) enum ModelAction {
     /// List the curated models for this platform that are not installed, with their size and the
     /// command that downloads each.
     Available(ModelListing),
+    /// Install a curated model through the Quip service, which keeps downloading when this command
+    /// stops. Without a running service the model downloads in this terminal.
+    Install(ModelInstall),
+    /// List the Quip service's model install jobs, newest first, with their state and next step.
+    Jobs(ModelListing),
+    /// Stop a model install job. Its downloaded files are kept for the next install.
+    Cancel(ModelCancel),
+}
+
+impl ModelAction {
+    /// Whether the command works with the Quip service's model jobs, and so
+    /// needs the state directory as well as the config directory.
+    pub(crate) fn uses_service(&self) -> bool {
+        matches!(self, Self::Install(_) | Self::Jobs(_) | Self::Cancel(_))
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct ModelInstall {
+    /// Curated model to install, such as qwen4-standard; quip model available lists them.
+    model: String,
+    /// Save and use an override directory for this model.
+    #[arg(long, value_name = "DIRECTORY")]
+    destination: Option<PathBuf>,
+    /// Start the job and return at once instead of following it.
+    #[arg(long)]
+    detach: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct ModelCancel {
+    /// The job: its ID, the start of its ID, or a model with an unfinished job.
+    job: String,
 }
 
 #[derive(Args)]
@@ -72,6 +106,9 @@ pub(crate) struct ModelDownload {
 pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
     let args = match action {
         ModelAction::Download(args) => args,
+        ModelAction::Install(_) | ModelAction::Jobs(_) | ModelAction::Cancel(_) => {
+            unreachable!("model jobs need the state directory")
+        }
         ModelAction::List(listing) | ModelAction::Available(listing) => {
             let inventory = inventory(config, &Host::current());
             let output = io::stdout().lock();

@@ -568,6 +568,23 @@ fn install_tls_provider() {
     let _ = provider.install_default();
 }
 
+/// The state and config directories: the ones named, else the defaults.
+fn runtime_paths(
+    state: Option<PathBuf>,
+    config: Option<PathBuf>,
+) -> Result<RuntimePaths, Box<dyn std::error::Error>> {
+    Ok(match (state, config) {
+        (Some(state), Some(config)) => RuntimePaths::new(state, config)?,
+        (state, config) => {
+            let defaults = RuntimePaths::from_environment()?;
+            RuntimePaths::new(
+                state.unwrap_or(defaults.state),
+                config.unwrap_or(defaults.config),
+            )?
+        }
+    })
+}
+
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let arguments =
         Arguments::parse_from(argv::normalize(std::env::args_os(), Arguments::command()));
@@ -673,22 +690,17 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         return external_cli::run(command).await;
     }
     if let Some(Action::Model { command }) = &arguments.command {
+        if command.uses_service() {
+            let paths = runtime_paths(arguments.state_dir, arguments.config_dir)?;
+            return model_cli::jobs::run(&paths, command).await;
+        }
         let config = match arguments.config_dir {
             Some(config) => config,
             None => RuntimePaths::from_environment()?.config,
         };
         return model_cli::run(&config, command).await;
     }
-    let paths = match (arguments.state_dir, arguments.config_dir) {
-        (Some(state), Some(config)) => RuntimePaths::new(state, config)?,
-        (state, config) => {
-            let defaults = RuntimePaths::from_environment()?;
-            RuntimePaths::new(
-                state.unwrap_or(defaults.state),
-                config.unwrap_or(defaults.config),
-            )?
-        }
-    };
+    let paths = runtime_paths(arguments.state_dir, arguments.config_dir)?;
     // The models are listed before piped input is read or a chat opens, and
     // the command exits 0 even when a model flag is wrong.
     if let (Some(_), Some(search)) = (&chat, &chat_flags.list_models) {

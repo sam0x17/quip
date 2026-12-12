@@ -610,7 +610,7 @@ pub(crate) trait Clock {
     fn sleep(&mut self, duration: Duration) -> impl Future<Output = ()> + Send;
 }
 
-struct SystemClock;
+pub(crate) struct SystemClock;
 
 static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
@@ -648,7 +648,7 @@ impl<T: Interrupts> Interrupts for &mut T {
 pub(crate) struct CtrlC(Option<tokio::signal::unix::Signal>);
 
 impl CtrlC {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(None)
     }
 
