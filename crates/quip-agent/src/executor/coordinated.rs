@@ -467,10 +467,9 @@ impl Executor {
                 patch.tools_removed.push(tool.name.clone());
             }
         }
-        // The MCP servers' instructions go with their tools.
-        if !self.tool_permitted(super::browser::MCP_TOOL_PREFIX, permissions) {
-            self.remove_mcp_instructions(projection, patch);
-        }
+        // The MCP servers' instructions go with their tools, whether the
+        // permissions or the tool selection took them.
+        self.narrow_mcp_instructions(projection, patch);
         self.permissions_section_patch(projection, patch, permissions);
     }
 

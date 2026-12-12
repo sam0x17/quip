@@ -6,8 +6,12 @@
 //! do not speak for the user. A chat whose servers give no instructions has
 //! no such section, so its requests stay as they were.
 
-use super::{Executor, NativeProjection, browser::MCP_TOOL_PREFIX};
-use quip_types::{AgentPermissions, SystemPatch};
+use super::{
+    Executor, NativeProjection,
+    browser::{MCP_TOOL_PREFIX, is_mcp_tool},
+};
+use quip_types::{SystemPatch, ToolDefinition};
+use std::collections::BTreeSet;
 
 /// The section's name in the system prompt.
 pub const SECTION_NAME: &str = "mcp_server_instructions";
@@ -63,27 +67,82 @@ pub fn section(servers: &[(String, String)]) -> Option<String> {
 /// The start of the line that names the servers left out.
 const OMITTED_LINE: &str = "\n\nInstructions left out for lack of room: ";
 
+/// The configured server whose tool `name` is, from `mcp__<server>__<tool>`,
+/// or `None` for a tool that is not an MCP server's.
+fn server_of(name: &str) -> Option<&str> {
+    if !is_mcp_tool(name) {
+        return None;
+    }
+    name.strip_prefix(MCP_TOOL_PREFIX)?
+        .split_once("__")
+        .map(|(server, _)| server)
+}
+
 impl Executor {
-    /// The section `permissions` and the MCP adapter's last discovery call
-    /// for: none while the chat may not offer MCP tools.
-    fn desired_mcp_instructions(&self, permissions: Option<AgentPermissions>) -> Option<String> {
+    /// The section the MCP adapter's last discovery calls for, kept to the
+    /// servers that offer at least one of `offered`, the tools the chat's
+    /// permissions and tool selection enable: a server whose tools are all
+    /// left out explains nothing, and a chat that offers no MCP tool has no
+    /// section.
+    fn desired_mcp_instructions<'a>(
+        &self,
+        offered: impl IntoIterator<Item = &'a str>,
+    ) -> Option<String> {
         let mcp = self.mcp.as_ref()?;
-        if !self.tool_permitted(MCP_TOOL_PREFIX, permissions) {
+        let servers: BTreeSet<&str> = offered.into_iter().filter_map(server_of).collect();
+        if servers.is_empty() {
             return None;
         }
-        section(&mcp.instructions())
+        let kept: Vec<_> = mcp
+            .instructions()
+            .into_iter()
+            .filter(|(name, _)| servers.contains(name.as_str()))
+            .collect();
+        section(&kept)
     }
 
     /// Adds to `patch` the change the instructions section needs after a
-    /// discovery under `permissions`, if any.
+    /// discovery whose enabled external tools are `offered`, if any.
     pub(super) fn mcp_instructions_patch(
         &self,
         projection: &NativeProjection,
         patch: &mut SystemPatch,
-        permissions: Option<AgentPermissions>,
+        offered: &[ToolDefinition],
     ) {
-        let desired = self.desired_mcp_instructions(permissions);
+        let desired = self.desired_mcp_instructions(offered.iter().map(|tool| tool.name.as_str()));
         set_section(projection, patch, desired);
+    }
+
+    /// After `patch` changed the tools for new permissions or a new tool
+    /// selection, keeps the section to the servers whose tools the context
+    /// still offers, and removes it once it offers no MCP tool. It starts
+    /// nothing. Before this run's first discovery the adapter knows no
+    /// instructions, so a section whose servers still offer tools waits for
+    /// that discovery.
+    pub(super) fn narrow_mcp_instructions(
+        &self,
+        projection: &NativeProjection,
+        patch: &mut SystemPatch,
+    ) {
+        let remaining: Vec<String> = projection
+            .system
+            .tools
+            .iter()
+            .filter(|tool| !patch.tools_removed.contains(&tool.name))
+            .chain(&patch.tools_added)
+            .filter(|tool| is_mcp_tool(&tool.name))
+            .map(|tool| tool.name.clone())
+            .collect();
+        if remaining.is_empty() {
+            set_section(projection, patch, None);
+        } else if self
+            .mcp
+            .as_ref()
+            .is_some_and(|mcp| !mcp.instructions().is_empty())
+        {
+            let desired = self.desired_mcp_instructions(remaining.iter().map(String::as_str));
+            set_section(projection, patch, desired);
+        }
     }
 
     /// Removes the instructions section once the chat may no longer offer

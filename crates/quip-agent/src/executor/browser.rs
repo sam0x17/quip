@@ -222,18 +222,18 @@ impl Executor {
             })
             .map(|tool| tool.name.clone())
             .collect();
-        let tools_added: Vec<_> = definitions
+        let mut patch = SystemPatch {
+            tools_removed,
+            ..SystemPatch::default()
+        };
+        // The servers that just offered the chat tools give their
+        // instructions with them; a chat without any keeps its prompt as it
+        // was.
+        self.mcp_instructions_patch(projection, &mut patch, &definitions);
+        patch.tools_added = definitions
             .into_iter()
             .filter(|tool| !existing.contains(tool))
             .collect();
-        let mut patch = SystemPatch {
-            tools_removed,
-            tools_added,
-            ..SystemPatch::default()
-        };
-        // The servers that just offered tools give their instructions with
-        // them; a chat without any keeps its prompt as it was.
-        self.mcp_instructions_patch(projection, &mut patch, permissions);
         (patch != SystemPatch::default()).then_some(patch)
     }
 

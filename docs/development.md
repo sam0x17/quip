@@ -2437,11 +2437,14 @@ as left out. The user wrote these servers into the settings, so their
 notes rank as configuration, like `APPEND_SYSTEM.md`. A project server's
 instructions come from the repository and never reach the model. The section
 changes when a server's instructions do, and leaves with the tools: when the
-last server that gave instructions is switched off, and when a permission
-narrowing takes the MCP tools away. A chat whose servers give none has no
-such section, so its requests are byte for byte as before. A one-turn answer
-run keeps the section and the tools its chat's prompt holds, though it
-refuses MCP calls.
+last server that gave instructions is switched off, when a permission
+narrowing takes the MCP tools away, and when the chat's [saved tool
+selection](#saved-tool-selections) or the `[tools]` settings leave them out,
+at the next model request. A selection that leaves out only some servers'
+tools leaves out only those servers' instructions. A chat whose servers give
+none has no such section, so its requests are byte for byte as before. A
+one-turn answer run keeps the section and the tools its chat's prompt holds,
+though it refuses MCP calls.
 
 A project folder can define MCP servers as well, in `.quip/mcp.json` or the
 legacy project directory's `mcp.json`, and the daemon starts one only while a

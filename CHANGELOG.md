@@ -47,9 +47,10 @@ journal format or the library APIs.
 - Instructions that a configured MCP server sends when Quip connects reach the
   model in a labelled `MCP server instructions` system section, each inside a
   tag of its own that it cannot close, at most 16 KiB per server and 32 KiB in
-  all, while the server's tools are offered. A project
-  server's instructions are left out, and chats whose servers send none get the
-  same request bytes as before.
+  all, while the server's tools are offered: a permission narrowing, a saved
+  tool selection or `[tools]` settings that leave out a server's tools leave
+  out its instructions. A project server's instructions are left out, and
+  chats whose servers send none get the same request bytes as before.
 - The MCP client name `quip` and the `mcp__<server>__<tool>` tool names are now
   documented as stable, with a section on hosting Quip chats from messaging
   services such as Gent.

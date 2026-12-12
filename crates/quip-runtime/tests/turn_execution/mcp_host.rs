@@ -450,6 +450,126 @@ async fn narrowed_permissions_take_the_instructions_with_the_tools() {
     daemon.stop().await;
 }
 
+/// Saves `flags` as `session`'s tool selection, as `quip session tools`
+/// does for a chat that never saved one.
+async fn save_tools(client: &mut Client, session: &Session, flags: ToolFlags) {
+    command(
+        ask(
+            client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::SetChatTools {
+                session_id: session.id,
+                expected_revision: 0,
+                flags,
+            }))),
+        )
+        .await,
+    );
+}
+
+/// A chat's saved tool selection that leaves out a server's tools leaves
+/// out its instructions too, while a server whose tools it keeps still
+/// explains them; one that leaves out every MCP tool has no section.
+#[tokio::test]
+async fn a_tool_selection_leaves_out_the_instructions_of_the_servers_it_leaves_out() {
+    const PLAIN_NOTES: &str = "Call plain_probe before you answer.";
+    for (exclude, kept) in [(vec!["mcp__gent__*"], true), (vec!["mcp__*"], false)] {
+        let fixture = Fixture::new();
+        configure(
+            &fixture,
+            vec![
+                (
+                    "gent",
+                    server_with(&fixture, StdioScript::new("gent").instructions(GENT_NOTES)),
+                ),
+                (
+                    "plain",
+                    server_with(
+                        &fixture,
+                        StdioScript::new("plain").instructions(PLAIN_NOTES),
+                    ),
+                ),
+            ],
+        );
+        let (listener, endpoint) = listener().await;
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let session = fixture.session(&mut client).await;
+        let exclude: Vec<String> = exclude.into_iter().map(str::to_owned).collect();
+        save_tools(
+            &mut client,
+            &session,
+            ToolFlags {
+                exclude: exclude.clone(),
+                ..ToolFlags::default()
+            },
+        )
+        .await;
+        let request = quiet_turn(&listener, &mut client, &session).await;
+        let tools = offered(&request);
+        assert!(!tools.contains(&"mcp__gent__probe".to_owned()), "{tools:?}");
+        assert_eq!(
+            tools.contains(&"mcp__plain__probe".to_owned()),
+            kept,
+            "{exclude:?}: {tools:?}"
+        );
+        let text = system(&request);
+        assert!(!text.contains(GENT_NOTES), "{exclude:?}: {text}");
+        assert_eq!(text.contains(PLAIN_NOTES), kept, "{exclude:?}: {text}");
+        assert_eq!(
+            text.contains("MCP server instructions"),
+            kept,
+            "{exclude:?}: {text}"
+        );
+        daemon.stop().await;
+    }
+}
+
+/// A chat that saves `--no-mcp` while its turn runs loses the servers'
+/// instructions with their tools at its next model request, as it does
+/// when its permissions narrow.
+#[tokio::test]
+async fn a_narrowed_tool_selection_takes_the_instructions_with_the_tools() {
+    use super::permissions_live::{saved, say, start};
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings.mcp.servers.insert(
+        "gent".into(),
+        server_with(&fixture, StdioScript::new("gent").instructions(GENT_NOTES)),
+    );
+    store.update(&snapshot.stamp, settings).unwrap();
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = super::permissions_live::begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(offered(&first).contains(&"mcp__gent__probe".to_owned()));
+    assert!(system(&first).contains(GENT_NOTES));
+    save_tools(
+        &mut client,
+        &session,
+        ToolFlags {
+            no_mcp: true,
+            ..ToolFlags::default()
+        },
+    )
+    .await;
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, next) = request(&listener).await;
+    assert!(!offered(&next).contains(&"mcp__gent__probe".to_owned()));
+    assert!(
+        !system(&next).contains("MCP server instructions"),
+        "{}",
+        system(&next)
+    );
+    say(&mut call, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
 /// A server with one connection per chat: it starts only when Quip marks
 /// its process as serving one chat, records its PIDs in `<name>-pids` and
 /// its calls in `<name>-calls`, each tagged with the calling chat's id.
