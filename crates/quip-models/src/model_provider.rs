@@ -173,6 +173,34 @@ impl ModelProvider {
     pub async fn stream(&self, request: CompletionRequest) -> Result<CompletionStream> {
         match self {
             Self::OpenAiChat(provider) => provider.stream(request).await,
+            Self::Anthropic(provider) if provider.has_fallback() => {
+                use crate::wire::anthropic::Opened;
+                match provider.open_messages(&request, true).await? {
+                    Opened::Stream(stream) => Ok(stream.into()),
+                    // Nothing of the request was streamed. When the other
+                    // route can't start, or fails before it streams
+                    // anything, the request fails as the endpoint answered
+                    // it, for the executor's retries to treat as before.
+                    // The other route's own permit bounds how many refused
+                    // requests run there at once; a cancelled request drops
+                    // this future, and its wait with it.
+                    Opened::Refused { error, route } => {
+                        let held = match route.permit {
+                            Some(permit) => match permit.acquire_owned().await {
+                                Ok(held) => Some(held),
+                                Err(_) => return Err(error),
+                            },
+                            None => None,
+                        };
+                        match Box::pin(route.provider.stream(request)).await {
+                            Ok(stream) => {
+                                Ok(stream.on_answer(route.answered).instead_of(error, held))
+                            }
+                            Err(_) => Err(error),
+                        }
+                    }
+                }
+            }
             Self::Anthropic(provider) => provider.stream(request).await.map(CompletionStream::from),
             Self::Responses(provider) => provider.stream(request).await.map(CompletionStream::from),
             Self::CodexPipe(provider) => provider.stream(request).await.map(CompletionStream::from),
@@ -259,6 +287,9 @@ impl ModelProvider {
                 let mut settings = provider.settings().clone();
                 settings.report_notices = false;
                 Self::ClaudeSession(provider.with_settings(settings))
+            }
+            Self::Anthropic(provider) if provider.has_fallback() => {
+                Self::Anthropic(provider.without_fallback_notices())
             }
             other => other.clone(),
         }

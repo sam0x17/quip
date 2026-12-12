@@ -189,6 +189,11 @@ pub(crate) struct CodexResolution {
     pub(super) settings: CodexProviderSettings,
     /// What the Codex pipe has to do with it.
     pipe: PipeFacts,
+    /// Made while `codex --version` or `codex debug models --bundled` was
+    /// still running ([`super::profile::RESOLVE_WAIT`]): the next look
+    /// resolves again without waiting, and a request for a Codex model
+    /// waits for it.
+    pending: bool,
 }
 
 /// The Codex pipe's part in a resolution (CP §3).
@@ -216,6 +221,7 @@ impl CodexResolution {
             credentials: Arc::new(credentials),
             settings: settings.clone(),
             pipe: PipeFacts::default(),
+            pending: false,
         }
     }
 
@@ -370,9 +376,38 @@ impl CodexStatics {
     }
 }
 
-/// Where one query's answer for one binary is kept. A run holds its lock
-/// until the answer is in.
-type Slot = Arc<Mutex<Option<Answer>>>;
+/// Where one query's answer for one binary is kept, and whether a run for
+/// it is under way.
+type Slot = Arc<SlotCell>;
+
+#[derive(Default)]
+struct SlotCell {
+    state: Mutex<SlotState>,
+    finished: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct SlotState {
+    answer: Option<Answer>,
+    running: bool,
+    /// Runs finished, so a waiter knows its run ended even when the answer
+    /// it left no longer stands.
+    runs: u64,
+}
+
+impl SlotCell {
+    /// Keeps a run's `result` and wakes its waiters.
+    fn finish(&self, result: std::result::Result<SpawnOutput, SpawnError>) {
+        let mut state = lock(&self.state);
+        state.answer = Some(Answer {
+            result,
+            at: Instant::now(),
+        });
+        state.running = false;
+        state.runs += 1;
+        self.finished.notify_all();
+    }
+}
 
 /// One query's answer and when it came.
 struct Answer {
@@ -430,18 +465,71 @@ impl Binary {
     }
 }
 
-/// A spawner that answers the static Codex queries from [`CodexStatics`]
-/// and runs them through `inner` once per binary. Concurrent first calls
-/// for the same binary and query wait for one run, and a run or that wait
-/// happens off the Tokio worker ([`off_the_worker`]).
+/// A spawner that answers the static queries (`codex --version`, `codex
+/// debug models --bundled`, `claude --version`) from [`CodexStatics`] and
+/// runs them through its inner spawner once per binary. Concurrent first
+/// calls for the same binary and query wait for one run, and a run or that
+/// wait happens off the Tokio worker ([`off_the_worker`]). A bounded one
+/// ([`Self::bounded`]) runs a query on its own thread and waits for it at
+/// most its wait: a listing never stalls on a slow CLI. A query still
+/// running then fails with [`SpawnError::TimedOut`], which is not kept,
+/// and [`Self::pending`] says so; the run's answer is there for the next
+/// look.
 pub(crate) struct CachingSpawner<'a> {
-    inner: &'a dyn Spawner,
+    inner: Inner<'a>,
     statics: &'a CodexStatics,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+enum Inner<'a> {
+    Borrowed(&'a dyn Spawner),
+    Shared {
+        spawner: super::profile::SharedSpawner,
+        /// When the spawner's wait runs out, for all its queries together.
+        deadline: Option<Instant>,
+    },
 }
 
 impl<'a> CachingSpawner<'a> {
     pub(crate) fn new(inner: &'a dyn Spawner, statics: &'a CodexStatics) -> Self {
-        Self { inner, statics }
+        Self {
+            inner: Inner::Borrowed(inner),
+            statics,
+            pending: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// A spawner whose runs wait at most `wait` from now, all of them
+    /// together (`None`: as long as they take).
+    pub(crate) fn bounded(
+        spawner: super::profile::SharedSpawner,
+        statics: &'a CodexStatics,
+        wait: Option<Duration>,
+    ) -> Self {
+        Self {
+            inner: Inner::Shared {
+                spawner,
+                deadline: wait.map(|wait| Instant::now() + wait),
+            },
+            statics,
+            pending: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a query was still running when its wait ran out.
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn run_inner(
+        &self,
+        query: CliQuery,
+        env: &EnvView,
+    ) -> std::result::Result<SpawnOutput, SpawnError> {
+        match &self.inner {
+            Inner::Borrowed(inner) => inner.run(query, env),
+            Inner::Shared { spawner, .. } => spawner.run(query, env),
+        }
     }
 }
 
@@ -449,7 +537,7 @@ impl Spawner for CachingSpawner<'_> {
     fn run(&self, query: CliQuery, env: &EnvView) -> std::result::Result<SpawnOutput, SpawnError> {
         let program = find_program(query.program(), env).ok_or(SpawnError::NotFound)?;
         let Some(binary) = Binary::of(&program) else {
-            return self.inner.run(query, env);
+            return self.run_inner(query, env);
         };
         let key = (query, binary);
         let slot = {
@@ -462,26 +550,75 @@ impl Spawner for CachingSpawner<'_> {
             Arc::clone(answers.entry(key).or_default())
         };
         let retry_after = self.statics.retry_after;
-        // A standing answer that no run holds is read without leaving the
-        // worker.
-        if let Ok(answer) = slot.try_lock()
-            && let Some(answer) = answer.as_ref().filter(|answer| answer.stands(retry_after))
+        let mut state = lock(&slot.state);
+        // A standing answer is read without leaving the worker.
+        if let Some(answer) = state
+            .answer
+            .as_ref()
+            .filter(|answer| answer.stands(retry_after))
         {
             return answer.result.clone();
         }
-        off_the_worker(|| {
-            // The slot stays locked through the run, so a concurrent first
-            // call waits for this answer instead of starting its own.
-            let mut answer = lock(&slot);
-            if let Some(answer) = answer.as_ref().filter(|answer| answer.stands(retry_after)) {
-                return answer.result.clone();
+        let seen = state.runs;
+        let wait = match &self.inner {
+            Inner::Shared {
+                spawner,
+                deadline: Some(deadline),
+            } => {
+                if !state.running {
+                    state.running = true;
+                    let run = {
+                        let slot = Arc::clone(&slot);
+                        let spawner = Arc::clone(spawner);
+                        let env = env.clone();
+                        move || slot.finish(spawner.run(query, &env))
+                    };
+                    if let Err(error) = std::thread::Builder::new()
+                        .name("quip-cli-query".into())
+                        .spawn(run)
+                    {
+                        state.running = false;
+                        return Err(SpawnError::Start(error.kind()));
+                    }
+                }
+                Some(*deadline)
             }
-            let result = self.inner.run(query, env);
-            *answer = Some(Answer {
-                result: result.clone(),
-                at: Instant::now(),
-            });
-            result
+            _ if !state.running => {
+                // This call runs the query; a concurrent first call waits
+                // for its answer instead of starting its own.
+                state.running = true;
+                drop(state);
+                let result = off_the_worker(|| self.run_inner(query, env));
+                slot.finish(result.clone());
+                return result;
+            }
+            _ => None,
+        };
+        off_the_worker(|| {
+            while state.runs == seen {
+                state = match wait {
+                    None => slot
+                        .finished
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            self.pending
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            return Err(SpawnError::TimedOut);
+                        }
+                        slot.finished
+                            .wait_timeout(state, left)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0
+                    }
+                };
+            }
+            state
+                .answer
+                .as_ref()
+                .map_or(Err(SpawnError::TimedOut), |answer| answer.result.clone())
         })
     }
 }
@@ -662,6 +799,23 @@ impl ExternalProviders {
         settings: &ProvidersSettings,
         generation: u64,
     ) -> Arc<CodexResolution> {
+        self.codex_within(
+            environment,
+            settings,
+            generation,
+            Some(super::profile::RESOLVE_WAIT),
+        )
+    }
+
+    /// [`Self::codex`], waiting at most `wait` for a static `codex` query;
+    /// `None` waits for it.
+    fn codex_within(
+        &self,
+        environment: &ChatEnvironment,
+        settings: &ProvidersSettings,
+        generation: u64,
+        mut wait: Option<Duration>,
+    ) -> Arc<CodexResolution> {
         let settings = &settings.codex;
         {
             let mut cache = lock(&self.codex_cache);
@@ -670,10 +824,14 @@ impl ExternalProviders {
                 && cached.generation == generation
                 && cached.resolution.settings == *settings
             {
-                return Arc::clone(&cached.resolution);
+                if !cached.resolution.pending {
+                    return Arc::clone(&cached.resolution);
+                }
+                // The run is under way: look again without waiting.
+                wait = wait.map(|_| Duration::ZERO);
             }
         }
-        let resolution = Arc::new(self.resolve_codex(environment, settings));
+        let resolution = Arc::new(self.resolve_codex(environment, settings, wait));
         let mut cache = lock(&self.codex_cache);
         retain_fresh(&mut cache);
         cache.insert(
@@ -695,6 +853,7 @@ impl ExternalProviders {
         &self,
         environment: &ChatEnvironment,
         settings: &CodexProviderSettings,
+        wait: Option<Duration>,
     ) -> CodexResolution {
         let view = environment.view();
         let home = match codex_config::home(&view, &RealFs) {
@@ -737,10 +896,13 @@ impl ExternalProviders {
                 &home.path,
                 &mut credentials,
                 &mut facts,
+                wait,
             )
         };
+        let pending = state.is_checking();
         let mut resolution = CodexResolution::new(state, credentials, settings);
         resolution.pipe = facts;
+        resolution.pending = pending;
         resolution
     }
 
@@ -759,6 +921,7 @@ impl ExternalProviders {
         home: &Path,
         credentials: &mut Credentials,
         facts: &mut PipeFacts,
+        wait: Option<Duration>,
     ) -> CodexState {
         let home_label = facts.home_label.clone();
         let mut resolved = resolver::resolve(
@@ -802,6 +965,7 @@ impl ExternalProviders {
                         &provider_id,
                         PipeKind::Chatgpt,
                         facts,
+                        wait,
                     );
                 }
             }
@@ -812,7 +976,16 @@ impl ExternalProviders {
             TransportChoice::Pipe { kind } => {
                 facts.kind = Some(kind);
                 let provider_id = selection.resolved.provider.id.clone();
-                return self.pipe_endpoint(config, view, settings, home, &provider_id, kind, facts);
+                return self.pipe_endpoint(
+                    config,
+                    view,
+                    settings,
+                    home,
+                    &provider_id,
+                    kind,
+                    facts,
+                    wait,
+                );
             }
             TransportChoice::Blocked { block } => {
                 let (code, text) = selection.blocked(block, &home_label);
@@ -833,9 +1006,15 @@ impl ExternalProviders {
             resolver::Verdict::Ready(endpoint) => endpoint,
             verdict => return verdict_state(settings, &verdict, None),
         };
-        let spawner = ProcessSpawner::new(std::env::temp_dir());
-        let spawner = CachingSpawner::new(&spawner, &self.codex_statics);
+        let spawner = CachingSpawner::bounded(
+            Arc::new(ProcessSpawner::new(std::env::temp_dir())),
+            &self.codex_statics,
+            wait,
+        );
         let (catalog, _) = load_catalog(config, view, &spawner);
+        if spawner.pending() {
+            return checking_codex(settings);
+        }
         let listed = listing(
             config,
             &catalog.entries,
@@ -908,6 +1087,7 @@ impl ExternalProviders {
         provider_id: &str,
         kind: PipeKind,
         facts: &mut PipeFacts,
+        wait: Option<Duration>,
     ) -> CodexState {
         let (Some(pipe), Some(state)) = (self.pipes.pipe(home, &settings.pipe), self.pipes.state())
         else {
@@ -917,9 +1097,33 @@ impl ExternalProviders {
             };
         };
         facts.pipe = Some(Arc::clone(&pipe));
-        let spawner = ProcessSpawner::new(std::env::temp_dir());
-        let spawner = CachingSpawner::new(&spawner, &self.codex_statics);
+        // A version the pipe's gate refuses, such as one whose calibration
+        // failed or couldn't finish, is shown before a turn fails on it.
+        if let Some((code, text)) = pipe.standing_refusal() {
+            let code = [
+                quip_models::wire::codex_pipe::CALIBRATION_FAILED,
+                quip_models::wire::codex_pipe::CALIBRATION_UNFINISHED,
+                quip_models::wire::codex_pipe::VERSION_BLOCKED,
+            ]
+            .into_iter()
+            .find(|known| *known == code)
+            .unwrap_or(quip_models::wire::codex_pipe::VERSION_BLOCKED);
+            let text = if text.ends_with('.') {
+                text
+            } else {
+                format!("{text}.")
+            };
+            return CodexState::Unavailable { code, text };
+        }
+        let spawner = CachingSpawner::bounded(
+            Arc::new(ProcessSpawner::new(std::env::temp_dir())),
+            &self.codex_statics,
+            wait,
+        );
         let (catalog, _) = load_catalog(config, view, &spawner);
+        if spawner.pending() {
+            return checking_codex(settings);
+        }
         let listed = listing(
             config,
             &catalog.entries,
@@ -989,7 +1193,12 @@ impl ExternalProviders {
         settings: &ProvidersSettings,
         generation: u64,
     ) {
-        let resolution = self.codex(environment, settings, generation);
+        let mut resolution = self.codex(environment, settings, generation);
+        if resolution.pending {
+            // A listing went on without a static `codex` query's answer:
+            // the request waits for it.
+            resolution = self.codex_within(environment, settings, generation, None);
+        }
         let Some((pipe, home_label)) = resolution.pending_login() else {
             return;
         };
@@ -1209,6 +1418,42 @@ fn verdict_state(
             code: reason.code,
             text,
         },
+    }
+}
+
+/// The reason code of a resolution made while a static `codex` query was
+/// still running.
+pub(crate) const CODEX_CHECKING_CLI: &str = quip_types::CHECKING_CODES[2];
+
+/// The short state a chat shows while `codex --version` or its bundled
+/// catalog is still being read: hidden under `auto`, which may find nothing
+/// to list, and unavailable under `on`. The next look has the answer.
+fn checking_codex(settings: &CodexProviderSettings) -> CodexState {
+    let text = "Quip is still asking `codex` for its version and models; they are listed once \
+                it answers."
+        .to_owned();
+    if settings.enabled == ProviderEnabled::Auto {
+        CodexState::Disabled {
+            code: CODEX_CHECKING_CLI,
+            text,
+        }
+    } else {
+        CodexState::Unavailable {
+            code: CODEX_CHECKING_CLI,
+            text,
+        }
+    }
+}
+
+impl CodexState {
+    /// Whether it was made while a static `codex` query was still running.
+    fn is_checking(&self) -> bool {
+        match self {
+            Self::Disabled { code, .. } | Self::Unavailable { code, .. } => {
+                *code == CODEX_CHECKING_CLI
+            }
+            Self::Ready(_) => false,
+        }
     }
 }
 
@@ -1966,6 +2211,61 @@ mod tests {
 
     /// A `codex` file on the returned `PATH`, which nothing runs: the
     /// spawners under test answer for it.
+    /// A listing never waits long for a slow `codex`: with `codex
+    /// --version` still running after [`super::super::profile::RESOLVE_WAIT`],
+    /// Codex shows the short checking state (hidden under `auto`) and the
+    /// next look resolves again; a request for a Codex model waits for the
+    /// answer.
+    #[test]
+    fn a_slow_codex_leaves_a_listing_checking_and_a_request_waits() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let program = bin.join("codex");
+        std::fs::write(
+            &program,
+            "#!/bin/sh
+sleep 2
+echo 'codex-cli 0.177.3'
+",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = root.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.toml"), GATEWAY).unwrap();
+        let environment = ChatEnvironment::stored(
+            EnvironmentId::new(),
+            root.path().to_owned(),
+            [
+                ("CODEX_HOME", home.to_str().unwrap()),
+                ("PATH", &format!("{}:/usr/bin:/bin", bin.to_str().unwrap())),
+                ("GATEWAY_KEY", BEARER),
+            ]
+            .into_iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect(),
+        );
+        let providers = ExternalProviders::default();
+        let started = Instant::now();
+        let listed = providers.codex(&environment, &enabled(ProviderEnabled::Auto), 0);
+        assert!(started.elapsed() < Duration::from_millis(1_800));
+        assert!(listed.pending);
+        assert!(listed.is_disabled());
+        assert!(listed.status().is_checking());
+        // Under `on` it is a short state, not a failure.
+        let on = providers.codex(&environment, &enabled(ProviderEnabled::On), 1);
+        assert_eq!(on.status().state, ProviderState::Unavailable);
+        assert!(on.status().is_checking());
+        assert!(started.elapsed() < Duration::from_millis(2_800));
+        // A request waits for the answer, which is final.
+        let settled =
+            providers.codex_within(&environment, &enabled(ProviderEnabled::Auto), 0, None);
+        assert!(!settled.pending);
+        assert!(!settled.status().is_checking(), "{:?}", settled.status());
+    }
+
     fn fake_codex(root: &Path) -> (PathBuf, EnvView) {
         let bin = root.join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -2082,6 +2382,47 @@ mod tests {
             }
             assert_eq!(counting.runs(), 1, "{answer:?}");
         }
+    }
+
+    /// A bounded spawner leaves a slow query running on its own thread and
+    /// says so; the run's answer is there for the next call, without a
+    /// second run.
+    #[test]
+    fn a_bounded_query_goes_on_without_a_slow_answer_and_finds_it_later() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, env) = fake_codex(root.path());
+        let counting = Arc::new(Counting {
+            delay: Duration::from_millis(400),
+            ..Counting::new(Ok(output()))
+        });
+        let statics = CodexStatics::default();
+        let started = Instant::now();
+        let bounded = CachingSpawner::bounded(
+            Arc::clone(&counting) as super::super::profile::SharedSpawner,
+            &statics,
+            Some(Duration::from_millis(50)),
+        );
+        assert_eq!(
+            bounded.run(CliQuery::CodexVersion, &env),
+            Err(SpawnError::TimedOut)
+        );
+        assert!(bounded.pending());
+        assert!(started.elapsed() < Duration::from_millis(300));
+        // An unbounded call waits for the same run.
+        let waiting = CachingSpawner::bounded(
+            Arc::clone(&counting) as super::super::profile::SharedSpawner,
+            &statics,
+            None,
+        );
+        assert_eq!(waiting.run(CliQuery::CodexVersion, &env), Ok(output()));
+        assert!(!waiting.pending());
+        let later = CachingSpawner::bounded(
+            Arc::clone(&counting) as super::super::profile::SharedSpawner,
+            &statics,
+            Some(Duration::ZERO),
+        );
+        assert_eq!(later.run(CliQuery::CodexVersion, &env), Ok(output()));
+        assert_eq!(counting.runs(), 1);
     }
 
     #[test]

@@ -1153,6 +1153,106 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
     }).await.expect("attachment and template retry must finish");
 }
 
+/// A run that ended between two polls, as a chat's first turn can, is
+/// asked for its last preview once, and that preview's provider notices
+/// reach the app: the daemon counts a one-time notice as shown only once a
+/// client has it.
+#[tokio::test]
+async fn a_run_that_ended_between_polls_hands_over_its_notices() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let run = Run {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            epoch: 1,
+            state: RunState::Running,
+            reason: None,
+            pause_requested: false,
+            pause_reason: None,
+            final_response: None,
+            model_retry: None,
+        };
+        let lease = run.lease();
+        let notice = "Quip is using your Codex login through the Codex pipe.";
+        // The run's reply moved the branch on: the history follows the
+        // notices, which then sit above the reply.
+        let mut served_branch = branch.clone();
+        served_branch.context_revision += 1;
+        let served_session = session.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut previews = 0;
+            loop {
+                let request = read_request(&mut stream).await;
+                let result = match &request.action {
+                    ClientAction::GetSession { .. } => {
+                        ServerResult::Session(served_session.clone())
+                    }
+                    ClientAction::GetBranch { .. } => ServerResult::Branch(served_branch.clone()),
+                    ClientAction::ReadBranch { .. } => ServerResult::Nodes(Vec::new()),
+                    ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
+                    ClientAction::GetQueuedInputs { .. } => ServerResult::QueuedInputs(Vec::new()),
+                    ClientAction::GetTurnPreview { run_id, after } => {
+                        assert_eq!((*run_id, after), (lease.run_id, &None));
+                        previews += 1;
+                        ServerResult::TurnPreview(Some(TurnPreview {
+                            lease,
+                            stream_id: "stream".into(),
+                            revision: 3,
+                            phase: TurnPhase::Generating,
+                            text: "done".into(),
+                            thinking: String::new(),
+                            tools: Vec::new(),
+                            usage: TokenUsage::default(),
+                            truncated: false,
+                            notices: vec![notice.into()],
+                            text_offset: 0,
+                            thinking_offset: 0,
+                            settings_keys: None,
+                            wait: None,
+                        }))
+                    }
+                    _ => break,
+                };
+                reply(&mut stream, &request, result).await;
+            }
+            previews
+        });
+        let (updates, mut rx) = mpsc::channel(64);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+        worker.attached = Some(session);
+        worker.branch = Some(branch);
+        worker.run = Some(run);
+        let _ = worker.refresh().await;
+        assert_eq!(worker.run, None);
+        drop(worker);
+        let mut handed = Vec::new();
+        let mut order = Vec::new();
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::EndedRunNotices {
+                    lease: ended,
+                    notices,
+                } => {
+                    order.push("notices");
+                    handed.push((ended, notices));
+                }
+                Update::History { .. } => order.push("history"),
+                _ => {}
+            }
+        }
+        assert_eq!(handed, [(lease, vec![notice.to_owned()])]);
+        assert_eq!(order, ["notices", "history"]);
+        assert_eq!(server.await.unwrap(), 1);
+    })
+    .await
+    .expect("the ended run's refresh must finish");
+}
+
 #[tokio::test]
 async fn external_branch_selection_discards_previous_branch_run() {
     tokio::time::timeout(Duration::from_secs(5), async {

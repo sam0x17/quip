@@ -75,7 +75,13 @@ mod server;
 pub mod providers {
     pub use crate::execution::external::checks::*;
     pub use crate::execution::external::codex_report::*;
+    pub use crate::execution::external::gateway::{
+        ROUTE_TTL as CLAUDE_GATEWAY_ROUTE_TTL, ROUTES_FILE as CLAUDE_GATEWAY_ROUTES_FILE,
+        RememberedRoute as ClaudeGatewayRoute, RouteKey as ClaudeGatewayRouteKey,
+        claude_gateway_lines, claude_gateway_route, date_of,
+    };
     pub use crate::execution::external::report::*;
+    pub use crate::execution::external::rows::*;
     pub use quip_external_config::claude::transport::{
         LoginKind as ClaudeLoginKind, SessionEnabled as ClaudeSessionEnabled, SessionHint,
         SessionPlan, SessionProfile, SettingSources, TransportChoice as ClaudeTransportChoice,

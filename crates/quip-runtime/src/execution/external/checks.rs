@@ -1084,7 +1084,10 @@ pub(crate) async fn recheck(
                     if let Some(state) = shared.sessions.root() {
                         report.set_session_state(state.to_owned());
                     }
-                    let (checks, _) = claude_checks(&mut report, &spawner, Mode::Check).await;
+                    let (mut checks, _) = claude_checks(&mut report, &spawner, Mode::Check).await;
+                    // A Recheck starts the chat's gateway route over, and
+                    // says so.
+                    checks.extend(shared.gateway.lines(&report, true));
                     let login = LoginAnswer::Claude(report.login().cloned());
                     (report.provenance(), checks, Some(login))
                 }

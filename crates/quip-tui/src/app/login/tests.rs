@@ -978,3 +978,62 @@ fn the_plan_usage_of_a_codex_pipe_model_stays_out_of_the_footer() {
     assert!(shown.contains("gpt-5.5"), "{shown}");
     assert!(!shown.contains("plan 12%"), "{shown}");
 }
+
+/// A provider whose status waits on a CLI query shows a muted short state,
+/// never an error, and a gateway route reads as one phrase.
+#[test]
+fn a_checking_provider_is_a_short_state_and_a_gateway_route_one_phrase() {
+    let (actions, _messages) = mpsc::channel(8);
+    let mut app = attached();
+    let checking = status(
+        ExternalProviderId::Claude,
+        ProviderState::Unavailable,
+        "claude.checking_login",
+        "Quip is still asking Claude Code which login it uses; its models are listed once it \
+         answers.",
+        Vec::new(),
+    );
+    let codex = status(
+        ExternalProviderId::Codex,
+        ProviderState::Disabled,
+        "codex.checking_cli",
+        "Quip is still asking `codex` for its version and models; they are listed once it \
+         answers.",
+        Vec::new(),
+    );
+    assert_eq!(status_phrase(&checking), "checking (claude.checking_login)");
+    assert_eq!(status_phrase(&codex), "checking (codex.checking_cli)");
+    let spans = suffix(&checking);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].content, " • checking login…");
+    assert_eq!(spans[0].style, role("muted"));
+    assert_eq!(suffix(&codex)[0].content, " • checking the CLI…");
+    with_providers(&mut app, vec![checking, codex]);
+    app.command("/login", &actions);
+    let dialog = dialog(&app);
+    assert!(
+        dialog
+            .iter()
+            .any(|line| line == " → Claude • checking login…"),
+        "{dialog:?}"
+    );
+
+    let mut routed = status(
+        ExternalProviderId::Claude,
+        ProviderState::Ready,
+        "",
+        "",
+        Vec::new(),
+    );
+    routed.endpoint = "gw.example".into();
+    routed.transport = Some(quip_types::ProviderTransport {
+        transport: "claude-session".into(),
+        kind: "gateway_refused".into(),
+        login: "claude CLI session (gateway refuses direct requests)".into(),
+        plan_usage: None,
+    });
+    assert_eq!(
+        status_phrase(&routed),
+        "ready: claude CLI session (gateway refuses direct requests) via gw.example"
+    );
+}

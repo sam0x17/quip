@@ -72,7 +72,12 @@ use std::{
 };
 use tokio::process::Command;
 
-/// The Codex versions the pipe was tested with (CP §12.3).
+/// The Codex versions the pipe was tested with (CP §12.3): those its
+/// real-binary calibration gate (`tests/codex_pipe_real.rs`) passed on. It
+/// is its own list: [`quip_external_config::codex::TESTED_CODEX_VERSIONS`]
+/// names the versions whose configuration reading the profiles gate passed
+/// on, and 0.177.3 is there but not here, since an unreachable provider
+/// took it longer than calibration allows.
 pub const TESTED_CODEX_PIPE: &[&str] = &["0.175.0"];
 
 /// The oldest Codex version the pipe runs on (CP §12.3).
@@ -1333,6 +1338,8 @@ mod tests {
         let version = |text: &str| CodexVersion::parse(text).unwrap();
         assert!(tested(&version("0.175.0")));
         assert!(!tested(&version("0.176.0")));
+        // The configuration's tested list doesn't make a version tested here.
+        assert!(!tested(&version("0.177.3")));
         assert!(too_old(&version("0.174.9")));
         assert!(!too_old(&version("0.175.0")));
         assert!(!too_old(&version("0.180.0")));

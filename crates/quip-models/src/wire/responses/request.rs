@@ -21,6 +21,9 @@
 //!   never sent, as Codex sends none.
 //! - Call ids and history tool names the API would refuse become stable
 //!   hashes ([`crate::wire::ids`]).
+//! - A tool's top-level `oneOf`, `anyOf` or `allOf` is folded into its
+//!   schema and description, as for the Messages API ([`crate::wire::tools`]).
+//!   Quip still validates a call's arguments against the original schema.
 
 use crate::{
     AssistantPart, CompletionRequest, ErrorKind, ImageSource, ModelError, RequestMessage, Result,
@@ -30,6 +33,7 @@ use crate::{
     wire::{
         ids::{wire_call_id, wire_tool_name},
         seals::{SealMemory, seal_key},
+        tools::api_tool,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -196,6 +200,7 @@ pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Resp
             .tools
             .iter()
             .map(|tool| {
+                let tool = api_tool(tool);
                 json!({
                     "type": "function",
                     "name": tool.name,

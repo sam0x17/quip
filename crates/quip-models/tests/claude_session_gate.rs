@@ -12,18 +12,25 @@
 mod support;
 
 use quip_external_config::{
-    EnvView,
+    EnvView, Secret,
     claude::{
+        credentials::{
+            AuthPlan, BaseUrl, Billing, ClaudeEndpoint, Credential, Origin, TransportEnv,
+        },
+        env::EnvSource,
         models::{ModelSource, ResolvedClaudeModel},
         transport::LoginKind,
     },
+    command::CredentialValue,
 };
 use quip_models::{
     AssistantPart, CompletionRequest, ErrorKind, ImageSource, ModelError, ModelEvent,
     ModelProvider, RequestMessage, ToolCall, TransientCause, UserContent,
     external::http::EndpointKey,
     wire::{
-        anthropic::model::ModelTraits,
+        anthropic::{
+            AnthropicProvider, AnthropicSettings, RefusalFallback, RefusalRoute, model::ModelTraits,
+        },
         claude_session::{
             Audit, CALIBRATION_FAILED, CalibrationRecord, ClaudeSessionGate, ClaudeSessionHost,
             ClaudeSessionProvider, ClaudeSessionSettings, DRIFT_BLOCKED, Drift, Finding,
@@ -778,6 +785,116 @@ async fn a_step_without_tools_passes_the_audit_whatever_the_shape_records() {
     for request in rig.fake.requests() {
         assert!(request.json().get("tools").is_none());
     }
+    assert!(rig.records()[0].1.passed);
+}
+
+/// The Claude gateway fallback's runtime side, reduced to one route: every
+/// refused request goes to the claude-session step it holds.
+struct ToSession(ModelProvider);
+
+impl RefusalFallback for ToSession {
+    fn served_before(&self) -> bool {
+        false
+    }
+
+    fn served(&self) {}
+
+    fn refused(&self, _host: &str) -> Option<RefusalRoute> {
+        Some(RefusalRoute {
+            provider: self.0.clone(),
+            permit: None,
+            answered: Box::new(Vec::new),
+        })
+    }
+}
+
+/// A custom Claude endpoint at `base`, with an API key, as a gateway's
+/// chats send to it directly.
+fn gateway_endpoint(base: &str) -> ClaudeEndpoint {
+    ClaudeEndpoint {
+        base_url: BaseUrl::parse(base).unwrap(),
+        base_url_origin: None,
+        auth: AuthPlan {
+            bearer: None,
+            api_key: Some(Credential {
+                value: CredentialValue::Fixed(Secret::new("quip-test-not-a-key")),
+                origin: Origin {
+                    variable: "ANTHROPIC_API_KEY",
+                    source: EnvSource::Shell,
+                },
+            }),
+        },
+        headers: Vec::new(),
+        betas: Vec::new(),
+        transport: TransportEnv::default(),
+        billing: Billing::Metered,
+    }
+}
+
+/// A gateway that refuses Quip's direct requests hands the refused request
+/// to the claude-session step as the executor built it, so the step lists
+/// the chat's saved tool selection to Claude Code: the same tools the
+/// gateway was sent, and none for a chat saved with `--no-tools`. The
+/// step's audit expects that list, and a tool-less step passes it whether
+/// Claude Code's shape leaves the tools out or not, so the fallback never
+/// blocks the binary for every chat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_gateway_request_runs_the_session_step_with_the_chats_tools() {
+    let rig = Rig::new().await;
+    let gateway = FakeAnthropic::start().await;
+    let mut tooled = conversation();
+    tooled.tools = vec![ToolDefinition {
+        name: "read".into(),
+        description: "Read a file.".into(),
+        parameters: json!({"type": "object", "properties": {"path": {"type": "string"}},
+            "required": ["path"]}),
+    }];
+    let names = |body: Value| {
+        body.get("tools").map(|tools| {
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    for (scenario, request, expected) in [
+        ("text", conversation(), None),
+        ("untooled_shape", conversation(), None),
+        ("text", tooled, Some(vec!["read".to_owned()])),
+    ] {
+        let direct = ModelProvider::from(
+            AnthropicProvider::new(
+                gateway_endpoint(&gateway.base_url()),
+                AnthropicSettings::new(MODEL, traits(MODEL)),
+            )
+            .unwrap()
+            .with_fallback(Arc::new(ToSession(ModelProvider::from(
+                rig.provider(scenario),
+            )))),
+        );
+        // A body that names Claude Code is a refusal at once.
+        gateway.push(anthropic::error(
+            503,
+            "api_error",
+            "This gateway serves Claude Code only",
+        ));
+        rig.fake.push(anthropic::text(MODEL, "Noon."));
+        let mut stream = direct.stream(request).await.unwrap();
+        while stream.next_event().await.unwrap().is_some() {}
+        assert_eq!(stream.into_result().unwrap().text, "Noon.", "{scenario}");
+        let refused = gateway.requests().last().unwrap().json();
+        assert_eq!(names(refused), expected, "{scenario}");
+        let sent = rig.fake.requests().last().unwrap().json();
+        assert_eq!(names(sent), expected, "{scenario}");
+    }
+    // No step's audit found a changed tool list: the binary still serves
+    // the next step.
+    rig.fake.push(anthropic::text(MODEL, "Noon."));
+    let step = run(&rig.provider("untooled_shape")).await;
+    assert!(step.result.is_ok(), "{:?}", step.result);
+    assert_eq!(step.report.audit.unwrap().findings, []);
     assert!(rig.records()[0].1.passed);
 }
 

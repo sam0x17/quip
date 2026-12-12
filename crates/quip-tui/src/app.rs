@@ -1615,26 +1615,13 @@ impl App {
                     return;
                 };
                 let running = matches!(run.state, RunState::Running | RunState::Waiting);
-                // A provider notice goes in the transcript once per run
-                // attempt, however many previews carry it, even when the
-                // run ended before its preview arrived: the daemon counts
-                // it as shown once this client has it (CP §3.4).
-                let (lease, shown) = &mut self.preview_notices;
-                if *lease != Some(preview.lease) {
-                    *lease = Some(preview.lease);
-                    shown.clear();
-                }
-                for notice in &preview.notices {
-                    if !shown.contains(notice) {
-                        shown.push(notice.clone());
-                        self.transcript.add_notice(notice.clone(), false);
-                    }
-                }
+                self.run_notices(preview.lease, &preview.notices);
                 if running {
                     self.note_wait(&preview);
                     self.preview = Some(preview);
                 }
             }
+            Update::EndedRunNotices { lease, notices } => self.run_notices(lease, &notices),
             Update::ActiveEphemeral(active) => {
                 if self.screen == Screen::Picker {
                     let selected = self
@@ -3632,6 +3619,78 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    /// While Quip is still asking `claude` which login it uses, `/model`
+    /// says so in one muted line, with no advice to run a check, and lists
+    /// no Claude row; a gateway route names the claude CLI session once.
+    #[test]
+    fn a_provider_still_checking_shows_a_short_state_and_a_gateway_route_its_session() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Unavailable,
+            code: "claude.checking_login".into(),
+            guidance: "Quip is still asking Claude Code which login it uses; its models are \
+                       listed once it answers."
+                .into(),
+            credentials: Vec::new(),
+            endpoint: String::new(),
+            transport: None,
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, _messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        let text = panel_text(&app, 200);
+        assert!(text.contains("  Claude • checking login…"), "{text}");
+        assert!(!text.contains("unavailable"), "{text}");
+        assert!(!text.contains("quip provider check"), "{text}");
+
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.models.push(quip_types::ChatModel {
+            id: "claude/claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            provider: "Claude".into(),
+            external: Some(quip_types::ExternalModelInfo {
+                provider_id: ExternalProviderId::Claude,
+                wire_model: "claude-opus-5-5".into(),
+                api_window: 200_000,
+                efforts: Vec::new(),
+                default_effort: None,
+                image_tier: None,
+                billing: quip_types::Billing::Unknown,
+                endpoint_label: "gw.example".into(),
+                via: None,
+                untested: false,
+            }),
+            ..Default::default()
+        });
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: Vec::new(),
+            endpoint: "gw.example".into(),
+            transport: Some(quip_types::ProviderTransport {
+                transport: "claude-session".into(),
+                kind: "gateway_refused".into(),
+                login: "claude CLI session (gateway refuses direct requests)".into(),
+                plan_usage: None,
+            }),
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, _messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 200);
+        let expected = "via gw.example, claude CLI session (gateway refuses direct requests).";
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        assert_eq!(text.matches("gw.example").count(), 1, "{text}");
     }
 
     #[test]
@@ -6387,6 +6446,33 @@ mod tests {
         let text = screen(&terminal).join("\n");
         assert_eq!(text.matches("Quip is using").count(), 1, "{text}");
         assert!(!text.contains("stale"), "{text}");
+    }
+
+    /// The notices of a run that ended between two polls, which the
+    /// network loop fetches from the run's last preview, go in the
+    /// transcript once, though the run is gone.
+    #[test]
+    fn an_ended_runs_notices_show_once_without_the_run() {
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Run(None));
+        let notice = "Claude gateway 127.0.0.1 refuses Quip's direct requests; using the claude CLI session instead.";
+        for _ in 0..2 {
+            app.update(Update::EndedRunNotices {
+                lease: run.lease(),
+                notices: vec![notice.into()],
+            });
+        }
+        assert!(app.preview.is_none());
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let text = screen(&terminal).join("\n");
+        assert_eq!(
+            text.matches("refuses Quip's direct requests").count(),
+            1,
+            "{text}"
+        );
     }
 
     #[test]

@@ -487,7 +487,7 @@ default = ["read", "grep"]
 exclude = ["mcp__github__*"]
 
 [providers.claude]
-enabled = "auto"
+enabled = "off"
 
 [security]
 untrusted_content = "prompt"

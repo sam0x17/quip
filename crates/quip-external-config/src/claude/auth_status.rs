@@ -6,7 +6,7 @@
 //! as labels. Account fields (`email`, `orgId`, `orgName`,
 //! `subscriptionType` and the rest) are skipped by the parser and never
 //! stored. Values come from the fixtures Claude Code 2.1.340 printed
-//! (`fixtures/claude-2.1.340/auth-status`).
+//! (`fixtures/claude-2.1.341/auth-status`).
 
 use super::settings::plain_label;
 use crate::{EnvView, ExplicitQuery, SpawnError, Spawner, scrub::Scrubber};

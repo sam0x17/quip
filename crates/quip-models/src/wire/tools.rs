@@ -1,11 +1,13 @@
-//! Tools as the Messages API takes them.
+//! Tools as the hosted APIs take them.
 //!
-//! The API refuses `oneOf`, `anyOf` and `allOf` at the top level of a
-//! tool's `input_schema` with a 400 ("input_schema does not support oneOf,
+//! The Messages API refuses `oneOf`, `anyOf` and `allOf` at the top level of
+//! a tool's `input_schema` with a 400 ("input_schema does not support oneOf,
 //! allOf, or anyOf at the top level"), and Quip's own `read` and
 //! `agent_wait` tools, the child's `git_worktree` and any MCP or extension
-//! tool may have one. [`api_tool`] removes them, as Claude Code 2.1.341 does
-//! for an MCP tool:
+//! tool may have one. The Responses API's function tools take the same JSON
+//! Schema subset, so a direct Responses request folds them too rather than
+//! count on a backend accepting them. [`api_tool`] removes them, as Claude
+//! Code 2.1.341 does for an MCP tool:
 //!
 //! - `oneOf` and `anyOf` go into the description as one sentence naming each
 //!   alternative's required parameters, in Claude Code's words for `oneOf`
@@ -18,19 +20,23 @@
 //! - `allOf` merges its schemas' properties and required lists into the
 //!   top level.
 //!
-//! Nested combinators are left alone. The claude-session transport lists
-//! the same definitions to Claude Code (CT §7), which then has nothing to
-//! rewrite, so its request and the audit's expectation agree. Quip still
-//! validates a call's arguments against the original schema.
+//! Nested combinators are left alone. The Messages API, the claude-session
+//! transport and the direct Responses API use it. The claude-session
+//! transport lists the same definitions to Claude Code (CT §7), which then
+//! has nothing to rewrite, so its request and the audit's expectation agree.
+//! The Codex pipe does not: Codex wraps each tool unchanged in its `quip`
+//! namespace, which its backend accepted live with the combinator, and the
+//! pipe's audit compares Codex's record with the definitions as sent. Quip
+//! still validates a call's arguments against the original schema.
 
 use quip_types::ToolDefinition;
 use serde_json::{Map, Value, json};
 
-/// The combinators the API refuses at the top level of `input_schema`.
+/// The combinators the APIs refuse at the top level of a tool's schema.
 pub const TOP_LEVEL_COMBINATORS: [&str; 3] = ["oneOf", "anyOf", "allOf"];
 
-/// `tool` as the Messages API takes it: unchanged unless its schema has a
-/// top-level `oneOf`, `anyOf` or `allOf`.
+/// `tool` as the Messages and Responses APIs take it: unchanged unless its
+/// schema has a top-level `oneOf`, `anyOf` or `allOf`.
 pub fn api_tool(tool: &ToolDefinition) -> ToolDefinition {
     let Some(schema) = tool.parameters.as_object() else {
         return tool.clone();
