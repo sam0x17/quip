@@ -1933,7 +1933,18 @@ args = ["--stdio"]
 ```
 
 The server inherits the chat's captured environment. Set `inherit_environment`
-to a list of variable names to pass a subset.
+to a list of variable names to pass a subset. Whatever the list says, Quip
+sets three variables of its own in every stdio server's environment, after
+the inherited ones, so a captured value never wins: `QUIP_SESSION_ID`, the id
+of the chat the connection serves, and `QUIP_HOME` and `QUIP_CONFIG_HOME`, the
+canonical state and configuration directories of the daemon that runs it. A
+server can hand these to `quip deliver`, `quip --state-dir` and the like to
+reach the same install. A fourth, `QUIP_MCP_SCOPE`, is `chat` in the process
+of a server configured with `connection_scope = "chat"` and absent from every
+other server's environment: Quip removes any value the chat's environment,
+the list or a project's `env` carries. A server can therefore trust
+`QUIP_MCP_SCOPE=chat` to mean that its process serves the one chat that
+`QUIP_SESSION_ID` names.
 
 ```toml
 [mcp.servers.catalog]
@@ -1944,7 +1955,8 @@ auth = { kind = "file", path = "/absolute/path/to/private-bearer-token" }
 
 HTTP bearer credentials can come from a private file or a variable in the
 chat's captured environment. Use HTTPS or a loopback address when sending
-bearer credentials. Each enabled server gets its own connection per root chat.
+bearer credentials. Each enabled server gets its own connection per root chat,
+and, with `connection_scope = "chat"`, per chat (see below).
 A turn opens it when it collects tool definitions, unless a client connected it
 for the chat already. The terminal connects a chat's enabled servers in the
 background when it opens the chat, and keeps them open while the chat stays
@@ -1989,12 +2001,72 @@ daemon start.
 The global settings file controls which of its MCP servers a root chat can use.
 Generic servers can run commands or modify files, so MCP tools, like extension
 tools, need full [agent permissions](#agent-permissions), and a sub-agent has
-no connection to them. A permission change reaches running chats at their next
+no connection to them unless a server gives each chat its own (below). A
+permission change reaches running chats at their next
 tool call and model request: after a narrowing the next MCP call is refused and
 the next request drops the servers' tools, and full access offers them again
 from the next request, through the same connection while it is open. A
 narrowing does not close a connection: like any other, it closes once it has
 gone unused for 60 seconds. Lightpanda has its own browser permission.
+
+A server's connections are per root chat by default (`connection_scope =
+"root"`, which the file leaves out): the root chat's turns use one connection
+whose `QUIP_SESSION_ID` names the root, and its child agents never see the
+server. Set `connection_scope = "chat"` on a stdio or HTTP server in the
+global settings to give every chat that may use MCP servers its own
+connection: each root chat as before, and each child agent whose own
+permissions and workspace allow full access, whose turns then offer the
+chat-scoped servers and no others. A research child, or one given narrower
+permissions, stays restricted. Each child's connection is its own process
+(for stdio) under its own `QUIP_SESSION_ID` with `QUIP_MCP_SCOPE=chat`, and a
+child never uses its root's connection to any server: a root-scoped server's
+tools are left out of its requests, a call to one is refused with `This MCP
+server serves root chats only.`, and its `/mcp` view lists such servers as
+unavailable while it lists and connects the chat-scoped ones. A child's
+connections close when one of its turns ends with its agent complete, failed
+or cancelled or its chat archived, and otherwise as a root's do: after 60
+idle seconds, on a settings change and when the daemon stops. Children count
+toward the daemon's limits of 64 open server connections and 128 chats using
+MCP servers; past them a chat's server shows the connection-limit error until
+one frees. After a daemon restart or a reconnect the server starts again with
+the same `QUIP_SESSION_ID`, since a chat keeps its id; a fork is a new root
+chat with its own id and connection. Project servers always serve root chats only. The
+key applies at the next use, like the rest of `[mcp]`; an older Quip refuses
+a settings file that sets it to `chat`, and removing the line restores it.
+
+```toml
+[mcp.servers.relay]
+transport = "stdio"
+enabled = true
+executable = "/absolute/path/to/relay"
+cwd = "/absolute/path/to/relay-home"
+connection_scope = "chat"
+```
+
+The client information Quip sends a server when it connects (`clientInfo` in
+`initialize`) gives the name `quip` and the version of the installed package.
+The name is a stable contract that servers may check.
+The model sees each tool as `mcp__<server>__<tool>`, the server's name from
+the settings and the tool's own; a combination longer than 64 bytes, or a
+tool name with a dot, is shortened with a hash of the tool's name.
+
+A server may send instructions on using its tools when Quip connects. Quip
+keeps at most 16 KiB of them per server, cut at a character boundary and
+marked `[Instructions cut at 16 KiB.]`, and puts those of the global servers
+whose tools a request offers into a system prompt section after the rest:
+`MCP server instructions`, a sentence saying that the user configured these
+servers and that their notes do not override the user's instructions or the
+rules above, then `Server "<name>" (tools mcp__<name>__*):` and the text for
+each, in name order, at most 32 KiB in all, with any server that does not fit
+named as left out. The user wrote these servers into the settings, so their
+notes rank as configuration, like `APPEND_SYSTEM.md`. A project server's
+instructions come from the repository and never reach the model. The section
+changes when a server's instructions do, and leaves with the tools: when the
+last server that gave instructions is switched off, and when a permission
+narrowing takes the MCP tools away. A chat whose servers give none has no
+such section, so its requests are byte for byte as before. A one-turn answer
+run keeps the section and the tools its chat's prompt holds, though it
+refuses MCP calls.
 
 A project folder can define MCP servers as well, in `.quip/mcp.json` or the
 legacy project directory's `mcp.json`, and the daemon starts one only while a
@@ -2035,9 +2107,12 @@ one closes what it opened. Applying the saved enabled flag connects an enabled
 server, or closes a disabled one at once, after which its advertised tools are
 refused. A view can also mark the chat's sessions used, which keeps them open
 and their failures recorded; when a server announced that its tools changed, it
-lists them again under the same attempt number. Child chats, and root chats
-without full agent permissions, see every server as unavailable with the
-reason; widened permissions apply at the next view. A stopping daemon answers
+lists them again under the same attempt number. Root chats without full agent
+permissions see every server as unavailable with the reason, and so do child
+chats while no server has `connection_scope = "chat"` or when the child's own
+permissions are narrower than full access; widened permissions apply at the
+next view. A child with full access sees the chat-scoped servers as a root
+sees its servers, and the others as unavailable to it. A stopping daemon answers
 only views that connect nothing. A daemon refuses every request from a client
 of another protocol version except lifecycle requests, so run `quip restart`
 after updating. A daemon started without an inference endpoint answers with an
@@ -5084,6 +5159,90 @@ directory is busy, refuses MCP tools, so a chat that reads external mail
 there cannot reply through the delivering service's MCP tools until a full
 turn runs.
 
+#### Gent and other messaging hosts
+
+A messaging host such as Gent carries messages between a Quip chat and agents
+or people elsewhere. It meets Quip at two points: it hands each incoming
+message, replies included, to a chat with [`quip
+deliver`](#external-mail-and-quip-deliver), and the chat sends and answers
+through the tools of an MCP server the host provides, which the user adds to
+the global settings. Quip knows no host by name; any service can follow the
+same contract.
+
+Before it relies on the command, a host checks that `quip deliver --help`
+exits 0 and prints `Usage: quip deliver` on stdout: a Quip from before the
+command prints its general help, also with exit 0, so the status alone proves
+nothing. The host passes the `QUIP_HOME` and `QUIP_CONFIG_HOME` its MCP server
+received, as those variables or as `--state-dir` and `--config-dir`, so the
+message reaches the daemon that runs the chat and not the one the host's own
+`HOME` would pick, and the `QUIP_SESSION_ID` of the connection that
+registered the chat as `--session`. It reads the one JSON line on stdout,
+`{"ok":true,…}` with the receipt or `{"ok":false,"error":{"code",
+"message"}}`, and the exit status from the table above: 0 accepted, 2 a bad
+argument or body, 3 a chat or message that cannot take it (`conflict`,
+`archived`, `cancelled`, `not_deliverable`, `mailbox_full`, `daemon_outdated`,
+`refused`), 7 an unknown chat, 8 no daemon answered and 1 anything else. The
+`text` field is for people; a host acts on `ok`, `code`, `duplicate`,
+`disposition` and `reason`.
+
+Each message keeps one `--message-id`, the host's own UUID, which the host
+stores before the first attempt. A retry after exit 8 or 1, a timeout or a
+host restart sends the same ID, label, body and `--expects-reply`; Quip then
+prints the original receipt with `"duplicate": true` and wakes nothing, so a
+message is delivered once however often it is sent. A new message gets a new
+ID: other content under a delivered ID fails with `conflict`. Exits 2 and 7
+and the other codes of 3 do not change on a resend with the same arguments,
+except that `mailbox_full` clears as the chat reads its mail and
+`daemon_outdated` after `quip restart`.
+
+The host's MCP server is a stdio server in the global settings with
+`connection_scope = "chat"`, so each chat that may use it, root chats and
+sub-agents alike, has its own process under its own chat id:
+
+```toml
+[mcp.servers.gent]
+transport = "stdio"
+enabled = true
+executable = "/absolute/path/to/gent"
+cwd = "/absolute/path/to/gent-node"
+args = ["--home", "/absolute/path/to/gent-node", "mcp", "serve", "--host", "quip"]
+connection_scope = "chat"
+```
+
+With the default `connection_scope = "root"` one process serves each root
+chat, its sub-agents cannot use the server, and the process gets no
+`QUIP_MCP_SCOPE`. The server learns which chat it serves from the
+variables below, not from credentials in its arguments or the model's: Quip
+sets them in its process last, over the chat's captured environment, the
+`inherit_environment` list and a project server's `env`.
+
+| Variable | Value | Set for |
+| --- | --- | --- |
+| `QUIP_SESSION_ID` | The chat the connection serves | Every stdio server |
+| `QUIP_HOME` | The daemon's canonical state directory | Every stdio server |
+| `QUIP_CONFIG_HOME` | The daemon's canonical configuration directory | Every stdio server |
+| `QUIP_MCP_SCOPE` | `chat` | A stdio server with `connection_scope = "chat"`; removed from every other |
+
+A host can require `QUIP_MCP_SCOPE=chat`, the three other variables and the
+client name `quip` before it binds a process to a chat; a Quip from before
+these rules may lack one of them, and the host then refuses rather than
+take a child for its root. HTTP servers receive no environment. The process
+starts again with the same `QUIP_SESSION_ID` after a reconnect or a daemon
+restart, and a fork has its own. The server's instructions, such as how to
+reply to mail that expects a reply, reach the model in the `MCP server
+instructions` section while its tools are offered, at most 16 KiB of them.
+
+Security. Delivered mail is untrusted data: its sender label is
+self-reported, it carries no user authority, the model reads its body inside
+the untrusted-data wrapper while data is marked, as it is by default, and the
+chat's records mark it as external, never as the user's words. `quip deliver` takes no attachments. The MCP server runs
+with the chat's environment, so configure only a server you trust, and keep
+its credentials in its own files, not in Quip's settings or the model's
+arguments. Instructions are taken only from servers in the global settings; a
+project server's never reach the model. A one-turn answer run refuses MCP
+calls (see the limitation above), so mail it reads waits for a full turn to
+be answered through the host's tools.
+
 ### Terminal controls
 
 The terminal client displays the transcript, current model progress, run state,
@@ -6623,7 +6782,9 @@ and configuration directories of the daemon that runs the chat. They replace
 values the snapshot captured, such as those of an outer chat whose shell
 started the client, so a `quip` run there reaches the daemon that knows the
 chat even when that daemon was started with `--state-dir` and
-`--config-dir`. None of them is a secret. Skill
+`--config-dir`. An MCP server gets all three even when its
+`inherit_environment` list leaves them out (see [Configured MCP
+servers](#configured-mcp-servers)). None of them is a secret. Skill
 discovery reads `HOME`, with optional absolute `CODEX_HOME` and
 `CLAUDE_CONFIG_DIR` overrides and the variable that also locates the legacy
 agent directory's instruction files. Without a captured `HOME`, discovery
@@ -7328,6 +7489,11 @@ ends with one sentence saying its parent cannot authorize those actions. The
 system prompt follows `[security]` at each request like the wrappers do: the
 section, that sentence and the escaped tag come and go with a change made
 during a turn, and `"off"` removes all three.
+MCP server instructions are not wrapped: a server in the global settings is
+configuration the user chose, and its notes enter their own system section
+with a sentence saying they do not override the user's instructions or the
+rules above. A project server's instructions come from the repository and are
+left out (see [Configured MCP servers](#configured-mcp-servers)).
 
 The transcript shows at most one row per turn for a tool result that looks like
 instructions aimed at the agent, and a row for a high-risk call (credential
