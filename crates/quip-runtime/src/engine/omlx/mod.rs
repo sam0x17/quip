@@ -29,8 +29,9 @@ pub use verified_model::{
     ready_model_path, record_verified_model, verified_model_path, verify_model_for_setup,
 };
 
+use super::residency::UnloadError;
 pub(crate) use http::Control as LocalOmlxControl;
-use http::Control;
+use http::{Control, UnloadAnswer};
 use quip_models::EndpointConfig;
 use rustix::{
     fs::{Mode, OFlags},
@@ -105,6 +106,10 @@ pub enum OmlxError {
     AdmissionClosed,
     #[error("oMLX has admitted, active, queued, or loading inference")]
     Busy,
+    /// oMLX answered an unload with a status that is neither success nor a
+    /// wait, such as a key its admin routes reject.
+    #[error("oMLX refused to unload the model (HTTP {0})")]
+    UnloadRefused(u16),
     #[error("timed out stopping the managed oMLX child")]
     ShutdownTimeout,
 }
@@ -229,9 +234,10 @@ pub(crate) struct OmlxUnloader {
 }
 
 impl OmlxUnloader {
-    /// Unload every instance of `model`. An instance oMLX does not have
-    /// loaded is already unloaded.
-    pub(crate) async fn unload(&self, model: &str) -> Result<(), OmlxError> {
+    /// Unload every instance of `model`, and answer once oMLX has freed all
+    /// of them. An instance oMLX does not have loaded is already unloaded,
+    /// and a stopping or stopped engine holds no model.
+    pub(crate) async fn unload(&self, model: &str) -> Result<(), UnloadError> {
         let state = &self.admission.0;
         // A stopping engine unloads everything; the lease keeps it from
         // stopping while the request is sent.
@@ -241,12 +247,17 @@ impl OmlxUnloader {
         if !state.open.load(Ordering::Acquire) {
             return Ok(());
         }
+        let mut pending = None;
         for (served, directory) in state.models.iter().zip(&state.directories) {
             if served == model {
-                self.control.unload(directory).await?;
+                match self.control.unload(directory).await {
+                    Ok(UnloadAnswer::Freed) => {}
+                    Ok(UnloadAnswer::Pending(reason)) => pending = Some(reason),
+                    Err(error) => return Err(UnloadError::Failed(error.to_string())),
+                }
             }
         }
-        Ok(())
+        pending.map_or(Ok(()), |reason| Err(UnloadError::Pending(reason.into())))
     }
 }
 

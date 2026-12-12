@@ -3653,11 +3653,22 @@ for any model while none is loaded. A request for another model waits until
 the loaded model has no request in flight, then Quip unloads it explicitly
 with `POST /admin/api/models/<id>-instance-<n>/unload` for each of its
 instances, with the generation's key, before the request is sent, instead of
-leaving oMLX to evict it under memory pressure. An instance oMLX has not
-loaded (400) or does not list (404) counts as unloaded. A failed unload is
-tried three times, a second apart, and the gate then goes on. The unload runs
-on its own task, so a request cancelled while it waits never leaves the
-engine half switched. The waiting turn shows `TurnWait::Model`: the terminal
+leaving oMLX to evict it under memory pressure. An instance oMLX unloaded
+(200), has not loaded (400) or does not list (404) counts as unloaded, as
+does every model of an engine that has stopped or no longer listens. No
+other model loads while the unloaded one may still hold its memory: while
+oMLX is still loading the model (409), still ending its requests (202) or
+does not answer, Quip asks again every second, for up to 120 seconds. Any
+other answer, such as 401 or 403 when the admin routes reject the
+generation's key, is tried three times, a second apart. If the model is
+still not unloaded, it stays loaded and resident, and each request waiting
+for another model ends: its turn is blocked with `Quip could not unload
+qwen4-abliterated to load qwen4-standard: oMLX is still loading the model.
+The engine keeps one model loaded at a time, so qwen4-abliterated stays
+loaded; try again shortly, or choose qwen4-abliterated in /model.`, and the
+daemon's log says the same. The next request for another model tries again.
+The unload runs on its own task, so a request cancelled while it waits never
+leaves the engine half switched. The waiting turn shows `TurnWait::Model`: the terminal
 chat's progress row says `Loading the model…` and its path line adds
 `• loading MODEL`, and print mode says `quip: Loading the model…`. The wait
 holds the waiting request's own slot, which only its model uses, and nothing

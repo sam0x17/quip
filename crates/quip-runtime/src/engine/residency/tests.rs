@@ -8,7 +8,9 @@ struct FakeEngine {
     loaded: Mutex<Vec<String>>,
     events: Mutex<Vec<String>>,
     unloads: AtomicUsize,
-    /// Unloads fail this many times first.
+    /// Unloads answer that the model is still loading this many times
+    /// first, and then that they failed this many times.
+    pending: Mutex<usize>,
     failures: Mutex<usize>,
     overlapped: AtomicBool,
 }
@@ -37,12 +39,20 @@ impl Unload for FakeUnload {
     fn unload<'a>(&'a self, model: &'a str) -> UnloadFuture<'a> {
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            let mut failures = self.0.failures.lock().unwrap();
-            if *failures > 0 {
-                *failures -= 1;
-                return Err("still loading".into());
+            {
+                let mut pending = self.0.pending.lock().unwrap();
+                if *pending > 0 {
+                    *pending -= 1;
+                    return Err(UnloadError::Pending("still loading".into()));
+                }
             }
-            drop(failures);
+            {
+                let mut failures = self.0.failures.lock().unwrap();
+                if *failures > 0 {
+                    *failures -= 1;
+                    return Err(UnloadError::Failed("refused (HTTP 403)".into()));
+                }
+            }
             self.0.unloads.fetch_add(1, Ordering::SeqCst);
             self.0
                 .loaded
@@ -82,14 +92,20 @@ async fn pending<F: Future>(future: &mut Pin<Box<F>>) -> bool {
 #[tokio::test]
 async fn a_request_for_another_model_waits_for_the_loaded_one_to_drain_and_unload() {
     let (residency, engine) = gate(Duration::from_secs(60), Duration::ZERO);
-    let first = residency.admit("qwen4-abliterated", session(1)).await;
+    let first = residency
+        .admit("qwen4-abliterated", session(1))
+        .await
+        .unwrap();
     engine.serve("qwen4-abliterated");
     assert_eq!(residency.resident().as_deref(), Some("qwen4-abliterated"));
 
     let mut standard = Box::pin(residency.admit("qwen4-standard", session(2)));
     assert!(pending(&mut standard).await);
     // Another request for the loaded model still goes in.
-    let second = residency.admit("qwen4-abliterated", session(3)).await;
+    let second = residency
+        .admit("qwen4-abliterated", session(3))
+        .await
+        .unwrap();
     engine.serve("qwen4-abliterated");
     drop(first);
     assert!(
@@ -100,7 +116,8 @@ async fn a_request_for_another_model_waits_for_the_loaded_one_to_drain_and_unloa
     drop(second);
     let admitted = tokio::time::timeout(Duration::from_secs(10), standard)
         .await
-        .expect("the switch follows the last request");
+        .expect("the switch follows the last request")
+        .unwrap();
     engine.serve("qwen4-standard");
     assert_eq!(
         engine.events(),
@@ -120,7 +137,12 @@ async fn a_request_for_another_model_waits_for_the_loaded_one_to_drain_and_unloa
 #[tokio::test]
 async fn a_chat_switching_its_own_model_does_not_linger() {
     let (residency, engine) = gate(Duration::from_secs(60), Duration::from_secs(60));
-    drop(residency.admit("qwen4-abliterated", session(1)).await);
+    drop(
+        residency
+            .admit("qwen4-abliterated", session(1))
+            .await
+            .unwrap(),
+    );
     engine.serve("qwen4-abliterated");
     let started = Instant::now();
     let admitted = tokio::time::timeout(
@@ -128,7 +150,8 @@ async fn a_chat_switching_its_own_model_does_not_linger() {
         residency.admit("qwen4-standard", session(1)),
     )
     .await
-    .expect("the switch waits for nothing");
+    .expect("the switch waits for nothing")
+    .unwrap();
     engine.serve("qwen4-standard");
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(engine.unloads.load(Ordering::SeqCst), 1);
@@ -141,17 +164,26 @@ async fn a_chat_switching_its_own_model_does_not_linger() {
 #[tokio::test]
 async fn the_loaded_model_lingers_for_a_chat_between_its_requests() {
     let (residency, engine) = gate(Duration::from_secs(60), Duration::from_millis(300));
-    drop(residency.admit("qwen4-abliterated", session(1)).await);
+    drop(
+        residency
+            .admit("qwen4-abliterated", session(1))
+            .await
+            .unwrap(),
+    );
     engine.serve("qwen4-abliterated");
     let mut standard = Box::pin(residency.admit("qwen4-standard", session(2)));
     assert!(pending(&mut standard).await);
     // The first chat's next request, after its tools, keeps the model.
-    let next = residency.admit("qwen4-abliterated", session(1)).await;
+    let next = residency
+        .admit("qwen4-abliterated", session(1))
+        .await
+        .unwrap();
     drop(next);
     assert_eq!(engine.unloads.load(Ordering::SeqCst), 0);
     let admitted = tokio::time::timeout(Duration::from_secs(10), standard)
         .await
-        .expect("the linger ends");
+        .expect("the linger ends")
+        .unwrap();
     engine.serve("qwen4-standard");
     assert_eq!(engine.unloads.load(Ordering::SeqCst), 1);
     assert!(!engine.overlapped.load(Ordering::SeqCst));
@@ -164,7 +196,10 @@ async fn the_loaded_model_lingers_for_a_chat_between_its_requests() {
 #[tokio::test]
 async fn a_request_that_waited_the_bound_stops_new_requests_for_the_loaded_model() {
     let (residency, engine) = gate(Duration::from_millis(200), Duration::from_secs(60));
-    let busy = residency.admit("qwen4-abliterated", session(1)).await;
+    let busy = residency
+        .admit("qwen4-abliterated", session(1))
+        .await
+        .unwrap();
     engine.serve("qwen4-abliterated");
     let mut standard = Box::pin(residency.admit("qwen4-standard", session(2)));
     assert!(pending(&mut standard).await);
@@ -178,13 +213,15 @@ async fn a_request_that_waited_the_bound_stops_new_requests_for_the_loaded_model
     // The lingering chat no longer counts: the bound has passed.
     let admitted = tokio::time::timeout(Duration::from_secs(10), standard)
         .await
-        .expect("the waiting model loads");
+        .expect("the waiting model loads")
+        .unwrap();
     engine.serve("qwen4-standard");
     assert!(pending(&mut held).await);
     drop(admitted);
     let back = tokio::time::timeout(Duration::from_secs(10), held)
         .await
-        .expect("the held request follows");
+        .expect("the held request follows")
+        .unwrap();
     engine.serve("qwen4-abliterated");
     assert_eq!(engine.unloads.load(Ordering::SeqCst), 2);
     assert!(!engine.overlapped.load(Ordering::SeqCst));
@@ -206,7 +243,7 @@ async fn two_chats_on_two_models_alternate_in_bursts_within_the_bound() {
         tokio::spawn(async move {
             for _ in 0..12 {
                 let asked = Instant::now();
-                let admission = residency.admit(model, session(id)).await;
+                let admission = residency.admit(model, session(id)).await.unwrap();
                 let waited = asked.elapsed();
                 {
                     let mut longest = longest.lock().unwrap();
@@ -250,7 +287,10 @@ async fn two_chats_on_two_models_alternate_in_bursts_within_the_bound() {
 #[tokio::test]
 async fn a_cancelled_waiter_leaves_the_line_and_a_failed_unload_is_retried() {
     let (residency, engine) = gate(Duration::from_secs(60), Duration::ZERO);
-    let busy = residency.admit("qwen4-abliterated", session(1)).await;
+    let busy = residency
+        .admit("qwen4-abliterated", session(1))
+        .await
+        .unwrap();
     engine.serve("qwen4-abliterated");
     let mut cancelled = Box::pin(residency.admit("qwen4-standard", session(2)));
     assert!(pending(&mut cancelled).await);
@@ -267,7 +307,8 @@ async fn a_cancelled_waiter_leaves_the_line_and_a_failed_unload_is_retried() {
         residency.admit("qwen4-standard", session(3)),
     )
     .await
-    .expect("the retried unload lets it in");
+    .expect("the retried unload lets it in")
+    .unwrap();
     engine.serve("qwen4-standard");
     assert_eq!(engine.unloads.load(Ordering::SeqCst), 1);
     assert!(!engine.overlapped.load(Ordering::SeqCst));
@@ -283,16 +324,144 @@ async fn the_loaded_model_reads_as_unloaded_after_the_engine_s_idle_timeout() {
         Arc::new(FakeUnload(engine)),
         Duration::from_secs(60),
         Duration::ZERO,
+        UNLOAD_RETRY,
         Some(Duration::from_millis(100)),
     );
     assert_eq!(residency.resident(), None);
-    let busy = residency.admit("qwen4-abliterated", session(1)).await;
+    let busy = residency
+        .admit("qwen4-abliterated", session(1))
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(residency.resident().as_deref(), Some("qwen4-abliterated"));
     drop(busy);
     assert_eq!(residency.resident().as_deref(), Some("qwen4-abliterated"));
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(residency.resident(), None);
-    drop(residency.admit("qwen4-abliterated", session(2)).await);
+    drop(
+        residency
+            .admit("qwen4-abliterated", session(2))
+            .await
+            .unwrap(),
+    );
     assert_eq!(residency.resident().as_deref(), Some("qwen4-abliterated"));
+}
+
+/// An unload the engine answers as still pending, while the model it
+/// would free is still loading, is asked again until it frees the model,
+/// and only then does the other model load, however long that takes within
+/// the bound.
+#[tokio::test]
+async fn a_pending_unload_is_asked_again_until_it_frees_the_model() {
+    let (residency, engine) = gate(Duration::from_secs(60), Duration::ZERO);
+    drop(
+        residency
+            .admit("qwen4-abliterated", session(1))
+            .await
+            .unwrap(),
+    );
+    engine.serve("qwen4-abliterated");
+    *engine.pending.lock().unwrap() = 10;
+    let admitted = tokio::time::timeout(
+        Duration::from_secs(10),
+        residency.admit("qwen4-standard", session(2)),
+    )
+    .await
+    .expect("the unload ends")
+    .unwrap();
+    engine.serve("qwen4-standard");
+    assert_eq!(*engine.pending.lock().unwrap(), 0);
+    assert_eq!(
+        engine.events(),
+        [
+            "load qwen4-abliterated",
+            "unload qwen4-abliterated",
+            "load qwen4-standard"
+        ]
+    );
+    assert!(!engine.overlapped.load(Ordering::SeqCst));
+    drop(admitted);
+}
+
+/// An unload still pending at the bound, or one the engine keeps
+/// refusing, leaves the model resident: the requests waiting for another
+/// model end with a state that names both models and the reason, nothing
+/// loads beside the resident model, which takes requests again at once, and
+/// the next request for the other model tries again.
+#[tokio::test]
+async fn an_unload_that_does_not_free_the_model_keeps_it_and_refuses_the_others() {
+    let (residency, engine) = gate(Duration::from_millis(300), Duration::ZERO);
+    drop(
+        residency
+            .admit("qwen4-abliterated", session(1))
+            .await
+            .unwrap(),
+    );
+    engine.serve("qwen4-abliterated");
+
+    *engine.pending.lock().unwrap() = usize::MAX;
+    let started = Instant::now();
+    let (first, second) = tokio::join!(
+        residency.admit("qwen4-standard", session(2)),
+        residency.admit("qwen4-standard", session(3)),
+    );
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    let refused = first.err().expect("the model stays");
+    assert_eq!(
+        refused,
+        "Quip could not unload qwen4-abliterated to load qwen4-standard: still loading. The \
+         engine keeps one model loaded at a time, so qwen4-abliterated stays loaded; try again \
+         shortly, or choose qwen4-abliterated in /model."
+    );
+    assert_eq!(second.err().as_deref(), Some(refused.as_str()));
+    assert_eq!(residency.resident().as_deref(), Some("qwen4-abliterated"));
+    assert!(residency.lock().waiting.is_empty() && residency.lock().refused.is_empty());
+    let back = tokio::time::timeout(
+        Duration::from_secs(1),
+        residency.admit("qwen4-abliterated", session(1)),
+    )
+    .await
+    .expect("the resident model takes requests")
+    .unwrap();
+    engine.serve("qwen4-abliterated");
+    drop(back);
+
+    // A refusal is tried three times, then ends the request the same way.
+    *engine.pending.lock().unwrap() = 0;
+    *engine.failures.lock().unwrap() = usize::MAX;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        residency.admit("qwen4-standard", session(2)),
+    )
+    .await
+    .expect("the refusal ends the wait")
+    .err()
+    .expect("the model stays");
+    assert!(refused.contains(": refused (HTTP 403). "), "{refused}");
+    assert_eq!(
+        *engine.failures.lock().unwrap(),
+        usize::MAX - UNLOAD_ATTEMPTS as usize
+    );
+    assert_eq!(residency.resident().as_deref(), Some("qwen4-abliterated"));
+
+    // Once the engine frees it, the next request switches.
+    *engine.failures.lock().unwrap() = 0;
+    let admitted = tokio::time::timeout(
+        Duration::from_secs(10),
+        residency.admit("qwen4-standard", session(2)),
+    )
+    .await
+    .expect("the switch happens")
+    .unwrap();
+    engine.serve("qwen4-standard");
+    assert_eq!(
+        engine.events(),
+        [
+            "load qwen4-abliterated",
+            "unload qwen4-abliterated",
+            "load qwen4-standard"
+        ]
+    );
+    assert!(!engine.overlapped.load(Ordering::SeqCst));
+    drop(admitted);
 }

@@ -13,6 +13,16 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 
+/// What oMLX answered an unload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnloadAnswer {
+    /// The model's memory is free.
+    Freed,
+    /// oMLX frees the model once it has finished loading it or ending its
+    /// requests, so the unload is asked again; the text says which.
+    Pending(&'static str),
+}
+
 pub(crate) struct Control {
     client: Client,
     address: SocketAddrV4,
@@ -133,10 +143,12 @@ impl Control {
 
     /// Ask oMLX to unload the model it discovered in the instance directory
     /// `directory`, which its admin routes name models by, and wait for the
-    /// answer. A model oMLX has not loaded (400) or does not list (404) is
-    /// already unloaded, and one whose requests it is still aborting (202)
-    /// unloads once they end. A model still loading (409) is busy.
-    pub(super) async fn unload(&self, directory: &str) -> Result<(), OmlxError> {
+    /// answer. A model oMLX unloaded (200), has not loaded (400) or does not
+    /// list (404) is freed, as is every model of a server that no longer
+    /// listens. One whose requests oMLX is still aborting (202) unloads
+    /// once they end, and one still loading (409) cannot unload yet, so
+    /// both are pending, as is an unload oMLX did not answer.
+    pub(super) async fn unload(&self, directory: &str) -> Result<UnloadAnswer, OmlxError> {
         if directory.is_empty()
             || !directory
                 .bytes()
@@ -157,14 +169,24 @@ impl Control {
             }
             None => request,
         };
-        let response = request.send().await.map_err(|_| OmlxError::Unreachable)?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            // Nothing listens on the server's port: it has exited, and the
+            // memory of its models with it.
+            Err(error) if error.is_connect() && !error.is_timeout() => {
+                return Ok(UnloadAnswer::Freed);
+            }
+            Err(_) => return Ok(UnloadAnswer::Pending("oMLX did not answer the unload")),
+        };
         match response.status() {
-            StatusCode::OK
-            | StatusCode::ACCEPTED
-            | StatusCode::BAD_REQUEST
-            | StatusCode::NOT_FOUND => Ok(()),
-            StatusCode::CONFLICT => Err(OmlxError::Busy),
-            _ => Err(OmlxError::InvalidStatus),
+            StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => {
+                Ok(UnloadAnswer::Freed)
+            }
+            StatusCode::ACCEPTED => Ok(UnloadAnswer::Pending(
+                "oMLX is still ending the model's requests",
+            )),
+            StatusCode::CONFLICT => Ok(UnloadAnswer::Pending("oMLX is still loading the model")),
+            status => Err(OmlxError::UnloadRefused(status.as_u16())),
         }
     }
 

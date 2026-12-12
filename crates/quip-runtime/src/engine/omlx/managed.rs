@@ -765,17 +765,14 @@ impl InferenceGate for SlotGate {
 
 impl Unload for OmlxUnloader {
     fn unload<'a>(&'a self, model: &'a str) -> UnloadFuture<'a> {
-        Box::pin(async move {
-            OmlxUnloader::unload(self, model)
-                .await
-                .map_err(|error| error.to_string())
-        })
+        Box::pin(OmlxUnloader::unload(self, model))
     }
 }
 
 /// A route's gate: the slot's own, once the generation's residency admits
 /// the route's model, which may first wait for another model to drain and
-/// unload. The admission lasts as long as the slot's lease.
+/// unload. The admission lasts as long as the slot's lease. A loaded model
+/// that would not unload refuses the dispatch with the residency's state.
 struct ResidencyGate {
     gate: Arc<dyn InferenceGate>,
     residency: Arc<Residency>,
@@ -804,7 +801,7 @@ impl InferenceGate for ResidencyGate {
         &self,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + '_>> {
         Box::pin(async move {
-            let admission = self.residency.admit(&self.model, self.session).await;
+            let admission = self.residency.admit(&self.model, self.session).await?;
             let replaced = self
                 .admission
                 .lock()
@@ -1458,7 +1455,43 @@ mod tests {
             .count();
         assert!(loads >= 2 && unloads >= 1, "{events}");
         assert!(loads < 12, "{loads} loads for 12 requests: {events}");
-        assert!(inference.resident().is_some());
+
+        // A switch whose unload oMLX answers as still loading the model
+        // waits until oMLX has freed it, and nothing loads beside it.
+        let resident = inference.resident().unwrap();
+        let other = if resident == "qwen4-abliterated" {
+            "qwen4-standard"
+        } else {
+            "qwen4-abliterated"
+        };
+        fs::write(generation.join("unload-mode"), "loading 3").unwrap();
+        let route = inference
+            .route_model(
+                "00000000-0000-0000-0000-000000000003".parse().unwrap(),
+                other,
+            )
+            .unwrap();
+        let lease = route.gate.acquire().unwrap();
+        route.gate.check_dispatch().await.unwrap();
+        let _ = reqwest::Client::new()
+            .post(&endpoint)
+            .bearer_auth(&key)
+            .body(
+                serde_json::json!({"model": route.provider.profile().model, "messages": []})
+                    .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        drop((lease, route));
+        let events = fs::read_to_string(python.join("events")).unwrap();
+        assert!(!events.contains("overlap"), "{events}");
+        let pending = events
+            .lines()
+            .filter(|line| line.starts_with("pending unload "))
+            .count();
+        assert_eq!(pending, 3, "{events}");
+        assert_eq!(inference.resident().as_deref(), Some(other));
         engine.stop(true).await.unwrap();
 
         // A reviewed file of the other model written in place leaves it out.

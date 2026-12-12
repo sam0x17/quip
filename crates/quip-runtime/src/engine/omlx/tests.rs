@@ -277,7 +277,28 @@ fn mock_server() {
                     .strip_prefix("/admin/api/models/")
                     .and_then(|rest| rest.strip_suffix("/unload"))
                     .unwrap_or_default();
-                if loaded.iter().any(|served| served == directory) {
+                // `unload-mode` scripts the next unloads of a loaded model:
+                // `loading N` answers 409 and `aborting N` 202 N times, as
+                // oMLX does while it loads the model or ends its requests,
+                // and `refused` answers 403, as for a key its admin routes
+                // reject.
+                let script = fs::read_to_string("unload-mode").unwrap_or_default();
+                let mut words = script.split_whitespace();
+                let (answer, count) = (words.next(), words.next().and_then(|n| n.parse().ok()));
+                let held = loaded.iter().any(|served| served == directory);
+                if answer == Some("refused") {
+                    (403, r#"{"detail":"forbidden"}"#.into())
+                } else if let (true, Some(code @ ("loading" | "aborting")), Some(count)) =
+                    (held, answer, count.filter(|count: &u32| *count > 0))
+                {
+                    fs::write("unload-mode", format!("{code} {}", count - 1)).unwrap();
+                    event(&format!("pending unload {directory}"));
+                    if code == "loading" {
+                        (409, r#"{"detail":"model is loading"}"#.into())
+                    } else {
+                        (202, r#"{"status":"aborting"}"#.into())
+                    }
+                } else if held {
                     loaded.retain(|served| served != directory);
                     event(&format!("unload {directory}"));
                     (200, r#"{"status":"ok"}"#.into())
@@ -388,6 +409,68 @@ async fn an_unload_frees_each_instance_of_the_model_and_skips_what_is_not_loaded
 
     engine.stop(false).await.unwrap();
     unloader.unload("qwen4-abliterated").await.unwrap();
+}
+
+/// While oMLX is still loading a model (409) or ending its requests (202),
+/// an unload is pending and the model stays loaded, so the residency asks
+/// again; a status that is neither, such as a rejected key, fails it. A
+/// server that no longer listens holds no model.
+#[tokio::test]
+async fn an_unload_is_pending_while_omlx_loads_or_aborts_and_fails_when_refused() {
+    use crate::engine::residency::UnloadError;
+    let root = tempfile::tempdir().unwrap();
+    let mut engine = start_mock(root.path()).await.unwrap();
+    let admission = engine.admission();
+    let unloader = admission.unloader().unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", admission.0.address);
+    let _ = reqwest::Client::new()
+        .post(&endpoint)
+        .bearer_auth(FIXTURE_KEY)
+        .body(serde_json::json!({"model": "local-qwen4", "messages": []}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
+
+    let mode = root.path().join("unload-mode");
+    fs::write(&mode, "loading 1").unwrap();
+    assert_eq!(
+        unloader.unload("qwen4-abliterated").await,
+        Err(UnloadError::Pending(
+            "oMLX is still loading the model".into()
+        ))
+    );
+    fs::write(&mode, "aborting 1").unwrap();
+    assert_eq!(
+        unloader.unload("qwen4-abliterated").await,
+        Err(UnloadError::Pending(
+            "oMLX is still ending the model's requests".into()
+        ))
+    );
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
+    fs::write(&mode, "refused").unwrap();
+    assert_eq!(
+        unloader.unload("qwen4-abliterated").await,
+        Err(UnloadError::Failed(
+            "oMLX refused to unload the model (HTTP 403)".into()
+        ))
+    );
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
+    fs::remove_file(&mode).unwrap();
+    unloader.unload("qwen4-abliterated").await.unwrap();
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 0);
+    engine.stop(false).await.unwrap();
+
+    // Nothing listens on a port that was freed.
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, spare_port().get());
+    let control = Control::new(address, FIXTURE_KEY).unwrap();
+    assert_eq!(
+        control
+            .unload("qwen4-abliterated-instance-1")
+            .await
+            .unwrap(),
+        UnloadAnswer::Freed
+    );
 }
 
 #[tokio::test]

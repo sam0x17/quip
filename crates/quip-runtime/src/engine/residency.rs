@@ -16,6 +16,13 @@
 //! requests for the loaded model wait, it drains, and the other model loads.
 //! Two chats on two models therefore alternate in bursts within that bound
 //! instead of reloading at every request.
+//!
+//! No other model loads while the unloaded one may still hold its memory.
+//! An engine that is still loading the model or ending its requests is
+//! asked again until it frees it, within the same bound. If the unload
+//! still has not freed the model by then, or the engine refuses it, the
+//! model stays resident and the requests waiting for another model end
+//! with the reason, which their turns show; the next one tries again.
 
 use quip_types::SessionId;
 use std::{
@@ -36,14 +43,27 @@ pub(crate) const SWITCH_MAX_WAIT: Duration = Duration::from_secs(120);
 /// tool calls between a turn's requests, which are short next to a load.
 pub(crate) const SWITCH_LINGER: Duration = Duration::from_secs(10);
 
-/// How many times an unload is tried before the gate goes on without it.
+/// How many times an unload the engine fails is tried before the requests
+/// waiting for another model end.
 const UNLOAD_ATTEMPTS: u32 = 3;
-/// The pause between unload attempts.
+/// The pause before an unload is asked again.
 const UNLOAD_RETRY: Duration = Duration::from_secs(1);
 
-pub(crate) type UnloadFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+/// Why an unload has not freed the model's memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnloadError {
+    /// The engine frees the model once it has finished loading it or ending
+    /// its requests, so it is asked again.
+    Pending(String),
+    /// The engine refused or failed the unload.
+    Failed(String),
+}
+
+pub(crate) type UnloadFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), UnloadError>> + Send + 'a>>;
 
 /// Unloads one model from the engine and answers once its memory is free.
+/// An engine that has stopped holds no model, so its unload succeeds.
 pub(crate) trait Unload: Send + Sync {
     fn unload<'a>(&'a self, model: &'a str) -> UnloadFuture<'a>;
 }
@@ -62,8 +82,13 @@ pub(crate) struct Residency {
     state: Mutex<State>,
     changed: Notify,
     unload: Arc<dyn Unload>,
+    /// How long the oldest request for another model waits before the
+    /// loaded model takes no new requests, and how long an unload may stay
+    /// pending.
     max_wait: Duration,
     linger: Duration,
+    /// The pause before an unload is asked again.
+    retry: Duration,
     /// How long the engine keeps an idle model loaded, when it unloads
     /// models by itself.
     idle: Option<Duration>,
@@ -81,6 +106,9 @@ struct State {
     active: HashMap<String, usize>,
     /// Requests waiting to be admitted, oldest first.
     waiting: Vec<Waiter>,
+    /// Requests that waited for a model that could not load because the
+    /// resident one did not unload, by waiter, with what their turns show.
+    refused: HashMap<u64, String>,
     /// When each chat's last request on the resident model ended.
     recent: HashMap<SessionId, Instant>,
     /// When the resident model's last request ended, while none is active.
@@ -98,6 +126,9 @@ struct Waiter {
 /// What one waiting request does next.
 enum Step {
     Admitted,
+    /// The resident model did not unload, so this request's model cannot
+    /// load: the request ends with this state.
+    Refused(String),
     /// Unload this model; the request waits for it.
     Unload(String),
     /// Wait for a change, or until this instant passes.
@@ -108,23 +139,25 @@ impl Residency {
     /// The residency of a generation that unloads a model with `unload`
     /// and, with `idle`, unloads a model idle that long by itself.
     pub(crate) fn new(unload: Arc<dyn Unload>, idle: Option<Duration>) -> Arc<Self> {
-        Self::build(unload, SWITCH_MAX_WAIT, SWITCH_LINGER, idle)
+        Self::build(unload, SWITCH_MAX_WAIT, SWITCH_LINGER, UNLOAD_RETRY, idle)
     }
 
-    /// A gate with its own bounds, for tests that cannot wait minutes.
+    /// A gate with its own bounds and a short pause between unload
+    /// attempts, for tests that cannot wait minutes.
     #[cfg(test)]
     pub(crate) fn with_bounds(
         unload: Arc<dyn Unload>,
         max_wait: Duration,
         linger: Duration,
     ) -> Arc<Self> {
-        Self::build(unload, max_wait, linger, None)
+        Self::build(unload, max_wait, linger, Duration::from_millis(20), None)
     }
 
     fn build(
         unload: Arc<dyn Unload>,
         max_wait: Duration,
         linger: Duration,
+        retry: Duration,
         idle: Option<Duration>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -133,6 +166,7 @@ impl Residency {
             unload,
             max_wait,
             linger,
+            retry,
             idle,
         })
     }
@@ -156,8 +190,14 @@ impl Residency {
     /// Wait until a request of `session` for `model` may be sent, unloading
     /// another model when it is its turn. The admission lasts until the
     /// returned value drops, which the request keeps until its reply ends.
-    /// Dropping this future gives up the request's place.
-    pub(crate) async fn admit(self: &Arc<Self>, model: &str, session: SessionId) -> Admission {
+    /// Dropping this future gives up the request's place. The error is the
+    /// state the request's turn shows when the loaded model would not
+    /// unload, so `model` could not load.
+    pub(crate) async fn admit(
+        self: &Arc<Self>,
+        model: &str,
+        session: SessionId,
+    ) -> Result<Admission, String> {
         let id = {
             let mut state = self.lock();
             let id = state.next_waiter;
@@ -183,11 +223,15 @@ impl Residency {
                     place.id = None;
                     // Other requests for the same model may follow it in.
                     self.changed.notify_waiters();
-                    return Admission {
+                    return Ok(Admission {
                         residency: self.clone(),
                         model: model.to_owned(),
                         session,
-                    };
+                    });
+                }
+                Step::Refused(state) => {
+                    place.id = None;
+                    return Err(state);
                 }
                 Step::Unload(model) => self.spawn_unload(model),
                 Step::Wait(None) => notified.await,
@@ -204,6 +248,9 @@ impl Residency {
     /// Decide for waiter `id` under the lock, and record the decision.
     fn step(&self, id: u64) -> Step {
         let mut state = self.lock();
+        if let Some(refused) = state.refused.remove(&id) {
+            return Step::Refused(refused);
+        }
         if state.switching {
             return Step::Wait(None);
         }
@@ -287,36 +334,67 @@ impl Residency {
     }
 
     /// Unload `model` on a task of its own, so a waiter that gives up never
-    /// leaves the engine half switched. Afterwards nothing is resident, and
-    /// every waiter decides again.
+    /// leaves the engine half switched. Once the unload has freed the model
+    /// nothing is resident, and every waiter decides again. If it has not,
+    /// the model stays resident and the requests waiting for another model
+    /// end with the reason.
     fn spawn_unload(self: &Arc<Self>, model: String) {
         let residency = self.clone();
         tokio::spawn(async move {
-            let mut attempt = 1;
-            loop {
-                match residency.unload.unload(&model).await {
-                    Ok(()) => break,
-                    Err(error) if attempt >= UNLOAD_ATTEMPTS => {
-                        eprintln!(
-                            "quip: could not unload {model} before loading another model: {error}"
-                        );
-                        break;
-                    }
-                    Err(_) => {
-                        attempt += 1;
-                        tokio::time::sleep(UNLOAD_RETRY).await;
-                    }
-                }
-            }
+            let unloaded = residency.unload_until_free(&model).await;
             {
                 let mut state = residency.lock();
                 state.switching = false;
-                state.resident = None;
-                state.recent.clear();
-                state.idle_since = None;
+                match unloaded {
+                    Ok(()) => {
+                        state.resident = None;
+                        state.recent.clear();
+                        state.idle_since = None;
+                    }
+                    Err(reason) => {
+                        eprintln!(
+                            "quip: could not unload {model} before loading another model: \
+                             {reason}; it stays loaded"
+                        );
+                        let State {
+                            waiting, refused, ..
+                        } = &mut *state;
+                        waiting.retain(|waiter| {
+                            if waiter.model == model {
+                                return true;
+                            }
+                            refused.insert(waiter.id, refusal(&model, &waiter.model, &reason));
+                            false
+                        });
+                    }
+                }
             }
             residency.changed.notify_waiters();
         });
+    }
+
+    /// Ask the engine to unload `model` until it has freed it: again while
+    /// the engine is still loading it or ending its requests, within the
+    /// switch bound, and up to [`UNLOAD_ATTEMPTS`] times while it fails.
+    async fn unload_until_free(&self, model: &str) -> Result<(), String> {
+        let started = Instant::now();
+        let mut failures = 0;
+        loop {
+            match self.unload.unload(model).await {
+                Ok(()) => return Ok(()),
+                Err(UnloadError::Pending(reason)) if started.elapsed() >= self.max_wait => {
+                    return Err(reason);
+                }
+                Err(UnloadError::Pending(_)) => {}
+                Err(UnloadError::Failed(reason)) => {
+                    failures += 1;
+                    if failures >= UNLOAD_ATTEMPTS {
+                        return Err(reason);
+                    }
+                }
+            }
+            tokio::time::sleep(self.retry).await;
+        }
     }
 
     /// One admitted request of `session` for `model` ended.
@@ -343,6 +421,16 @@ impl Residency {
     }
 }
 
+/// The state a request for `wanted` shows when `resident` did not unload
+/// for it, for `reason`.
+fn refusal(resident: &str, wanted: &str, reason: &str) -> String {
+    format!(
+        "Quip could not unload {resident} to load {wanted}: {reason}. The engine keeps one \
+         model loaded at a time, so {resident} stays loaded; try again shortly, or choose \
+         {resident} in /model."
+    )
+}
+
 /// A waiting request's place in line, which it gives up when dropped.
 struct Place<'a> {
     residency: &'a Arc<Residency>,
@@ -352,10 +440,11 @@ struct Place<'a> {
 impl Drop for Place<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id {
-            self.residency
-                .lock()
-                .waiting
-                .retain(|waiter| waiter.id != id);
+            {
+                let mut state = self.residency.lock();
+                state.waiting.retain(|waiter| waiter.id != id);
+                state.refused.remove(&id);
+            }
             self.residency.changed.notify_waiters();
         }
     }

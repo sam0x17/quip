@@ -76,7 +76,9 @@ journal format or the library APIs.
   joins at its next start. The engine keeps one model loaded at a time: a
   request for another model waits, shown as `Loading the model…` and
   `• loading MODEL` on the path line, until the loaded model has no request
-  in flight, and Quip then unloads it before the other model loads. The loaded
+  in flight, and Quip then unloads it before the other model loads. If oMLX
+  does not free the loaded model, it stays loaded and the waiting turn is
+  blocked with a state that says so, instead of loading both. The loaded
   model is preferred for up to two minutes, and a chat between two of its
   requests keeps it for ten seconds, so two chats on two models take turns
   in bursts. Each local model row says whether a measurement sets its
