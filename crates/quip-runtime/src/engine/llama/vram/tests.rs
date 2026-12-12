@@ -270,6 +270,164 @@ async fn a_split_whose_records_are_incomplete_or_from_different_loads_has_none()
     assert!(file.loads.iter().all(|load| load.recorded_at_ms > 2_000));
 }
 
+/// The `vram-loads.json` reader and writer of a build that records one GPU
+/// only, as of `be2f533c`, frozen with their own types and constants, so a
+/// change to the file that such a build would read as missing, and then
+/// overwrite, fails the test below.
+mod one_gpu_build {
+    use crate::settings::filesystem::Directory;
+    use quip_types::TimestampMs;
+    use serde::{Deserialize, Serialize};
+    use std::path::Path;
+
+    const RECORDS_FILE: &str = "vram-loads.json";
+    const VERSION: u32 = 1;
+    const MAX_RECORDS: usize = 16;
+    const MAX_FILE_BYTES: usize = 64 * 1024;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecordsFile {
+        version: u32,
+        loads: Vec<Record>,
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Record {
+        pub preset: String,
+        pub context_tokens: u32,
+        pub worker_mib: u64,
+        pub free_after_mib: u64,
+        pub recorded_at_ms: TimestampMs,
+    }
+
+    pub enum Stored {
+        Missing,
+        Current(Vec<Record>),
+        Newer,
+    }
+
+    pub fn read(directory: &Path) -> Stored {
+        let Ok(Some(directory)) = Directory::open(directory) else {
+            return Stored::Missing;
+        };
+        let Ok(Some(bytes)) = directory.read(RECORDS_FILE, MAX_FILE_BYTES) else {
+            return Stored::Missing;
+        };
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+        match serde_json::from_slice::<Version>(&bytes) {
+            Ok(Version { version }) if version > VERSION => Stored::Newer,
+            _ => serde_json::from_slice::<RecordsFile>(&bytes)
+                .ok()
+                .filter(|file| file.version == VERSION)
+                .map_or(Stored::Missing, |file| Stored::Current(file.loads)),
+        }
+    }
+
+    pub fn write(directory: &Path, record: Record) -> Result<(), String> {
+        let mut loads = match read(directory) {
+            Stored::Current(loads) => loads,
+            Stored::Missing => Vec::new(),
+            Stored::Newer => return Ok(()),
+        };
+        loads.retain(|old| {
+            (&old.preset, old.context_tokens) != (&record.preset, record.context_tokens)
+        });
+        loads.insert(0, record);
+        loads.sort_by_key(|load| std::cmp::Reverse(load.recorded_at_ms));
+        loads.truncate(MAX_RECORDS);
+        let bytes = serde_json::to_vec(&RecordsFile {
+            version: VERSION,
+            loads,
+        })
+        .map_err(|error| error.to_string())?;
+        let directory = Directory::open(directory)
+            .map_err(|error| error.to_string())?
+            .ok_or("the engine lease directory is missing")?;
+        directory
+            .write(RECORDS_FILE, &bytes, || Ok(()))
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The record keys a build that records one GPU only reads in the file, or
+/// `None` when it reads the file as missing or newer and would overwrite or
+/// skip it.
+fn read_by_one_gpu_build(directory: &Path) -> Option<Vec<String>> {
+    let one_gpu_build::Stored::Current(records) = one_gpu_build::read(directory) else {
+        return None;
+    };
+    let mut presets: Vec<String> = records.into_iter().map(|record| record.preset).collect();
+    presets.sort();
+    Some(presets)
+}
+
+/// Rolling back to a build that records one GPU only keeps a split's
+/// records: that build reads the file, writes its own loads beside them,
+/// one of them under the split's preset, without dropping any, and this
+/// build then still finds the split's group and each one-GPU record. A
+/// later split load here keeps that build's records in turn.
+#[tokio::test]
+async fn a_build_that_records_one_gpu_rewrites_a_splits_records_without_losing_any() {
+    let root = private_temp();
+    ExpectedVram::open(root.path(), PRESET.into(), CONTEXT, 2)
+        .record(SPLIT.to_vec())
+        .await;
+    assert_eq!(
+        read_by_one_gpu_build(root.path()).unwrap(),
+        ["preset-a#cuda0", "preset-a#cuda1"]
+    );
+
+    // The older build records a load of another preset, and later one of
+    // the split's preset on one GPU.
+    for (preset, recorded_at_ms) in [("preset-b", 1), (PRESET, 2)] {
+        one_gpu_build::write(
+            root.path(),
+            one_gpu_build::Record {
+                preset: preset.into(),
+                context_tokens: CONTEXT,
+                worker_mib: LOAD.worker_mib,
+                free_after_mib: LOAD.free_after_mib,
+                recorded_at_ms: crate::now_ms() + recorded_at_ms,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        read_by_one_gpu_build(root.path()).unwrap(),
+        ["preset-a", "preset-a#cuda0", "preset-a#cuda1", "preset-b"]
+    );
+    assert_eq!(
+        ExpectedVram::open(root.path(), PRESET.into(), CONTEXT, 2).last(),
+        Some(SPLIT.to_vec())
+    );
+    for preset in [PRESET, "preset-b"] {
+        assert_eq!(
+            ExpectedVram::open(root.path(), preset.into(), CONTEXT, 1).last(),
+            Some(vec![LOAD]),
+            "{preset}"
+        );
+    }
+
+    // A later split load here replaces only its own records.
+    let later = [SPLIT[1], SPLIT[0]];
+    ExpectedVram::open(root.path(), PRESET.into(), CONTEXT, 2)
+        .record(later.to_vec())
+        .await;
+    assert_eq!(
+        read_by_one_gpu_build(root.path()).unwrap(),
+        ["preset-a", "preset-a#cuda0", "preset-a#cuda1", "preset-b"]
+    );
+    assert_eq!(
+        ExpectedVram::open(root.path(), PRESET.into(), CONTEXT, 2).last(),
+        Some(later.to_vec())
+    );
+}
+
 #[test]
 fn the_digest_separates_its_parts() {
     assert_eq!(digest(&["ab", "c"]).len(), 64);
