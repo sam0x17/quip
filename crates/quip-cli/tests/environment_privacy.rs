@@ -14,12 +14,13 @@
 //! Every byte that crossed the daemon's socket in either direction, every
 //! request the fake model endpoint received, the MCP server's and the
 //! extension's protocol messages, the daemon's standard output and error,
-//! the output of every CLI command, and every file under the temporary root
-//! except the snapshot store are searched for the values and the marked
-//! name: raw, base64 encoded at any offset, and as the JSON array of numbers
-//! the snapshot store itself writes, and in SQLite databases also value by
-//! value. Only `quip session refresh-env --dry-run`, which runs in the
-//! client, may print names.
+//! the output of every CLI command, the journal's files as the running
+//! daemon left them after each stage, its write-ahead log among them, and
+//! every file under the temporary root except the snapshot store are
+//! searched for the values and the marked name: raw, base64 encoded at any
+//! offset, and as the JSON array of numbers the snapshot store itself
+//! writes, and in SQLite databases also value by value. Only `quip session
+//! refresh-env --dry-run`, which runs in the client, may print names.
 
 use base64::Engine;
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
@@ -132,27 +133,82 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// The first form of one of `markers` that `bytes` holds, also once its
-/// white space is removed, as pretty-printed JSON spreads a number array
-/// over lines.
+/// The length of the runs `Search` indexes. Every needle is longer than
+/// twice this, so each occurrence covers a whole run that starts at a
+/// multiple of it.
+const GRAM: usize = 8;
+
+/// The forms of some markers, with every run of `GRAM` bytes in them, so
+/// that a search reads one aligned run in `GRAM` of a haystack, which keeps
+/// the journal's megabytes quick to search in a debug build.
+struct Search {
+    needles: Vec<Vec<u8>>,
+    grams: std::collections::HashSet<[u8; GRAM]>,
+    longest: usize,
+}
+
+impl Search {
+    fn new(markers: &[&str]) -> Self {
+        let needles: Vec<Vec<u8>> = markers.iter().flat_map(|marker| needles(marker)).collect();
+        let grams = needles
+            .iter()
+            .flat_map(|needle| needle.windows(GRAM))
+            .map(|gram| gram.try_into().unwrap())
+            .collect();
+        let longest = needles.iter().map(Vec::len).max().unwrap_or(0);
+        assert!(needles.iter().all(|needle| needle.len() >= 2 * GRAM - 1));
+        Self {
+            needles,
+            grams,
+            longest,
+        }
+    }
+
+    /// The first needle `bytes` holds.
+    fn first(&self, bytes: &[u8]) -> Option<&[u8]> {
+        (0..bytes.len().saturating_sub(GRAM - 1))
+            .step_by(GRAM)
+            .filter(|start| self.grams.contains(&bytes[*start..start + GRAM]))
+            .find_map(|start| {
+                let around = &bytes[start.saturating_sub(self.longest)
+                    ..(start + GRAM + self.longest).min(bytes.len())];
+                self.needles
+                    .iter()
+                    .find(|needle| contains(around, needle))
+                    .map(Vec::as_slice)
+            })
+    }
+
+    /// The first form of a marker that `bytes` holds, also once its white
+    /// space is removed, as pretty-printed JSON spreads a number array over
+    /// lines.
+    fn find(&self, bytes: &[u8]) -> Option<String> {
+        let compact: Vec<u8> = bytes
+            .iter()
+            .copied()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        self.first(bytes)
+            .or_else(|| self.first(&compact))
+            .map(|needle| String::from_utf8_lossy(needle).into_owned())
+    }
+
+    /// Fails when `bytes`, described by `what`, holds a form of a marker.
+    fn assert_clean(&self, what: &str, bytes: &[u8]) {
+        if let Some(form) = self.find(bytes) {
+            panic!("{what} holds a snapshot marker ({form})");
+        }
+    }
+}
+
+/// The first form of one of `markers` that `bytes` holds.
 fn holds(bytes: &[u8], markers: &[&str]) -> Option<String> {
-    let compact: Vec<u8> = bytes
-        .iter()
-        .copied()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
-    markers
-        .iter()
-        .flat_map(|marker| needles(marker))
-        .find(|needle| contains(bytes, needle) || contains(&compact, needle))
-        .map(|needle| String::from_utf8_lossy(&needle).into_owned())
+    Search::new(markers).find(bytes)
 }
 
 /// Fails when `bytes`, described by `what`, holds any form of `markers`.
 fn assert_clean(what: &str, bytes: &[u8], markers: &[&str]) {
-    if let Some(form) = holds(bytes, markers) {
-        panic!("{what} holds a snapshot marker ({form})");
-    }
+    Search::new(markers).assert_clean(what, bytes);
 }
 
 #[test]
@@ -174,6 +230,18 @@ fn the_search_finds_a_marker_in_base64_at_any_offset_and_as_numbers() {
         assert!(holds(&json, &[&marker]).is_some());
     }
     assert!(holds(b"nothing here", &[&marker]).is_none());
+    // At every alignment of the runs the search reads, at either end too.
+    for offset in 0..2 * GRAM {
+        let padding = "x".repeat(offset);
+        for haystack in [
+            format!("{padding}{marker}{padding}"),
+            format!("{padding}{marker}"),
+        ] {
+            assert!(holds(haystack.as_bytes(), &[&marker]).is_some(), "{offset}");
+        }
+        let cut = format!("{padding}{}", &marker[..marker.len() - 1]);
+        assert!(holds(cut.as_bytes(), &[&marker]).is_none(), "{offset}");
+    }
 }
 
 struct Daemon(Option<Child>);
@@ -213,6 +281,11 @@ struct Fixture {
     markers: Markers,
     /// The output of every CLI command except the refresh dry run.
     outputs: Mutex<Vec<(String, Vec<u8>)>>,
+    /// The journal, its write-ahead log and its shared memory, read while
+    /// the daemon runs, after each stage.
+    live_pages: Mutex<Vec<(String, Vec<u8>)>>,
+    /// The values the journal held then, the log's included.
+    live_values: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl Fixture {
@@ -242,6 +315,8 @@ impl Fixture {
             root,
             markers: Markers::new(),
             outputs: Mutex::new(Vec::new()),
+            live_pages: Mutex::new(Vec::new()),
+            live_values: Mutex::new(Vec::new()),
         };
         fixture.configure_probes();
         fixture
@@ -438,6 +513,27 @@ done
 
     fn snapshot_file(&self, id: EnvironmentId) -> PathBuf {
         self.state().join("environments").join(format!("{id}.json"))
+    }
+
+    /// Reads the journal's files as the running daemon left them, since
+    /// stopping it moves the log into the database and empties it, and the
+    /// journal's values through SQLite, which reads the log too.
+    fn read_journal(&self, stage: &str) {
+        let journal = self.state().join("journal.sqlite3");
+        for suffix in ["", "-wal", "-shm"] {
+            let path = self.state().join(format!("journal.sqlite3{suffix}"));
+            let bytes = std::fs::read(&path).unwrap();
+            self.live_pages
+                .lock()
+                .unwrap()
+                .push((format!("{} after {stage}", path.display()), bytes));
+        }
+        let what = format!("a value in {} after {stage}", journal.display());
+        self.live_values.lock().unwrap().extend(
+            database_values(&journal)
+                .into_iter()
+                .map(|value| (what.clone(), value)),
+        );
     }
 
     /// The journal backups taken before schema steps.
@@ -1229,9 +1325,13 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
     let (fixture, paths, root) = (&scene.fixture, &scene.paths, scene.root.to_string());
 
     let (snapshot_a, dry) = turns_around_a_refresh(&scene).await;
+    fixture.read_journal("the refresh");
     a_goal_continues(&scene).await;
+    fixture.read_journal("the goal");
     let logged = a_child_pauses_and_resumes(&scene).await;
+    fixture.read_journal("the agent");
     refusals_carry_typed_details(&scene).await;
+    fixture.read_journal("the refusals");
 
     // Snapshot A, which no chat names since the refresh, is listed and
     // purged once it is old enough.
@@ -1266,6 +1366,7 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
     }
 
     let root_snapshot = chat(paths, scene.root).await.environment.unwrap();
+    fixture.read_journal("the exports");
     daemon.stop();
     let streams = proxy.streams();
     proxy.remove();
@@ -1303,7 +1404,6 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
     }
 
     // The search.
-    let markers = fixture.markers.all();
     let mut searched: Vec<(String, Vec<u8>)> = Vec::new();
     for request in scene.model.requests.lock().unwrap().iter() {
         searched.push(("a model request".into(), request.raw.clone()));
@@ -1349,8 +1449,18 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
             "nothing in {directory} was searched: {found:?}"
         );
     }
+    let live_pages = fixture.live_pages.lock().unwrap();
+    assert!(
+        live_pages
+            .iter()
+            .any(|(what, bytes)| what.contains("journal.sqlite3-wal after") && !bytes.is_empty()),
+        "no write-ahead log was read while the daemon ran"
+    );
+    searched.extend(live_pages.iter().cloned());
+    searched.extend(fixture.live_values.lock().unwrap().iter().cloned());
+    let search = Search::new(&fixture.markers.all());
     for (what, bytes) in &searched {
-        assert_clean(what, bytes, &markers);
+        search.assert_clean(what, bytes);
     }
     let values = fixture.markers.values();
     assert_clean("the refresh dry run", &dry.stdout, &values);

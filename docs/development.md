@@ -4534,10 +4534,12 @@ with typed details, and exports the chat as HTML, JSONL, and Claude Code and
 Codex sessions. The bytes on the daemon's socket in both directions, the
 requests the fake model received, the MCP server's and the extension's
 protocol messages, the daemon's standard output and error, every command's
-output and every file under the test's temporary root except the snapshot
-store are searched for the markers: raw, base64 encoded at each offset, and as
-the JSON array of numbers the snapshot store writes, and in the journal and
-its backups also value by value. The dry run's output may hold the marked
+output, the journal's files and values read while the daemon runs after each
+stage, since stopping it empties the write-ahead log, and every file under
+the test's temporary root except the snapshot store are searched for the
+markers: raw, base64 encoded at each offset, and as the JSON array of numbers
+the snapshot store writes, and in the journal and its backups also value by
+value. The dry run's output may hold the marked
 name but no value. In the terminal client,
 `env_shows_no_name_or_value_of_the_snapshot_or_this_terminal` checks the
 `/env` screen the same way. The suite uses a temporary root under `/tmp`, for
