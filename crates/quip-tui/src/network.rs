@@ -12,6 +12,7 @@ mod images;
 mod interrupt;
 mod launch_prompt;
 mod mcp;
+mod models;
 mod names;
 mod outage;
 mod patches;
@@ -31,6 +32,9 @@ pub(crate) use environment::{EnvironmentReport, SnapshotState};
 #[cfg(test)]
 pub(crate) use mcp::LOST as MCP_LOST;
 pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
+#[cfg(test)]
+pub(crate) use models::older_build_note;
+pub(crate) use models::{ModelJobs, ModelJobsUpdate, older_service_note};
 pub(crate) use outage::ConnectionView;
 use outage::{away_from, away_from_tui};
 pub(crate) use picker::PickerRow;
@@ -110,6 +114,10 @@ pub(crate) enum Action {
     /// A capacity status read in the background: for the banner, after a
     /// settings save and when `/model` opens. Its refusal is not a notice.
     CapacityCheck,
+    /// The Quip service's model install jobs: read, followed, started and
+    /// stopped for `/model`'s install screens and the footer. Answers
+    /// arrive as [`Update::ModelJobs`].
+    ModelJobs(ModelJobs),
     /// `/login`'s Recheck. Runs on a separate connection; the report
     /// arrives as an update.
     CheckProvider {
@@ -437,6 +445,9 @@ pub(crate) enum Update {
         generation: Option<String>,
         requested: bool,
     },
+    /// The service's model install jobs, or what became of a request about
+    /// them.
+    ModelJobs(ModelJobsUpdate),
     SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
         branch_id: BranchId,
@@ -733,6 +744,7 @@ pub(crate) async fn work(
         staged_import: None,
         gpu_wait: GpuWaitPoll::default(),
         capacity: CapacityPoll::default(),
+        model_jobs: Default::default(),
         tool_summaries: Default::default(),
         patches: Default::default(),
         agent_names: Default::default(),
@@ -802,21 +814,7 @@ pub(crate) async fn work(
         let result = tokio::select! {
             biased;
             action = actions.recv() => match action { Some(action) => worker.handle(action).await, None => break },
-            _ = tick.tick() => {
-                let result = if worker.summary.is_some() {
-                    worker.poll_summary().await
-                } else if worker.pending.is_some() {
-                    worker.finish_pending().await
-                } else {
-                    worker.refresh().await
-                };
-                let result = if result.is_ok() { worker.poll_capacity().await; worker.poll_shell().await } else { result };
-                if result.is_ok() {
-                    worker.retry_image_dimensions().await;
-                }
-                worker.poll_service().await;
-                result
-            },
+            _ = tick.tick() => worker.tick().await,
         };
         if let Err(error) = result
             && !worker.connection_failed(&error).await
@@ -872,6 +870,8 @@ struct Worker {
     staged_import: Option<StagedImport>,
     gpu_wait: GpuWaitPoll,
     capacity: CapacityPoll,
+    /// The model install jobs this terminal reads and follows.
+    model_jobs: models::Poll,
     tool_summaries: summaries::Summaries,
     patches: patches::Patches,
     agent_names: names::Names,
@@ -984,6 +984,32 @@ async fn exchange_within(
 }
 
 impl Worker {
+    /// One tick of the worker's loop: the chat's refresh, or the summary or
+    /// command it waits for, then the background reads. The model jobs are
+    /// polled even when the refresh failed, since they show for themselves
+    /// what an outage means for a download or an install that waits.
+    async fn tick(&mut self) -> Result<(), TuiError> {
+        let result = if self.summary.is_some() {
+            self.poll_summary().await
+        } else if self.pending.is_some() {
+            self.finish_pending().await
+        } else {
+            self.refresh().await
+        };
+        let result = if result.is_ok() {
+            self.poll_capacity().await;
+            self.poll_shell().await
+        } else {
+            result
+        };
+        self.poll_model_jobs().await;
+        if result.is_ok() {
+            self.retry_image_dimensions().await;
+        }
+        self.poll_service().await;
+        result
+    }
+
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
         self.ask_within(action, REQUEST_TIMEOUT).await
     }
@@ -1009,6 +1035,7 @@ impl Worker {
             self.gpu_wait.backend = None;
             self.capacity.generation = None;
             self.capacity.reconnected = self.capacity.asked;
+            self.model_jobs.reconnected();
             let mut client = connect(&self.paths).await?;
             if let Some(session_id) = self.private_scope
                 && !scope_change
@@ -1352,6 +1379,10 @@ impl Worker {
             self.capacity(CapacityCommand::Status, false).await;
             return Ok(());
         }
+        if let Action::ModelJobs(request) = action {
+            self.model_jobs(request).await;
+            return Ok(());
+        }
         if let Action::ToolPatches {
             session_id,
             tool_ids,
@@ -1644,6 +1675,7 @@ impl Worker {
             | Action::SetChatModels(_)
             | Action::Capacity(_)
             | Action::CapacityCheck
+            | Action::ModelJobs(_)
             | Action::CheckProvider { .. }
             | Action::RunExtensionCommand(_)
             | Action::CancelExtensionCommand(_)

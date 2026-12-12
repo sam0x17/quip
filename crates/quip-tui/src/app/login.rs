@@ -577,7 +577,7 @@ impl App {
         if self.delete_dialog.is_some()
             || self.import_prompt.is_some()
             || self.rename_dialog.is_some()
-            || self.models.modal.is_some()
+            || self.models.shown()
             || self.settings.is_some()
             || self.screen != Screen::Chat
         {

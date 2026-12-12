@@ -835,6 +835,11 @@ pub enum ClientAction {
     /// before it cannot read the request and answers `InvalidRequest` with a
     /// restart hint. Answers [`ServerResult::ExternalMail`].
     DeliverExternalMail(Box<ExternalMailRequest>),
+    // model-install
+    /// Install curated models as daemon jobs, and list, watch or cancel
+    /// them. Daemons from before it answer `invalid_request`, which a client
+    /// shows as [`crate::models::older_service_state`].
+    Models(Box<ModelCommand>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -964,6 +969,8 @@ pub enum ServerResult {
     // gent-host
     /// The receipt of [`ClientAction::DeliverExternalMail`], or its refusal.
     ExternalMail(Box<ExternalMailOutcome>),
+    // model-install
+    Models(Box<ModelReply>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

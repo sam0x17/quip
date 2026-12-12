@@ -83,6 +83,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
         state: guard.paths.state.clone(),
+        models: ModelService::start(&guard.paths, ModelEnvironment::system()).await,
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));
@@ -157,6 +158,7 @@ async fn a_test_idle_limit_closes_a_silent_client_sooner() {
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
         state: guard.paths.state.clone(),
+        models: ModelService::start(&guard.paths, ModelEnvironment::system()).await,
     };
     let (_client, server) = UnixStream::pair().unwrap();
     let started = std::time::Instant::now();
@@ -209,6 +211,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
         state: guard.paths.state.clone(),
+        models: ModelService::start(&guard.paths, ModelEnvironment::system()).await,
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));
@@ -368,6 +371,7 @@ async fn a_chats_tool_selection_is_read_by_the_journal_worker_without_admission(
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
         state: guard.paths.state.clone(),
+        models: ModelService::start(&guard.paths, ModelEnvironment::system()).await,
     };
     let mut store = Store::in_memory().unwrap();
     let session_id = SessionId::new();
@@ -473,6 +477,7 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
         state: guard.paths.state.clone(),
+        models: ModelService::start(&guard.paths, ModelEnvironment::system()).await,
     };
     let mut store = Store::in_memory().unwrap();
     let session_id = SessionId::new();

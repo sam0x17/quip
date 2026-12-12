@@ -17,6 +17,7 @@ mod journal;
 mod lifecycle;
 mod live;
 mod message;
+pub mod models;
 mod preferences;
 mod protocol;
 mod retry;
@@ -45,6 +46,10 @@ pub use journal::*;
 pub use lifecycle::*;
 pub use live::*;
 pub use message::*;
+pub use models::{
+    ModelCommand, ModelFailureKind, ModelInstallRequest, ModelJob, ModelJobFailure, ModelJobList,
+    ModelJobPhase, ModelJobProgress, ModelReply,
+};
 pub use preferences::*;
 pub use protocol::*;
 pub use retry::*;
@@ -102,7 +107,10 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// decodable `invalid_request`, a newer client reads an older daemon's
 /// engine status without the probe, and an older client ignores it. A bump
 /// would instead refuse every request between a new client and an older
-/// daemon.
+/// daemon. Model install jobs (`Models`, [`ModelCommand`]) did not change
+/// it for the same reason: an older daemon's `invalid_request` is shown as
+/// the state [`models::older_service_state`], and an older client never
+/// sends the request.
 pub const PROTOCOL_VERSION: u32 = 11;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;

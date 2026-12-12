@@ -8,7 +8,8 @@
 
 use quip_models::{
     catalog::{
-        CatalogEntry, MODEL_CATALOG, ModelVariant, linux_download_manifest, mac_download_manifest,
+        CatalogEntry, LINUX_WEIGHTS_QUANTIZATION, MODEL_CATALOG, PinnedArtifact,
+        linux_download_manifest, mac_download_manifest,
     },
     download::ArtifactManifest,
     mirror::fetch::human_bytes,
@@ -17,10 +18,11 @@ use quip_runtime::{
     RuntimePaths,
     engine::{llama_weights, omlx},
     migration::LegacySource,
+    models::{download_space, storage::linux_model_name},
     settings::{ExecutionSettings, Settings, SettingsError, SettingsStore},
 };
 use quip_tui::settings::{
-    CatalogModel, CatalogModelState, CuratedModels, ModelCatalog, ModelSwitch,
+    CatalogModel, CatalogModelState, CuratedModels, InstallFacts, ModelCatalog, ModelSwitch,
 };
 use serde_json::{Value, json};
 use std::{
@@ -85,10 +87,25 @@ impl Platform {
     }
 
     pub(crate) fn model_name(self, entry: &CatalogEntry) -> &'static str {
-        match (self, entry.variant) {
-            (Self::MacMlx, _) => entry.name,
-            (Self::LinuxGguf, ModelVariant::Abliterated) => "Qwen4 35B A3B Uncensored (Q3_K_M)",
-            (Self::LinuxGguf, ModelVariant::Standard) => "Qwen4 35B A3B Standard (Q3_K_M)",
+        match self {
+            Self::MacMlx => entry.name,
+            Self::LinuxGguf => linux_model_name(entry),
+        }
+    }
+
+    /// The pinned repository and commit the platform's files come from.
+    fn artifact(self, entry: &CatalogEntry) -> PinnedArtifact {
+        match self {
+            Self::MacMlx => entry.mac_artifact,
+            Self::LinuxGguf => entry.linux_candidate.model_artifact,
+        }
+    }
+
+    /// The quantization the platform downloads, where it offers only one.
+    fn quantization(self) -> Option<&'static str> {
+        match self {
+            Self::MacMlx => None,
+            Self::LinuxGguf => Some(LINUX_WEIGHTS_QUANTIZATION),
         }
     }
 }
@@ -374,12 +391,42 @@ impl Inventory {
                 },
                 download: self.download_command(model.entry),
                 setup: self.setup_command(platform, model.entry),
+                install: self.install_facts(platform, model),
             })
             .collect();
         Some(ModelCatalog::Managed(CuratedModels {
             models,
             switch: self.switch(platform),
         }))
+    }
+
+    /// What `/model`'s install confirmation shows of `model`: where it comes
+    /// from, what is already here and the free space where it goes. The
+    /// catalog names no licenses yet, so none is shown.
+    fn install_facts(&self, platform: Platform, model: &ModelRecord) -> InstallFacts {
+        let artifact = platform.artifact(model.entry);
+        let present_bytes = match &model.state {
+            ModelState::Installed | ModelState::Unverified => Some(model.size_bytes),
+            ModelState::NotDownloaded | ModelState::EarlierInstall => Some(0),
+            ModelState::Partial(bytes) => Some(*bytes),
+            ModelState::Unknown(_) => None,
+        };
+        let space = model
+            .location
+            .as_deref()
+            .and_then(|location| download_space(location).ok());
+        InstallFacts {
+            repository: artifact.repository.into(),
+            revision: artifact.revision.into(),
+            total_bytes: model.size_bytes,
+            present_bytes,
+            destination: model.location.clone(),
+            free_bytes: space.map(|space| space.free_bytes),
+            margin_bytes: space.map_or(0, |space| space.margin_bytes),
+            license: None,
+            quantization: platform.quantization().map(str::to_owned),
+            configured: self.in_use(model.entry.id),
+        }
     }
 
     /// The line that says the settings could not be read, if they could

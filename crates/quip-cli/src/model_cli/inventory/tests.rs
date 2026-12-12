@@ -277,6 +277,67 @@ fn receipts_make_a_model_installed_and_present_files_partial() {
     }
 }
 
+/// `/model`'s install confirmation gets where each model comes from, what
+/// is already here and the free space where it goes, and on Linux the one
+/// quantization offered; the model the saved engine runs is marked, as
+/// Measure capacity is offered for it only.
+#[test]
+fn the_catalog_carries_what_an_install_takes() {
+    for platform in PLATFORMS {
+        let (_root, config) = home();
+        save(&config, managed(platform));
+        let present = start_download(platform, &config, "qwen4-standard");
+        let inventory = inventory(&config, &host(platform, &config));
+        let catalog = managed_catalog(&inventory);
+        for (model, id) in catalog
+            .models
+            .iter()
+            .zip(["qwen4-abliterated", "qwen4-standard"])
+        {
+            let entry = catalog_entry(id).unwrap();
+            let artifact = match platform {
+                Platform::MacMlx => entry.mac_artifact,
+                Platform::LinuxGguf => entry.linux_candidate.model_artifact,
+            };
+            let facts = &model.install;
+            assert_eq!(facts.repository, artifact.repository, "{id}");
+            assert_eq!(facts.revision, artifact.revision, "{id}");
+            assert_eq!(
+                facts.total_bytes,
+                platform.manifest(entry).unwrap().total_bytes(),
+                "{id}"
+            );
+            assert_eq!(
+                facts.destination.as_deref(),
+                Some(config.join("models").join(id).as_path()),
+                "{id}"
+            );
+            // The models directory does not exist yet for the model not
+            // started, so the space is read where it would be made.
+            assert!(facts.free_bytes.is_some_and(|free| free > 0), "{id}");
+            assert!(facts.margin_bytes > 0, "{id}");
+            assert_eq!(facts.license, None, "{id}");
+            assert_eq!(
+                facts.quantization.as_deref(),
+                (platform == Platform::LinuxGguf).then_some("Q3_K_M"),
+                "{id}"
+            );
+            assert_eq!(facts.configured, id == "qwen4-abliterated", "{id}");
+        }
+        assert_eq!(catalog.models[0].install.present_bytes, Some(0));
+        assert_eq!(catalog.models[1].install.present_bytes, Some(present));
+
+        // An installed model is all here.
+        install(platform, &config, "qwen4-abliterated");
+        let inventory = super::inventory(&config, &host(platform, &config));
+        let catalog = managed_catalog(&inventory);
+        assert_eq!(
+            catalog.models[0].install.present_bytes,
+            Some(catalog.models[0].install.total_bytes)
+        );
+    }
+}
+
 /// `list` reports the directory the receipt verified, with links resolved,
 /// not the saved path.
 #[test]

@@ -3367,6 +3367,139 @@ read) and `in_use`. `list` adds `verification` (`verified` or `unknown`, with a
 both exit 0. `/model` shows the same models in its **Available** section
 ([Terminal controls](#terminal-controls)).
 
+### Model install jobs
+
+`quip model install ID` installs a curated model through the Quip service:
+the service downloads its files from Hugging Face, verifies them and writes
+the receipt as a job, which keeps running when the command stops. It uses
+the directory, lock (`model-ID.lock` in the config directory) and receipt of
+`quip model download`, through the same code
+(`quip_runtime::models::storage`), so a job and a download in a terminal
+never write the same model at once. A job that finds the lock taken waits
+as `queued` and tries again every 30 seconds. A download in a terminal
+that finds a job holding it stops with exit 3 and names the job instead of
+an error: `The Quip service is installing NAME as model job JOB
+(downloading, 12.3 GB of 62.1 GB · …); quip model install ID follows it, and
+quip model cancel JOB stops it and keeps its files.` When another terminal
+holds it, the line says that another Quip process is downloading the model.
+
+The service never writes the settings. A job installs into the model's
+location saved when it runs, so a location changed while the job waited,
+as by a download in a terminal, is the one it uses, and a model that
+already verifies there downloads nothing. `--destination DIRECTORY` is
+saved by the command, under the model's lock, before it asks the service,
+as `quip model download --destination` saves it; naming the location saved
+already takes no lock, so it follows a running job.
+
+The command follows the job with the download progress display and prints
+each new state on its own line. Ctrl-C stops following, not the job, prints
+how to follow or cancel it and exits 130, also while a request waits for its
+answer; `--detach` returns as soon as the job starts. A request the service
+takes and does not answer within 15 seconds counts as a service that is
+restarting, so the command waits for it as below rather than hang. A service that is restarting, or that drains to restart for an
+update, is a state, `The Quip service is restarting; the install starts when
+it is back.`, and the command sends the same request to the service that
+comes back, waiting up to two minutes, as it does while following a job.
+When no service is running, or it did not come back, the model downloads in
+this terminal as `quip model download ID` would, Pirate Face fallback
+included. With `--detach`, which asked for the background, the command
+instead exits 8: `No Quip service is running, so nothing can install NAME
+in the background; start it with quip start, or run quip model download ID
+to download in this terminal.` An answer this quip cannot read, as from a
+later service, is an error that names `quip restart`, never a missing
+service. An installed model is used like a downloaded one: choose it in
+`/settings` on the Model row, which restarts the service to load it; the
+job's last line says so.
+
+In the TUI, `/model` starts and follows the same jobs: Enter on an Available
+row, or `/model install ID`, opens the install screens, and the footer shows a
+running job ([Terminal controls](#terminal-controls) has the screens).
+
+The service downloads one model at a time, with the downloader's four
+workers; later installs wait as `queued`. The worker marks a job running in
+the step that picks it, so a cancel never misses one about to start. An
+install of a model with an unfinished job gets that job, whichever client
+started it, and so does a repeated request. Each job is a file in
+`STATE/model-registry/jobs`, `ID.json`: schema version 1, private to the
+user and replaced atomically. Records of another schema are left alone and
+not listed. A job that a stopped or crashed service left unfinished, in any
+state that runs, is queued again when the service starts and continues from
+the verified and partial files, so no byte is downloaded twice where the
+server gives a strong validator. The newest 32 finished jobs are kept; a
+record in a state this build does not know, such as a later build's after
+a rollback, is never removed. A stopping service gives a running job up to
+10 seconds to checkpoint its files while it stops its agents and engine,
+well inside the service manager's 30-second exit limit; a job cut short
+resumes from its verified files.
+
+| State | Meaning |
+| --- | --- |
+| `queued` | Waiting for another model's download, for the lock another Quip process holds, or for the service to start again. The message says which. |
+| `checking` | Taking the lock, choosing the directory and checking the files already there and the free space. |
+| `downloading` | Downloading from Hugging Face, with bytes, rate and ETA in `progress`. |
+| `verifying` | Hashing every file against its pinned SHA-256 and writing the receipt. |
+| `installed` | Every file matches its pin. |
+| `failed` | Stopped, with a `failure.kind`: `disk_space`, `download` (such as HTTP 404), `integrity`, `verification`, `storage` or `unsupported`, a message and a next step. |
+| `cancelled` | Stopped by `quip model cancel`. The message says how much is kept and where; the next install continues from it. |
+| `needs_terminal` | Hugging Face failed in a way the Pirate Face fallback could get around (`fallback_reason` above). The next step is `quip model download ID`, which keeps the files already downloaded; after a dropped connection, a timeout or a 5xx, which may pass, it first suggests running `quip model install ID` again later. |
+
+Before downloading, a job needs room for what it still writes plus a
+margin of 2 GiB or 1% of the file system, whichever is more. It checks the
+free space again after every 1 GiB written, on a blocking thread since
+`statvfs` can stall on a network volume, and a disk that fills stops it
+as `failed` with `disk_space`, the bytes needed and free, and the partial
+files kept. The next step also names `quip model download ID`, which
+downloads in a terminal without the margin.
+
+The service never uses the Pirate Face mirror. The fallback first shows a
+privacy notice, and on a terminal waits five seconds for Ctrl-C before any
+swarm contact; a job in the background has nobody to show it to. So a job
+stops as `needs_terminal` instead, and the download in a terminal shows the
+notice. CI fails if daemon code names the mirror's module or its fetch
+([Feature boundaries](#feature-boundaries)).
+
+`quip model jobs` lists the jobs newest first: ID, model, state and
+progress, then the message and next step. `--json` prints
+`{"service": "running", "jobs": [...]}`, with each job as the protocol sends
+it. Without a running service it reads the records instead (`service` is
+`not_running`), and a service from before model jobs gives `older`; both add
+a `message`. `quip model cancel JOB` takes the ID, a unique start or end of
+it of at least four characters, or a model ID with an unfinished job. An ID
+starts with its creation time, so jobs of the same weeks share their first
+characters and the end is the part that tells them apart. The command
+prints how the job ended once the service has written its record; a cancel
+whose record could not be written says so, since the service would resume
+the job at its next start.
+
+Clients reach the jobs through the additive `Models` family:
+`ClientAction::Models(ModelCommand)` with `jobs` (and `since_revision` for
+cheap polling), `job`, `install` and `cancel`, answered by
+`ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. The
+revision starts from a random number at each service start, so one from an
+earlier service is never answered `unchanged`. The family does not change
+`PROTOCOL_VERSION`, which stays at 11. A service from before it answers
+`invalid_request` ("the daemon cannot read this request"), which clients show
+as the state "This Quip service is older than model installs; it updates at
+its next restart." with `quip restart` and `quip model download ID` as next
+steps (the TUI names only `quip restart`, since `/model`'s own line names the
+download). A service that refuses this client's protocol version because it is
+older is shown as "This Quip service is older than this quip", with the same
+next steps: the refusal says only that its build is older, not whether it has
+model installs. A service that drains to stop refuses `install` as it refuses
+other new work (`daemon admission is closed for shutdown`), and so does a
+stopping service's model worker, so clients wait for the next service and send
+the same request again.
+
+`quip model install` exits 0 once the model is installed or the job started
+with `--detach`; 7 for an ID that is not a curated model or a job that is
+gone; 3 when the job cannot run (not enough disk space, an unusable
+directory, a platform where Quip manages no engine), another process holds
+the model's lock while `--destination` is saved, or the service is older;
+8 for `needs_terminal`, a service that stopped and did not come back, or
+`--detach` without a service; 1 for other failures and a job another client
+cancelled; and 130 for Ctrl-C. `quip model download` exits 3 with the
+state above when a job or another process holds the model's lock.
+
 ### Download retries and transport failures
 
 Every verified download retries failures that are likely to clear: model
@@ -3430,11 +3563,11 @@ Hugging Face stays the only source unless it fails in one of the ways
 `fallback_reason` lists above. Lightpanda, the oMLX environment and Linux
 backend files keep the plain downloader and never fall back. The daemon
 (`quip daemon run`) is the same binary, so `mirror` is built into it too,
-but no daemon code calls `mirror::fetch_model` today. When daemon jobs
-download models (model-install MIA2), they must pass `Fallback::Off` until
-the protocol can carry the notice to a client and its answer back. Until
-then CI fails if daemon code names the fallback
-([Feature boundaries](#feature-boundaries)).
+but no daemon code calls `mirror::fetch_model`: its model install jobs
+download from Hugging Face only, through the plain downloader, and stop as
+`needs_terminal` where the fallback would apply
+([Model install jobs](#model-install-jobs)). CI fails if daemon code names
+the fallback ([Feature boundaries](#feature-boundaries)).
 
 When the fallback applies, the CLI prints on their own lines, above the
 progress bar:
@@ -6901,7 +7034,7 @@ the search before pressing Ctrl-C to clear the draft or Ctrl-C twice to detach. 
 the external editor. Ctrl-Shift-F does not open search while a question, the
 project trust question, the `/login` selector, the `/probe` window, the `/mcp`
 manager, the `/reload` box, the rename or delete dialog, a settings, model or
-permissions panel, or the tree is open, so Escape reaches that first. The reference agent opens its search over
+permissions panel, a `/model` install screen, or the tree is open, so Escape reaches that first. The reference agent opens its search over
 them and the first Escape closes the search.
 
 While you are scrolled up in fullscreen, or after search selects a match, new
@@ -7572,10 +7705,100 @@ the download, and when the settings cannot be read it names `quip doctor`. A
 partial download is finished, files without a receipt are verified with no
 download, and an earlier install's files are verified and reused, each as the
 line says. Commands for a chat started with `--config-dir` name that directory.
-Enter installs and switches nothing: it closes the panel, copies the command
-the line names first to the clipboard as a fullscreen selection is copied, with
-the same `Copied!` or `Copy failed` flash, and leaves the line as a notice;
-where the next step is in `/settings` it copies nothing. The search filters
+
+Enter on an Available row that is not installed, partly downloaded, not
+verified or could not be checked installs it through the Quip service
+([Model install jobs](#model-install-jobs)), and the line under the rows says
+so: "Enter installs Qwen4 35B A3B Standard (8-bit) through the Quip service,
+which downloads 62.1 GB from Hugging Face and verifies it. Then choose it in
+/settings on the Model row to switch every chat to it." The hint reads
+`enter install`. Enter opens **Install model** over the panel: the model's
+name, then `ID`, `Repository` and `Commit` (the pinned revision), `Download`
+(what is left, as `49.8 GB (12.3 GB of 62.1 GB already here)`, or `nothing:
+every file is here and needs only verifying`), `Free disk` (what is left after
+the install where the files go, or, in the warning color, how much more it
+needs with the margin the service keeps free), `License` when the catalog
+names one, and on Linux `Quantization` (`Q3_K_M, the one Quip offers on this
+platform`), with **Install** and **Back**. The host computes these from the
+same receipts and catalog as `quip model available`, so the TUI never reads
+the catalog itself. Install sends `ModelCommand::Install` with a new command
+ID and shows **Downloading model**: the job's message, a 40-cell bar with the
+percentage, a line such as `12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s`,
+and the hint `esc stop`; **Verifying model** follows, and **Installing
+model** while the job waits in the queue, checks its files or waits for the
+service. The worker reads the jobs four times a second while a progress
+screen shows, once a second while a job runs, and every 30 seconds
+otherwise, so a job another terminal or `quip model install` starts reaches
+the footer, with each read naming the last revision so an unchanged list
+costs one small answer. Esc asks **Stop download?** (**Stop verifying?** or
+**Stop install?** for a job doing that), whose text starts with what Yes
+stops: **Yes** sends `ModelCommand::Cancel` on a connection of its own, since
+the service may take ten seconds to stop, and keeps the files downloaded so
+far; **No** and Esc go back; **Keep in background** closes the screen and the
+panel while the service keeps installing. Ctrl+C on the progress screen or the
+question keeps the job in the background at once, so a second Ctrl+C quits
+Quip as from the editor and leaves the job to the service. While a job runs,
+the footer's path line ends with `models: qwen4-standard 23% · 9m` (or
+`verifying 50%`, `checking`, `queued`), except under a dock modal, and
+`/model` shows the job on its row, as `downloading 23%`, where Enter opens
+its progress again; this works from any terminal, since the job belongs to
+the service, and quitting the TUI leaves it running. When the job ends the
+screen shows its result: **Model installed** offers **Use for all agents**,
+which opens `/settings` on the Model row with the model selected, where the
+save switches every agent and restarts the Quip service to load it (without
+a managed engine, **Copy setup command** instead), and, for the model the
+settings already run, **Measure capacity**, which opens `/probe`'s plan;
+**Install failed** shows the job's reason with this screen's next step, such
+as "Free space there, then choose Try again; the files already downloaded are
+kept.", and **Try again** when installing again would continue; a
+`needs_terminal` job offers **Try again**, since a dropped connection may
+pass, and **Copy download command**, which copies `quip model download ID`
+and leaves a notice to run it in another terminal, where, if Hugging Face
+fails again, it can continue from the Pirate Face mirror after its privacy
+notice when that fallback is on; the service never uses the mirror. Running
+that download inside the TUI's own process, as design decision D1(a) asks,
+waits for MIA6b, which moves `/settings`' in-terminal fetch behind the host.
+**Install stopped** offers **Install again**. A result that replaces the stop
+question starts on **Done**, so an Enter meant for the question starts
+nothing. A job that ends with no screen showing it, as one kept in the
+background or started in another terminal, leaves a notice, above `/model`
+too, with how it ended and the next step in this terminal, such
+as `qwen4-standard did not install: … /model install qwen4-standard tries
+again …`, and `/model` shows the model's newest job on its row as `install
+failed` when it failed, where Enter opens its result. The worker polls the
+jobs at every tick even when the chat's own refresh fails, so while the
+service is away a followed job's screen says `The Quip service is
+restarting; the download continues when it is back.` (or that it is not
+running, which it says again when the service goes from one to the other),
+and the footer drops the stale ETA for `models: qwen4-standard 19% · service
+away`. An install the service has not answered says `The Quip service is
+restarting; the install starts when it is back.` and the worker sends the
+same command ID again every second, from the tick whether or not the chat
+reaches the service, for up to two minutes, as `quip model install` does,
+then shows that the service did not come back. Each such install waits on its
+own. Keep in background before the service answered says `qwen4-standard
+installs once the Quip service answers; the footer shows it.`, the footer
+shows `models: qwen4-standard waits for the service`, and a refusal after
+that leaves a notice. Yes before the service answered stops sending the
+install; when the service took it all the same, the worker stops the job it
+made, from its answer or from the next list that shows it. A stop that failed
+while the service was away says so until the service answers again. `/model
+install ID` opens the confirmation directly, or a running job's progress,
+after the host has read the catalog again. A service from before model
+installs refuses the request as unread: Enter then does what it did before,
+closing the panel, copying the command the line names and leaving the line as
+a notice, with "This Quip service is older than model installs; it updates at
+its next restart. Run quip restart to install from /model." added; an install
+kept in the background then leaves a notice that it did not install. Rows an install does not change keep that behaviour too: an
+installed model, an earlier install's copy, and a model whose settings cannot
+be read. The copy works as a copy key on a fullscreen selection: one copy runs
+at a time, so while another runs it copies nothing and fullscreen flashes
+` Copy already in progress `, and otherwise fullscreen shows the same ` Copying… `,
+` Copied N chars `, ` Copy sent to terminal · paste to verify ` or ` Copy failed ·
+try again ` flash. The notice names the command either way. Where the next
+step is in `/settings` it copies nothing.
+The protocol does not change: the requests are the additive
+`ClientAction::Models` family of protocol 11. The search filters
 every section and keeps their order. The selection goes to the best match among
 the models the chat can use, and to a curated download only when that row alone
 holds every search word as typed (words split at spaces and `/`): `/model qwen4`

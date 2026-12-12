@@ -131,11 +131,13 @@ struct Held {
     rows: Vec<String>,
 }
 
-/// Which selection an explicit copy came from, which a confirmed copy clears.
+/// Where an explicit copy came from: the selection a confirmed copy clears,
+/// or a command `/model` copies, which clears nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CopySource {
     Transcript,
     Composer,
+    Command,
 }
 
 /// A selection's copy that the worker has not reported yet.
@@ -1160,7 +1162,7 @@ impl App {
                 match pending.and_then(|pending| pending.clears) {
                     Some(CopySource::Transcript) => self.selection.clear(),
                     Some(CopySource::Composer) => self.editor.clear_selection(),
-                    None => {}
+                    Some(CopySource::Command) | None => {}
                 }
             }
             Ok(Delivery::Terminal) => {

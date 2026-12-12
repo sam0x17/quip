@@ -215,9 +215,11 @@ jobs:
           print("quip-cli: mirror fixtures stay out of the command")
 
           # The daemon is the same binary, so feature unification builds
-          # `mirror` into it too. It cannot show the privacy notice yet, so
-          # its code must not reach the fallback; model-install MIA2's jobs
-          # pass `Fallback::Off` until its protocol can carry the notice.
+          # `mirror` into it too. It cannot show the privacy notice, so its
+          # code must not reach the fallback: its model install jobs
+          # download from Hugging Face only, through the plain `Downloader`,
+          # and a failure the mirror could get around ends as
+          # `needs_terminal`, whose next step is `quip model download`.
           import re
           from pathlib import Path
           reach = re.compile(r"\bmirror::|::mirror\b|\bfetch_model\b|\bFallback::On\b")

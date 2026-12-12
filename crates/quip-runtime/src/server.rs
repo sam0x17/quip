@@ -11,6 +11,7 @@ use crate::{
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::{LivePreviews, WaitEvents, wait_events},
+    models::{ModelEnvironment, ModelService},
     settings::{LiveSettings, SettingsBaseline},
     transfer::{Transfer, TransferServices},
 };
@@ -185,6 +186,9 @@ pub struct ServeOptions {
     /// The automatic probe's idle window instead of ten minutes.
     #[cfg(test)]
     pub(crate) auto_probe_idle: Option<Duration>,
+    /// Model jobs download from this source instead of the catalog.
+    #[cfg(test)]
+    pub(crate) models: Option<crate::models::ModelEnvironment>,
 }
 
 /// When the daemon may start an automatic probe under `auto_probe =
@@ -436,6 +440,14 @@ async fn serve_inner(
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let staging = crate::transfer::prepare_staging(&paths.state)?;
+        #[cfg(test)]
+        let model_environment = options
+            .models
+            .take()
+            .unwrap_or_else(ModelEnvironment::system);
+        #[cfg(not(test))]
+        let model_environment = ModelEnvironment::system();
+        let models = ModelService::start(&paths, model_environment).await;
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
         let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
@@ -780,6 +792,7 @@ async fn serve_inner(
                             foreign: foreign_imports.clone(),
                         },
                         state: paths.state.clone(),
+                        models: models.clone(),
                     };
                     clients.spawn(async move {
                         let _ = crate::perf_trace::daemon::connection(|| connection(stream, services)).await;
@@ -789,27 +802,35 @@ async fn serve_inner(
         };
         clients.abort_all();
         while clients.join_next().await.is_some() {}
-        if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-        if let Some(handle) = &probe {
-            handle.stop(ProbeStop::Daemon);
-        }
-        if probe.is_some() {
-            // A probe that does not end in time is recovered at the next
-            // start from its record.
-            if let Some((controller, _)) = bounded_change(&mut engine_change).await {
+        // A running model download checkpoints its partial files and stays
+        // queued for the next start. It stops beside the agents and the
+        // engine, so its wait never delays their orderly stop past the
+        // service manager's exit timeout.
+        let (_, stopped) = tokio::join!(models.shutdown(), async {
+            if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
+            if let Some(handle) = &probe {
+                handle.stop(ProbeStop::Daemon);
+            }
+            if probe.is_some() {
+                // A probe that does not end in time is recovered at the next
+                // start from its record.
+                if let Some((controller, _)) = bounded_change(&mut engine_change).await {
+                    engine = Some(controller);
+                }
+            } else if let Some(change) = engine_change {
+                let (controller, _) = change.await;
                 engine = Some(controller);
             }
-        } else if let Some(change) = engine_change {
-            let (controller, _) = change.await;
-            engine = Some(controller);
-        }
-        if let Some(engine) = engine.as_mut().and_then(EngineController::process) {
-            let result = match lifecycle.take_engine_shutdown() {
-                Some(permit) => engine.stop_prepared(permit).await,
-                None => engine.stop(true).await,
-            };
-            result.map_err(|error| RuntimeError::State(format!("managed engine shutdown: {error}")))?;
-        }
+            if let Some(engine) = engine.as_mut().and_then(EngineController::process) {
+                let result = match lifecycle.take_engine_shutdown() {
+                    Some(permit) => engine.stop_prepared(permit).await,
+                    None => engine.stop(true).await,
+                };
+                result.map_err(|error| RuntimeError::State(format!("managed engine shutdown: {error}")))?;
+            }
+            Ok::<(), RuntimeError>(())
+        });
+        stopped?;
         loop_result
     }
     .await;
@@ -848,6 +869,7 @@ struct ConnectionServices {
     transfer: TransferServices,
     /// The canonical state directory, whose snapshot files commands name.
     state: PathBuf,
+    models: ModelService,
 }
 
 /// Resolves when the client closes its end of the connection. Bytes from a
@@ -877,6 +899,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         idle_limit,
         transfer: transfer_services,
         state,
+        models,
     } = services;
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
@@ -951,7 +974,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             if matches!(
                 action.as_ref(),
                 SessionTransferAction::Commit { .. } | SessionTransferAction::CommitForeign(_)
-            )) {
+            ))
+            || matches!(&request.action, ClientAction::Models(command)
+                if matches!(command.as_ref(), ModelCommand::Install(_)))
+        {
             admission.enter().map(Some)
         } else {
             Ok(None)
@@ -974,6 +1000,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             // connection bound to an ephemeral chat.
             let activity = activity.as_mut().ok().and_then(Option::take);
             transfer.handle(&transfer_services, *action, activity).await
+        } else if let ClientAction::Models(command) = request.action {
+            // Model jobs belong to the daemon, not to a chat.
+            models.handle(*command).await
         } else if let ClientAction::Environments(action) = request.action {
             // Snapshot files belong to the persistent store, even on a
             // connection bound to an ephemeral chat.
@@ -1707,6 +1736,7 @@ fn dispatch(
         | ClientAction::Lifecycle(_)
         | ClientAction::Engine(_)
         | ClientAction::Capacity(_)
+        | ClientAction::Models(_)
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)

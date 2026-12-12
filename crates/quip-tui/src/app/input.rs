@@ -130,6 +130,16 @@ impl App {
             }
             return false;
         }
+        // An install screen draws over `/model` and takes its keys. Ctrl+C
+        // closes it, or keeps its job in the background, so a second one
+        // quits as from the editor.
+        if self.models.installs.screen.is_some() && !picker {
+            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+                return true;
+            }
+            self.install_key(key, actions);
+            return false;
+        }
         if self.models.modal.is_some() && !picker {
             self.model_key(key, actions);
             return false;
@@ -493,6 +503,7 @@ impl App {
             || self.picker_delete.is_some()
             || self.settings.is_some()
             || self.models.modal.is_some()
+            || self.models.installs.screen.is_some()
             || self.permissions.selector.is_some()
             || self.tree.is_some()
     }

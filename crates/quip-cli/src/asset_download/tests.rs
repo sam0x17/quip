@@ -16,7 +16,7 @@ use quip_models::{
     },
     test_http::{Action, Server},
 };
-use std::{error::Error, os::unix::fs::PermissionsExt};
+use std::{error::Error, fs, os::unix::fs::PermissionsExt};
 
 fn progress() -> DownloadProgress {
     DownloadProgress {

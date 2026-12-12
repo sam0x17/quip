@@ -1203,6 +1203,8 @@ impl App {
                     }
                 } else if self.login.dialog.is_some() && self.screen != Screen::Picker {
                     self.paste_login_search(&text);
+                } else if self.models.installs.screen.is_some() && self.screen != Screen::Picker {
+                    // The install screens take no text.
                 } else if self.models.modal.is_some() && self.screen != Screen::Picker {
                     self.paste_model_search(&text);
                 } else if self.permissions.selector.is_some() && self.screen != Screen::Picker {
@@ -1598,7 +1600,7 @@ impl App {
             } => {
                 match self.probe.update(status, generation, requested) {
                     Some(probe::Said::Notice(message))
-                        if self.probe.modal.is_none() && self.models.modal.is_none() =>
+                        if self.probe.modal.is_none() && !self.models.shown() =>
                     {
                         self.notice(safe_text(&message));
                     }
@@ -1610,6 +1612,7 @@ impl App {
                 self.models.probing = self.probe.running().is_some();
                 self.models.memory = self.probe.memory();
             }
+            Update::ModelJobs(update) => self.model_jobs_update(update),
             Update::Preview(preview) => {
                 let Some(run) = self.run.as_ref().filter(|run| run.lease() == preview.lease) else {
                     return;
@@ -2461,7 +2464,13 @@ impl App {
                 }
                 self.send_probe_requests(actions);
             }
-            "/model" => self.request_chat_model(actions, models::Request::Model(argument.into())),
+            "/model" if argument == "install" || argument.starts_with("install ") => {
+                self.model_install_command(argument["install".len()..].trim(), actions);
+            }
+            "/model" => {
+                self.request_chat_model(actions, models::Request::Model(argument.into()));
+                self.send_install_requests(actions);
+            }
             "/effort" => self.request_chat_model(actions, models::Request::Effort(argument.into())),
             "/thinking" => {
                 self.request_chat_model(actions, models::Request::Thinking(argument.into()))

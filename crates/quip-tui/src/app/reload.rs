@@ -437,7 +437,7 @@ impl App {
             && self.delete_dialog.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
-            && self.models.modal.is_none()
+            && !self.models.shown()
             && self.settings.is_none()
             && (self.tree.is_none() || self.branch_summary_working())
     }

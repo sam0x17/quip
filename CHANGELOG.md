@@ -10,6 +10,52 @@ journal format or the library APIs.
 
 ### Added
 
+- `quip model install ID [--destination DIR] [--detach]` installs a curated
+  model through the Quip service, which downloads it from Hugging Face,
+  verifies it and keeps going after the command stops or the service
+  restarts, continuing from the files already downloaded. The command shows
+  the download progress and each state; Ctrl-C stops following, not the job.
+  `quip model jobs [--json]` lists the jobs with their state and next step,
+  and `quip model cancel JOB` stops one and keeps its files. One model
+  downloads at a time, and a job shares its lock, directory and receipt with
+  `quip model download`, which names the job when it holds the lock. The
+  service never writes the settings: `--destination` is saved by the
+  command first, and a job installs where the model is saved when it runs.
+  Not enough disk space, including a 2 GiB margin, stops a job before or
+  during the download with the numbers. The service never uses the Pirate
+  Face mirror: where it would apply, the job stops as `needs_terminal` and
+  names `quip model download ID`. A restarting service is waited for; without
+  a running service, `quip model install` downloads in the terminal, or with
+  `--detach` says so and exits 8. An installed model is used by choosing it
+  in `/settings` on the Model row.
+- `/model` installs curated models through the Quip service. Enter on an
+  Available row, or `/model install ID`, opens **Install model** with the
+  model's ID, repository and commit, what is left to download and what is
+  already here, the free disk space after the install (or how much more it
+  needs), and on Linux the one quantization offered. **Install** starts a
+  job and shows **Downloading model** with the job's message, a 40-cell bar,
+  `12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s` and `esc stop`, then
+  **Verifying model**. Esc asks **Stop download?**: Yes stops the job and
+  keeps its files, No goes back, and Keep in background closes the screen
+  while the job runs on; Ctrl+C keeps it in the background at once, so a
+  second Ctrl+C quits and leaves the job running. The job belongs to the
+  service, so quitting the terminal leaves it running; the footer shows
+  `models: qwen4-standard 23% · 9m`, and `/model` shows the job on its row,
+  where Enter opens its progress. **Model installed** offers **Use for all
+  agents**, which opens `/settings` on the Model row with the model selected
+  (saving there restarts the service to load it), and, for the model the
+  settings already run, **Measure capacity**. **Install failed** gives the
+  reason and next step with **Try again**, and where Hugging Face failed,
+  **Copy download command** copies `quip model download ID` to run in
+  another terminal, which can use the Pirate Face mirror that the service
+  never uses. A job that ends while no screen shows it, as one kept in the
+  background or started elsewhere, leaves a notice with how it ended and
+  what to do next, and a failed one shows on its `/model` row. A restarting
+  or stopped service is a state on the screen and in the footer, and an
+  install waits for it with the same request for up to two minutes, also
+  while a chat is open. An older service keeps the earlier Enter, which
+  copies the command, and says the service is older. The protocol is
+  unchanged.
 - Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
   or `"all"`, every GPU that can run the model, including one added later;
   otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set
@@ -35,11 +81,12 @@ journal format or the library APIs.
   saved engine: on a Mac with managed oMLX, `/settings` on the Model row
   downloads it and switches to it, on Linux `quip model download ID` comes
   first, and without a managed engine `quip setup --model ID` sets one up
-  with it. Enter copies the command and leaves the advice as a notice. A
-  model with every file present but no receipt needs only verifying, and on a
-  Mac one the earlier install has is reused. With an external endpoint the
-  panel lists the server's models under **Inference server** and says it
-  manages its models instead.
+  with it. Enter installs it (above); with a service from before model
+  installs, or for an installed model, Enter copies the command and leaves
+  the advice as a notice. A model with every file present but no receipt
+  needs only verifying, and on a Mac one the earlier install has is reused.
+  With an external endpoint the panel lists the server's models under
+  **Inference server** and says it manages its models instead.
 - `quip model list [--json]` prints the installed curated models, where they
   are and whether they are in use, and `quip model available [--json]` the
   ones that are not, with their size, any partial download and the command
