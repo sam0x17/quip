@@ -6188,6 +6188,23 @@ once you turn that permission on (see
 [Goals that need a permission](#goals-that-need-a-permission)).
 `quip resume` can find a chat by its goal objective.
 
+A goal attempt whose model request keeps failing transiently, such as a
+dropped connection, a 503 while the engine reloads or a stream cut short, does
+not block the goal at once. Once the request's automatic retries, if any, have
+run out, the attempt counts as one without progress, like a turn that changed
+nothing: the goal waits 1 second, then 5 seconds, and blocks after the third
+such attempt in a row, each attempt a fresh request with a fresh retry budget.
+The retries inside an attempt are not attempts, and an attempt that made
+progress, such as writing a file, before its request failed starts the count
+again. A blocked goal's reason then ends with
+`; last model failure: <diagnostic>`, followed by ` (after 1 retry)` or
+` (after N retries)` when the request was retried, and each work item carries
+the failure that ended its latest attempt without progress as `last_failure`
+in `quip goal SESSION_ID status`, which `/goal status` prints after the item's
+unchanged attempts. `/goal resume` retries the work. A lasting failure, such
+as a refused credential or an invalid request, still blocks the goal at once,
+and an engine you stop is never charged: the goal waits for the engine.
+
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling
 back a daemon that has accepted a goal.
