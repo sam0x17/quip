@@ -248,11 +248,28 @@ fn a_split_names_each_gpus_layers_from_the_installed_tier() {
         describe(two(), &all, Some(&holdings[..1])).1,
         describe(two(), &all, None).1
     );
-    let one = read(vec![rtx_4090(E97)], vec![row(E97, 0, false)], &all).unwrap();
+    // With partial offload the preset carries no split: llama.cpp's fit
+    // divides the layers at load, so no GPU's layers are named.
+    let mut partial = settings.clone();
+    partial.capacity.allow_partial_offload = true;
     assert_eq!(
-        installed_holdings(&settings, config.path(), &one.facts()),
-        Some(vec![GpuHolding::whole()])
+        installed_holdings(&partial, config.path(), &two().unwrap().facts()),
+        None
     );
+    assert_eq!(
+        describe(two(), &all, None).1,
+        "2 GPUs listed; the model is split across both (capacity.gpus = all). GPU 0 \
+         (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0 and the vision projector; \
+         drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA1 \
+         and the output layer."
+    );
+    let one = read(vec![rtx_4090(E97)], vec![row(E97, 0, false)], &all).unwrap();
+    for settings in [&settings, &partial] {
+        assert_eq!(
+            installed_holdings(settings, config.path(), &one.facts()),
+            Some(vec![GpuHolding::whole()])
+        );
+    }
     // Another backend has none.
     assert_eq!(
         installed_holdings(&Settings::default(), config.path(), &one.facts()),

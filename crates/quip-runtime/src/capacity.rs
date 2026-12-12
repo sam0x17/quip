@@ -552,7 +552,9 @@ fn installed_tier(
 /// under `config_dir` (or the tier setup installs): the whole model on one
 /// GPU, and on several each GPU's layers of the split a launch plans.
 /// `None` for other backends, when a GPU's total memory is unknown or the
-/// weights pin no layer layout, which a split is planned from.
+/// weights pin no layer layout, which a split is planned from, and on
+/// several GPUs with `allow_partial_offload`, whose preset carries no split:
+/// llama.cpp's fit divides the layers among them at load.
 pub fn installed_holdings(
     settings: &Settings,
     config_dir: &Path,
@@ -564,6 +566,7 @@ pub fn installed_holdings(
     match set.used.len() {
         0 => None,
         1 => Some(vec![plan::GpuHolding::whole()]),
+        _ if settings.capacity.allow_partial_offload => None,
         _ => {
             let (entry, tier) = installed_tier(settings, config_dir, managed)?;
             crate::engine::llama::GpuLayout::for_tier(entry, tier.files, &set.split_devices()?)

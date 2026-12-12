@@ -2454,7 +2454,9 @@ Each GPU's layers come from the split a launch plans for the installed
 weights' tier, or the tier setup installs before any are verified. When that
 tier pins no layer layout or `nvidia-smi` does not report a GPU's total
 memory, the check names only the projector and the output layer, as in
-`CUDA0 and the vision projector`.
+`CUDA0 and the vision projector`. So it does with `[capacity]
+allow_partial_offload = true`, whose preset carries no split: llama.cpp's
+fit divides the layers among the GPUs at load.
 
 A GPU the choice leaves out reads `not chosen in capacity.gpus`. When the model
 uses one GPU, that GPU holds `CUDA0, every layer, the vision projector and the
