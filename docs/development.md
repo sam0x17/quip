@@ -11418,7 +11418,7 @@ Serving the statistics from a read-only connection of their own, off the
 journal worker, would remove the wait and is left for the owner.
 
 **Incremental history refresh** (`quip-tui/src/network/window.rs`,
-`Transcript::follow` in `quip-tui/src/transcript.rs`). The network worker
+`Transcript::follow` in `quip-tui/src/transcript/follow.rs`). The network worker
 keeps the newest page of the attached chat's active branch while the client
 shows it. When a poll finds that the branch's `context_revision` moved, the
 worker asks for the nodes after that page's newest one
@@ -11446,7 +11446,10 @@ of the branch it follows to `Transcript::follow`, which shows what
 the nodes after the old page's newest are prepared and added, and the
 entries in between keep what was prepared for them, where `replace`
 prepared every node of the page again. A page that does not continue the
-shown one replaces it.
+shown one replaces it. `follow` keeps a copy of `replace`'s rule for which
+clicks on boxes and thinking runs stay, so that `transcript.rs` is not
+restructured; its test compares the two transcripts' entries, bytes, kept
+clicks and rows after every step and fails when the two rules differ.
 
 On the M5 Max under other load, so unqualified
 ([before](performance/reports/2026-12-12-mac-m5max-128g-d0e6ce1.md),
