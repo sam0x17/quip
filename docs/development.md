@@ -194,8 +194,19 @@ and the checkpoint. Every check uses one rule: the system prompt and tools must
 leave room below the trigger for an empty checkpoint message and one initial
 summary response, 4,252 tokens when the output limit allows a 4,096-token
 summary, so a compaction can always bring the context back below the trigger.
-A turn that fails it stops before calling the model with the message above.
-Before a turn or `/compact` compacts, the same check stops it with "The system
+The ceiling check applies it first: a turn that fails it stops before calling
+the model, and `/compact` before it summarizes, with the ceiling's reason, for
+example "the 32768-token context cannot hold the system prompt and tool schemas
+(about 54128 tokens) and a summary below its 24576-token compaction trigger;
+raise the context to 131072 tokens or more with a capacity measurement or a
+context_tokens setting, or shorten the system prompt or project instructions
+such as AGENTS.md", or the smallest chat ceiling to choose in `/model` when the
+backend's holds them (see [Terminal controls](#terminal-controls)). A turn's
+reason adds how a tokenizer endpoint would count costs that are estimates. The
+terminal shows a turn's reason as an `Error:` line below its message, and
+`/compact`'s after `Compaction failed.`. Only when a turn's compaction finds less room than
+its start did, because the compaction carries controller notes or counts a
+prompt the start only estimated, does the same rule stop it with "The system
 prompt and tools take about N tokens (estimated), leaving no room for a summary
 below this chat's compaction trigger of M tokens. Shorten the custom prompt in
 /settings, raise the context ceiling in /model, or use a backend that counts
