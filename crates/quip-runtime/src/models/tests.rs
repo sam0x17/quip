@@ -839,17 +839,18 @@ async fn a_resume_while_a_running_job_pauses_stands() {
         ),
         "{resumed:#?}"
     );
-    let waiting = until(&service, id, "the job waits for the lock", |job| {
-        job.message.starts_with("Another Quip process")
+    let waits_for_lock = |job: &ModelJob| job.message.starts_with("Another Quip process");
+    let waiting = until(&service, id, "the job waits for the lock", waits_for_lock).await;
+    assert_eq!(waiting.phase, ModelJobPhase::Queued, "{waiting:#?}");
+    // The worker asks for the lock again every `lock_retry`, and the job
+    // shows checking while it does, so it is read once it waits again
+    // rather than after a fixed time. A paused job would not ask again.
+    let again = until(&service, id, "the job asks for the lock again", |job| {
+        job.phase == ModelJobPhase::Paused
+            || (waits_for_lock(job) && job.updated_at > waiting.updated_at)
     })
     .await;
-    assert_eq!(waiting.phase, ModelJobPhase::Queued, "{waiting:#?}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        service.job(id).unwrap().phase,
-        ModelJobPhase::Queued,
-        "the resume stands"
-    );
+    assert_eq!(again.phase, ModelJobPhase::Queued, "the resume stands");
 
     drop(lock);
     let job = settled(&service, id).await;
