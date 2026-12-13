@@ -400,7 +400,8 @@ fn the_progress_screen_follows_the_job_to_its_result() {
 }
 
 /// Use for all agents opens `/settings` on the Model row with the model
-/// selected; its save switches every agent and restarts the service.
+/// selected; its save makes the model every agent's default, from the next
+/// turn on a Mac and with a service restart on Linux.
 #[tokio::test]
 async fn use_for_all_agents_opens_settings_on_the_model() {
     let (mut app, actions, _messages, id) = installing(ModelJobPhase::Downloading);

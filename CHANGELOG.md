@@ -54,7 +54,8 @@ journal format or the library APIs.
   `models: qwen4-standard 23% · 9m`, and `/model` shows the job on its row,
   where Enter opens its progress. **Model installed** offers **Use for all
   agents**, which opens `/settings` on the Model row with the model selected
-  (saving there restarts the service to load it), and, for the model the
+  (saving there makes it every agent's default from the next turn on a Mac,
+  and restarts the service to load it on Linux), and, for the model the
   settings already run, **Measure capacity**. **Install failed** gives the
   reason and next step with **Try again**, and where Hugging Face failed,
   **Copy download command** copies `quip model download ID` to run in
