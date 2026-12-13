@@ -3,7 +3,7 @@ use crate::{
     context_page::read_context,
     engine::{
         EngineControl, EngineController, EnginePlan, EngineRequest, ManagedLlamaPlan,
-        PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, SwapCheck, SwapEnd,
+        PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, SwapEnd,
         omlx::ManagedOmlxPlan,
         transitions::{self, InventoryWatch, Transition},
     },
@@ -460,8 +460,8 @@ async fn serve_inner(
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
         let mut probe: Option<ProbeHandle> = None;
-        // `quip engine stop` requests that arrived during a probe, which run
-        // once it has ended.
+        // `quip engine stop` requests that arrived during a probe or an
+        // inventory swap, which run once it has ended.
         let mut held_stops: VecDeque<(EngineControl, EngineCommand)> = VecDeque::new();
         let display_profile = execution.as_ref().map(|config| Arc::new(config.daemon_display(live_settings.clone())));
         let foreign_imports = crate::interchange::ForeignServices::new(
@@ -520,23 +520,9 @@ async fn serve_inner(
             if let Some(routes) = &engine_routes {
                 routes.set_owners(supervisor.as_ref().map_or(0, Supervisor::engine_owners));
             }
-            // A probe holds the controller; the models stay to be read
-            // when it hands the controller back.
-            if engine_change.is_none()
-                && let Some(controller) = &engine
-                && inventory.take_stale()
-            {
-                controller.refresh_inventory(&paths).await;
-            }
-            let swap = inventory.swap_check();
-            let waiting = transitions::Waiting {
-                held_stop: !held_stops.is_empty(),
-                relaunch: admission.is_open() && engine.as_ref().is_some_and(EngineController::needs_relaunch),
-                swap_pending: swap != SwapCheck::None,
-                swap_due: admission.is_open() && swap == SwapCheck::Due,
-                automatic_probe: false,
-            };
-            match transitions::next(waiting).filter(|_| engine_change.is_none()) {
+            // What waits for the engine, by priority (design section 7.9).
+            let waiting = inventory.waiting(engine.as_ref(), &paths, !held_stops.is_empty(), admission.is_open()).await;
+            match transitions::next(waiting) {
                 Some(Transition::EngineStop) => {
                     let (control, command) = held_stops.pop_front().expect("held engine stop");
                     if admission.is_open() {

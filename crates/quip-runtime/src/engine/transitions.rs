@@ -24,7 +24,8 @@
 //!    explicit one runs, and the production engine it starts again serves
 //!    every installed model, so it takes the pending swap's place.
 
-use super::{EngineRoutes, ProbeHandle, ProbeStop, SwapCheck};
+use super::{EngineController, EngineRoutes, ProbeHandle, ProbeStop, SwapCheck};
+use crate::RuntimePaths;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::watch,
@@ -43,13 +44,14 @@ const REREAD_INTERVAL: Duration = Duration::from_secs(10);
 /// from the highest priority. Lifecycle commands, engine commands and
 /// probes a client asks for arrive instead: one that arrives while another
 /// transition runs is refused as busy, and its client asks again, except
-/// that a lifecycle stop and `quip engine stop` cancel a running probe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// that a lifecycle stop and `quip engine stop` end a running probe or
+/// inventory swap ([`preempt`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Transition {
-    /// `quip engine stop`, held while a probe ended.
+    /// `quip engine stop`, held while a probe or an inventory swap ended.
     EngineStop,
-    /// Production starting again after a probe left it stopped for a
-    /// daemon stop that did not happen.
+    /// Production starting again after a probe or an inventory swap left
+    /// it stopped for a daemon stop that did not happen.
     EngineStart,
     /// A swap to a generation that serves newly installed models.
     Inventory,
@@ -60,10 +62,10 @@ pub(crate) enum Transition {
 /// What waits for the engine while no transition runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Waiting {
-    /// A `quip engine stop` held while a probe ended.
+    /// A `quip engine stop` held while a probe or an inventory swap ended.
     pub held_stop: bool,
-    /// Production is to start again after a probe left it stopped for a
-    /// daemon stop that did not happen.
+    /// Production is to start again after a probe or an inventory swap
+    /// left it stopped for a daemon stop that did not happen.
     pub relaunch: bool,
     /// Models were installed since the generation started: the swap waits
     /// for its drain point until `swap_due` says it may start.
@@ -160,6 +162,38 @@ impl InventoryWatch {
         self.read_at.map(|at| at + self.interval)
     }
 
+    /// What waits for the engine now. `engine` is the controller, `None`
+    /// while a transition holds it, when nothing else starts; `held_stop`
+    /// says a `quip engine stop` was held for a probe, and `open` that the
+    /// daemon admits work. The installed models are read first when they
+    /// are to be read and the controller is here; while a probe holds it,
+    /// they stay to be read until it hands it back.
+    pub(crate) async fn waiting(
+        &mut self,
+        engine: Option<&EngineController>,
+        paths: &RuntimePaths,
+        held_stop: bool,
+        open: bool,
+    ) -> Waiting {
+        let Some(controller) = engine else {
+            return Waiting {
+                swap_pending: self.swap_check() != SwapCheck::None,
+                ..Waiting::default()
+            };
+        };
+        if self.take_stale() {
+            controller.refresh_inventory(paths).await;
+        }
+        let swap = self.swap_check();
+        Waiting {
+            held_stop,
+            relaunch: open && controller.needs_relaunch(),
+            swap_pending: swap != SwapCheck::None,
+            swap_due: open && swap == SwapCheck::Due,
+            automatic_probe: false,
+        }
+    }
+
     /// Where a swap to the added models stands.
     pub(crate) fn swap_check(&self) -> SwapCheck {
         self.routes
@@ -224,20 +258,6 @@ mod tests {
         installs.send_modify(|count| *count += 1);
         inventory.changed().await;
         assert!(inventory.take_stale());
-    }
-
-    const ALL: [Transition; 4] = [
-        Transition::EngineStop,
-        Transition::EngineStart,
-        Transition::Inventory,
-        Transition::AutomaticProbe,
-    ];
-
-    #[test]
-    fn transitions_are_ordered_by_priority() {
-        let mut sorted = ALL;
-        sorted.sort();
-        assert_eq!(sorted, ALL);
     }
 
     /// Each pair of waiting transitions starts the higher one first; an
