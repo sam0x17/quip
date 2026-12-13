@@ -12447,7 +12447,8 @@ card on a closed connection, for a card request that gets no reply, one
 whose connection closes, one a stopping daemon refuses and a chat's own
 card request that gets no reply after a refusal. An opt-in `quip-bench` test, `host_cards`, reads the
 card of each of the 4,162 chats in the `host-heavy` fixture's journal,
-deleted ones and sub-agents' included, both ways and finds them equal; run
+deleted ones and sub-agents' included, both ways and finds them equal,
+asking again for the chats a reply leaves for later as the picker does; run
 it with `cargo test -p quip-bench --test host_cards -- --ignored`, which
 builds the fixture in the default cache when it is missing.
 
@@ -12493,8 +12494,16 @@ prepared again at its first step. The design's next step for B1c, a
 generated `kind` column with an index on `(session_id, kind)`, would answer
 the card's message count from the index: on a copy of the journal it took
 the counts for all 4,096 chats from 136 ms to 12 ms, and building it took
-0.43 s. That cannot bring B1c within reach while the mail badges take a
-second, so this batch adds no schema step. `attach.continue_deep`, `quip
+0.43 s. The mail badges' own scan of each chat's nodes for its newest
+prompt, which filters on the same field, gains little from it: 91% of the
+fixture's 99,656 nodes are messages, and with the scan rewritten to use
+the column it took 140 to 180 ms for all chats against 185 to 220 ms
+without the index (and about as long with the index but the scan as
+written). The index would save under 0.2 s of a picker that takes 1.3 to
+1.5 s, so this batch adds no schema step; whether to add it, or first to
+cut the mail badges' cost in a batch of its own, is the owner's decision
+([progress](progress.md)).
+`attach.continue_deep`, `quip
 continue` in `host-heavy`'s project below 4,000 newer chats elsewhere, fell
 from 49.5 ms at the median and 52.5 ms at p95 to 28.4 and 29.2 ms (51.3 and
 98.6 ms against 29.0 and 48.3 ms in the earlier pair), level with
