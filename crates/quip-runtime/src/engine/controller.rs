@@ -756,8 +756,9 @@ impl EngineRoutes {
     }
 
     /// Pause after the first swap whose generation does not start by
-    /// `pause` instead of 30 seconds.
-    #[cfg(test)]
+    /// `pause` instead of 30 seconds, for the launch tests, which run on
+    /// Apple silicon only.
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn set_swap_failure_pause(&self, pause: Duration) {
         self.inventory().failure_pause = pause;
     }
