@@ -10,6 +10,7 @@ mod extensions;
 mod goals;
 mod images;
 mod interrupt;
+mod latest;
 mod launch_prompt;
 mod mcp;
 mod models;
@@ -2989,27 +2990,12 @@ impl Worker {
     /// the launch prompt.
     async fn continue_at(&mut self, cwd: PathBuf) -> Result<(), TuiError> {
         let cwd = std::fs::canonicalize(cwd)?;
-        let mut before = None;
-        loop {
-            let page = self.sessions(before).await?;
-            if page.is_empty() {
-                let prompt = self.launch_prompt.take();
-                return self.handle(Action::New { cwd, prompt }).await;
-            }
-            if let Some(session) = page.iter().find(|session| {
-                !session.archived
-                    && session.parent_id.is_none()
-                    && std::path::Path::new(&session.cwd) == cwd
-            }) {
-                let id = session.id;
-                self.deferred_prompt = self.launch_prompt.take().map(|prompt| (id, prompt));
-                return self.attach(id).await;
-            }
-            before = page.last().map(|session| SessionCursor {
-                updated_at: session.updated_at,
-                id: session.id,
-            });
-        }
+        let Some(id) = self.latest_session_at(&cwd).await? else {
+            let prompt = self.launch_prompt.take();
+            return self.handle(Action::New { cwd, prompt }).await;
+        };
+        self.deferred_prompt = self.launch_prompt.take().map(|prompt| (id, prompt));
+        self.attach(id).await
     }
 }
 

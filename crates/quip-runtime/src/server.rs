@@ -1616,6 +1616,8 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         // It names persistent chats only, so a connection bound to an
         // ephemeral chat, whose journal holds just that chat, cannot ask.
         ClientAction::ResolveSession { .. } => true,
+        // performance: the same holds for the chat `quip continue` opens.
+        ClientAction::LatestSessionAt { .. } => true,
         ClientAction::Execute(request) => matches!(
             request.command,
             Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
@@ -1936,6 +1938,9 @@ fn dispatch(
         }
         ClientAction::ResolveSession { reference, cwd } => {
             ServerResult::SessionMatch(store.resolve_session(&reference, &cwd)?)
+        }
+        ClientAction::LatestSessionAt { cwd } => {
+            ServerResult::SessionMatch(store.latest_session_at(&cwd)?)
         }
         ClientAction::GetBranch { branch_id } => ServerResult::Branch(store.get_branch(branch_id)?),
         ClientAction::ReadBranch {

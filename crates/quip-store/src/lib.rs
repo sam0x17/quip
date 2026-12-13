@@ -18,6 +18,7 @@ mod error;
 mod foreign_import;
 mod goals;
 mod input_queue;
+mod latest_session;
 mod legacy_import;
 mod migration;
 mod model_retry;

@@ -678,9 +678,10 @@ journal format or the library APIs.
   Codex transports' one-time notices in turn previews, for each chat's saved
   tool selection, for the pause of an agent whose chat cannot run, for a
   turn that replaces a paused one, for reading only the messages after
-  those a terminal shows and for reading the picker's chats 100 at a time.
-  Run `quip restart` after updating; until then the client reports a
-  version mismatch with the running daemon.
+  those a terminal shows, for reading the picker's chats 100 at a time and
+  for finding the chat `quip continue` opens in one request. Run
+  `quip restart` after updating; until then the client reports a version
+  mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
   schema 17 and saves a backup of the previous schema. Earlier builds refuse
   the journal after that; roll back by restoring the backup.
@@ -804,6 +805,10 @@ journal format or the library APIs.
   show of each chat (the first prompt, message count, run, goal, sub-agent
   and mail badges) for up to 100 chats in one request, where it asked for
   each chat on its own, up to 4,096 requests before it showed the list.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
+- `quip continue` and `-c` ask the daemon for the directory's newest chat in
+  one request, where they read the chat list 100 chats at a time, newest
+  first, until a chat stored there turned up.
   [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
 - A terminal following a chat reads only the messages added since its last
   read and prepares only those for display, where every new reply, tool

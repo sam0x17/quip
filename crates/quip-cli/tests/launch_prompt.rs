@@ -73,6 +73,10 @@ impl Daemon {
             ClientAction::GetSession { session_id } if *session_id == id => {
                 ServerResult::Session(self.session())
             }
+            // `-c`'s lookup: the one chat, stored in the project.
+            ClientAction::LatestSessionAt { .. } => {
+                ServerResult::SessionMatch(Some(self.session()))
+            }
             ClientAction::ListSessionPage { before: None, .. } => {
                 ServerResult::Sessions(vec![self.session()])
             }

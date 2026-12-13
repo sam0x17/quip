@@ -1,6 +1,8 @@
-//! The picker's cards on the `host-heavy` fixture: every chat's card read up
-//! to a hundred in one request against the same card read one request each
-//! (performance design R-P6).
+//! The picker's cards and the chat `quip continue` opens on the `host-heavy`
+//! fixture: every chat's card read up to a hundred in one request against
+//! the same card read one request each (performance design R-P6), and the
+//! newest chat in the fixture's project found in one request against the
+//! chat list walked page by page (R-P14).
 
 use quip_bench::{
     daemon::{self, JournalDaemon},
@@ -34,9 +36,9 @@ fn pages(mut page: impl FnMut(Option<SessionCursor>) -> Vec<Session>) -> Vec<Ses
     }
 }
 
-/// Every chat in the journal at `path`, newest first: those the chat list
-/// shows, then each deleted chat with its sub-agents'.
-fn every_chat(path: &Path) -> Vec<SessionId> {
+/// The chats the chat list shows, newest first, and every chat in the
+/// journal at `path`: those, then each deleted chat with its sub-agents'.
+fn every_chat(path: &Path) -> (Vec<Session>, Vec<SessionId>) {
     let store = Store::open(path).unwrap();
     let live = pages(|before| store.list_sessions_page(before, 100).unwrap());
     let deleted = pages(|before| store.list_archived_sessions_page(before, 100).unwrap());
@@ -45,7 +47,7 @@ fn every_chat(path: &Path) -> Vec<SessionId> {
         let family = store.session_family(root.id).unwrap();
         chats.extend(family.iter().map(|chat| chat.id));
     }
-    chats
+    (live, chats)
 }
 
 async fn ask(client: &mut Client, action: ClientAction) -> ServerResult {
@@ -54,7 +56,7 @@ async fn ask(client: &mut Client, action: ClientAction) -> ServerResult {
 
 #[test]
 #[ignore = "reads host-heavy from the default fixture cache, which it builds when absent; run with --ignored"]
-fn host_heavy_cards_in_one_request_are_the_cards_read_one_by_one() {
+fn host_heavy_cards_and_continued_chat_match_the_reads_they_replace() {
     let cache = FixtureCache::open(
         FixtureCache::default_root().unwrap(),
         Guard::from_environment().unwrap(),
@@ -63,7 +65,7 @@ fn host_heavy_cards_in_one_request_are_the_cards_read_one_by_one() {
     let fixture = cache.fixture(Profile::HostHeavy, DEFAULT_SEED).unwrap();
     let dirs = RuntimeDirs::new("host-cards");
     let state = fixture.copy_state(&dirs.state).unwrap();
-    let chats = every_chat(&state.join("journal.sqlite3"));
+    let (live, chats) = every_chat(&state.join("journal.sqlite3"));
     assert!(chats.len() >= fixture.manifest.stats.sessions);
     assert_eq!(
         chats.iter().collect::<HashSet<_>>().len(),
@@ -105,6 +107,22 @@ fn host_heavy_cards_in_one_request_are_the_cards_read_one_by_one() {
         for (together, alone) in together.iter().zip(&one_by_one) {
             assert_eq!(together, alone, "the card of {}", alone.session_id);
         }
+
+        // The chat an older terminal found walking the list: the target,
+        // below 4,000 newer chats elsewhere and 32 newer sub-agents'.
+        let project = fixture.project();
+        let walked = live
+            .iter()
+            .find(|chat| chat.parent_id.is_none() && Path::new(&chat.cwd) == project)
+            .map(|chat| chat.id);
+        assert_eq!(walked, Some(fixture.manifest.target.session_id));
+        let cwd = project.to_str().unwrap().to_owned();
+        let ServerResult::SessionMatch(found) =
+            ask(&mut client, ClientAction::LatestSessionAt { cwd }).await
+        else {
+            panic!("a continue lookup answers with a chat or none");
+        };
+        assert_eq!(found.map(|chat| chat.id), walked);
     });
     drop(daemon);
 }

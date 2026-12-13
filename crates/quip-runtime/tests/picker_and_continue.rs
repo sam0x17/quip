@@ -1,8 +1,9 @@
 #![cfg(all(feature = "client", feature = "server"))]
 
-//! `ListSessionCards` against a running daemon without inference: the
-//! picker's cards of many chats in one request, each as `GetSessionCard`
-//! reads it (performance design R-P6).
+//! `ListSessionCards` and `LatestSessionAt` against a running daemon
+//! without inference: the picker's cards of many chats in one request, each
+//! as `GetSessionCard` reads it (performance design R-P6), and the chat
+//! `quip continue` opens, found in one request (R-P14).
 
 use quip_runtime::{Client, RuntimeError, RuntimePaths, serve};
 use quip_types::*;
@@ -384,5 +385,72 @@ async fn an_ephemeral_chat_is_carded_on_its_own_connection() {
     );
     let (unbound, _) = cards(&mut durable, &[session.id]).await;
     assert!(unbound.is_empty());
+    daemon.stop().await;
+}
+
+async fn latest(client: &mut Client, cwd: &str) -> Option<Session> {
+    match ask(client, ClientAction::LatestSessionAt { cwd: cwd.into() }).await {
+        ServerResult::SessionMatch(session) => session,
+        other => panic!("expected a match, got {other:?}"),
+    }
+}
+
+/// The daemon names the newest root chat in the directory, passing over
+/// newer sub-agent, deleted and ephemeral chats there, and none for a
+/// directory without one. A connection bound to an ephemeral chat cannot
+/// ask, as for the other reads of persistent chats.
+#[tokio::test]
+async fn continue_finds_the_newest_root_chat_in_one_request() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let here = fixture.directory.path().to_str().unwrap().to_owned();
+    let older = fixture.create(None, "older");
+    let older = chat(&mut client, ClientAction::Execute(Box::new(older))).await;
+    let target = fixture.create(None, "target");
+    let target = chat(&mut client, ClientAction::Execute(Box::new(target))).await;
+    let child = fixture.create(Some(older.id), "child");
+    chat(&mut client, ClientAction::Execute(Box::new(child))).await;
+    let deleted = fixture.create(None, "deleted");
+    let deleted = chat(&mut client, ClientAction::Execute(Box::new(deleted))).await;
+    execute(
+        &mut client,
+        Command::ArchiveSession {
+            session_id: deleted.id,
+            expected_revision: deleted.metadata_revision,
+        },
+    )
+    .await;
+    let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let private = chat(
+        &mut owner,
+        ClientAction::OpenEphemeral {
+            request: Box::new(fixture.create(None, "private")),
+            environment: InlineEnvironment(String::new()),
+        },
+    )
+    .await;
+
+    assert_eq!(
+        latest(&mut client, &here).await.map(|chat| chat.id),
+        Some(target.id)
+    );
+    assert_eq!(
+        latest(&mut client, &format!("{here}/"))
+            .await
+            .map(|chat| chat.id),
+        Some(target.id)
+    );
+    assert_eq!(latest(&mut client, "/").await, None);
+    assert_ne!(private.id, target.id);
+    rejected(
+        bounded(owner.request(ClientAction::LatestSessionAt { cwd: here.clone() })).await,
+        ErrorCode::InvalidRequest,
+    );
+    // A reply in the older chat makes it the newest.
+    append(&mut client, older.id, Role::User, "Again.").await;
+    assert_eq!(
+        latest(&mut client, &here).await.map(|chat| chat.id),
+        Some(older.id)
+    );
     daemon.stop().await;
 }

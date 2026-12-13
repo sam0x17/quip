@@ -7503,6 +7503,9 @@ mod model_jobs;
 #[path = "network/picker_tests.rs"]
 mod picker_tests;
 
+#[path = "network/latest_tests.rs"]
+mod latest_tests;
+
 /// The chats a fake daemon serves while a missing directory is answered or
 /// the chat flags apply, and the refusals it gives the next commands, in
 /// order.
@@ -7601,6 +7604,18 @@ impl DirectoryDaemon {
                 .map(|(_, branch)| ServerResult::Branch(branch.clone()))
                 .ok_or_else(missing),
             ClientAction::ReadBranch { .. } => Ok(ServerResult::Nodes(Vec::new())),
+            // The first chat in the list, the newest, stored there.
+            ClientAction::LatestSessionAt { cwd } => Ok(ServerResult::SessionMatch(
+                self.chats
+                    .iter()
+                    .map(|(session, _)| session)
+                    .find(|session| {
+                        !session.archived
+                            && session.parent_id.is_none()
+                            && std::path::Path::new(&session.cwd) == std::path::Path::new(cwd)
+                    })
+                    .cloned(),
+            )),
             // Every chat, on the first page.
             ClientAction::ListSessionPage { before, .. } => Ok(ServerResult::Sessions(
                 before

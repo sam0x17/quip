@@ -4150,9 +4150,10 @@ Current limits:
   `/login`'s Recheck use protocol 8, those from before the transports'
   one-time notices in turn previews use protocol 9, those from before saved
   tool selections use protocol 10, and those from before reads of the nodes
-  after a shown one (`ReadBranchAfter`) and of many picker cards in one
-  request (`ListSessionCards`) use protocol 11; this build uses protocol 12.
-  Older daemons still accept lifecycle requests such as
+  after a shown one (`ReadBranchAfter`), of many picker cards in one
+  request (`ListSessionCards`) and of the chat `quip continue` opens
+  (`LatestSessionAt`) use protocol 11; this build uses protocol 12. Older
+  daemons still accept lifecycle requests such as
   `quip restart`. A protocol 3 to 11 daemon answers every other request from
   this client, new actions included, with a version mismatch, which the
   client reports with a hint to run `quip restart`. So a daemon from before the providers answers a
@@ -11505,6 +11506,30 @@ card of each of the 4,162 chats in the `host-heavy` fixture's journal,
 deleted ones and sub-agents' included, both ways and finds them equal; run
 it with `cargo test -p quip-bench --test host_cards -- --ignored`, which
 builds the fixture in the default cache when it is missing.
+
+**The continued chat** (`quip-tui/src/network/latest.rs`,
+`quip-store/src/latest_session.rs`). `quip continue` and `-c` open the most
+recently updated chat stored in the current directory that is neither
+deleted nor a sub-agent's. The terminal asks the daemon for it with the
+directory's canonical path (`ClientAction::LatestSessionAt`, protocol 12)
+instead of reading the chat list 100 chats at a time, newest first, until
+one matched: on a host whose 4,000 newest chats are elsewhere, 41 requests.
+The daemon walks the session list in the same order, by the index that
+lists chats, and reads only each chat's stored directory until one matches,
+comparing directories by their components as the terminal did, so a
+trailing `/` does not matter and symbolic links are not resolved. It
+decodes only the chat it returns. A connection bound to an ephemeral chat
+cannot ask, as for `ResolveSession`. A daemon that cannot read the request
+(`invalid_request`), and a directory whose path is not UTF-8, have the
+terminal read the chat list as before; any other refusal is the launch's
+error, as a failed read of the list was. Store tests compare the answer with
+that walk through the list for chats elsewhere, below the directory, of
+sub-agents, deleted, updated again and updated at the same moment, and the
+opt-in `host_cards` test finds on `host-heavy` the chat the walk finds,
+below 4,000 newer chats elsewhere and 32 newer sub-agents' chats. `quip
+print -c`, `quip rpc`'s continue and `quip trust` still find the chat with
+`turn::newest_chat`, which walks the list and resolves each stored
+directory on disk.
 
 ### Fault injection
 

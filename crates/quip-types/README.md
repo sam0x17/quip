@@ -142,7 +142,10 @@ the page again with `ReadBranch` then. It also added
 (100) chats in one request, each as `GetSessionCard` reads it, in the order
 asked, within `MAX_PAGE_BYTES` of JSON: `ServerResult::SessionCards` names
 the chats left out after that bound in `more`, and leaves out chats the
-journal does not hold.
+journal does not hold. And it added `ClientAction::LatestSessionAt`, the chat
+`quip continue` opens: the most recently updated chat stored in a directory
+that is neither deleted nor a sub-agent's, in `ServerResult::SessionMatch`,
+with directories compared by their components.
 
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
 lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,

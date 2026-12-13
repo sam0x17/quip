@@ -868,6 +868,16 @@ pub enum ClientAction {
     ListSessionCards {
         ids: Vec<SessionId>,
     },
+    /// The chat `quip continue` opens in `cwd`, in
+    /// [`ServerResult::SessionMatch`]: the most recently updated chat stored
+    /// there that is neither deleted nor a sub-agent's, found in one journal
+    /// read instead of a walk through every newer chat. Directories are
+    /// compared by their components, so `cwd` should be canonical, as stored
+    /// directories are. It names persistent chats only, so a connection
+    /// bound to an ephemeral chat is refused. Protocol 12 added it.
+    LatestSessionAt {
+        cwd: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -992,7 +1002,8 @@ pub enum ServerResult {
     TurnPhase(Option<TurnPhase>),
     // cli-flags
     ChatTools(ChatToolsState),
-    /// The chat a [`ClientAction::ResolveSession`] reference names, if any.
+    /// The chat a [`ClientAction::ResolveSession`] reference or a
+    /// [`ClientAction::LatestSessionAt`] directory names, if any.
     SessionMatch(Option<Session>),
     // gent-host
     /// The receipt of [`ClientAction::DeliverExternalMail`], or its refusal.
