@@ -25,10 +25,10 @@
 //! turns as it may, is sent again for up to [`RpcTuning::request`], with a
 //! `notice` that says what it waits for.
 //!
-//! `abort` cancels the prompts and queued messages that have not sent their
-//! command, which answer `cancelled`, stops this process's compactions of
-//! the chat, waits for the starts already sent, then asks the working turn
-//! to pause. It then waits, holding no daemon connection, until the turn
+//! `abort` cancels the prompts, queued messages and resumes that have not
+//! sent their command, which answer `cancelled`, stops this process's
+//! compactions of the chat, waits for the starts and resumes already sent,
+//! then asks the working turn to pause. It then waits, holding no daemon connection, until the turn
 //! has stopped working and the event stream has written that change, and
 //! answers with the turn's state. `cancel` stops only that wait: the pause
 //! stays requested, and `abort` answers `cancelled` with `applied: true`.
@@ -792,9 +792,9 @@ async fn active_run(pool: &Arc<Pool>) -> Result<Option<Run>, RpcError> {
 }
 
 /// Stops what `abort` stops, without waiting for the turn: cancels the
-/// prompts and queued messages that have not sent their command, stops
-/// this process's compactions of the chat, waits for the starts and resumes
-/// being sent, and asks the working turn to pause.
+/// prompts, queued messages and resumes that have not sent their command,
+/// stops this process's compactions of the chat, waits for the starts and
+/// resumes being sent, and asks the working turn to pause.
 pub(crate) async fn stop(shared: &Arc<Shared>) -> Result<Stopped, RpcError> {
     let cancelled = shared.requests.abort_turns();
     let pool = shared.pool();

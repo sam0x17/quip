@@ -23,8 +23,9 @@
 //! `abort` once it has asked the turn to pause: `cancel` then stops only its
 //! wait, and it answers that the pause stays requested.
 //!
-//! `prompt`, `steer` and `follow_up` are admitted as turn input, which
-//! `abort` cancels as long as it has not sent its durable command.
+//! `prompt`, `steer`, `follow_up` and `resume_run` are admitted as turn
+//! input, which `abort` cancels as long as it has not sent its durable
+//! command.
 
 use quip_types::rpc::{MAX_RPC_IN_FLIGHT, RpcError, RpcErrorCode};
 use std::{
@@ -134,8 +135,8 @@ impl Requests {
         self.enter(id, lane, false)
     }
 
-    /// Admits turn input, a `prompt`, `steer` or `follow_up`, which
-    /// [`Requests::abort_turns`] cancels until it is submitted.
+    /// Admits turn input, a `prompt`, `steer`, `follow_up` or `resume_run`,
+    /// which [`Requests::abort_turns`] cancels until it is submitted.
     pub fn admit_turn(self: &Arc<Self>, id: Option<&str>, lane: Lane) -> Result<Ticket, RpcError> {
         self.enter(id, lane, true)
     }

@@ -285,13 +285,7 @@ async fn abort_cancels_a_prompt_waiting_behind_a_change_and_sends_no_turn() {
         json!({"id": "prompt", "type": "prompt", "message": "hello"}),
     ])
     .await;
-    tokio::time::timeout(LIMIT, async {
-        while rpc.daemon.commands.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    holding(&rpc).await;
     rpc.send(&[json!({"id": "abort", "type": "abort"})]).await;
     let answered = rpc.answers(2).await;
     assert_eq!(
@@ -309,6 +303,47 @@ async fn abort_cancels_a_prompt_waiting_behind_a_change_and_sends_no_turn() {
     let renamed = rpc.answers(1).await;
     assert_eq!(renamed["rename"]["success"], true);
     assert!(rpc.daemon.turn_actions.lock().unwrap().is_empty());
+    rpc.serving.abort();
+}
+
+/// Waits until the daemon holds a durable command, such as a rename.
+async fn holding(rpc: &Loop) {
+    tokio::time::timeout(LIMIT, async {
+        while rpc.daemon.commands.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the daemon receives the command");
+}
+
+#[tokio::test]
+async fn abort_cancels_a_resume_waiting_behind_a_change_and_nothing_resumes() {
+    let mut rpc = Loop::start().await;
+    rpc.daemon.set_run(RunState::Paused, true);
+    rpc.send(&[
+        json!({"id": "rename", "type": "set_session_name", "name": "first"}),
+        json!({"id": "resume", "type": "resume_run"}),
+    ])
+    .await;
+    holding(&rpc).await;
+    rpc.send(&[json!({"id": "abort", "type": "abort"})]).await;
+    let answered = rpc.answers(2).await;
+    assert_eq!(
+        answered["resume"]["code"], "cancelled",
+        "{}",
+        answered["resume"]
+    );
+    assert_eq!(
+        answered["abort"]["data"],
+        json!({}),
+        "{}",
+        answered["abort"]
+    );
+    rpc.daemon.release.notify_one();
+    assert_eq!(rpc.answers(1).await["rename"]["success"], true);
+    assert!(rpc.daemon.turn_actions.lock().unwrap().is_empty());
+    assert_eq!(rpc.daemon.run_state(), Some(RunState::Paused));
     rpc.serving.abort();
 }
 

@@ -710,7 +710,9 @@ async fn accept(
     };
     // Turn input is what `abort` cancels before it is sent.
     let admitted = match command.as_str() {
-        "prompt" | "steer" | "follow_up" => shared.requests.admit_turn(id.as_deref(), lane),
+        "prompt" | "steer" | "follow_up" | "resume_run" => {
+            shared.requests.admit_turn(id.as_deref(), lane)
+        }
         _ => shared.requests.admit(id.as_deref(), lane),
     };
     let ticket = match admitted {

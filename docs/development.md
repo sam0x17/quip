@@ -9011,10 +9011,10 @@ waits for; one that lost a race with another client, which started a turn or
 added a message meanwhile, reads the chat again and decides once more, as a
 queued message does when its turn changed. `cancel` stops a prompt until it
 sends its durable command, its uploads included, after which it answers
-`too_late`. `abort` cancels the prompts and queued messages that have not
-sent their command, which fail `cancelled`, stops the process's compactions
-of the chat, waits for the starts already sent and asks a working turn to
-pause, as Escape does. Holding no daemon connection, it then waits until the
+`too_late`. `abort` cancels the prompts, queued messages and `resume_run`s
+that have not sent their command, which fail `cancelled`, stops the process's
+compactions of the chat, waits for the starts and resumes already sent and
+asks a working turn to pause, as Escape does. Holding no daemon connection, it then waits until the
 turn has stopped working and its `agent_end` and `agent_settled {aborted:
 true}` are written, and answers `{runId, state}`, with `goal` for a chat that
 has one, or `{}` at once when no turn was working. A tool the pause cuts
