@@ -1,8 +1,8 @@
 //! The saved settings a running daemon reads after it starts.
 //!
 //! A daemon fixes the settings it reads only at startup. It reads the custom
-//! prompt, the skill settings, `[context]` and `[thinking]` again whenever a
-//! run is prepared, through
+//! prompt, the skill settings, `[context]`, `[thinking]` and, on a managed
+//! oMLX engine, `execution.model` again whenever a run is prepared, through
 //! [`LiveSettings::current`], including a child run, which can therefore see
 //! a newer save than its parent, and `[providers]` at every model request
 //! and model listing of a chat. A Claude Code or Codex import reads the
@@ -17,13 +17,11 @@
 //! recovery when the daemon starts. A run reads `[retry]` at each failed
 //! model request, through [`LiveSettings::retry_policy`], on its own task,
 //! and `steering_mode` and `follow_up_mode` at each point where it takes
-//! queued input, through [`HotSettings::queue`]. A daemon that runs a
-//! managed oMLX engine also reads `execution.model` at each turn: the model
-//! a chat without one of its own uses.
+//! queued input, through [`HotSettings::queue`].
 
 use super::{
-    ExecutionSettings, RetrySettings, Settings, SettingsError, SettingsSnapshot, SettingsStamp,
-    SettingsStore, SkillPreferences, apply::restart_pending,
+    RetrySettings, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    SkillPreferences, apply::restart_pending,
 };
 use quip_types::{
     ContextPreferences, GoalPreferences, ImagePreferences, LiveSettingsStatus, QueueModes,
@@ -74,6 +72,11 @@ pub struct HotSettings {
     pub context: ContextPreferences,
     /// The default thinking level and the levels saved for each model.
     pub thinking: ThinkingPreferences,
+    /// The model a chat without a model of its own uses, while the daemon
+    /// runs a managed oMLX engine, which serves every installed model: the
+    /// saved `execution.model`. `None` for every other engine, whose model
+    /// changes only at a daemon start.
+    pub default_model: Option<String>,
     /// Whether images reach the model. Runs read it before each model
     /// request, not only when they start.
     pub images: ImagePreferences,
@@ -86,11 +89,6 @@ pub struct HotSettings {
     /// mid-turn. A change to them alone leaves `generation` as it was:
     /// nothing a turn prepares or caches depends on them.
     pub queue: QueueModes,
-    /// The model a chat without a model of its own uses, while the daemon
-    /// runs a managed oMLX engine, which serves every installed model: the
-    /// saved `execution.model`. `None` for every other engine, whose model
-    /// changes only at a daemon start.
-    pub default_model: Option<String>,
 }
 
 pub struct LiveSettings {
@@ -125,26 +123,29 @@ impl LiveSettings {
             captured,
             effective,
         } = baseline;
-        let structural = captured.as_ref().map(|snapshot| snapshot.stamp.clone());
-        let goals = effective.goals;
         let retry = effective.retry;
         let queue = effective.queue_modes();
-        let follows_model = matches!(effective.execution, ExecutionSettings::ManagedOmlx(_));
+        let follows_model = matches!(
+            effective.execution,
+            super::ExecutionSettings::ManagedOmlx(_)
+        );
         let default_model = follows_model
             .then(|| effective.execution.managed_model().map(str::to_owned))
             .flatten();
+        let structural = captured.as_ref().map(|snapshot| snapshot.stamp.clone());
+        let goals = effective.goals;
         let current = HotSettings {
             generation: 0,
             stamp: structural.clone(),
             custom_system_prompt: effective.system_prompt.into(),
             skills: effective.skills,
             context: effective.context,
+            default_model,
             thinking: effective.thinking,
             images: effective.images,
             queue,
             providers: effective.providers,
             security: effective.security,
-            default_model,
         };
         Self {
             store,
@@ -232,8 +233,8 @@ impl LiveState {
             };
             // A save that moves to another engine applies at the next start,
             // so the daemon keeps its default until then.
-            let default_model = match &settings.execution {
-                ExecutionSettings::ManagedOmlx(managed) if follows_model => {
+            let default_model = match &snapshot.settings.execution {
+                super::ExecutionSettings::ManagedOmlx(managed) if follows_model => {
                     Some(managed.model.clone())
                 }
                 _ => self.current.default_model.clone(),
@@ -252,12 +253,12 @@ impl LiveState {
                 custom_system_prompt: prompt,
                 skills: settings.skills.clone(),
                 context: settings.context,
+                default_model,
                 thinking: settings.thinking.clone(),
                 images: settings.images,
                 providers: settings.providers.clone(),
                 security: settings.security,
                 queue: settings.queue_modes(),
-                default_model,
             });
             self.seen = Some(snapshot.stamp.clone());
         }

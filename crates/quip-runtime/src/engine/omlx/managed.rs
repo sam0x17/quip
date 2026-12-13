@@ -323,10 +323,13 @@ impl ManagedOmlxPlan {
     /// configuration's `capacity` is that resolution. The generation serves
     /// every installed model: the configured one as its default, with the
     /// resolved instance count, and each other one with one instance at
-    /// its own ceiling. The engine keeps one of them loaded at a time.
+    /// its own ceiling; with `only`, of the other models only those it
+    /// names, as a generation served them before one with more models did
+    /// not start. The engine keeps one of them loaded at a time.
     pub(crate) async fn start(
         &self,
         paths: &RuntimePaths,
+        only: Option<&[String]>,
     ) -> RuntimeResult<(ExecutionConfig, OmlxEngine)> {
         if paths.config != self.config_dir {
             return Err(RuntimeError::State(
@@ -346,6 +349,9 @@ impl ManagedOmlxPlan {
         // A pinned count ignores the receipt's; an automatic one adopts it.
         let (capacity, launched) = self.resolve_launch(&paths.state);
         let mut others = self.others(&paths.state);
+        if let Some(only) = only {
+            others.retain(|other| only.iter().any(|id| id == other.id()));
+        }
         let instances = NonZeroU32::new(capacity.instances).unwrap_or(NonZeroU32::MIN);
         let context_tokens = u32::try_from(capacity.limit).unwrap_or(u32::MAX);
 
@@ -1166,7 +1172,7 @@ mod tests {
             engine_lease(&lease_directory),
             Err(OmlxError::PreviousEngineAlive)
         ));
-        assert!(plan.start(&paths).await.is_err());
+        assert!(plan.start(&paths, None).await.is_err());
         assert!(
             !fs::read_dir(&lease_directory).unwrap().any(|entry| entry
                 .unwrap()
@@ -1191,7 +1197,7 @@ mod tests {
         // A production start removes a probe directory a crash left.
         let stale = lease_directory.join("probe-crashed/generation-1/ssd-cache");
         fs::create_dir_all(&stale).unwrap();
-        let (_, mut production) = plan.start(&paths).await.unwrap();
+        let (_, mut production) = plan.start(&paths, None).await.unwrap();
         assert!(!lease_directory.join("probe-crashed").exists());
         production.stop(true).await.unwrap();
     }
@@ -1227,7 +1233,7 @@ mod tests {
 
         let expected = "managed oMLX: qwen4-standard's reviewed tokenizer code changed on disk; \
                         run quip model download qwen4-standard to repair it";
-        let Err(error) = plan.start(&paths).await else {
+        let Err(error) = plan.start(&paths, None).await else {
             panic!("production started with changed reviewed code");
         };
         assert_eq!(error.to_string(), expected);
@@ -1354,7 +1360,7 @@ mod tests {
         );
         crate::capacity::write_receipt(&state, &receipt).unwrap();
 
-        let (execution, mut engine) = plan.start(&paths).await.unwrap();
+        let (execution, mut engine) = plan.start(&paths, None).await.unwrap();
         let ids: Vec<&str> = execution
             .chat_models
             .iter()
@@ -1528,7 +1534,7 @@ mod tests {
         file.write_all(b"import os").unwrap();
         file.set_modified(modified).unwrap();
         drop(file);
-        let (execution, mut engine) = plan.start(&paths).await.unwrap();
+        let (execution, mut engine) = plan.start(&paths, None).await.unwrap();
         assert_eq!(execution.chat_models.len(), 1);
         assert!(execution.other_capacity.is_empty());
         // A generation with one model keeps the record earlier builds read.

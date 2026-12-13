@@ -258,11 +258,10 @@ impl ExecutionConfig {
             |routes| routes.local_models().to_vec(),
         );
         let listed = default.filter(|id| models.iter().any(|model| model.id == *id));
-        // One installed since the engine last read its models is read.
-        if listed.is_none()
-            && let (Some(default), Some(routes)) = (default, &self.engine_routes)
-        {
-            routes.note_default(default);
+        // A model installed outside the daemon since it last read them, as
+        // the saved default may be, is listed from the next listing.
+        if let Some(routes) = &self.engine_routes {
+            routes.request_reread();
         }
         let default_model = listed
             .or_else(|| models.first().map(|model| model.id.as_str()))
@@ -491,8 +490,17 @@ struct TurnStart {
     thinking: ThinkingPreferences,
     /// Requests send each image as its placeholder text.
     block_images: bool,
-    /// The saved default model, when the daemon reads it at each turn.
-    default_model: Option<String>,
+    /// The row of the saved default model, when the daemon reads it at
+    /// each turn and the engine lists it.
+    saved: Option<SavedDefault>,
+}
+
+/// The row of the saved default model, which a new chat's turn uses.
+struct SavedDefault {
+    row: ChatModel,
+    /// It is the generation's configured model, which the startup profile
+    /// and the generation's ceiling describe.
+    configured: bool,
 }
 
 impl NextTurnContext {
@@ -500,9 +508,22 @@ impl NextTurnContext {
     /// touch the settings file.
     fn current(&self) -> TurnStart {
         let hot = self.live.as_ref().map(|live| live.current());
+        let default_model = hot.as_ref().and_then(|hot| hot.default_model.clone());
+        let saved = default_model
+            .as_deref()
+            .and_then(|id| self.saved_default(id));
+        // The ceiling of the model a new chat's turn uses: another model
+        // saved as the default has its own.
         let policy = self.routes.as_ref().map_or(self.policy, |routes| {
+            let ceiling = match &saved {
+                Some(SavedDefault {
+                    row,
+                    configured: false,
+                }) => row.context_tokens,
+                _ => routes.capacity().capacity.limit,
+            };
             self.policy
-                .with_ceiling(Some(routes.capacity().capacity.limit))
+                .with_ceiling(Some(ceiling))
                 .unwrap_or(self.policy)
         });
         let (policy, custom, thinking, block_images) = match &hot {
@@ -520,7 +541,6 @@ impl NextTurnContext {
             ),
         };
         // The counts of the model a new chat's turn uses now.
-        let default_model = hot.as_ref().and_then(|hot| hot.default_model.clone());
         let counts = default_model
             .as_deref()
             .or(self.default_model.as_deref())
@@ -537,8 +557,30 @@ impl NextTurnContext {
             counted,
             thinking: thinking.clone(),
             block_images,
-            default_model,
+            saved,
         }
+    }
+
+    /// The row of `id`, saved as the default model, when the engine lists
+    /// it. When it does not, the installed models are to be read again.
+    fn saved_default(&self, id: &str) -> Option<SavedDefault> {
+        let routes = self.routes.as_ref()?;
+        let Some(row) = routes
+            .local_models()
+            .iter()
+            .find(|model| model.id == id)
+            .cloned()
+        else {
+            // One installed since the engine last read its models is read,
+            // as for a turn.
+            routes.request_reread();
+            return None;
+        };
+        let current = routes.capacity();
+        Some(SavedDefault {
+            configured: current.serves(id) && current.is_configured(id),
+            row,
+        })
     }
 }
 
@@ -574,9 +616,10 @@ impl ImportDestination {
     }
 }
 
-/// The daemon's display profile: its default model and its ceiling, fixed
-/// at startup, with the level and the compaction a new chat's turn starting
-/// now gets.
+/// The daemon's display profile: the model a new chat's turn starting now
+/// uses, with its ceiling, level and compaction. That is the model the daemon
+/// started with, at a managed engine's current ceiling, until another model
+/// the engine lists is saved as the default.
 pub(crate) struct DaemonDisplay {
     /// The startup values, with automatic compaction as the daemon started.
     profile: DisplayProfile,
@@ -612,29 +655,31 @@ impl DaemonDisplay {
             fixed,
             counted,
             thinking,
-            default_model,
+            saved,
             ..
         } = self.next_turn.current();
-        // The saved default model's row, once the engine serves it.
-        let saved = default_model.and_then(|id| {
-            let routes = self.next_turn.routes.as_ref()?;
-            routes
-                .local_models()
-                .iter()
-                .find(|model| model.id == id)
-                .cloned()
-        });
         let level = saved
             .as_ref()
+            .map(|saved| &saved.row)
             .or(self.default_model.as_ref())
             .map_or(self.backend_thinking, |model| {
                 default_level(model, &thinking, self.backend_thinking)
             });
         // A managed engine's profile follows its current generation.
-        let profile = self.next_turn.routes.as_ref().map_or_else(
+        let mut profile = self.next_turn.routes.as_ref().map_or_else(
             || self.profile.clone(),
             |routes| routes.capacity().display.clone(),
         );
+        // Another model saved as the default is named as a chat on it is,
+        // at its own ceiling.
+        if let Some(SavedDefault {
+            row,
+            configured: false,
+        }) = saved
+        {
+            profile.model = row.id;
+            profile.context_tokens = row.context_tokens;
+        }
         DisplayProfile {
             thinking: level.map_or("off", ReasoningLevel::as_str).into(),
             automatic_compaction: policy.automatic(),
@@ -1635,13 +1680,13 @@ impl InferenceRouter for ChatInference {
             // takes it from the generation it routes to.
             let mut route = match &self.managed {
                 Some(managed) => {
-                    let Some(route) = managed
-                        .route_model(session, run, private, &model.id, preferences.context_tokens)
+                    match managed
+                        .routing(session, run, private, &model.id, preferences.context_tokens)
                         .await
-                    else {
-                        return Ok(None.into());
-                    };
-                    route
+                    {
+                        Routing::Ready(route) => *route,
+                        blocked @ Routing::Blocked(_) => return Ok(blocked),
+                    }
                 }
                 None => {
                     let provider = self.provider.clone().for_model(&model.id);
@@ -1846,6 +1891,11 @@ impl Supervisor {
                 })
                 .await
                 .map_err(store_error)?;
+        }
+        // A model installed outside the daemon, as by `quip model download`
+        // in a terminal, is listed from a later answer.
+        if let Some(routes) = &self.config.engine_routes {
+            routes.request_reread();
         }
         Ok(ServerResult::ChatModels(
             models.state(session_id, preferences),

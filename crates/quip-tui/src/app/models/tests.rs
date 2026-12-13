@@ -555,7 +555,8 @@ fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
 
 /// What a curated row says and what Enter copies follow the engine the
 /// settings choose: on Linux the terminal downloads and `/settings`
-/// switches, on a Mac `/settings` downloads too, without an engine setup
+/// switches, on a Mac the terminal downloads and `/settings` makes an
+/// installed model the default from the next turn, without an engine setup
 /// does both, and unreadable settings point at `quip doctor`.
 #[test]
 fn each_engine_names_its_own_way_to_a_model() {

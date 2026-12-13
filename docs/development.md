@@ -3862,49 +3862,79 @@ before; a later receipt source reads as `unknown`. It needs no
 
 A model installed while the engine runs joins it without a daemon or chat
 restart (design sections 7.3 and 7.5). The daemon reads the installed models
-again when one of its install jobs finishes, and when a turn or a catalog
-listing asks for a saved default model it does not list, at most once every 10
-seconds for the latter, which covers a model `quip model download` installed
-in a terminal. A model found then is listed at once: `ListChatModels` and
-`GetChatModels` show it with the ceilings the next generation resolves for it,
-and a chat can pick it in `/model`. The running generation is immutable, since
-oMLX's reload unloads every model anyway, so the controller swaps to a new
+again when one of its install jobs finishes; when a client lists the chat
+models (`ListChatModels`, `GetChatModels`), which covers a model `quip model
+download` installed in a terminal; and when a turn or the display profile
+asks for a saved default model it does not list. A requested read runs at
+most once every 10 seconds, later if one ran less than 10 seconds before. A
+model found then is listed at once: `ListChatModels` and `GetChatModels`
+show it with the ceilings the next generation resolves for it, and a chat
+can pick it in `/model`. The running generation is immutable, since oMLX's
+reload unloads every model anyway, so the controller swaps to a new
 generation that serves every installed model, at a drain point: when no
 local request runs or waits on the engine and either no model is loaded or a
 request waits for an added model. A request for an added model waits for the
-swap in the route request, as requests wait during any engine transition; its
-turn shows `Waiting for the engine…`, and `Loading the model…` while the new
-generation then loads it. If busy chats keep the engine from draining for 120
-seconds after such a request began to wait, the swap takes a request
-boundary: it holds the transition, so new requests wait, and requests in
-flight finish first, within another 120 seconds. If they do not, nothing
-changes, the daemon's log says why, and the swap is tried again 5 seconds
-later. The swap stops the generation the way `quip engine stop` does, without
-recording an inhibited engine, and launches the next one as a probe's relaunch
-does. Other chats are never restarted: a chat in the middle of a turn finishes
-its request first, and its next request reloads its model in the new
-generation. A launch that fails leaves the engine stopped, which the daemon's
-log names with `quip engine start`. One swap adds every model installed by
-then. An automatic probe waits while a swap is pending; a probe a user starts
-runs, and its relaunch serves every installed model, so it takes the swap's
-place. A stopped engine lists the models its next start serves. There is no
-**Activate now** yet; the swap waits for its drain point.
+swap in the route request; its turn shows `TurnWait::Model`, the progress
+row's `Loading the model…` and the path line's `• loading MODEL`, from the
+start of the wait. Only requests still waiting count: a turn cancelled while
+it waits no longer holds the swap or its request boundary. If busy chats keep
+the engine from draining for 120 seconds after the first such request began
+to wait, the swap takes a request boundary: it holds the transition, so new
+requests wait, and requests in flight finish first, within another 120
+seconds. If they do not, nothing changes, the daemon's log says why, and the
+swap is tried again 5 seconds later, so busy chats can delay it beyond those
+four minutes. The swap stops the generation the way `quip engine stop` does,
+without recording an inhibited engine, and launches the next one as a probe's
+relaunch does. Other chats are never restarted: a chat in the middle of a
+turn finishes its request first, and its next request reloads its model in
+the new generation. One swap adds every model installed by then.
+
+A lifecycle stop or restart (`quip stop`, `quip restart`, an update's
+cutover, a `/settings` save that restarts the daemon), `quip engine stop` and
+a daemon shutdown end a swap that has not stopped the engine yet, as they
+end a probe: the swap leaves the engine as it was and stays pending. A
+lifecycle request waits for the swap to end, up to 30 seconds, and then
+runs; only a swap that does not end in time answers it busy, and its client
+asks again. `quip engine stop` is held until the swap has ended and then
+stops the engine, and a shutdown ends the swap before it cancels the turns
+the swap waits for. A swap that had already stopped the engine when the stop
+came launches no generation and leaves production to start again as after a
+probe, unless the daemon stops. When the new generation does not
+start, Quip starts the engine again with the models it served before; the
+daemon's log names the failure and when Quip tries again. A request for a model the failed launch
+was to add is then blocked with `Quip could not start the engine with
+qwen4-standard: REASON. The engine serves the models it served before, and
+Quip tries to add qwen4-standard again in about 30 seconds; until then,
+choose another model in /model.`, while the other chats continue. The swap is
+tried again after that pause, which doubles after each failure in a row up
+to 30 minutes and starts over once a swap succeeds. Only when the earlier
+models do not start either is the engine left stopped, which the daemon's
+log names with `quip engine start`. An automatic probe waits while a swap is
+pending; a probe a user starts runs, and its relaunch serves every installed
+model, so it takes the swap's place. A stopped engine lists the models its
+next start serves. There is no **Activate now** yet; the swap waits for its
+drain point.
 
 The managed oMLX daemon reads `execution.model` from the saved settings at
-each turn (`HotSettings.default_model`). When the engine serves the saved
+each turn (`HotSettings.default_model`). When the engine lists the saved
 default, new chats and chats without a model of their own use it from their
 next turn, `ListChatModels` names it as the default, and the display profile
-shows its thinking level; a running turn keeps its model. A saved default the
-engine does not list yet has the installed models read again; until it is
-listed, such chats use the configured model the daemon started with. The
-configured model stays the generation's default alias and the one capacity
-health follows until the daemon restarts. `engine/transitions.rs` orders the
-transitions that wait for the engine: a held `quip engine stop`, then
-production starting again after a probe, then the swap, then the automatic
-probe. A lifecycle stop and `quip engine stop` cancel a running probe; every
-other request that arrives during a transition is answered busy and asked
-again, as before. On Linux the llama.cpp router serves only the configured
-model, and `execution.model` stays `next_daemon_start` there.
+(`GetDisplayProfile`) names it with its own ceiling, compaction and thinking
+level; a running turn keeps its model. A saved default the engine does not
+list yet has the installed models read again; until it is listed, such
+chats use the configured model the daemon started with. `quip settings
+set`, `update` and `edit` refuse a new default that is not installed while
+the settings stay on managed oMLX, as `/settings` offers only installed
+models, and name the `quip model download` command; the settings are left
+as they were. The configured model stays the generation's default alias,
+the one capacity health follows and the one a probe measures until the
+daemon restarts. `engine/transitions.rs` assembles what waits for the
+engine (`InventoryWatch::waiting`) and picks the next transition: a held
+`quip engine stop`, then production starting again after a probe or a
+stopped swap, then the swap, then the automatic probe. Every other request
+that arrives during a transition is answered busy and asked again, as
+before. On Linux the llama.cpp router serves only the configured model, and
+`execution.model` stays `next_daemon_start` there.
 
 ### Download retries and transport failures
 

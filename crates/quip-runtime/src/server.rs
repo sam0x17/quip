@@ -3,7 +3,7 @@ use crate::{
     context_page::read_context,
     engine::{
         EngineControl, EngineController, EnginePlan, EngineRequest, ManagedLlamaPlan,
-        PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, SwapCheck, SwapEnd,
+        PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, SwapEnd,
         omlx::ManagedOmlxPlan,
         transitions::{self, InventoryWatch, Transition},
     },
@@ -83,6 +83,8 @@ fn relaunch(mut controller: EngineController, paths: &RuntimePaths) -> EngineCha
 /// one launched, as the engine's transition.
 fn swap_inventory(mut controller: EngineController, paths: &RuntimePaths) -> EngineChange {
     let paths = paths.clone();
+    // From now, before the swap first runs, a lifecycle stop can end it.
+    controller.begin_swap();
     Box::pin(async move {
         let result = controller.swap_inventory(&paths).await;
         (controller, ChangeEnd::Inventory(result))
@@ -124,13 +126,16 @@ fn settle_change(
             None
         }
         ChangeEnd::Inventory(result) => {
+            controller.ended_swap();
             match result {
                 Ok(SwapEnd::Swapped) => eprintln!(
                     "quip: the engine started a generation that serves the models installed \
                      since it launched"
                 ),
                 // The controller's log says why a swap waits.
-                Ok(SwapEnd::Unchanged | SwapEnd::Deferred) => {}
+                Ok(
+                    SwapEnd::Unchanged | SwapEnd::Deferred | SwapEnd::Stopped | SwapEnd::Reverted,
+                ) => {}
                 Err(error) => eprintln!(
                     "quip: could not start the engine again with the models installed since: \
                      {error}. Run `quip engine start` to retry."
@@ -215,6 +220,9 @@ pub struct ServeOptions {
     /// The automatic probe's idle window instead of ten minutes.
     #[cfg(test)]
     pub(crate) auto_probe_idle: Option<Duration>,
+    /// An inventory swap's bounds instead of two minutes each.
+    #[cfg(test)]
+    pub(crate) swap_wait: Option<Duration>,
     /// Model jobs download from this source instead of the catalog.
     #[cfg(test)]
     pub(crate) models: Option<crate::models::ModelEnvironment>,
@@ -431,6 +439,10 @@ async fn serve_inner(
             engine.script_probes(script);
         }
         let engine_routes = engine.routes();
+        #[cfg(test)]
+        if let (Some(wait), Some(routes)) = (options.swap_wait, &engine_routes) {
+            routes.set_swap_wait(wait);
+        }
         // A managed engine resolved its receipt when it launched, and does
         // again at each later launch; only an external endpoint applies one here.
         if let Some(config) = &mut execution {
@@ -448,8 +460,8 @@ async fn serve_inner(
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
         let mut probe: Option<ProbeHandle> = None;
-        // `quip engine stop` requests that arrived during a probe, which run
-        // once it has ended.
+        // `quip engine stop` requests that arrived during a probe or an
+        // inventory swap, which run once it has ended.
         let mut held_stops: VecDeque<(EngineControl, EngineCommand)> = VecDeque::new();
         let display_profile = execution.as_ref().map(|config| Arc::new(config.daemon_display(live_settings.clone())));
         let foreign_imports = crate::interchange::ForeignServices::new(
@@ -508,23 +520,9 @@ async fn serve_inner(
             if let Some(routes) = &engine_routes {
                 routes.set_owners(supervisor.as_ref().map_or(0, Supervisor::engine_owners));
             }
-            // A probe holds the controller; the models stay to be read
-            // when it hands the controller back.
-            if engine_change.is_none()
-                && let Some(controller) = &engine
-                && inventory.take_stale()
-            {
-                controller.refresh_inventory(&paths).await;
-            }
-            let swap = inventory.swap_check();
-            let waiting = transitions::Waiting {
-                held_stop: !held_stops.is_empty(),
-                relaunch: admission.is_open() && engine.as_ref().is_some_and(EngineController::needs_relaunch),
-                swap_pending: swap != SwapCheck::None,
-                swap_due: admission.is_open() && swap == SwapCheck::Due,
-                automatic_probe: false,
-            };
-            match transitions::next(waiting).filter(|_| engine_change.is_none()) {
+            // What waits for the engine, by priority (design section 7.9).
+            let waiting = inventory.waiting(engine.as_ref(), &paths, !held_stops.is_empty(), admission.is_open()).await;
+            match transitions::next(waiting) {
                 Some(Transition::EngineStop) => {
                     let (control, command) = held_stops.pop_front().expect("held engine stop");
                     if admission.is_open() {
@@ -564,19 +562,22 @@ async fn serve_inner(
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
-                    // A lifecycle stop first ends a probe. Production stays
-                    // stopped when the daemon will stop: a forced stop, or one
-                    // with no work to refuse it. A refused stop relaunches it.
-                    if let Some(handle) = probe.as_ref().filter(|_| !matches!(control.command, LifecycleCommand::Inspect)) {
-                        let stopping = match &control.command {
-                            LifecycleCommand::Prepare { ticket } => {
-                                ticket.force || !supervisor.as_ref().is_some_and(Supervisor::has_owners)
-                            }
-                            _ => false,
-                        };
-                        handle.stop(if stopping { ProbeStop::Daemon } else { ProbeStop::Cancel });
+                    // A lifecycle stop first ends a probe or an inventory
+                    // swap. Production stays stopped when the daemon will
+                    // stop: a forced stop, or one with no work to refuse it.
+                    // A refused stop relaunches it.
+                    let stopping = match &control.command {
+                        LifecycleCommand::Prepare { ticket } => {
+                            ticket.force || !supervisor.as_ref().is_some_and(Supervisor::has_owners)
+                        }
+                        _ => false,
+                    };
+                    let preempted = (!matches!(control.command, LifecycleCommand::Inspect))
+                        .then(|| transitions::preempt(probe.as_ref(), engine_routes.as_deref(), if stopping { ProbeStop::Daemon } else { ProbeStop::Cancel }))
+                        .flatten();
+                    if let Some(busy) = preempted {
                         let Some((mut controller, end)) = bounded_change(&mut engine_change).await else {
-                            let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "the capacity probe has not stopped yet; retry")));
+                            let _ = control.reply.send(Err(protocol(ErrorCode::Busy, busy)));
                             continue;
                         };
                         let reply = settle_change(&mut controller, end, &mut probe);
@@ -647,6 +648,14 @@ async fn serve_inner(
                         // The stop runs once the probe has ended, however
                         // long its engine takes to stop; the probe leaves
                         // production stopped and inhibited meanwhile.
+                        held_stops.push_back((control, command));
+                        continue;
+                    }
+                    // `quip engine stop` ends an inventory swap early and
+                    // runs once it has ended.
+                    if let EngineRequest::Engine(command @ EngineCommand::Stop { .. }) = control.request
+                        && engine_routes.as_ref().is_some_and(|routes| routes.stop_swap())
+                    {
                         held_stops.push_back((control, command));
                         continue;
                     }
@@ -855,6 +864,9 @@ async fn serve_inner(
                 }
             }
         };
+        // An inventory swap launches nothing once the daemon stops, before
+        // its turns end and let the engine drain.
+        transitions::preempt(None, engine_routes.as_deref(), ProbeStop::Daemon);
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         // A running model download checkpoints its partial files and stays

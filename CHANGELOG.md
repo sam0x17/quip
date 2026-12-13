@@ -87,21 +87,34 @@ journal format or the library APIs.
   model's limits, in schema version 2 only while the engine serves more than
   one model.
 - On a Mac, a model installed while the managed oMLX engine runs joins it
-  without a restart. `/model` lists it as soon as the install finishes, and
-  the engine starts a generation that serves it at a drain point: when
-  nothing runs on it and no model is loaded, or when a chat asks for the new
-  model, whose turn shows `Waiting for the engine…` meanwhile. Busy chats
-  delay the swap by two minutes at most; then new requests wait while the
-  requests in flight finish. Other chats keep their turns, and their next
-  request reloads their model. The model `/settings` saves as the default
-  applies to new chats and to chats without a model of their own from their
-  next turn, with no restart: `execution.model` is `next_turn` while the
-  settings stay on managed oMLX, and `quip settings show --json` lists that
-  row with its `mode`. The `/settings` Model row offers the installed
-  models and marks the others `Install it from /model`; it no longer
-  downloads one itself, and `quip setup --model ID` reuses an earlier
-  install's copy. Managed llama.cpp on Linux still restarts to change the
-  model.
+  without a restart. `/model` lists it as soon as the install finishes, or,
+  for one `quip model download` installed in a terminal, when a client next
+  lists the models, which reads the installed models again at most every 10
+  seconds. The engine starts a generation that serves it at a drain point:
+  when nothing runs on it and no model is loaded, or when a chat asks for
+  the new model, whose turn shows `Loading the model…` and `• loading MODEL`
+  meanwhile. Once such a chat has waited two minutes, new requests wait
+  while the requests in flight finish, for up to two minutes more; when they
+  do not finish, the swap is tried again a few seconds later, so busy chats
+  can delay it longer. A chat that stops waiting no longer holds the swap.
+  Other chats keep their turns, and their next request reloads their model.
+  `quip stop`, `quip restart`, an update, `quip engine stop` and a daemon
+  shutdown end a swap that has not stopped the engine yet, and a stopping
+  daemon never starts the new generation. When the new generation does not
+  start, the engine starts again with the models it served before, a turn
+  that asks for an added model is blocked with the reason and when Quip
+  tries again (after 30 seconds, doubling up to 30 minutes), and the other
+  chats continue. The model `/settings` saves as the default applies to new
+  chats and to chats without a model of their own from their next turn, with
+  no restart, and the display profile names it with its own ceiling once
+  the engine serves it: `execution.model` is `next_turn` while the settings
+  stay on managed oMLX, and `quip settings show --json` lists that row with
+  its `mode`. `quip settings set`, `update` and `edit` refuse a new default
+  that is not installed there and name the `quip model download` command.
+  The `/settings` Model row offers the installed models and marks the others
+  `Install it from /model`; it no longer downloads one itself, and `quip
+  setup --model ID` reuses an earlier install's copy. Managed llama.cpp on
+  Linux still restarts to change the model.
 - Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
   or `"all"`, every GPU that can run the model, including one added later;
   otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set

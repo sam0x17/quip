@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{AcquireError, Semaphore, SemaphorePermit},
+    sync::{AcquireError, Semaphore, SemaphorePermit, watch},
     time::Instant,
 };
 
@@ -38,6 +38,44 @@ pub(super) async fn named<F: Future>(
     let output = future.await;
     progress.wait(None);
     output
+}
+
+tokio::task_local! {
+    /// What a request waiting for its route waits for, which the router
+    /// may name while it routes.
+    static ROUTE_WAIT: watch::Sender<TurnWait>;
+}
+
+/// Name what the route being resolved waits for, when it is not the engine:
+/// a router whose request waits for the engine to load the model calls it
+/// with [`TurnWait::Model`]. Outside a turn's routing it does nothing.
+pub fn name_route_wait(wait: TurnWait) {
+    let _ = ROUTE_WAIT.try_with(|named| named.send_replace(wait));
+}
+
+/// Awaits `route`, a router's future. Once it has taken longer than the
+/// grace, the preview names the engine, or what the router names with
+/// [`name_route_wait`], until it completes.
+pub(super) async fn routed<F: Future>(progress: &mut Progress, route: F) -> F::Output {
+    let (named, mut wait) = watch::channel(TurnWait::Engine);
+    let route = ROUTE_WAIT.scope(named, route);
+    tokio::pin!(route);
+    tokio::select! {
+        biased;
+        output = &mut route => return output,
+        () = tokio::time::sleep(GRACE) => {}
+    }
+    loop {
+        progress.wait(Some(*wait.borrow_and_update()));
+        tokio::select! {
+            biased;
+            output = &mut route => {
+                progress.wait(None);
+                return output;
+            }
+            Ok(()) = wait.changed() => {}
+        }
+    }
 }
 
 /// Acquires an inference slot of `admission`. Once the turn has waited
@@ -180,6 +218,32 @@ mod tests {
         let slow = tokio::time::sleep(GRACE * 2);
         named(&mut progress, TurnWait::Model, slow).await;
         assert_eq!(waits.seen(), [Some(TurnWait::Model), None]);
+    }
+
+    /// A route's wait is named the engine's, unless the router names the
+    /// model's while it routes; a quick route names none, and a router
+    /// outside a turn's routing names nothing.
+    #[tokio::test]
+    async fn a_router_names_the_model_wait_while_it_routes() {
+        let (mut engine, waits) = progress();
+        assert_eq!(routed(&mut engine, async { 1 }).await, 1);
+        assert!(waits.seen().is_empty(), "{:?}", waits.seen());
+
+        routed(&mut engine, tokio::time::sleep(GRACE * 2)).await;
+        assert_eq!(waits.seen(), [Some(TurnWait::Engine), None]);
+
+        let (mut named, waits) = progress();
+        routed(&mut named, async {
+            tokio::time::sleep(GRACE * 2).await;
+            name_route_wait(TurnWait::Model);
+            tokio::time::sleep(GRACE).await;
+        })
+        .await;
+        assert_eq!(
+            waits.seen(),
+            [Some(TurnWait::Engine), Some(TurnWait::Model), None]
+        );
+        name_route_wait(TurnWait::Model);
     }
 
     #[tokio::test]

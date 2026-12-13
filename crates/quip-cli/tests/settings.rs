@@ -489,6 +489,68 @@ fn an_empty_theme_paths_list_written_by_hand_stays_and_reports_no_change() {
     );
 }
 
+/// On managed oMLX a new default model applies at the next turn, so `set`,
+/// `update` and `edit` refuse one that is not installed and leave the file
+/// as it was, and save an installed one for the next turn.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_default_model_that_is_not_installed_is_refused_on_managed_omlx() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let config = root.join("config");
+    let store = SettingsStore::open(&config).unwrap();
+    let first = store
+        .initialize(Settings {
+            execution: quip_runtime::ExecutionSettings::ManagedOmlx(
+                quip_runtime::ManagedOmlxSettings::new("/fixture/python".into()),
+            ),
+            ..Settings::default()
+        })
+        .unwrap();
+    let refused = |output: Output, model: &str| {
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("{model} is not installed")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("quip model download {model} --config-dir")),
+            "{stderr}"
+        );
+    };
+    refused(
+        cli(&root, &["set", "execution.model", "qwen4-standard"], None),
+        "qwen4-standard",
+    );
+    assert_eq!(store.load().unwrap().stamp, first.stamp);
+
+    quip_runtime::engine::omlx::sparse_verified_fixture(
+        &config,
+        "qwen4-standard",
+        &config.join("models").join("qwen4-standard"),
+    );
+    let saved = receipt(&cli(
+        &root,
+        &["set", "execution.model", "qwen4-standard"],
+        None,
+    ));
+    assert_eq!(saved["activation"], "next_turn");
+    let second = store.load().unwrap();
+
+    // The model it started with is not installed here.
+    let back = second.toml.replace("qwen4-standard", "qwen4-abliterated");
+    refused(
+        cli(&root, &["update", "--stdin"], Some(&back)),
+        "qwen4-abliterated",
+    );
+    refused(
+        cli(&root, &["edit", "--stdin"], Some(&back)),
+        "qwen4-abliterated",
+    );
+    assert_eq!(store.load().unwrap().stamp, second.stamp);
+}
+
 fn receipt(output: &Output) -> serde_json::Value {
     success(output);
     serde_json::from_slice(&output.stdout).unwrap()
