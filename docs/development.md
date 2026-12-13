@@ -11531,6 +11531,34 @@ print -c`, `quip rpc`'s continue and `quip trust` still find the chat with
 `turn::newest_chat`, which walks the list and resolves each stored
 directory on disk.
 
+On the M5 Max under other load, so unqualified
+([before](performance/reports/2026-12-13-mac-m5max-128g-0fc46e9.md),
+[after](performance/reports/2026-12-13-mac-m5max-128g-54d3564.md)),
+`attach.picker_open` over `host-heavy`'s 4,096 chats fell from 1,656 ms at
+the median and 1,963 ms at p95 to 1,313 and 1,479 ms (1,890 and 3,047 ms
+against 1,438 and 1,788 ms in an earlier pair of runs with more load), still
+far over B1c's 500 ms. The requests were not most of the cost. On a journal
+daemon serving a copy of `host-heavy`, the 41 card requests took 1.27 s, and
+the parts of a card read straight from the store took, for all 4,096 chats,
+1.0 to 1.1 s for the mail badges (`Store::mail_badges`), 0.21 s for the
+store's card (`Store::session_card`), 50 ms for the goals and 20 ms for the
+runs. A profile of the mail badges finds most of their time in SQLite's
+parser and planner: their queries, `owed_questions` and the waking-mail
+query above all, are prepared for each chat, and the waking-mail query is
+prepared again at its first step. The design's next step for B1c, a
+generated `kind` column with an index on `(session_id, kind)`, would answer
+the card's message count from the index: on a copy of the journal it took
+the counts for all 4,096 chats from 136 ms to 12 ms, and building it took
+0.43 s. That cannot bring B1c within reach while the mail badges take a
+second, so this batch adds no schema step. `attach.continue_deep`, `quip
+continue` in `host-heavy`'s project below 4,000 newer chats elsewhere, fell
+from 49.5 ms at the median and 52.5 ms at p95 to 28.4 and 29.2 ms (51.3 and
+98.6 ms against 29.0 and 48.3 ms in the earlier pair), level with
+`attach.continue` on a 20-chat host, which took 30.2 and 29.1 ms at the
+median. `attach.picker_select` stayed at 18 to 19 ms at the median and 37
+to 39 ms at p95, and `keystroke.picker_search` at 0.4 to 0.7 ms at the
+median with either build in four runs each.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,

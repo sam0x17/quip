@@ -1,0 +1,350 @@
+{
+  "schema": "quip-perf-report/1",
+  "id": "2026-12-13T01-01-37Z-mac-m5max-128g-54d3564",
+  "mode": "full",
+  "qualified": false,
+  "unqualified_reasons": [
+    "memory pressure: warn",
+    "only attach.continue, attach.continue_deep, attach.picker_open, attach.picker_select, keystroke.picker_search ran (--only)",
+    "attach.continue: CPU outside the measured processes: 1.83 cores, limit 0.5",
+    "attach.continue: memory pressure: warn",
+    "attach.continue_deep: CPU outside the measured processes: 1.97 cores, limit 0.5",
+    "attach.continue_deep: memory pressure: warn",
+    "attach.picker_open: CPU outside the measured processes: 2.04 cores, limit 0.5",
+    "attach.picker_open: memory pressure: warn",
+    "attach.picker_select: CPU outside the measured processes: 4.63 cores, limit 0.5",
+    "attach.picker_select: memory pressure: warn",
+    "keystroke.picker_search: CPU outside the measured processes: 2.09 cores, limit 0.5",
+    "keystroke.picker_search: memory pressure: warn"
+  ],
+  "command": [
+    "quip-perf",
+    "run",
+    "--mode",
+    "full",
+    "--quip-bin",
+    "/tmp/quip-w2-infra-pf14/quip-after",
+    "--profile-id",
+    "mac-m5max-128g",
+    "--only",
+    "attach.continue,attach.continue_deep,attach.picker_open,attach.picker_select,keystroke.picker_search",
+    "--fixture-cache",
+    "~/workspace/quip/.local/w2-infra/.local/perf/fixtures",
+    "--out",
+    "/tmp/quip-w2-infra-pf14/runs"
+  ],
+  "build": {
+    "git_commit": "54d356471e2a65e88f365798313fb25719a09d82",
+    "git_dirty": false,
+    "cargo_lock_sha256": "0e945317c75290926e857e66e7b4362eadb0e740ef5efb4855773c38f31b5105",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "target": "aarch64-apple-darwin",
+    "cargo_profile": "release",
+    "profile_settings": {
+      "lto": "thin",
+      "codegen-units": 1,
+      "strip": true,
+      "opt-level": 3,
+      "debug": false
+    },
+    "rustflags": "",
+    "profile_hash": "sha256:07ded0f00d83c8d3715d74116e5611832a2e80e4d5e40e4856c0ccf3fb73fb9d",
+    "quip_binary_sha256": "2a13d4367f9016dda6a48bf9bd81bf20eea1e73e79a0935bc45b364250785420",
+    "quip_features_digest": "sha256:89d3099406ae3dfa12aa1573bfa3d1bd86d24273c20273e595e7be20b51797c4",
+    "quip_build_identity": null,
+    "harness_binary_sha256": "c13f54c37163f248c7ec4b215d9b1049336e9a401987a75d07422ce6c987dfc6"
+  },
+  "hardware": {
+    "profile_id": "mac-m5max-128g",
+    "host_fingerprint": "sha256:326ec2a64fcb4111931a44c0f545a577c61422b69111ada4dbeb5b006ba3f29f",
+    "os": "macOS 27.2.1",
+    "kernel": "Darwin 27.2.0",
+    "cpu": "Apple M5 Max",
+    "cores_physical": 18,
+    "cores_performance": 12,
+    "memory_bytes": 137438953472,
+    "storage": "APFS internal SSD",
+    "power": "ac",
+    "thermal": "nominal",
+    "low_power_mode": false,
+    "virtualized": false,
+    "gpu": null,
+    "gpu_driver": null,
+    "cpu_governor": null,
+    "cpuset": null
+  },
+  "environment": {
+    "pty": {
+      "cols": 120,
+      "rows": 40,
+      "term": "xterm-256color",
+      "terminal_replies": "dark",
+      "keys": {
+        "backspace": "0x7f",
+        "detach": "0x04",
+        "escape": "csi-u",
+        "search_toggle": "csi-u"
+      }
+    },
+    "tui_mode": "fullscreen",
+    "daemon": "foreground-isolated",
+    "backend": {
+      "kind": "fake-sse",
+      "rate_tok_s": 100,
+      "ttft_ms": 200,
+      "context_tokens": 1048576
+    },
+    "fixtures": [
+      {
+        "profile": "host@20",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "bd1cfe145ece7bd3873f1c9a844b2c20eda5f9286cf262acf009fa9c97b3ae1b",
+        "nominal_tokens": 1000000,
+        "nodes": 1259
+      },
+      {
+        "profile": "host-heavy",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "4778ffa3b301b3f8260a0d4dd4be524e58760eb675579a2579914a9fb30c0d69",
+        "nominal_tokens": 1000000,
+        "nodes": 99656
+      }
+    ],
+    "neighbors": {
+      "engines": [],
+      "other_cpu_cores": null,
+      "memory_pressure": null
+    }
+  },
+  "budgets": {
+    "attach_warm_p95_ms": 500,
+    "keystroke_p95_ms": 50,
+    "frame_p95_ms": 50,
+    "idle_footprint_mib": 150
+  },
+  "results": [
+    {
+      "id": "pty.exec_calibration",
+      "unit": "ms",
+      "n": 5,
+      "timeouts": 0,
+      "p50": 4.878875,
+      "p95": 5.03475,
+      "p99": 5.03475,
+      "max": 5.03475,
+      "mean": 4.870725,
+      "stddev": 0.139995,
+      "ci95": [
+        4.696901,
+        5.044549
+      ],
+      "mad": 0.122375,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "attach.continue",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 29.064396,
+      "p95": 29.994792,
+      "p99": 30.238416,
+      "max": 30.238416,
+      "mean": 29.063785,
+      "stddev": 0.548227,
+      "ci95": [
+        28.859076,
+        29.268493
+      ],
+      "mad": 0.380083,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 10.300813,
+        "settled_ms": 29.082646
+      }
+    },
+    {
+      "id": "check.attach.continue",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.continue_deep",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 28.373313,
+      "p95": 29.244125,
+      "p99": 29.457375,
+      "max": 29.457375,
+      "mean": 28.3029,
+      "stddev": 0.590989,
+      "ci95": [
+        28.082224,
+        28.523576
+      ],
+      "mad": 0.475604,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 10.440042,
+        "settled_ms": 45.226417
+      }
+    },
+    {
+      "id": "check.attach.continue_deep",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.picker_open",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 1312.559667,
+      "p95": 1478.904667,
+      "p99": 2224.647083,
+      "max": 2224.647083,
+      "mean": 1346.15825,
+      "stddev": 169.050121,
+      "ci95": [
+        1283.034812,
+        1409.281688
+      ],
+      "mad": 7.928521,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 10.962959,
+        "settled_ms": 1312.585042
+      }
+    },
+    {
+      "id": "check.attach.picker_open",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.picker_select",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 18.565271,
+      "p95": 36.829167,
+      "p99": 39.595625,
+      "max": 39.595625,
+      "mean": 20.970156,
+      "stddev": 6.539119,
+      "ci95": [
+        18.528444,
+        23.411867
+      ],
+      "mad": 0.571146,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 11.672875,
+        "settled_ms": 19.306458
+      }
+    },
+    {
+      "id": "check.attach.picker_select",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.picker_search",
+      "unit": "ms",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 0.706708,
+      "p95": 1.217333,
+      "p99": 1.40325,
+      "max": 1.670291,
+      "mean": 0.710685,
+      "stddev": 0.263031,
+      "ci95": [
+        0.658493,
+        0.762876
+      ],
+      "mad": 0.210896,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.picker_search",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    }
+  ],
+  "ipc": {},
+  "resources": {
+    "idle_fresh": null,
+    "idle_after_activity": null,
+    "attach_peak": null,
+    "idle_cpu_pct": null
+  },
+  "timings": [],
+  "live": null,
+  "regressions": [],
+  "notes": ""
+}
