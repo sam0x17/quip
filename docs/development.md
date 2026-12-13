@@ -8778,7 +8778,9 @@ continuing in a directory without a saved chat starts a new saved chat there,
 named by the name flag, where print mode's `--continue` fails as not found.
 Each input line runs in its own task and gets
 one response with its `id` when it finishes, in any order. `hello`, `ping`,
-`cancel`, `subscribe`, `abort` and `abort_bash` answer at once. The read commands share at most two general daemon
+`cancel`, `subscribe`, `abort` and `abort_bash` run at once, waiting for no
+other command, though `abort` answers only once the turn has stopped. The
+read commands share at most two general daemon
 connections, closed after 45 s unused, before the daemon's 60 s idle limit,
 and at most two of `get_messages`, `get_entries`, `get_tree`,
 `get_fork_messages`, `get_last_assistant_text` and `read_blob` run at a time:
@@ -8998,7 +9000,10 @@ queued as `steer` and `follow_up` queue theirs, answering `{disposition:
 "queued", queuedId}` after the `queue_update` it caused. The turn takes
 steering before its next model request and follow-ups once it would end, one
 message at a time. A queued message's images are named at the end of its
-stored text, `[image 1]` and on, and the turn takes the message without them.
+stored text, `[image 1]` and on, and the turn takes the message without them,
+except a message of images alone: a queued message needs text, so its text is
+the names, which the turn takes with the images and `clear_queue` gives back,
+where a prompt that starts a turn sends such a message with no text.
 With no turn working, `steer` and `follow_up` fail `not_running` with `No turn
 is running; send prompt instead.`. After an abort, a prompt starts a new turn
 in place of the paused one, as the terminal's Enter does, when the chat can

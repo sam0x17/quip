@@ -19,7 +19,8 @@
 //! the daemon found but could not read is reported in a `notice`, and the
 //! command is then expanded as a template only, or sent as typed. Images
 //! arrive as base64 and are uploaded before the command that names them; a
-//! queued message names each of its images, `[image 1]` and on, at its end.
+//! queued message names each of its images, `[image 1]` and on, at its end,
+//! and the turn takes it without the names unless it has no other text.
 //!
 //! A start that loses a race with another client, such as a turn started or
 //! a message added meanwhile, reads the chat again and decides once more,
@@ -615,7 +616,9 @@ impl Sending<'_> {
 
     /// Queues the message for the working turn. Its images are named at
     /// the end of its text, as the queue keeps only the files its text
-    /// names, and the message the turn takes is the text without them.
+    /// names, and the message the turn takes is the text without them. A
+    /// message of images alone has their names as its text, which the turn
+    /// takes, since a queued message needs text.
     async fn queue(
         &mut self,
         chat: &Chat,
