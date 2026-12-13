@@ -221,4 +221,69 @@ impl Journal for JournalHandle {
     fn tool_flag_chain(&self, id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {
         Box::pin(self.call(move |store| store.tool_flag_chain(id)))
     }
+
+    fn read_context_pages(
+        &self,
+        request: quip_store::ContextRequest,
+    ) -> JournalFuture<'_, quip_store::ContextRead> {
+        Box::pin(self.call(move |store| store.read_context_pages(request)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn loading_context_dispatches_one_job_for_the_entire_path() {
+        let mut store = Store::in_memory().unwrap();
+        let branch_id = BranchId::new();
+        let session_id = SessionId::new();
+        let mut execute = |command| {
+            store.execute(&CommandRequest::new(command), 42).unwrap();
+        };
+        execute(Command::CreateSession {
+            id: session_id,
+            branch_id,
+            parent_id: None,
+            cwd: "/synthetic/project".into(),
+            name: "snapshot".into(),
+            environment: None,
+            tools: None,
+        });
+        for index in 0..=MAX_QUERY_ITEMS {
+            execute(Command::AppendNode {
+                session_id,
+                branch_id,
+                expected_revision: u64::from(index),
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::User, "example")),
+                lease: None,
+                consume_mail: None,
+            });
+        }
+
+        let (sender, mut jobs) = mpsc::channel::<Job>(1);
+        let (loaded, count) = tokio::join!(
+            async move {
+                let journal = JournalHandle::new(sender);
+                quip_agent::executor::load_context(&journal, branch_id, &Default::default())
+                    .await
+                    .unwrap()
+            },
+            async {
+                let mut count = 0;
+                while let Some(job) = jobs.recv().await {
+                    job(&mut store);
+                    count += 1;
+                }
+                count
+            }
+        );
+        assert_eq!(count, 1);
+        assert_eq!(
+            loaded.projection.messages.len(),
+            MAX_QUERY_ITEMS as usize + 1
+        );
+    }
 }

@@ -158,7 +158,10 @@ fn one_revision(c: &Connection, sql: &str, params: impl Params) -> Result<Option
     if !schema_available(c)? {
         return Ok(None);
     }
-    let row: Option<String> = c.query_row(sql, params, |row| row.get(0)).optional()?;
+    let row: Option<String> = c
+        .prepare_cached(sql)?
+        .query_row(params, |row| row.get(0))
+        .optional()?;
     row.map(|value| {
         check_record(&value)?;
         Ok(serde_json::from_str(&value)?)

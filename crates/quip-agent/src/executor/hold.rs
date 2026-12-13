@@ -143,7 +143,7 @@ impl Executor {
             if let Some(patch) = patch {
                 self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                     .await?;
-                *loaded = self.load_context(loaded.branch.id).await?;
+                self.reload_context(loaded).await?;
             }
             break;
         }

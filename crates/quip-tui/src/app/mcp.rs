@@ -811,6 +811,20 @@ impl App {
         self.mcp.choice = None;
     }
 
+    /// A closed manager keeps its sessions alive every 20 seconds. An
+    /// identical view changes neither the screen nor argument completions.
+    /// Open panels still need their replies to settle pending controls.
+    pub(super) fn unchanged_mcp_view(&self, update: &crate::network::Update) -> bool {
+        matches!(update,
+            crate::network::Update::McpSession {
+                session_id,
+                update: McpUpdate::View(Ok(view)),
+            } if !self.mcp.is_open()
+                && self.session.as_ref().is_some_and(|session| session.id == *session_id)
+                && self.mcp.view.as_ref() == Some(view.as_ref())
+        )
+    }
+
     /// A view for the manager, a switch that was not saved, which shows on
     /// the server's menu, also when the manager opens again later, the view
     /// once attaching the chat connected its servers, which warns about the

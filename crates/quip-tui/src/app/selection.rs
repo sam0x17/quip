@@ -19,7 +19,7 @@
 
 use super::App;
 use crate::{
-    app::render::truncate,
+    app::render::{DocumentView, truncate},
     links,
     network::Action,
     row_source::{RowSource, TableCell},
@@ -186,30 +186,72 @@ impl Flash {
     }
 }
 
-/// The document rows of the last frame, which selections read their text from.
+/// A selection reads the last frame directly, including the history on
+/// either side of live tool calls.
+enum Rendered<'a, T> {
+    View(&'a DocumentView<T>),
+    #[cfg(test)]
+    Slice(&'a [T]),
+}
+
+impl<T> Rendered<'_, T> {
+    fn len(&self) -> usize {
+        match self {
+            Self::View(rows) => rows.len(),
+            #[cfg(test)]
+            Self::Slice(rows) => rows.len(),
+        }
+    }
+
+    fn get(&self, row: usize) -> Option<&T> {
+        match self {
+            Self::View(rows) => rows.get(row),
+            #[cfg(test)]
+            Self::Slice(rows) => rows.get(row),
+        }
+    }
+}
+
 pub(super) struct Rows<'a> {
-    lines: &'a [Line<'static>],
-    /// Where each row's text comes from. A row past its end has no recorded source.
-    sources: &'a [RowSource],
+    lines: Rendered<'a, Line<'static>>,
+    /// A row past the end has no recorded source.
+    sources: Option<Rendered<'a, RowSource>>,
     width: usize,
 }
 
 impl<'a> Rows<'a> {
+    pub fn view(
+        lines: &'a DocumentView,
+        sources: Option<&'a DocumentView<RowSource>>,
+        width: usize,
+    ) -> Self {
+        Self {
+            lines: Rendered::View(lines),
+            sources: sources.map(Rendered::View),
+            width,
+        }
+    }
+
+    #[cfg(test)]
     pub fn new(lines: &'a [Line<'static>], width: usize) -> Self {
         Self::sourced(lines, &[], width)
     }
 
+    #[cfg(test)]
     pub fn sourced(lines: &'a [Line<'static>], sources: &'a [RowSource], width: usize) -> Self {
         Self {
-            lines,
-            sources,
+            lines: Rendered::Slice(lines),
+            sources: Some(Rendered::Slice(sources)),
             width,
         }
     }
 
     fn source(&self, row: usize) -> &RowSource {
         static NO_SOURCE: RowSource = RowSource::from(0);
-        self.sources.get(row).unwrap_or(&NO_SOURCE)
+        self.sources
+            .as_ref()
+            .and_then(|sources| sources.get(row))
+            .unwrap_or(&NO_SOURCE)
     }
 
     /// Whether `row` continues the line of the row above it after a soft wrap.
@@ -234,11 +276,15 @@ impl<'a> Rows<'a> {
 
     /// A row's text cut at the frame's width, without the padding.
     fn content(&self, row: usize) -> String {
+        self.content_at(row, self.width)
+    }
+
+    fn content_at(&self, row: usize, width: usize) -> String {
         let Some(line) = self.lines.get(row) else {
             return String::new();
         };
         let mut text = String::new();
-        let mut remaining = self.width;
+        let mut remaining = width;
         'spans: for span in &line.spans {
             for grapheme in span.content.graphemes(true) {
                 let width = grapheme.width();
@@ -358,7 +404,7 @@ impl<'a> Rows<'a> {
         if !scrollbar || self.width == 0 {
             return self.text(row);
         }
-        let mut text = Rows::new(self.lines, self.width - 1).text(row);
+        let mut text = self.content_at(row, self.width - 1);
         let padding = self.width - 1 - columns(&text);
         text.extend(std::iter::repeat_n(' ', padding));
         text.push('│');
@@ -974,9 +1020,9 @@ fn js_trim_end(text: &str) -> &str {
 impl App {
     /// The last frame's document, which selections read.
     pub(super) fn selection_rows(&self) -> Rows<'_> {
-        Rows::sourced(
+        Rows::view(
             &self.view.document,
-            &self.view.sources,
+            Some(&self.view.sources),
             usize::from(self.view.area.width),
         )
     }
@@ -1027,9 +1073,9 @@ impl App {
                 }
                 self.editor.clear_selection();
                 let point = self.document_point(mouse.column, mouse.row)?;
-                let rows = Rows::sourced(
+                let rows = Rows::view(
                     &self.view.document,
-                    &self.view.sources,
+                    Some(&self.view.sources),
                     usize::from(self.view.area.width),
                 );
                 self.pressed_link = None;
@@ -1063,9 +1109,9 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) => {
                 let point = self.document_point(mouse.column, mouse.row)?;
                 let area = self.view.area;
-                let rows = Rows::sourced(
+                let rows = Rows::view(
                     &self.view.document,
-                    &self.view.sources,
+                    Some(&self.view.sources),
                     usize::from(self.view.area.width),
                 );
                 if !self.selection.drag(point, &rows) {
@@ -1084,9 +1130,9 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let point = self.document_point(mouse.column, mouse.row)?;
-                let rows = Rows::sourced(
+                let rows = Rows::view(
                     &self.view.document,
-                    &self.view.sources,
+                    Some(&self.view.sources),
                     usize::from(self.view.area.width),
                 );
                 let released = self.selection.release(point, &rows);
@@ -1367,9 +1413,9 @@ impl App {
                 next.next += AUTO_SCROLL_INTERVAL;
             }
             if let Some(point) = self.document_point(auto.pointer.0, auto.pointer.1) {
-                let rows = Rows::sourced(
+                let rows = Rows::view(
                     &self.view.document,
-                    &self.view.sources,
+                    Some(&self.view.sources),
                     usize::from(self.view.area.width),
                 );
                 self.selection.extend(point, &rows);

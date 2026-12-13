@@ -175,6 +175,16 @@ pub trait Journal: Send + Sync {
     fn tool_flag_chain(&self, _id: SessionId) -> JournalFuture<'_, Vec<Option<ToolFlags>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// Read the active branch path, or its append-only suffix. Journals
+    /// with snapshot reads can perform this in one call. The fallback
+    /// verifies the revision across all pages.
+    fn read_context_pages(
+        &self,
+        request: quip_store::ContextRequest,
+    ) -> JournalFuture<'_, quip_store::ContextRead> {
+        Box::pin(journal::read_context_pages(self, request))
+    }
 }
 
 /// Lets the engine track work from the moment an executor enters its inference
@@ -413,6 +423,10 @@ pub struct LoadedContext {
     pub branch: Branch,
     pub projection: NativeProjection,
     initialized: bool,
+    // Tool execution can advance branch before the projection catches up.
+    // Only this immutable cursor describes the projected head.
+    cursor: quip_store::ContextCursor,
+    importing: bool,
 }
 
 enum FinalBoundary {
@@ -582,6 +596,7 @@ impl Executor {
         let mut replies_restated = answer.is_some();
         let mut requests: u8 = answer.map_or(0, |mode| mode.requests);
         let mut retry = RequestRetry::default();
+        let mut projection_cache = None;
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -589,12 +604,15 @@ impl Executor {
             if stop.is_cancelled() {
                 return self.pause(lease, BOUNDARY_PAUSE).await;
             }
-            let mut loaded = match self.load_context(run.branch_id).await {
-                Ok(context) => context,
+            let loaded = match self
+                .load_context(run.branch_id, projection_cache.as_mut())
+                .await
+            {
+                Ok(context) => projection_cache.insert(context),
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
-            self.begin_notice(&mut notice, &loaded).await?;
+            self.begin_notice(&mut notice, loaded).await?;
             let permissions = match self.current_permissions() {
                 Ok(permissions) => permissions,
                 // Nothing is patched while the settings cannot be read.
@@ -955,8 +973,8 @@ impl Executor {
             {
                 framed = true;
                 continuation_staged = continuing;
-                loaded = match self.load_context(run.branch_id).await {
-                    Ok(context) => context,
+                match self.reload_context(loaded).await {
+                    Ok(()) => (),
                     Err(ExecutorError::Invariant(reason)) => {
                         drop(permit);
                         return self.block(lease, reason).await;
@@ -989,8 +1007,8 @@ impl Executor {
                         },
                     )
                     .await?;
-                    loaded = match self.load_context(run.branch_id).await {
-                        Ok(context) => context,
+                    match self.reload_context(loaded).await {
+                        Ok(()) => (),
                         Err(ExecutorError::Invariant(reason)) => {
                             drop(permit);
                             return self.block(lease, reason).await;
@@ -1016,8 +1034,8 @@ impl Executor {
             if !replies_restated {
                 replies_restated = true;
                 if self.restate_owed_replies(lease, &loaded.branch).await? {
-                    loaded = match self.load_context(run.branch_id).await {
-                        Ok(context) => context,
+                    match self.reload_context(loaded).await {
+                        Ok(()) => (),
                         Err(ExecutorError::Invariant(reason)) => {
                             drop(permit);
                             return self.block(lease, reason).await;
@@ -1056,7 +1074,7 @@ impl Executor {
                 // capacity retry, so a change made while the request waited
                 // reaches it.
                 let (prepared_permissions, prepared_filter) = match self
-                    .recheck_permissions(lease, &mut loaded, &mut initialized_scope)
+                    .recheck_permissions(lease, loaded, &mut initialized_scope)
                     .await?
                 {
                     coordinated::Recheck::Ready(permissions, filter) => (permissions, filter),
@@ -1071,7 +1089,7 @@ impl Executor {
                             .hold_and_readmit(
                                 lease,
                                 keys,
-                                &mut loaded,
+                                loaded,
                                 (gate, admission),
                                 (&cancellation, Some(&stop), revoked),
                                 progress,
@@ -1086,7 +1104,7 @@ impl Executor {
                 };
                 // Where no tool call is pending, and before costs and the
                 // request are computed from the context.
-                self.tell(lease, &mut loaded, &mut notice, prepared_permissions)
+                self.tell(lease, loaded, &mut notice, prepared_permissions)
                     .await?;
                 // The request and its costs read the setting once per pass.
                 let block_images = self.images_blocked();
@@ -1192,7 +1210,7 @@ impl Executor {
                     match self
                         .compact(
                             (lease, provider, estimator, &fixed),
-                            &loaded,
+                            loaded,
                             policy,
                             &costs,
                             CompactionReason::CapacityRecovery,
@@ -1202,7 +1220,7 @@ impl Executor {
                     {
                         Ok(Compacted::Committed) => {
                             retry.recovered_capacity = true;
-                            loaded = self.load_context(run.branch_id).await?;
+                            self.reload_context(loaded).await?;
                             continue;
                         }
                         // Nothing to remove under this route's ceiling: send
@@ -1234,7 +1252,7 @@ impl Executor {
                                     // message over the limit blocks with the
                                     // limit, as it does after compaction.
                                     let reason = if self.compaction_clears_limit(
-                                        &loaded,
+                                        loaded,
                                         policy,
                                         &costs,
                                         (estimator, &options),
@@ -1249,7 +1267,7 @@ impl Executor {
                                 match self
                                     .compact(
                                         (lease, provider, estimator, &fixed),
-                                        &loaded,
+                                        loaded,
                                         policy,
                                         &costs,
                                         CompactionReason::RequestLimit,
@@ -1259,7 +1277,7 @@ impl Executor {
                                 {
                                     Ok(Compacted::Committed) => {
                                         retry.recovered_capacity = true;
-                                        loaded = self.load_context(run.branch_id).await?;
+                                        self.reload_context(loaded).await?;
                                         continue;
                                     }
                                     // Nothing to remove: the request blocks below.
@@ -1329,7 +1347,7 @@ impl Executor {
                             match self
                                 .compact(
                                     (lease, provider, estimator, &fixed),
-                                    &loaded,
+                                    loaded,
                                     policy,
                                     &costs,
                                     CompactionReason::CapacityRecovery,
@@ -1339,7 +1357,7 @@ impl Executor {
                             {
                                 Ok(Compacted::Committed) => {
                                     retry.recovered_capacity = true;
-                                    loaded = self.load_context(run.branch_id).await?;
+                                    self.reload_context(loaded).await?;
                                     continue;
                                 }
                                 Ok(Compacted::Skipped) => {}
@@ -1399,7 +1417,7 @@ impl Executor {
                     match self
                         .compact(
                             (lease, provider, estimator, &fixed),
-                            &loaded,
+                            loaded,
                             policy,
                             &costs,
                             reason,
@@ -1409,7 +1427,7 @@ impl Executor {
                     {
                         Ok(Compacted::Committed) => {
                             retry.recovered_capacity = true;
-                            loaded = self.load_context(run.branch_id).await?;
+                            self.reload_context(loaded).await?;
                             continue;
                         }
                         Ok(Compacted::Skipped) => retry.recovered_capacity = true,
@@ -1430,7 +1448,7 @@ impl Executor {
                     return self.block(lease, reason).await;
                 }
                 if !self
-                    .still_prepared(&loaded, prepared_permissions, &prepared_filter)
+                    .still_prepared(loaded, prepared_permissions, &prepared_filter)
                     .await
                 {
                     // They changed while the request was prepared or counted.
@@ -1476,7 +1494,7 @@ impl Executor {
                     match self
                         .compact(
                             (lease, provider, estimator, &fixed),
-                            &loaded,
+                            loaded,
                             policy,
                             &costs,
                             CompactionReason::CapacityRecovery,
@@ -1486,7 +1504,7 @@ impl Executor {
                     {
                         Ok(Compacted::Committed) => {
                             retry.recovered_capacity = true;
-                            loaded = self.load_context(run.branch_id).await?;
+                            self.reload_context(loaded).await?;
                             continue;
                         }
                         Ok(Compacted::Skipped) => {

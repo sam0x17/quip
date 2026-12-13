@@ -1,0 +1,256 @@
+use super::*;
+use crate::context::project_native;
+use quip_store::{ContextRead, ContextReader, ContextRequest};
+
+struct History {
+    branch: Branch,
+    nodes: Vec<ConversationNode>,
+    cache: Option<LoadedContext>,
+}
+
+impl History {
+    fn new() -> Self {
+        Self {
+            branch: Branch {
+                id: BranchId::new(),
+                session_id: SessionId::new(),
+                head: None,
+                context_revision: 0,
+            },
+            nodes: Vec::new(),
+            cache: None,
+        }
+    }
+
+    fn append(&mut self, payload: NodePayload) -> NodeId {
+        let id = NodeId::new();
+        self.nodes.push(ConversationNode {
+            id,
+            parent: self.branch.head,
+            session_id: self.branch.session_id,
+            branch_id: self.branch.id,
+            created_at: self.branch.context_revision,
+            payload,
+        });
+        self.branch.context_revision += 1;
+        self.branch.head = Some(id);
+        id
+    }
+
+    // Every incremental projection must exactly match projecting the
+    // immutable path, including runtime-only trust and mail information.
+    fn load(&mut self, delta: Option<usize>) -> &LoadedContext {
+        let after = self
+            .cache
+            .as_ref()
+            .filter(|context| context.projection.can_extend())
+            .map(|context| context.cursor.clone());
+        let mut reader = ContextReader::new(
+            ContextRequest {
+                branch_id: self.branch.id,
+                max_text_bytes: usize::MAX,
+                max_messages: usize::MAX,
+                after,
+            },
+            self.branch.clone(),
+        )
+        .unwrap();
+        let mut path = self.nodes.iter().rev();
+        while reader.next_id().is_some() {
+            reader.push(path.next().unwrap().clone()).unwrap();
+        }
+        let ContextRead::Complete(pages) = reader.finish().unwrap() else {
+            panic!()
+        };
+        assert_eq!(pages.appended.then_some(pages.nodes.len()), delta);
+        let loaded = project_pages(pages, self.cache.as_mut()).unwrap();
+        assert_eq!(loaded.branch, self.branch);
+        assert_eq!(loaded.projection, project_native(&self.nodes).unwrap());
+        self.cache.insert(loaded)
+    }
+}
+
+fn message(role: Role, text: &str) -> NodePayload {
+    NodePayload::Message(Message::text(role, text))
+}
+
+fn tool_result(id: &str) -> NodePayload {
+    let mut message = Message::text(Role::Tool, "ok");
+    message.tool_call_id = Some(id.into());
+    NodePayload::Message(message)
+}
+
+#[test]
+fn multi_call_results_revalidate_only_the_open_group_and_preserve_the_prefix() {
+    let mut history = History::new();
+    history.append(message(Role::User, "start"));
+    let first = history.load(None).projection.messages[0].content.as_ptr();
+    history.load(Some(0));
+    let mut calls = Message::text(Role::Assistant, "");
+    calls.content = ["one", "two"]
+        .into_iter()
+        .map(|id| ContentBlock::ToolCall {
+            call_id: id.into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+            item: None,
+        })
+        .collect();
+    history.append(NodePayload::Message(calls));
+    history.load(Some(1));
+    history.append(tool_result("one"));
+    // A successful tool write updates the branch before the next reload.
+    history.cache.as_mut().unwrap().branch = history.branch.clone();
+    history.load(Some(1));
+    history.append(tool_result("two"));
+    history.append(message(Role::Assistant, "complete"));
+    let loaded = history.load(Some(2));
+    assert!(loaded.projection.issues.is_empty());
+    assert_eq!(first, loaded.projection.messages[0].content.as_ptr());
+
+    history.append(tool_result("orphan"));
+    assert!(!history.load(Some(1)).projection.can_extend());
+    history.append(message(Role::User, "new"));
+    history.load(None);
+}
+
+#[test]
+fn open_import_system_changes_and_edit_provenance_agree_with_full_history() {
+    let mut history = History::new();
+    history.append(message(Role::System, "base"));
+    history.append(NodePayload::SystemPatch(SystemPatch {
+        sections: vec![
+            ("first".into(), Some("A".into())),
+            ("second".into(), Some("B".into())),
+        ],
+        ..Default::default()
+    }));
+    assert!(history.load(None).initialized);
+    let boundary = |text: String| NodePayload::CustomMessage {
+        kind: IMPORT_BOUNDARY_KIND.into(),
+        content: vec![ContentBlock::text(text)],
+        display: true,
+    };
+    history.append(boundary(import_start_notice(
+        ExternalAgent::Codex,
+        "session",
+        "unknown",
+        "undated",
+    )));
+    assert!(history.load(Some(1)).importing);
+    let imported = history.append(message(Role::User, "outside text"));
+    history.load(Some(1));
+    history.append(boundary(IMPORT_END_NOTICE.into()));
+    history.append(message(Role::User, "inside text"));
+    assert!(!history.load(Some(2)).importing);
+    for section in [None, Some("new".into())] {
+        history.append(NodePayload::SystemPatch(SystemPatch {
+            sections: vec![("first".into(), section)],
+            ..Default::default()
+        }));
+        history.load(Some(1));
+    }
+    for replacement in [Some(vec![ContentBlock::text("edited")]), None] {
+        history.append(NodePayload::ContextEdit {
+            target: imported,
+            replacement,
+        });
+        history.load(None);
+        history.append(message(Role::User, "after edit"));
+        history.load(Some(1));
+    }
+}
+
+#[test]
+fn checkpoints_reset_state_and_mail_is_read_only_by_a_response() {
+    let mut history = History::new();
+    history.append(message(Role::System, "earlier prompt"));
+    assert!(history.load(None).initialized);
+    let id = MailId::new();
+    let mail = AgentMail {
+        from: SessionId::new(),
+        to: history.branch.session_id,
+        id,
+        kind: MailKind::Question,
+        reply_to: None,
+        body: "Question ".repeat(500),
+        attachments: Vec::new(),
+    };
+    let mail_id = history.append(NodePayload::AgentMail {
+        items: vec![AgentInboxItem::new(MailItem { sequence: 1, mail }, None)],
+        framing: None,
+        envelope: None,
+    });
+    assert!(history.load(Some(1)).projection.unread_mail.is_some());
+    history.append(NodePayload::Compaction {
+        first_kept: Some(mail_id),
+        source_revision: history.branch.context_revision,
+        summary: "summary".into(),
+        system_checkpoint: SystemPatch::default(),
+        controller_notes: Some(CheckpointNotes {
+            excerpted_mail: Some(mail_id),
+            ..Default::default()
+        }),
+    });
+    assert!(!history.load(None).initialized);
+    history.append(message(Role::User, "more"));
+    assert!(history.load(Some(1)).projection.unread_mail.is_some());
+    history.append(message(Role::Assistant, "answer"));
+    assert!(history.load(Some(1)).projection.unread_mail.is_none());
+    history.append(NodePayload::Compaction {
+        first_kept: None,
+        source_revision: history.branch.context_revision,
+        summary: "new summary".into(),
+        system_checkpoint: SystemPatch {
+            text: Some("new prompt".into()),
+            ..Default::default()
+        },
+        controller_notes: None,
+    });
+    let loaded = history.load(None);
+    assert!(loaded.initialized);
+    assert_eq!(loaded.projection.messages.len(), 1);
+    assert!(loaded.projection.excerpted_mail.is_none());
+    history.append(message(Role::User, "after checkpoint"));
+    history.load(Some(1));
+}
+
+#[test]
+fn branch_switch_rewind_and_fork_rebuild_the_projected_path() {
+    let mut history = History::new();
+    let root = history.append(message(Role::User, "shared"));
+    history.append(message(Role::Assistant, "first response"));
+    history.load(None);
+    let original = (history.branch.clone(), history.nodes.clone());
+
+    // Another branch may have the same revision and the same prefix.
+    history.nodes.truncate(1);
+    history.branch.id = BranchId::new();
+    history.branch.head = Some(root);
+    history.branch.context_revision = 1;
+    history.append(message(Role::Assistant, "second response"));
+    history.load(None);
+    history.append(message(Role::User, "follow up"));
+    history.load(Some(1));
+    (history.branch, history.nodes) = original;
+    history.load(None);
+
+    // The projected head is no longer reachable, even though the
+    // revision increased.
+    history.nodes.truncate(1);
+    history.branch.head = Some(root);
+    history.branch.context_revision += 1;
+    history.load(None);
+    history.append(message(Role::Assistant, "third response"));
+    history.load(Some(1));
+
+    // A session copy gets a new identity and rechained records.
+    let mut fork = History::new();
+    fork.cache = history.cache.take();
+    for node in history.nodes {
+        fork.append(node.payload);
+    }
+    fork.load(None);
+    fork.append(message(Role::User, "on the copy"));
+    fork.load(Some(1));
+}

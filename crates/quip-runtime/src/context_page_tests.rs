@@ -74,15 +74,22 @@ fn texts(page: &ContextPage) -> Vec<&str> {
 
 #[tokio::test]
 async fn a_commit_between_a_projections_reads_projects_again() {
-    // The read takes the chat; the projection takes the branch, reads its
-    // path in two pages and takes the branch again. A message landing before
-    // the second page changes the branch between its two reads.
-    let (journal, session_id, jobs) = chat_journal(|number| number == 4);
+    // First select the chat, then project a stable branch in one job.
+    // A new message lands just before we collect node timestamps.
+    let (journal, session_id, jobs) = chat_journal(|number| number == 3);
     let page = read_context(&journal, session_id, 0, 10).await.unwrap();
-    assert_eq!(texts(&page), ["first", "landed 4"]);
+    assert_eq!(texts(&page), ["first", "landed 3"]);
     assert_eq!(page.total, 2);
-    let first_attempt = 5;
-    assert!(jobs.load(Ordering::SeqCst) > first_attempt);
+    assert_eq!(page.context_revision, 2);
+    assert_eq!(jobs.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn a_commit_before_the_snapshot_needs_no_retry() {
+    let (journal, session_id, jobs) = chat_journal(|number| number == 2);
+    let page = read_context(&journal, session_id, 0, 10).await.unwrap();
+    assert_eq!(texts(&page), ["first", "landed 2"]);
+    assert_eq!(jobs.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -95,12 +102,12 @@ async fn a_branch_that_keeps_moving_fails_the_read_as_a_conflict() {
         "{}",
         error.message
     );
-    // Each attempt reads the chat again before projecting. A count reads no
-    // node times, so its jobs are one attempt's.
-    let reads = jobs.load(Ordering::SeqCst);
-    let (journal, session_id, single) = chat_journal(|_| false);
-    read_context(&journal, session_id, 0, 0).await.unwrap();
-    assert!(reads >= ATTEMPTS * single.load(Ordering::SeqCst), "{reads}");
+    assert_eq!(jobs.load(Ordering::SeqCst), ATTEMPTS * 3);
+    // A count has no node timestamps, but still checks its revision.
+    let (journal, session_id, jobs) = chat_journal(|number| number % 3 == 0);
+    let error = read_context(&journal, session_id, 0, 0).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(jobs.load(Ordering::SeqCst), ATTEMPTS * 3);
 }
 
 #[tokio::test]

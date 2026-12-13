@@ -490,6 +490,51 @@ fn a_root_stopped_during_a_command_holds_mail_until_it_is_reconciled() {
 }
 
 #[test]
+fn badge_probes_see_the_first_message_and_do_not_reuse_another_chats_counts() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture);
+    assert_eq!(fixture.store.mail_badges(root, ENGINE, 10).unwrap(), None);
+    assert!(matches!(
+        fixture.store.mail_badges(SessionId::new(), ENGINE, 10),
+        Err(StoreError::NotFound {
+            kind: "session",
+            ..
+        })
+    ));
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Question,
+        None,
+        "Which file?",
+    );
+    let badges = fixture
+        .store
+        .mail_badges(root, ENGINE, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(badges.open_questions, 1);
+    assert_eq!(badges.mail_turns, 0);
+    assert_eq!(
+        fixture.store.mail_badges(child.id, ENGINE, 10).unwrap(),
+        None
+    );
+    root_reads(&mut fixture, 1_000);
+    let badges = fixture
+        .store
+        .mail_badges(root, ENGINE, 1_001)
+        .unwrap()
+        .unwrap();
+    assert_eq!(badges.mail_turns, 1);
+    assert_eq!(
+        fixture.store.mail_badges(child.id, ENGINE, 1_001).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn badges_count_deferred_mail_and_turns_mail_started_since_the_user_wrote() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
@@ -544,7 +589,8 @@ fn badges_count_deferred_mail_and_turns_mail_started_since_the_user_wrote() {
             ..MailBadges::default()
         })
     );
-    // Once the user writes, the turns mail started before it are no news.
+    // Only mail turns strictly later than the user message count.
+    // The second turn started in the same millisecond as this message.
     let branch = fixture.branch;
     let revision = fixture.store.get_branch(branch).unwrap().context_revision;
     fixture
@@ -559,7 +605,7 @@ fn badges_count_deferred_mail_and_turns_mail_started_since_the_user_wrote() {
                 lease: None,
                 consume_mail: None,
             }),
-            4_000,
+            3_000,
         )
         .unwrap();
     assert_eq!(
@@ -583,6 +629,67 @@ fn badges_count_deferred_mail_and_turns_mail_started_since_the_user_wrote() {
             ..MailBadges::default()
         })
     );
+}
+
+#[test]
+fn a_malformed_user_timestamp_cannot_silently_hide_a_mail_badge() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let branch = fixture.branch;
+    let first = NodeId::new();
+    let second = NodeId::new();
+    for (id, at) in [(first, 10), (second, 20)] {
+        let expected_revision = fixture.store.get_branch(branch).unwrap().context_revision;
+        fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: root,
+                    branch_id: branch,
+                    expected_revision,
+                    id,
+                    payload: NodePayload::Message(Message::text(Role::User, "Continue.")),
+                    lease: None,
+                    consume_mail: None,
+                }),
+                at,
+            )
+            .unwrap();
+    }
+    let (child, actor) = running_child(&mut fixture);
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Update,
+        None,
+        "Ready.",
+    );
+    root_reads(&mut fixture, 1_000);
+    assert_eq!(
+        fixture
+            .store
+            .mail_badges(root, ENGINE, 1_100)
+            .unwrap()
+            .unwrap()
+            .mail_turns,
+        1
+    );
+    let db = rusqlite::Connection::open(&fixture.path).unwrap();
+    // Inject damage that a normal journal write cannot produce.
+    db.execute_batch("DROP TRIGGER nodes_no_update").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE nodes SET record=json_set(record, '$.created_at', 'wrong') WHERE id=?1",
+            [second.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    assert!(matches!(
+        fixture.store.mail_badges(root, ENGINE, 1_200),
+        Err(StoreError::Database(rusqlite::Error::InvalidColumnType(..)))
+    ));
 }
 
 #[test]
