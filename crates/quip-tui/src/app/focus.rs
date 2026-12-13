@@ -269,10 +269,9 @@ impl App {
         }
     }
 
-    /// Give the focused item's rows of `lines`, whose transcript starts at
-    /// row `offset`, the `selectedBg` background, and record where they
-    /// are. Focus ends while the transcript cannot take it.
-    pub(super) fn draw_focus(&mut self, lines: &mut [Line<'static>], offset: usize) {
+    /// Record the focused item's rows for painting, including the document
+    /// offset. Focus ends while the transcript cannot take it.
+    pub(super) fn draw_focus(&mut self, count: usize, offset: usize) {
         self.view.focus = None;
         if self.fullscreen {
             self.printed = Printed::default();
@@ -287,11 +286,7 @@ impl App {
         let Some(covers) = self.resolve_focus() else {
             return;
         };
-        let rows = (offset + covers.start).min(lines.len())..(offset + covers.end).min(lines.len());
-        let selected = role("selectedBg");
-        for line in &mut lines[rows.clone()] {
-            select(line, selected);
-        }
+        let rows = (offset + covers.start).min(count)..(offset + covers.end).min(count);
         self.view.focus = Some(rows);
     }
 
@@ -386,7 +381,7 @@ fn digest(line: &Line<'_>) -> u64 {
 /// Give `line` the `selected` background, over the backgrounds of a box or
 /// card. A terminal that reports no colors gets no background roles, so it
 /// shows the item in reverse video instead.
-fn select(line: &mut Line<'static>, selected: Style) {
+pub(super) fn select(line: &mut Line<'static>, selected: Style) {
     match selected.bg {
         Some(background) => {
             line.style.bg = Some(background);

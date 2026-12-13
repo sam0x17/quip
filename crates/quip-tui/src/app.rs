@@ -319,6 +319,7 @@ pub(crate) async fn run(
                 None => break,
             },
             update = update_rx.recv() => match update {
+                Some(update) if app.unchanged_mcp_view(&update) => {}
                 Some(update) => {
                     frames.receive(Cause::Update, dirty);
                     if matches!(update, Update::Attached { .. }) && layout != terminal_mode {
@@ -361,7 +362,7 @@ pub(crate) async fn run(
                         })?)
                     }
                 })?;
-                dirty = false;
+                dirty = app.search.as_mut().is_some_and(search::Search::take_pending);
             },
         }
         dirty |= app.sync_theme_preview();

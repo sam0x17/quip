@@ -12302,6 +12302,13 @@ at 0.5 to 0.7% of a core at the median
 ([before](performance/reports/2026-12-12-mac-m5max-128g-89c5fb1.md),
 [after](performance/reports/2026-12-12-mac-m5max-128g-8b7eea8.md)).
 
+The MCP worker still asks for the attached chat's view every 20 seconds
+to keep sessions alive. With the manager and its server selector closed,
+an identical reply for the same chat leaves the frame schedule alone.
+A changed view, a failed request, the result of a command and the initial
+report on connections still reach the client. With the manager open,
+even an identical reply can settle a control.
+
 Each frame reaches the terminal as one synchronized update (`ESC[?2026h`
 ... `ESC[?2026l`), so a terminal that supports synchronized output shows a
 frame whole or not at all, and one that does not ignores the two sequences.
@@ -12321,6 +12328,30 @@ failed one and one whose drawing panics, and every kind of regular-mode
 update. Another test runs a helper in a process of its own that leaves an
 update open on standard output and drops the terminal guard in each layout,
 and checks that the end comes before the rest of the restore.
+
+**Fullscreen document** (`quip-tui/src/app/render/document.rs`). A frame
+shares the transcript's cached rows and their sources with the previous
+frame. Its header, live calls and tail surround those rows. Indexing a
+row takes constant time, including when live calls fall in the middle of
+the history. The viewport paints borrowed lines, then applies focus and
+draws the scrollbar. Selections can still read the entire last frame.
+Regular mode and the final write to scrollback build owned lines.
+
+An open search compares the cached history by identity and the other
+sections by their rendered rows, including output from shells, previews,
+the queue and tree progress. When the document is unchanged, even an
+edited query can use the existing text index. Changes arriving during the
+16 ms frame interval share a refresh, with a final frame scheduled if
+updates stop. Editing or navigating a query refreshes it immediately.
+
+The streaming preview caches thinking and answer blocks separately.
+Each update parses the Markdown again in case a later link definition,
+underline or closing fence changes an earlier block. The cache reuses
+styled rows, links and copy boundaries up to the first block whose source
+or parse tree changed. A new width, style, hyperlink setting or palette
+invalidates the cache. Tests compare each streamed prefix with
+a fresh render and check that extending the final paragraph styles just
+that paragraph.
 
 **Footer totals** (`quip-tui/src/network/totals.rs`,
 `quip-tui/src/app/totals.rs`). The footer's `↑`, `↓`, `R` and `W` count the

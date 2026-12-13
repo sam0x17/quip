@@ -16,10 +16,13 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const MAX_DEPTH: usize = 32;
+// The parser pads sparse tables with empty cells. Bound the whole tree
+// before copying any of it into the streaming cache.
+const MAX_PREVIEW_NODES: usize = 16 * 1024;
 const MAX_ROWS: usize = 4096;
 const MAX_TABLE_CELLS: usize = 256 * 1024;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MarkdownOptions {
     preserve_source_markers: bool,
     text: Style,
@@ -64,11 +67,40 @@ pub(crate) fn render_markdown(
 /// [`render_markdown`] with each row's [`RowSource`]: soft wraps join, and code fences, rules
 /// and table borders hold no source text, while a code block's indent, a quote's border and a
 /// list item's continuation indent are decoration.
+#[cfg(test)]
 pub(crate) fn render_markdown_sourced(
     text: &str,
     width: u16,
     style: Style,
     options: MarkdownOptions,
+) -> (Vec<Line<'static>>, Vec<RowSource>) {
+    render_cached(text, width, style, options, None)
+}
+
+/// Cache only the last preview, at one width and one palette. Parse
+/// again so a later setext underline, closing fence or link definition
+/// can change an earlier block. Styling and wrapping are reusable only
+/// when both the block's source and its parsed meaning are unchanged.
+#[derive(Default)]
+pub(crate) struct BlockCache {
+    key: Option<(usize, Style, MarkdownOptions, u64)>,
+    blocks: Vec<CachedBlock>,
+    #[cfg(test)]
+    rendered: usize,
+}
+
+struct CachedBlock {
+    source: String,
+    nodes: Vec<Node<'static>>,
+    rows: Rows,
+}
+
+pub(crate) fn render_cached(
+    text: &str,
+    width: u16,
+    style: Style,
+    options: MarkdownOptions,
+    cache: Option<&mut BlockCache>,
 ) -> (Vec<Line<'static>>, Vec<RowSource>) {
     let source = safe_text(text);
     if source.trim().is_empty() {
@@ -86,11 +118,16 @@ pub(crate) fn render_markdown_sourced(
         },
     };
     let mut lines = match parse(&source) {
-        Some(nodes) => renderer.blocks(&nodes, width, style, true),
-        None => wrap(
-            Cells::plain(Span::styled(source, style.patch(options.text))),
-            width,
-        ),
+        Some(nodes) => renderer.render_blocks(&nodes, width, style, true, cache),
+        None => {
+            if let Some(cache) = cache {
+                cache.blocks.clear();
+            }
+            wrap(
+                Cells::plain(Span::styled(source, style.patch(options.text))),
+                width,
+            )
+        }
     };
     if lines.is_empty() {
         lines.push(Line::default());
@@ -98,7 +135,7 @@ pub(crate) fn render_markdown_sourced(
     (lines.lines, lines.sources)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Node<'a> {
     event: Event<'a>,
     range: Range<usize>,
@@ -106,6 +143,14 @@ struct Node<'a> {
 }
 
 impl Node<'_> {
+    fn owned(&self) -> Node<'static> {
+        Node {
+            event: self.event.clone().into_static(),
+            range: self.range.clone(),
+            children: self.children.iter().map(Node::owned).collect(),
+        }
+    }
+
     /// The source in `range` drawn as text: what a bare URL leaves of a node it runs into. Text
     /// is drawn from its source range, so the event holds none.
     fn raw(range: Range<usize>) -> Self {
@@ -122,7 +167,11 @@ fn parse(source: &str) -> Option<Vec<Node<'_>>> {
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut stack: Vec<Node<'_>> = Vec::new();
     let mut nodes = Vec::new();
+    let mut remaining = MAX_PREVIEW_NODES;
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        if !matches!(event, Event::End(_)) {
+            remaining = remaining.checked_sub(1)?;
+        }
         let node = match event {
             Event::Start(_) => {
                 if stack.len() == MAX_DEPTH {
@@ -239,7 +288,7 @@ impl<'a> Within<'a> {
 }
 
 /// Rendered rows and where each one's text comes from.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Rows {
     lines: Vec<Line<'static>>,
     sources: Vec<RowSource>,
@@ -287,6 +336,24 @@ impl Rows {
 
 impl Renderer<'_> {
     fn blocks(&self, nodes: &[Node<'_>], width: usize, style: Style, outer: bool) -> Rows {
+        self.render_blocks(nodes, width, style, outer, None)
+    }
+
+    fn render_blocks(
+        &self,
+        nodes: &[Node<'_>],
+        width: usize,
+        style: Style,
+        outer: bool,
+        mut cache: Option<&mut BlockCache>,
+    ) -> Rows {
+        if let Some(cache) = cache.as_deref_mut() {
+            let key = (width, style, self.options, crate::palette::generation());
+            if cache.key.replace(key) != Some(key) {
+                cache.blocks.clear();
+            }
+        }
+        let mut used = 0;
         let mut lines = Rows::default();
         let mut previous = None;
         let mut trailing_comment = false;
@@ -300,10 +367,38 @@ impl Renderer<'_> {
             while !block && index < nodes.len() && !is_block(&nodes[index]) {
                 index += 1;
             }
-            let mut next = if block {
-                self.block(first, width, style)
+            let group = &nodes[start..index];
+            let render = || {
+                if block {
+                    self.block(first, width, style)
+                } else {
+                    wrap(self.inline(group, style), width)
+                }
+            };
+            let mut next = if let Some(cache) = cache.as_deref_mut() {
+                let source = &self.source[first.range.start..nodes[index - 1].range.end];
+                if !cache
+                    .blocks
+                    .get(used)
+                    .is_some_and(|entry| entry.source == source && entry.nodes == group)
+                {
+                    // An append usually changes just the last block. On
+                    // replacement forget the mismatched suffix.
+                    cache.blocks.truncate(used);
+                    cache.blocks.push(CachedBlock {
+                        source: source.to_owned(),
+                        nodes: group.iter().map(Node::owned).collect(),
+                        rows: render(),
+                    });
+                    #[cfg(test)]
+                    {
+                        cache.rendered += 1;
+                    }
+                }
+                used += 1;
+                cache.blocks[used - 1].rows.clone()
             } else {
-                wrap(self.inline(&nodes[start..index], style), width)
+                render()
             };
             if next.is_empty() {
                 leading_comment |= previous.is_none();
@@ -326,6 +421,9 @@ impl Renderer<'_> {
             next.truncate(MAX_ROWS - lines.len());
             lines.append(&mut next);
             previous = Some(&nodes[index - 1]);
+        }
+        if let Some(cache) = cache {
+            cache.blocks.truncate(used);
         }
         if outer
             && lines.len() < MAX_ROWS
@@ -1328,6 +1426,87 @@ fn is_cjk(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_streamed_prefix_matches_a_fresh_render_including_sources_and_links() {
+        let source = "Heading\n=======\n\nA [linked][id] answer with *emphasis* and 中文.\n\n\
+            > nested `code`\n> and more\n\n- [ ] task\n- next\n\n\
+            a | b\n--|--\n1 | 2\n\n<!--hidden-->\n\n\
+            ```rust\nfn main() {}\n```\n\n[id]: https://example.com/one\n";
+        let mut cache = BlockCache::default();
+        for links in [false, true] {
+            let options = MarkdownOptions::default().hyperlinks(links);
+            for width in [4, 20, 80] {
+                for end in source
+                    .char_indices()
+                    .map(|(at, _)| at)
+                    .chain([source.len()])
+                {
+                    let text = &source[..end];
+                    let style = Style::default();
+                    assert_eq!(
+                        render_cached(text, width, style, options, Some(&mut cache)),
+                        render_markdown_sourced(text, width, style, options),
+                        "offset {end}, width {width}, links {links}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_tables_cannot_fill_the_preview_cache_with_missing_cells() {
+        let mut cache = BlockCache::default();
+        let style = Style::default();
+        let options = MarkdownOptions::default();
+        render_cached("first", 80, style, options, Some(&mut cache));
+        assert!(!cache.blocks.is_empty());
+        let source = format!(
+            "{}\n{}\n{}",
+            "h|".repeat(128),
+            "---|".repeat(128),
+            "x|\n".repeat(140)
+        );
+        assert!(parse(&source).is_none());
+        let streamed = render_cached(&source, 80, style, options, Some(&mut cache));
+        assert!(cache.blocks.is_empty());
+        assert_eq!(
+            streamed,
+            render_markdown_sourced(&source, 80, style, options)
+        );
+        assert!(streamed.0[0].to_string().starts_with("h|h|"));
+    }
+
+    #[test]
+    fn the_last_block_alone_restyles_until_a_layout_or_content_change() {
+        let mut cache = BlockCache::default();
+        fn render(cache: &mut BlockCache, source: &str, width: u16, links: bool) -> usize {
+            let style = Style::default();
+            let options = MarkdownOptions::default().hyperlinks(links);
+            let before = cache.rendered;
+            assert_eq!(
+                render_cached(source, width, style, options, Some(cache)),
+                render_markdown_sourced(source, width, style, options),
+            );
+            cache.rendered - before
+        }
+        let text = "# Title\n\nOne paragraph.\n\nTwo";
+        let added = "# Title\n\nOne paragraph.\n\nTwo more words.";
+        assert_eq!(render(&mut cache, text, 80, false), 3);
+        assert_eq!(render(&mut cache, text, 80, false), 0);
+        assert_eq!(render(&mut cache, added, 80, false), 1);
+        assert_eq!(render(&mut cache, text, 80, false), 1);
+        assert_eq!(render(&mut cache, text, 20, false), 3);
+        assert_eq!(render(&mut cache, text, 20, true), 3);
+        let _theme = crate::palette::TestPalette::Dark.install();
+        assert_eq!(render(&mut cache, text, 20, true), 3);
+        let reference = "[name][id]\n\n[id]: https://example.com/a\n";
+        assert_eq!(render(&mut cache, reference, 20, true), 1);
+        assert_eq!(
+            render(&mut cache, &reference.replace("/a", "/b"), 20, true),
+            1
+        );
+    }
 
     fn plain(text: &str, width: u16, options: MarkdownOptions) -> Vec<String> {
         render_markdown(text, width, Style::default(), options)

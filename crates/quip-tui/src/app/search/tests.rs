@@ -477,3 +477,73 @@ fn highlights_visible_matches_and_marks_the_current_one() {
     assert!(buffer[(5, 1)].modifier.is_empty());
     assert!((0..9).all(|x| buffer[(x, 0)].modifier.is_empty()));
 }
+
+#[test]
+fn a_deferred_search_does_not_highlight_unrelated_replacement_text() {
+    use crate::app::render::DocumentView;
+    let mut search = Search::default();
+    let mut scroll = at(1, 1, 0);
+    typed(&mut search, "opal");
+    let document = |text| DocumentView::new(rows(&[text]), Default::default(), 0, Vec::new());
+    search.refresh_document(&document("opal"), 1, &mut scroll, Duration::ZERO);
+    assert_eq!(search.result(), "1/1");
+    let changed = document("sand");
+    search.refresh_document(&changed, 2, &mut scroll, Duration::from_millis(5));
+    assert!(search.result().is_empty());
+    let area = Rect::new(0, 0, 4, 1);
+    let mut buffer = Buffer::empty(area);
+    search.highlight(&mut buffer, area, 0);
+    assert!(buffer.content().iter().all(|cell| cell.modifier.is_empty()));
+    assert!(search.take_pending());
+    search.refresh_document(&changed, 2, &mut scroll, Duration::from_millis(16));
+    assert_eq!(search.result(), "No matches");
+}
+
+#[test]
+fn search_refresh_coalesces_generations_and_navigation_uses_the_latest_rows() {
+    use crate::app::render::DocumentView;
+    let mut search = Search::default();
+    let mut reference = Search::default();
+    let mut scroll = at(6, 3, 2);
+    let mut original = at(6, 3, 2);
+    let mut lines = rows(&["opal", "stone", "notes", "opal", "quartz", "sky"]);
+    typed(&mut search, "opal");
+    typed(&mut reference, "opal");
+    for (millis, generation, navigate, pending) in [
+        (0, 1, false, false),
+        (1, 1, false, false),
+        (5, 2, false, true),
+        (14, 3, false, true),
+        (16, 3, false, false),
+        (17, 4, true, false),
+        (18, 4, true, false),
+    ] {
+        lines[1] = Line::raw(" opal".repeat(generation));
+        let document = DocumentView::new(lines.clone(), Default::default(), 0, Vec::new());
+        if navigate {
+            search.navigate(Direction::Next);
+            reference.navigate(Direction::Next);
+        }
+        let moved = search.refresh_document(
+            &document,
+            generation as u64,
+            &mut scroll,
+            Duration::from_millis(millis),
+        );
+        assert_eq!(search.take_pending(), pending);
+        assert!(!search.take_pending());
+        if !pending {
+            assert_eq!(moved, reference.refresh(&lines, &mut original));
+            assert_eq!(scroll.top(), original.top());
+            assert_eq!(search.key, reference.key);
+            assert_eq!(search.index.matches(), reference.index.matches());
+        }
+    }
+    typed(&mut search, "s");
+    typed(&mut reference, "s");
+    let document = DocumentView::new(lines.clone(), Default::default(), 0, Vec::new());
+    search.refresh_document(&document, 4, &mut scroll, Duration::from_millis(19));
+    reference.refresh(&lines, &mut original);
+    assert!(!search.take_pending());
+    assert_eq!(search.index.matches(), reference.index.matches());
+}

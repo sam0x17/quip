@@ -18,7 +18,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -104,6 +104,8 @@ pub(super) struct Search {
     input: Editor,
     query: String,
     index: Index,
+    indexed_at: Option<Duration>,
+    pending: bool,
     selected: Option<usize>,
     key: Option<Key>,
     mode: Mode,
@@ -120,6 +122,8 @@ impl Default for Search {
             input: Editor::new(),
             query: String::new(),
             index: Index::default(),
+            indexed_at: None,
+            pending: false,
             selected: None,
             key: None,
             mode: Mode::Retain,
@@ -206,9 +210,57 @@ impl Search {
         self.mode = Mode::Query;
     }
 
+    /// Key frames can get ahead of the update throttle. Coalesce their
+    /// incoming document changes too, except when the user just edited
+    /// the query or asked for a match. A pending refresh schedules a
+    /// trailing frame even if no more network updates arrive.
+    pub(super) fn refresh_document(
+        &mut self,
+        document: &super::render::DocumentView,
+        generation: u64,
+        scroll: &mut Scroll,
+        now: Duration,
+    ) -> bool {
+        self.pending = false;
+        let changed = self.index.generation != Some(generation);
+        if self.mode == Mode::Retain {
+            if !changed || self.input.text().trim().is_empty() {
+                return false;
+            }
+            if self
+                .indexed_at
+                .is_some_and(|last| now.saturating_sub(last) < super::schedule::THROTTLE)
+            {
+                self.pending = true;
+                return false;
+            }
+        }
+        if changed && !self.input.text().trim().is_empty() {
+            self.indexed_at = Some(now);
+        }
+        self.refresh_with(scroll, |index, query| {
+            index.search_document(document, generation, query)
+        })
+    }
+
+    /// Schedule one more frame. A zero-sized terminal can skip drawing it
+    /// and will refresh the document on the next resize.
+    pub(super) fn take_pending(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+
+    #[cfg(any(test, feature = "bench"))]
+    pub fn refresh(&mut self, lines: &[Line<'_>], scroll: &mut Scroll) -> bool {
+        self.refresh_with(scroll, |index, query| index.search(lines, query))
+    }
+
     /// Match the rendered transcript rows and settle the selection. Returns
     /// whether the viewport moved to reveal the selected match.
-    pub fn refresh(&mut self, lines: &[Line<'_>], scroll: &mut Scroll) -> bool {
+    fn refresh_with(
+        &mut self,
+        scroll: &mut Scroll,
+        search: impl FnOnce(&mut Index, &str) -> bool,
+    ) -> bool {
         if self.query != self.input.text() {
             self.query.clear();
             self.query.push_str(self.input.text());
@@ -222,7 +274,7 @@ impl Search {
             return false;
         }
         let reveal = self.mode != Mode::Retain;
-        let changed = self.index.search(lines, &self.query);
+        let changed = search(&mut self.index, &self.query);
         if !changed && !reveal {
             return false;
         }
@@ -271,7 +323,7 @@ impl Search {
     /// The result label: empty, `No matches`, or `selected/count`.
     fn result(&self) -> String {
         let count = self.index.matches().len();
-        if self.input.text().is_empty() {
+        if self.pending || self.input.text().is_empty() {
             String::new()
         } else if count == 0 || self.selected.is_none() {
             "No matches".into()
@@ -432,6 +484,11 @@ impl Search {
     /// Highlight every visible match under the panel. `area` excludes the
     /// scrollbar column and `top` is the first transcript row shown.
     pub fn highlight(&self, buffer: &mut Buffer, area: Rect, top: usize) {
+        // Retain the selection key for the next refresh, but never paint
+        // the old document's coordinates onto different text.
+        if self.pending {
+            return;
+        }
         let Some(selected) = self.selected else {
             return;
         };
