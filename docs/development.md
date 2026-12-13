@@ -1027,8 +1027,11 @@ run until it ends and prints the context and instances before and after:
   (−38%).`, with the commands that use it: `quip settings set
   capacity.allow_partial_offload true` and a `context_tokens` pin. Another
   GPU job or a failure during that step is said in the alternative and
-  leaves the ceiling's result in place. On a Mac the flag is refused before
-  the daemon is asked, and a daemon from before it measures without it.
+  leaves the ceiling's result in place. On a split across several GPUs the
+  line says the receipt was measured entirely on the GPUs, and an
+  alternative whose load the fit kept on them ends `the load still fit
+  entirely on the GPUs`. On a Mac the flag is refused before the daemon is
+  asked, and a daemon from before it measures without it.
 
 Capacity settings live in a `[capacity]` table, written only when a value
 differs from its default; builds before it refuse a file that has the table,
@@ -1137,6 +1140,9 @@ never prompts or replies:
   "off"`. A load `allow_partial_offload` keeps at a context above the
   receipt's measurement, or with no measurement, spills by design: it is
   recorded once with its notice but never counts toward a suspect receipt.
+  When the last launch split the model across several GPUs, the suspect
+  notice says the loads did not land entirely on the GPUs and that the
+  capacity may no longer fit these GPUs.
 - A load split across several GPUs that llama.cpp ran without pipeline
   parallelism, because its compute buffers did not fit with it on. The model
   is still entirely on the GPUs, so the load is kept, and status and the TUI
