@@ -143,10 +143,11 @@ where
     const STEPS: u32 = 7;
 
     fn progress(&mut self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
-        self.state.progress = (self.state.progress + 1).min(Self::STEPS);
+        let steps = if cx.full_context { 3 } else { Self::STEPS };
+        self.state.progress = (self.state.progress + 1).min(steps);
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
-            steps: Self::STEPS,
+            steps,
             detail,
             eta,
             notice: None,
@@ -331,7 +332,12 @@ where
             let Some(session) = self.state.session.as_mut() else {
                 continue;
             };
-            let stepped = stepper.step(&mut watch, session.ask(prompt)).await;
+            let mode = if cx.full_context {
+                super::RecallMode::FullContext
+            } else {
+                super::RecallMode::Benchmark
+            };
+            let stepped = stepper.step(&mut watch, session.ask(prompt, mode)).await;
             let mut step = ProbeStep::new(kind, ProbeStepOutcome::Passed);
             step.context_tokens = (kind == ProbeStepKind::Validate).then_some(context);
             step.prompt_tokens = Some(prompt);
@@ -344,6 +350,9 @@ where
                     step.first_token_ms = answer.first_token.map(millis);
                     step.prefill_tokens_per_second = rate(prefill_rate(&answer));
                     step.decode_tokens_per_second = rate(answer.decode_tokens_per_second());
+                    if cx.full_context {
+                        step.full_context = Some(super::full_context_usage(&answer)?);
+                    }
                     if !answer.passed() {
                         step.outcome = ProbeStepOutcome::RecallFailed;
                         self.state.steps.push(step);
@@ -583,8 +592,19 @@ where
             InstancePolicy::Automatic { max } => recommended.clamp(1, max.max(1)),
         };
         // The profile's PLE SSD offload, off unless pinned.
-        let offload = cx.profile.ple_ssd_offload;
-        let first = choose(planned(inputs.estimate).recommended);
+        let (offload, first) = if cx.full_context {
+            if inputs.model_limit < quip_types::FULL_CONTEXT_TOKENS {
+                return Err(End::Failed(
+                    "This model cannot serve a 1,048,576-token window.".into(),
+                ));
+            }
+            (true, 1)
+        } else {
+            (
+                cx.profile.ple_ssd_offload,
+                choose(planned(inputs.estimate).recommended),
+            )
+        };
         self.launch(stepper, cx, first, offload).await?;
         let unloaded = stepper
             .sample()
@@ -595,6 +615,41 @@ where
         self.state.budget_bytes = budget.bytes;
         self.state.conditions.others_bytes = Some(budget.others_bytes);
         self.ensure_loaded(stepper, cx).await?;
+
+        if cx.full_context {
+            let context = quip_types::FULL_CONTEXT_TOKENS;
+            self.progress(
+                cx,
+                "Checking 1,048,576 tokens with SSD backing".into(),
+                Some(self.validation_time(context)),
+            );
+            let trial = self
+                .ask(
+                    stepper,
+                    cx,
+                    ProbeStepKind::Validate,
+                    context,
+                    quip_types::FULL_CONTEXT_MAX_INPUT,
+                )
+                .await?;
+            if let Asked::Failed(why) = trial {
+                let reason = match why {
+                    MacValidation::GuardRejected { .. } => "the memory guard refused the prompt",
+                    MacValidation::ContractAbort => "the memory reserve was too low",
+                    MacValidation::DecodeSlow => "decoding was too slow",
+                    _ => "the reply did not recall all four markers",
+                };
+                return Err(End::Failed(format!(
+                    "The SSD-backed 1M trial failed because {reason}."
+                )));
+            }
+            return Ok(ProbeResult::full_context(
+                true,
+                None,
+                std::mem::take(&mut self.state.steps),
+                std::mem::take(&mut self.state.conditions),
+            ));
+        }
 
         let reused = cx
             .reusable

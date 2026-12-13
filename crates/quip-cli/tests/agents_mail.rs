@@ -160,6 +160,7 @@ impl Journal {
         let AgentCommandResult::Agent(agent) = self.agent(
             AgentActor::User,
             AgentCommand::Spawn(Box::new(SpawnAgent {
+                context: None,
                 id: SessionId::new(),
                 parent_id: self.root,
                 branch_id: BranchId::new(),

@@ -187,7 +187,8 @@ pub struct ChatModelPreferences {
     /// Requested per-chat context ceiling. `None` follows the effective
     /// ceiling of the backend generation that serves the chat. A value above
     /// a later, smaller ceiling is kept but clamped when displayed and
-    /// routed.
+    /// routed. An explicit managed 1M request instead waits for that
+    /// window or reports why it is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     pub scoped_models: Vec<String>,
@@ -282,6 +283,16 @@ impl ChatModel {
         self.display_id.as_deref().unwrap_or(&self.id)
     }
 }
+
+/// One managed request's full window, including generation and reasoning.
+/// An explicit choice at this size is distinct from automatic sizing.
+pub const FULL_CONTEXT_TOKENS: u64 = 1_048_576;
+/// The full-window trial leaves this much room for the reply, including reasoning.
+pub const FULL_CONTEXT_OUTPUT: u32 = 32_768;
+/// Smallest input that reproduces the cold full-window qualification.
+pub const FULL_CONTEXT_MIN_INPUT: u64 = 1_014_927;
+/// Maximum input with the full output budget, including all framing and tools.
+pub const FULL_CONTEXT_MAX_INPUT: u64 = FULL_CONTEXT_TOKENS - FULL_CONTEXT_OUTPUT as u64;
 
 /// A model's selectable context ceilings. `choices` ascend and end at
 /// [`ChatModel::context_tokens`]; `default` is one of them.

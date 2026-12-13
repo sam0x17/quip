@@ -74,6 +74,14 @@ impl DaemonMeasurement {
         request: &CapacityProbeRequest,
         gpus: Option<Arc<DetectedGpus>>,
     ) -> Result<Self, String> {
+        if request.full_context
+            && (!request.dry_run
+                || request.include_offload
+                || request.allow_partial_offload
+                || request.trigger != quip_types::CapacityTrigger::Explicit)
+        {
+            return Err("A full-context trial requires a separate explicit dry run.".into());
+        }
         let config = plan
             .unbound_execution()
             .map_err(|error| error.to_string())?;
@@ -85,6 +93,9 @@ impl DaemonMeasurement {
                     .into(),
             ),
             EnginePlan::Omlx(omlx) => {
+                if request.full_context && omlx.model_limit() < quip_types::FULL_CONTEXT_TOKENS {
+                    return Err("This model cannot serve a 1,048,576-token window.".into());
+                }
                 let spec = config.probe_recall_spec(
                     seed,
                     Some(ProbeImage::largest(ImageTokenProfile::Qwen4Omlx)),
@@ -146,6 +157,9 @@ impl DaemonMeasurement {
                 let (gpu, qualified_gpu) =
                     llama::probe_gpu(gpus.as_deref()).map_err(|error| error.to_string())?;
                 let model_limit = target.model_limit.unwrap_or(target.configured);
+                if request.full_context && model_limit < quip_types::FULL_CONTEXT_TOKENS {
+                    return Err("This model cannot serve a 1,048,576-token window.".into());
+                }
                 let free_bytes = tokio::task::spawn_blocking({
                     let gpu = gpu.clone();
                     move || {

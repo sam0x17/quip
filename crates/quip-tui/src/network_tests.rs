@@ -5560,6 +5560,7 @@ async fn jobs_command_lists_and_kills_a_background_job() {
 /// A direct agent of `parent` in `state`.
 fn child_record(parent: SessionId, state: AgentState) -> AgentRecord {
     AgentRecord {
+        context: None,
         id: SessionId::new(),
         parent_id: parent,
         root_id: parent,

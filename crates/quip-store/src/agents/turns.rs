@@ -930,6 +930,7 @@ mod tests {
                 &AgentRequest {
                     id: CommandId::new(),
                     command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        context: None,
                         id: SessionId::new(),
                         parent_id: root,
                         branch_id: BranchId::new(),

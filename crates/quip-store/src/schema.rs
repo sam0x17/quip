@@ -823,6 +823,7 @@ mod tests {
                 .unwrap();
             if agents {
                 let agent = AgentRecord {
+                    context: None,
                     id: child.id,
                     parent_id: root.id,
                     root_id: root.id,
@@ -983,6 +984,7 @@ mod tests {
         let root = create(None);
         let child = create(Some(root.id));
         let agent = AgentRecord {
+            context: None,
             id: child.id,
             parent_id: root.id,
             root_id: root.id,
@@ -1172,6 +1174,7 @@ mod tests {
         };
         let agent = |store: &mut Store, child: &Session, reason: Option<&str>| {
             let record = AgentRecord {
+                context: None,
                 id: child.id,
                 parent_id: child.parent_id.unwrap(),
                 root_id: child.parent_id.unwrap(),

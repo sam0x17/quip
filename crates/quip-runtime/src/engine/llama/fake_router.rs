@@ -67,6 +67,8 @@ pub(super) enum RecallScript {
     Echo,
     /// The prompt's first two markers swapped.
     Reorder,
+    /// Even the short, bounded reply hits the generation limit.
+    Truncate,
 }
 
 /// Prompt tokens the fake charges: a token per four characters of message
@@ -125,18 +127,27 @@ fn recall_stream(body: &Value, script: RecallScript) -> String {
         json!({"role": "assistant", "content": format!("{}\n", markers.join(" "))}),
         Value::Null,
     );
-    for number in 1..limit {
+    let bounded = body["messages"]
+        .to_string()
+        .contains("Stop after the fourth code.");
+    let generated = if bounded { 26 } else { limit };
+    for number in 1..if bounded { 1 } else { limit } {
         stream.push_str(&chunk(
             json!({"content": format!("{number}\n")}),
             Value::Null,
         ));
     }
-    stream.push_str(&chunk(json!({}), json!("length")));
+    let finish = if bounded && script != RecallScript::Truncate {
+        "stop"
+    } else {
+        "length"
+    };
+    stream.push_str(&chunk(json!({}), json!(finish)));
     stream.push_str(&format!(
         "data: {}\n\ndata: [DONE]\n\n",
         json!({"choices": [], "usage": {
             "prompt_tokens": prompt_tokens(body),
-            "completion_tokens": limit,
+            "completion_tokens": generated,
         }})
     ));
     stream

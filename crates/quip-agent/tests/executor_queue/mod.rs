@@ -178,6 +178,7 @@ async fn a_batch_follows_the_ceiling_of_the_request_before_it() {
     let mut fixture = Fixture::new(server.endpoint.clone());
     std::fs::write(fixture.root.path().join("note.txt"), "note\n").unwrap();
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        full_context: false,
         provider: fixture.executor.provider.clone(),
         ceiling: Some(65_536),
         limit: None,
@@ -222,6 +223,7 @@ async fn a_resumed_run_takes_one_input_before_its_first_request() {
     let server = FakeServer::start(vec![answer("First done."), answer("Rest done.")]).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        full_context: false,
         provider: fixture.executor.provider.clone(),
         ceiling: Some(65_536),
         limit: None,

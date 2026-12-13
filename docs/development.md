@@ -1049,6 +1049,22 @@ run until it ends and prints the context and instances before and after:
   client's running probe would not honor, 4 for a cancelled run, 130 when a
   second Ctrl-C stops the wait, and 1 for a failure, an interrupted run, an
   unknown phase, a missing daemon or a refused request.
+- `quip probe --full-context` checks one 1,048,576-token window without
+  repeating the ordinary search. It uses one SSD-backed oMLX instance on
+  the Mac and allows llama.cpp to place part of the model on the CPU on
+  Linux. Linux checks that available RAM covers the model files, estimated
+  cache and compute buffers, the host graph mask and an 8 GiB reserve.
+  The GPU must keep 1,024 MiB free. The usual memory, time and cancellation
+  limits apply. Budget time for a load, a warmup and a long prompt.
+- The trial counts text, tools and framing with the backend tokenizer.
+  It targets 1,015,808 input tokens and asks for a short reply with room
+  for 32,768 tokens. Success requires four fresh markers in order, a
+  normal stop and matching usage. A smaller window, a truncated reply or
+  a missing report fails the check. The private `capacity/full-report-`
+  file records the counts separately. The trial leaves the normal report,
+  active receipt and pins alone and creates no candidate for `--apply`.
+  Installed qualification also checks a cold chat, compaction and
+  recovery of waiting requests.
 - `--allow-partial-offload`, on managed llama.cpp only, measures one more
   context after the ceiling: a third more than the ceiling, rounded up to a
   multiple of 65,536 tokens and at most the model limit, so 262,144 above

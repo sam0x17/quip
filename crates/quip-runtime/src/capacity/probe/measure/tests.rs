@@ -282,7 +282,11 @@ impl ProbeSession for MacSession {
         })
     }
 
-    async fn ask(&mut self, prompt: u64) -> Result<Answer, OracleError> {
+    async fn ask(&mut self, prompt: u64, mode: super::RecallMode) -> Result<Answer, OracleError> {
+        assert_eq!(
+            mode == super::RecallMode::FullContext,
+            prompt == quip_types::FULL_CONTEXT_MAX_INPUT
+        );
         let (twist, clock, cancel) = {
             let mut world = lock(&self.0);
             world.asks.push(prompt);
@@ -388,6 +392,8 @@ struct LinuxScript {
     /// `--allow-partial-offload`: a router started for it fits a load
     /// that does not fit the GPU with part of the model on the CPU.
     partial_offload: bool,
+    available_gib: u64,
+    short_spill: bool,
     /// Decode of a load partly on the CPU, near the start and at depth, as
     /// a share of the same on the GPU.
     spilled_decode_percent: u64,
@@ -432,6 +438,8 @@ impl Default for LinuxScript {
             load_twists: Vec::new(),
             ask_twists: Vec::new(),
             partial_offload: false,
+            available_gib: 48,
+            short_spill: false,
             spilled_decode_percent: 60,
         }
     }
@@ -503,7 +511,7 @@ impl Sampler for LinuxSampler {
             }),
             memory: Some(MemInfo {
                 total_kib: Some(64 * 1024 * 1024),
-                available_kib: Some(48 * 1024 * 1024),
+                available_kib: Some(world.script.available_gib * 1024 * 1024),
                 swap_total_kib: Some(0),
                 swap_free_kib: Some(0),
             }),
@@ -615,7 +623,11 @@ impl ProbeSession for Router {
         })
     }
 
-    async fn ask(&mut self, prompt: u64) -> Result<Answer, OracleError> {
+    async fn ask(&mut self, prompt: u64, mode: super::RecallMode) -> Result<Answer, OracleError> {
+        assert_eq!(
+            mode == super::RecallMode::FullContext,
+            prompt == quip_types::FULL_CONTEXT_MAX_INPUT
+        );
         let (twist, clock, cancel) = {
             let mut world = lock(&self.0);
             world.asks.push(prompt);
@@ -633,7 +645,12 @@ impl ProbeSession for Router {
             1.0
         };
         let deep = world.script.shallow_decode * spilled * world.script.deep_percent as f64 / 100.0;
-        Ok(answer(prompt, true, 7_000.0, deep))
+        let counted = if world.spilled && world.script.short_spill {
+            32_768
+        } else {
+            prompt
+        };
+        Ok(answer(counted, true, 7_000.0, deep))
     }
 }
 
@@ -3114,4 +3131,241 @@ fn crash_recovery_of_an_applying_run_keeps_a_launched_candidate_or_restores() {
     assert_eq!(plan.restore_receipt, Some(None));
     recover(&state, &mut applying, &plan).unwrap();
     assert_eq!(current_receipt(&state, &target.profile), None);
+}
+
+#[test]
+fn full_window_needs_measured_backend_usage_within_both_bounds() {
+    let original = answer(quip_types::FULL_CONTEXT_MAX_INPUT, true, 1_500., 40.);
+    assert!(full_context_usage(&original).is_ok());
+    for input in [None, Some(0), Some(32_768), Some(1_015_809)] {
+        assert!(
+            full_context_usage(&Answer {
+                prompt_tokens: input,
+                ..original.clone()
+            })
+            .is_err()
+        );
+    }
+    for output in [None, Some(0), Some(32_769)] {
+        assert!(
+            full_context_usage(&Answer {
+                output_tokens: output,
+                ..original.clone()
+            })
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_separate() {
+    for (available_gib, fits, short_spill) in
+        [(48, false, false), (60, true, false), (60, true, true)]
+    {
+        let (_root, state) = state();
+        let target = linux_target();
+        let previous = previous_receipt(&state, &target);
+        let mut probe = linux_probe(LinuxScript {
+            available_gib,
+            short_spill,
+            ..Default::default()
+        });
+        let mut trial = request("one-card-trial", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(applied_receipt(&state, &target, 1), previous);
+        assert!(
+            read_report(&state, "llama", "qwen4-abliterated")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::capacity::read_candidate(&state, "one-card-trial")
+                .unwrap()
+                .is_none()
+        );
+        let report =
+            crate::capacity::read_full_context_report(&state, "llama", "qwen4-abliterated")
+                .unwrap();
+        if short_spill {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+            assert!(
+                run.outcome
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("32768 prompt tokens")
+            );
+            assert!(report.is_none());
+        } else if fits {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            assert_eq!(loads(&probe.world), [(1_048_576, false)]);
+            assert_eq!(
+                lock(&probe.world).asks,
+                [quip_types::FULL_CONTEXT_MAX_INPUT]
+            );
+            assert!(report.unwrap().full_context_passed());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+            assert!(
+                run.outcome
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("available host memory")
+            );
+            assert!(loads(&probe.world).is_empty());
+            assert!(report.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mac_full_window_uses_one_ssd_engine_without_the_regular_search_or_an_installable_candidate()
+ {
+    for refuse in [false, true] {
+        let (_root, state) = state();
+        let target = mac_target(InstancePolicy::Pinned(2), Some(262_144));
+        let previous = previous_receipt(&state, &target);
+        let script = MacScript {
+            guard: refuse.then_some((64 * 1024, 75 * GIB)),
+            ..Default::default()
+        };
+        let mut probe = mac_probe(script, target.instances, false);
+        let mut trial = request("mac-full", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(applied_receipt(&state, &target, 2), previous);
+        assert!(
+            read_report(&state, "omlx", "qwen4-abliterated")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::capacity::read_candidate(&state, "mac-full")
+                .unwrap()
+                .is_none()
+        );
+        let report =
+            crate::capacity::read_full_context_report(&state, "omlx", "qwen4-abliterated").unwrap();
+        assert_eq!(
+            lock(&probe.world).starts,
+            [EngineSpec {
+                instances: 1,
+                context_tokens: MODEL_LIMIT,
+                ple_ssd_offload: true,
+                partial_offload: false
+            }]
+        );
+        assert_eq!(
+            lock(&probe.world).asks,
+            [quip_types::FULL_CONTEXT_MAX_INPUT]
+        );
+        if refuse {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+            assert!(
+                run.outcome
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("memory guard")
+            );
+            assert!(report.is_none());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            let report = report.unwrap();
+            assert!(report.full_context_passed());
+            assert!(report.profile.ple_ssd_offload);
+            assert!(run.outcome.candidate.is_none());
+            assert!(run.outcome.proposal.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_full_window_reopens_dispatch_without_publishing_a_candidate() {
+    for mac in [true, false] {
+        let (_root, state) = state();
+        let target = if mac {
+            mac_target(InstancePolicy::Pinned(1), None)
+        } else {
+            linux_target()
+        };
+        let previous = previous_receipt(&state, &target);
+        let mut trial = request("cancel-full", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        let ask_twists = vec![(
+            0,
+            Twist {
+                cancel: true,
+                ..Default::default()
+            },
+        )];
+        let run = if mac {
+            let mut probe = mac_probe(
+                MacScript {
+                    ask_twists,
+                    ..Default::default()
+                },
+                target.instances,
+                false,
+            );
+            lock(&probe.world).cancel = trial.cancel.clone();
+            let run = probe_run(
+                &state,
+                Production::default(),
+                trial,
+                &mut probe.measurement,
+                None,
+            )
+            .await;
+            assert!(lock(&probe.world).running.is_none());
+            run
+        } else {
+            let mut probe = linux_probe(LinuxScript {
+                ask_twists,
+                available_gib: 60,
+                ..Default::default()
+            });
+            lock(&probe.world).cancel = trial.cancel.clone();
+            let run = probe_run(
+                &state,
+                Production::default(),
+                trial,
+                &mut probe.measurement,
+                None,
+            )
+            .await;
+            assert!(lock(&probe.world).running.is_none());
+            run
+        };
+        assert_eq!(
+            run.outcome.phase,
+            ProbePhase::Cancelled,
+            "{:?}",
+            run.outcome
+        );
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+        assert_eq!(applied_receipt(&state, &target, 1), previous);
+        assert!(run.outcome.report.is_none() && run.outcome.candidate.is_none());
+        let record = read_probe_run(&state).unwrap().unwrap();
+        assert!(record.engine.is_none() && record.candidate.is_none());
+    }
 }

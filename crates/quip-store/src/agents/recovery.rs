@@ -233,6 +233,7 @@ fn original_command(
                 return None;
             }
             Some(AgentCommand::Spawn(Box::new(SpawnAgent {
+                context: args.context,
                 id,
                 parent_id: run.session_id,
                 branch_id,

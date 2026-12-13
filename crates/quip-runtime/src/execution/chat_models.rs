@@ -749,6 +749,36 @@ impl ContextChoices {
         }
     }
 
+    pub(crate) fn child_grants(
+        &self,
+        cap: Option<u64>,
+        model_limit: u64,
+    ) -> quip_store::ContextGrantTable {
+        let full = self.effective(cap).min(model_limit);
+        let mut offered = self
+            .choices
+            .iter()
+            .copied()
+            .filter(|tokens| *tokens < full)
+            .collect::<Vec<_>>();
+        // A health cap can be between two offered choices. Recheck
+        // the fixed prompt and tool costs before offering that ceiling.
+        if self
+            .policy
+            .with_ceiling(Some(full))
+            .is_ok_and(|policy| policy.holds_fixed_costs(self.fixed))
+        {
+            offered.push(full);
+        }
+        quip_store::ContextGrantTable::Ready {
+            minimum: offered.first().copied().unwrap_or_default(),
+            default: full,
+            full,
+            offered,
+            model_limit,
+        }
+    }
+
     /// The choices as a model row carries them, when there are any.
     fn model_context(&self) -> Option<ModelContext> {
         (!self.choices.is_empty()).then(|| ModelContext {
@@ -1565,9 +1595,12 @@ impl ChatInference {
                         if !context.choices.contains(&tokens) {
                             return Err(context_error(tokens, &context.choices));
                         }
-                        // The effective ceiling itself means automatic sizing,
-                        // so a later measurement can raise or lower it.
-                        preferences.context_tokens = (tokens != context.limit).then_some(tokens);
+                        // A local 1M choice is explicit even when it
+                        // equals today's limit. Home still sends None to
+                        // follow later measurements automatically.
+                        let full = tokens == FULL_CONTEXT_TOKENS;
+                        preferences.context_tokens =
+                            (full || tokens != context.limit).then_some(tokens);
                     }
                 }
             }
@@ -1623,7 +1656,10 @@ fn batch_error() -> ProtocolError {
 impl InferenceRouter for ChatInference {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_> {
         Box::pin(async move {
-            let preferences = self.preferences(session).await?;
+            let preferences = self
+                .journal
+                .call(move |store| store.chat_route_preferences(session))
+                .await?;
             let mut view = self.view();
             // Only a request for a Codex model reads the login through the
             // user's Codex daemon (CP §3.1, §3.4).
@@ -1706,6 +1742,9 @@ impl InferenceRouter for ChatInference {
                         context_limit: Some(self.context.limit),
                         model: None,
                         policy: None,
+                        // An explicitly configured Qwen endpoint uses the same
+                        // tokenizer and output checks. Never change its destination.
+                        full_context: preferences.context_tokens == Some(FULL_CONTEXT_TOKENS),
                         larger_policies: Vec::new(),
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
@@ -2134,6 +2173,31 @@ mod tests {
             managed: None,
             external: None,
             default_model: None,
+        }
+    }
+
+    #[test]
+    fn explicit_qwen_endpoint_keeps_full_context_distinct_from_automatic() {
+        let config = ExecutionConfig::qwen(
+            "http://127.0.0.1:1/v1/chat/completions",
+            "fixture",
+            std::env::current_exe().unwrap(),
+            FULL_CONTEXT_TOKENS,
+            32_768,
+        )
+        .unwrap();
+        let mut chats = inference(config.chat_models.to_vec());
+        chats.context = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
+        let mut preferences = ChatModelPreferences::default();
+        for requested in [Some(FULL_CONTEXT_TOKENS), None] {
+            chats
+                .apply(&mut preferences, ChatModelChange::Context(requested))
+                .unwrap();
+            assert_eq!(preferences.context_tokens, requested);
+            assert_eq!(
+                chats.context.effective(preferences.context_tokens),
+                FULL_CONTEXT_TOKENS
+            );
         }
     }
 
@@ -3212,6 +3276,46 @@ mod tests {
             (inference, Arc::new(GenerationCapacity::new(&config)))
         }
 
+        #[test]
+        fn child_grants_follow_the_published_generation_and_defer_while_stopped() {
+            use quip_store::{AgentPolicy, ContextGrantTable};
+            let (inference, capacity) = generation(Some(262_144));
+            let routes = EngineRoutes::launched(inference, capacity);
+            let grants = || {
+                let mut policy = AgentPolicy::new("alias".into());
+                routes.child_grants(&mut policy, None);
+                assert!(policy.context_by_model.contains_key("qwen4-abliterated"));
+                policy.context_grants.unwrap()
+            };
+            let ContextGrantTable::Ready {
+                offered,
+                full,
+                minimum,
+                model_limit,
+                ..
+            } = grants()
+            else {
+                panic!()
+            };
+            assert_eq!(full, 262_144);
+            assert_eq!(model_limit, FULL_CONTEXT_TOKENS);
+            assert_eq!(offered.first(), Some(&minimum));
+            assert_eq!(offered.last(), Some(&full));
+            routes.stopped();
+            assert!(matches!(
+                grants(),
+                ContextGrantTable::Stopped {
+                    model_limit: FULL_CONTEXT_TOKENS
+                }
+            ));
+            let (inference, capacity) = generation(Some(524_288));
+            routes.relaunch(inference, capacity);
+            assert!(matches!(
+                grants(),
+                ContextGrantTable::Ready { full: 524_288, .. }
+            ));
+        }
+
         async fn session(journal: &JournalHandle) -> SessionId {
             let id = SessionId::new();
             let command = Command::CreateSession {
@@ -3275,6 +3379,27 @@ mod tests {
                 default_model: None,
             };
 
+            // A full-window choice at the current maximum must not be
+            // normalized to automatic sizing. Both routes have the same
+            // ceiling now, but only one promises to preserve it.
+            let full = session(&journal).await;
+            let mut preferences = chats.preferences(full).await.unwrap();
+            chats
+                .apply(&mut preferences, ChatModelChange::Context(Some(1_048_576)))
+                .unwrap();
+            assert_eq!(preferences.context_tokens, Some(1_048_576));
+            journal
+                .call(move |store| store.set_chat_model_preferences(full, preferences, 1))
+                .await
+                .unwrap();
+            for (id, explicit) in [(automatic, false), (full, true)] {
+                let Routing::Ready(route) = chats.route(id, None, false).await.unwrap() else {
+                    panic!("expected a managed route");
+                };
+                assert_eq!(route.full_context, explicit);
+                assert_eq!(route.context_tokens, Some(1_048_576));
+            }
+
             // A measurement at the model's limit launches first. One chat
             // chooses half of it.
             let mut preferences = chats.preferences(pinned).await.unwrap();
@@ -3295,6 +3420,19 @@ mod tests {
             // and the stored choice survives.
             let (inference, capacity) = generation(Some(262_144));
             routes.relaunch(inference, capacity);
+            // An explicit 1M request remains identifiable to the
+            // executor after a smaller generation launches.
+            let Routing::Ready(route) = chats.route(full, None, false).await.unwrap() else {
+                panic!("expected the smaller generation");
+            };
+            assert!(route.full_context);
+            assert_eq!(route.context_limit, Some(262_144));
+            drop(route);
+            let mut preferences = chats.preferences(full).await.unwrap();
+            chats
+                .apply(&mut preferences, ChatModelChange::Context(None))
+                .unwrap();
+            assert_eq!(preferences.context_tokens, None);
             assert_eq!(routed(&chats, automatic).await, Some((262_144, 262_144)));
             assert_eq!(routed(&chats, pinned).await, Some((262_144, 262_144)));
             let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
@@ -3663,6 +3801,17 @@ mod tests {
             assert_eq!(routes.health().record().unwrap().errors.len(), 2);
             assert_eq!(routed(&chats, default).await, Some((90_000, 90_000)));
             assert_eq!(routed(&chats, standard).await, Some((262_144, 262_144)));
+            let mut policy = quip_store::AgentPolicy::new("alias".into());
+            routes.child_grants(&mut policy, Some("qwen4-standard"));
+            use quip_store::ContextGrantTable::Ready;
+            assert!(matches!(
+                policy.context_grants,
+                Some(Ready { full: 262_144, .. })
+            ));
+            assert!(matches!(
+                policy.context_by_model["qwen4-abliterated"],
+                Ready { full: 90_000, .. }
+            ));
             worker.abort();
         }
     }

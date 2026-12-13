@@ -1,0 +1,429 @@
+//! Pure evaluation of managed capacity. A forecast can inform the user,
+//! but it never authorizes a larger engine. Automatic and a full-window
+//! request have separate selection rules and share the same safety checks.
+
+use super::{
+    CapacityProfile, digest,
+    plan::{self, GRANULARITY, MINIMUM_CONTEXT},
+};
+use crate::engine::pool::{self, MacCopy};
+use quip_types::FULL_CONTEXT_TOKENS;
+use serde::{Deserialize, Serialize};
+
+mod choice;
+pub use choice::{Basis, Candidate, FullContextCheck, Measurements, Selection, select};
+
+const MIB: u64 = 1 << 20;
+const AGENT_WINDOW: u64 = 65_536;
+const ROOT_WINDOW: u64 = 131_072;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Memory {
+    #[default]
+    Resident,
+    SsdPle,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    #[default]
+    Shared,
+    Fixed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum KvCache {
+    #[default]
+    #[serde(rename = "f16")]
+    F16,
+    #[serde(rename = "q8_0")]
+    Q8,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    #[default]
+    Any,
+    Main,
+    Agents,
+}
+
+/// A concrete copy. Sequence counts are resolved before evaluation.
+/// Lowering a live Mac row limit leaves its staged maximum unchanged.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopySpec {
+    pub memory: Memory,
+    pub sequences: u8,
+    pub staged_sequences: u8,
+    pub layout: Layout,
+    pub kv_cache: KvCache,
+    /// Absent means every eligible device. Otherwise stable device IDs.
+    pub devices: Option<Vec<String>>,
+    pub role: Role,
+    pub on_demand: bool,
+    pub pool_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityPlan {
+    pub copies: Vec<CopySpec>,
+    pub sub_agents: Option<u8>,
+}
+
+/// User pins. An absent field remains automatic. A pool pin only lowers
+/// the measured capacity, never increases it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CapacityPlanSettings {
+    pub copies: Vec<CopySettings>,
+    pub sub_agents: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CopySettings {
+    pub memory: Option<Memory>,
+    pub sequences: Option<u8>,
+    pub layout: Option<Layout>,
+    pub kv_cache: Option<KvCache>,
+    pub role: Option<Role>,
+    pub on_demand: Option<bool>,
+    pub pool_tokens: Option<u64>,
+    pub devices: Option<Vec<String>>,
+}
+
+impl CapacityPlanSettings {
+    fn matches(&self, plan: &CapacityPlan) -> bool {
+        if self.sub_agents.is_some() && self.sub_agents != plan.sub_agents {
+            return false;
+        }
+        self.copies.is_empty()
+            || (self.copies.len() == plan.copies.len()
+                && self.copies.iter().zip(&plan.copies).all(|(pin, copy)| {
+                    pin.memory.is_none_or(|value| value == copy.memory)
+                        && pin.sequences.is_none_or(|value| value == copy.sequences)
+                        && pin.role.is_none_or(|value| value == copy.role)
+                        && pin.on_demand.is_none_or(|value| value == copy.on_demand)
+                        && pin.layout.is_none_or(|value| value == copy.layout)
+                        && pin.kv_cache.is_none_or(|value| value == copy.kv_cache)
+                        && (pin.pool_tokens.is_none() || pin.pool_tokens == copy.pool_tokens)
+                        && (pin.devices.is_none() || pin.devices == copy.devices)
+                }))
+    }
+}
+
+impl CapacityPlan {
+    /// The profile already includes host, backend, model and weights.
+    /// Roles, a lowered token cap and live row limits do not change a load.
+    pub fn load_digest(&self, profile: &CapacityProfile) -> String {
+        let loads: Vec<_> = self
+            .copies
+            .iter()
+            .map(|copy| {
+                (
+                    copy.memory,
+                    copy.staged_sequences,
+                    copy.layout,
+                    copy.kv_cache,
+                    &copy.devices,
+                )
+            })
+            .collect();
+        digest(&[
+            "managed-load-v1",
+            &profile.digest(),
+            &serde_json::to_string(&loads).expect("load fields serialize"),
+        ])
+    }
+
+    /// Validation must identify the exact settings that were exercised.
+    pub fn digest(&self, profile: &CapacityProfile) -> String {
+        digest(&[
+            "managed-plan-v1",
+            &self.load_digest(profile),
+            &serde_json::to_string(self).expect("plan fields serialize"),
+        ])
+    }
+
+    /// Bind a check to the device actually used. Two automatic selections
+    /// on one host can resolve to different cards without changing a pin.
+    pub fn validation_digest(&self, profile: &CapacityProfile, memory: &MemoryBudget) -> String {
+        match memory {
+            MemoryBudget::Gpu(gpu) => digest(&[
+                "single-card-validation-v1",
+                &self.digest(profile),
+                &gpu.device_uuid,
+            ]),
+            MemoryBudget::Mac(_) => self.digest(profile),
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.copies.is_empty()
+            || self.copies[0].on_demand
+            || self.copies.iter().all(|copy| copy.role == Role::Agents)
+            || self.copies.iter().all(|copy| copy.role == Role::Main)
+        {
+            return Err(
+                "the plan needs a permanent copy and routes for both chats and agents".into(),
+            );
+        }
+        if self
+            .sub_agents
+            .is_some_and(|n| !matches!(n, 1 | 2 | 4 | 8 | 16))
+        {
+            return Err("choose a child context divisor of 1, 2, 4, 8 or 16".into());
+        }
+        for copy in &self.copies {
+            if !(1..=16).contains(&copy.staged_sequences)
+                || !(1..=copy.staged_sequences).contains(&copy.sequences)
+            {
+                return Err("a copy needs 1 to 16 sequences within its staged maximum".into());
+            }
+            if let Some(pin) = copy.pool_tokens
+                && (pin < MINIMUM_CONTEXT || !pin.is_multiple_of(GRANULARITY))
+            {
+                return Err(format!(
+                    "a pool pin needs at least {MINIMUM_CONTEXT} tokens in steps of {GRANULARITY}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Probe inputs in bytes. The worker intercept includes weights, the CUDA
+/// context and fixed compute buffers. KV and compute slopes are separate
+/// because a fixed layout prices compute at the per-slot window.
+#[derive(Clone, Debug)]
+pub struct GpuMemory {
+    /// The measured device, including when selected automatically.
+    pub device_uuid: String,
+    pub available: u64,
+    pub intercept: u64,
+    pub per_sequence: u64,
+    pub kv_per_token: u64,
+    pub compute_per_token: u64,
+    pub compute_per_sequence_token: u64,
+    pub creep: u64,
+    pub kv_cache: KvCache,
+}
+
+#[derive(Clone, Debug)]
+pub struct MacMemory {
+    pub budget: u64,
+    /// The measured model and memory mode for each copy in plan order.
+    pub copies: Vec<(Memory, MacCopy)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum MemoryBudget {
+    Mac(MacMemory),
+    Gpu(GpuMemory),
+}
+
+#[derive(Clone, Debug)]
+pub struct Evaluation {
+    /// Memory available to the backend before per-request margins.
+    pub pool_tokens: u64,
+    pub largest_single: u64,
+    pub window_each: u64,
+    pub agent_sequences: u8,
+    pub child_window: u64,
+    pub free_mib: Option<u64>,
+    pub admission: pool::Plan,
+}
+
+fn gpu(copy: &CopySpec, memory: &GpuMemory) -> Result<Evaluation, String> {
+    if copy.memory != Memory::SsdPle
+        || copy.kv_cache != memory.kv_cache
+        || copy.sequences != copy.staged_sequences
+        || memory.device_uuid.trim().is_empty()
+        || copy
+            .devices
+            .as_ref()
+            .is_some_and(|gpus| gpus.len() != 1 || gpus[0] != memory.device_uuid)
+    {
+        return Err("the selected layout needs matching single-GPU measurements".into());
+    }
+    let n = u64::from(copy.sequences);
+    let minimum = if n == 1 { 1024 } else { 1088 } * MIB;
+    let free = |tokens: u64| {
+        let window = match copy.layout {
+            Layout::Shared => tokens,
+            Layout::Fixed => tokens / n,
+        };
+        memory
+            .available
+            .saturating_sub(memory.intercept)
+            .saturating_sub(memory.creep)
+            .saturating_sub(n.saturating_mul(memory.per_sequence))
+            .saturating_sub(tokens.saturating_mul(memory.kv_per_token))
+            .saturating_sub(
+                window.saturating_mul(
+                    memory
+                        .compute_per_token
+                        .saturating_add(n.saturating_mul(memory.compute_per_sequence_token)),
+                ),
+            )
+    };
+    if memory.kv_per_token == 0 {
+        return Err("the KV memory cost is missing".into());
+    }
+    let ceiling = if copy.layout == Layout::Fixed {
+        n * FULL_CONTEXT_TOKENS
+    } else {
+        FULL_CONTEXT_TOKENS
+    };
+    let limit = copy.pool_tokens.unwrap_or(ceiling).min(ceiling);
+    let mut tokens = plan::largest_context(limit, |tokens| free(tokens) >= minimum)
+        .ok_or_else(|| format!("the GPU cannot retain {} MiB after loading", minimum / MIB))?;
+    let (layout, single) = match copy.layout {
+        Layout::Fixed => {
+            while tokens > 0 && !tokens.is_multiple_of(256 * n) {
+                tokens -= GRANULARITY;
+            }
+            (pool::Layout::Fixed, tokens / n)
+        }
+        Layout::Shared => {
+            let margin = if n == 1 { 0 } else { 1024 + 256 * n };
+            (
+                pool::Layout::Unified { margin },
+                tokens.saturating_sub(margin),
+            )
+        }
+    };
+    let each = match copy.layout {
+        Layout::Shared => single / n,
+        Layout::Fixed => single,
+    };
+    Ok(Evaluation {
+        pool_tokens: tokens,
+        largest_single: single,
+        window_each: each,
+        agent_sequences: copy.sequences,
+        child_window: (each / 1024) * 1024,
+        free_mib: Some(free(tokens) / MIB),
+        admission: pool::Plan::Llama {
+            devices: vec![tokens],
+            sequences: n as usize,
+            layout,
+            host_cache: false,
+        },
+    })
+}
+
+fn mac(plan: &CapacityPlan, memory: &MacMemory) -> Result<Evaluation, String> {
+    if plan.copies.len() != memory.copies.len() {
+        return Err("each alias needs a measured memory cost".into());
+    }
+    let mut free = memory.budget;
+    let mut models = Vec::new();
+    let mut slope = 0;
+    for (copy, (mode, model)) in plan.copies.iter().zip(&memory.copies) {
+        if copy.memory != *mode
+            || copy.kv_cache != KvCache::F16
+            || copy.layout != Layout::Shared
+            || copy.devices.is_some()
+            || model.sequences != usize::from(copy.staged_sequences)
+            || model.bytes_per_token == 0
+            || model.attention_bytes_per_token > model.bytes_per_token
+        {
+            return Err("the memory mode and staged rows need matching Mac measurements".into());
+        }
+        free = free.checked_sub(model.weights).ok_or_else(|| {
+            format!(
+                "the copy needs {} MiB of weights, but only {} MiB remain",
+                model.weights / MIB,
+                free / MIB
+            )
+        })?;
+        slope = slope.max(model.bytes_per_token);
+        let mut model = model.clone();
+        model.sequences = copy.sequences.into();
+        models.push(model);
+    }
+    // Convert the domain margin to bytes once. Sizing assumes all copies
+    // resident. Admission charges just the aliases actually in use.
+    let tokens = plan::round_down(free / slope);
+    let multi = models.len() > 1 || models[0].sequences > 1;
+    let margin = if multi { 1024 + tokens.div_ceil(50) } else { 0 };
+    let usable = tokens.saturating_sub(margin).saturating_mul(slope);
+    let fixed = models.iter().fold(0u64, |total, model| {
+        total.saturating_add(model.bytes_per_row.saturating_mul(model.sequences as u64))
+    });
+    let mut single = 0;
+    let mut agents = 0u8;
+    for (copy, model) in plan.copies.iter().zip(&mut models) {
+        let available = usable.saturating_sub(fixed) / model.bytes_per_token;
+        model.window = model
+            .window
+            .min(available)
+            .min(FULL_CONTEXT_TOKENS)
+            .min(copy.pool_tokens.unwrap_or(u64::MAX));
+        if model.window < MINIMUM_CONTEXT {
+            return Err(format!(
+                "the copy has room for {} tokens, below {MINIMUM_CONTEXT}",
+                model.window
+            ));
+        }
+        if copy.role != Role::Agents {
+            single = single.max(model.window);
+        }
+        if copy.role != Role::Main {
+            agents = agents
+                .checked_add(copy.sequences)
+                .ok_or("too many sequences")?;
+        }
+    }
+    // Use the same growth and padding price as live admission.
+    let fits = |window| {
+        models.iter().all(|model| model.window >= window)
+            && models.iter().fold(0u128, |sum, model| {
+                sum.saturating_add(model.charge(model.sequences, window, multi))
+            }) <= u128::from(usable)
+    };
+    let each = plan::largest_context(FULL_CONTEXT_TOKENS, fits).unwrap_or(0);
+    let child = if each == 0 { 0 } else { 1u64 << each.ilog2() };
+    Ok(Evaluation {
+        pool_tokens: tokens,
+        largest_single: single,
+        window_each: each,
+        agent_sequences: agents,
+        child_window: child,
+        free_mib: None,
+        admission: pool::Plan::Mac {
+            bytes: memory.budget - free + usable,
+            copies: models,
+        },
+    })
+}
+
+/// Reject a plan that can load but cannot serve its simultaneous rows.
+pub fn evaluate(plan: &CapacityPlan, memory: &MemoryBudget) -> Result<Evaluation, String> {
+    plan.check()?;
+    let mut result = match memory {
+        MemoryBudget::Mac(memory) => mac(plan, memory)?,
+        MemoryBudget::Gpu(memory) if plan.copies.len() == 1 => gpu(&plan.copies[0], memory)?,
+        MemoryBudget::Gpu(_) => return Err("a single GPU supports one managed copy".into()),
+    };
+    if result.window_each < MINIMUM_CONTEXT {
+        return Err(format!(
+            "only {} tokens fit per sequence, below {MINIMUM_CONTEXT}",
+            result.window_each
+        ));
+    }
+    if let Some(divisor) = plan.sub_agents {
+        result.child_window =
+            (result.largest_single / u64::from(divisor) / 1024 * 1024).max(MINIMUM_CONTEXT);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests;

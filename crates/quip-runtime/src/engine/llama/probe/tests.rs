@@ -782,9 +782,41 @@ async fn a_probe_session_loads_the_model_before_it_sizes_the_warmup() {
         Some(PlacementVerdict::Full)
     );
     assert_eq!(fake.load_requests(), 1);
-    let answer = session.ask(40_000).await.unwrap();
+    let answer = session
+        .ask(40_000, crate::capacity::probe::RecallMode::Benchmark)
+        .await
+        .unwrap();
     assert!(answer.passed(), "{answer:?}");
     assert_eq!(fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn full_context_sends_the_real_budget_and_requires_a_natural_stop() {
+    use crate::capacity::probe::RecallMode;
+    use quip_types::{FULL_CONTEXT_MAX_INPUT, FULL_CONTEXT_MIN_INPUT};
+
+    let Harness {
+        fake,
+        _proc,
+        oracle,
+    } = Harness::new(FULL_RSS_KIB).await;
+    let mut session = RecallSession::new(oracle, spec());
+    session.load().await.unwrap();
+    let answer = session
+        .ask(FULL_CONTEXT_MAX_INPUT, RecallMode::FullContext)
+        .await
+        .unwrap();
+    assert!(answer.passed(), "{answer:?}");
+    assert!((FULL_CONTEXT_MIN_INPUT..=FULL_CONTEXT_MAX_INPUT).contains(&answer.counted_tokens));
+    assert_eq!(answer.output_tokens, Some(26));
+    assert_eq!(
+        fake.with(|s| s.chats.clone()),
+        [(Some(true), Some(256)), (None, Some(32_768))]
+    );
+
+    fake.with(|s| s.recall = RecallScript::Truncate);
+    let truncated = session.ask(40_000, RecallMode::FullContext).await;
+    assert!(!truncated.is_ok_and(|a| a.passed()));
 }
 
 #[test]

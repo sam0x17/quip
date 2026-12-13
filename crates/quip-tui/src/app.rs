@@ -3798,6 +3798,36 @@ mod tests {
     }
 
     #[test]
+    fn managed_full_context_is_a_distinct_choice_even_at_the_current_maximum() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.models[0].local = Some(Default::default());
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
+        assert!(panel_text(&app, 120).contains("End pins 1M"));
+        app.key(key(KeyCode::End, KeyModifiers::NONE), &actions);
+        assert!(panel_text(&app, 120).contains("●1.0M (pinned)"));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        let change = sent_change(&mut messages);
+        assert_eq!(change, ChatModelChange::Context(Some(1_048_576)));
+        state.preferences.context_tokens = Some(1_048_576);
+        state.preferences.revision += 1;
+        chat_model_update(&mut app, &state, Some(change));
+        app.command("/model", &actions);
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Home, KeyModifiers::NONE), &actions);
+        assert!(panel_text(&app, 120).contains("●1.0M (max)"));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        let Action::SetChatModels(reset) = messages.try_recv().unwrap() else {
+            panic!("expected a context reset");
+        };
+        assert_eq!(reset.expected_revision, state.preferences.revision);
+        assert_eq!(reset.change, ChatModelChange::Context(None));
+    }
+
+    #[test]
     fn context_home_selects_auto_and_a_conflict_keeps_the_panel_open() {
         let mut app = attached();
         let mut state = model_state(&app);

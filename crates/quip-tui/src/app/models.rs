@@ -18,7 +18,8 @@ use crate::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile,
-    ExternalProviderId, ModelJob, ProviderState, ReasoningLevel, SessionId, ThinkingLevel,
+    ExternalProviderId, FULL_CONTEXT_TOKENS, ModelJob, ProviderState, ReasoningLevel, SessionId,
+    ThinkingLevel,
     fuzzy::{fuzzy_match, is_js_whitespace},
 };
 use ratatui::{
@@ -152,7 +153,8 @@ struct Panel {
     effort_changed: bool,
     /// The ceiling the user moved to and the model it is for. Each model has
     /// its own choices, so a draft for another model is ignored.
-    context: Option<(String, u64)>,
+    /// An inner None explicitly resets the choice to automatic.
+    context: Option<(String, Option<u64>)>,
 }
 
 enum Effect {
@@ -1133,7 +1135,7 @@ impl Panel {
         self.context
             .as_ref()
             .filter(|(id, _)| model.is_some_and(|model| model.id == *id))
-            .map_or(view.current, |(_, tokens)| *tokens)
+            .map_or(view.current, |(_, tokens)| tokens.unwrap_or(view.default))
     }
 
     fn step_context(&mut self, state: &ChatModelState, model: Option<&ChatModel>, forward: bool) {
@@ -1147,7 +1149,9 @@ impl Panel {
             index.saturating_sub(1)
         };
         if next != index {
-            self.context = Some((model.id.clone(), view.choices[next]));
+            let tokens = view.choices[next];
+            let requested = (tokens != view.default || view.full_available()).then_some(tokens);
+            self.context = Some((model.id.clone(), requested));
         }
     }
 
@@ -1155,8 +1159,10 @@ impl Panel {
     fn automatic_context(&mut self, state: &ChatModelState, model: Option<&ChatModel>) {
         // Mark the draft even when the slider already shows the default: a
         // stored request above a lowered ceiling looks the same until cleared.
-        if let (Some(model), Some(view)) = (model, context_view(state, model)) {
-            self.context = Some((model.id.clone(), view.default));
+        if let Some(model) = model
+            && context_view(state, Some(model)).is_some()
+        {
+            self.context = Some((model.id.clone(), None));
         }
     }
 
@@ -1197,14 +1203,19 @@ impl Panel {
             }
         }
         if let Some(view) = context_view(state, Some(model))
-            && self.context.as_ref().is_some_and(|(id, _)| *id == model.id)
+            && let Some((id, requested)) = &self.context
+            && *id == model.id
         {
-            let tokens = view.choices[view.index(self.context_tokens(&view, Some(model)))];
-            // The default is sent as `None`: automatic for a local model, and
-            // for an external one the model's default, which may change later.
-            // Compare with the stored request, not its clamped value: choosing
-            // the default after the ceiling fell below a saved choice clears it.
-            let requested = (tokens != view.default).then_some(tokens);
+            // A measurement can change while this panel is open. Never
+            // substitute a lower ceiling for an explicit full window.
+            let requested = match requested {
+                Some(FULL_CONTEXT_TOKENS) if !view.external => Some(FULL_CONTEXT_TOKENS),
+                Some(tokens) => {
+                    let tokens = view.choices[view.index(*tokens)];
+                    (tokens != view.default).then_some(tokens)
+                }
+                None => None,
+            };
             let stored = if view.external {
                 state.preferences.context_by_model.get(&model.id).copied()
             } else {
@@ -1226,6 +1237,7 @@ struct ContextView {
     /// default for an external model, max (automatic) for a local one.
     default: u64,
     external: bool,
+    full_requested: bool,
     /// The default of a 1M Claude model is labelled `(Recommended)` (§19 D2).
     recommended: bool,
     reason: String,
@@ -1234,6 +1246,10 @@ struct ContextView {
 }
 
 impl ContextView {
+    fn full_available(&self) -> bool {
+        !self.external && self.choices.contains(&FULL_CONTEXT_TOKENS)
+    }
+
     /// The tick for `tokens`: the largest choice not above it.
     fn index(&self, tokens: u64) -> usize {
         self.choices
@@ -1251,7 +1267,9 @@ impl ContextView {
             };
             format!("{}{suffix}", short_tokens(tokens))
         } else {
-            let max = if Some(&tokens) == self.choices.last() {
+            let max = if self.full_requested && tokens == FULL_CONTEXT_TOKENS {
+                " (pinned)"
+            } else if Some(&tokens) == self.choices.last() {
                 " (max)"
             } else {
                 ""
@@ -1276,6 +1294,7 @@ fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<Con
             choices: context.choices.clone(),
             default: context.default,
             external: true,
+            full_requested: false,
             recommended: external.provider_id == ExternalProviderId::Claude
                 && largest >= ONE_MILLION
                 && context.default < largest,
@@ -1302,6 +1321,7 @@ fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<Con
         choices,
         default: last,
         external: false,
+        full_requested: state.preferences.context_tokens == Some(FULL_CONTEXT_TOKENS),
         recommended: false,
         reason,
         current,
@@ -1752,6 +1772,13 @@ impl Modal {
             KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Context => {
                 panel.step_context(state, target.as_ref(), key.code == KeyCode::Right);
             }
+            KeyCode::End if panel.focus == Focus::Context && !ctrl && !alt && local_context => {
+                if let Some(model) = target.as_ref()
+                    && context_view(state, Some(model)).is_some_and(|view| view.full_available())
+                {
+                    panel.context = Some((model.id.clone(), Some(FULL_CONTEXT_TOKENS)));
+                }
+            }
             KeyCode::Home if panel.focus == Focus::Context => {
                 panel.automatic_context(state, target.as_ref());
             }
@@ -2056,8 +2083,14 @@ impl Modal {
             None => effort.push(Span::styled("not supported by this model", muted)),
         }
         rows.push(dimmed(Line::from(effort)));
-        let context = context_view(state, model);
-        if let Some(view) = &context {
+        let mut context = context_view(state, model);
+        if let Some(view) = &mut context {
+            if !view.external
+                && let Some((id, requested)) = &panel.context
+                && model.is_some_and(|model| model.id == *id)
+            {
+                view.full_requested = *requested == Some(FULL_CONTEXT_TOKENS);
+            }
             let mut slider = vec![cursor(Focus::Context), label("Context", Focus::Context)];
             // While a probe measures, a local ceiling is unknown. An
             // external model's context has no measurement.
@@ -2127,6 +2160,10 @@ impl Modal {
                         "Home selects the default, {}. Lower ceilings compact this chat sooner.",
                         short_tokens(view.default)
                     )
+                } else if view.full_available() {
+                    "End pins 1M for this chat. Other requests may queue. Home restores automatic sizing.".into()
+                } else if view.full_requested {
+                    "This chat needs 1M. The current engine offers less. Home restores automatic sizing.".into()
                 } else {
                     "Home selects max, which follows the effective ceiling. Lower ceilings compact this chat sooner."
                         .into()

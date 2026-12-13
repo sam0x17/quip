@@ -2,6 +2,63 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
 
+/// A child's context is independent of its parent's window. Keep one
+/// string shape so constrained model decoders need no union grammar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum ContextRequest {
+    #[default]
+    Default,
+    Full,
+    Tokens(u64),
+}
+
+impl std::str::FromStr for ContextRequest {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "default" => Ok(Self::Default),
+            "full" => Ok(Self::Full),
+            count
+                if (5..=7).contains(&count.len())
+                    && !count.starts_with('0')
+                    && count.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                Ok(Self::Tokens(
+                    count.parse().expect("up to seven ASCII digits"),
+                ))
+            }
+            _ => Err("context must be default, full or a token count of five to seven digits"),
+        }
+    }
+}
+
+impl TryFrom<String> for ContextRequest {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<ContextRequest> for String {
+    fn from(request: ContextRequest) -> Self {
+        match request {
+            ContextRequest::Default => "default".into(),
+            ContextRequest::Full => "full".into(),
+            ContextRequest::Tokens(value) => value.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextGrant {
+    pub requested: ContextRequest,
+    /// A stopped engine sizes the window on the first request.
+    pub window_tokens: Option<u64>,
+}
+
 /// A coordinated agent keeps its session identity across turns and restarts.
 pub type AgentId = SessionId;
 
@@ -309,6 +366,8 @@ pub struct AgentResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextGrant>,
     pub id: AgentId,
     pub parent_id: SessionId,
     pub root_id: SessionId,
@@ -355,6 +414,8 @@ pub struct AgentCard {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnAgent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextRequest>,
     pub id: AgentId,
     pub parent_id: SessionId,
     pub branch_id: BranchId,
@@ -1385,6 +1446,8 @@ impl AgentSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSpawnArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextRequest>,
     pub name: Option<String>,
     pub objective: String,
     pub model: Option<String>,

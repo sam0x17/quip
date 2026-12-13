@@ -18,6 +18,7 @@
 //! probe's recall request and engine oracles in [`probe`].
 
 pub mod auto_probe;
+pub mod elastic;
 mod fingerprint;
 pub mod gguf;
 pub mod health;
@@ -34,14 +35,14 @@ pub use records::{
     APPLIED_CAPACITY_SCHEMA_VERSION, AppliedCapacity, AppliedModel, CANDIDATE_LIFETIME_MS,
     CAPACITY_HISTORY_ENTRIES, CAPACITY_RECORD_SCHEMA_VERSION, CalibrationPoint, CapacityCandidate,
     CapacityEvent, CapacityEventKind, CapacityHistory, CapacityLimits, CapacityProbeReport,
-    MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
+    FullContextUsage, MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
     MAX_CAPACITY_REPORT_BYTES, MAX_PROBE_RUN_BYTES, MemoryModel, OverheadPoint,
     PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementSignal, PlacementVerdict, PredictedLoad,
     ProbeAlternative, ProbeConditions, ProbeDecision, ProbeEngine, ProbeLoad, ProbeMeasurements,
     ProbePhase, ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome, QuantizationCandidate,
     RESUME_LIFETIME_MS, VramFit, VramPoint, alternative_candidate_id, append_capacity_event,
-    read_applied, read_candidate, read_capacity_history, read_probe_run, read_report, report_path,
-    write_applied, write_candidate, write_probe_run, write_report,
+    read_applied, read_candidate, read_capacity_history, read_full_context_report, read_probe_run,
+    read_report, report_path, write_applied, write_candidate, write_probe_run, write_report,
 };
 pub use stale::{StaleChange, StaleField, staleness, staleness_with_facts};
 

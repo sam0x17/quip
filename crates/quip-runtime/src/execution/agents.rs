@@ -37,6 +37,7 @@ pub(super) struct Coordination {
     journal: JournalHandle,
     model: String,
     initial_settings: AgentSettings,
+    live_settings: Option<Arc<crate::settings::LiveSettings>>,
     /// The `[tools]` table the daemon started with, in force while the
     /// settings do not come from the saved file.
     initial_tools: ToolSettings,
@@ -60,12 +61,14 @@ impl Coordination {
         tools: Arc<NativeTools>,
         config: &ExecutionConfig,
         settings: &crate::SettingsStore,
+        live_settings: Option<Arc<crate::settings::LiveSettings>>,
     ) -> Self {
         Self {
             workspaces: workspace::Workspaces::new(&paths.state, journal.clone(), tools),
             journal,
             model: config.provider.profile().model.clone(),
             initial_settings: config.agents,
+            live_settings,
             initial_tools: config.tools.clone(),
             saved_settings: config.agents_from_settings.then(|| settings.clone()),
             blobs,
@@ -349,6 +352,7 @@ impl Coordination {
                 .map_or(AgentWorkspace::Shared, |agent| agent.workspace.clone()),
         };
         let mut spec = SpawnAgent {
+            context: args.context,
             id,
             parent_id: parent,
             branch_id: BranchId(operation.0),
@@ -377,7 +381,15 @@ impl Coordination {
             return Err(SpawnError::Denied(denied));
         }
         let check = spec.clone();
-        let policy = self.policy(settings);
+        let mut policy = self.policy(settings);
+        if let Some(routes) = &self.engine_routes {
+            let hot = self.live_settings.as_ref().map(|live| live.current());
+            routes.child_grants(
+                &mut policy,
+                hot.as_ref()
+                    .and_then(|settings| settings.default_model.as_deref()),
+            );
+        }
         let preflight_policy = policy.clone();
         self.journal
             .call(move |store| store.preflight_agent_spawn(actor, &preflight_policy, &check))
@@ -592,6 +604,14 @@ impl Spawned {
             receipt["effective_permissions"] = serde_json::json!(effective);
         }
         let mut result = output(&receipt)?;
+        if child
+            .context
+            .is_some_and(|grant| grant.window_tokens.is_none())
+        {
+            result.content.push(ContentBlock::text(
+                "The engine is stopped. The child's window will be set at its first request.",
+            ));
+        }
         let live = self.limit.intersect(self.settings);
         let kept = [
             AgentCapability::FileRead,

@@ -225,6 +225,9 @@ pub struct InferenceRoute {
     /// [`CompactionPolicy::for_external`] at the chat's ceiling. It replaces
     /// the executor's policy and `context_tokens`.
     pub policy: Option<CompactionPolicy>,
+    /// The user explicitly chose 1M on this managed route. Do not infer
+    /// this from the effective ceiling, which may be automatic or clamped.
+    pub full_context: bool,
     /// With `policy`, the policies at the model's larger context choices. A
     /// request whose system prompt and tool schemas do not fit below
     /// `policy`'s trigger blocks, naming the smallest of these that holds
@@ -1052,6 +1055,13 @@ impl Executor {
                     },
                 };
                 policy.replay_thinking = self.request_options.replay_thinking;
+                let full_context = route.as_ref().is_some_and(|route| route.full_context);
+                if full_context && policy.context_window < quip_types::FULL_CONTEXT_TOKENS {
+                    drop(permit);
+                    return self
+                        .block(lease, full_context_unavailable(policy.context_window))
+                        .await;
+                }
                 // Every pass: after admission, after a compaction and after a
                 // capacity retry, so a change made while the request waited
                 // reaches it.
@@ -1186,7 +1196,11 @@ impl Executor {
                 // policy is fixed for the whole run, so the last check is
                 // defensive: it keeps a policy that turned automatic
                 // compaction off between passes from compacting here.
-                if retry.compact_first && !retry.recovered_capacity && policy.automatic() {
+                if retry.compact_first
+                    && !full_context
+                    && !retry.recovered_capacity
+                    && policy.automatic()
+                {
                     retry.compact_first = false;
                     progress.phase(TurnPhase::Compacting);
                     match self
@@ -1225,6 +1239,7 @@ impl Executor {
                         Err(error) => {
                             drop(prepare_span);
                             if matches!(error, bridge::BridgeError::Limit(_))
+                                && !full_context
                                 && !retry.recovered_capacity
                             {
                                 if !policy.automatic() {
@@ -1284,6 +1299,7 @@ impl Executor {
                 prepare_span.items(usize::try_from(fallback).unwrap_or(usize::MAX));
                 prepare_span.finish();
                 let mut input_tokens = fallback;
+                let mut counted_full_context = false;
                 // An external model is counted only without a usage anchor,
                 // and a failed count falls back to the estimate (EP §5.5).
                 let on_demand = !provider.supports_token_counting()
@@ -1306,14 +1322,34 @@ impl Executor {
                     match count {
                         Ok(count) => {
                             input_tokens = count.input_tokens;
+                            counted_full_context = full_context
+                                && count.exactness
+                                    == quip_models::TokenCountExactness::BackendTextAndTools;
                             // A smaller real window keeps the overrides.
                             policy = match policy.with_ceiling(count.backend_max_model_len) {
+                                Ok(policy)
+                                    if full_context
+                                        && policy.context_window
+                                            < quip_types::FULL_CONTEXT_TOKENS =>
+                                {
+                                    drop(permit);
+                                    return self
+                                        .block(
+                                            lease,
+                                            full_context_unavailable(policy.context_window),
+                                        )
+                                        .await;
+                                }
                                 Ok(policy) => policy.with_fixed_costs(costs.fixed),
                                 Err(error) => {
                                     drop(permit);
                                     return self.block(lease, error.to_string()).await;
                                 }
                             };
+                        }
+                        Err(error) if full_context && is_capacity(&error) => {
+                            drop(permit);
+                            return self.block(lease, FULL_CONTEXT_REJECTED).await;
                         }
                         // A count that finds the request over the window
                         // compacts at once, also for an external model,
@@ -1384,7 +1420,27 @@ impl Executor {
                 // the newest message or tool group, as for any other bound
                 // that is not a token count.
                 let over_items = provider.reaches_item_trigger(&request);
-                if (input_tokens > policy.trigger_tokens() || over_items)
+                let over_trigger = input_tokens > policy.trigger_tokens();
+                // An explicit full window must never silently summarize the
+                // request. A matching text and tools count can use the spare
+                // automatic reserve, but must still leave room for output.
+                if full_context {
+                    let fits =
+                        input_tokens <= policy.context_window.saturating_sub(policy.output_tokens);
+                    if !fits
+                        || over_items
+                        || (over_trigger
+                            && (policy.overrides.reserve.is_some() || !counted_full_context))
+                    {
+                        drop(permit);
+                        return self.block(lease, format!(
+                            "The 1M chat needs {input_tokens} input tokens and {} output tokens. \
+                             It cannot fit safely within the request limits and reserve. \
+                             Shorten the input, compact manually, or select automatic context in /model.",
+                            policy.output_tokens
+                        )).await;
+                    }
+                } else if (over_trigger || over_items)
                     && !retry.recovered_capacity
                     && policy.automatic()
                 {
@@ -1465,6 +1521,10 @@ impl Executor {
                             Some(attempt_failure(error, None)),
                         )
                         .await?;
+                    }
+                    if full_context {
+                        drop(permit);
+                        return self.block(lease, FULL_CONTEXT_REJECTED).await;
                     }
                     if !policy.automatic() {
                         drop(permit);
@@ -1885,6 +1945,16 @@ fn untrusted_section_patch(
             .sections
             .push((name.into(), desired.map(SectionText::from)));
     }
+}
+
+const FULL_CONTEXT_REJECTED: &str = "The engine rejected this 1M request. The chat was not compacted. \
+     Check the engine capacity, compact manually, or select automatic context in /model.";
+
+fn full_context_unavailable(available: u64) -> String {
+    format!(
+        "This chat requested 1,048,576 tokens, but the current engine allows {available}. \
+         Restore the full context window or select automatic context in /model."
+    )
 }
 
 /// Why a request that needs compaction blocks while automatic compaction is

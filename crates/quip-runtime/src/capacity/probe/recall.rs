@@ -45,6 +45,17 @@ const LABELS: [char; 4] = ['A', 'B', 'C', 'D'];
 const INSTRUCTION: &str = "On the first line, write the codes of markers A, B, C and D in that \
                            order, separated by single spaces. Then write the numbers from 1 \
                            upward, one per line. Answer in text; do not call a tool.";
+const FULL_INSTRUCTION: &str = "Write the codes of markers A, B, C and D in that order, \
+    separated by single spaces. Stop after the fourth code. Answer in text without calling a tool.";
+
+/// The ordinary benchmark counts until the output limit. The full-window
+/// trial reserves production's output budget and asks for a natural stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecallMode {
+    Benchmark,
+    FullContext,
+}
+
 /// Common words, mixed so the filler exercises attention on varied
 /// sequences. None can be mistaken for a marker.
 const WORDS: [&str; 64] = [
@@ -153,6 +164,7 @@ impl fmt::Debug for RecallSpec {
 /// one [`RecallSpec`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Calibration {
+    mode: RecallMode,
     overhead_tokens: u64,
     chars_per_token: f64,
     /// The sample's filler characters and the request's tokens with it.
@@ -165,22 +177,31 @@ impl Calibration {
         provider: &OpenAiProvider,
         spec: &RecallSpec,
     ) -> Result<Self, OracleError> {
+        Self::measure_for(provider, spec, RecallMode::Benchmark).await
+    }
+
+    pub async fn measure_for(
+        provider: &OpenAiProvider,
+        spec: &RecallSpec,
+        mode: RecallMode,
+    ) -> Result<Self, OracleError> {
         // The markers only need the right shape to cost what real ones do.
         let markers = Markers::from_codes(
             ["0000-0000", "1111-1111", "2222-2222", "3333-3333"].map(String::from),
         )
         .expect("fixed calibration markers are valid");
-        let empty = Composed::new(provider, spec, &markers, 0);
-        let overhead_tokens = count(provider, &empty.request).await?;
+        let empty = Composed::new(provider, spec, &markers, 0, mode);
+        let overhead_tokens = count(provider, &empty.request, mode).await?;
         let sample_chars = (CALIBRATION_SAMPLE_TOKENS as f64 * INITIAL_CHARS_PER_TOKEN) as usize;
-        let sample = Composed::new(provider, spec, &markers, sample_chars);
-        let counted = count(provider, &sample.request).await?;
+        let sample = Composed::new(provider, spec, &markers, sample_chars, mode);
+        let counted = count(provider, &sample.request, mode).await?;
         if counted <= overhead_tokens {
             return Err(OracleError::Backend(
                 "the backend counted no tokens for the probe's filler".into(),
             ));
         }
         Ok(Self {
+            mode,
             overhead_tokens,
             chars_per_token: sample.filler_chars as f64 / (counted - overhead_tokens) as f64,
             sample: (sample.filler_chars, counted),
@@ -201,6 +222,7 @@ impl Calibration {
 /// A recall request sized by the backend's token count. Its text is never
 /// stored.
 pub struct RecallPrompt {
+    mode: RecallMode,
     request: CompletionRequest,
     markers: Markers,
     counted_tokens: u64,
@@ -248,10 +270,11 @@ impl RecallPrompt {
         let mut counted = 0;
         let mut previous = calibration.sample;
         for counts in 1..=MAX_SIZING_COUNTS {
-            let composed = Composed::new(provider, spec, &markers, chars);
-            counted = count(provider, &composed.request).await?;
+            let composed = Composed::new(provider, spec, &markers, chars, calibration.mode);
+            counted = count(provider, &composed.request, calibration.mode).await?;
             if (lowest..=target_tokens).contains(&counted) {
                 return Ok(Self {
+                    mode: calibration.mode,
                     request: composed.request,
                     markers,
                     counted_tokens: counted,
@@ -281,6 +304,10 @@ impl RecallPrompt {
             counted,
             counts: MAX_SIZING_COUNTS,
         })
+    }
+
+    pub(crate) fn full_context(&self) -> bool {
+        self.mode == RecallMode::FullContext
     }
 
     /// A copy of the request, to send.
@@ -326,8 +353,28 @@ impl RecallPrompt {
     }
 }
 
-async fn count(provider: &OpenAiProvider, request: &CompletionRequest) -> Result<u64, OracleError> {
-    Ok(provider.count_tokens(request).await?.input_tokens)
+async fn count(
+    provider: &OpenAiProvider,
+    request: &CompletionRequest,
+    mode: RecallMode,
+) -> Result<u64, OracleError> {
+    let count = provider.count_tokens(request).await?;
+    if mode == RecallMode::FullContext {
+        if count.exactness != quip_models::TokenCountExactness::BackendTextAndTools {
+            return Err(OracleError::Backend(
+                "The 1M trial requires exact token counts for text and tools.".into(),
+            ));
+        }
+        if count
+            .backend_max_model_len
+            .is_some_and(|limit| limit < quip_types::FULL_CONTEXT_TOKENS)
+        {
+            return Err(OracleError::Backend(
+                "The tokenizer reports a window below 1,048,576 tokens.".into(),
+            ));
+        }
+    }
+    Ok(count.input_tokens)
 }
 
 /// One composed request with about `chars` characters of filler.
@@ -338,7 +385,13 @@ struct Composed {
 }
 
 impl Composed {
-    fn new(provider: &OpenAiProvider, spec: &RecallSpec, markers: &Markers, chars: usize) -> Self {
+    fn new(
+        provider: &OpenAiProvider,
+        spec: &RecallSpec,
+        markers: &Markers,
+        chars: usize,
+        mode: RecallMode,
+    ) -> Self {
         let filler = filler(spec.seed, chars);
         // Split at the word boundaries nearest a third and two thirds.
         let third = |share: usize| {
@@ -366,7 +419,11 @@ impl Composed {
                 bytes: image.png().to_vec(),
             }));
         }
-        content.push(UserContent::Text(INSTRUCTION.into()));
+        let (instruction, output) = match mode {
+            RecallMode::Benchmark => (INSTRUCTION, RECALL_OUTPUT_TOKENS),
+            RecallMode::FullContext => (FULL_INSTRUCTION, quip_types::FULL_CONTEXT_OUTPUT),
+        };
+        content.push(UserContent::Text(instruction.into()));
         let mut messages = Vec::with_capacity(2);
         if !spec.system.is_empty() {
             messages.push(RequestMessage::System {
@@ -384,8 +441,10 @@ impl Composed {
                     top_p: 1.0,
                     top_k: None,
                 }),
-                max_output_tokens: Some(RECALL_OUTPUT_TOKENS),
-                ignore_eos: provider.profile().protocol == ProviderProtocol::LlamaCpp,
+                max_output_tokens: Some(output),
+                id_slot: None,
+                ignore_eos: mode == RecallMode::Benchmark
+                    && provider.profile().protocol == ProviderProtocol::LlamaCpp,
             },
             filler_chars: filler.len(),
             marker_offsets: cuts,

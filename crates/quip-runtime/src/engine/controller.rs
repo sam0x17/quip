@@ -611,6 +611,30 @@ impl EngineRoutes {
         served.iter().chain(added).cloned().collect()
     }
 
+    /// Capture all local grants from one generation and the same health
+    /// limit that applies to inference on the configured model.
+    pub(crate) fn child_grants(&self, policy: &mut quip_store::AgentPolicy, default: Option<&str>) {
+        let generation = self.current.lock().expect("engine routes mutex");
+        let capacity = generation
+            .as_ref()
+            .map_or_else(|| self.capacity(), |active| active.capacity.clone());
+        let health = self.health.cap();
+        for model in capacity.models.iter() {
+            let (limits, choices) = capacity.of(&model.id);
+            let model_limit = limits.model_limit.unwrap_or(limits.configured);
+            let grants = if generation.is_none() {
+                quip_store::ContextGrantTable::Stopped { model_limit }
+            } else {
+                let cap = health.filter(|_| capacity.is_configured(&model.id));
+                choices.child_grants(cap, model_limit)
+            };
+            if policy.context_grants.is_none() || default == Some(&model.id) {
+                policy.context_grants = Some(grants.clone());
+            }
+            policy.context_by_model.insert(model.id.clone(), grants);
+        }
+    }
+
     /// The per-chat ceilings of `model`: the current generation's, or for a
     /// model only the next generation serves, the next one's.
     pub(crate) fn choices_of(&self, model: &str) -> crate::execution::ContextChoices {
@@ -987,6 +1011,7 @@ impl EngineRoutes {
             context_limit: Some(limit),
             model: None,
             policy: None,
+            full_context: requested == Some(quip_types::FULL_CONTEXT_TOKENS),
             larger_policies: Vec::new(),
             revoked: generation.revoked.clone(),
             assignment: Box::new((route.assignment, run)),

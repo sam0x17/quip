@@ -587,7 +587,9 @@ impl EngineController {
                 let measurement =
                     engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request, gpus)
                         .await;
-                let mode = if request.dry_run {
+                let mode = if request.full_context {
+                    ProbeMode::FullContext
+                } else if request.dry_run {
                     ProbeMode::DryRun
                 } else {
                     ProbeMode::Apply

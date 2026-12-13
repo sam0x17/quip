@@ -77,6 +77,7 @@ fn setup_start() -> CapacityCommand {
         include_offload: false,
         trigger: CapacityTrigger::Setup,
         allow_partial_offload: false,
+        full_context: false,
     })
 }
 

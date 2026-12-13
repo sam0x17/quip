@@ -379,6 +379,7 @@ async fn a_widening_reaches_children_started_under_narrower_settings() {
         id: CommandId::new(),
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            context: None,
             objective: "Run the fixture checks.".into(),
             model: None,
             name: None,

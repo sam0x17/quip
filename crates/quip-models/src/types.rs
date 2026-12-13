@@ -7,6 +7,10 @@ use std::fmt;
 pub enum ErrorKind {
     Unsupported,
     ContextOverflow,
+    /// The shared llama.cpp pool ran out of free cells across slots.
+    PoolExhausted,
+    /// An overlapping generation put the shared memory domain under pressure.
+    PoolPressure,
     MemoryAdmission,
     Transport,
     InvalidRequest,

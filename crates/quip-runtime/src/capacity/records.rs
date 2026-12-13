@@ -144,6 +144,16 @@ pub enum ProbeStepOutcome {
     Error,
 }
 
+/// Backend accounting on the dedicated full-context trial. The requested
+/// limit is the budget for generation. Only the short reply is generated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FullContextUsage {
+    pub backend_input: u64,
+    pub output_limit: u32,
+    pub generated: u64,
+}
+
 /// One load, calibration or validation. Fields a step does not measure stay
 /// absent. Durations are milliseconds and rates are tokens per second.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +165,9 @@ pub struct ProbeStep {
     pub context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
+    /// Only the separate full-context report carries this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_context: Option<FullContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +203,7 @@ impl ProbeStep {
             outcome,
             context_tokens: None,
             prompt_tokens: None,
+            full_context: None,
             duration_ms: None,
             first_token_ms: None,
             resident_bytes: None,
@@ -409,6 +423,32 @@ pub struct QuantizationCandidate {
 }
 
 impl CapacityProbeReport {
+    /// The last attempt must have served the exact input and allowed
+    /// the full output budget on a single sequence.
+    pub fn full_context_passed(&self) -> bool {
+        use quip_types::{
+            FULL_CONTEXT_MAX_INPUT, FULL_CONTEXT_MIN_INPUT, FULL_CONTEXT_OUTPUT,
+            FULL_CONTEXT_TOKENS,
+        };
+        self.decision.instances == 1
+            && self.profile.instances == 1
+            && self.decision.parallel == 1
+            && self.decision.output_tokens == FULL_CONTEXT_OUTPUT
+            && self.decision.context_tokens == FULL_CONTEXT_TOKENS
+            && self.steps.last().is_some_and(|step| {
+                step.kind == ProbeStepKind::Validate
+                    && step.outcome == ProbeStepOutcome::Passed
+                    && step.context_tokens == Some(FULL_CONTEXT_TOKENS)
+                    && step.full_context.is_some_and(|usage| {
+                        usage.output_limit == FULL_CONTEXT_OUTPUT
+                            && (1..=u64::from(usage.output_limit)).contains(&usage.generated)
+                            && (FULL_CONTEXT_MIN_INPUT..=FULL_CONTEXT_MAX_INPUT)
+                                .contains(&usage.backend_input)
+                            && step.prompt_tokens == Some(usage.backend_input)
+                    })
+            })
+    }
+
     /// The instance count the probe recommends. The decision holds the
     /// count it measured, which a pin chose; the recommended count is the
     /// largest one its alternatives allow with nothing against it, which an
@@ -1030,6 +1070,36 @@ fn report_name(backend: &str, model: &str) -> String {
     format!("report-{}.json", profile_file_stem(backend, model))
 }
 
+/// Keep trial reports apart from ordinary measurements. A user can inspect
+/// the trial without losing the evidence for the active receipt.
+pub(crate) fn write_full_context_report(
+    state_dir: &Path,
+    report: &CapacityProbeReport,
+) -> io::Result<PathBuf> {
+    let name = format!(
+        "full-{}",
+        report_name(&report.profile.backend, &report.profile.model)
+    );
+    let directory = state_dir.join(RECEIPT_DIRECTORY);
+    write_record(
+        &directory,
+        &name,
+        report,
+        MAX_CAPACITY_REPORT_BYTES,
+        CapacityProbeReport::validate,
+    )?;
+    Ok(directory.join(name))
+}
+
+pub fn read_full_context_report(
+    state_dir: &Path,
+    backend: &str,
+    model: &str,
+) -> io::Result<Option<CapacityProbeReport>> {
+    let name = format!("full-{}", report_name(backend, model));
+    read_named_report(state_dir, backend, model, &name)
+}
+
 /// Replace the report for its profile's backend and model.
 pub fn write_report(state_dir: &Path, report: &CapacityProbeReport) -> io::Result<PathBuf> {
     let name = report_name(&report.profile.backend, &report.profile.model);
@@ -1055,9 +1125,18 @@ pub fn read_report(
     backend: &str,
     model: &str,
 ) -> io::Result<Option<CapacityProbeReport>> {
+    read_named_report(state_dir, backend, model, &report_name(backend, model))
+}
+
+fn read_named_report(
+    state_dir: &Path,
+    backend: &str,
+    model: &str,
+    name: &str,
+) -> io::Result<Option<CapacityProbeReport>> {
     let report: Option<CapacityProbeReport> = read_record(
         &state_dir.join(RECEIPT_DIRECTORY),
-        &report_name(backend, model),
+        name,
         MAX_CAPACITY_REPORT_BYTES,
         CapacityProbeReport::validate,
     )?;

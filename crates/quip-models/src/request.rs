@@ -23,6 +23,8 @@ pub struct CompletionRequest {
     pub reasoning: Option<ReasoningLevel>,
     pub sampling: Option<Sampling>,
     pub max_output_tokens: Option<u32>,
+    /// Slot reserved for this request on a managed llama.cpp copy.
+    pub id_slot: Option<u32>,
     /// Keep generating past the end-of-sequence token until the output limit,
     /// so every response has the same length. Only llama.cpp accepts it. A
     /// capacity probe sets it to measure decode speed on a fixed number of
@@ -229,6 +231,8 @@ struct WireRequest<'a> {
     top_k: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ignore_eos: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_slot: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -403,6 +407,9 @@ fn prepare_wire<'a>(
         .unwrap_or(profile.max_output_tokens);
     if max_tokens == 0 || max_tokens > profile.max_output_tokens {
         return Err(invalid("output token limit exceeds the configured profile"));
+    }
+    if request.id_slot.is_some() && profile.protocol != ProviderProtocol::LlamaCpp {
+        return Err(invalid("a reserved slot requires llama.cpp"));
     }
     if request.ignore_eos && profile.protocol != ProviderProtocol::LlamaCpp {
         return Err(invalid(
@@ -683,6 +690,7 @@ fn prepare_wire<'a>(
         top_p: sampling.map(|value| value.top_p),
         top_k: sampling.and_then(|value| value.top_k),
         ignore_eos: request.ignore_eos.then_some(true),
+        id_slot: request.id_slot,
     })
 }
 
@@ -1158,6 +1166,32 @@ mod tests {
                 "reasoning_effort": "high", "temperature": 1.0, "top_p": 0.95, "top_k": 20
             })
         );
+    }
+
+    #[test]
+    fn only_a_reserved_llama_slot_changes_the_wire_request() {
+        let llama = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let limits = StreamLimits::default();
+        let mut request = request();
+        let plain = encode_request(&request, &llama, &limits).unwrap();
+        assert!(encoded_with(&request, &llama).get("id_slot").is_none());
+        for slot in [0, 15] {
+            request.id_slot = Some(slot);
+            assert_eq!(encoded_with(&request, &llama)["id_slot"], slot);
+        }
+        for profile in [
+            ProviderProfile::qwen_omlx("local-qwen4"),
+            ProviderProfile::generic("model", 1024),
+        ] {
+            assert_eq!(
+                encode_request(&request, &profile, &limits)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::InvalidRequest
+            );
+        }
+        request.id_slot = None;
+        assert_eq!(encode_request(&request, &llama, &limits).unwrap(), plain);
     }
 
     #[test]

@@ -25,6 +25,45 @@ async fn prompt(oracle: &OmlxOracle, spec: &RecallSpec, target: u64) -> RecallPr
 }
 
 #[tokio::test]
+async fn full_window_sizes_the_actual_request_and_accepts_a_short_reply() {
+    use quip_runtime::capacity::probe::{ProbeSession, RecallMode, RecallSession};
+    use quip_types::{FULL_CONTEXT_MAX_INPUT, FULL_CONTEXT_MIN_INPUT};
+
+    let server = FakeOmlx::start(Script::default()).await;
+    let mut session = RecallSession::new(oracle(&server), spec(true));
+    session.load().await.unwrap();
+    let answer = session
+        .ask(FULL_CONTEXT_MAX_INPUT, RecallMode::FullContext)
+        .await
+        .unwrap();
+    assert!(answer.passed(), "{answer:?}");
+    assert!((FULL_CONTEXT_MIN_INPUT..=FULL_CONTEXT_MAX_INPUT).contains(&answer.counted_tokens));
+    assert_eq!(answer.output_tokens, Some(26));
+    assert_eq!(
+        server.with(|s| s.admitted.last().copied()),
+        Some(answer.counted_tokens)
+    );
+}
+
+#[tokio::test]
+async fn full_window_refuses_a_smaller_backend_window_before_prefill() {
+    use quip_runtime::capacity::probe::{ProbeSession, RecallMode, RecallSession};
+    let server = FakeOmlx::start(Script {
+        token_limit: 1_015_808,
+        ..Default::default()
+    })
+    .await;
+    let mut session = RecallSession::new(oracle(&server), spec(true));
+    session.load().await.unwrap();
+    let error = session
+        .ask(quip_types::FULL_CONTEXT_MAX_INPUT, RecallMode::FullContext)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("below 1,048,576"));
+    assert_eq!(server.with(|s| s.chats), 1);
+}
+
+#[tokio::test]
 async fn a_passing_load_and_prompt_return_the_markers_and_numbers() {
     let server = FakeOmlx::start(Script::default()).await;
     let mut oracle = oracle(&server);
@@ -171,4 +210,15 @@ async fn an_engine_that_is_gone_is_a_disconnect() {
         OracleError::Disconnected
     );
     assert!(oracle.ask(&warmup).await.unwrap().passed());
+}
+
+#[tokio::test]
+async fn a_process_memory_unload_is_distinct_from_a_prompt_guard_refusal() {
+    let server = FakeOmlx::start(Script::default()).await;
+    let mut oracle = oracle(&server);
+    let warmup = prompt(&oracle, &spec(true), 8_192).await;
+    oracle.load(&warmup).await.unwrap();
+    server.with(|script| script.pressure = true);
+    let error = oracle.ask(&warmup).await.unwrap_err();
+    assert!(matches!(error, OracleError::OutOfMemory(_)), "{error:?}");
 }

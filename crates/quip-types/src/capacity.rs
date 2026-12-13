@@ -80,6 +80,10 @@ pub struct CapacityProbeRequest {
     /// apply. A daemon before this field measures without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_partial_offload: bool,
+    /// Explicit dry run of the model's full window with host or SSD offload.
+    /// Older daemons ignore this field, so clients check the actual report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_context: bool,
 }
 
 /// What a probe measures.

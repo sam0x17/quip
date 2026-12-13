@@ -7,6 +7,7 @@ pub mod linux_provision;
 pub mod llama;
 pub mod llama_weights;
 pub mod omlx;
+pub mod pool;
 mod residency;
 pub(crate) mod transitions;
 mod verified_model;

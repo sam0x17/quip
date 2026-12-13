@@ -957,6 +957,7 @@ async fn start_probe(client: &mut Client, scope: CapacityScope) -> Result<String
         include_offload: false,
         trigger: CapacityTrigger::Explicit,
         allow_partial_offload: false,
+        full_context: false,
     });
     match client
         .request(ClientAction::Capacity(Box::new(request)))
@@ -3580,6 +3581,7 @@ url = "https://example.invalid/mcp"
                 include_offload: false,
                 trigger: CapacityTrigger::Explicit,
                 allow_partial_offload: false,
+                full_context: false,
             })
         );
     }

@@ -22,6 +22,7 @@ fn capacity_commands_have_stable_wire_forms() {
             include_offload: true,
             trigger: CapacityTrigger::Setup,
             allow_partial_offload: true,
+            full_context: false,
         }),
         json!({"type": "start", "data": {
             "scope": "context_only",
@@ -37,6 +38,18 @@ fn capacity_commands_have_stable_wire_forms() {
     // from before it reads the request unchanged.
     let plain = serde_json::to_value(CapacityProbeRequest::default()).unwrap();
     assert!(plain.get("allow_partial_offload").is_none(), "{plain}");
+    assert!(plain.get("full_context").is_none(), "{plain}");
+    let trial = CapacityProbeRequest {
+        dry_run: true,
+        full_context: true,
+        ..Default::default()
+    };
+    let encoded = serde_json::to_value(&trial).unwrap();
+    assert_eq!(encoded["full_context"], true);
+    assert_eq!(
+        serde_json::from_value::<CapacityProbeRequest>(encoded).unwrap(),
+        trial
+    );
     round_trip(
         &CapacityCommand::Apply(CapacityApplyRequest {
             run_id: "0123-abcd".into(),

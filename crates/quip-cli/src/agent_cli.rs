@@ -22,6 +22,9 @@ enum AgentAction {
         name: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Child window (default, full, or a decimal token count).
+        #[arg(long)]
+        context: Option<ContextRequest>,
         #[arg(long, value_enum)]
         workspace: Option<Workspace>,
         /// Narrow the assigned permissions with a JSON permission object. A
@@ -215,11 +218,13 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
             objective,
             name,
             model,
+            context,
             workspace,
             permissions,
             request,
         } => (
             AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+                context,
                 objective,
                 name,
                 model,

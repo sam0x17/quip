@@ -771,8 +771,9 @@ impl FakeServer {
         let script = replies
             .into_iter()
             .map(|reply| {
+                let json = reply.status != 200 || reply.bytes.starts_with(b"{");
                 let mut response = http::Reply::new(reply.status, Body::Chunks(vec![reply.bytes]));
-                if reply.status != 200 {
+                if json {
                     response = response.with_header("Content-Type", "application/json");
                 }
                 if reply.hold_open {
@@ -1848,6 +1849,7 @@ async fn a_turn_whose_token_counts_fail_twice_reports_one_capacity_error() {
 }
 
 struct CeilingRouter {
+    full_context: bool,
     provider: ModelProvider,
     ceiling: Option<u64>,
     limit: Option<u64>,
@@ -1867,6 +1869,7 @@ impl InferenceRouter for CeilingRouter {
                 context_limit: self.limit,
                 model: None,
                 policy: None,
+                full_context: self.full_context,
                 larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
@@ -1898,6 +1901,7 @@ async fn a_kept_failed_attempt_names_the_model_its_route_requested() {
         let mut fixture = Fixture::new(server.endpoint.clone());
         assert_eq!(fixture.executor.provider.model(), "fixture-qwen");
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            full_context: false,
             provider: OpenAiProvider::new(
                 server.endpoint.clone(),
                 ProviderProfile::qwen_omlx("routed-qwen"),
@@ -1983,6 +1987,7 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
             "Continue the report.",
         )));
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            full_context: false,
             provider: fixture.executor.provider.clone(),
             ceiling,
             limit: None,
@@ -2081,6 +2086,7 @@ async fn the_route_estimator_decides_when_a_chat_compacts() {
             })
         });
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            full_context: false,
             provider: fixture.executor.provider.clone(),
             ceiling: None,
             limit: None,
@@ -2132,6 +2138,7 @@ async fn blocked_by_ceiling(rules: usize, ceiling: u64, limit: Option<u64>) -> S
     let mut fixture = Fixture::new(server.endpoint.clone());
     fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(rules).into();
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        full_context: false,
         provider: fixture.executor.provider.clone(),
         ceiling: Some(ceiling),
         limit,
@@ -2238,6 +2245,7 @@ impl InferenceRouter for PolicyRouter {
                 context_limit: None,
                 model: None,
                 policy: Some(self.policy),
+                full_context: false,
                 larger_policies: self.larger.clone(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
@@ -2581,6 +2589,199 @@ async fn a_codex_chat_compacts_at_the_item_trigger_well_below_its_token_trigger(
         "the item trigger compacts"
     );
     assert!(local.finish().await.is_empty());
+}
+
+/// The real backend sends token IDs for the entire formatted request.
+/// Simulate its count, but drive the normal executor, tokenizer parser,
+/// compaction decision and streamed reply.
+fn local_count(input: usize, limit: u64) -> Reply {
+    let ids = "1,".repeat(input - 1);
+    Reply {
+        bytes: format!(r#"{{"count":{input},"tokens":[{ids}1],"max_model_len":{limit}}}"#)
+            .into_bytes(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
+fn counted_fixture(server: &FakeServer, pinned: bool, limit: u64) -> Fixture {
+    let endpoint = server
+        .endpoint
+        .clone()
+        .with_tokenizer_endpoint(&format!("http://{}/tokenize", server.address))
+        .unwrap();
+    let mut fixture = Fixture::new(endpoint);
+    fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        full_context: pinned,
+        provider: fixture.executor.provider.clone(),
+        ceiling: Some(FULL_CONTEXT_TOKENS),
+        limit: Some(limit),
+        estimator: None,
+    }));
+    fixture
+}
+
+#[tokio::test]
+async fn automatic_full_context_still_compacts_above_the_normal_trigger() {
+    let server = FakeServer::start(vec![
+        local_count(1_014_927, FULL_CONTEXT_TOKENS),
+        local_count(512, FULL_CONTEXT_TOKENS), // Fixed prompt before summarizing.
+        answer("The user asked for a report."),
+        local_count(1_024, FULL_CONTEXT_TOKENS),
+        answer("Report complete."),
+    ])
+    .await;
+    let fixture = counted_fixture(&server, false, FULL_CONTEXT_TOKENS);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(server.finish().await.len(), 5);
+    assert_eq!(
+        fixture
+            .history()
+            .iter()
+            .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn explicit_full_context_leaves_history_intact_on_overflow_or_backend_rejection() {
+    for (reserve, replies) in [
+        (None, vec![local_count(1_015_809, FULL_CONTEXT_TOKENS)]),
+        (
+            Some(65_536),
+            vec![local_count(1_014_927, FULL_CONTEXT_TOKENS)],
+        ),
+        (None, vec![capacity_error()]),
+        (
+            None,
+            vec![
+                local_count(1_014_927, FULL_CONTEXT_TOKENS),
+                capacity_error(),
+            ],
+        ),
+    ] {
+        let expected = replies.len();
+        let server = FakeServer::start(replies).await;
+        let mut fixture = counted_fixture(&server, true, FULL_CONTEXT_TOKENS);
+        fixture.executor.policy = CompactionPolicy::for_capacity_with(
+            FULL_CONTEXT_TOKENS,
+            32_768,
+            ContextOverrides {
+                reserve,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(15),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(&outcome, TurnOutcome::Blocked { reason }
+            if reason.contains("1M") && reason.contains("/model")),
+            "{outcome:?}"
+        );
+        assert_eq!(server.finish().await.len(), expected);
+        assert!(
+            !fixture
+                .history()
+                .iter()
+                .any(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_full_context_preserves_the_counted_prompt_and_output_allowance() {
+    for input in [1_014_927, 1_015_808] {
+        let server = FakeServer::start(vec![
+            local_count(input, 1_048_576),
+            answer("start-marker and end-marker"),
+        ])
+        .await;
+        let fixture = counted_fixture(&server, true, FULL_CONTEXT_TOKENS);
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            format!("start-marker {} end-marker", "0123456789".repeat(100_000)),
+        )));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::User,
+            "Repeat both markers.",
+        )));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(15),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["max_tokens"], 32_768);
+        assert!(requests[0]["messages"] == requests[1]["messages"]);
+        assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+        let sent = requests[1]["messages"].to_string();
+        assert!(sent.contains("start-marker") && sent.contains("end-marker"));
+        assert!(
+            !fixture
+                .history()
+                .iter()
+                .any(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_full_context_never_runs_on_a_smaller_generation_or_tokenizer_limit() {
+    for smaller_generation in [true, false] {
+        let replies = if smaller_generation {
+            Vec::new()
+        } else {
+            vec![local_count(128, 262_144)]
+        };
+        let server = FakeServer::start(replies).await;
+        let fixture = counted_fixture(
+            &server,
+            true,
+            if smaller_generation {
+                262_144
+            } else {
+                FULL_CONTEXT_TOKENS
+            },
+        );
+        let outcome = fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&outcome, TurnOutcome::Blocked { reason }
+            if reason.contains("1,048,576") && reason.contains("262144") && reason.contains("/model")),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            server.finish().await.len(),
+            usize::from(!smaller_generation)
+        );
+    }
 }
 
 #[tokio::test]

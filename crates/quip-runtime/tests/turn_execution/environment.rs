@@ -1091,6 +1091,7 @@ async fn shared_child(client: &mut Client, parent: &Session) -> AgentId {
             id: CommandId::new(),
             session_id: parent.id,
             command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+                context: None,
                 name: None,
                 objective: "Edit the fixture.".into(),
                 model: None,

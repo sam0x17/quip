@@ -70,6 +70,8 @@ pub enum ProbeMode {
     Apply,
     /// Write the receipt as a candidate only.
     DryRun,
+    /// Report only. No candidate or active receipt may be written.
+    FullContext,
     /// Measure nothing and apply this receipt, a dry run's candidate that
     /// still matches the profile (`quip probe --apply`), with the same
     /// drain, stop, relaunch and rollback as a measured one.
@@ -336,6 +338,7 @@ impl<H: ProbeHost> ProbeController<H> {
                 run_id: &request.run_id,
                 trigger: request.trigger,
                 profile,
+                full_context: request.mode == ProbeMode::FullContext,
                 cancel: cancel.clone(),
                 reusable,
                 recorder: &mut recorder,
@@ -374,16 +377,34 @@ impl<H: ProbeHost> ProbeController<H> {
                 .finish(run, ProbePhase::Failed, outcome.record(error))
                 .await;
         }
+        let trial = request.mode == ProbeMode::FullContext;
+        let mut target = request.target.clone();
+        if trial {
+            target.profile.ple_ssd_offload = result.ple_ssd_offload;
+        }
         let decision = decide(
-            &request.target,
+            &target,
             &request.host_facts,
             &result,
             &request.run_id,
             crate::now_ms(),
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
-        outcome.proposal = decision.proposal.clone();
-        let written = write_report(&self.state_dir, &decision.report);
+        let written = if trial {
+            if !decision.report.full_context_passed() {
+                return self
+                    .finish(
+                        run,
+                        ProbePhase::Failed,
+                        outcome.detail("No complete 1M validation was recorded."),
+                    )
+                    .await;
+            }
+            crate::capacity::records::write_full_context_report(&self.state_dir, &decision.report)
+        } else {
+            outcome.proposal = decision.proposal.clone();
+            write_report(&self.state_dir, &decision.report)
+        };
         // A cancel that arrived while deciding is seen before applying.
         tokio::task::yield_now().await;
         match written {
@@ -401,6 +422,15 @@ impl<H: ProbeHost> ProbeController<H> {
         if cancel.is_cancelled() {
             return self
                 .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
+                .await;
+        }
+        if trial {
+            return self
+                .finish(
+                    run,
+                    ProbePhase::Proposed,
+                    outcome.detail("The 1M recall trial passed. The applied context is unchanged."),
+                )
                 .await;
         }
         // A validated alternative, such as PLE SSD offload, stays a

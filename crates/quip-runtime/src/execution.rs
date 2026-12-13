@@ -516,6 +516,7 @@ impl Supervisor {
             tools.clone(),
             &config,
             &settings,
+            live_settings.clone(),
         ));
         let trust = Arc::new(ProjectTrust::new(paths));
         let external = Arc::new(external::ExternalProviders::with_state(&paths.state));

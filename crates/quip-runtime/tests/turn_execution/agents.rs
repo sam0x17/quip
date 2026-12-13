@@ -617,6 +617,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
         id: CommandId::new(),
         session_id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            context: None,
             objective: "Inspect the fixture".into(),
             model: None,
             name: None,
@@ -708,6 +709,7 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
         id: CommandId::new(),
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            context: None,
             name: None,
             objective: "Ask the parent for the fixture value.".into(),
             model: None,
@@ -878,6 +880,7 @@ async fn cancelling_a_running_child_cancels_its_queued_descendant_before_restart
         id: CommandId::new(),
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            context: None,
             name: None,
             objective: "Delegate the local fixture inspection.".into(),
             model: None,
@@ -1325,6 +1328,7 @@ async fn spawn_research_child(
         id: CommandId::new(),
         session_id: parent,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            context: None,
             name: None,
             objective: objective.into(),
             model: None,

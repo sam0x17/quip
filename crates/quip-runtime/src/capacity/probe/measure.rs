@@ -16,8 +16,8 @@ pub use mac::{MacMeasurement, MacProbeInputs};
 
 use super::{
     Abort, AbortAction, Answer, Calibration, GateFailure, GateRefusal, LinuxSampler, LinuxWatch,
-    MacSampler, MacWatch, Markers, Oracle, OracleError, ProbeTrigger, RecallPrompt, RecallSpec,
-    Sampler, TimeBudget,
+    MacSampler, MacWatch, Markers, Oracle, OracleError, ProbeTrigger, RecallMode, RecallPrompt,
+    RecallSpec, Sampler, TimeBudget,
     contract::{ESCALATION_WINDOW, GATE_SAMPLES},
     sample::Timed,
 };
@@ -85,6 +85,7 @@ pub trait ProbeSession: Send {
     fn ask(
         &mut self,
         prompt_tokens: u64,
+        mode: RecallMode,
     ) -> impl Future<Output = Result<Answer, OracleError>> + Send;
 }
 
@@ -109,12 +110,32 @@ impl<O: Oracle + Send> RecallSession<O> {
         &self.oracle
     }
 
-    async fn prompt(&mut self, target_tokens: u64) -> Result<RecallPrompt, OracleError> {
-        let calibration = match self.calibration {
-            Some(calibration) => calibration,
-            None => {
-                let calibration = Calibration::measure(self.oracle.provider(), &self.spec).await?;
-                *self.calibration.insert(calibration)
+    async fn prompt(
+        &mut self,
+        target_tokens: u64,
+        mode: RecallMode,
+    ) -> Result<RecallPrompt, OracleError> {
+        // Image token costs are estimates. The trial counts text,
+        // framing and tools exactly. The ordinary benchmark and warmup
+        // keep their worst-case image.
+        let text_only;
+        let spec = if mode == RecallMode::FullContext {
+            text_only = RecallSpec {
+                image: None,
+                ..self.spec.clone()
+            };
+            &text_only
+        } else {
+            &self.spec
+        };
+        let calibration = match (mode, self.calibration) {
+            (RecallMode::Benchmark, Some(calibration)) => calibration,
+            _ => {
+                let measured = Calibration::measure_for(self.oracle.provider(), spec, mode).await?;
+                if mode == RecallMode::Benchmark {
+                    self.calibration = Some(measured);
+                }
+                measured
             }
         };
         let target = if target_tokens == 0 {
@@ -124,14 +145,7 @@ impl<O: Oracle + Send> RecallSession<O> {
         };
         let markers = Markers::random()
             .map_err(|error| OracleError::Backend(format!("could not draw markers: {error}")))?;
-        RecallPrompt::build(
-            self.oracle.provider(),
-            &self.spec,
-            &calibration,
-            markers,
-            target,
-        )
-        .await
+        RecallPrompt::build(self.oracle.provider(), spec, &calibration, markers, target).await
     }
 }
 
@@ -144,12 +158,12 @@ where
         // Sizing the warmup counts tokens, which llama.cpp's router does
         // only for a loaded model.
         self.oracle.ready_to_count().await?;
-        let warmup = self.prompt(0).await?;
+        let warmup = self.prompt(0, RecallMode::Benchmark).await?;
         Ok(self.oracle.load(&warmup).await?.into())
     }
 
-    async fn ask(&mut self, prompt_tokens: u64) -> Result<Answer, OracleError> {
-        let prompt = self.prompt(prompt_tokens).await?;
+    async fn ask(&mut self, prompt_tokens: u64, mode: RecallMode) -> Result<Answer, OracleError> {
+        let prompt = self.prompt(prompt_tokens, mode).await?;
         self.oracle.ask(&prompt).await
     }
 }
@@ -301,6 +315,67 @@ pub struct ProbeResult {
     pub method_summary: String,
 }
 
+impl ProbeResult {
+    /// A trial measures one request. It supplies no memory fit,
+    /// alternative proposals, or recommendation for ordinary use.
+    fn full_context(
+        offload: bool,
+        quantization: Option<String>,
+        steps: Vec<ProbeStep>,
+        conditions: ProbeConditions,
+    ) -> Self {
+        Self {
+            context_tokens: quip_types::FULL_CONTEXT_TOKENS,
+            output_tokens: quip_types::FULL_CONTEXT_OUTPUT,
+            instances: 1,
+            recommended_instances: 1,
+            ple_ssd_offload: offload,
+            quantization,
+            validated: true,
+            limited_by: "explicit 1M trial".into(),
+            reasons: Vec::new(),
+            alternatives: Vec::new(),
+            quantizations: Vec::new(),
+            steps,
+            conditions,
+            memory_model: None,
+            vram_model: None,
+            method_label: "full context".into(),
+            method_summary: "one sequence, four markers with the full reply budget".into(),
+        }
+    }
+}
+
+/// A successful backend trial needs both usage counts. Never infer either
+/// count from the requested target or the supplied limit.
+fn full_context_usage(answer: &Answer) -> Result<crate::capacity::FullContextUsage, End> {
+    use quip_types::{FULL_CONTEXT_MAX_INPUT, FULL_CONTEXT_MIN_INPUT, FULL_CONTEXT_OUTPUT};
+    if !(FULL_CONTEXT_MIN_INPUT..=FULL_CONTEXT_MAX_INPUT).contains(&answer.counted_tokens) {
+        return Err(End::Failed(format!(
+            "The backend counted {} prompt tokens. The 1M trial needs 1,014,927 to 1,015,808 with room for a 32,768-token reply.",
+            answer.counted_tokens
+        )));
+    }
+    let Some(backend_input) = answer.prompt_tokens.filter(|n| *n == answer.counted_tokens) else {
+        return Err(End::Failed(
+            "The backend did not confirm the exact prompt token count.".into(),
+        ));
+    };
+    let Some(generated) = answer
+        .output_tokens
+        .filter(|n| (1..=u64::from(FULL_CONTEXT_OUTPUT)).contains(n))
+    else {
+        return Err(End::Failed(
+            "The backend did not confirm a valid output token count.".into(),
+        ));
+    };
+    Ok(crate::capacity::FullContextUsage {
+        backend_input,
+        output_limit: FULL_CONTEXT_OUTPUT,
+        generated,
+    })
+}
+
 /// How a measurement ended.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Measured {
@@ -336,6 +411,8 @@ pub struct MeasureContext<'a> {
     pub run_id: &'a str,
     pub trigger: ProbeTrigger,
     pub profile: &'a CapacityProfile,
+    /// A single full-window trial that may only write a separate report.
+    pub full_context: bool,
     pub cancel: ProbeCancel,
     /// Measurements of an earlier run of this profile that may be reused.
     pub reusable: Option<ProbeMeasurements>,

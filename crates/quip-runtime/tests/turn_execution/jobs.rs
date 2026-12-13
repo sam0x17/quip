@@ -173,6 +173,7 @@ async fn spawn_shared_child(
         id: CommandId::new(),
         session_id: parent,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            context: None,
             name: None,
             objective: objective.into(),
             model: None,

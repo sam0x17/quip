@@ -108,6 +108,7 @@ fn the_request_follows_the_flags() {
             include_offload: true,
             trigger: CapacityTrigger::Explicit,
             allow_partial_offload: false,
+            full_context: false,
         }
     );
     let CapacityCommand::Start(request) =
@@ -116,6 +117,25 @@ fn the_request_follows_the_flags() {
         panic!("a start");
     };
     assert!(request.allow_partial_offload);
+    assert!(!request.full_context);
+    let args = parse(&["--full-context"]).unwrap();
+    let CapacityCommand::Start(request) = start_command(&args) else {
+        panic!("expected a start")
+    };
+    assert!(request.full_context && request.dry_run);
+    assert!(!request.allow_partial_offload && !request.include_offload);
+    assert_eq!(specific_request(&args), Some("`--full-context`"));
+    for option in [
+        "--allow-partial-offload",
+        "--include-offload",
+        "--status",
+        "--plan",
+        "--unpin",
+        "--resume",
+        "--instances-only",
+    ] {
+        assert!(parse(&["--full-context", option]).is_err());
+    }
     assert_eq!(
         start_command(&parse(&["--apply", "r7", "--at-request-boundary"]).unwrap()),
         CapacityCommand::Apply(CapacityApplyRequest {
@@ -590,6 +610,28 @@ async fn a_running_probe_is_followed_and_cancel_needs_one() {
     );
 }
 
+#[tokio::test]
+async fn the_trial_never_advertises_an_installable_candidate() {
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        ended(CapacityPhase::Proposed, "ordinary proposal"),
+    ];
+    let trial = follow(
+        &["--full-context", "--dry-run"],
+        replies,
+        Mode::Lines,
+        Presses(0),
+    )
+    .await;
+    assert!(
+        !trial
+            .lines
+            .iter()
+            .any(|line| line.contains("--apply") || line.contains("ordinary proposal"))
+    );
+}
+
 /// The daemon's refusal of a start while another probe runs.
 fn busy() -> Refused {
     Refused {
@@ -612,6 +654,7 @@ async fn another_clients_probe_is_followed_only_when_it_does_what_was_asked() {
         &["--context-only"],
         &["--include-offload"],
         &["--allow-partial-offload"],
+        &["--full-context"],
     ] {
         let followed = attempt(args, vec![Ok(measuring())], Mode::Lines, Presses(0)).await;
         assert_eq!(exit_status(&followed.result), Some(3), "{args:?}");
@@ -884,39 +927,7 @@ async fn partial_offload_is_for_llama_and_its_result_says_how_to_use_it() {
         reason: Some(reason.into()),
         resident_bytes: None,
     };
-    let mut report: quip_runtime::capacity::CapacityProbeReport =
-        serde_json::from_value(serde_json::json!({
-            "schema_version": quip_runtime::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
-            "run_id": "r1",
-            "probe_version": 1,
-            "build": "quip 0.1.0 (unknown)",
-            "measured_at_ms": 1,
-            "duration_ms": 1,
-            "profile": {
-                "host": "sha256:host",
-                "backend": "llama.cpp",
-                "backend_revision": "b13085",
-                "model": "qwen4-abliterated",
-                "weights": "Q3_K_M",
-                "instances": 1,
-                "ple_ssd_offload": false,
-            },
-            "host_facts": [],
-            "conditions": {},
-            "steps": [],
-            "decision": {
-                "context_tokens": 184_320,
-                "output_tokens": 23_040,
-                "instances": 1,
-                "parallel": 1,
-                "ple_ssd_offload": false,
-                "limited_by": "GPU memory",
-                "reasons": [],
-            },
-            "alternatives": [],
-            "quantizations": [],
-        }))
-        .unwrap();
+    let mut report = sample_probe_report();
     assert_eq!(partial_offload_text(&report), None);
     report.alternatives.push(alternative(
         "with CPU spill: 262,144 passed, recall exact, decode 65 tokens/s at depth (−40%)",
@@ -934,4 +945,79 @@ async fn partial_offload_is_for_llama_and_its_result_says_how_to_use_it() {
         "Partial offload: with CPU spill: 262,144 did not load. The receipt keeps 184,320 \
          tokens, measured entirely on the GPU."
     );
+}
+
+fn sample_probe_report() -> quip_runtime::capacity::CapacityProbeReport {
+    serde_json::from_value(serde_json::json!({
+        "schema_version": quip_runtime::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+        "run_id": "r1",
+        "probe_version": 1,
+        "build": "quip 0.1.0 (unknown)",
+        "measured_at_ms": 1,
+        "duration_ms": 1,
+        "profile": {
+            "host": "sha256:host",
+            "backend": "llama.cpp",
+            "backend_revision": "b13085",
+            "model": "qwen4-abliterated",
+            "weights": "Q3_K_M",
+            "instances": 1,
+            "ple_ssd_offload": false,
+        },
+        "host_facts": [],
+        "conditions": {},
+        "steps": [],
+        "decision": {
+            "context_tokens": 184_320,
+            "output_tokens": 23_040,
+            "instances": 1,
+            "parallel": 1,
+            "ple_ssd_offload": false,
+            "limited_by": "GPU memory",
+            "reasons": [],
+        },
+        "alternatives": [],
+        "quantizations": [],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn full_context_requires_exact_input_and_the_entire_reply_budget() {
+    let mut report = sample_probe_report();
+    // An older daemon can propose a perfectly valid ordinary receipt
+    // after ignoring the trial flag. Only a deep validation can succeed.
+    use quip_runtime::capacity::{ProbeStep, ProbeStepKind, ProbeStepOutcome};
+    assert!(check_full_context(&report).is_err());
+    let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
+    step.context_tokens = Some(1_048_576);
+    step.prompt_tokens = Some(32_768);
+    report.steps.push(step.clone());
+    assert!(check_full_context(&report).is_err());
+    report.decision.context_tokens = quip_types::FULL_CONTEXT_TOKENS;
+    report.decision.output_tokens = quip_types::FULL_CONTEXT_OUTPUT;
+    step.prompt_tokens = Some(1_047_552);
+    report.steps.push(step.clone());
+    assert!(check_full_context(&report).is_err());
+    for (input, output, received, generated, pass) in [
+        (1_047_552, 256, 1_047_552, 256, false),
+        (1_015_809, 32_768, 1_015_809, 31, false),
+        (1_014_926, 32_768, 1_014_926, 31, false),
+        (1_014_927, 32_768, 1_014_926, 31, false),
+        (1_014_927, 32_768, 1_014_927, 0, false),
+        (1_014_927, 32_768, 1_014_927, 31, true),
+        (1_015_808, 32_768, 1_015_808, 31, true),
+    ] {
+        step.prompt_tokens = Some(input);
+        step.full_context = Some(quip_runtime::capacity::FullContextUsage {
+            backend_input: received,
+            output_limit: output,
+            generated,
+        });
+        report.steps.push(step.clone());
+        assert_eq!(check_full_context(&report).is_ok(), pass);
+    }
+    step.outcome = ProbeStepOutcome::RecallFailed;
+    report.steps.push(step);
+    assert!(check_full_context(&report).is_err());
 }
