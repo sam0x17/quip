@@ -542,6 +542,12 @@ impl Fixture {
             )
             .unwrap();
         }
+        // No explicit name. Discovery must keep the basename of HOME private.
+        std::fs::write(
+            fixture.marked("home").join("SKILL.md"),
+            "---\ndescription: A skill at the captured root.\n---\nNothing to do.\n",
+        )
+        .unwrap();
         let agent = fixture
             .marked("home")
             .join(format!("agent-{}", fixture.markers.agent));
@@ -752,6 +758,7 @@ done
             prompt_paths: vec!["~/prompts".into()],
             ..Settings::default()
         };
+        settings.skills.additional_dirs.push("~/".into());
         settings.mcp.servers.insert(
             "probe".into(),
             McpServerSettings::Stdio {
@@ -1664,7 +1671,20 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
         "~/.agents/skills/privacy-home/SKILL.md",
         "quip-resource://codex/skills/privacy-codex/SKILL.md",
         "quip-resource://claude/skills/privacy-claude/SKILL.md",
+        "~/SKILL.md",
     ];
+    assert!(
+        resources
+            .skills
+            .iter()
+            .any(|skill| skill.path == "~/SKILL.md" && skill.name == "home-skill"),
+        "{resources:?}"
+    );
+    assert_clean(
+        "the resource inventory",
+        &serde_json::to_vec(&resources).unwrap(),
+        &fixture.markers.values(),
+    );
     assert!(
         resources.instructions.iter().any(|path| path == AGENT),
         "{resources:?}"

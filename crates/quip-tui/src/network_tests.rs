@@ -6440,27 +6440,23 @@ async fn a_reply_to_a_short_id_names_that_message_and_is_never_sent_unbound() {
         );
         open.item.mail.id = id("0193f2a4-7c2f-7e00-8a01-99aa00bb11cc");
         let answered_id = answered.item.mail.id;
-        let inbox = vec![open, answered];
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
+            // Short pages can still hide both an older match and a second
+            // match for an otherwise unique prefix.
             for _ in 0..3 {
-                let request = read_request(&mut stream).await;
-                assert!(
-                    matches!(
-                        request.action,
-                        ClientAction::ReadAgentInbox { session_id, unread_only: false, .. }
-                            if session_id == root
-                    ),
-                    "{:?}",
-                    request.action
-                );
-                reply(
-                    &mut stream,
-                    &request,
-                    ServerResult::AgentInbox(inbox.clone()),
-                )
-                .await;
+                for (cursor, page) in [
+                    (None, vec![open.clone()]),
+                    (Some(20), vec![answered.clone()]),
+                    (Some(10), vec![]),
+                ] {
+                    let request = read_request(&mut stream).await;
+                    assert!(matches!(request.action, ClientAction::ReadAgentInbox {
+                        session_id, before, unread_only: false, newest_first: true, ..
+                    } if session_id == root && before == cursor));
+                    reply(&mut stream, &request, ServerResult::AgentInbox(page)).await;
+                }
             }
             // The answered question is named in full, so the daemon refuses
             // a second answer instead of binding it to another question.
@@ -6500,6 +6496,55 @@ async fn a_reply_to_a_short_id_names_that_message_and_is_never_sent_unbound() {
         );
         agents_command(&mut worker, chat, "reply 3c4d5e6f Also drop the shim.").await;
         assert!(next_error(&mut rx).await.contains("already has an answer"));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_short_id_hit_is_not_enough_when_the_inbox_search_is_incomplete() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let root = chat.id;
+        let sender = SessionId::new();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut cursor = None;
+            for sequence in (2..=super::agents::MAIL_PAGES as u64 + 1).rev() {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(request.action, ClientAction::ReadAgentInbox {
+                    session_id, before, unread_only: false, newest_first: true, ..
+                } if session_id == root && before == cursor));
+                let mut item = inbox_item(
+                    sender,
+                    root,
+                    (MailKind::Question, AgentMailOrigin::Agent),
+                    "Ready?",
+                    (sequence, MailState::Pending),
+                );
+                item.item.mail.id = if cursor.is_none() {
+                    "0193f2a4-7c1e-7d3a-9b2f-1a2b3c4d5e6f".parse().unwrap()
+                } else {
+                    format!("0193f2a4-7c1e-7d3a-9b2f-{sequence:012x}")
+                        .parse()
+                        .unwrap()
+                };
+                cursor = Some(sequence);
+                reply(&mut stream, &request, ServerResult::AgentInbox(vec![item])).await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        agents_command(&mut worker, chat, "reply 3c4d5e6f Yes.").await;
+        assert_eq!(
+            next_error(&mut rx).await,
+            "Inbox too large to check this short ID. Use the full message ID."
+        );
         server.await.unwrap();
     })
     .await

@@ -12,7 +12,11 @@ const AGENT: &str = "quip-resource://agent";
 /// The captured roots for a session. Their labels can appear in prompts and
 /// tool results. Only discovery and file access use the original paths.
 #[derive(Clone, Debug, Default)]
-pub struct ResourceLabels(Vec<(PathBuf, &'static str)>);
+pub struct ResourceLabels {
+    roots: Vec<(PathBuf, &'static str)>,
+    // Display only. Native reads always resolve against the captured paths.
+    skill_aliases: Vec<(PathBuf, &'static str)>,
+}
 
 impl ResourceLabels {
     /// Hide overrides even below the home directory. An ordinary `~/...`
@@ -23,7 +27,7 @@ impl ResourceLabels {
         claude: Option<&Path>,
         agent: Option<&Path>,
     ) -> Self {
-        let mut roots: Vec<_> = [
+        let roots = [
             (home, "~"),
             (codex.filter(|p| !under_home(home, p, ".codex")), CODEX),
             (claude.filter(|p| !under_home(home, p, ".claude")), CLAUDE),
@@ -32,9 +36,10 @@ impl ResourceLabels {
         .into_iter()
         .filter_map(|(root, label)| Some((root?.to_owned(), label)))
         .collect();
-        // When two roots coincide, prefer the first (in particular, HOME).
-        roots.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-        Self(roots)
+        Self {
+            roots,
+            skill_aliases: Vec::new(),
+        }
     }
 
     /// Discovery and the native file tools must agree even on a relative
@@ -61,7 +66,7 @@ impl ResourceLabels {
     }
 
     fn root(&self, label: &str) -> Option<&Path> {
-        self.0
+        self.roots
             .iter()
             .find(|(_, name)| *name == label)
             .map(|(root, _)| root.as_path())
@@ -75,6 +80,48 @@ impl ResourceLabels {
     /// Expand `~/` in a configured prompt path.
     pub fn expand(&self, path: &Path) -> PathBuf {
         expand_home(self.root("~"), path)
+    }
+
+    /// Capture canonical spellings once per discovery, including a missing
+    /// root's name under a linked parent for broken-link diagnostics.
+    pub(crate) fn add_skill_aliases(
+        &mut self,
+        cancellation: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), crate::skills::SkillError> {
+        for (root, label) in &self.roots {
+            if !root.is_absolute() {
+                continue;
+            }
+            crate::skills::check_cancelled(cancellation)?;
+            let canonical = match root.canonicalize() {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+                        continue;
+                    };
+                    crate::skills::check_cancelled(cancellation)?;
+                    let Ok(parent) = parent.canonicalize() else {
+                        continue;
+                    };
+                    parent.join(name)
+                }
+                Err(_) => continue,
+            };
+            if &canonical != root {
+                self.skill_aliases.push((canonical, *label));
+            }
+        }
+        Ok(())
+    }
+
+    // The longest prefix wins. On ties prefer the first captured spelling
+    // (in particular HOME) to a canonical alias.
+    fn display_root(&self, path: &Path) -> Option<&(PathBuf, &'static str)> {
+        self.roots
+            .iter()
+            .chain(&self.skill_aliases)
+            .filter(|(root, _)| path.starts_with(root))
+            .min_by_key(|(root, _)| std::cmp::Reverse(root.components().count()))
     }
 
     /// A link to a single Markdown file can have unrelated files beside
@@ -93,7 +140,7 @@ impl ResourceLabels {
         if !is_link {
             return Some(label);
         }
-        if let Some(target) = self.shorten(canonical) {
+        if let Some(target) = self.link_target(origin, canonical) {
             return Some(target);
         }
         let escaped = spelling.replace('%', "%25").replace('/', "%2F");
@@ -134,7 +181,7 @@ impl ResourceLabels {
 
     #[cfg(feature = "native")]
     fn resolve_root(&self, path: &str) -> Option<PathBuf> {
-        self.0.iter().find_map(|(root, label)| {
+        self.roots.iter().find_map(|(root, label)| {
             if *label == "~" || !root.is_absolute() {
                 return None;
             }
@@ -151,12 +198,27 @@ impl ResourceLabels {
         })
     }
 
-    /// Suppress an unresolved link target outside its captured root. A
-    /// canonical parent may spell the same private directory differently.
+    /// Keep a captured directory's own basename out of skill metadata.
+    /// Children still take their names from the directory where they were found.
+    pub(crate) fn skill_directory_name<'a>(&self, directory: &'a Path) -> Option<&'a str> {
+        if let Some((root, label)) = self.display_root(directory)
+            && root == directory
+        {
+            return Some(match *label {
+                CODEX => "codex-skill",
+                CLAUDE => "claude-skill",
+                AGENT => "agent-skill",
+                _ => "home-skill",
+            });
+        }
+        directory.file_name()?.to_str()
+    }
+
+    /// Suppress a link target outside its captured root. A canonical parent
+    /// may spell the same private directory differently, even under HOME.
     pub(crate) fn link_target(&self, link: &Path, target: &Path) -> Option<PathBuf> {
-        let label = |path: &Path| self.0.iter().find(|(root, _)| path.starts_with(root));
-        if let Some(root) = label(link)
-            && label(target) != Some(root)
+        if let Some(root) = self.display_root(link)
+            && self.display_root(target) != Some(root)
         {
             return None;
         }
@@ -164,14 +226,13 @@ impl ResourceLabels {
     }
 
     pub(crate) fn shorten(&self, path: &Path) -> Option<PathBuf> {
-        self.0.iter().find_map(|(root, label)| {
-            let tail = path.strip_prefix(root).ok()?;
-            let mut short = PathBuf::from(label);
-            if !tail.as_os_str().is_empty() {
-                short.push(tail);
-            }
-            Some(short)
-        })
+        let (root, label) = self.display_root(path)?;
+        let tail = path.strip_prefix(root).ok()?;
+        let mut short = PathBuf::from(label);
+        if !tail.as_os_str().is_empty() {
+            short.push(tail);
+        }
+        Some(short)
     }
 
     /// Abbreviate a resource path component by component.
@@ -207,6 +268,58 @@ fn expand_home(home: Option<&Path>, path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_link_within_one_override_keeps_the_targets_label() {
+        let labels = ResourceLabels::new(
+            Some(Path::new("/home/test")),
+            Some(Path::new("/home/test/private")),
+            None,
+            None,
+        );
+        let source = labels
+            .skill_path(
+                Path::new("/home/test/private/skills/demo/SKILL.md"),
+                Path::new("/home/test/private/shared/instructions.md"),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            source,
+            Path::new("quip-resource://codex/shared/instructions.md")
+        );
+    }
+
+    #[test]
+    fn a_missing_override_under_a_linked_parent_stays_private() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        std::fs::create_dir(home.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", home.join("alias")).unwrap();
+        let root = home.join("alias/private-missing");
+        let mut labels = ResourceLabels::new(Some(&home), Some(&root), None, None);
+        labels
+            .add_skill_aliases(&std::sync::atomic::AtomicBool::new(false))
+            .unwrap();
+        let target = home.join("real/private-missing/gone");
+        assert_eq!(labels.link_target(&home.join("link"), &target), None);
+        assert_eq!(
+            labels.path(&target),
+            Path::new("quip-resource://codex/gone")
+        );
+    }
+
+    #[test]
+    fn a_link_outside_all_captured_roots_keeps_its_absolute_target() {
+        let labels = ResourceLabels::new(Some(Path::new("/home/test")), None, None, None);
+        let target = Path::new("/shared/instructions.md");
+        assert_eq!(
+            labels
+                .skill_path(Path::new("/project/demo/SKILL.md"), target, true)
+                .as_deref(),
+            Some(target)
+        );
+    }
 
     #[test]
     fn labels_hide_nested_overrides_and_respect_component_boundaries() {

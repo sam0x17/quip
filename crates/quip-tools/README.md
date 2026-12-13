@@ -325,9 +325,12 @@ entries and `node_modules` are skipped; `.gitignore`, `.ignore` and
 `.fdignore` apply, parent directories first; and directories and ignore files
 that cannot be read and symlinks that cannot be followed are passed over
 without a diagnostic. Project roots stop at a quarter of each traversal limit,
-and the skill limits count only skills that load. In every root, a skill
-without a `name` takes the name of the directory discovery found it in, before
-symlinks are resolved. Duplicate names keep the earlier source, and a skill
+and the skill limits count only skills that load. A skill without a `name`
+takes the name of the directory discovery found it in, before symlinks are
+resolved. When that directory is itself a captured root, Quip uses
+`home-skill`, `codex-skill`, `claude-skill` or `agent-skill` to keep the
+private directory name out of the index and inventory.
+Duplicate names keep the earlier source, and a skill
 that shadows a built-in one is not reported; canonical inode identity
 deduplicates symlinks and hard links. A later copy of the loaded skill is not
 reported either: the same bytes, from the same plugin or none, and for a

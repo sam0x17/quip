@@ -88,7 +88,7 @@ pub fn discover_with_labels(
             "skill home and config paths must be absolute",
         ));
     }
-    let catalog = SkillCatalog {
+    let mut catalog = SkillCatalog {
         skills: Vec::new(),
         diagnostics: Vec::new(),
         omitted_diagnostics: 0,
@@ -106,6 +106,7 @@ pub fn discover_with_labels(
             "too many configured skill paths or disabled names",
         ));
     }
+    catalog.labels.add_skill_aliases(cancellation)?;
     let mut walker = Walker::new(catalog, settings, limits, cancellation);
     let mut roots = Vec::new();
     for path in &settings.additional_dirs {
@@ -967,12 +968,11 @@ impl Walker<'_> {
         if !self.files.insert(identity) {
             return Ok(());
         }
-        // A skill without a `name` is named by the directory it was found
-        // in, not the one a symbolic link leads to.
+        // Use the public name of the directory where discovery found the skill,
+        // before following any symbolic links.
         let fallback = origin
             .parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str());
+            .and_then(|directory| self.catalog.labels.skill_directory_name(directory));
         let (metadata, fingerprint, header_digest) =
             files::inspect(&path, fallback, self.limits.max_frontmatter_bytes)?;
         super::check_cancelled(self.cancellation)?;
@@ -981,7 +981,20 @@ impl Walker<'_> {
         {
             return Err(SkillError::Changed);
         }
-        if self.settings.disabled_skills.contains(&metadata.name) {
+        let disabled = &self.settings.disabled_skills;
+        if disabled.contains(&metadata.name) {
+            return Ok(());
+        }
+        // An unnamed skill at a captured root used to take the directory's
+        // basename. Honor existing exclusions without publishing that name.
+        if metadata.implicit_name
+            && let Some(previous) = origin
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+            && previous != metadata.name
+            && disabled.iter().any(|name| name == previous)
+        {
             return Ok(());
         }
         if let Some(winner) = self.names.get(&metadata.name).cloned() {

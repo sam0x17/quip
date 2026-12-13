@@ -147,7 +147,10 @@ chat and each direct child. It includes questions the model read but
 still owes an answer. Tests cover more than 100 messages, a short
 page, a repeated cursor and mail from other senders. If 20 pages
 leave the count uncertain, the list says the inbox is too large to
-count. A store test checks that a pending external reply cannot move
+count. Short IDs in `/agents reply` use the same page checks. A short
+inbox page can have older mail behind it. Quip asks for the full ID if
+it cannot confirm a unique match before the page limit.
+A store test checks that a pending external reply cannot move
 the cursor past unread child mail when a page fills its byte limit.
 A live mail run still needs verification.
 
@@ -1832,6 +1835,9 @@ locations for overridden roots and the compatible agent directory.
 The native file readers follow these locations without redirecting
 ordinary home paths. Tests cover decoy files under the home directory,
 linked skills, broken links and warnings at the traversal path limit.
+A linked skill keeps its private target out of the index even through a
+directory alias. An unnamed skill at a captured root gets a generic
+name so its folder name stays private.
 The privacy suite checks the labels in model requests and looks for the
 original directory markers in socket traffic, live journal pages, values,
 events and exports. Resource loading and duplicate checks keep the original

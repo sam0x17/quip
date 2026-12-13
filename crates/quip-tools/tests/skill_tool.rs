@@ -486,16 +486,29 @@ async fn a_link_to_just_the_skill_file_keeps_the_targets_siblings() {
     use quip_tools::{ResourceLabels, skills::discover_with_labels};
     use std::{fs, os::unix::fs::symlink, sync::atomic::AtomicBool};
 
-    for outside in [false, true] {
+    for folder in ["external", "shared", "real/private-location/shared"] {
         let mut fixture = common::Fixture::new();
         let external = tempfile::tempdir().unwrap();
-        let home = fixture.root.path();
-        let root = home.join("private-location");
+        // Use a canonical HOME even on systems where the temporary directory
+        // runs through a symlink. Only the override has a linked ancestor.
+        let home = &fixture.context.cwd;
+        fixture.context.environment.retain(|(key, _)| key != "HOME");
+        fixture
+            .context
+            .environment
+            .push(("HOME".into(), home.as_os_str().into()));
+        fs::create_dir(home.join("real")).unwrap();
+        symlink("real", home.join("alias")).unwrap();
+        let root = home.join("alias/private-location");
         let origin = root.join("skills/percent%2Fname/SKILL.md");
         fs::create_dir_all(origin.parent().unwrap()).unwrap();
         let target = skill(
-            if outside { external.path() } else { home },
-            "shared",
+            if folder == "external" {
+                external.path()
+            } else {
+                home
+            },
+            folder,
             "Read notes.txt",
         );
         let renamed = target.with_file_name("instructions.md");
@@ -538,7 +551,15 @@ async fn a_link_to_just_the_skill_file_keeps_the_targets_siblings() {
         let location = loaded.structured_content["skill"]["source_path"]
             .as_str()
             .unwrap();
-        assert!(!location.contains("private-location"));
+        assert!(location.starts_with("quip-resource://linked-skill/"));
+        let index = catalog.prompt_index().unwrap();
+        assert!(index.contains(location), "{index}");
+        assert!(!index.contains("private-location"), "{index}");
+        assert!(
+            !serde_json::to_string(&loaded)
+                .unwrap()
+                .contains("private-location")
+        );
         assert!(!location.contains(external.path().to_str().unwrap()));
         let source = fixture
             .call("read", serde_json::json!({"path":location}))
@@ -551,20 +572,113 @@ async fn a_link_to_just_the_skill_file_keeps_the_targets_siblings() {
             .await
             .unwrap();
         assert!(common::text(&output).contains("from canonical skill"));
-        if outside {
-            fs::remove_file(&origin).unwrap();
-            symlink(
-                skill(external.path(), "replacement", "Read different notes"),
-                &origin,
+        fs::remove_file(&origin).unwrap();
+        symlink(
+            skill(external.path(), "replacement", "Read different notes"),
+            &origin,
+        )
+        .unwrap();
+        fs::write(external.path().join("replacement/notes.txt"), "other").unwrap();
+        assert!(
+            fixture
+                .call("read", serde_json::json!({"path":notes}))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn links_into_a_private_override_hide_its_canonical_spelling() {
+    use quip_tools::{ResourceLabels, skills::discover_with_labels};
+    use serde_json::json;
+    use std::{fs, os::unix::fs::symlink, sync::atomic::AtomicBool};
+
+    for outside_home in [false, true] {
+        let mut fixture = common::Fixture::new();
+        let home = &fixture.context.cwd;
+        let outside = tempfile::tempdir().unwrap();
+        let base = if outside_home {
+            outside.path().to_owned()
+        } else {
+            home.join(".agents/skills")
+        };
+        fs::create_dir(home.join("real")).unwrap();
+        symlink("real", home.join("alias")).unwrap();
+        let root = home.join("alias/private-override");
+        let target = skill(&root, "shared", "Read notes.txt");
+        let renamed = target.with_file_name("instructions.md");
+        fs::rename(&target, &renamed).unwrap();
+        fs::write(renamed.with_file_name("notes.txt"), "from the target").unwrap();
+        let origin = base.join("demo/SKILL.md");
+        fs::create_dir_all(origin.parent().unwrap()).unwrap();
+        symlink(&renamed, &origin).unwrap();
+        fs::write(origin.with_file_name("notes.txt"), "decoy").unwrap();
+        // A broken link can spell the override exactly as the filesystem does.
+        let broken = base.join("broken");
+        fs::create_dir(&broken).unwrap();
+        symlink(
+            renamed.canonicalize().unwrap().with_file_name("absent.md"),
+            broken.join("SKILL.md"),
+        )
+        .unwrap();
+
+        let mut settings = SkillSettings::default();
+        settings.additional_dirs.push(broken);
+        if outside_home {
+            settings.additional_dirs.push(base.join("demo"));
+        }
+        let environment = &mut fixture.context.environment;
+        environment.retain(|(key, _)| key != "HOME");
+        environment.push(("HOME".into(), home.as_os_str().into()));
+        environment.push(("CODEX_HOME".into(), root.into_os_string()));
+        let paths = SkillPaths::from_environment_snapshot(environment)
+            .unwrap()
+            .unwrap();
+        let catalog = discover_with_labels(
+            &paths,
+            &settings,
+            &DiscoveryLimits::default(),
+            &AtomicBool::new(false),
+            ResourceLabels::from_snapshot(environment, home),
+        )
+        .unwrap();
+        assert_eq!(catalog.diagnostics.len(), 1);
+        assert!(catalog.diagnostics[0].message.contains("broken link"));
+        let loaded = catalog
+            .load_tool(
+                json!({"name":"editing"}),
+                Invocation::Model,
+                &[],
+                &Artifacts::default(),
+                &Cancellation::new(),
             )
             .unwrap();
-            fs::write(external.path().join("replacement/notes.txt"), "other").unwrap();
-            assert!(
-                fixture
-                    .call("read", serde_json::json!({"path":notes}))
-                    .await
-                    .is_err()
-            );
+        let source = loaded.structured_content["skill"]["source_path"]
+            .as_str()
+            .unwrap();
+        let index = catalog.prompt_index().unwrap();
+        assert!(index.contains(source));
+        for text in [
+            index,
+            serde_json::to_string(&catalog).unwrap(),
+            serde_json::to_string(&loaded).unwrap(),
+        ] {
+            assert!(!text.contains("private-override"), "{text}");
+        }
+        let notes = Path::new(source).with_file_name("notes.txt");
+        let read = fixture.call("read", json!({"path":notes})).await.unwrap();
+        assert!(common::text(&read).contains("from the target"));
+
+        fs::remove_file(&origin).unwrap();
+        symlink(skill(outside.path(), "new", "Different skill"), &origin).unwrap();
+        assert!(catalog.load("editing", Invocation::Model).is_err());
+        if outside_home {
+            // An unlabelled origin advertises the original target directly.
+            let read = fixture.call("read", json!({"path":notes})).await.unwrap();
+            assert!(common::text(&read).contains("from the target"));
+        } else {
+            assert!(fixture.call("read", json!({"path":notes})).await.is_err());
         }
     }
 }

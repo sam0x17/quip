@@ -666,22 +666,18 @@ impl Worker {
         word: &str,
     ) -> Result<Option<MailId>, TuiError> {
         let mut found = Vec::new();
-        let mut before = None;
-        for _ in 0..MAIL_PAGES {
-            let page = self.inbox_page(chat, false, before, 100).await?;
-            found.extend(
-                page.iter()
-                    .map(|item| &item.item.mail)
-                    .filter(|mail| {
-                        from.is_none_or(|from| mail.from == from)
-                            && agents::names_mail(mail.id, word)
-                    })
-                    .map(|mail| mail.id),
-            );
-            match page.last() {
-                Some(last) if page.len() == 100 => before = Some(last.item.sequence),
-                _ => break,
-            }
+        let complete = self
+            .scan_inbox(chat, false, |item| {
+                let mail = &item.item.mail;
+                if from.is_none_or(|from| mail.from == from) && agents::names_mail(mail.id, word) {
+                    found.push(mail.id);
+                }
+            })
+            .await?;
+        if !complete {
+            return Err(TuiError::Message(
+                "Inbox too large to check this short ID. Use the full message ID.".into(),
+            ));
         }
         match found.as_slice() {
             [] => Ok(None),
@@ -781,25 +777,11 @@ impl Worker {
         if counts.is_empty() {
             return Ok(Some(counts));
         }
-        let mut before = None;
-        // A byte limit can end a page early, even with older mail left.
-        for _ in 0..MAIL_PAGES {
-            let page = self.inbox_page(recipient, true, before, 100).await?;
-            if page.is_empty() {
-                return Ok(Some(counts));
-            }
-            for item in page {
-                let sequence = item.item.sequence;
+        let complete = self
+            .scan_inbox(recipient, true, |item| {
                 let mail = &item.item.mail;
-                if mail.to != recipient
-                    || sequence == 0
-                    || before.is_some_and(|end| sequence >= end)
-                {
-                    return Err(TuiError::Message("Unexpected agent inbox page.".into()));
-                }
-                before = Some(sequence);
                 let Some(count) = counts.get_mut(&mail.from) else {
-                    continue;
+                    return;
                 };
                 if item.state.as_ref().is_some_and(MailState::unread) {
                     count.unread += 1;
@@ -812,12 +794,41 @@ impl Worker {
                 {
                     count.questions += 1;
                 }
+            })
+            .await?;
+        Ok(complete.then_some(counts))
+    }
+
+    /// A byte limit can end a page early, even with older mail left.
+    /// Only a complete scan proves the counts or that a short ID is unique.
+    async fn scan_inbox(
+        &mut self,
+        recipient: SessionId,
+        unread_only: bool,
+        mut visit: impl FnMut(AgentInboxItem),
+    ) -> Result<bool, TuiError> {
+        let mut before = None;
+        for _ in 0..MAIL_PAGES {
+            let page = self.inbox_page(recipient, unread_only, before, 100).await?;
+            if page.is_empty() {
+                return Ok(true);
+            }
+            for item in page {
+                let sequence = item.item.sequence;
+                if item.item.mail.to != recipient
+                    || sequence == 0
+                    || before.is_some_and(|end| sequence >= end)
+                {
+                    return Err(TuiError::Message("Unexpected agent inbox page.".into()));
+                }
+                before = Some(sequence);
+                visit(item);
             }
             if before == Some(1) {
-                return Ok(Some(counts));
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
     /// `/agents`: each direct agent with its state, why it is paused,

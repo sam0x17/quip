@@ -7013,8 +7013,10 @@ act as its parent. `/agents ask AGENT QUESTION`, `/agents tell AGENT MESSAGE`
 update and a new task, which reopens a finished agent. `/agents reply ANSWER`
 answers the chat's only open question; `/agents reply AGENT ANSWER` or
 `/agents reply MAIL_ID ANSWER` picks one, where MAIL_ID is the short ID Quip
-shows or the whole ID. A first word that looks like a mail ID but names no
-message to the chat is refused rather than sent as the answer. `/agents inbox`
+shows or the whole ID. Quip checks up to 20 inbox pages for a unique
+short ID. If older mail might contain another match, use the full ID.
+Quip refuses an unknown leading mail ID and keeps the reply unsent.
+`/agents inbox`
 shows unread mail and the questions the chat has not answered, newest first
 with each message's state, and `/agents inbox all` shows everything.
 `/agents activity [AGENT]` shows every message on the chat's edges, including
