@@ -116,7 +116,12 @@ impl Goal {
         }
         let now = now.max(attempt.started_at);
         let (verdict, _) = self.verdict(attempt, directive.clone(), now)?;
-        Ok(attempt.unchanged_retry(&item.retry, &verdict, model_failure(directive), now))
+        let mut charge =
+            attempt.unchanged_retry(&item.retry, &verdict, model_failure(directive), now);
+        if let Some(retry) = &mut charge {
+            retry.retry_not_before = retry_deadline(directive, now);
+        }
+        Ok(charge)
     }
 
     /// The runtime persists this result together with any run or mailbox
@@ -412,6 +417,7 @@ impl Goal {
         let now = now.max(attempt.started_at);
         // The verdict consumes the directive; the item keeps its failure.
         let failure = model_failure(&directive).map(str::to_owned);
+        let retry_not_before = retry_deadline(&directive, now);
         let (verdict, availability) = self.verdict(attempt, directive, now)?;
         let start = self.attempt.take().expect("validated active attempt");
         let item = self
@@ -428,6 +434,9 @@ impl Goal {
         {
             item.retry = retry;
         }
+        // Progress, pending work or a pause can waive the controller's
+        // charge. Resuming still has to respect a provider's deadline.
+        item.retry.retry_not_before = retry_not_before;
         if let Some(availability) = availability {
             item.availability = availability;
         }
@@ -479,10 +488,15 @@ impl Goal {
         let result = match directive {
             // A transient model failure leaves the work as it was: no
             // persisted verdict of its own, so any Quip reads the record.
-            AttemptDirective::Continue | AttemptDirective::TransientFailure { .. } => {
+            AttemptDirective::Continue
+            | AttemptDirective::TransientFailure { pending: None, .. } => {
                 (AttemptVerdict::Continue, None)
             }
-            AttemptDirective::Wait(reason) => (
+            AttemptDirective::Wait(reason)
+            | AttemptDirective::TransientFailure {
+                pending: Some(reason),
+                ..
+            } => (
                 AttemptVerdict::Waiting {
                     reason: reason.clone(),
                 },
@@ -658,7 +672,7 @@ impl Goal {
                     exhausted.get_or_insert(item.id);
                 }
                 WorkAvailability::Ready => {
-                    if let Some(until) = item.retry.eligible_at.filter(|until| *until > now) {
+                    if let Some(until) = item.retry.eligible_at().filter(|until| *until > now) {
                         let candidate = (until, item.id);
                         earliest_backoff = Some(
                             earliest_backoff.map_or(candidate, |old: (TimestampMs, WorkItemId)| {
@@ -768,7 +782,16 @@ impl AttemptStart {
 /// The model failure that ended an attempt, when `directive` reports one.
 fn model_failure(directive: &AttemptDirective) -> Option<&str> {
     match directive {
-        AttemptDirective::TransientFailure { error } => Some(error),
+        AttemptDirective::TransientFailure { error, .. } => Some(error),
+        _ => None,
+    }
+}
+
+fn retry_deadline(directive: &AttemptDirective, now: TimestampMs) -> Option<TimestampMs> {
+    match directive {
+        AttemptDirective::TransientFailure {
+            retry_not_before, ..
+        } => retry_not_before.filter(|at| *at > now),
         _ => None,
     }
 }
@@ -776,7 +799,7 @@ fn model_failure(directive: &AttemptDirective) -> Option<&str> {
 fn runnable(item: &WorkItem, now: TimestampMs) -> bool {
     item.availability == WorkAvailability::Ready
         && !item.retry.exhausted()
-        && item.retry.eligible_at.is_none_or(|until| now >= until)
+        && item.retry.eligible_at().is_none_or(|until| now >= until)
 }
 
 fn validate_registration(

@@ -247,6 +247,7 @@ fn updates_require_the_matching_lease_state_order_and_bounds() {
             error: "x".repeat(MAX_RETRY_ERROR_BYTES + 1),
         },
         ModelRetryUpdate::Fail {
+            retry_after_ms: None,
             attempt: 0,
             max_attempts: MAX_MODEL_RETRIES + 1,
             cause: None,
@@ -266,6 +267,7 @@ fn updates_require_the_matching_lease_state_order_and_bounds() {
             update(
                 run.lease(),
                 ModelRetryUpdate::Fail {
+                    retry_after_ms: None,
                     attempt: 1,
                     max_attempts: 2,
                     cause: None,
@@ -284,6 +286,7 @@ fn updates_require_the_matching_lease_state_order_and_bounds() {
         update(
             run.lease(),
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: 1,
                 max_attempts: 2,
                 cause: None,
@@ -347,6 +350,7 @@ fn fail_blocks_atomically_and_marks_started_tools_unknown() {
         update(
             run.lease(),
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: 1,
                 max_attempts: 2,
                 cause: Some(TransientCause::StreamReset),
@@ -370,6 +374,7 @@ fn fail_blocks_atomically_and_marks_started_tools_unknown() {
             cause: Some(TransientCause::StreamReset),
             error: "model response transport failed or timed out".into(),
             status: ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: true,
             },
         })
@@ -385,6 +390,7 @@ fn fail_blocks_atomically_and_marks_started_tools_unknown() {
         update(
             run.lease(),
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: 0,
                 max_attempts: 2,
                 cause: None,
@@ -410,6 +416,7 @@ fn fail_blocks_atomically_and_marks_started_tools_unknown() {
         update(
             run.lease(),
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: 0,
                 max_attempts: 0,
                 cause: Some(TransientCause::Connect),
@@ -423,6 +430,7 @@ fn fail_blocks_atomically_and_marks_started_tools_unknown() {
     assert_eq!(
         status(&failed),
         &ModelRetryStatus::Failed {
+            retry_not_before: None,
             final_transient: true
         }
     );
@@ -434,6 +442,7 @@ fn fail_blocks_atomically_and_marks_started_tools_unknown() {
         update(
             run.lease(),
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: 1,
                 max_attempts: 2,
                 cause: None,
@@ -446,6 +455,7 @@ fn fail_blocks_atomically_and_marks_started_tools_unknown() {
     assert_eq!(
         status(&failed),
         &ModelRetryStatus::Failed {
+            retry_not_before: None,
             final_transient: false
         }
     );
@@ -463,6 +473,7 @@ fn a_final_failure_may_report_a_ceiling_lowered_during_the_retried_request() {
         update(
             run.lease(),
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: 1,
                 max_attempts: 0,
                 cause: Some(TransientCause::ServerError),
@@ -481,6 +492,7 @@ fn a_final_failure_may_report_a_ceiling_lowered_during_the_retried_request() {
             cause: Some(TransientCause::ServerError),
             error: "Service Unavailable".into(),
             status: ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: true,
             },
         })
@@ -500,6 +512,7 @@ fn a_final_failure_may_report_a_ceiling_lowered_during_the_retried_request() {
         update(
             run.lease(),
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: 2,
                 max_attempts: 1,
                 cause: Some(TransientCause::Timeout),
@@ -557,6 +570,7 @@ fn leaving_running_or_waiting_stamps_a_live_retry_by_its_target_state() {
             RunState::Blocked,
             false,
             Some(ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: false,
             }),
         ),
@@ -564,6 +578,7 @@ fn leaving_running_or_waiting_stamps_a_live_retry_by_its_target_state() {
             RunState::Blocked,
             true,
             Some(ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: false,
             }),
         ),
@@ -649,6 +664,7 @@ fn pause_and_stop_overrides_keep_their_reasons_and_cancel_the_retry() {
         update(
             run.lease(),
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: 1,
                 max_attempts: 2,
                 cause: Some(TransientCause::ServerError),
@@ -663,6 +679,7 @@ fn pause_and_stop_overrides_keep_their_reasons_and_cancel_the_retry() {
     assert_eq!(
         status(&stopped),
         &ModelRetryStatus::Failed {
+            retry_not_before: None,
             final_transient: true
         }
     );
@@ -816,6 +833,7 @@ fn restart_recovery_interrupts_a_scheduled_retry_and_resume_clears_it() {
         (&retry.status, retry.cause, retry.error.as_str()),
         (
             &ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: false
             },
             None,
@@ -833,6 +851,7 @@ fn resume_clears_a_failed_retry() {
         update(
             run.lease(),
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: 1,
                 max_attempts: 1,
                 cause: Some(TransientCause::EngineBusy),
@@ -1110,4 +1129,37 @@ fn retry_abort_recovers_from_both_sides_of_the_pause_commit() {
         assert!(store.get_run(run.id).unwrap().pause_requested);
         store.check_consistency().unwrap();
     }
+}
+
+#[test]
+fn retry_after_is_bounded_and_stamped_at_failure_even_if_the_reply_is_lost() {
+    let (directory, mut store, run) = fixture();
+    let failure = |cause, ms| {
+        update(
+            run.lease(),
+            ModelRetryUpdate::Fail {
+                attempt: 0,
+                max_attempts: 0,
+                cause,
+                retry_after_ms: Some(ms),
+                error: "Slow down".into(),
+                reason: "ServerError".into(),
+            },
+        )
+    };
+    let transient = Some(TransientCause::ServerError);
+    for (cause, ms) in [(None, 1000), (transient, MAX_RETRY_DELAY_MS + 1)] {
+        assert!(matches!(
+            refused(&mut store, failure(cause, ms)),
+            StoreError::Invalid(_)
+        ));
+    }
+    let command = CommandRequest::new(failure(transient, 15_000));
+    let saved = store.execute(&command, 2_000).unwrap();
+    drop(store);
+    let mut store = Store::open(directory.path().join("journal.sqlite3")).unwrap();
+    assert_eq!(store.execute(&command, 11_000).unwrap(), saved);
+    let retry = store.get_run(run.id).unwrap().model_retry.unwrap();
+    assert_eq!(retry.retry_not_before(), Some(17_000));
+    assert_eq!(retry.attempt, 0);
 }

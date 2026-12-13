@@ -14,6 +14,7 @@ use crate::{
 };
 use budget::Omitted;
 use quip_tools::{
+    ResourceLabels,
     native::Cancellation,
     resources::ProjectResources,
     skills::{
@@ -21,9 +22,9 @@ use quip_tools::{
         SkillSettings, SkillSource,
     },
 };
-use quip_types::{compat, *};
+use quip_types::*;
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, atomic::AtomicBool},
 };
@@ -189,7 +190,7 @@ impl TurnSkills {
         if !self.settings.enabled {
             return Ok(None);
         }
-        let Some(mut paths) =
+        let Some((mut paths, labels)) =
             skill_paths(self.paths.as_ref(), chat.environment, chat.cwd, chat.config)?
         else {
             return Ok(None);
@@ -199,7 +200,7 @@ impl TurnSkills {
         }
         #[cfg(test)]
         slow_discovery(chat.environment, cancelled);
-        ChatSkillPaths::new(paths, chat.order.clone())
+        ChatSkillPaths::new(paths, chat.order.clone(), labels)
             .discover(&self.settings, &self.limits, cancelled)
             .map(Some)
     }
@@ -261,11 +262,16 @@ impl SkillOrder {
 pub(crate) struct ChatSkillPaths {
     paths: SkillPaths,
     order: SkillOrder,
+    labels: ResourceLabels,
 }
 
 impl ChatSkillPaths {
-    pub(crate) fn new(paths: SkillPaths, order: SkillOrder) -> Self {
-        Self { paths, order }
+    pub(crate) fn new(paths: SkillPaths, order: SkillOrder, labels: ResourceLabels) -> Self {
+        Self {
+            paths,
+            order,
+            labels,
+        }
     }
 
     /// Discovers the chat's skills with `settings`, reading the folder's
@@ -281,7 +287,7 @@ impl ChatSkillPaths {
         } else {
             self.paths
         };
-        skills::discover_with_cancellation(&paths, settings, limits, cancelled)
+        skills::discover_with_labels(&paths, settings, limits, cancelled, self.labels)
     }
 }
 
@@ -296,7 +302,7 @@ pub(crate) fn skill_paths(
     environment: &[(OsString, OsString)],
     cwd: &Path,
     config: &Path,
-) -> Result<Option<SkillPaths>, SkillError> {
+) -> Result<Option<(SkillPaths, ResourceLabels)>, SkillError> {
     let paths = match configured {
         Some(paths) => paths.clone(),
         None => match SkillPaths::from_environment_snapshot(environment)? {
@@ -304,8 +310,11 @@ pub(crate) fn skill_paths(
             None => return Ok(None),
         },
     };
-    let compat_agent = ResourceRoots::new(environment).compat_agent(cwd);
-    Ok(Some(paths.with_session(cwd, config, compat_agent)))
+    let roots = ResourceRoots::new(environment, cwd);
+    Ok(Some((
+        paths.with_session(cwd, config, roots.labels.agent().map(Path::to_owned)),
+        roots.labels,
+    )))
 }
 
 #[derive(Clone)]
@@ -524,18 +533,24 @@ fn load(
     environment: &[(OsString, OsString)],
     settings: Option<&Settings>,
 ) -> Result<ProjectResources, String> {
-    let roots = ResourceRoots::new(environment);
+    let roots = ResourceRoots::new(environment, cwd);
     let extra: Vec<_> = settings
         .map(|settings| {
             settings
                 .prompt_paths
                 .iter()
-                .map(|path| roots.expand(path))
+                .map(|path| roots.labels.expand(path))
                 .collect()
         })
         .unwrap_or_default();
-    ProjectResources::load(cwd, &paths.config, roots.agent.as_deref(), &extra)
-        .map_err(|e| e.to_string())
+    ProjectResources::load_labeled(
+        cwd,
+        &paths.config,
+        roots.labels.agent(),
+        &extra,
+        roots.labels.clone(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// The text `/skill:name args` sends in place of the command: the
@@ -567,11 +582,11 @@ fn expand_skill(
     let text = catalog
         .load(name, Invocation::User)
         .and_then(|loaded| {
-            let location = loaded.skill.origin();
+            let location = catalog.origin_label(&loaded.skill);
             skills::invocation_text(
                 &loaded.skill.name,
-                location,
-                location.parent().unwrap_or(location),
+                &location,
+                location.parent().unwrap_or(&location),
                 &skills::body(&loaded.markdown),
                 args,
             )
@@ -727,7 +742,7 @@ impl Inventory<'_> {
                 name: skill.name.clone(),
                 description: one_line(&skill.description),
                 // Where discovery found it.
-                path: skill.origin().to_string_lossy().into_owned(),
+                path: catalog.origin_label(skill).to_string_lossy().into_owned(),
                 // A project root's skill is a `project` skill. Every other
                 // source, the skills shipped with Quip included, is a
                 // user-wide one, listed as `user`.
@@ -817,54 +832,25 @@ fn one_line(description: &str) -> String {
 }
 
 pub(crate) struct ResourceRoots {
-    /// The compatible agent directory, which may be relative to the chat's
-    /// working directory.
-    agent: Option<PathBuf>,
-    home: Option<PathBuf>,
+    labels: ResourceLabels,
 }
 
 impl ResourceRoots {
-    pub fn new(environment: &[(OsString, OsString)]) -> Self {
-        let get = |name: &str| {
-            environment
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.as_os_str())
-                .filter(|v| !v.is_empty())
-        };
-        let home = get("HOME").map(PathBuf::from);
-        let mut roots = Self { agent: None, home };
-        roots.agent = get(compat::AGENT_DIR_VAR)
-            .map(|path| roots.expand(Path::new(path)))
-            .or_else(|| {
-                roots
-                    .home
-                    .as_ref()
-                    .map(|home| home.join(compat::HOME_AGENT_DIR))
-            });
-        roots
-    }
-
-    /// The compatible agent directory for a chat in `cwd`, as instruction
-    /// discovery resolves it.
-    fn compat_agent(&self, cwd: &Path) -> Option<PathBuf> {
-        self.agent.as_ref().map(|directory| cwd.join(directory))
-    }
-
-    fn expand(&self, path: &Path) -> PathBuf {
-        if let Some(home) = &self.home
-            && let Ok(tail) = path.strip_prefix(OsStr::new("~"))
-        {
-            home.join(tail)
-        } else {
-            path.to_owned()
+    pub fn new(environment: &[(OsString, OsString)], cwd: &Path) -> Self {
+        Self {
+            labels: ResourceLabels::from_snapshot(environment, cwd),
         }
     }
 
     /// The system prompt files and project instructions for one execution.
     pub fn prompt_resources(&self, cwd: &Path, config: &Path) -> Result<ProjectResources, String> {
-        ProjectResources::load_instructions(cwd, config, self.agent.as_deref())
-            .map_err(|e| e.to_string())
+        ProjectResources::load_instructions_labeled(
+            cwd,
+            config,
+            self.labels.agent(),
+            self.labels.clone(),
+        )
+        .map_err(|e| e.to_string())
     }
 }
 

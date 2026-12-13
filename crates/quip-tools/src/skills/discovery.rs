@@ -55,6 +55,25 @@ pub fn discover_with_cancellation(
     limits: &DiscoveryLimits,
     cancellation: &AtomicBool,
 ) -> Result<SkillCatalog, SkillError> {
+    discover_with_labels(
+        paths,
+        settings,
+        limits,
+        cancellation,
+        crate::ResourceLabels::default(),
+    )
+}
+
+/// Cancellable discovery with session labels for the skill index, loaded
+/// skill provenance and diagnostic locations. Loading still revalidates both
+/// the original and canonical paths on disk.
+pub fn discover_with_labels(
+    paths: &SkillPaths,
+    settings: &SkillSettings,
+    limits: &DiscoveryLimits,
+    cancellation: &AtomicBool,
+    labels: crate::ResourceLabels,
+) -> Result<SkillCatalog, SkillError> {
     super::check_cancelled(cancellation)?;
     limits.validate()?;
     if !paths.home.is_absolute()
@@ -69,11 +88,12 @@ pub fn discover_with_cancellation(
             "skill home and config paths must be absolute",
         ));
     }
-    let catalog = SkillCatalog {
+    let mut catalog = SkillCatalog {
         skills: Vec::new(),
         diagnostics: Vec::new(),
         omitted_diagnostics: 0,
         paths: paths.clone(),
+        labels,
         limits: limits.clone(),
     };
     if !settings.enabled {
@@ -86,6 +106,7 @@ pub fn discover_with_cancellation(
             "too many configured skill paths or disabled names",
         ));
     }
+    catalog.labels.add_skill_aliases(cancellation)?;
     let mut walker = Walker::new(catalog, settings, limits, cancellation);
     let mut roots = Vec::new();
     for path in &settings.additional_dirs {
@@ -336,6 +357,7 @@ fn reservation(
         diagnostics: Vec::new(),
         omitted_diagnostics: 0,
         paths: catalog.paths.clone(),
+        labels: catalog.labels.clone(),
         limits: catalog.limits.clone(),
     };
     let mut scratch = Walker::new(empty, settings, limits, cancellation);
@@ -437,8 +459,16 @@ impl Walker<'_> {
         });
     }
 
-    fn record(&mut self, diagnostic: SkillDiagnostic) {
+    fn warn_io(&mut self, path: &Path, doing: &str, kind: io::ErrorKind) {
+        self.warn(path, io_problem(&self.catalog.labels, path, doing, kind));
+    }
+
+    fn record(&mut self, mut diagnostic: SkillDiagnostic) {
         if self.catalog.diagnostics.len() < self.limits.max_diagnostics {
+            diagnostic.path = self.catalog.labels.path(&diagnostic.path);
+            if let Some(collision) = &mut diagnostic.collision {
+                collision.winner = self.catalog.labels.path(&collision.winner);
+            }
             self.catalog.diagnostics.push(diagnostic);
         } else {
             self.catalog.omitted_diagnostics = self.catalog.omitted_diagnostics.saturating_add(1);
@@ -563,16 +593,35 @@ impl Walker<'_> {
     }
 
     fn charge_path(&mut self, path: &Path) -> bool {
-        let size = path.as_os_str().as_bytes().len();
+        self.charge_path_bytes(path, path.as_os_str().len())
+    }
+
+    fn charge_path_bytes(&mut self, origin: &Path, size: usize) -> bool {
         let limit = (
             self.path_bytes,
             self.limits.max_path_bytes,
             "skill traversal path-byte limit reached",
         );
-        if !self.charge(path, size, limit, |share| &mut share.path_bytes) {
+        if !self.charge(origin, size, limit, |share| &mut share.path_bytes) {
             return false;
         }
         self.path_bytes += size;
+        true
+    }
+
+    // A captured alias that cannot be displayed must not claim the
+    // inode. Another link to the same directory may have a usable label.
+    fn visible_directory(&mut self, path: &Path) -> bool {
+        if path.to_str().is_none()
+            && self
+                .catalog
+                .labels
+                .shorten(path)
+                .is_some_and(|label| label.to_str().is_none())
+        {
+            self.warn(path, "skill source path must be UTF-8");
+            return false;
+        }
         true
     }
 
@@ -650,7 +699,7 @@ impl Walker<'_> {
         let Ok(meta) = fs::metadata(directory) else {
             return;
         };
-        if !meta.is_dir() || self.stopped() {
+        if !meta.is_dir() || self.stopped() || !self.visible_directory(directory) {
             return;
         }
         let identity = (meta.dev(), meta.ino());
@@ -776,7 +825,7 @@ impl Walker<'_> {
             Ok(meta) => meta,
             Err(error) if depth == 0 && error.kind() == io::ErrorKind::NotFound => return,
             Err(error) => {
-                self.warn(path, io_problem(path, "check this path", error.kind()));
+                self.warn_io(path, "check this path", error.kind());
                 return;
             }
         };
@@ -789,7 +838,7 @@ impl Walker<'_> {
             }
             return;
         }
-        if !meta.is_dir() {
+        if !meta.is_dir() || !self.visible_directory(path) {
             return;
         }
         let identity = (meta.dev(), meta.ino());
@@ -815,7 +864,7 @@ impl Walker<'_> {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                self.warn(&skill, io_problem(&skill, "check this file", error.kind()));
+                self.warn_io(&skill, "check this file", error.kind());
                 return;
             }
         }
@@ -826,7 +875,7 @@ impl Walker<'_> {
         let children = match fs::read_dir(path) {
             Ok(children) => children,
             Err(error) => {
-                self.warn(path, io_problem(path, "list this folder", error.kind()));
+                self.warn_io(path, "list this folder", error.kind());
                 return;
             }
         };
@@ -848,7 +897,7 @@ impl Walker<'_> {
                     }
                     paths.push(path);
                 }
-                Err(error) => self.warn(path, io_problem(path, "list this folder", error.kind())),
+                Err(error) => self.warn_io(path, "list this folder", error.kind()),
             }
         }
         paths.sort();
@@ -881,7 +930,7 @@ impl Walker<'_> {
             Err(SkillError::Invalid(_) | SkillError::Frontmatter { .. } | SkillError::Limit(_))
                 if !declared => {}
             Err(SkillError::Io(kind)) => {
-                self.warn(origin, io_problem(origin, "read this skill file", kind));
+                self.warn_io(origin, "read this skill file", kind);
             }
             Err(error) => self.warn(origin, error.to_string()),
         }
@@ -895,13 +944,22 @@ impl Walker<'_> {
     ) -> Result<(), SkillError> {
         super::check_cancelled(self.cancellation)?;
         let path = fs::canonicalize(origin)?;
-        if !self.charge_path(&path) {
+        // Charge the real path length without putting a link's private
+        // target into the traversal diagnostic.
+        if !self.charge_path_bytes(origin, path.as_os_str().len()) {
             return Ok(());
         }
         // Serialized paths must be lossless, never a replacement-character alias.
-        if path.to_str().is_none() {
-            return Err(SkillError::Invalid("skill source path must be UTF-8"));
-        }
+        let source_path = self
+            .catalog
+            .labels
+            .skill_path(
+                origin,
+                &path,
+                origin != path && fs::symlink_metadata(origin)?.is_symlink(),
+            )
+            .filter(|label| label.to_str().is_some() && path.to_str().is_some())
+            .ok_or(SkillError::Invalid("skill source path must be UTF-8"))?;
         let meta = fs::metadata(&path)?;
         if !meta.is_file() {
             return Err(SkillError::Invalid("skill source must be a regular file"));
@@ -910,12 +968,11 @@ impl Walker<'_> {
         if !self.files.insert(identity) {
             return Ok(());
         }
-        // A skill without a `name` is named by the directory it was found
-        // in, not the one a symbolic link leads to.
+        // Use the public name of the directory where discovery found the skill,
+        // before following any symbolic links.
         let fallback = origin
             .parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str());
+            .and_then(|directory| self.catalog.labels.skill_directory_name(directory));
         let (metadata, fingerprint, header_digest) =
             files::inspect(&path, fallback, self.limits.max_frontmatter_bytes)?;
         super::check_cancelled(self.cancellation)?;
@@ -924,7 +981,20 @@ impl Walker<'_> {
         {
             return Err(SkillError::Changed);
         }
-        if self.settings.disabled_skills.contains(&metadata.name) {
+        let disabled = &self.settings.disabled_skills;
+        if disabled.contains(&metadata.name) {
+            return Ok(());
+        }
+        // An unnamed skill at a captured root used to take the directory's
+        // basename. Honor existing exclusions without publishing that name.
+        if metadata.implicit_name
+            && let Some(previous) = origin
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+            && previous != metadata.name
+            && disabled.iter().any(|name| name == previous)
+        {
             return Ok(());
         }
         if let Some(winner) = self.names.get(&metadata.name).cloned() {
@@ -950,6 +1020,7 @@ impl Walker<'_> {
             name: metadata.name,
             description: metadata.description,
             disable_model_invocation: metadata.disable_model_invocation,
+            source_path,
             path,
             source: source.clone(),
             origin: origin.to_owned(),
@@ -1037,10 +1108,18 @@ impl Walker<'_> {
 /// What went wrong at `path` while discovery tried to `doing`, such as
 /// `list this folder`, in plain words. A symbolic link whose target does not
 /// exist is reported as broken, with where it leads.
-fn io_problem(path: &Path, doing: &str, kind: io::ErrorKind) -> String {
+fn io_problem(
+    labels: &crate::ResourceLabels,
+    path: &Path,
+    doing: &str,
+    kind: io::ErrorKind,
+) -> String {
     if kind == io::ErrorKind::NotFound
         && let Some(target) = broken_link(path)
     {
+        let Some(target) = labels.link_target(path, &target) else {
+            return "broken link: remove the link or restore its missing target".into();
+        };
         return format!(
             "broken link: {} does not exist; remove the link or restore its target",
             target.display()

@@ -162,12 +162,17 @@ fn has_node(
 }
 
 fn has_copy_source(
+    sessions: &mut rusqlite::Statement<'_>,
     nodes: &mut rusqlite::Statement<'_>,
     session: &quip_types::Session,
 ) -> Result<bool> {
     // A copy retains provenance in the original chat. Its own
     // nodes have new IDs, even when their content is identical.
     match &session.copied_from {
+        // Empty forks have no head to establish the original chat's identity.
+        Some(source) if source.head.is_none() => {
+            Ok(sessions.exists([source.session_id.to_string()])?)
+        }
         Some(source) => has_node(nodes, source.session_id, source.head),
         None => Ok(true),
     }
@@ -242,6 +247,7 @@ fn has_payload_references(
 /// since run and tool states legitimately change after a command commits.
 fn check_receipts(db: &Connection, last: u64) -> Result<u64> {
     let mut statement = db.prepare("SELECT id, outcome FROM commands")?;
+    let mut sessions = db.prepare("SELECT 1 FROM sessions WHERE id=?1")?;
     let mut run = db.prepare("SELECT 1 FROM runs WHERE id=?1 AND session_id=?2")?;
     let mut node = db.prepare("SELECT 1 FROM nodes WHERE id=?1 AND session_id=?2")?;
     let mut tool = db.prepare("SELECT 1 FROM tools WHERE id=?1 AND run_id=?2 AND session_id=?3")?;
@@ -264,10 +270,10 @@ fn check_receipts(db: &Connection, last: u64) -> Result<u64> {
         }
         let present = match receipt.result {
             CommandResult::Session(session) | CommandResult::EnvironmentBound { session, .. } => {
-                has_copy_source(&mut node, &session)?
+                has_copy_source(&mut sessions, &mut node, &session)?
             }
             CommandResult::Compaction(CompactionStatus::Completed(session)) => {
-                has_copy_source(&mut node, &session)?
+                has_copy_source(&mut sessions, &mut node, &session)?
             }
             CommandResult::Run(value) => {
                 run.exists(params![value.id.to_string(), value.session_id.to_string()])?

@@ -31,6 +31,14 @@ async fn scripted(
     replies: Vec<Reply>,
     exercise: impl AsyncFnOnce(&mut Client, &RuntimePaths),
 ) -> (Vec<ClientAction>, Scratch) {
+    scripted_replies(replies.into_iter().map(Some).collect(), exercise).await
+}
+
+/// A missing reply closes the connection after reading the request.
+async fn scripted_replies(
+    replies: Vec<Option<Reply>>,
+    exercise: impl AsyncFnOnce(&mut Client, &RuntimePaths),
+) -> (Vec<ClientAction>, Scratch) {
     let directory = tempfile::Builder::new()
         .prefix("quip-reference-")
         .tempdir_in("/tmp")
@@ -48,6 +56,7 @@ async fn scripted(
             assert!(stream.read_until(b'\n', &mut frame).await.unwrap() > 0);
             let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
             seen.push(request.action);
+            let Some(result) = result else { return seen };
             let mut bytes = serde_json::to_vec(&ServerResponse {
                 version: PROTOCOL_VERSION,
                 request_id: request.request_id,
@@ -378,6 +387,7 @@ async fn a_refused_fork_keeps_the_snapshot_only_when_the_copy_may_exist() {
             "conflict: wait for the current response to finish before changing the session tree",
             false,
         ),
+        (ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED, false),
         (ErrorCode::Busy, "busy: the journal is busy", true),
         (ErrorCode::Internal, "the journal failed", true),
     ] {
@@ -398,5 +408,103 @@ async fn a_refused_fork_keeps_the_snapshot_only_when_the_copy_may_exist() {
         .await;
         let (_, stored) = snapshot(&scratch.paths, &seen[1]);
         assert_eq!(stored, kept_snapshot, "{message}");
+    }
+}
+
+/// A draining daemon has accepted no import, while an internal failure may
+/// have happened after the journal committed the chat.
+#[tokio::test]
+async fn a_refused_import_discards_only_a_definitely_unused_snapshot() {
+    for (code, message, kept) in [
+        (ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED, false),
+        (ErrorCode::Internal, "the journal failed", true),
+    ] {
+        let (seen, scratch) = scripted(vec![refused(code, message)], async |client, paths| {
+            let preview = SessionImportPreview {
+                format: SessionImportFormat::Quip,
+                sha256: "a".repeat(64),
+                name: "import".into(),
+                cwd: None,
+                branches: 1,
+                nodes: 1,
+                existing: None,
+                foreign: None,
+            };
+            let result =
+                quip_runtime::commit_import(client, paths, &preview, Some(Path::new("."))).await;
+            assert!(matches!(result, Err(RuntimeError::Remote(error)) if error.code == code));
+        })
+        .await;
+        let [ClientAction::SessionTransfer(request)] = seen.as_slice() else {
+            panic!("expected one commit");
+        };
+        let SessionTransferAction::Commit {
+            environment: Some(id),
+            ..
+        } = request.as_ref()
+        else {
+            panic!("expected a commit with a snapshot");
+        };
+        assert_eq!(
+            !EnvironmentStore::is_missing(&scratch.paths.state, *id),
+            kept,
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_import_keeps_the_bound_snapshot_if_its_reply_is_lost() {
+    use quip_runtime::interchange_client::ForeignImportSnapshot;
+    let preview = ForeignImportPreview {
+        agent: ExternalAgent::Codex,
+        external_session_id: "fixture".into(),
+        source_file: "fixture.jsonl".into(),
+        title: None,
+        recorded_cwd: None,
+        cwd: here(),
+        cwd_source: CwdSource::Client,
+        folder_trusted: false,
+        turns: 1,
+        entries: 2,
+        materialized_from_turn: 1,
+        spliced_harness: 0,
+        findings: FindingCounts::default(),
+        redactions: 0,
+        read_only: false,
+        status: ReimportStatus::New,
+        fit: None,
+        notices: vec![],
+        prepared_key: "fixture".into(),
+    };
+    for (reply, kept) in [
+        (None, true),
+        (
+            Some(refused(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)),
+            false,
+        ),
+        (Some(refused(ErrorCode::Conflict, "changed")), false),
+        (Some(refused(ErrorCode::Internal, "journal failed")), true),
+    ] {
+        let (seen, scratch) = scripted_replies(vec![reply], async |client, paths| {
+            let cancelled = ForeignImportSnapshot::capture(paths).unwrap();
+            let id = cancelled.id();
+            drop(cancelled);
+            assert!(EnvironmentStore::is_missing(&paths.state, id));
+            let snapshot = ForeignImportSnapshot::capture(paths).unwrap();
+            assert!(snapshot.commit(client, &preview).await.is_err());
+        })
+        .await;
+        let [ClientAction::SessionTransfer(request)] = seen.as_slice() else {
+            panic!("expected one commit");
+        };
+        let SessionTransferAction::CommitForeign(commit) = request.as_ref() else {
+            panic!("expected a foreign commit");
+        };
+        let environment = commit.environment.unwrap();
+        assert_eq!(
+            !EnvironmentStore::is_missing(&scratch.paths.state, environment),
+            kept
+        );
     }
 }

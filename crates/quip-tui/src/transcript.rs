@@ -518,6 +518,24 @@ impl Turns {
     /// The labels drawn before an entry marked `mark`.
     fn before(&mut self, mark: &TurnMark) -> Vec<String> {
         let mut labels = Vec::new();
+        // After the last allowed request, its tool results still belong
+        // to the answer run. The next response or batch of work mail
+        // belongs to a new turn, even if no prompt separates them.
+        if self.back.is_some()
+            && self.requests >= AnswerRun::REQUEST_LIMIT
+            && matches!(
+                mark,
+                TurnMark::Request
+                    | TurnMark::Ends
+                    | TurnMark::Mail {
+                        staging: Some(MailStaging::Turn),
+                        ..
+                    }
+            )
+        {
+            self.close(&mut labels);
+            self.open = false;
+        }
         match mark {
             TurnMark::User => {
                 self.close(&mut labels);
@@ -525,11 +543,6 @@ impl Turns {
             }
             TurnMark::InTurn => self.open = true,
             TurnMark::Request => {
-                // An answer run that ended without a final response, at its
-                // request limit, is closed by the next request.
-                if self.back.is_some() && self.requests >= AnswerRun::REQUEST_LIMIT {
-                    self.close(&mut labels);
-                }
                 self.requests = self.requests.saturating_add(1);
                 self.open = true;
             }
@@ -4906,6 +4919,66 @@ mod tests {
         let back = output.find("Back to paused").expect(&output);
         assert!(back < output.find("Carry on.").unwrap(), "{output}");
         assert_eq!(output.matches("Back to").count(), 1, "{output}");
+    }
+
+    #[test]
+    fn the_answer_request_limit_separates_a_roots_next_reply_or_mail_turn() {
+        let (root, child) = (SessionId::new(), SessionId::new());
+        let framing = quip_types::AnswerCause::Paused {
+            why: "paused by the user".into(),
+        }
+        .framing("agent_send");
+        for (calls, new_mail) in [
+            (AnswerRun::REQUEST_LIMIT - 1, false),
+            (AnswerRun::REQUEST_LIMIT, false),
+            (AnswerRun::REQUEST_LIMIT, true),
+        ] {
+            let mut transcript = Transcript::new();
+            transcript.append(&node(staged_mail(
+                (child, "Builder"),
+                root,
+                "Which grammar?",
+                Some(&framing),
+                MailStaging::AnswerRun,
+            )));
+            for n in 0..calls {
+                let name = format!("lookup-{n}");
+                transcript.append(&node(call(&name)));
+                transcript.append(&node(result(&name)));
+            }
+            if new_mail {
+                transcript.append(&node(staged_mail(
+                    (child, "Builder"),
+                    root,
+                    "Tests pass.",
+                    None,
+                    MailStaging::Turn,
+                )));
+            }
+            transcript.append(&node(reply("Use the parser.")));
+            let output = lines(&mut transcript, 120);
+            let back = output.find("Back to paused").expect(&output);
+            let message = output.find("Use the parser.").expect(&output);
+            assert_eq!(output.matches("Back to paused").count(), 1, "{output}");
+            assert_eq!(
+                back < message,
+                calls == AnswerRun::REQUEST_LIMIT,
+                "{output}"
+            );
+            let header = "Woken by mail from Builder";
+            assert_eq!(
+                output.matches(header).count(),
+                usize::from(new_mail),
+                "{output}"
+            );
+            if new_mail {
+                let wake = output.find(header).unwrap();
+                assert!(
+                    back < wake && wake < output.find("Tests pass.").unwrap(),
+                    "{output}"
+                );
+            }
+        }
     }
 
     #[test]

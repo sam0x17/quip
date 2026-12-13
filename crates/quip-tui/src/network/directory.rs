@@ -202,8 +202,8 @@ enum StepKind {
     Fork {
         snapshot: EnvironmentId,
     },
-    /// The chat had nothing to copy: a new empty chat with its name, as upstream
-    /// forks an empty session file into an empty session.
+    /// Compatibility with daemons that refused to fork an empty chat.
+    /// A new daemon copies its settings in the fork transaction.
     Empty {
         snapshot: EnvironmentId,
     },

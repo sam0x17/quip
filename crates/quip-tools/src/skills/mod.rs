@@ -16,6 +16,8 @@ mod prompt;
 mod tool;
 
 pub use prompt::load_skill_definition;
+
+const RESOURCE_HINT: &str = " Pass quip-resource:// paths directly to read, ls, find or grep, keeping the prefix when following relative references.";
 #[cfg(feature = "native")]
 pub use tool::ActiveSkill;
 
@@ -24,7 +26,7 @@ pub use builtin::{
     builtin_root, materialize_builtin,
 };
 pub use command::{body, invocation_text};
-pub use discovery::{discover, discover_with_cancellation};
+pub use discovery::{discover, discover_with_cancellation, discover_with_labels};
 use files::Fingerprint;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -260,7 +262,11 @@ pub struct SkillDescriptor {
     pub name: String,
     pub description: String,
     /// Canonical SKILL.md path. Resolve relative references against its parent.
+    #[serde(skip)]
     pub path: PathBuf,
+    /// Location advertised in the index and attached to a loaded skill.
+    #[serde(rename = "path")]
+    source_path: PathBuf,
     pub source: SkillSource,
     pub disable_model_invocation: bool,
     #[serde(skip)]
@@ -284,8 +290,9 @@ impl SkillDescriptor {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SkillDiagnostic {
-    /// Raw path for local UI. JSON uses lossy display for invalid UTF-8 paths;
-    /// this diagnostic is never used to select or open a skill.
+    /// Location for display, labelled when discovery has captured roots.
+    /// JSON uses lossy display for invalid UTF-8 paths. Diagnostics are
+    /// never used to select or open a skill.
     #[serde(serialize_with = "serialize_diagnostic_path")]
     pub path: PathBuf,
     pub message: String,
@@ -318,6 +325,8 @@ pub struct SkillCatalog {
     pub skills: Vec<SkillDescriptor>,
     pub diagnostics: Vec<SkillDiagnostic>,
     pub omitted_diagnostics: usize,
+    #[serde(skip)]
+    labels: crate::ResourceLabels,
     #[serde(skip)]
     paths: SkillPaths,
     #[serde(skip)]
@@ -403,6 +412,11 @@ impl From<std::io::Error> for SkillError {
 }
 
 impl SkillCatalog {
+    /// The location to show for a skill in a listing or user invocation.
+    pub fn origin_label(&self, skill: &SkillDescriptor) -> PathBuf {
+        self.labels.path(skill.origin())
+    }
+
     /// Only these entries should be advertised to the model for selection.
     pub fn model_index(&self) -> impl Iterator<Item = &SkillDescriptor> {
         self.skills

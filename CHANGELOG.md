@@ -129,13 +129,14 @@ journal format or the library APIs.
   `quip probe --plan` print, or full UUIDs, and saves full UUIDs after
   checking them against the GPUs the driver lists. A change applies at the
   next engine start, `quip engine restart` or a probe's relaunch, with no
-  daemon restart. This release still runs the model on one GPU, the first
-  chosen GPU that can run it, which is the GPU earlier releases chose
-  whenever that GPU is chosen. A receipt measured on a different set of GPUs
-  never applies to another set. Builds from before this key refuse it, so
+  daemon restart. With several eligible GPUs selected, Quip splits one
+  model across them by layer. Each GPU must have room for its share and
+  the memory reserve. The probe checks recall and speed on that split.
+  A change of GPUs invalidates the old set's measurement for the new set.
+  Builds from before this key refuse it, so
   remove it, or set it to `all`, before rolling back to one of them.
-- The doctor's `gpus` check lists every GPU the driver lists, which one the
-  model uses and why each other one is not used, and is a notice when a
+- The doctor's `gpus` check shows which layers each selected GPU holds
+  and explains why other GPUs are unused. It reports a notice when a
   listed GPU cannot run the model, a chosen GPU is not listed, or no GPU can
   be used. `quip probe --plan` shows the choice as the `GPUs:` pin
   (`pins.gpus` in JSON).

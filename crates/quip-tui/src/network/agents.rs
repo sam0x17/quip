@@ -12,8 +12,14 @@ const ACTIVITY_ITEMS: u32 = 24;
 const CHILDREN: u32 = 64;
 /// How many levels below a chat a name is looked for.
 const LEVELS: usize = 8;
-/// The most pages of a mailbox a message ID is looked for in.
-const MAIL_PAGES: usize = 20;
+/// The most pages of one mailbox scanned for a message ID or agent counts.
+pub(super) const MAIL_PAGES: usize = 20;
+
+#[derive(Default)]
+struct MailCounts {
+    unread: usize,
+    questions: usize,
+}
 
 impl Worker {
     pub(super) async fn own_agent(
@@ -660,22 +666,18 @@ impl Worker {
         word: &str,
     ) -> Result<Option<MailId>, TuiError> {
         let mut found = Vec::new();
-        let mut before = None;
-        for _ in 0..MAIL_PAGES {
-            let page = self.inbox_page(chat, false, before, 100).await?;
-            found.extend(
-                page.iter()
-                    .map(|item| &item.item.mail)
-                    .filter(|mail| {
-                        from.is_none_or(|from| mail.from == from)
-                            && agents::names_mail(mail.id, word)
-                    })
-                    .map(|mail| mail.id),
-            );
-            match page.last() {
-                Some(last) if page.len() == 100 => before = Some(last.item.sequence),
-                _ => break,
-            }
+        let complete = self
+            .scan_inbox(chat, false, |item| {
+                let mail = &item.item.mail;
+                if from.is_none_or(|from| mail.from == from) && agents::names_mail(mail.id, word) {
+                    found.push(mail.id);
+                }
+            })
+            .await?;
+        if !complete {
+            return Err(TuiError::Message(
+                "Inbox too large to check this short ID. Use the full message ID.".into(),
+            ));
         }
         match found.as_slice() {
             [] => Ok(None),
@@ -760,6 +762,75 @@ impl Worker {
             .collect()
     }
 
+    /// Count only mail between the chats shown on this page. An unread
+    /// inbox query includes questions still owed even after a model read them.
+    /// Return no counts if the page budget runs out before the mailbox ends.
+    async fn mail_counts(
+        &mut self,
+        recipient: SessionId,
+        senders: impl IntoIterator<Item = SessionId>,
+    ) -> Result<Option<HashMap<SessionId, MailCounts>>, TuiError> {
+        let mut counts: HashMap<_, _> = senders
+            .into_iter()
+            .map(|id| (id, MailCounts::default()))
+            .collect();
+        if counts.is_empty() {
+            return Ok(Some(counts));
+        }
+        let complete = self
+            .scan_inbox(recipient, true, |item| {
+                let mail = &item.item.mail;
+                let Some(count) = counts.get_mut(&mail.from) else {
+                    return;
+                };
+                if item.state.as_ref().is_some_and(MailState::unread) {
+                    count.unread += 1;
+                }
+                if mail.kind == MailKind::Question
+                    && !matches!(
+                        item.state,
+                        Some(MailState::Answered { .. } | MailState::Undelivered { .. })
+                    )
+                {
+                    count.questions += 1;
+                }
+            })
+            .await?;
+        Ok(complete.then_some(counts))
+    }
+
+    /// A byte limit can end a page early, even with older mail left.
+    /// Only a complete scan proves the counts or that a short ID is unique.
+    async fn scan_inbox(
+        &mut self,
+        recipient: SessionId,
+        unread_only: bool,
+        mut visit: impl FnMut(AgentInboxItem),
+    ) -> Result<bool, TuiError> {
+        let mut before = None;
+        for _ in 0..MAIL_PAGES {
+            let page = self.inbox_page(recipient, unread_only, before, 100).await?;
+            if page.is_empty() {
+                return Ok(true);
+            }
+            for item in page {
+                let sequence = item.item.sequence;
+                if item.item.mail.to != recipient
+                    || sequence == 0
+                    || before.is_some_and(|end| sequence >= end)
+                {
+                    return Err(TuiError::Message("Unexpected agent inbox page.".into()));
+                }
+                before = Some(sequence);
+                visit(item);
+            }
+            if before == Some(1) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// `/agents`: each direct agent with its state, why it is paused,
     /// whether it is answering mail, unread mail each way and open
     /// questions between it and this chat.
@@ -791,17 +862,19 @@ impl Worker {
                 agent.objective
             ));
         }
-        let incoming = if records.is_empty() {
-            Vec::new()
-        } else {
-            self.inbox_page(session.id, false, None, 100).await?
-        };
-        for record in records
+        let children = records
             .iter()
-            .filter(|record| record.parent_id == session.id)
-        {
+            .filter(|record| record.parent_id == session.id);
+        let incoming = self
+            .mail_counts(session.id, children.clone().map(|record| record.id))
+            .await?;
+        for record in children {
             let name = self.chat_name(record.id).await;
-            let outgoing = self.inbox_page(record.id, false, None, 100).await?;
+            let outgoing = if incoming.is_some() {
+                self.mail_counts(record.id, [session.id]).await?
+            } else {
+                None
+            };
             let answering = self.answering_mail(record.id).await;
             // The whole ID: IDs made within a minute of each other share
             // their first characters.
@@ -814,38 +887,25 @@ impl Worker {
             if answering {
                 columns.push("answering mail".into());
             }
-            let to_it = outgoing
-                .iter()
-                .filter(|item| item.state.as_ref().is_some_and(MailState::unread))
-                .count();
-            let from_it = incoming
-                .iter()
-                .filter(|item| {
-                    item.item.mail.from == record.id
-                        && item.state.as_ref().is_some_and(MailState::unread)
-                })
-                .count();
-            if to_it + from_it > 0 {
-                columns.push(format!("unread: {to_it} to it, {from_it} from it"));
-            }
-            let open = |items: &[AgentInboxItem], from: SessionId| {
-                items
-                    .iter()
-                    .filter(|item| {
-                        item.item.mail.from == from
-                            && item.item.mail.kind == MailKind::Question
-                            && !matches!(
-                                item.state,
-                                Some(MailState::Answered { .. } | MailState::Undelivered { .. })
-                            )
-                    })
-                    .count()
-            };
-            let questions = open(&incoming, record.id) + open(&outgoing, session.id);
-            match questions {
-                0 => {}
-                1 => columns.push("1 open question".into()),
-                count => columns.push(format!("{count} open questions")),
+            if let (Some(incoming), Some(outgoing)) = (&incoming, outgoing) {
+                let from = &incoming[&record.id];
+                let to = &outgoing[&session.id];
+                if to.unread + from.unread > 0 {
+                    columns.push(format!(
+                        "unread: {} to it, {} from it",
+                        to.unread, from.unread
+                    ));
+                }
+                // An answer can no longer reach a cancelled asker.
+                if record.state != AgentState::Cancelled {
+                    match from.questions + to.questions {
+                        0 => {}
+                        1 => columns.push("1 open question".into()),
+                        count => columns.push(format!("{count} open questions")),
+                    }
+                }
+            } else {
+                columns.push("inbox too large to count".into());
             }
             let objective = record
                 .objective

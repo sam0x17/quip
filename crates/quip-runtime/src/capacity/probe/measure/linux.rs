@@ -1,5 +1,7 @@
 //! The Linux measurement (design section 5.5).
 
+mod decode;
+
 use super::{
     DeferReason, End, EngineSpec, MeasureContext, Measured, Measurement, ProbeEngines, ProbeResult,
     ProbeSampler, ProbeSession, SplitFacts, StepProgress, Stepped, Stepper, Watched, millis,
@@ -24,7 +26,6 @@ use crate::capacity::{
         search::{
             DeviceReading, DeviceTrack, LinuxLoad, LinuxPlan, LinuxSearch, LinuxSearchInputs,
             LoadPurpose, MAX_LINUX_LOADS, MAX_LINUX_VALIDATIONS, VALIDATION_MARGIN_TOKENS,
-            decode_holds,
         },
     },
 };
@@ -105,30 +106,6 @@ pub struct SplitGpu {
     pub load: DeviceLoad,
 }
 
-/// Store enough to reproduce a borderline comparison even if the entire
-/// search fails. Both samples exclude the first generated token.
-fn compare_decode(step: &mut ProbeStep, short: &Answer, long: &Answer, deep: f64) -> bool {
-    let Some(shallow) = short.decode_tokens_per_second() else {
-        return true;
-    };
-    let holds = decode_holds(shallow, deep);
-    if !holds {
-        step.outcome = ProbeStepOutcome::DecodeSlow;
-    }
-    if let (Some((n, elapsed)), Some((m, baseline))) = (long.decode_sample(), short.decode_sample())
-    {
-        let comparison = if holds { "at least" } else { "under" };
-        step.detail = Some(format!(
-            "decode at depth {deep:.2} tokens/s ({n} in {} ns at {} input tokens), {comparison} 75% of {shallow:.2} near the start ({m} in {} ns at {} input tokens)",
-            elapsed.as_nanos(),
-            grouped(long.counted_tokens),
-            baseline.as_nanos(),
-            grouped(short.counted_tokens)
-        ));
-    }
-    holds
-}
-
 /// Failed probes leave no capacity report. Carry the reason for each
 /// rejected validation into the run status without copying model output
 /// or arbitrary backend errors into the journal.
@@ -144,7 +121,7 @@ pub(super) fn validation_failure(mut message: String, steps: &[ProbeStep]) -> St
         };
         let reason = match step.outcome {
             Outcome::DecodeSlow => step.detail.as_deref().unwrap_or("decode slowed at depth"),
-            // Only recall_failure() and the fixed rate formatter above
+            // Only recall_failure() and the fixed decode diagnostics
             // supply details for these two outcomes. Worker errors stay private.
             Outcome::RecallFailed => step.detail.as_deref().unwrap_or("recall failed"),
             Outcome::Spilled => "full GPU placement could not be verified",
@@ -181,6 +158,9 @@ struct LinuxState<Session> {
     loaded_at: Option<u64>,
     /// Timing and token counts from the running load's short request.
     shallow: Option<Answer>,
+    /// Applies only to the current load. A fitted worker always starts
+    /// with the usual comparison, even after a calibrated ceiling.
+    decode: decode::Rule,
     /// Each GPU's free memory with no Quip worker, in CUDA order: the
     /// lowest over the start gate.
     free_idle: Vec<u64>,
@@ -198,6 +178,7 @@ impl<Session> LinuxState<Session> {
             processes: Watched::default(),
             loaded_at: None,
             shallow: None,
+            decode: decode::Rule::Ratio,
             free_idle: Vec::new(),
             steps: Vec::new(),
             costs: LoadCosts::default(),
@@ -299,6 +280,7 @@ where
     async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) {
         self.state.loaded_at = None;
         self.state.shallow = None;
+        self.state.decode = decode::Rule::Ratio;
         if self.state.session.take().is_some() {
             self.engines.stop().await;
             let _ = cx.recorder.engine(None);
@@ -485,6 +467,10 @@ where
                 {
                     step.outcome = ProbeStepOutcome::ReserveShort;
                 }
+                // The fitted path returned earlier. Inspect the original
+                // memory report including its row count and CUDA indices.
+                self.state.decode =
+                    decode::Rule::ordinary(&self.inputs, cx.profile, &step, &loaded.device_memory);
                 self.state.steps.push(step);
                 self.state.loaded_at = Some(context);
                 self.state.shallow = Some(loaded.warmup);
@@ -547,14 +533,22 @@ where
     }
 
     /// Validate the running load at `context`: a prompt of `C - 1,024`
-    /// tokens that recalls the markers, with deep decode at least 75% of
-    /// the load's shallow decode, and the reserve kept throughout.
+    /// tokens that recalls the markers, meets this load's decode floor
+    /// and keeps the reserve throughout.
     async fn validate(
         &mut self,
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
         context: u64,
     ) -> Result<bool, End> {
+        if let Some(step) = self
+            .state
+            .decode
+            .rejected_warmup(self.state.shallow.as_ref(), context)
+        {
+            self.state.steps.push(step);
+            return Ok(false);
+        }
         let prompt = context - VALIDATION_MARGIN_TOKENS;
         let eta = Duration::from_secs_f64(prompt as f64 / 7_000.0 + 10.0);
         self.progress(
@@ -591,12 +585,12 @@ where
                         }
                         return Ok(false);
                     }
-                    let holds = match (self.state.shallow.as_ref(), deep) {
-                        (Some(short), Some(deep)) => {
-                            compare_decode(&mut step, short, &answer, deep)
-                        }
-                        _ => true,
-                    };
+                    let holds = self.state.decode.check(
+                        &mut step,
+                        self.state.shallow.as_ref(),
+                        &answer,
+                        context,
+                    );
                     self.state.steps.push(step);
                     return Ok(holds);
                 }
@@ -926,6 +920,9 @@ where
                 .and_then(|step| step.decode_tokens_per_second),
         ) {
             method_summary.push_str(&format!(", decode {deep} of {shallow} tokens/s"));
+        }
+        if passed.is_some() && self.state.decode == decode::Rule::Split {
+            method_summary.push_str(decode::METHOD);
         }
         method_summary.push(')');
         let mut alternatives = plan.alternatives;

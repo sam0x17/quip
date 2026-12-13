@@ -374,6 +374,7 @@ fn mac_probe(script: MacScript, instances: InstancePolicy, include_offload: bool
 
 #[derive(Clone)]
 struct LinuxScript {
+    split_warmup: Option<Answer>,
     idle_free_mib: u64,
     /// The worker's real VRAM as a share of the planning prediction.
     truth_percent: u64,
@@ -416,13 +417,16 @@ fn two_gpu_split() -> ProbeSplit {
         .weights_bytes
         .layer_layout
         .unwrap();
-    let devices: Vec<SplitDevice> = ["GPU-e97ced9a-61b4", "GPU-f3a81c52-07d9"]
-        .into_iter()
-        .map(|uuid| SplitDevice {
-            uuid: uuid.into(),
-            memory_total_mib: 24_564,
-        })
-        .collect();
+    let devices: Vec<SplitDevice> = [
+        "GPU-e97ced9a-61b4-0000-0000-000000000001",
+        "GPU-f3a81c52-07d9-0000-0000-000000000002",
+    ]
+    .into_iter()
+    .map(|uuid| SplitDevice {
+        uuid: uuid.into(),
+        memory_total_mib: 24_564,
+    })
+    .collect();
     let plan = plan_split(
         &devices,
         &layout,
@@ -494,6 +498,7 @@ fn placement(verdict: PlacementVerdict) -> PlacementFacts {
 impl Default for LinuxScript {
     fn default() -> Self {
         Self {
+            split_warmup: None,
             idle_free_mib: 24_066,
             truth_percent: 100,
             shallow_decode: 120.0,
@@ -794,7 +799,13 @@ fn split_load(
         return Err(OracleError::LoadFailed { exit_code: 1 });
     }
     let placement = match placed {
-        Placed::Reported(verdict) => Some(placement(verdict)),
+        Placed::Reported(verdict) => {
+            use crate::capacity::PlacementSignal::{MemoryReport, RssFile};
+            Some(PlacementFacts {
+                signals: vec![MemoryReport, RssFile],
+                ..placement(verdict)
+            })
+        }
         Placed::Missing => None,
         Placed::Refused => unreachable!("not scripted for a split"),
         Placed::FellBack => return Err(OracleError::PipelineFellBack),
@@ -802,7 +813,11 @@ fn split_load(
     world.shares = Some(shares.iter().map(|(vram, _)| *vram).collect());
     Ok(Loaded {
         load_time: Duration::from_secs(3),
-        warmup: answer(11_264, true, 7_000.0, world.script.shallow_decode),
+        warmup: world
+            .script
+            .split_warmup
+            .clone()
+            .unwrap_or_else(|| answer(11_264, true, 7_000.0, world.script.shallow_decode)),
         guard_ceiling_bytes: None,
         worker_pid: Some(WORKER_PID),
         placement,
@@ -2427,6 +2442,228 @@ fn two_gpus(truth_per_mille: [u64; 2]) -> LinuxScript {
             truth_per_mille,
         }),
         ..LinuxScript::default()
+    }
+}
+
+fn split_speed_target() -> CapacityTarget {
+    use crate::{
+        capacity::{
+            LlamaSet,
+            host::{GpuFacts, GpuSetFacts},
+        },
+        engine::llama_weights::GgufTier,
+    };
+    let mut target = linux_target();
+    let entry = &MODEL_CATALOG[0];
+    let candidate = entry.linux_candidate;
+    let artifact = candidate.model_artifact;
+    target.profile.backend = candidate.backend.into();
+    let gpus = GpuFacts::Known(GpuSetFacts {
+        listed: 2,
+        legacy: None,
+        used: two_gpu_split()
+            .devices
+            .into_iter()
+            .map(|gpu| gpu.uuid)
+            .collect(),
+        memory_total_mib: vec![Some(24_564); 2],
+    });
+    target.profile.backend_revision = LlamaSet::plan(entry, GgufTier::setup(entry), &gpus)
+        .unwrap()
+        .backend_revision;
+    target.gpus = gpus;
+    target.profile.weights = format!("{}@{}:Q3_K_M", artifact.repository, artifact.revision);
+    target
+}
+
+#[tokio::test]
+async fn split_decode_is_only_for_the_current_ordinary_load() {
+    let (_root, state) = state();
+    let target = split_speed_target();
+    // Leave room for a fitted load, with both placement signals, after
+    // the failed step up and successful ordinary reload at the ceiling.
+    let mut probe = linux_probe(LinuxScript {
+        deep_percent: 62,
+        partial_offload: true,
+        placements: vec![(1, Placed::Reported(PlacementVerdict::Spilled))],
+        ..two_gpus([900, 900])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-speed-fit", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let receipt = applied_receipt(&state, &target, 1);
+    assert_eq!(receipt.context_tokens, 933_888);
+    assert!(receipt.method.contains("split decode v1"));
+    let report = read_report(&state, &target.profile.backend, &target.profile.model)
+        .unwrap()
+        .unwrap();
+    let validations: Vec<_> = report
+        .steps
+        .iter()
+        .filter(|step| step.kind == ProbeStepKind::Validate)
+        .collect();
+    assert_eq!(validations.len(), 2);
+    let (full, fitted) = (validations[0], validations[1]);
+    assert_eq!(full.outcome, ProbeStepOutcome::Passed);
+    assert_eq!(full.context_tokens, Some(receipt.context_tokens));
+    let detail = full.detail.as_deref().unwrap();
+    for expected in [
+        "74.40 tokens/s (255 in 3427419355 ns at 932,864 input tokens)",
+        "met split floor 58.3172 (margin +16.082771)",
+        "120.00 near the start (255 in 2125000000 ns at 11,264 input tokens)",
+    ] {
+        assert!(detail.contains(expected), "{detail}");
+    }
+    assert_eq!(fitted.context_tokens, Some(MODEL_LIMIT));
+    assert_eq!(fitted.outcome, ProbeStepOutcome::DecodeSlow);
+    assert!(fitted.detail.as_deref().unwrap().contains("under 75%"));
+    let load = report
+        .steps
+        .iter()
+        .rev()
+        .find(|step| step.kind == ProbeStepKind::Load)
+        .unwrap();
+    let placement = load.placement.as_ref().unwrap();
+    assert_eq!(placement.verdict, PlacementVerdict::Full);
+    assert_eq!(placement.signals.len(), 2);
+    let alternative = report
+        .alternatives
+        .iter()
+        .find(|a| a.is_partial_offload())
+        .unwrap();
+    assert!(alternative.reason.as_deref().unwrap().contains("under 75%"));
+}
+
+#[tokio::test]
+async fn split_decode_rejects_unusable_warmups_without_a_deep_request() {
+    let target = split_speed_target();
+    let good = answer(11_264, true, 7_000.0, 120.0);
+    for (warmup, reason) in [
+        (
+            Answer {
+                recalled: false,
+                ..good.clone()
+            },
+            "all four markers",
+        ),
+        (
+            Answer {
+                prompt_tokens: None,
+                ..good.clone()
+            },
+            "prompt token count",
+        ),
+        (
+            Answer {
+                first_token: Some(good.elapsed),
+                ..good
+            },
+            "invalid timing",
+        ),
+    ] {
+        let (_root, state) = state();
+        let mut probe = linux_probe(LinuxScript {
+            split_warmup: Some(warmup),
+            ..two_gpus([1_000, 1_000])
+        });
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-split-warmup", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+        let detail = read_probe_run(&state).unwrap().unwrap().detail.unwrap();
+        assert_eq!(
+            detail
+                .matches("short request failed before deep validation")
+                .count(),
+            2,
+            "{detail}"
+        );
+        assert_eq!(detail.matches(reason).count(), 2, "{detail}");
+        assert!(lock(&probe.world).asks.is_empty());
+        assert_eq!(current_receipt(&state, &target.profile), None);
+    }
+}
+
+#[tokio::test]
+async fn split_decode_preserves_failed_timings_and_other_profiles() {
+    let target = split_speed_target();
+    let slow = LinuxScript {
+        deep_percent: 62,
+        ..two_gpus([1_000, 1_000])
+    };
+    let mut wrong_set = target.clone();
+    let mut ids: Vec<_> = two_gpu_split()
+        .devices
+        .into_iter()
+        .map(|gpu| gpu.uuid)
+        .collect();
+    ids.reverse();
+    let set = crate::capacity::host::inventory::set_token(&ids);
+    let (backend, _) = target.profile.backend_revision.rsplit_once(' ').unwrap();
+    wrong_set.profile.backend_revision = format!("{backend} {set}");
+    let mut fitted = target.clone();
+    fitted.profile.backend_revision.push_str(" fit:12345678");
+    let mut other = target.clone();
+    other.profile.model = "qwen4-standard".into();
+    for (script, qualified, target, expected) in [
+        (
+            LinuxScript {
+                deep_percent: 35,
+                ..slow.clone()
+            },
+            true,
+            &target,
+            "42.00 tokens/s (255 in 6071428571 ns at 932,864 input tokens), missed split floor 58.3172",
+        ),
+        (slow.clone(), false, &target, "under 75%"),
+        (slow.clone(), true, &wrong_set, "under 75%"),
+        (slow.clone(), true, &fitted, "under 75%"),
+        (slow, true, &other, "under 75%"),
+        (
+            LinuxScript {
+                deep_percent: 62,
+                truth_percent: 60,
+                ..LinuxScript::default()
+            },
+            true,
+            &target,
+            "under 75%",
+        ),
+    ] {
+        let (_root, state) = state();
+        let mut probe = linux_probe_on(script, qualified);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-split-speed-reject", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+        let saved = read_probe_run(&state).unwrap().unwrap();
+        let detail = saved.detail.as_deref().unwrap();
+        assert!(detail.contains(expected), "{detail}");
+        assert_eq!(
+            detail
+                .matches("255 in 2125000000 ns at 11,264 input tokens")
+                .count(),
+            2,
+            "{detail}"
+        );
+        assert_eq!(lock(&probe.world).asks.len(), 2);
+        assert_eq!(current_receipt(&state, &target.profile), None);
     }
 }
 

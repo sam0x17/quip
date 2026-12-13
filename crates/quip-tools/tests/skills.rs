@@ -90,6 +90,99 @@ fn metadata_only_discovery_and_explicit_body_load() {
     assert_eq!(loaded.skill, catalog.skills[0]);
 }
 
+#[test]
+fn unnamed_skills_at_captured_roots_keep_private_folder_names_out_of_the_index() {
+    let fixture = Fixture::new();
+    let home = fixture.root().join("private-home");
+    let codex = home.join("private-codex");
+    let claude = home.join("private-claude");
+    let agent = home.join("private-agent");
+    for directory in [&home, &codex, &claude, &agent, &codex.join("nested")] {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(
+            directory.join("SKILL.md"),
+            "---\ndescription: A skill.\n---\nInstructions.\n",
+        )
+        .unwrap();
+    }
+    let settings = SkillSettings {
+        additional_dirs: vec![
+            "~/".into(),
+            codex.clone(),
+            claude.clone(),
+            agent.clone(),
+            codex.join("nested"),
+        ],
+        ..SkillSettings::default()
+    };
+    let catalog = quip_tools::skills::discover_with_labels(
+        &SkillPaths::from_home(&home),
+        &settings,
+        &DiscoveryLimits::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+        quip_tools::ResourceLabels::new(Some(&home), Some(&codex), Some(&claude), Some(&agent)),
+    )
+    .unwrap();
+    for name in [
+        "home-skill",
+        "codex-skill",
+        "claude-skill",
+        "agent-skill",
+        "nested",
+    ] {
+        assert!(catalog.load(name, Invocation::Model).is_ok(), "{name}");
+    }
+    let index = catalog.prompt_index().unwrap();
+    assert!(index.contains("~/SKILL.md"), "{index}");
+    assert!(!index.contains("private-"), "{index}");
+    let json = serde_json::to_string(&catalog).unwrap();
+    assert!(!json.contains("private-"), "{json}");
+}
+
+#[test]
+fn unnamed_root_skills_stay_disabled_by_their_previous_names_through_file_links() {
+    let fixture = Fixture::new();
+    let home = fixture.root().join("private-home");
+    let target = fixture.raw("shared", "---\ndescription: A skill.\n---\nInstructions.\n");
+    fs::create_dir(&home).unwrap();
+    symlink(&target, home.join("SKILL.md")).unwrap();
+    let discover = |disabled: &str| {
+        quip_tools::skills::discover_with_labels(
+            &SkillPaths::from_home(&home),
+            &SkillSettings {
+                // Rediscover the same file under its own directory name.
+                additional_dirs: vec!["~/".into(), target.clone()],
+                disabled_skills: vec![disabled.into()],
+                ..SkillSettings::default()
+            },
+            &DiscoveryLimits::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            quip_tools::ResourceLabels::new(Some(&home), None, None, None),
+        )
+        .unwrap()
+    };
+    for disabled in ["private-home", "home-skill"] {
+        let catalog = discover(disabled);
+        assert!(catalog.skills.is_empty());
+        assert!(catalog.prompt_index().unwrap().is_empty());
+        assert!(catalog.diagnostics.is_empty());
+    }
+    // Only the discovery directory supplied the old implicit name.
+    let catalog = discover("shared");
+    assert!(catalog.load("home-skill", Invocation::Model).is_ok());
+    assert!(
+        !serde_json::to_string(&catalog)
+            .unwrap()
+            .contains("private-home")
+    );
+
+    // An explicit name can equal the public fallback.
+    fixture.skill("shared", "home-skill");
+    let catalog = discover("private-home");
+    assert!(catalog.load("home-skill", Invocation::Model).is_ok());
+    assert!(discover("home-skill").skills.is_empty());
+}
+
 // The reference agent reads the skill a `/skill:` command names with Node's
 // UTF-8 decoder. Each expectation is what Node 26's `readFileSync(path, "utf-8")` returns
 // for the same bytes. The model's `load_skill` still needs UTF-8.
@@ -1562,5 +1655,65 @@ mod builtin {
             Err(SkillError::Configuration(_))
         ));
         assert!(materialize_builtin(&state.join("missing")).is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_undecodable_markdown_name_does_not_hide_a_valid_file_alias() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, sync::atomic::AtomicBool};
+    let fixture = Fixture::new();
+    let target = fixture.skill("actual", "linked");
+    // Both names must reach file discovery through the same valid directory.
+    let root = fixture.root().join(".agents/skills/links");
+    fs::create_dir_all(&root).unwrap();
+    fixture.skill(".agents/skills/z", "later");
+    symlink(&target, root.join(OsStr::from_bytes(b"a-\xff.md"))).unwrap();
+    symlink(&target, root.join("b.md")).unwrap();
+    let catalog = quip_tools::skills::discover_with_labels(
+        &fixture.paths,
+        &SkillSettings::default(),
+        &DiscoveryLimits::default(),
+        &AtomicBool::new(false),
+        quip_tools::ResourceLabels::new(Some(fixture.root()), None, None, None),
+    )
+    .unwrap();
+    assert_eq!(catalog.skills.len(), 2);
+    assert_eq!(catalog.skills[0].name, "linked");
+    assert_eq!(catalog.skills[0].origin(), root.join("b.md"));
+    assert_eq!(catalog.skills[1].name, "later");
+    // Ordinary Markdown that cannot be loaded as a skill is skipped quietly.
+    assert!(catalog.diagnostics.is_empty());
+    assert!(serde_json::to_string(&catalog).is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_undecodable_directory_link_does_not_hide_a_later_route_to_the_same_skill() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, sync::atomic::AtomicBool};
+
+    for collection in [".codex/skills", ".agents/skills"] {
+        let fixture = Fixture::new();
+        let target = fixture.skill("actual", "linked");
+        let root = fixture.root().join(collection);
+        fs::create_dir_all(&root).unwrap();
+        let invalid = root.join(OsStr::from_bytes(b"a-\xff"));
+        symlink(target.parent().unwrap(), invalid).unwrap();
+        symlink(target.parent().unwrap(), root.join("b")).unwrap();
+        let catalog = quip_tools::skills::discover_with_labels(
+            &fixture.paths,
+            &SkillSettings::default(),
+            &DiscoveryLimits::default(),
+            &AtomicBool::new(false),
+            quip_tools::ResourceLabels::new(Some(fixture.root()), None, None, None),
+        )
+        .unwrap();
+        assert_eq!(catalog.skills.len(), 1, "{collection}");
+        assert_eq!(catalog.skills[0].origin(), root.join("b/SKILL.md"));
+        catalog.load("linked", Invocation::Model).unwrap();
+        assert_eq!(catalog.diagnostics.len(), 1);
+        assert!(catalog.diagnostics[0].message.contains("UTF-8"));
+        let json = serde_json::to_string(&catalog).unwrap();
+        assert!(!json.contains(fixture.root().to_str().unwrap()));
     }
 }

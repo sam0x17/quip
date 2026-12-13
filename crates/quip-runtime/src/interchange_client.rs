@@ -31,7 +31,7 @@ pub use crate::interchange_export::{
     write_external_export,
 };
 pub use crate::interchange_import::{
-    ForeignImportError, ForeignImportOptions, ForeignSource, ForeignUpload,
+    ForeignImportError, ForeignImportOptions, ForeignImportSnapshot, ForeignSource, ForeignUpload,
     capture_import_environment, close_foreign_import, commit_foreign_import,
     discard_import_environment, import_report, prepare_foreign_import, sniff_transcript,
     stage_foreign_import,

@@ -49,6 +49,7 @@ fn a_retry_record_round_trips_with_tagged_statuses() {
     for status in [
         ModelRetryStatus::Requesting { started_at: 9 },
         ModelRetryStatus::Failed {
+            retry_not_before: None,
             final_transient: true,
         },
         ModelRetryStatus::Cancelled,
@@ -66,6 +67,7 @@ fn a_retry_record_round_trips_with_tagged_statuses() {
         cause: None,
         error: "invalid API key".into(),
         status: ModelRetryStatus::Failed {
+            retry_not_before: None,
             final_transient: false,
         },
     };
@@ -190,6 +192,7 @@ fn retry_updates_use_tagged_commands() {
         ModelRetryUpdate::Begin,
         ModelRetryUpdate::Succeeded,
         ModelRetryUpdate::Fail {
+            retry_after_ms: None,
             attempt: 2,
             max_attempts: 2,
             cause: None,
@@ -271,4 +274,23 @@ fn goal_work_items_carry_the_last_model_failure_only_when_known() {
         serde_json::from_value::<GoalWorkView>(value).unwrap(),
         failed
     );
+}
+
+#[test]
+fn failed_requests_from_older_journals_preserve_their_wire_form() {
+    let prior = json!({"attempt":0, "max_attempts":0, "cause":"server_error", "error":"busy",
+        "status":{"state":"failed","final_transient":true}});
+    let record: ModelRetry = serde_json::from_value(prior.clone()).unwrap();
+    assert_eq!(record.retry_not_before(), None);
+    assert_eq!(serde_json::to_value(&record).unwrap(), prior);
+    let mut with_deadline = prior.clone();
+    with_deadline["status"]["retry_not_before"] = json!(42_000);
+    let record: ModelRetry = serde_json::from_value(with_deadline.clone()).unwrap();
+    assert_eq!(record.retry_not_before(), Some(42_000));
+    assert_eq!(serde_json::to_value(record).unwrap(), with_deadline);
+
+    let old = json!({"type":"fail","attempt":0,"max_attempts":0,"cause":"server_error",
+        "error":"busy", "reason":"service unavailable"});
+    let update: ModelRetryUpdate = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&update).unwrap(), old);
 }

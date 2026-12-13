@@ -82,9 +82,9 @@ model uses. A daemon without an inference backend returns an empty catalog.
 a journal read, like `GetSession`: a daemon without an inference backend
 answers it, and a connection bound to an ephemeral chat reads that chat's
 journal. `ResolveSession` finds the chat that `--session` or `--fork` names by
-its ID or the start of it. It reads the persistent journal, so an ephemeral
-chat is never found, and a connection bound to an ephemeral chat is refused,
-as for the other operations that need a persistent chat.
+its ID or the start of it. It always searches the persistent journal. An
+ephemeral chat cannot be found, and a client bound to one keeps that binding
+after the lookup.
 
 Clients resolve model flags with `model_select` over the daemon's catalog: an
 exact id or external label without case, then a `provider/id` or
@@ -134,7 +134,7 @@ when the same file was imported before; that import stands in for the file.
 Any other value resolves through `ResolveSession`. `fork` copies a chat's
 active path into the current directory, bound to a new snapshot of this
 process's environment: a chat changed meanwhile is read again once, a chat
-with nothing to copy becomes a new empty chat with its name and tool
+with nothing to copy becomes a new empty chat with its name, model and tool
 selection, and a definite refusal removes the snapshot.
 
 The `client` feature builds without the store, agent, model, or native-tool

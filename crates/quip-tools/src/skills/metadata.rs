@@ -30,6 +30,7 @@ const UNCLOSED: &str = "a value starts with [ or { that never closes; quote the 
 #[derive(Debug)]
 pub(super) struct Metadata {
     pub name: String,
+    pub implicit_name: bool,
     pub description: String,
     pub disable_model_invocation: bool,
 }
@@ -155,6 +156,7 @@ pub(super) fn parse(yaml: &[u8], fallback_name: Option<&str>) -> Result<Metadata
                 if !root_seen || depth != 0 || documents != 1 {
                     return Err(SkillError::Invalid("skill frontmatter must be one mapping"));
                 }
+                let implicit_name = name.is_none();
                 let name = match name {
                     Some(name) => name,
                     None => fallback_name
@@ -175,6 +177,7 @@ pub(super) fn parse(yaml: &[u8], fallback_name: Option<&str>) -> Result<Metadata
                 }
                 return Ok(Metadata {
                     name,
+                    implicit_name,
                     description,
                     disable_model_invocation,
                 });
