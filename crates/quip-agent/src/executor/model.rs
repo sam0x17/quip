@@ -16,7 +16,19 @@ impl Executor {
             biased;
             _ = cancellation.cancelled() => return interrupted_cancel(PartialResponse::default()),
             _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(PartialResponse::default()),
-            result = span.send(|| provider.stream(request)) => result,
+            result = span.send(|| async {
+                if let ModelProvider::CodexPipe(pipe) = provider {
+                    return pipe.stream_with_version_wait(request, |checking| {
+                        if checking {
+                            progress.phase(TurnPhase::WaitingForModel);
+                            progress.wait(Some(TurnWait::CodexCalibration));
+                        } else {
+                            progress.phase(TurnPhase::Generating);
+                        }
+                    }).await.map(Into::into);
+                }
+                provider.stream(request).await
+            }) => result,
         };
         let mut stream = match result {
             Ok(stream) => stream,

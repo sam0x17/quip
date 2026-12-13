@@ -856,7 +856,7 @@ impl CodexPipeStream {
                 if let Some(memory) = &provider.settings().seals {
                     memory.retire(&seals);
                 }
-                match provider.stream_with(request, true).await {
+                match provider.stream_with(request, true, &mut |_| {}).await {
                     Ok(mut next) => {
                         next.seals_stripped = true;
                         *self = next;

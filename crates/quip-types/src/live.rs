@@ -57,6 +57,9 @@ pub enum TurnWait {
     /// needs, before the request is sent. `EngineStatus::gpu_wait` says
     /// which while it waits for the GPU.
     Model,
+    /// The pipe is checking the local Codex version, including any
+    /// required offline calibration, before starting the turn.
+    CodexCalibration,
     /// A wait from a newer daemon. Never written.
     #[serde(other, skip_serializing)]
     Unknown,

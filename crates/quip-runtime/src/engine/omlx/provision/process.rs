@@ -19,13 +19,15 @@ pub(super) async fn run(
     cancellation: &DownloadCancellation,
 ) -> Result<Vec<u8>, ProvisionError> {
     check_cancelled(cancellation)?;
-    let mut child = command
-        .process_group(0)
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = quip_types::spawning::exclusive(|| {
+        command
+            .process_group(0)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    })?;
     let mut group = ProcessGroup(child.id().and_then(|pid| Pid::from_raw(pid as i32)));
     let stdout = child.stdout.take().expect("piped installer stdout");
     let stderr = child.stderr.take().expect("piped installer stderr");

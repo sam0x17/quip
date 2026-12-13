@@ -10,15 +10,12 @@
 //! a pipe, such as a job's spooler or an MCP server, could keep a finished
 //! call waiting for its output until its timeout.
 //!
-//! So no pipe that this crate makes for a child is made while this crate
-//! starts a process. Only the two must not meet: pipes may be made side by
-//! side, and processes started side by side. A start whose pipes already
-//! exist goes through [`shared`], beside other such starts, and its pipes are
-//! made through [`exclusive`], as is a start that makes its own, such as one
-//! with `Stdio::piped()`. A process started elsewhere in the same program
-//! can still inherit a pipe from that gap: closing descriptors a process does
-//! not own takes `unsafe` code, which the workspace forbids. Linux makes
-//! pipes close-on-exec at once, so there the lock only orders the starts.
+//! The daemon, tool hosts, local engines and external providers use one
+//! process-wide lock. Use [`shared`] for a start with prepared descriptors
+//! and [`exclusive`] to make pipes or start a child with `Stdio::piped()`.
+//! Release the lock as soon as the child starts.
+//! Waiting for a child or retrying a failed start under the lock would
+//! block unrelated tools. The two supported systems share this code.
 
 use std::sync::{PoisonError, RwLock};
 
@@ -28,7 +25,7 @@ static STARTS: RwLock<()> = RwLock::new(());
 /// Run `make`, which makes the pipes of a child and may also start it, while
 /// no other thread makes pipes or starts a process through this module.
 /// `make` waits for nothing but its pipes and its start.
-pub(crate) fn exclusive<T>(make: impl FnOnce() -> T) -> T {
+pub fn exclusive<T>(make: impl FnOnce() -> T) -> T {
     // A start that panicked holds no pipe in its gap any longer.
     let _held = STARTS.write().unwrap_or_else(PoisonError::into_inner);
     make()
@@ -39,7 +36,24 @@ pub(crate) fn exclusive<T>(make: impl FnOnce() -> T) -> T {
 /// at the same time. `start` makes no pipe itself: its command takes no
 /// `Stdio::piped()` and names its program by an absolute path, so that the
 /// standard library starts it with `posix_spawn`, which makes none either.
-pub(crate) fn shared<T>(start: impl FnOnce() -> T) -> T {
+pub fn shared<T>(start: impl FnOnce() -> T) -> T {
     let _held = STARTS.read().unwrap_or_else(PoisonError::into_inner);
     start()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_creation_excludes_other_starts_but_prepared_starts_can_overlap() {
+        exclusive(|| {
+            assert!(STARTS.try_read().is_err());
+            assert!(STARTS.try_write().is_err());
+        });
+        shared(|| {
+            assert!(STARTS.try_write().is_err());
+            assert!(STARTS.try_read().is_ok());
+        });
+    }
 }
