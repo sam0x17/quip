@@ -2003,7 +2003,12 @@ async fn deep_decode_must_keep_three_quarters_of_shallow_decode() {
             "{detail}"
         );
     }
-    assert!(detail.contains("under 75%"), "{detail}");
+    for input in ["183,296", "179,200"] {
+        assert!(
+            detail.contains(&format!("74.40 tokens/s (255 in 3427419355 ns at {input} input tokens), under 75% of 120.00 near the start (255 in 2125000000 ns")),
+            "{detail}"
+        );
+    }
     // The second validation reloaded 4,096 tokens lower.
     assert_eq!(loads(&probe.world), [(184_320, true), (180_224, true)]);
     assert_eq!(current_receipt(&state, &target.profile), None);
@@ -2027,6 +2032,21 @@ async fn deep_decode_must_keep_three_quarters_of_shallow_decode() {
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
     assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 184_320);
+    let report = read_report(&state, &target.profile.backend, &target.profile.model)
+        .unwrap()
+        .unwrap();
+    let validation = report
+        .steps
+        .iter()
+        .find(|step| step.kind == ProbeStepKind::Validate)
+        .unwrap();
+    let detail = validation.detail.as_deref().unwrap();
+    assert!(
+        detail.contains(
+            "100.80 tokens/s (255 in 2529761905 ns at 183,296 input tokens), at least 75% of 120.00"
+        ),
+        "{detail}"
+    );
 }
 
 /// Only a load verified entirely on the GPU counts. A spilled load, one

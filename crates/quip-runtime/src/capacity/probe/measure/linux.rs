@@ -16,8 +16,8 @@ use crate::capacity::{
         vram::DeviceLoad,
     },
     probe::{
-        Abort, Clock, GpuRefusal, LinuxContract, LinuxSample, LinuxWatch, LoadCosts, LoadMeter,
-        LoadPrediction, OracleError, TimeBudget,
+        Abort, Answer, Clock, GpuRefusal, LinuxContract, LinuxSample, LinuxWatch, LoadCosts,
+        LoadMeter, LoadPrediction, OracleError, TimeBudget,
         contract::GATE_WINDOW,
         linux_start_gate,
         sample::GpuSample,
@@ -105,6 +105,30 @@ pub struct SplitGpu {
     pub load: DeviceLoad,
 }
 
+/// Store enough to reproduce a borderline comparison even if the entire
+/// search fails. Both samples exclude the first generated token.
+fn compare_decode(step: &mut ProbeStep, short: &Answer, long: &Answer, deep: f64) -> bool {
+    let Some(shallow) = short.decode_tokens_per_second() else {
+        return true;
+    };
+    let holds = decode_holds(shallow, deep);
+    if !holds {
+        step.outcome = ProbeStepOutcome::DecodeSlow;
+    }
+    if let (Some((n, elapsed)), Some((m, baseline))) = (long.decode_sample(), short.decode_sample())
+    {
+        let comparison = if holds { "at least" } else { "under" };
+        step.detail = Some(format!(
+            "decode at depth {deep:.2} tokens/s ({n} in {} ns at {} input tokens), {comparison} 75% of {shallow:.2} near the start ({m} in {} ns at {} input tokens)",
+            elapsed.as_nanos(),
+            grouped(long.counted_tokens),
+            baseline.as_nanos(),
+            grouped(short.counted_tokens)
+        ));
+    }
+    holds
+}
+
 /// Failed probes leave no capacity report. Carry the reason for each
 /// rejected validation into the run status without copying model output
 /// or arbitrary backend errors into the journal.
@@ -155,8 +179,8 @@ struct LinuxState<Session> {
     processes: Watched,
     /// The context of the load that runs.
     loaded_at: Option<u64>,
-    /// Decode tokens per second of the running load's short request.
-    shallow: Option<f64>,
+    /// Timing and token counts from the running load's short request.
+    shallow: Option<Answer>,
     /// Each GPU's free memory with no Quip worker, in CUDA order: the
     /// lowest over the start gate.
     free_idle: Vec<u64>,
@@ -404,7 +428,7 @@ where
                     step.decode_tokens_per_second = rate(loaded.warmup.decode_tokens_per_second());
                     self.state.steps.push(step);
                     self.state.loaded_at = Some(context);
-                    self.state.shallow = loaded.warmup.decode_tokens_per_second();
+                    self.state.shallow = Some(loaded.warmup);
                     return Ok(LinuxLoad::Measured(
                         readings
                             .iter()
@@ -463,7 +487,7 @@ where
                 }
                 self.state.steps.push(step);
                 self.state.loaded_at = Some(context);
-                self.state.shallow = loaded.warmup.decode_tokens_per_second();
+                self.state.shallow = Some(loaded.warmup);
                 Ok(LinuxLoad::Measured(measured))
             }
             Stepped::Done(Err(error)) => {
@@ -567,18 +591,12 @@ where
                         }
                         return Ok(false);
                     }
-                    let holds = match (self.state.shallow, deep) {
-                        (Some(shallow), Some(deep)) => decode_holds(shallow, deep),
+                    let holds = match (self.state.shallow.as_ref(), deep) {
+                        (Some(short), Some(deep)) => {
+                            compare_decode(&mut step, short, &answer, deep)
+                        }
                         _ => true,
                     };
-                    if !holds {
-                        step.outcome = ProbeStepOutcome::DecodeSlow;
-                        step.detail = Some(format!(
-                            "decode at depth {:.0} tokens/s, under 75% of {:.0} near the start",
-                            deep.unwrap_or_default(),
-                            self.state.shallow.unwrap_or_default()
-                        ));
-                    }
                     self.state.steps.push(step);
                     return Ok(holds);
                 }

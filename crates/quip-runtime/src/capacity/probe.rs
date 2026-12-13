@@ -135,9 +135,15 @@ impl Answer {
 
     /// Generated tokens per second after the first, timed by the client.
     pub fn decode_tokens_per_second(&self) -> Option<f64> {
+        let (tokens, duration) = self.decode_sample()?;
+        Some(tokens as f64 / duration.as_secs_f64())
+    }
+
+    /// Preserve the numerator and elapsed time for comparisons near a speed limit.
+    fn decode_sample(&self) -> Option<(u64, Duration)> {
         let tokens = self.output_tokens.filter(|tokens| *tokens > 1)?;
         let decoding = self.elapsed.checked_sub(self.first_token?)?;
-        (!decoding.is_zero()).then(|| (tokens - 1) as f64 / decoding.as_secs_f64())
+        (!decoding.is_zero()).then_some((tokens - 1, decoding))
     }
 
     /// A complete response that recalled the markers of exactly the counted

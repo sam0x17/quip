@@ -99,6 +99,7 @@ The [parity contract](implementation-plan.md#3-parity-contract) has fourteen are
 
 On 13 December the first managed split probe on two unlocked RTX 4090s predicted 933,888 tokens. The cold run on `d3dc22e3` failed validation at 929,792 and 925,696 after 514 seconds in total. No measurement was applied. Both cards returned to idle and the live service stayed unchanged. Failure status now explains rejected loads and validation attempts. Tests distinguish incomplete replies, unconfirmed prompt counts, marker failures, slow decode and low memory without exposing backend error text. Hardware qualification remains open.
 
+A second cold probe on `e067340c` confirmed the prediction. At 933,888 tokens GPU 0 fell below the load reserve. Both smaller validations returned all four markers and confirmed the input counts, but decode slowed from about 136 tokens per second to 63 and 64 respectively. Both missed the 75% requirement. No ceiling was applied. Validation now records the input counts, generated tokens after the first and exact elapsed times for both requests so the speed comparison can be reproduced.
 
 ### Daemon crashes and storage errors
 
