@@ -191,6 +191,9 @@ and event images use references. Events from a journal commit share its
   `bash_execution_update` carries a user shell request's `id` and `delta`.
   A `gap` means to consult the final output. `queue_update` reports pending
   inputs. `compaction_start` and `compaction_end` report checkpoint work.
+- `run_wait` names the current delay before a model request in `wait.kind`.
+  It can be `queued` (with `ahead`), `engine`, `model` or `codex_calibration`.
+  A null `wait` clears it. Ignore unfamiliar kinds.
 - `run_state` describes a wait. `agent_end` can indicate `willRetry` or
   `goalContinues`. A retry emits `auto_retry_start` with `attempt`,
   `maxAttempts`, `delayMs` and `errorMessage`, then `auto_retry_end` with

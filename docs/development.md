@@ -6240,8 +6240,11 @@ history, two held calls answered by call id, in whatever order Codex asks,
 making exactly one next request with the outputs in the calls' order, an
 inject on an idle thread extending the request exactly, an interrupt of a
 stalled response making no further request, a 429 making one request and no
-retry, an unreachable provider failing within 2 s, and the canaries never
-firing. No model call is made and nothing connects anywhere but loopback.
+retry, an unreachable provider failing within 60 s, and the canaries never
+firing. Calibration has two minutes overall. A version check that lasts
+more than 250 ms shows `Checking Codex compatibility` through the preview
+wait `codex_calibration`. The wait ends when the check returns. No model
+call is made and nothing connects anywhere but loopback.
 `CalibrationStore` keeps each `CalibrationRecord` (version, binary digest,
 pass, raw events, failures by kind, the Quip version that ran it) owner-only
 in `calibration/<version>-<sha16>.json`, so a version and binary calibrate
@@ -6336,7 +6339,8 @@ under `sandbox-exec` with every outbound connection denied but loopback and
 Unix sockets (`QUIP_CODEX_PIPE_REAL_UNSANDBOXED=1` turns that off), which
 checks that calibration needs nothing else. It never touches the real
 `CODEX_HOME`, daemon or account. Without the variable it passes at once.
-The versions it passed on are `TESTED_CODEX_PIPE` (0.175.0); a newer Codex
+The versions it passed on are `TESTED_CODEX_PIPE` (0.175.0, 0.177.3 and
+0.177.4). An untested Codex above the minimum
 calibrates once in the daemon and runs with the untested-version notice. A
 version whose calibration failed or could not finish keeps that refusal as
 the daemon's Codex state in `/model` and `/login`

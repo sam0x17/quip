@@ -11,7 +11,7 @@ pub mod process;
 mod search;
 mod shell;
 mod shell_guard;
-mod spawning;
+use quip_types::spawning;
 mod spool;
 
 pub(crate) use common::*;

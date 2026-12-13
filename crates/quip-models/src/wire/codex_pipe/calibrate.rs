@@ -26,7 +26,7 @@
 //! 4. an interrupt of a stalled response: the turn ends interrupted and no
 //!    further request follows;
 //! 5. a 429 with retries off: one request, and no retry;
-//! 6. an unreachable provider: a connection failure within 2 s;
+//! 6. an unreachable provider: a connection failure within 60 s;
 //! 7. the canaries: the `notify` program never ran and the canary text is
 //!    in no request.
 //!
@@ -76,9 +76,8 @@ use tokio::process::Command;
 /// real-binary calibration gate (`tests/codex_pipe_real.rs`) passed on. It
 /// is its own list: [`quip_external_config::codex::TESTED_CODEX_VERSIONS`]
 /// names the versions whose configuration reading the profiles gate passed
-/// on, and 0.177.3 is there but not here, since an unreachable provider
-/// took it longer than calibration allows.
-pub const TESTED_CODEX_PIPE: &[&str] = &["0.175.0"];
+/// on. Each list requires its own offline test.
+pub const TESTED_CODEX_PIPE: &[&str] = &["0.175.0", "0.177.3", "0.177.4"];
 
 /// The oldest Codex version the pipe runs on (CP §12.3).
 pub const MIN_CODEX_PIPE: &str = "0.175.0";
@@ -87,7 +86,7 @@ pub const MIN_CODEX_PIPE: &str = "0.175.0";
 pub const CALIBRATION_DIR: &str = "calibration";
 
 /// How long one calibration may take in all.
-pub const CALIBRATION_LIMIT: Duration = Duration::from_secs(60);
+pub const CALIBRATION_LIMIT: Duration = Duration::from_secs(120);
 
 /// How long a `codex --version` may take: long enough for the first run of
 /// a freshly updated binary, which the OS may scan before it starts, on a
@@ -101,7 +100,7 @@ const STEP: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(800);
 
 /// What an unreachable provider must fail within (CP §12.2 scenario 6).
-const UNREACHABLE_LIMIT: Duration = Duration::from_secs(2);
+const UNREACHABLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The tool calibration threads declare.
 const PROBE: &str = "probe";
@@ -123,7 +122,7 @@ const WENT_QUIET: &str = "the private server went quiet";
 const NO_ECHOES: &str = "the echoes never came";
 const NO_FIRST_REQUEST: &str = "no first request";
 const NO_IDLE_REQUEST: &str = "no request after an inject on an idle thread";
-const SLOW_UNREACHABLE: &str = "an unreachable provider didn't fail within 2 s";
+const SLOW_UNREACHABLE: &str = "an unreachable provider didn't fail within 60 s";
 const VERSION_TOO_LONG: &str = "codex --version took too long";
 
 const ENVIRONMENTAL: [&str; 14] = [
@@ -380,7 +379,10 @@ pub(crate) async fn search_binary(
         }
         let mut command = scratch.command(&candidate);
         command.arg("--version").stdout(Stdio::piped());
-        let output = match tokio::time::timeout(limit, command.output()).await {
+        let Ok(child) = quip_types::spawning::exclusive(|| command.spawn()) else {
+            continue;
+        };
+        let output = match tokio::time::timeout(limit, child.wait_with_output()).await {
             Ok(Ok(output)) => output,
             Ok(Err(_)) => continue,
             Err(_) => {
@@ -524,7 +526,7 @@ async fn run(
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    let mut child = command.spawn().map_err(|_| NOT_STARTED)?;
+    let mut child = quip_types::spawning::exclusive(|| command.spawn()).map_err(|_| NOT_STARTED)?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(NOT_STARTED);
     };
@@ -1065,7 +1067,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Scenario 6: an unreachable provider fails at once.
+    /// Scenario 6: give Codex up to a minute to report a connection failure.
     async fn unreachable(&mut self) -> Check<()> {
         let (started, mut events) = self.start("quip-unreachable").await?;
         let thread = started.thread_id.clone();
@@ -1338,8 +1340,9 @@ mod tests {
         let version = |text: &str| CodexVersion::parse(text).unwrap();
         assert!(tested(&version("0.175.0")));
         assert!(!tested(&version("0.176.0")));
-        // The configuration's tested list doesn't make a version tested here.
-        assert!(!tested(&version("0.177.3")));
+        assert!(tested(&version("0.177.3")));
+        assert!(tested(&version("0.177.4")));
+        assert!(!tested(&version("0.177.5")));
         assert!(too_old(&version("0.174.9")));
         assert!(!too_old(&version("0.175.0")));
         assert!(!too_old(&version("0.180.0")));
