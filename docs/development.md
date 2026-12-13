@@ -571,12 +571,15 @@ enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
 `quip settings edit`. **Terminal interface**, after **Appearance**, opens the
 `[ui]` rows that "Terminal preferences" below describes.
 
-Every setting the implementation plan asks for is in the settings file and
-has a row in `/settings`. `quip settings set` changes any key but
+The table maps each setting the implementation plan names to its key and its
+`/settings` row. `quip settings set` changes any key of the settings file but
 `schema_version` and `revision`, the file's own bookkeeping, and `settings
-edit`, `settings update --stdin` and a direct edit of the file change any.
-A read-only row shows its setting, which `quip setup` or an edit of the file
-changes.
+edit`, `settings update --stdin` and a direct edit of the file change any. A
+read-only row shows its setting, which `quip setup` or an edit of the file
+changes. Not every key has a row: the skill keys the table lists without one,
+and for now keys the plan does not name, such as `steering_mode` and
+`follow_up_mode`, change only through the file and the CLI. Keybindings are
+not in the settings file, and nothing applies them yet.
 
 | Setting | Key | `/settings` row | Class |
 |---|---|---|---|
@@ -586,15 +589,16 @@ changes.
 | Backend and profile | `[execution]` | **Inference backend** (read-only) | `next_daemon_start` |
 | Browser | `lightpanda` | **Lightpanda browsing** | `immediate` |
 | Custom prompt | `system_prompt` | **System prompt additions** | `next_turn` |
-| Skills | `[skills]` | **Skill discovery** and the four sources below it, **Additional skill directories** | `next_turn` |
+| Skills | `skills.enabled`, `codex`, `claude`, `user`, `project`, `additional_dirs` | **Skill discovery** and the four sources below it, **Additional skill directories** | `next_turn` |
+| Plugin, built-in and disabled skills | `skills.claude_plugins`, `builtin`, `disabled_skills` | none: the file or `quip settings set` | `next_turn` |
 | Context policy | `[context]` | **Context policy** | `next_turn` |
 | Default thinking level | `thinking.default` | **Default thinking** | `next_turn` |
 | Thinking level per model | `[thinking.models]` | **Thinking per model** | `next_turn` |
 | Goal behavior | `goals.resume_after_restart` | **Resume goals after restart** | `next_use` |
 | Images | `images.block_images` | **Block images**, on the Context policy page | `next_use` |
 | Appearance | `[appearance]` | **Appearance** | `client` |
-| Keybindings | a keybinding file, not this one | **Keybindings** (read-only), on the Appearance page | |
-| UI preferences | `[ui]` | **Terminal interface** | `client` |
+| Keybindings | `keybindings.toml` or `keybindings.json` in the config directory, not the settings file | **Keybindings** (read-only), on the Appearance page, which reads `defaults` | open: read at start and at `/reload`, but key handling does not use it yet |
+| UI preferences | `ui.tui_mode`, `editor_padding_x`, `autocomplete_max_visible`, `quiet_startup`, `double_escape_action`, `tree_filter_mode` | **Terminal interface** | `client` |
 | Permissions | `[agents.permissions]` | **Agent permissions and coordination** | `immediate` |
 | Fan-out, depth, workspace | `agents.max_fan_out`, `agents.max_depth`, `agents.default_workspace` | **Agent permissions and coordination** | `next_use` |
 | MCP servers | `[mcp]` | **MCP servers** (read-only) | `next_use` |
@@ -602,9 +606,17 @@ changes.
 | Update checks | `auto_update` | **Automatic Quip updates** | `client` |
 | Model retry | `retry.enabled` | **Automatic model retry** | `next_use` |
 
-The saved and applied revisions the plan asks to show are not a row:
-`quip settings show --json` gives both under `live`, and `quip doctor` prints
-them.
+Keybindings stay open until the themes-keybindings batches land: TK9 and TK10
+make key handling read the keymap, and TK11 makes the row name the file in use
+and its issues (see the keybinding file under [Fixtures and live
+qualification](#fixtures-and-live-qualification)).
+
+The requested and applied revisions the plan asks to show are not a row. In
+`quip settings show --json`, `desired_stamp` is the saved revision, the one
+requested; `live.settings.structural` is the revision the running daemon
+started from and `live.settings.hot` the newest one in effect for turns and
+uses. `live` is null when no daemon answers. `quip doctor` prints the saved
+revision and the one the daemon loaded.
 
 With managed oMLX, `/settings` also selects the model, sets the RAM-limited
 instance count, and sets the idle unload interval in seconds. Without a capacity measurement
