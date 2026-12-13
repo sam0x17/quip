@@ -562,14 +562,20 @@ impl NextTurnContext {
     }
 
     /// The row of `id`, saved as the default model, when the engine lists
-    /// it.
+    /// it. When it does not, the installed models are to be read again.
     fn saved_default(&self, id: &str) -> Option<SavedDefault> {
         let routes = self.routes.as_ref()?;
-        let row = routes
+        let Some(row) = routes
             .local_models()
             .iter()
             .find(|model| model.id == id)
-            .cloned()?;
+            .cloned()
+        else {
+            // One installed since the engine last read its models is read,
+            // as for a turn.
+            routes.request_reread();
+            return None;
+        };
         let current = routes.capacity();
         Some(SavedDefault {
             configured: current.serves(id) && current.is_configured(id),
