@@ -3767,6 +3767,7 @@ mod tests {
         failed.model_retry = Some(ModelRetry {
             attempt: 3,
             status: ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: true,
             },
             ..run.model_retry.clone().unwrap()

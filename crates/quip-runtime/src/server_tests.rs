@@ -311,6 +311,7 @@ fn clients_cannot_send_executor_retry_records() {
         ModelRetryUpdate::Begin,
         ModelRetryUpdate::Succeeded,
         ModelRetryUpdate::Fail {
+            retry_after_ms: None,
             attempt: 0,
             max_attempts: 0,
             cause: None,

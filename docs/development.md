@@ -6664,29 +6664,35 @@ once you turn that permission on (see
 [Goals that need a permission](#goals-that-need-a-permission)).
 `quip resume` can find a chat by its goal objective.
 
-A goal attempt whose model request keeps failing transiently, such as a
-dropped connection, a 503 while the engine reloads or a stream cut short, does
-not block the goal at once. Once the request's automatic retries, if any, have
-run out, the attempt counts as one without progress, like a turn that changed
-nothing: the goal waits 1 second, then 5 seconds, and blocks after the third
-such attempt in a row, each attempt a fresh request with a fresh retry budget.
-The retries inside an attempt are not attempts, and an attempt that made
-progress, such as writing a file, before its request failed starts the count
-again. An attempt that left a command running in the background, or that waits
-for a child agent or an answer, is not charged either: the goal waits for that
-first, as after any other attempt. The attempt counts even while the settings
-keep a permission from the goal, because the backend stopped it, not the
-permission, so the third one blocks on the failure rather than on the
-permission. A blocked goal's reason then ends with
-`; last model failure: <diagnostic>`, followed by ` (after 1 retry)` or
-` (after N retries)` when the request was retried, and each work item carries
-the failure that ended its latest attempt without progress as `last_failure`
-in `quip goal SESSION_ID status`, which `/goal status` prints after the item's
-unchanged attempts. `/goal resume` retries the work. With the default
-`[retry]`, a backend that stays down costs a goal nine requests, three per
-attempt, before it blocks; with retries off, three. A lasting failure, such
-as a refused credential or an invalid request, still blocks the goal at once,
-and an engine you stop is never charged: the goal waits for the engine.
+When a goal's model request fails transiently, Quip first uses the
+request's remaining retries. A dropped connection, a 503 or an interrupted
+stream can all trigger this behavior. If the request still fails and the
+attempt made no progress, the goal waits 1 second after its first attempt
+and 5 seconds after its second. Three consecutive attempts without progress
+block the goal. Each new attempt starts with a fresh retry budget.
+
+A valid `Retry-After` on the final response sets the earliest time for
+another attempt on that work item. Quip waits for the longer of this delay
+and the goal's own backoff. For example, with a 10-second request retry cap,
+a 60-second delay ends that request immediately and defers the next goal
+attempt for 60 seconds. The journal records the deadline when the request
+fails. Restarting the daemon preserves the remaining wait. Quip accepts
+delta-seconds up to ten minutes and caps larger values at ten minutes.
+
+Writing a file or making other progress resets the failure count. If a
+command, child or reply is already pending, the goal waits for that work
+without charging a failure. The server deadline still applies in both cases.
+A failure caused by the backend counts even when settings limit permissions.
+After the third such failure the blocked reason includes the last model
+error and any retries. `quip goal SESSION_ID status` exposes it as
+`last_failure`, and `/goal status` shows it after the unchanged attempts.
+Use `/goal resume` to retry blocked work.
+
+With the default `[retry]` and no server delay, a backend that stays down
+costs a goal nine requests, three per attempt. With retries disabled the
+same goal makes three requests. A lasting failure such as a refused
+credential or invalid request blocks the goal immediately. Stopping the
+engine makes the goal wait for it without charging a failure.
 
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling

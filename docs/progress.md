@@ -1657,7 +1657,17 @@ On December 12, 2026, on macOS with Rust 1.100 and the code of `dd64fe7c1`, the 
 
 A review of MR3 found three points. One is fixed here and two are recorded. `RetrySettings.enabled` was left out of a save by the shared helper that skips any `true`, while the other `[retry]` keys are compared with the baseline policy. Had the baseline turned retries off, a save that turned them on would have written an empty `[retry]`, and the file would have meant "off". The key now has its own comparison with the default, and a schema test derives each key's changed and default values from the defaults, so it checks the rule whatever the baseline is (`479e11697`). With the old helper and a baseline that has retries off, the test fails on exactly that empty table.
 
-Recorded, not changed: the model-retry design (`.local/designs/model-retry.md`, the `Retry-After` row of §5 and Q14) says that a `Retry-After` above `max_delay_ms` is capped and the request is retried after the cap. The executor keeps the rule that external-providers §9.2 set in `e07ae0627`, which is already on `main`: such a request fails at once, without a retry, for every provider. The `[retry]` documentation, the development guide and the changelog describe that rule. Under the default `[retry]`, a 503 with `Retry-After: 15` blocks the run after one request, and a goal counts the attempt. oMLX's queue-full `Retry-After: 1` still waits 2 seconds and retries. MR5's checks and the failure matrix's FM-11r rows must use this rule: with FM-11r's `max_delay_ms = 200`, a fake server that sends any `Retry-After` ends the turn after one request, so its 503s must leave the header out to see three requests.
+Goal retries (December 13). When the last transient response asks for a
+longer wait than the request policy permits, the current request ends
+immediately. The next goal attempt respects the saved server deadline
+and the controller's usual backoff. The optional deadline survives a
+restart, a lost acknowledgement, a progress reset and pending child work.
+Earlier records load without a deadline. Successful requests clear the
+retry record. Tests on Linux cover a 60-second delay with a 40-millisecond
+request cap, three failed attempts and the existing nine-request budget
+when no server delay is present. The active-run test checks the scheduled
+retry and the refusal of competing work without a second time-sensitive
+state comparison. See [Persistent goals](development.md#persistent-goals).
 
 Recorded, not changed: MR3's `[retry]` row in `without_empty_tables` (`crates/quip-runtime/src/settings/store.rs`) and its doc comment conflict with the lines that `work/w2-surfaces` (`e95416e7a`, `8b026d4a5`) rewrites for `[ui.terminal]` with path-based `commented_table` and `remove_table` helpers. The file is not in the wave-2 hot-file table, so whichever lane lands second resolves it: keep the path-based loop and its helpers, add `(&["retry"][..], settings.retry.is_default())` to its list, and name `[tools]`, `[ui.terminal]` and `[retry]` in the doc comment. A resolution that kept only one side's list would leave an empty `[retry]` or `[ui.terminal]` after a reset, which a build from before that table refuses. Both lanes' schema tests merge without a conflict and catch either loss. In a trial merge of the two branches, outside both, the recorded resolution passed `settings_schema` and `settings`; without the `[retry]` row the two `[retry]` schema tests failed, and without the `[ui.terminal]` row the two terminal schema tests failed. The other conflict, in `docs/progress.md`, keeps both sides.
 

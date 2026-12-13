@@ -114,14 +114,16 @@ pub(super) fn settle(
             None,
         ));
     }
-    if run.state == RunState::Blocked {
-        if run.reason.as_deref() == Some(ENGINE_DISABLED_RUN_REASON) {
-            return Ok((
-                progress,
-                AttemptDirective::Wait(WaitReason::EngineDisabled),
-                None,
-            ));
-        }
+    if run.state == RunState::Blocked && run.reason.as_deref() == Some(ENGINE_DISABLED_RUN_REASON) {
+        return Ok((
+            progress,
+            AttemptDirective::Wait(WaitReason::EngineDisabled),
+            None,
+        ));
+    }
+    // A stop racing the final failure can leave a paused run with
+    // a provider deadline. The controller keeps the pause uncharged.
+    if matches!(run.state, RunState::Blocked | RunState::Paused) {
         // A model request that kept failing transiently, after the retries
         // the policy allowed, is an attempt without progress rather than a
         // dependency the user must resolve, so the goal backs off and tries
@@ -129,11 +131,18 @@ pub(super) fn settle(
         // left pending still decides what it did first, as for any other
         // ending.
         if let Some(error) = transient_failure(run) {
-            if let Some(reason) = pending(tx, run.session_id)? {
-                return Ok((progress, AttemptDirective::Wait(reason), None));
-            }
-            return Ok((progress, AttemptDirective::TransientFailure { error }, None));
+            let directive = AttemptDirective::TransientFailure {
+                error,
+                retry_not_before: run
+                    .model_retry
+                    .as_ref()
+                    .and_then(quip_types::ModelRetry::retry_not_before),
+                pending: pending(tx, run.session_id)?,
+            };
+            return Ok((progress, directive, None));
         }
+    }
+    if run.state == RunState::Blocked {
         return Ok((
             progress,
             AttemptDirective::ObserveBlocked(dependency(
@@ -225,10 +234,13 @@ fn pending(tx: &GoalTransaction<'_>, session: SessionId) -> StoreResult<Option<W
 /// [`MAX_RETRY_ERROR_BYTES`]. `None` for any other block.
 fn transient_failure(run: &Run) -> Option<String> {
     let retry = run.model_retry.as_ref().filter(|retry| {
-        retry.status
-            == ModelRetryStatus::Failed {
+        matches!(
+            retry.status,
+            ModelRetryStatus::Failed {
                 final_transient: true,
+                ..
             }
+        )
     })?;
     let retries = match retry.attempt {
         0 => String::new(),
@@ -707,7 +719,10 @@ mod tests {
             max_attempts: 2,
             cause: final_transient.then_some(TransientCause::ServerError),
             error: error.into(),
-            status: ModelRetryStatus::Failed { final_transient },
+            status: ModelRetryStatus::Failed {
+                final_transient,
+                retry_not_before: None,
+            },
         })
     }
 

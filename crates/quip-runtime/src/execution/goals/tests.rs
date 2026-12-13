@@ -959,6 +959,7 @@ impl Fixture {
         self.record(
             lease,
             ModelRetryUpdate::Fail {
+                retry_after_ms: None,
                 attempt: retries,
                 max_attempts: retries,
                 cause,
@@ -987,6 +988,50 @@ impl Fixture {
             wake.saturating_sub(crate::now_ms()) + 5,
         ));
     }
+}
+
+#[test]
+fn a_stop_racing_a_final_failure_preserves_retry_after_on_resume() {
+    let mut fixture = Fixture::new();
+    let run = fixture.claim();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::RequestRunStopPause { lease: run.lease() }),
+            crate::now_ms(),
+        )
+        .unwrap();
+    let earliest = crate::now_ms() + 60_000;
+    fixture.record(
+        run.lease(),
+        ModelRetryUpdate::Fail {
+            retry_after_ms: Some(60_000),
+            attempt: 0,
+            max_attempts: 0,
+            cause: Some(TransientCause::ServerError),
+            error: "Busy".into(),
+            reason: "Backend busy".into(),
+        },
+    );
+    let stopped = fixture.store.get_run(run.id).unwrap();
+    assert_eq!(stopped.state, RunState::Paused);
+    fixture.settle(&run, true);
+    let paused = fixture.view();
+    assert_eq!(paused.record.checkpoint.status, GoalStatusKind::Paused);
+    assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
+    fixture.control(
+        GoalUserCommand::Resume {
+            target: target(&paused),
+            retry_item: None,
+        },
+        true,
+    );
+    let resumed = fixture.view();
+    assert_eq!(resumed.record.checkpoint.status, GoalStatusKind::Waiting);
+    let work = &resumed.work_items[0];
+    assert_eq!(work.consecutive_unchanged, 0);
+    assert!(work.eligible_at.unwrap() >= earliest);
+    assert_eq!(fixture.store.next_goal_wake().unwrap(), work.eligible_at);
 }
 
 /// A model request that failed transiently after its retries leaves the
@@ -1179,6 +1224,8 @@ fn a_no_progress_block_names_the_last_model_failure() {
                     lease,
                     progress,
                     directive: AttemptDirective::TransientFailure {
+                        retry_not_before: None,
+                        pending: None,
                         error: "Service Unavailable (after 2 retries)".into(),
                     },
                 },

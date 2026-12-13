@@ -113,6 +113,17 @@ pub struct ModelRetry {
 }
 
 impl ModelRetry {
+    /// The server deadline for retrying the work in a new goal attempt.
+    pub fn retry_not_before(&self) -> Option<TimestampMs> {
+        match self.status {
+            ModelRetryStatus::Failed {
+                final_transient: true,
+                retry_not_before,
+            } => retry_not_before,
+            _ => None,
+        }
+    }
+
     /// A scheduled backoff or a retried request in progress.
     pub fn is_live(&self) -> bool {
         matches!(
@@ -136,7 +147,13 @@ pub enum ModelRetryStatus {
     Requesting { started_at: TimestampMs },
     /// No accepted response. The run is `Blocked`, or `Paused` under a stop or
     /// pause override. `final_transient` says whether the last failure was.
-    Failed { final_transient: bool },
+    Failed {
+        final_transient: bool,
+        /// Earliest next goal request after a final transient failure. Stamped
+        /// by the journal so restarting the daemon never adds the delay again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_not_before: Option<TimestampMs>,
+    },
     /// Cancelled during the backoff or the retried request. The run is `Paused`.
     Cancelled,
     /// The daemon stopped while the retry was live. The run is `Interrupted`.
@@ -165,6 +182,9 @@ pub enum ModelRetryUpdate {
     Succeeded,
     /// Record the final failure and block the run with `SetRunState` semantics.
     Fail {
+        /// The final response's bounded Retry-After, in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<u64>,
         attempt: u32,
         max_attempts: u32,
         cause: Option<TransientCause>,
