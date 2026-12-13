@@ -243,6 +243,11 @@ pub(crate) struct EngineRoutes {
     /// A turn's saved default model is not listed: the installed models
     /// are to be read again.
     unlisted_default: AtomicBool,
+    /// An inventory swap runs as the engine's transition.
+    swapping: AtomicBool,
+    /// A lifecycle stop or restart, `quip engine stop` or the daemon's
+    /// shutdown asked the running swap to end early (design section 7.9).
+    swap_stopped: AtomicBool,
 }
 
 /// What the next generation adds to the current one.
@@ -344,6 +349,11 @@ pub(crate) enum SwapEnd {
     /// Nothing changed, as the engine did not drain in time; the swap is
     /// tried again shortly.
     Deferred,
+    /// The engine stopped for the swap, and a lifecycle stop, `quip engine
+    /// stop` or the daemon's shutdown came before the next generation
+    /// launched: the engine stays stopped for it, and starts again with
+    /// every installed model if the daemon stays and nothing inhibits it.
+    Stopped,
 }
 
 /// An engine's gate that also tells the health monitor about capacity
@@ -416,6 +426,8 @@ impl EngineRoutes {
             generations: watch::channel(0).0,
             wanted: tokio::sync::Notify::new(),
             unlisted_default: AtomicBool::new(false),
+            swapping: AtomicBool::new(false),
+            swap_stopped: AtomicBool::new(false),
             transition: Arc::default(),
             dispatch: Dispatch {
                 closed: AtomicBool::new(false),
@@ -695,6 +707,22 @@ impl EngineRoutes {
         self.inventory().swap_wait = wait;
     }
 
+    /// Ask the inventory swap that runs as the engine's transition to end
+    /// early: one still waiting for the requests in flight changes nothing
+    /// and stays pending, and one that already stopped the engine leaves
+    /// it stopped (design section 7.9). Whether a swap runs.
+    pub(crate) fn stop_swap(&self) -> bool {
+        let swapping = self.swapping.load(Ordering::Acquire);
+        if swapping {
+            self.swap_stopped.store(true, Ordering::Release);
+        }
+        swapping
+    }
+
+    fn swap_stop_requested(&self) -> bool {
+        self.swap_stopped.load(Ordering::Acquire)
+    }
+
     /// The model the current generation has loaded, as far as Quip knows.
     pub(crate) fn resident(&self) -> Option<String> {
         self.current
@@ -837,9 +865,10 @@ struct Managed {
     routes: Arc<EngineRoutes>,
     process: Option<ManagedEngine>,
     inhibited: bool,
-    /// A probe ended without relaunching production because the daemon was
-    /// stopping. If the daemon stays, production is started once more,
-    /// whether or not that launch succeeds.
+    /// A probe or an inventory swap ended without relaunching production
+    /// because the daemon was stopping, or `quip engine stop` came. If the
+    /// daemon stays and nothing inhibits the engine, production is started
+    /// once more, whether or not that launch succeeds.
     relaunch_pending: bool,
 }
 
@@ -948,9 +977,9 @@ impl EngineController {
         self.managed.as_ref().map(|managed| managed.routes.clone())
     }
 
-    /// Production should start again: a probe skipped its relaunch for a
-    /// daemon stop that did not happen, and `quip engine stop` did not
-    /// inhibit the engine since.
+    /// Production should start again: a probe or an inventory swap skipped
+    /// its relaunch for a daemon stop that did not happen, and `quip engine
+    /// stop` did not inhibit the engine since.
     pub fn needs_relaunch(&self) -> bool {
         self.managed.as_ref().is_some_and(|managed| {
             managed.relaunch_pending && !managed.inhibited && managed.process.is_none()
@@ -977,6 +1006,23 @@ impl EngineController {
         if let Some(managed) = &mut self.managed {
             managed.routes.revoke();
             managed.process = None;
+        }
+    }
+
+    /// An inventory swap starts as the engine's transition: from now until
+    /// [`Self::ended_swap`], [`EngineRoutes::stop_swap`] ends it early.
+    pub(crate) fn begin_swap(&self) {
+        if let Some(managed) = &self.managed {
+            managed.routes.swap_stopped.store(false, Ordering::Release);
+            managed.routes.swapping.store(true, Ordering::Release);
+        }
+    }
+
+    /// The inventory swap that ran as the engine's transition has ended.
+    pub(crate) fn ended_swap(&self) {
+        if let Some(managed) = &self.managed {
+            managed.routes.swapping.store(false, Ordering::Release);
+            managed.routes.swap_stopped.store(false, Ordering::Release);
         }
     }
 
@@ -1027,6 +1073,11 @@ impl EngineController {
     /// a swap that cannot drain changes nothing and is tried again shortly.
     /// A relaunch that fails leaves the engine stopped, as after a failed
     /// probe relaunch, until `quip engine start`.
+    ///
+    /// A lifecycle stop or restart, `quip engine stop` and the daemon's
+    /// shutdown come first ([`EngineRoutes::stop_swap`]): a swap still
+    /// waiting for its requests changes nothing and stays pending, and one
+    /// that stopped the engine launches no generation.
     pub(crate) async fn swap_inventory(&mut self, paths: &RuntimePaths) -> Result<SwapEnd> {
         let Some(managed) = self.managed.as_mut() else {
             return Ok(SwapEnd::Unchanged);
@@ -1047,7 +1098,7 @@ impl EngineController {
             // The requests that waited for an added model went away while
             // the swap held new ones, and a model is loaded: the swap
             // waits for its drain point again, and they run on.
-            if !routes.swap_wanted() {
+            if !routes.swap_wanted() || routes.swap_stop_requested() {
                 return Ok(SwapEnd::Unchanged);
             }
             if Instant::now() >= deadline {
@@ -1057,6 +1108,9 @@ impl EngineController {
                 )));
             }
             tokio::time::sleep(IDLE_POLL).await;
+        }
+        if routes.swap_stop_requested() {
+            return Ok(SwapEnd::Unchanged);
         }
         let process = managed.process.as_mut().expect("running production engine");
         let permit = match process.prepare_stop().await {
@@ -1072,6 +1126,11 @@ impl EngineController {
             let _ = process.force_stop().await;
         }
         managed.process = None;
+        if routes.swap_stop_requested() {
+            managed.relaunch_pending = true;
+            managed.show_next_capacity(paths).await;
+            return Ok(SwapEnd::Stopped);
+        }
         if let Err(error) = managed.relaunch(paths).await {
             managed.show_next_capacity(paths).await;
             return Err(error);
@@ -2006,6 +2065,89 @@ mod tests {
             .unwrap();
             assert!(third.is_some());
             drop((second, third));
+            controller
+                .command(paths, EngineCommand::Stop { force: false })
+                .await
+                .unwrap();
+        }
+
+        /// A lifecycle stop, `quip engine stop` or the daemon's shutdown
+        /// ends a swap that waits for the requests in flight at once, not
+        /// at its bound: nothing changes, and the swap stays pending for
+        /// the request that waits for the added model. A stop asked for
+        /// before the swap first runs ends it too, and outside a swap there
+        /// is nothing to stop.
+        #[tokio::test]
+        async fn a_stop_ends_a_swap_that_waits_for_the_requests_in_flight() {
+            let (fixture, plan) = Fixture::new(None);
+            let paths = &fixture.paths;
+            let (mut controller, config) = EngineController::initialize(paths, Some(plan), None)
+                .await
+                .unwrap();
+            let routes = config.unwrap().engine_routes.clone().unwrap();
+            routes.set_swap_wait(Duration::from_millis(300));
+            controller.install("qwen4-standard");
+            controller.refresh_inventory(paths).await;
+            assert!(!routes.stop_swap());
+            let busy = routes
+                .route_model(SessionId::new(), None, false, fixture.model, None)
+                .await
+                .unwrap();
+            busy.gate.as_ref().unwrap().check_dispatch().await.unwrap();
+            let waiting = tokio::spawn({
+                let routes = routes.clone();
+                async move {
+                    routes
+                        .route_model(SessionId::new(), None, false, "qwen4-standard", None)
+                        .await
+                        .map(|route| route.provider.model().to_owned())
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert_eq!(routes.swap_check(), SwapCheck::Due);
+
+            let before = fixture.generations();
+            let started = Instant::now();
+            controller.begin_swap();
+            let (end, stopped) = tokio::join!(controller.swap_inventory(paths), async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                routes.stop_swap()
+            });
+            controller.ended_swap();
+            assert!(stopped);
+            assert!(matches!(end.unwrap(), SwapEnd::Unchanged));
+            assert!(started.elapsed() < Duration::from_millis(300));
+            assert_eq!(fixture.generations(), before);
+            assert!(routes.is_available());
+            assert!(!waiting.is_finished());
+            assert!(!routes.stop_swap());
+
+            controller.begin_swap();
+            assert!(routes.stop_swap());
+            drop(busy);
+            assert!(matches!(
+                controller.swap_inventory(paths).await.unwrap(),
+                SwapEnd::Unchanged
+            ));
+            controller.ended_swap();
+            assert_eq!(fixture.generations(), before);
+            assert_eq!(routes.swap_check(), SwapCheck::Due);
+
+            // Without a stop, the swap launches the generation the waiting
+            // request gets.
+            let (end, _) = fixture
+                .launch(async || {
+                    controller.begin_swap();
+                    let end = controller.swap_inventory(paths).await.unwrap();
+                    controller.ended_swap();
+                    end
+                })
+                .await;
+            assert!(matches!(end, SwapEnd::Swapped), "{end:?}");
+            assert_eq!(
+                waiting.await.unwrap().as_deref(),
+                Some("local-qwen4-standard")
+            );
             controller
                 .command(paths, EngineCommand::Stop { force: false })
                 .await

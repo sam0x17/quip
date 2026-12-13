@@ -11,17 +11,20 @@
 //!
 //! 1. A lifecycle stop or restart of the daemon, which is also how saved
 //!    settings that wait for a restart are applied, and `quip engine stop`,
-//!    `start` or `restart`. A lifecycle stop and `quip engine stop` cancel a
-//!    running probe; nothing else is preempted, and every other arrival is
-//!    refused as busy while a transition runs.
+//!    `start` or `restart`. A lifecycle stop or restart, `quip engine stop`
+//!    and the daemon's shutdown end a running probe or inventory swap
+//!    early ([`preempt`]); nothing else is preempted, and every other
+//!    arrival is refused as busy while a transition runs.
 //! 2. An inventory swap, which relaunches the engine to serve models
 //!    installed since it started. It waits for a drain point and coalesces:
-//!    one swap adds every model installed by then.
+//!    one swap adds every model installed by then. Ended early while it
+//!    waits for the requests in flight, it changes nothing and stays
+//!    pending; ended once it stopped the engine, it launches nothing.
 //! 3. A capacity probe. An automatic one waits while a swap is pending. An
 //!    explicit one runs, and the production engine it starts again serves
 //!    every installed model, so it takes the pending swap's place.
 
-use super::{EngineRoutes, SwapCheck};
+use super::{EngineRoutes, ProbeHandle, ProbeStop, SwapCheck};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::watch,
@@ -84,6 +87,25 @@ pub(crate) fn next(waiting: Waiting) -> Option<Transition> {
     } else {
         None
     }
+}
+
+/// Ask the running capacity probe or inventory swap to end early for a
+/// lifecycle stop or restart, `quip engine stop` or the daemon's shutdown,
+/// which come first (priority 1). A probe ends as `stop` says. Returns
+/// what a client is told if it has not ended in time, or `None` when
+/// neither runs.
+pub(crate) fn preempt(
+    probe: Option<&ProbeHandle>,
+    routes: Option<&EngineRoutes>,
+    stop: ProbeStop,
+) -> Option<&'static str> {
+    if let Some(handle) = probe {
+        handle.stop(stop);
+        return Some("the capacity probe has not stopped yet; retry");
+    }
+    routes.is_some_and(EngineRoutes::stop_swap).then_some(
+        "the engine has not finished starting the models installed since it launched; retry",
+    )
 }
 
 /// Follows what changes the models a running engine is to serve: an

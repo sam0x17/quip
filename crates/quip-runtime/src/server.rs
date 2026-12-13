@@ -83,6 +83,8 @@ fn relaunch(mut controller: EngineController, paths: &RuntimePaths) -> EngineCha
 /// one launched, as the engine's transition.
 fn swap_inventory(mut controller: EngineController, paths: &RuntimePaths) -> EngineChange {
     let paths = paths.clone();
+    // From now, before the swap first runs, a lifecycle stop can end it.
+    controller.begin_swap();
     Box::pin(async move {
         let result = controller.swap_inventory(&paths).await;
         (controller, ChangeEnd::Inventory(result))
@@ -124,13 +126,14 @@ fn settle_change(
             None
         }
         ChangeEnd::Inventory(result) => {
+            controller.ended_swap();
             match result {
                 Ok(SwapEnd::Swapped) => eprintln!(
                     "quip: the engine started a generation that serves the models installed \
                      since it launched"
                 ),
                 // The controller's log says why a swap waits.
-                Ok(SwapEnd::Unchanged | SwapEnd::Deferred) => {}
+                Ok(SwapEnd::Unchanged | SwapEnd::Deferred | SwapEnd::Stopped) => {}
                 Err(error) => eprintln!(
                     "quip: could not start the engine again with the models installed since: \
                      {error}. Run `quip engine start` to retry."
@@ -564,19 +567,22 @@ async fn serve_inner(
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
-                    // A lifecycle stop first ends a probe. Production stays
-                    // stopped when the daemon will stop: a forced stop, or one
-                    // with no work to refuse it. A refused stop relaunches it.
-                    if let Some(handle) = probe.as_ref().filter(|_| !matches!(control.command, LifecycleCommand::Inspect)) {
-                        let stopping = match &control.command {
-                            LifecycleCommand::Prepare { ticket } => {
-                                ticket.force || !supervisor.as_ref().is_some_and(Supervisor::has_owners)
-                            }
-                            _ => false,
-                        };
-                        handle.stop(if stopping { ProbeStop::Daemon } else { ProbeStop::Cancel });
+                    // A lifecycle stop first ends a probe or an inventory
+                    // swap. Production stays stopped when the daemon will
+                    // stop: a forced stop, or one with no work to refuse it.
+                    // A refused stop relaunches it.
+                    let stopping = match &control.command {
+                        LifecycleCommand::Prepare { ticket } => {
+                            ticket.force || !supervisor.as_ref().is_some_and(Supervisor::has_owners)
+                        }
+                        _ => false,
+                    };
+                    let preempted = (!matches!(control.command, LifecycleCommand::Inspect))
+                        .then(|| transitions::preempt(probe.as_ref(), engine_routes.as_deref(), if stopping { ProbeStop::Daemon } else { ProbeStop::Cancel }))
+                        .flatten();
+                    if let Some(busy) = preempted {
                         let Some((mut controller, end)) = bounded_change(&mut engine_change).await else {
-                            let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "the capacity probe has not stopped yet; retry")));
+                            let _ = control.reply.send(Err(protocol(ErrorCode::Busy, busy)));
                             continue;
                         };
                         let reply = settle_change(&mut controller, end, &mut probe);
@@ -647,6 +653,14 @@ async fn serve_inner(
                         // The stop runs once the probe has ended, however
                         // long its engine takes to stop; the probe leaves
                         // production stopped and inhibited meanwhile.
+                        held_stops.push_back((control, command));
+                        continue;
+                    }
+                    // `quip engine stop` ends an inventory swap early and
+                    // runs once it has ended.
+                    if let EngineRequest::Engine(command @ EngineCommand::Stop { .. }) = control.request
+                        && engine_routes.as_ref().is_some_and(|routes| routes.stop_swap())
+                    {
                         held_stops.push_back((control, command));
                         continue;
                     }
@@ -863,9 +877,7 @@ async fn serve_inner(
         // service manager's exit timeout.
         let (_, stopped) = tokio::join!(models.shutdown(), async {
             if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-            if let Some(handle) = &probe {
-                handle.stop(ProbeStop::Daemon);
-            }
+            transitions::preempt(probe.as_ref(), engine_routes.as_deref(), ProbeStop::Daemon);
             if probe.is_some() {
                 // A probe that does not end in time is recovered at the next
                 // start from its record.
