@@ -4,7 +4,9 @@
 //! against the branch revision it was read at, uploading large text and
 //! images, and reading stored text blobs back.
 //!
-//! Print mode builds its turns here; the session RPC will too.
+//! Print mode builds its turns here. The session RPC chooses its chat and
+//! expands its prompt templates and skills here too, with
+//! [`expand_template`] over its own connections.
 
 use crate::chat_setup::{self, ChatOrigin, Diagnostic, PreparedSetup};
 use crate::prompt::UserPrompt;
@@ -387,11 +389,55 @@ pub fn template_candidate(input: &str) -> Option<&str> {
     (!name.is_empty() && !name.contains('/') && !name.chars().any(char::is_control)).then_some(name)
 }
 
-/// Builds the `BeginTurn` for `prompt` on the chat's active branch,
-/// expecting the branch revision read first. When `template` accepts the
-/// prompt's slash command, the daemon expands the template and the turn
-/// carries the expanded text, so a later change to the template cannot alter
-/// it. Large text and attached images are uploaded before this returns.
+/// What [`expand_template`] asks of a client's connection to the daemon.
+pub trait TemplateRequests {
+    /// How a request fails.
+    type Error;
+
+    /// Sends one request and returns the daemon's answer.
+    fn ask(
+        &mut self,
+        action: ClientAction,
+    ) -> impl Future<Output = std::result::Result<ServerResult, Self::Error>> + Send;
+
+    /// The daemon's message when it refused a request as invalid.
+    fn invalid(error: &Self::Error) -> Option<&str>;
+}
+
+impl TemplateRequests for Client {
+    type Error = RuntimeError;
+
+    fn ask(&mut self, action: ClientAction) -> impl Future<Output = Result<ServerResult>> + Send {
+        request(self, action)
+    }
+
+    fn invalid(error: &RuntimeError) -> Option<&str> {
+        match error {
+            RuntimeError::Remote(error) if error.code == ErrorCode::InvalidRequest => {
+                Some(&error.message)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Why [`expand_template`] has no expansion.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExpansionError<E> {
+    /// A request failed.
+    Request(E),
+    /// The daemon answered with something other than an expansion.
+    WrongResponse,
+    /// The expansion is longer than [`MAX_STORED_TEXT_BYTES`].
+    TooLarge,
+    /// The expansion has nothing but whitespace.
+    Empty,
+}
+
+/// The daemon's expansion of `prompt`'s slash command in the chat
+/// `session_id`, when `template` accepts the command, or `None` when it
+/// does not or names no template or skill. The turn carries the expansion,
+/// so a later change to the template cannot alter it.
 ///
 /// `template` is [`template_candidate`] or a client's narrower check, such as
 /// one that leaves the client's built-in commands alone.
@@ -400,6 +446,57 @@ pub fn template_candidate(input: &str) -> Option<&str> {
 /// `report` the daemon's message. The command is then expanded as a template
 /// only, and sent as typed when no template has its name, also by a daemon
 /// from before the `templates_only` field, which answers the same error.
+pub async fn expand_template<C: TemplateRequests>(
+    client: &mut C,
+    session_id: SessionId,
+    prompt: &UserPrompt,
+    template: fn(&str) -> Option<&str>,
+    report: impl FnOnce(&str),
+) -> std::result::Result<Option<String>, ExpansionError<C::Error>> {
+    let Some(input) = prompt
+        .template_input()
+        .filter(|input| template(input).is_some())
+    else {
+        return Ok(None);
+    };
+    let ask = |templates_only| ClientAction::ExpandPromptTemplate {
+        session_id,
+        input: input.to_owned(),
+        templates_only,
+    };
+    let unreadable = |name: &str, error: &C::Error| {
+        C::invalid(error).is_some_and(|message| skill_block::is_skill_load_error(name, message))
+    };
+    let response = client.ask(ask(false)).await;
+    let response = match (skill_block::split_skill_command(input), response) {
+        (Some((name, _)), Err(error)) if unreadable(name, &error) => {
+            report(C::invalid(&error).unwrap_or_default());
+            match client.ask(ask(true)).await {
+                Err(error) if unreadable(name, &error) => ServerResult::ExpandedPrompt(None),
+                response => response.map_err(ExpansionError::Request)?,
+            }
+        }
+        (_, response) => response.map_err(ExpansionError::Request)?,
+    };
+    let ServerResult::ExpandedPrompt(expansion) = response else {
+        return Err(ExpansionError::WrongResponse);
+    };
+    if let Some(expanded) = &expansion {
+        if expanded.len() > MAX_STORED_TEXT_BYTES {
+            return Err(ExpansionError::TooLarge);
+        }
+        if expanded.trim().is_empty() {
+            return Err(ExpansionError::Empty);
+        }
+    }
+    Ok(expansion)
+}
+
+/// Builds the `BeginTurn` for `prompt` on the chat's active branch,
+/// expecting the branch revision read first. The prompt's slash command is
+/// expanded as [`expand_template`] describes, giving `report` a skill the
+/// daemon could not read. Large text and attached images are uploaded
+/// before this returns.
 pub async fn prepare_turn(
     client: &mut Client,
     session: &Session,
@@ -422,46 +519,16 @@ pub async fn prepare_turn(
     if branch.session_id != session.id || branch.id != session.active_branch {
         return Err(state("daemon returned a branch outside the selected chat"));
     }
-    let expansion = if let Some(input) = prompt
-        .template_input()
-        .filter(|input| template(input).is_some())
-    {
-        let ask = |templates_only| ClientAction::ExpandPromptTemplate {
-            session_id: session.id,
-            input: input.to_owned(),
-            templates_only,
-        };
-        let response = request(client, ask(false)).await;
-        let response = match (skill_block::split_skill_command(input), response) {
-            (Some((name, _)), Err(error)) => match skill_load_error(name, &error) {
-                Some(message) => {
-                    report(message);
-                    match request(client, ask(true)).await {
-                        Err(error) if skill_load_error(name, &error).is_some() => {
-                            ServerResult::ExpandedPrompt(None)
-                        }
-                        response => response?,
-                    }
-                }
-                None => return Err(error),
-            },
-            (_, response) => response?,
-        };
-        let ServerResult::ExpandedPrompt(expansion) = response else {
-            return Err(state("daemon returned the wrong prompt expansion response"));
-        };
-        if let Some(expanded) = &expansion {
-            if expanded.len() > MAX_STORED_TEXT_BYTES {
-                return Err(state("expanded prompt exceeds 4 MiB"));
+    let expansion = expand_template(client, session.id, &prompt, template, report)
+        .await
+        .map_err(|error| match error {
+            ExpansionError::Request(error) => error,
+            ExpansionError::WrongResponse => {
+                state("daemon returned the wrong prompt expansion response")
             }
-            if expanded.trim().is_empty() {
-                return Err(state("expanded prompt is empty"));
-            }
-        }
-        expansion
-    } else {
-        None
-    };
+            ExpansionError::TooLarge => state("expanded prompt exceeds 4 MiB"),
+            ExpansionError::Empty => state("expanded prompt is empty"),
+        })?;
     let (message, uploads) = prompt.prepare_with_text(expansion.as_deref())?;
     for upload in uploads {
         let receipt = request(client, upload.action()).await?;
@@ -539,23 +606,143 @@ fn state(message: &str) -> RuntimeError {
     RuntimeError::State(message.into())
 }
 
-/// The daemon's message for a `/skill:` command whose skill `name` it found
-/// but could not read.
-fn skill_load_error<'a>(name: &str, error: &'a RuntimeError) -> Option<&'a str> {
-    match error {
-        RuntimeError::Remote(error)
-            if error.code == ErrorCode::InvalidRequest
-                && skill_block::is_skill_load_error(name, &error.message) =>
-        {
-            Some(&error.message)
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::template_candidate;
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A connection that answers from a script, refusing with a code and a
+    /// message, and keeps what it was asked.
+    #[derive(Default)]
+    struct Scripted {
+        answers: VecDeque<std::result::Result<ServerResult, (ErrorCode, String)>>,
+        asked: Vec<ClientAction>,
+    }
+
+    impl TemplateRequests for Scripted {
+        type Error = (ErrorCode, String);
+
+        fn ask(
+            &mut self,
+            action: ClientAction,
+        ) -> impl Future<Output = std::result::Result<ServerResult, Self::Error>> + Send {
+            self.asked.push(action);
+            let answer = self.answers.pop_front().expect("an answer is scripted");
+            async move { answer }
+        }
+
+        fn invalid(error: &Self::Error) -> Option<&str> {
+            (error.0 == ErrorCode::InvalidRequest).then_some(error.1.as_str())
+        }
+    }
+
+    impl Scripted {
+        /// Whether each request asked for templates only.
+        fn templates_only(&self) -> Vec<bool> {
+            self.asked
+                .iter()
+                .map(|action| match action {
+                    ClientAction::ExpandPromptTemplate { templates_only, .. } => *templates_only,
+                    other => panic!("not an expansion: {other:?}"),
+                })
+                .collect()
+        }
+    }
+
+    type Expanded = std::result::Result<Option<String>, ExpansionError<(ErrorCode, String)>>;
+
+    /// Expands `text` with these answers, returning the expansion, what was
+    /// reported, and which requests asked for templates only.
+    async fn expand(
+        text: &str,
+        answers: impl IntoIterator<Item = std::result::Result<ServerResult, (ErrorCode, String)>>,
+    ) -> (Expanded, Option<String>, Vec<bool>) {
+        let mut client = Scripted {
+            answers: answers.into_iter().collect(),
+            ..Scripted::default()
+        };
+        let prompt = UserPrompt::new(text.into(), Vec::new());
+        let mut reported = None;
+        let expanded = expand_template(
+            &mut client,
+            SessionId::new(),
+            &prompt,
+            template_candidate,
+            |message| reported = Some(message.to_owned()),
+        )
+        .await;
+        (expanded, reported, client.templates_only())
+    }
+
+    fn expanded(text: &str) -> std::result::Result<ServerResult, (ErrorCode, String)> {
+        Ok(ServerResult::ExpandedPrompt(Some(text.into())))
+    }
+
+    #[tokio::test]
+    async fn a_slash_command_is_expanded_once_and_checked() {
+        let (expansion, reported, asked) = expand("plain words", []).await;
+        assert_eq!((expansion, reported, asked), (Ok(None), None, vec![]));
+        let (expansion, _, asked) = expand("/review main", [expanded("Review main")]).await;
+        assert_eq!(
+            (expansion, asked),
+            (Ok(Some("Review main".into())), vec![false])
+        );
+        let none = Ok(ServerResult::ExpandedPrompt(None));
+        assert_eq!(expand("/typed", [none]).await.0, Ok(None));
+        let huge = "x".repeat(MAX_STORED_TEXT_BYTES + 1);
+        assert_eq!(
+            expand("/huge", [expanded(&huge)]).await.0,
+            Err(ExpansionError::TooLarge)
+        );
+        assert_eq!(
+            expand("/blank", [expanded(" \n")]).await.0,
+            Err(ExpansionError::Empty)
+        );
+        assert_eq!(
+            expand("/odd", [Ok(ServerResult::Nodes(Vec::new()))])
+                .await
+                .0,
+            Err(ExpansionError::WrongResponse)
+        );
+        let refused = (ErrorCode::InvalidRequest, "no such thing".to_owned());
+        assert_eq!(
+            expand("/skill:edit", [Err(refused.clone())]).await.0,
+            Err(ExpansionError::Request(refused))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_skill_is_reported_and_expanded_as_a_template_only() {
+        let unreadable = (
+            ErrorCode::InvalidRequest,
+            skill_block::skill_load_error("edit", "skill body exceeds its byte limit"),
+        );
+        let (expansion, reported, asked) = expand(
+            "/skill:edit main",
+            [Err(unreadable.clone()), expanded("Edit main")],
+        )
+        .await;
+        assert_eq!(expansion, Ok(Some("Edit main".into())));
+        assert_eq!(reported.as_deref(), Some(unreadable.1.as_str()));
+        assert_eq!(asked, [false, true]);
+        // A daemon from before templates_only answers the same error: the
+        // command is sent as typed.
+        let (expansion, reported, asked) = expand(
+            "/skill:edit",
+            [Err(unreadable.clone()), Err(unreadable.clone())],
+        )
+        .await;
+        assert_eq!((expansion, asked), (Ok(None), vec![false, true]));
+        assert!(reported.is_some());
+        // Another skill's error, or a template's, is a failure.
+        let (expansion, reported, _) = expand("/skill:other", [Err(unreadable.clone())]).await;
+        assert_eq!(expansion, Err(ExpansionError::Request(unreadable.clone())));
+        assert_eq!(reported, None);
+        assert_eq!(
+            expand("/edit", [Err(unreadable.clone())]).await.0,
+            Err(ExpansionError::Request(unreadable))
+        );
+    }
 
     #[test]
     fn template_candidates_are_the_first_word_after_a_slash() {

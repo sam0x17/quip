@@ -56,11 +56,11 @@ use crate::{
         events::RunSeen,
         hydrate::chat,
         output::Mark,
-        pool::Pool,
+        pool::{Lease, Pool},
         requests::{self, Slot, Ticket},
         unexpected,
     },
-    turn::template_candidate,
+    turn::{self, ExpansionError, TemplateRequests, template_candidate},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_types::{
@@ -69,7 +69,6 @@ use quip_types::{
     QueuedInputKind, Run, RunId, RunLease, RunState, ServerResult, Session, ToolInvocationId,
     ToolState,
     rpc::{NoticeLevel, RpcError, RpcErrorCode, RpcEvent},
-    skill_block,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -503,55 +502,52 @@ async fn notice(shared: &Shared, level: NoticeLevel, text: String) {
     shared.output.event(line).await;
 }
 
-/// The daemon's expansion of the message's slash command, when it could
-/// name a prompt template or a skill.
+impl TemplateRequests for Lease {
+    type Error = RpcError;
+
+    fn ask(
+        &mut self,
+        action: ClientAction,
+    ) -> impl Future<Output = Result<ServerResult, RpcError>> + Send {
+        self.request(action)
+    }
+
+    fn invalid(error: &RpcError) -> Option<&str> {
+        (error.code == RpcErrorCode::InvalidRequest).then_some(error.message.as_str())
+    }
+}
+
+/// The daemon's expansion of the message's slash command, when it names a
+/// prompt template or a skill, as print mode expands it. A skill the daemon
+/// found but could not read is a warning `notice` with the daemon's reason.
 async fn expand(
     shared: &Shared,
     pool: &Arc<Pool>,
     prompt: &UserPrompt,
 ) -> Result<Option<String>, RpcError> {
-    let Some(input) = prompt
+    if prompt
         .template_input()
-        .filter(|input| template_candidate(input).is_some())
-    else {
-        return Ok(None);
-    };
-    let ask = |templates_only| ClientAction::ExpandPromptTemplate {
-        session_id: pool.binding.session_id,
-        input: input.to_owned(),
-        templates_only,
-    };
-    let unreadable = |name: &str, error: &RpcError| {
-        error.code == RpcErrorCode::InvalidRequest
-            && skill_block::is_skill_load_error(name, &error.message)
-    };
-    let mut lease = pool.general().await?;
-    let mut expanded = lease.request(ask(false)).await;
-    if let Some((name, _)) = skill_block::split_skill_command(input)
-        && let Err(error) = &expanded
-        && unreadable(name, error)
+        .and_then(template_candidate)
+        .is_none()
     {
-        notice(shared, NoticeLevel::Warning, error.message.clone()).await;
-        // A daemon from before `templates_only` answers the same error.
-        expanded = match lease.request(ask(true)).await {
-            Err(error) if unreadable(name, &error) => Ok(ServerResult::ExpandedPrompt(None)),
-            answer => answer,
-        };
+        return Ok(None);
     }
-    let ServerResult::ExpandedPrompt(expansion) = expanded? else {
-        return Err(unexpected("prompt expansion"));
-    };
-    if let Some(expanded) = &expansion {
-        if expanded.len() > MAX_STORED_TEXT_BYTES {
-            return Err(RpcError::invalid_request(
-                "The expanded prompt exceeds 4 MiB.",
-            ));
-        }
-        if expanded.trim().is_empty() {
-            return Err(RpcError::invalid_request("The expanded prompt is empty."));
-        }
+    let mut lease = pool.general().await?;
+    let mut warning = None;
+    let session_id = pool.binding.session_id;
+    let report = |message: &str| warning = Some(message.to_owned());
+    let expansion =
+        turn::expand_template(&mut lease, session_id, prompt, template_candidate, report).await;
+    drop(lease);
+    if let Some(warning) = warning {
+        notice(shared, NoticeLevel::Warning, warning).await;
     }
-    Ok(expansion)
+    expansion.map_err(|error| match error {
+        ExpansionError::Request(error) => error,
+        ExpansionError::WrongResponse => unexpected("prompt expansion"),
+        ExpansionError::TooLarge => RpcError::invalid_request("The expanded prompt exceeds 4 MiB."),
+        ExpansionError::Empty => RpcError::invalid_request("The expanded prompt is empty."),
+    })
 }
 
 /// A message on its way to the daemon.

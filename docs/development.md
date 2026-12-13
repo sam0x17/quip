@@ -8694,9 +8694,9 @@ text blobs before the turn is submitted. Input above the limit is rejected. Plai
 output retrieves the full final text from stored blobs when needed.
 
 Print mode prepares its turn with `quip_runtime::turn`, whose chat selection
-and template check the session RPC shares: it creates, binds or continues the
-chat, checks a persistent chat's stored directory as described below, and
-applies the model and tool flags,
+and template and skill expansion the session RPC shares: it creates, binds or
+continues the chat, checks a persistent chat's stored directory as described
+below, and applies the model and tool flags,
 giving `--name` only to the first chat a process opens, expands a prompt
 template and freezes the result with the branch revision it read, uploads
 large text and images, and reads stored text back. A chat it binds or
