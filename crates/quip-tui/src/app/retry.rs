@@ -48,10 +48,14 @@ pub(super) fn backing_off(run: &Run) -> bool {
 }
 
 /// The upstream `CountdownTimer`: `ceil(delay / 1000)` seconds, one fewer for each
-/// whole second elapsed. A clock that jumps cannot leave the delay's range.
-fn seconds_left(delay_ms: u64, scheduled_at: TimestampMs, now: TimestampMs) -> u64 {
-    let elapsed = now.saturating_sub(scheduled_at).min(delay_ms);
-    delay_ms.div_ceil(1000).saturating_sub(elapsed / 1000)
+/// whole second elapsed, or `None` once the delay has passed. Upstream's retry
+/// starts then, and its turn puts the `Working` row in place of the countdown,
+/// so its timer's `in 0s` shows for a few frames at most, when the timer fires
+/// first. The daemon's retry starts then too, but the client sees it only at
+/// its next read. A clock behind the daemon's shows the whole delay.
+fn seconds_left(delay_ms: u64, scheduled_at: TimestampMs, now: TimestampMs) -> Option<u64> {
+    let elapsed = now.saturating_sub(scheduled_at);
+    (elapsed < delay_ms).then(|| delay_ms.div_ceil(1000) - elapsed / 1000)
 }
 
 /// The upstream `auto_retry_end` with `success: false`: the attempt count and the
@@ -81,12 +85,13 @@ fn retry_end(previous: Option<&Run>, next: &Run) -> Option<String> {
 }
 
 impl App {
-    /// The upstream `RetryStatusIndicator` text while the attached run backs off.
+    /// The upstream `RetryStatusIndicator` text while the attached run backs
+    /// off, until its delay has passed and the dock shows `Working`.
     pub(super) fn retry_progress(&self) -> Option<String> {
         let (retry, delay_ms, scheduled_at) = scheduled(self.run.as_ref()?)?;
         // The countdown reads the wall clock. The daemon and the client share
         // a host, so the daemon's `scheduled_at` is comparable with it.
-        let seconds = seconds_left(delay_ms, scheduled_at, self.clock.now_ms());
+        let seconds = seconds_left(delay_ms, scheduled_at, self.clock.now_ms())?;
         // The engine had no room for the model; say so, with its figures.
         let wait = match retry.cause {
             Some(TransientCause::Memory) => format!("{}. ", memory_wait_label(&retry.error)),
@@ -293,7 +298,7 @@ mod tests {
         let mut app = attached();
         let run = running(&app);
         app.update(Update::Run(Some(backoff(&run, 1, 2000))));
-        for (elapsed, seconds) in [(0, 2), (999, 2), (1000, 1), (1999, 1), (2000, 0), (9000, 0)] {
+        for (elapsed, seconds) in [(0, 2), (999, 2), (1000, 1), (1999, 1)] {
             app.clock = at(SCHEDULED_AT + elapsed);
             let text = progress_text(&mut app).unwrap();
             assert!(
@@ -303,8 +308,19 @@ mod tests {
                 "at +{elapsed} ms: {text}"
             );
         }
+        // Once the delay has passed the retry starts, as upstream's does when
+        // its timer would show 0, and the dock shows Working until the client
+        // reads the retried request.
+        for elapsed in [2000, 9000] {
+            app.clock = at(SCHEDULED_AT + elapsed);
+            assert_eq!(
+                progress_text(&mut app).as_deref(),
+                Some(" ⠋ Working"),
+                "at +{elapsed} ms"
+            );
+        }
         app.update(Update::Run(Some(backoff(&run, 2, 2500))));
-        for (elapsed, seconds) in [(0, 3), (1000, 2), (2000, 1)] {
+        for (elapsed, seconds) in [(0, 3), (1000, 2), (2000, 1), (2499, 1)] {
             app.clock = at(SCHEDULED_AT + elapsed);
             let text = progress_text(&mut app).unwrap();
             assert!(
@@ -314,6 +330,8 @@ mod tests {
                 "at +{elapsed} ms: {text}"
             );
         }
+        app.clock = at(SCHEDULED_AT + 2500);
+        assert!(progress_text(&mut app).unwrap().ends_with(" Working"));
         // A clock behind the daemon's shows the whole delay.
         app.clock = at(SCHEDULED_AT - 5_000);
         assert!(progress_text(&mut app).unwrap().contains("in 3s..."));
