@@ -173,12 +173,14 @@ async fn a_managed_omlx_default_model_saves_live_without_a_restart() {
     for (permissions, message) in [
         (
             AgentPermissions::RESEARCH,
-            "Settings saved. New turns use them.",
+            "Settings saved. New turns use them. A chat without a model of its own moves to the \
+             new default once the engine serves it; a chat that chose a model keeps it.",
         ),
         (
             AgentPermissions::FULL,
             "Settings saved. Agent permissions apply at the next tool call; new turns use the \
-             other changes.",
+             other changes. A chat without a model of its own moves to the new default once the \
+             engine serves it; a chat that chose a model keeps it.",
         ),
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -702,7 +704,8 @@ async fn a_combined_save_without_a_daemon_saves_the_permissions_and_names_the_re
             assert_eq!(
                 applied.message,
                 "Settings saved. Agent permissions apply at the next tool call; new turns use the \
-                 other changes."
+                 other changes. A chat without a model of its own moves to the new default once \
+                 the engine serves it; a chat that chose a model keeps it."
             );
             assert!(applied.retry.is_none());
             assert_eq!(saved.execution.managed_model(), Some("qwen4-standard"));
