@@ -140,7 +140,22 @@ for a client that shows no preview, which leaves the notices due; and
 `ProviderStatus::transport`. Protocol 11 added saved tool selections
 (`SetChatTools`, `CreateSession.tools` and `GetChatTools`),
 `ResolveSession`, the `Environment` pause cause and `BeginTurn.supersede`, so
-a daemon from before them answers with a version mismatch.
+a daemon from before them answers with a version mismatch. Protocol 12,
+which also carries the blob form of a `SystemPatch` section described above,
+added `ClientAction::ReadBranchAfter`, the nodes after one a client already
+shows on a branch's current path, newest first and bounded as `ReadBranch`
+pages are, or `Conflict` when that node is no longer on the path; a terminal
+reads the page again with `ReadBranch` then. It also added
+`ClientAction::ListSessionCards`, the cards of up to `MAX_SESSION_CARDS`
+(100) chats in one request, each as `GetSessionCard` reads it, in the order
+asked, within `MAX_PAGE_BYTES` of JSON and a quarter of a second of reading:
+`ServerResult::SessionCards` names the chats left out after either bound in
+`more`, and leaves out chats the journal does not hold. The daemon reads
+each card in a journal job of its own, so other requests run between them.
+And it added `ClientAction::LatestSessionAt`, the chat `quip continue` opens:
+the most recently updated chat stored in a directory that is neither deleted
+nor a sub-agent's, in `ServerResult::SessionMatch`, with directories compared
+by their components.
 
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
 lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,

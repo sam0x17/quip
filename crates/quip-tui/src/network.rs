@@ -10,6 +10,7 @@ mod extensions;
 mod goals;
 mod images;
 mod interrupt;
+mod latest;
 mod launch_prompt;
 mod links;
 mod mcp;
@@ -23,8 +24,10 @@ mod resources;
 mod shell;
 mod summaries;
 mod supersede;
+pub(crate) mod totals;
 mod tree;
 pub(crate) mod trust;
+mod window;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
 #[cfg(test)]
@@ -335,6 +338,12 @@ pub(crate) enum Update {
     SessionStats {
         session_id: SessionId,
         stats: SessionStats,
+    },
+    /// The chat's token totals for the footer, every branch included; `None`
+    /// when the daemon could not count them.
+    Totals {
+        session_id: SessionId,
+        usage: Option<TokenUsage>,
     },
     Branch(Branch),
     Run(Option<Run>),
@@ -770,6 +779,8 @@ pub(crate) async fn work(
         directory: Default::default(),
         trust: trust::State::new(approve),
         link: Default::default(),
+        totals: Default::default(),
+        window: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -898,6 +909,11 @@ struct Worker {
     trust: trust::State,
     /// The daemon connection's health and the update queue's footer note.
     link: outage::Link,
+    /// The footer's token totals for the attached chat.
+    totals: totals::Totals,
+    /// The newest page of the attached chat's active branch, while the
+    /// client shows it.
+    window: window::Window,
 }
 
 /// How often a running capacity probe is asked for its progress.
@@ -2047,6 +2063,8 @@ impl Worker {
                             .await;
                     } else {
                         self.viewing_older = true;
+                        // The client leaves the newest page.
+                        self.window.forget();
                         let summaries = self.summaries_for(branch.session_id, &nodes).await;
                         let names = match self.attached.clone() {
                             Some(session) => self.names_for(&session, &nodes).await,
@@ -2066,6 +2084,8 @@ impl Worker {
             Action::Latest => {
                 self.viewing_older = false;
                 self.branch = None;
+                // `/latest` reads the newest page in full.
+                self.window.forget();
                 self.refresh().await?;
             }
         }
@@ -2429,7 +2449,7 @@ impl Worker {
             .ask(ClientAction::ReadBranch {
                 branch_id: id,
                 before,
-                limit: 100,
+                limit: window::PAGE,
             })
             .await?
         {
@@ -2545,7 +2565,9 @@ impl Worker {
         self.leave_extension_command(Some(id));
         self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
+        let totals = self.totals_before(id, &branch, true).await?;
         let nodes = self.history(branch.id, None).await?;
+        self.count_totals(id, branch.id, totals, &nodes).await?;
         self.attached = Some(session.clone());
         self.branch = Some(branch.clone());
         self.shell = None;
@@ -2571,6 +2593,8 @@ impl Worker {
         // A refusal of the flags is shown with the chat, which then keeps
         // whatever the user decides after it.
         self.trust.flags_applied(id);
+        self.send_totals(id).await;
+        let shown = window::Shown::new(branch.id, nodes.clone());
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),
@@ -2581,6 +2605,7 @@ impl Worker {
             names,
         })
         .await;
+        self.window.keep(window::Change::Replace(shown));
         self.directory_shown(id).await;
         if !ephemeral
             && let Some(warning) = environment::attach_warning(&self.paths.state, &session)
@@ -2739,6 +2764,7 @@ impl Worker {
         self.tool_summaries.forget();
         self.patches.forget();
         self.agent_names.forget();
+        self.window.forget();
         if self.pending_attach == Some(id) {
             self.pending_attach = None;
         }
@@ -2811,6 +2837,7 @@ impl Worker {
         // below; a failure before them leaves the branch to fetch again.
         let mut history = Vec::new();
         let mut fresh = None;
+        let mut shown = None;
         let branch = self.branch(session.active_branch).await?;
         if self
             .branch
@@ -2819,7 +2846,11 @@ impl Worker {
             != Some((branch.id, branch.context_revision))
         {
             if !self.viewing_older {
-                let nodes = self.history(branch.id, None).await?;
+                let totals = self.totals_before(session.id, &branch, false).await?;
+                let (nodes, change) = self.newest_page(branch.id).await?;
+                self.count_totals(session.id, branch.id, totals, &nodes)
+                    .await?;
+                self.send_totals(session.id).await;
                 let summaries = self.summaries_for(session.id, &nodes).await;
                 let names = self.names_for(&session, &nodes).await;
                 history.push(Update::History {
@@ -2829,6 +2860,7 @@ impl Worker {
                     summaries,
                     names,
                 });
+                shown = Some(change);
             }
             history.push(Update::Branch(branch.clone()));
             fresh = Some(branch);
@@ -2863,6 +2895,9 @@ impl Worker {
         }
         for update in history {
             self.emit(update).await;
+        }
+        if let Some(change) = shown {
+            self.window.keep(change);
         }
         if let Some(branch) = fresh {
             self.branch = Some(branch);
@@ -2995,27 +3030,12 @@ impl Worker {
     /// the launch prompt.
     async fn continue_at(&mut self, cwd: PathBuf) -> Result<(), TuiError> {
         let cwd = std::fs::canonicalize(cwd)?;
-        let mut before = None;
-        loop {
-            let page = self.sessions(before).await?;
-            if page.is_empty() {
-                let prompt = self.launch_prompt.take();
-                return self.handle(Action::New { cwd, prompt }).await;
-            }
-            if let Some(session) = page.iter().find(|session| {
-                !session.archived
-                    && session.parent_id.is_none()
-                    && std::path::Path::new(&session.cwd) == cwd
-            }) {
-                let id = session.id;
-                self.deferred_prompt = self.launch_prompt.take().map(|prompt| (id, prompt));
-                return self.attach(id).await;
-            }
-            before = page.last().map(|session| SessionCursor {
-                updated_at: session.updated_at,
-                id: session.id,
-            });
-        }
+        let Some(id) = self.latest_session_at(&cwd).await? else {
+            let prompt = self.launch_prompt.take();
+            return self.handle(Action::New { cwd, prompt }).await;
+        };
+        self.deferred_prompt = self.launch_prompt.take().map(|prompt| (id, prompt));
+        self.attach(id).await
     }
 }
 

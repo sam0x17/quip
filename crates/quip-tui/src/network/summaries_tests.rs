@@ -113,6 +113,26 @@ pub(super) fn read_branch(nodes: &[ConversationNode]) -> Step {
     })
 }
 
+/// The read of the nodes after the newest one the client shows, answered
+/// from `window`, the branch's newest page, as the daemon answers it: the
+/// nodes after that one, newest first, or the whole page when it does not
+/// hold that one.
+pub(super) fn read_newer(window: &[ConversationNode]) -> Step {
+    let window = window.to_vec();
+    step(move |action| {
+        let ClientAction::ReadBranchAfter { after, .. } = action else {
+            panic!("expected the nodes after the shown page, got {action:?}");
+        };
+        let start = window
+            .iter()
+            .position(|node| node.id == *after)
+            .map_or(0, |index| index + 1);
+        Ok(ServerResult::Nodes(
+            window[start..].iter().rev().cloned().collect(),
+        ))
+    })
+}
+
 pub(super) fn active_run(run: Option<Run>) -> Step {
     step(move |action| {
         assert!(
@@ -238,6 +258,9 @@ pub(super) fn attached_worker(
         context_revision: 1,
         ..branch.clone()
     });
+    // Shown with totals the daemon did not count, so refreshes read no
+    // statistics.
+    worker.totals = totals::Totals::uncounted(session.id, branch.id);
     (worker, rx)
 }
 
@@ -404,14 +427,14 @@ async fn an_older_daemon_turns_summaries_off_until_the_worker_reconnects() {
             // New history on the same connection asks nothing more.
             get_session(&session),
             get_branch(&branch, 3),
-            read_branch(&nodes),
+            read_newer(&nodes),
             active_run(None),
             mailbox(),
         ];
         let second = vec![
             get_session(&session),
             get_branch(&branch, 4),
-            read_branch(&nodes),
+            read_newer(&nodes),
             summaries(&["a"], answer(Vec::new(), &[])),
             active_run(None),
             mailbox(),
@@ -539,7 +562,7 @@ async fn a_call_asked_about_before_it_started_is_asked_again_once_answered() {
         steps.extend([
             get_session(&session),
             get_branch(&branch, 3),
-            read_branch(&nodes(&branch, &["a", "b", "c"], &["a", "b"])),
+            read_newer(&nodes(&branch, &["a", "b", "c"], &["a", "b"])),
             summaries(
                 &["c", "b", "a"],
                 answer(
@@ -554,7 +577,7 @@ async fn a_call_asked_about_before_it_started_is_asked_again_once_answered() {
         steps.extend([
             get_session(&session),
             get_branch(&branch, 4),
-            read_branch(&nodes(&branch, &["a", "b", "c"], &["a", "b", "c"])),
+            read_newer(&nodes(&branch, &["a", "b", "c"], &["a", "b", "c"])),
             summaries(&["c"], answer(vec![settled_c.clone()], &[])),
             active_run(None),
             ended_run_preview(),

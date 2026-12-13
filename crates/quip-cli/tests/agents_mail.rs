@@ -630,23 +630,37 @@ fn agents_wake_resets_chatter_and_retries_a_broken_recipient() {
     }
 }
 
-/// The card `quip resume` reads for each of its rows.
+/// The card `quip resume` reads for each of its rows, which it reads with
+/// up to 100 others in one request, and the same card read alone.
 fn session_card(fixture: &Fixture, id: SessionId) -> SessionCard {
     let paths = quip_runtime::RuntimePaths::new(fixture.state(), fixture.config()).unwrap();
-    let result = tokio::runtime::Builder::new_current_thread()
+    let (listed, alone) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
             let mut client = quip_runtime::Client::connect(&paths).await.unwrap();
-            client
+            let listed = client
+                .request(ClientAction::ListSessionCards { ids: vec![id] })
+                .await
+                .unwrap();
+            let alone = client
                 .request(ClientAction::GetSessionCard { session_id: id })
                 .await
-                .unwrap()
+                .unwrap();
+            (listed, alone)
         });
-    let ServerResult::SessionCard(card) = result else {
+    let ServerResult::SessionCards { mut cards, more } = listed else {
+        panic!("expected session cards");
+    };
+    let ServerResult::SessionCard(card) = alone else {
         panic!("expected a session card");
     };
+    assert!(more.is_empty());
+    assert_eq!(cards.len(), 1);
+    let entry = cards.remove(0);
+    assert_eq!(entry.session_id, id);
+    assert_eq!(entry.card, card);
     card
 }
 

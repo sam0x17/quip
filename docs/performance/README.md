@@ -14,7 +14,9 @@ pressure stayed at `warn`. Nothing has been measured on a qualified host, on Lin
 or against a real engine, so no baseline is accepted, no calibration
 constant is chosen and there is no hardware requirement; the calibration
 table and the hardware requirements below hold that run's figures apart,
-as provisional evidence. `quip-perf` has
+as provisional evidence. Each performance fix also publishes a run before
+it and one after it of the cases it affects, so far unqualified as well; see
+[Performance fixes](../development.md#performance-fixes). `quip-perf` has
 the `smoke` and `run` commands, which run the terminal scenarios (B1-B3),
 the `live` command, which times turns against a real engine, the
 `report`, `baseline` and `fixtures` commands and the internal `__daemon`,
@@ -37,6 +39,7 @@ records that binary's hash and its feature digest.
 | --- | --- | --- | --- |
 | B1 | `attach.resume_direct` p95 | < 500 ms | Daemon running and idle; the fixture was attached once before (page cache and dynamic loader warm). t0 = the harness spawns `quip resume <ID>` (fullscreen, 120x40 PTY). t1 = arrival of the PTY chunk after which the emulated screen shows the target session's tail marker and the editor's top border. 3 warm-ups, then 30 samples. Tracing off |
 | B1a | `attach.resume_regular` p95 | < 500 ms | The same with `--tui-mode=regular` |
+| B1-xl | `attach.resume_direct_xl` p95 | < 500 ms | B1 on `xl` (10M tokens), the largest history whose token totals the footer counts before the chat is shown |
 | B1b | `attach.continue` p95 | < 500 ms | `quip continue` in the fixture's project directory on a 20-session host. The predicate is the target's own marker, so attaching any other chat, or a new one, times out and fails |
 | B1b-deep | `attach.continue_deep` p95 | < 500 ms | The same on `host-heavy`, where 4,000 newer sessions in other directories precede the target |
 | B1c | `attach.picker_open` p95 | < 500 ms | `quip resume` with no chat: t1 = arrival of the chunk after which the picker shows its title and its first row, selected, is a fixture chat (the newest in the picker's order) |
@@ -57,10 +60,12 @@ records that binary's hash and its feature digest.
 is full and scrolled to the end, so the logo is out of view, and the traced
 pass checks that the window drew no frames. A scenario where the logo is
 visible (a new or short chat) may only see frames whose cause is `logo`.
-The untraced `rss.*` cases cannot see frames, since the client writes no
-synchronized output, so they report the terminal's output during the window
-as `output_chunks` and `output_bytes`, and any output fails the case's
-check: every draw writes at least the cursor's state.
+The untraced `rss.*` cases do not count frames: they report the terminal's
+output during the window as `output_chunks` and `output_bytes`, and any
+output fails the case's check. Every fullscreen frame writes at least its
+synchronized-output brackets and the cursor's state, 41 bytes for a frame
+that changes nothing (25 before the brackets), and every regular-mode update
+that writes is bracketed too.
 
 "Nominal tokens" are UTF-8 content bytes divided by four. Live runs report
 the daemon's own count of each turn's context, the engine's tokenizer count
@@ -415,6 +420,7 @@ built with `cargo build -p quip-cli --locked`:
 | `long` | `rss.idle_fresh` (30 s); `attach.resume_direct`, `attach.resume_regular` (30 each); `keystroke.idle_full_window`, `keystroke.idle_burst` (500 each); `keystroke.large_draft` (200, after a 1 MiB paste); `keystroke.transcript_search` (100); `keystroke.regular_mode_idle_full_window` (300); `narrow.attach.resume_direct` (30) and `narrow.keystroke.idle_full_window` (100) at 40x12, informational; `keystroke.streaming_text`, `keystroke.streaming_tools`, `keystroke.regular_mode_streaming_tools` (300 each); `rss.idle_after_activity` (30 s); `mail.wake_claim` (30, informational) |
 | `host@20` | `attach.continue`, `attach.in_tui_switch` (30 each) |
 | `host-heavy` | `attach.continue_deep`, `attach.picker_open`, `attach.picker_select` (30 each); `keystroke.picker_search` (100) |
+| `xl` | `attach.resume_direct_xl` (30) |
 
 Full mode then runs the allocation pass: every `__alloc-probe` scenario
 once on `medium`, `long` and `xl`, and `export_html` on `long`, each against
@@ -646,8 +652,9 @@ generated. The transcript search cases instead index a saturated window: the
 same chat with a page of 100 generated prompts and answers of 17 KiB each, so
 every node's preview is cut at the client's 16 KiB and the rendered rows
 reach its cap of 4,096 at all three widths. The page is about 1.7 MB, under
-the daemon's 2 MiB page limit. The client replaces its window with each page
-it reads, `/older` included, so one page is the most it ever holds; the
+the daemon's 2 MiB page limit. The client shows one page at a time, an
+older one after `/older` or the newest, which it follows within the same
+bounds as new nodes arrive, so one page is the most it ever holds; the
 transcript's own limits of 200 nodes and 2 MiB are not reached. At test scale the picker has 256 chats, the tree 1,000 entries,
 the draft 64 KiB and the repository 500 files.
 
@@ -803,12 +810,13 @@ nothing.
 | Constant | Location | Bounding metrics | Chosen by | Provisional evidence |
 | --- | --- | --- | --- | --- |
 | `MAX_NODES` 200, `MAX_WINDOW_BYTES` 2 MiB, `MAX_ROWS` 4096, `MAX_NODE_BYTES` 16 KiB | `crates/quip-tui/src/transcript.rs` | B2 `streaming_tools`, B2f `update`, B3 TUI share, B4 |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `streaming_tools` p95 32.6 ms, `update` p95 35.1 ms, TUI 7.5 MiB of 14.4 MiB, attach peak 1.82 MB on `medium`, `long` and `xl` alike |
-| `ReadBranch` page limit 100, `MAX_PAGE_BYTES` 2 MiB | `crates/quip-tui/src/network.rs`; `crates/quip-store/src/lib.rs` | B1, B4i bytes |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): attach p95 62.0 ms; 9 requests and 76,852 response bytes before `attach_done` |
-| Draw interval 33 ms | `crates/quip-tui/src/app.rs` | B2, B2f, B3c |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle keys p95 1.3 ms, keys during a stream p95 32.6 to 41.0 ms, `frame.build` p95 28.2 ms, idle CPU 0.92% |
+| `ReadBranch` and `ReadBranchAfter` page limit 100, `MAX_PAGE_BYTES` 2 MiB (the client's page keeps both) | `crates/quip-tui/src/network/window.rs`; `crates/quip-types/src/protocol.rs` (`quip-store` re-exports it) | B1, B4i bytes, `tui/frame/append_commit` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): attach p95 62.0 ms; 9 requests and 76,852 response bytes before `attach_done`. [2026-12-12 after PF13](reports/2026-12-12-mac-m5max-128g-6472f0c.md): a refresh after a commit received 441 bytes in 100 µs, `append_commit` median 480 µs ([before](reports/2026-12-12-mac-m5max-128g-d0e6ce1.md): the whole page, 74,225 bytes in 481 µs; 790 µs) |
+| Footer totals: at most 2 statistics readings per attach or branch switch, 30 s for one | `crates/quip-tui/src/network/totals.rs` | B1, B1-xl, B4i requests |  | [2026-12-12 after PF15](reports/2026-12-12-mac-m5max-128g-9fd3fb7.md): B1-xl p50 89.9 ms and p95 96.2 ms ([before](reports/2026-12-12-mac-m5max-128g-fd54208.md): 32.6 and 34.9 ms); 15 requests before `attach_done`, one of them the reading; a cold reading on `xl` took 0.42 s, and 4.3 s in [a run](reports/2026-12-12-mac-m5max-128g-9e95a99.md) whose 2 s limit failed the attach |
+| Frame throttle 16 ms, work tick 33 ms (a fixed 33 ms draw interval before PF10) | `crates/quip-tui/src/app/schedule.rs` | B2, B2f, B3c |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md) with the fixed interval: idle keys p95 1.3 ms, keys during a stream p95 32.6 to 41.0 ms, `frame.build` p95 28.2 ms, idle CPU 0.92%. [2026-12-12 after PF10](reports/2026-12-12-mac-m5max-128g-8b7eea8.md): keys during a stream p95 1.4 to 3.4 ms, `frame.build` p95 1.1 ms, `frame.build.update` p95 18.0 ms, idle CPU 0.5% ([before](reports/2026-12-12-mac-m5max-128g-89c5fb1.md): 32.1 to 48.6 ms, 29.4 ms, 33.0 ms, 0.5%) |
 | Poll 250 ms, goal refresh 2 s | `crates/quip-tui/src/network.rs` | B2s, B3c, `ipc.poll_load` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle CPU 0.92% (daemon 0.80%, TUI 0.12%), `poll_load` rounds 0.58 ms for 1 TUI and 4.6 ms for 16; B2s not measured yet |
 | Preview publish 100 ms, 16 KiB tails | `crates/quip-agent/src/executor/preview.rs` | B2s, B2f `tick` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `tick` p95 0.78 ms; B2s not measured yet |
 | Journal channel depth 64 | `crates/quip-runtime/src/server.rs` | `ipc.poll_load` p95, B1 under load |  | Not measured: the microbenchmarks report medians, and no attach runs beside polling TUIs |
-| `SESSION_LIMIT` 4096 | `crates/quip-tui/src/network/picker.rs` | B1c, B1d |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): B1c p95 2,914 ms on `host-heavy`, over its budget; B1d p95 34.7 ms |
+| `SESSION_LIMIT` 4096, `MAX_SESSION_CARDS` 100 per card request, 30 s for one | `crates/quip-tui/src/network/picker.rs`; `crates/quip-types/src/protocol.rs` | B1c, B1d |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): B1c p95 2,914 ms on `host-heavy`, over its budget; B1d p95 34.7 ms. [2026-12-13 after PF14](reports/2026-12-13-mac-m5max-128g-54d3564.md): B1c p50 1,313 ms and p95 1,479 ms, still over it, B1d p95 36.8 ms ([before](reports/2026-12-13-mac-m5max-128g-0fc46e9.md): 1,656 and 1,963 ms, 38.6 ms); the cards' mail badges take about 1 s of it |
 | `MAX_FRAME_BYTES` 8 MiB | `crates/quip-types/src/protocol.rs` | `ipc.read_branch_page_2mib` |  | Not measured: the case reads `long`'s newest page, 74 KB, not a page near 2 MiB |
 | `RequestOptions` text, message and image bounds | `crates/quip-agent/src/bridge.rs` | harness time on `long-active` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): 220 ms loading context, 15 ms preparing and 28 ms sending requests in a 16.8 s turn |
 
@@ -836,5 +844,16 @@ Model and engine hardware floors are not restated here; see
 ## Reports index
 
 <!-- quip-perf:reports -->
+- [2026-12-13-mac-m5max-128g-54d3564](reports/2026-12-13-mac-m5max-128g-54d3564.md): full, unqualified, 5 pass, 0 fail
+- [2026-12-13-mac-m5max-128g-0fc46e9](reports/2026-12-13-mac-m5max-128g-0fc46e9.md): full, unqualified, 5 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-fd54208](reports/2026-12-12-mac-m5max-128g-fd54208.md): full, unqualified, 12 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-d0e6ce1](reports/2026-12-12-mac-m5max-128g-d0e6ce1.md): full, unqualified, 10 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-b829cd4](reports/2026-12-12-mac-m5max-128g-b829cd4.md): full, unqualified, 4 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-9fd3fb7](reports/2026-12-12-mac-m5max-128g-9fd3fb7.md): full, unqualified, 12 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-9e95a99](reports/2026-12-12-mac-m5max-128g-9e95a99.md): full, unqualified, 11 pass, 1 fail
+- [2026-12-12-mac-m5max-128g-8b7eea8](reports/2026-12-12-mac-m5max-128g-8b7eea8.md): full, unqualified, 22 pass, 1 fail
+- [2026-12-12-mac-m5max-128g-89c5fb1](reports/2026-12-12-mac-m5max-128g-89c5fb1.md): full, unqualified, 22 pass, 1 fail
+- [2026-12-12-mac-m5max-128g-6472f0c](reports/2026-12-12-mac-m5max-128g-6472f0c.md): full, unqualified, 10 pass, 0 fail
+- [2026-12-12-mac-m5max-128g-3d55f1a](reports/2026-12-12-mac-m5max-128g-3d55f1a.md): full, unqualified, 4 pass, 0 fail
 - [2026-12-11-mac-m5max-128g-63e3211](reports/2026-12-11-mac-m5max-128g-63e3211.md): full, unqualified, 39 pass, 0 fail
 <!-- /quip-perf:reports -->

@@ -1,0 +1,332 @@
+{
+  "schema": "quip-perf-report/1",
+  "id": "2026-12-12T16-35-13Z-mac-m5max-128g-b829cd4",
+  "mode": "full",
+  "qualified": false,
+  "unqualified_reasons": [
+    "memory pressure: warn",
+    "only attach.resume_direct, attach.resume_regular, attach.continue, attach.in_tui_switch ran (--only)",
+    "attach.resume_direct: CPU outside the measured processes: 3.78 cores, limit 0.5",
+    "attach.resume_direct: memory pressure: warn",
+    "attach.resume_regular: CPU outside the measured processes: 3.10 cores, limit 0.5",
+    "attach.resume_regular: memory pressure: warn",
+    "attach.continue: CPU outside the measured processes: 2.87 cores, limit 0.5",
+    "attach.continue: memory pressure: warn",
+    "attach.in_tui_switch: CPU outside the measured processes: 2.70 cores, limit 0.5",
+    "attach.in_tui_switch: memory pressure: warn"
+  ],
+  "command": [
+    "quip-perf",
+    "run",
+    "--mode",
+    "full",
+    "--quip-bin",
+    "/tmp/quip-w2-infra-perf/after/quip",
+    "--profile-id",
+    "mac-m5max-128g",
+    "--only",
+    "attach.resume_direct,attach.resume_regular,attach.continue,attach.in_tui_switch",
+    "--out",
+    "/tmp/quip-w2-infra-perf/runs",
+    "--fixture-cache",
+    "/tmp/quip-w2-infra-perf/fixtures"
+  ],
+  "build": {
+    "git_commit": "b829cd4373f9c65d85050b2eec18a5da6fc27b02",
+    "git_dirty": false,
+    "cargo_lock_sha256": "0e945317c75290926e857e66e7b4362eadb0e740ef5efb4855773c38f31b5105",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "target": "aarch64-apple-darwin",
+    "cargo_profile": "release",
+    "profile_settings": {
+      "lto": "thin",
+      "codegen-units": 1,
+      "strip": true,
+      "opt-level": 3,
+      "debug": false
+    },
+    "rustflags": "",
+    "profile_hash": "sha256:07ded0f00d83c8d3715d74116e5611832a2e80e4d5e40e4856c0ccf3fb73fb9d",
+    "quip_binary_sha256": "42a322e051be8194d8342239e46bdd101ad4a6efd1dd7697e058e049efcb9bd8",
+    "quip_features_digest": "sha256:89d3099406ae3dfa12aa1573bfa3d1bd86d24273c20273e595e7be20b51797c4",
+    "quip_build_identity": null,
+    "harness_binary_sha256": "caa48a0787a6019200b0531dff5bab1250c35e3ae6861ba18b9ff1f528f6d1a3"
+  },
+  "hardware": {
+    "profile_id": "mac-m5max-128g",
+    "host_fingerprint": "sha256:326ec2a64fcb4111931a44c0f545a577c61422b69111ada4dbeb5b006ba3f29f",
+    "os": "macOS 27.2.1",
+    "kernel": "Darwin 27.2.0",
+    "cpu": "Apple M5 Max",
+    "cores_physical": 18,
+    "cores_performance": 12,
+    "memory_bytes": 137438953472,
+    "storage": "APFS internal SSD",
+    "power": "ac",
+    "thermal": "nominal",
+    "low_power_mode": false,
+    "virtualized": false,
+    "gpu": null,
+    "gpu_driver": null,
+    "cpu_governor": null,
+    "cpuset": null
+  },
+  "environment": {
+    "pty": {
+      "cols": 120,
+      "rows": 40,
+      "term": "xterm-256color",
+      "terminal_replies": "dark",
+      "keys": {
+        "backspace": "0x7f",
+        "detach": "0x04",
+        "escape": "csi-u",
+        "search_toggle": "csi-u"
+      }
+    },
+    "tui_mode": "fullscreen+regular",
+    "daemon": "foreground-isolated",
+    "backend": {
+      "kind": "fake-sse",
+      "rate_tok_s": 100,
+      "ttft_ms": 200,
+      "context_tokens": 1048576
+    },
+    "fixtures": [
+      {
+        "profile": "long",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "cbac74c7c471637e8fd32a8078e1d0adae97bc0f5edafd8c141cca061209029d",
+        "nominal_tokens": 1000000,
+        "nodes": 827
+      },
+      {
+        "profile": "host@20",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "bd1cfe145ece7bd3873f1c9a844b2c20eda5f9286cf262acf009fa9c97b3ae1b",
+        "nominal_tokens": 1000000,
+        "nodes": 1259
+      }
+    ],
+    "neighbors": {
+      "engines": [],
+      "other_cpu_cores": null,
+      "memory_pressure": null
+    }
+  },
+  "budgets": {
+    "attach_warm_p95_ms": 500,
+    "keystroke_p95_ms": 50,
+    "frame_p95_ms": 50,
+    "idle_footprint_mib": 150
+  },
+  "results": [
+    {
+      "id": "pty.exec_calibration",
+      "unit": "ms",
+      "n": 5,
+      "timeouts": 0,
+      "p50": 5.365917,
+      "p95": 5.811875,
+      "p99": 5.811875,
+      "max": 5.811875,
+      "mean": 5.397409,
+      "stddev": 0.275698,
+      "ci95": [
+        5.05509,
+        5.739727
+      ],
+      "mad": 0.090083,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "attach.resume_direct",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 47.21075,
+      "p95": 49.022958,
+      "p99": 58.053709,
+      "max": 58.053709,
+      "mean": 47.754886,
+      "stddev": 2.260723,
+      "ci95": [
+        46.910731,
+        48.599042
+      ],
+      "mad": 1.097959,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 12.070604,
+        "settled_ms": 47.214709
+      }
+    },
+    {
+      "id": "check.attach.resume_direct",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.resume_regular",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 63.442458,
+      "p95": 67.705667,
+      "p99": 67.963125,
+      "max": 67.963125,
+      "mean": 62.459088,
+      "stddev": 4.401051,
+      "ci95": [
+        60.815732,
+        64.102443
+      ],
+      "mad": 2.573791,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 24.507438,
+        "settled_ms": 63.450771
+      }
+    },
+    {
+      "id": "check.attach.resume_regular",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.continue",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 47.720729,
+      "p95": 64.513792,
+      "p99": 64.676208,
+      "max": 64.676208,
+      "mean": 52.415124,
+      "stddev": 7.114253,
+      "ci95": [
+        49.758656,
+        55.071591
+      ],
+      "mad": 1.001917,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 11.340312,
+        "settled_ms": 47.729209
+      }
+    },
+    {
+      "id": "check.attach.continue",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.in_tui_switch",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 33.546459,
+      "p95": 36.606542,
+      "p99": 36.726625,
+      "max": 36.726625,
+      "mean": 33.642688,
+      "stddev": 1.941216,
+      "ci95": [
+        32.917836,
+        34.367539
+      ],
+      "mad": 1.134646,
+      "budget": 500.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.attach.in_tui_switch",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "micro.tui/attach_replace/100_nodes",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1645204.161538,
+      "p95": 2162951.84375,
+      "p99": 2828087.090909,
+      "max": 2881637.606061,
+      "mean": 1636158.952734,
+      "stddev": 326397.56268,
+      "ci95": [
+        1574272.216416,
+        1701769.854507
+      ],
+      "mad": 211032.577958,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 100
+      }
+    }
+  ],
+  "ipc": {},
+  "resources": {
+    "idle_fresh": null,
+    "idle_after_activity": null,
+    "attach_peak": null,
+    "idle_cpu_pct": null
+  },
+  "timings": [],
+  "live": null,
+  "regressions": [],
+  "notes": ""
+}

@@ -30,6 +30,7 @@ use unicode_width::UnicodeWidthStr;
 
 #[cfg(test)]
 pub(crate) mod model;
+mod synchronized;
 
 /// How a copy reached the clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,10 +112,11 @@ pub(crate) struct TerminalGuard {
 pub(crate) enum InlinePlan {
     /// The document and terminal size are unchanged.
     Unchanged,
-    /// Same width and row count: repaint these rows where they stand.
+    /// Same width and row count: repaint these rows where they stand, in
+    /// one synchronized update.
     InPlace(Vec<usize>),
     /// Move up `rewind` rows, clear to the end of the screen and print the
-    /// document from row `from`.
+    /// document from row `from`, in one synchronized update.
     From { rewind: usize, from: usize },
     /// The upstream full render: clear the screen and scrollback, then print the
     /// whole document from the top of the screen, in one synchronized
@@ -390,15 +392,18 @@ fn write_plan(output: &mut impl Write, plan: &InlinePlan, rows: &Rows<'_>) -> io
     match plan {
         InlinePlan::Unchanged => Ok(()),
         InlinePlan::InPlace(rows) => {
+            queue!(output, BeginSynchronizedUpdate)?;
             for &index in rows {
                 let distance = (lines.len() - index) as u16;
                 queue!(output, MoveUp(distance), MoveToColumn(0))?;
                 write_row(output, width, &lines[index], row_links(links, index))?;
                 queue!(output, MoveToColumn(0), MoveDown(distance))?;
             }
+            queue!(output, EndSynchronizedUpdate)?;
             output.flush()
         }
         &InlinePlan::From { rewind, from } => {
+            queue!(output, BeginSynchronizedUpdate)?;
             if rewind > 0 {
                 queue!(output, MoveUp(rewind as u16))?;
             }
@@ -411,6 +416,7 @@ fn write_plan(output: &mut impl Write, plan: &InlinePlan, rows: &Rows<'_>) -> io
                 links.get(from..).unwrap_or_default(),
                 images.get(from..).unwrap_or_default(),
             )?;
+            queue!(output, EndSynchronizedUpdate)?;
             output.flush()
         }
         InlinePlan::Full => {
@@ -545,6 +551,14 @@ impl TerminalGuard {
         self.keyboard = true;
         self.terminal = Terminal::new(CrosstermBackend::new(output))?;
         Ok(())
+    }
+
+    /// Draw one fullscreen frame with `draw`, as one synchronized update.
+    pub fn draw_synchronized<T>(
+        &mut self,
+        draw: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        synchronized::draw(&mut self.terminal, draw)
     }
 
     /// Draw `lines` in regular mode and return how many of their last rows
@@ -883,6 +897,10 @@ fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
 fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
     let raw = disable_raw_mode();
     let mut output = io::stdout();
+    // A frame cut short by a panic or a failed write can leave a synchronized
+    // update open. End it first, as the upstream exit restore does, so the
+    // terminal shows the restored screen.
+    let synchronized = execute!(output, EndSynchronizedUpdate);
     let restored_keyboard = if *keyboard {
         execute!(output, PopKeyboardEnhancementFlags).map(|()| *keyboard = false)
     } else {
@@ -904,7 +922,10 @@ fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
         SetAttribute(Attribute::Reset),
         Show
     );
-    raw.and(restored_keyboard).and(alternate).and(screen)
+    raw.and(synchronized)
+        .and(restored_keyboard)
+        .and(alternate)
+        .and(screen)
 }
 
 impl Drop for TerminalGuard {

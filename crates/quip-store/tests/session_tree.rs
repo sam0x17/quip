@@ -844,6 +844,43 @@ fn stats_count_every_native_branch_once_and_keep_cache_inside_prompt_volume() {
     );
 }
 
+/// Claude and Codex replies keep the cached part of the prompt apart from
+/// their input, as session files do, so the statistics add it to their
+/// input; a local model's input already holds it.
+#[test]
+fn stats_add_the_cache_to_the_input_of_claude_and_codex_replies() {
+    let mut store = Store::in_memory().unwrap();
+    let blobs = quip_store::BlobStore::in_memory();
+    let session = new_session(&mut store);
+    for (model, input, output, cache_read, cache_write) in [
+        ("local-qwen4", 1_000, 50, 800, 0),
+        ("claude/claude-opus-5-5", 14, 41, 4_096, 322),
+        ("codex/gpt-5.5", 1_104, 58, 4_096, 0),
+        // Only the reserved prefix with its slash names a provider.
+        ("claude-opus-5-5", 600, 10, 400, 0),
+    ] {
+        append(&mut store, &session, message(Role::User, "a question"));
+        let mut reply = Message::text(Role::Assistant, "an answer");
+        reply.model = Some(model.into());
+        reply.usage = Some(TokenUsage {
+            input,
+            output,
+            cache_read,
+            cache_write,
+        });
+        append(&mut store, &session, NodePayload::Message(reply));
+    }
+    assert_eq!(
+        store.session_stats(session.id, &blobs).unwrap().usage,
+        TokenUsage {
+            input: 1_000 + 4_432 + 5_200 + 600,
+            output: 159,
+            cache_read: 9_392,
+            cache_write: 322,
+        }
+    );
+}
+
 #[test]
 fn ancestry_pages_run_from_a_node_to_the_root_and_refuse_other_sessions_nodes() {
     let directory = tempfile::tempdir().unwrap();

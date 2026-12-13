@@ -17,6 +17,7 @@ mod environment;
 mod extensions;
 mod focus;
 mod frame_trace;
+mod git;
 #[cfg(test)]
 mod golden;
 mod images;
@@ -37,6 +38,7 @@ mod probe;
 pub(crate) mod reload;
 pub(crate) mod render;
 mod retry;
+mod schedule;
 mod scroll;
 mod search;
 mod selection;
@@ -45,6 +47,7 @@ mod settings;
 mod shell;
 mod steps;
 mod supersede;
+mod totals;
 mod transfer;
 mod tree;
 mod trust;
@@ -202,8 +205,7 @@ pub(crate) async fn run(
     let mut probe = Probe::query();
     app.apply_theme();
     let mut events = EventStream::new();
-    let mut draw = tokio::time::interval(Duration::from_millis(33));
-    draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut schedule = schedule::Schedule::default();
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
@@ -224,6 +226,12 @@ pub(crate) async fn run(
             dirty = true;
         }
         let pointer_deadline = app.pointer_deadline();
+        let tick_at = schedule.deadline(
+            dirty,
+            app.ticking(&probe),
+            Instant::now(),
+            schedule::input_ready,
+        );
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
             _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
@@ -298,6 +306,7 @@ pub(crate) async fn run(
                     let mut exit = false;
                     probe.filter(event, |event| {
                         frames.receive(Cause::of(&event), dirty);
+                        schedule.receive(&event);
                         let (quit, redraw) = app.event(event, &actions);
                         exit |= quit;
                         dirty |= redraw;
@@ -322,7 +331,8 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.model_catalog_reading() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
+            _ = schedule::until(tick_at), if tick_at.is_some() => {
+                schedule.ticked(Instant::now());
                 let mut exit = false;
                 probe.tick(|event| {
                     frames.receive(Cause::of(&event), dirty);
@@ -334,34 +344,21 @@ pub(crate) async fn run(
                 frames.receive(Cause::Palette, dirty);
                 dirty |= app.take_palette(&mut probe);
                 app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
+                    schedule.drew(Instant::now());
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
                         frames.draw_inline(app, size, dirty, |lines, links, images| {
                             terminal.draw_inline_linked(size.width, size.height, lines, links, images)
                         })
                     } else {
-                        // Images go on after the text, in one synchronized update with it.
-                        use crossterm::{
-                            queue,
-                            terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
-                        };
+                        // Images go on after the text, in the frame's synchronized update.
                         use std::io::Write as _;
-                        let engaged = app.images_engaged();
-                        if engaged {
-                            queue!(terminal.terminal.backend_mut(), BeginSynchronizedUpdate)?;
-                        }
-                        frames.draw(&mut terminal.terminal, app, dirty)?;
-                        let commands = app.take_image_commands();
-                        if engaged || !commands.is_empty() {
-                            let output = terminal.terminal.backend_mut();
-                            if !engaged {
-                                queue!(output, BeginSynchronizedUpdate)?;
-                            }
-                            output.write_all(commands.as_bytes())?;
-                            queue!(output, EndSynchronizedUpdate)?;
-                            output.flush()?;
-                        }
-                        Ok(())
+                        Ok(terminal.draw_synchronized(|terminal| {
+                            frames.draw(terminal, app, dirty)?;
+                            terminal
+                                .backend_mut()
+                                .write_all(app.take_image_commands().as_bytes())
+                        })?)
                     }
                 })?;
                 dirty = false;
@@ -383,6 +380,7 @@ pub(crate) async fn run(
                 && let Some(event) = app.attachments.next_event()
             {
                 frames.receive(Cause::of(&event), dirty);
+                schedule.receive(&event);
                 let (exit, changed) = app.event(event, &actions);
                 if exit {
                     break 'ui;
@@ -623,8 +621,7 @@ struct App {
     switching: bool,
     model: Option<String>,
     usage: Option<TokenUsage>,
-    totals: TokenUsage,
-    usage_tail: Option<NodeId>,
+    totals: totals::Totals,
     profile: Option<DisplayProfile>,
     resources: ResourceInventory,
     /// This chat's extension commands, without names reserved by built-ins.
@@ -805,8 +802,7 @@ impl Default for App {
             switching: false,
             model: None,
             usage: None,
-            totals: TokenUsage::default(),
-            usage_tail: None,
+            totals: Default::default(),
             profile: None,
             resources: ResourceInventory::default(),
             extension_commands: Vec::new(),
@@ -1472,9 +1468,8 @@ impl App {
                 self.models = models::Controls::default();
                 self.login = login::Login::default();
                 self.usage = None;
-                self.totals = TokenUsage::default();
-                self.usage_tail = None;
-                self.git_branch = git_branch(Path::new(session.effective_cwd()));
+                self.totals.restart();
+                self.git_branch = git::branch(Path::new(session.effective_cwd()));
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
                 self.branch = Some(branch);
@@ -1525,8 +1520,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|current| current.id != branch.id)
                     {
-                        self.usage_tail = None;
-                        self.totals = TokenUsage::default();
+                        self.totals.restart();
                         self.usage = None;
                         self.model = None;
                     }
@@ -1538,7 +1532,11 @@ impl App {
                 });
                 self.branch = Some(branch);
                 self.transcript.set_agent_names(&names);
-                self.transcript.replace(&nodes);
+                if live {
+                    self.transcript.follow(&self.nodes, &nodes);
+                } else {
+                    self.transcript.replace(&nodes);
+                }
                 self.observe_history(&nodes, older);
                 self.replace_tool_summaries(summaries);
                 self.nodes = nodes;
@@ -1621,6 +1619,7 @@ impl App {
                 self.forget_deleted_chat(&session, &notice);
             }
             Update::Branch(branch) => self.branch = Some(branch),
+            Update::Totals { session_id, usage } => self.totals.chat(session_id, usage),
             Update::ToolSummaries(summaries) => {
                 for summary in summaries {
                     self.tool_summaries.insert(summary.call_id.clone(), summary);
@@ -2089,8 +2088,7 @@ impl App {
             self.models = models::Controls::default();
             self.model = None;
             self.usage = None;
-            self.totals = TokenUsage::default();
-            self.usage_tail = None;
+            self.totals = Default::default();
             self.resources = ResourceInventory::default();
             self.input.menu.set_inventory(&self.resources);
             self.extension_commands.clear();
@@ -2162,7 +2160,7 @@ impl App {
             // Another client continued the chat in another directory, or a
             // refresh moved it: the footer's branch follows where it runs.
             if current.effective_cwd() != session.effective_cwd() {
-                self.git_branch = git_branch(Path::new(session.effective_cwd()));
+                self.git_branch = git::branch(Path::new(session.effective_cwd()));
             }
             self.session = Some(session);
         }
@@ -2178,25 +2176,7 @@ impl App {
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
-        let start = self
-            .usage_tail
-            .and_then(|tail| nodes.iter().position(|node| node.id == tail))
-            .map_or(0, |index| index + 1);
-        for node in &nodes[start..] {
-            let usage = match &node.payload {
-                NodePayload::Message(message) => message.usage.as_ref(),
-                NodePayload::InterruptedAssistant { usage, .. } => usage.as_ref(),
-                NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage)) => Some(usage),
-                _ => None,
-            };
-            if let Some(usage) = usage {
-                self.totals.input = self.totals.input.saturating_add(usage.input);
-                self.totals.output = self.totals.output.saturating_add(usage.output);
-                self.totals.cache_read = self.totals.cache_read.saturating_add(usage.cache_read);
-                self.totals.cache_write = self.totals.cache_write.saturating_add(usage.cache_write);
-            }
-        }
-        self.usage_tail = nodes.last().map(|node| node.id).or(self.usage_tail);
+        self.totals.read(nodes);
         for node in nodes.iter().rev() {
             if let NodePayload::Message(message) = &node.payload
                 && message.role == Role::Assistant
@@ -2748,18 +2728,6 @@ impl App {
         self.editor.take();
         false
     }
-}
-
-fn git_branch(cwd: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 /// The path argument: a quoted path up to its closing quote, or the first

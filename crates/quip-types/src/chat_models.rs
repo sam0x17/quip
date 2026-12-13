@@ -303,6 +303,16 @@ impl ExternalProviderId {
             Self::Codex => "Codex",
         }
     }
+
+    /// The provider whose reserved prefix begins `model`, a model id as a
+    /// reply records it, such as `claude/claude-opus-5-5`.
+    pub fn of_model(model: &str) -> Option<Self> {
+        [Self::Claude, Self::Codex].into_iter().find(|provider| {
+            model
+                .strip_prefix(provider.key())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
 }
 
 /// How an endpoint charges for requests, as far as Quip can tell.
@@ -801,6 +811,39 @@ pub const MAX_CHAT_MODEL_BATCH: usize = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claude and Codex replies, named with their provider's prefix, keep
+    /// the cached part of the prompt apart from their input; a local
+    /// model's input holds it.
+    #[test]
+    fn a_replys_model_says_whether_its_input_holds_the_cache() {
+        use crate::TokenUsage;
+        assert_eq!(
+            ExternalProviderId::of_model("claude/claude-opus-5-5"),
+            Some(ExternalProviderId::Claude)
+        );
+        assert_eq!(
+            ExternalProviderId::of_model("codex/gpt-5.5"),
+            Some(ExternalProviderId::Codex)
+        );
+        for local in ["claude-opus-5-5", "claudette/x", "codex", "local-qwen4", ""] {
+            assert_eq!(ExternalProviderId::of_model(local), None, "{local}");
+        }
+        assert!(TokenUsage::cache_apart_for(Some("claude/claude-opus-5-5")));
+        assert!(!TokenUsage::cache_apart_for(Some("local-qwen4")));
+        assert!(!TokenUsage::cache_apart_for(None));
+        let usage = |input, cache_read, cache_write| TokenUsage {
+            input,
+            output: 41,
+            cache_read,
+            cache_write,
+        };
+        assert_eq!(usage(14, 4_096, 322).prompt(true), 4_432);
+        assert_eq!(usage(5_200, 4_096, 0).prompt(false), 5_200);
+        // A stream cut short can report the cache before the prompt.
+        assert_eq!(usage(0, 50, 0).prompt(false), 50);
+        assert_eq!(usage(u64::MAX, 1, 0).prompt(true), u64::MAX);
+    }
 
     #[test]
     fn preferences_and_state_accept_records_written_before_context_ceilings() {

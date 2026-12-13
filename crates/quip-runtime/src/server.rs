@@ -1213,6 +1213,17 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 }
                 () = hung_up(&mut stream) => return Ok(()),
             }
+        } else if let ClientAction::ListSessionCards { ids } = request.action {
+            // performance: one journal job per card, so other clients' jobs
+            // run between them, and a client that hangs up ends the reads.
+            let view = mail_views
+                .as_ref()
+                .map_or(quip_store::MailView::STOPPED, |views| views.view());
+            let ephemeral = bound.is_some();
+            tokio::select! {
+                result = crate::session_cards::cards(journal, blobs, view, ephemeral, ids) => result,
+                () = hung_up(&mut stream) => return Ok(()),
+            }
         } else if let ClientAction::ReadBlob {
             reference,
             offset,
@@ -1616,6 +1627,8 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         // It names persistent chats only, so a connection bound to an
         // ephemeral chat, whose journal holds just that chat, cannot ask.
         ClientAction::ResolveSession { .. } => true,
+        // performance: the same holds for the chat `quip continue` opens.
+        ClientAction::LatestSessionAt { .. } => true,
         ClientAction::Execute(request) => matches!(
             request.command,
             Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
@@ -1919,6 +1932,7 @@ fn dispatch(
         | ClientAction::GetTurnPhase { .. }
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }
+        | ClientAction::ListSessionCards { .. }
         | ClientAction::ReadBlob { .. }
         | ClientAction::GetToolPatch { .. }
         | ClientAction::StoreImageBlob { .. }
@@ -1936,12 +1950,20 @@ fn dispatch(
         ClientAction::ResolveSession { reference, cwd } => {
             ServerResult::SessionMatch(store.resolve_session(&reference, &cwd)?)
         }
+        ClientAction::LatestSessionAt { cwd } => {
+            ServerResult::SessionMatch(store.latest_session_at(&cwd)?)
+        }
         ClientAction::GetBranch { branch_id } => ServerResult::Branch(store.get_branch(branch_id)?),
         ClientAction::ReadBranch {
             branch_id,
             before,
             limit,
         } => ServerResult::Nodes(store.read_branch(branch_id, before, limit)?),
+        ClientAction::ReadBranchAfter {
+            branch_id,
+            after,
+            limit,
+        } => ServerResult::Nodes(store.read_branch_after(branch_id, after, limit)?),
         ClientAction::ReadSessionTree {
             session_id,
             after,

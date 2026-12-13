@@ -3662,10 +3662,10 @@ Clients reach the jobs through the additive `Models` family:
 cheap polling), `job`, `install` and `cancel`, answered by
 `ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. The
 revision starts from a random number at each service start, so one from an
-earlier service is never answered `unchanged`. The family does not change
-`PROTOCOL_VERSION`. A service from before it answers
-`invalid_request` ("the daemon cannot read this request"), which clients show
-as the state "This Quip service is older than model installs; it updates at
+earlier service is never answered `unchanged`. The family did not change
+`PROTOCOL_VERSION`, which was 11 when it arrived. A service from before it
+answers `invalid_request` ("the daemon cannot read this request"), which
+clients show as the state "This Quip service is older than model installs; it updates at
 its next restart." with `quip restart` and `quip model download ID` as next
 steps (the TUI names only `quip restart`, since `/model`'s own line names the
 download). A service that refuses this client's protocol version because it is
@@ -4367,11 +4367,14 @@ Current limits:
   `/login`'s Recheck use protocol 8, those from before the transports'
   one-time notices in turn previews use protocol 9, those from before saved
   tool selections use protocol 10, and those from before system prompt
-  sections stored as blobs use protocol 11; this build uses protocol 12.
-  Older daemons still accept lifecycle requests such as `quip restart`. A
-  protocol 3 to 11 daemon answers every other request from this client, new actions
-  included, with a version mismatch, which the client reports with a hint to
-  run `quip restart`. So a daemon from before the providers answers a
+  sections stored as blobs and reads of the nodes after a shown one
+  (`ReadBranchAfter`), of many picker cards in one request
+  (`ListSessionCards`) and of the chat `quip continue` opens
+  (`LatestSessionAt`) use protocol 11; this build uses protocol 12. Older
+  daemons still accept lifecycle requests such as `quip restart`. A
+  protocol 3 to 11 daemon answers every other request from this client, new
+  actions included, with a version mismatch, which the client reports with
+  a hint to run `quip restart`. So a daemon from before the providers answers a
   Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
   with that mismatch and hint, as it answers this client's other requests. Only
   daemons from before protocol 3 close the connection on a request they cannot
@@ -11699,7 +11702,8 @@ cargo test -p quip-bench --test alloc_scaling --locked -- --nocapture
 `quip` as a user would and read its screen. A plan lists the cases for each
 fixture: smoke uses `tail`, a 20-session host and a 200-session host
 (`host@20`, `host@200`). Full mode uses `long`, `host@20` and `host-heavy`,
-with 40x12 variants named `narrow.*` that are only reported. For each
+and `xl` for the direct attach alone, with 40x12 variants named `narrow.*`
+that are only reported. For each
 fixture, `scenarios::Bench` copies the cached state into a private directory
 under `/tmp` whose path holds a space, binds the copy with `daemon::adopt`,
 starts the fake backend and runs `quip daemon run` against it in its own
@@ -11925,6 +11929,339 @@ full fixtures:
 cargo test -p quip-bench --bench micro --locked
 cargo bench -p quip-bench --bench micro --locked --target-dir target/perf
 ```
+
+### Performance fixes
+
+Each fix to a path the harness measures lands with a run of the cases it
+affects before and after the change, on the same host and with the same
+options, published under `docs/performance/reports/`.
+
+**The footer's Git branch** (`quip-tui/src/app/git.rs`). The terminal reads
+the branch when a chat opens and when the chat's directory changes, on the
+thread that draws, without starting a process. From the chat's directory it
+walks up to the first `.git`. A directory is a repository; a file whose
+content starts with `gitdir: ` names a worktree's or submodule's directory,
+resolved from the file's directory by its path text, so `..` is not taken out
+of a symbolic link's target. A `.git` file without that prefix is passed over,
+and a repository whose `HEAD` is missing ends the walk with no branch. So does
+a `commondir` file in the `gitdir:` directory that is a directory or cannot be
+read; its content, the main repository's directory, is not used, and a
+`commondir` that is missing or a symbolic link that leads nowhere changes
+nothing. `HEAD` and `commondir` are read only when they are regular files, so
+a pipe in place of either shows no branch instead of blocking the thread that
+draws while it waits for a writer. A `HEAD` reading `ref: refs/heads/NAME`
+shows `(NAME)`; any other `HEAD`, a commit ID or a ref outside `refs/heads/`,
+shows `(detached)`. A reftable repository's `HEAD` always names `.invalid`, so
+for it alone the terminal runs
+`git --no-optional-locks symbolic-ref --quiet --short HEAD` in the
+repository's directory, showing `(detached)` when git names no branch. The
+walk follows the directory as written, so a chat whose directory is gone shows
+the branch of the repository around it. Before this, every attach ran `git
+symbolic-ref` and a detached `HEAD` showed no branch. On the M5 Max,
+`tui/attach_replace/100_nodes` fell from 9.83 ms to 1.65 ms at the median
+([before](performance/reports/2026-12-12-mac-m5max-128g-3d55f1a.md),
+[after](performance/reports/2026-12-12-mac-m5max-128g-b829cd4.md)). The attach
+cases (B1) did not move beyond their spread from run to run: the attached
+chat's frame waited for the client's 33 ms draw tick, about 36 ms after its
+first frame in every run of either build, and the process ended within that
+wait. Frame scheduling, below, removed that wait.
+
+**Frame scheduling** (`quip-tui/src/app/schedule.rs`). The run loop draws
+when a frame is due, at a deadline, instead of on a fixed 33 ms tick. A key
+or a paste is drawn at once, even right after another frame, and ahead of a
+frame already waiting: a frame due when one arrives, whether its handling
+changed the screen or an earlier change did, is drawn before the loop waits
+again. A frame or tick that is due waits while the terminal has sent events
+the loop has not handled yet, for at most 16 ms, so keys typed or pasted
+together, which one read of the terminal returns (a paste in a terminal
+without bracketed paste, an input method's text, keys that queued up during
+a stall), share one frame drawn after the last of them. The loop asks with
+crossterm's `event::poll` and a zero timeout, which reads what the terminal
+has sent without waiting and takes no event. Polling the event stream with
+`now_or_never` instead would hand the stream's thread a waker that does
+nothing, which it keeps, so the loop would not wake for the next key. Every
+other change, such as an update from the network worker, the
+logo's next face, a settings outcome, a new terminal size or the mouse, is
+drawn at most once per 16 ms: at once when the last frame is older, otherwise
+when it is 16 ms old, so changes that arrive within those 16 ms share a frame.
+While work is under way (a turn, a shell, a branch summary, a compaction or a
+probe's loader) or something is polled (terminal color replies, a settings
+save, the model catalog, a reload, a picker flash, patches the chat waits
+for), the loop also ticks 33 ms after its last tick or frame; the tick polls,
+and draws while work is under way so spinners and clocks move. With no frame
+due and nothing under way, the loop sets no timer, so an idle chat draws
+nothing. A deadline that has passed is ready without the runtime's timer,
+which would add up to a millisecond to a key's frame. The logo keeps its
+cadence: a 1,750 ms hold, then a face every 75 ms, each drawn when it is due.
+Before this, a key typed while a turn streamed waited up to 33 ms for the next
+tick. The schedule's unit tests drive it with a clock the test sets: a key
+drawn at once right after a frame and ahead of a waiting one, changes
+coalesced to 16 ms, a key that changed nothing asking for no frame, ticks
+while work is under way, no timer when idle, the logo's faces drawn on
+time, and a due frame that waits for events already sent for at most 16 ms.
+A test that runs the loop's select over 1,000 keys that are all ready
+handles them all before one frame; without the wait it drew about 500. On the M5 Max, in two alternating rounds of each build under other
+load, keys typed while a turn streamed fell from 16.6 to 20.0 ms at the
+median and 32.1 to 48.6 ms at p95 to 0.4 to 0.5 ms and 0.9 to 10.8 ms, and
+`frame.build` p95 from 29.4 to 1.1 ms. A chat that opens shows about 17 ms
+after the first frame instead of at the next tick, so the warm attach cases
+fell from 48.4 to 65.8 ms at the median to 30.6 to 33.6 ms, and
+`attach.in_tui_switch` from 34 to 19 ms. Keys in an idle chat, already drawn
+at once when no tick was running, stayed near 1 ms, and idle CPU stayed
+at 0.5 to 0.7% of a core at the median
+([before](performance/reports/2026-12-12-mac-m5max-128g-89c5fb1.md),
+[after](performance/reports/2026-12-12-mac-m5max-128g-8b7eea8.md)).
+
+Each frame reaches the terminal as one synchronized update (`ESC[?2026h`
+... `ESC[?2026l`), so a terminal that supports synchronized output shows a
+frame whole or not at all, and one that does not ignores the two sequences.
+A fullscreen frame begins the update before ratatui writes the changed cells
+and ends it after the cursor, also when the write fails or the drawing
+panics, so the terminal does not hold the screen waiting for it. In the
+regular layout (see [Terminal screen tests](#terminal-screen-tests)) every
+update that writes, in place, from a changed row or in full, is one
+synchronized update, and an unchanged document still writes nothing.
+Restoring the terminal, on exit, on a suspend or while a panic
+unwinds, ends any update first, before it pops the keyboard flags or leaves
+the alternate screen, so a regular-mode write that failed partway leaves no
+update open either. Byte tests check a fullscreen frame, an unchanged one, a
+failed one and one whose drawing panics, and every kind of regular-mode
+update. Another test runs a helper in a process of its own that leaves an
+update open on standard output and drops the terminal guard in each layout,
+and checks that the end comes before the rest of the restore.
+
+**Footer totals** (`quip-tui/src/network/totals.rs`,
+`quip-tui/src/app/totals.rs`). The footer's `↑`, `↓`, `R` and `W` count the
+whole chat, every branch and the history above the newest page included, as
+the daemon's session statistics (`GetSessionStats`, the totals `/session`
+shows) count it. Before the network worker shows a chat, and whenever the
+chat's active branch changes, it reads the statistics between its read of
+the branch and its read of the newest page, and sends them
+(`Update::Totals`) right before the chat (`Update::Attached`), after the
+attach's other reads, so the first frame that shows the chat has them. The
+client keeps one chat's totals, and a chat it still shows during a switch
+keeps its own until the new chat arrives, also when the attach fails after
+the reading and is tried again. When the page ends where the branch read ended, nothing was
+appended in between, and the statistics count the chat up to that node.
+Otherwise the worker reads the statistics once more and then the branch,
+and the totals count up to where that read of the branch ends; a chat that
+grew again in between, as one whose turn is running can, misses what was
+appended then, at most what one reply adds. Each later page of the same
+branch adds what its nodes after the last one counted add, by the
+statistics' rules: an assistant reply, a tool result, an interrupted reply
+that does not only record an uncertain tool call, and an imported usage
+entry. Each counts its whole prompt (`TokenUsage::prompt`): a local model's
+input already holds the cached part, as an OpenAI-compatible prompt count
+does, while a Claude or Codex reply, whose model id begins with its
+provider's reserved prefix (`ExternalProviderId::of_model`), and an imported
+entry keep it apart, so their cache is added to their input. A page that no longer holds the last node counted, because more
+arrived between two polls than a page holds, reads the statistics again. A
+daemon that refuses them leaves the footer counting the messages the client
+has read on the active branch, as it did before, and is not asked again
+until the chat or branch changes; a daemon that is stopping, or a lost
+connection, fails the refresh as the worker's other reads do, and the next
+one reads them again. `↑` leaves out the cached part of the prompt
+(`input − cache_read − cache_write` of the totals), which `R` and `W` show,
+so it is a Claude or Codex reply's input as recorded, as the reference agent
+shows it. The rule goes by the reply's model id, so a local model whose id
+begins with `claude/` or `codex/`, which a chat can use while that provider
+is off or when every local id has the prefix, is counted as that
+provider's.
+
+The statistics read every node of the chat on the daemon's journal worker,
+so each attach and branch switch now costs one more request and a read of
+the whole chat. On the M5 Max under other load, the warm direct attach
+(B1-xl) on `xl`'s 10M-token chat, 5,012 nodes in a 137 MB journal, went
+from 32.6 ms at the median and 34.9 ms at p95 to 89.9 and 96.2 ms, still
+under B1's 500 ms. The attach cases on `long` and `host@20` did not move
+beyond their spread from run to run: the direct, regular and continue
+attaches took 30.0 to 30.7 ms at the median against 33.5 to 33.9 ms before,
+and the switch inside the client 20.4 against 19.3 ms. The traced pass attaches each fixture once on a fresh copy
+whose journal is not yet in the page cache, and there the reading took
+15 ms on `medium`, 58 ms on `long` and 419 ms on `xl`, so the chat showed
+after 22, 67 and 426 ms where it had shown after 8 or 9 ms. In an earlier
+run the cold reading on `xl` took 4.3 s; the worker's usual two-second
+limit for a request expired, the attach failed and was tried again, and
+the chat showed after 4.4 s with 19 requests, over B4i's 16. The reading
+now has 30 s, so a slow one delays the chat instead of failing it
+([before](performance/reports/2026-12-12-mac-m5max-128g-fd54208.md),
+[the failed attach](performance/reports/2026-12-12-mac-m5max-128g-9e95a99.md),
+[after](performance/reports/2026-12-12-mac-m5max-128g-9fd3fb7.md)). B1 holds
+on `long` and `xl`, so the reading stays ahead of the first frame, as the
+design asks; while it runs, the journal serves nothing else. Every other
+client's requests and every running agent's journal calls wait behind it,
+so an attach or branch switch reads the statistics at most twice, and a
+refresh that finds more new nodes than a page holds reads them once. A reading
+that takes longer than another terminal's two-second limit for a request
+(the 4.3 s one above would) makes that terminal drop its connection and
+show `daemon response timed out; reconnecting` before it connects again; a
+`/session` on the same chat did so before, and at each attach this is now
+possible for a very large chat whose journal is not in the page cache.
+Serving the statistics from a read-only connection of their own, off the
+journal worker, would remove the wait and is left for the owner.
+
+**Incremental history refresh** (`quip-tui/src/network/window.rs`,
+`Transcript::follow` in `quip-tui/src/transcript/follow.rs`). The network worker
+keeps the newest page of the attached chat's active branch while the client
+shows it. When a poll finds that the branch's `context_revision` moved, the
+worker asks for the nodes after that page's newest one
+(`ClientAction::ReadBranchAfter`, protocol 12) instead of reading the whole
+page again (`ReadBranch`). The daemon walks back from the branch's head and
+stops before that node (`read_history_page`'s `stop_before`), within the
+bounds of a `ReadBranch` page: 100 nodes and 2 MiB of record JSON
+(`quip_types::MAX_PAGE_BYTES`, which the journal and the worker share), the
+first node always included. The worker adds the reply to its page and
+drops the oldest nodes while the page holds more than 100 or its records
+more than 2 MiB, so the page it sends (`Update::History`) is the one a full
+read would return, and the tool summaries, agent names and footer totals
+that it reads for the page are unchanged. It measures a record as this
+build writes it, so at the 2 MiB bound a page of records an older build
+wrote can start at another node than a full read's. A reply whose oldest node does not
+follow the shown one, because more nodes arrived between two polls than a
+page holds, is itself the branch's newest page and replaces the shown one.
+A node no longer on the branch's path, which the daemon answers with
+`Conflict`, and a request the daemon cannot read, answered `invalid_request`,
+make the same refresh read the page in full. A branch switch, an older page
+(`/older`) and `/latest` read the page in full, as before. The worker keeps
+a new page only once it has sent it, so a refresh that fails after its read
+asks again after the page the client still shows. The client hands a page
+of the branch it follows to `Transcript::follow`, which shows what
+`Transcript::replace` would: entries before the page's first node leave,
+the nodes after the old page's newest are prepared and added, and the
+entries in between keep what was prepared for them, where `replace`
+prepared every node of the page again. A page that does not continue the
+shown one replaces it. `follow` keeps a copy of `replace`'s rule for which
+clicks on boxes and thinking runs stay, so that `transcript.rs` is not
+restructured; its test compares the two transcripts' entries, bytes, kept
+clicks and rows after every step and fails when the two rules differ.
+
+On the M5 Max under other load, so unqualified
+([before](performance/reports/2026-12-12-mac-m5max-128g-d0e6ce1.md),
+[after](performance/reports/2026-12-12-mac-m5max-128g-6472f0c.md)), the
+traced pass's refresh after a commit of `long-active`'s turn received 441
+bytes in a 100 µs round trip, where it received the whole page, 74,225
+bytes in 481 µs; the daemon answered in 45 µs from 498 bytes of records
+instead of 296 µs from 74,183. `tui/frame/append_commit`, a commit's page
+in the client and its frame, fell from 790 µs to 480 µs at the median (757
+and 804 µs against 521 and 483 µs in two alternating rounds), while
+`tui/attach_replace/100_nodes`, which reads in full as before, stayed at
+1.2 to 1.3 ms. The keystroke cases during a stream stayed at or under 1 ms
+at the median in four runs of each build, and their p95 followed the load
+from other processes: `keystroke.streaming_tools` took 0.5 to 0.8 ms
+before with 3 to 10 cores busy elsewhere, and 0.6 and 1.0 ms after with 7
+and 3, but 10.1 and 10.9 ms in the two runs with 14, while
+`keystroke.streaming_text`, which commits nothing while keys are timed,
+reached 9.4 and 16.5 ms in two runs before. Only one run of each build is
+published, since a report's name holds only its date, profile and commit.
+
+**Picker cards** (`quip-tui/src/network/picker.rs`,
+`quip-runtime/src/session_cards.rs`). A picker row shows, beside a chat's
+name, its card: the first prompt, the message count, the active run, the
+goal, the sub-agent's state and the mail badges. The picker reads the cards
+of its persistent chats 100 at a time (`ClientAction::ListSessionCards`,
+protocol 12, at most `MAX_SESSION_CARDS`), newest first, where it sent
+`GetSessionCard` for each chat, up to 4,096 requests before it showed the
+list. The daemon reads the same parts of each card as `GetSessionCard`
+does, the store's summary, the goal and the mail badges, and answers in
+the order asked. It reads each card in a journal job of its own, as
+`ReadContext` reads a projection, so another client's request or an
+agent's commit waits for at most one card rather than for a whole request,
+and a client that hangs up ends the reads. A card's first prompt and
+objectives stop at 512 characters, but a run's reason has no bound of its
+own, so the daemon stops adding cards once their JSON would pass 2 MiB
+(`MAX_PAGE_BYTES`), or once it has read cards for a quarter of a second,
+the first card always included, and names the chats it left out in
+`more`; the picker asks for those first in its next request. A hundred
+warm `host-heavy` cards take about 35 ms, so only large chats outside the
+page cache or a busy journal reach the time bound. A chat the journal does
+not hold is left out and keeps no card. An ephemeral chat's card still
+comes from `GetSessionCard`, which the daemon reads from that chat's own
+journal, and on a connection bound to an ephemeral chat a listed card is,
+as there, the journal's summary alone. The picker
+waits for each request as long as for any other, 2 s. A refusal, other
+than that of a daemon draining to stop, and a reply that is not a card list
+or leaves every chat for later make the picker read the cards it has not
+read one chat at a time, as before, so a daemon at protocol 12 that cannot
+read the request (`invalid_request`) still opens the picker. A request
+that gets no reply in time, loses its connection or meets a daemon that
+drains to stop fails the picker as a failed read of the chat list does,
+since the picker's connection is gone or the daemon takes no more
+requests: the worker shows `daemon response timed out; reconnecting` for
+the first and handles the others as it handles any request's lost
+connection or stopping daemon. A chat's
+own card request that fails that way in the per-chat reads fails the
+picker too, where the picker went on to read runs on the closed
+connection and reported a command ID to retry. Daemon
+tests compare each card with `GetSessionCard`, whose arm in `server.rs`
+reads the same parts in code of its own, for chats with and without
+messages, a run, a sub-agent's chat, a deleted chat, a goal and mail
+badges, the last two also against the goal and badges each test expects,
+and read six cards whose runs have 400 KB reasons in two replies;
+unit tests run the journal worker by hand and find another client's read,
+sent during a request's first card, answered before its second, one job
+per card, and the chats past the time bound named in `more`;
+scripted worker tests read 250 chats in three requests, with a reply that
+leaves 40 chats for the next, fall back for a refusal and for a reply
+that reads nothing, and fail within the usual wait, asking for no chat's
+card on a closed connection, for a card request that gets no reply, one
+whose connection closes, one a stopping daemon refuses and a chat's own
+card request that gets no reply after a refusal. An opt-in `quip-bench` test, `host_cards`, reads the
+card of each of the 4,162 chats in the `host-heavy` fixture's journal,
+deleted ones and sub-agents' included, both ways and finds them equal; run
+it with `cargo test -p quip-bench --test host_cards -- --ignored`, which
+builds the fixture in the default cache when it is missing.
+
+**The continued chat** (`quip-tui/src/network/latest.rs`,
+`quip-store/src/latest_session.rs`). `quip continue` and `-c` open the most
+recently updated chat stored in the current directory that is neither
+deleted nor a sub-agent's. The terminal asks the daemon for it with the
+directory's canonical path (`ClientAction::LatestSessionAt`, protocol 12)
+instead of reading the chat list 100 chats at a time, newest first, until
+one matched: on a host whose 4,000 newest chats are elsewhere, 41 requests.
+The daemon walks the session list in the same order, by the index that
+lists chats, and reads only each chat's stored directory until one matches,
+comparing directories by their components as the terminal did, so a
+trailing `/` does not matter and symbolic links are not resolved. It
+decodes only the chat it returns. A connection bound to an ephemeral chat
+cannot ask, as for `ResolveSession`. A daemon that cannot read the request
+(`invalid_request`), and a directory whose path is not UTF-8, have the
+terminal read the chat list as before; any other refusal is the launch's
+error, as a failed read of the list was. Store tests compare the answer with
+that walk through the list for chats elsewhere, below the directory, of
+sub-agents, deleted, updated again and updated at the same moment, and the
+opt-in `host_cards` test finds on `host-heavy` the chat the walk finds,
+below 4,000 newer chats elsewhere and 32 newer sub-agents' chats. `quip
+print -c`, `quip rpc`'s continue and `quip trust` still find the chat with
+`turn::newest_chat`, which walks the list and resolves each stored
+directory on disk.
+
+On the M5 Max under other load, so unqualified
+([before](performance/reports/2026-12-13-mac-m5max-128g-0fc46e9.md),
+[after](performance/reports/2026-12-13-mac-m5max-128g-54d3564.md)),
+`attach.picker_open` over `host-heavy`'s 4,096 chats fell from 1,656 ms at
+the median and 1,963 ms at p95 to 1,313 and 1,479 ms (1,890 and 3,047 ms
+against 1,438 and 1,788 ms in an earlier pair of runs with more load), still
+far over B1c's 500 ms. The requests were not most of the cost. On a journal
+daemon serving a copy of `host-heavy`, the 41 card requests took 1.27 s, and
+the parts of a card read straight from the store took, for all 4,096 chats,
+1.0 to 1.1 s for the mail badges (`Store::mail_badges`), 0.21 s for the
+store's card (`Store::session_card`), 50 ms for the goals and 20 ms for the
+runs. A profile of the mail badges finds most of their time in SQLite's
+parser and planner: their queries, `owed_questions` and the waking-mail
+query above all, are prepared for each chat, and the waking-mail query is
+prepared again at its first step. The design's next step for B1c, a
+generated `kind` column with an index on `(session_id, kind)`, would answer
+the card's message count from the index: on a copy of the journal it took
+the counts for all 4,096 chats from 136 ms to 12 ms, and building it took
+0.43 s. That cannot bring B1c within reach while the mail badges take a
+second, so this batch adds no schema step. `attach.continue_deep`, `quip
+continue` in `host-heavy`'s project below 4,000 newer chats elsewhere, fell
+from 49.5 ms at the median and 52.5 ms at p95 to 28.4 and 29.2 ms (51.3 and
+98.6 ms against 29.0 and 48.3 ms in the earlier pair), level with
+`attach.continue` on a 20-chat host, which took 30.2 and 29.1 ms at the
+median. `attach.picker_select` stayed at 18 to 19 ms at the median and 37
+to 39 ms at p95, and `keystroke.picker_search` at 0.4 to 0.7 ms at the
+median with either build in four runs each.
 
 ### Fault injection
 

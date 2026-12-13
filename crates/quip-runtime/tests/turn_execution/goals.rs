@@ -261,12 +261,32 @@ pub(super) fn completion(assessment: &str, checks: &[&str]) -> String {
 
 #[tokio::test]
 async fn session_card_prefers_the_active_goal_then_the_latest_finished_goal() {
+    /// The card's goal, which the picker's request for many cards reads the
+    /// same way.
     async fn card(client: &mut Client, session_id: SessionId) -> Option<GoalCard> {
         let ServerResult::SessionCard(card) =
             ask(client, ClientAction::GetSessionCard { session_id }).await
         else {
             panic!("expected session card");
         };
+        let ServerResult::SessionCards { cards, more } = ask(
+            client,
+            ClientAction::ListSessionCards {
+                ids: vec![session_id],
+            },
+        )
+        .await
+        else {
+            panic!("expected session cards");
+        };
+        assert!(more.is_empty());
+        assert_eq!(
+            cards,
+            [SessionCardEntry {
+                session_id,
+                card: card.clone()
+            }]
+        );
         card.goal
     }
 

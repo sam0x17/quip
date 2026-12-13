@@ -18,6 +18,7 @@ mod error;
 mod foreign_import;
 mod goals;
 mod input_queue;
+mod latest_session;
 mod legacy_import;
 mod migration;
 mod model_retry;
@@ -82,9 +83,8 @@ use std::{
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 // An assistant message may use half a record, so one seal always can.
 const _: () = assert!(MAX_SEAL_PAYLOAD_BYTES <= MAX_RECORD_BYTES / 2);
-/// Queries may return fewer rows than the requested item count. Continue from
-/// the last returned cursor; no row is skipped when a byte boundary is reached.
-pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+// Clients bound the pages they keep with the same value.
+pub use quip_types::MAX_PAGE_BYTES;
 
 pub struct Store {
     connection: Connection,
@@ -468,6 +468,45 @@ impl Store {
             branch.head
         };
         read_history_page(&self.connection, branch.session_id, start, None, limit)
+    }
+
+    /// The nodes after `after` on this branch's current path, newest first,
+    /// bounded as [`Store::read_branch`] pages are. When they fit, the last
+    /// one is the child of `after`; when they do not, the page is the
+    /// branch's newest, as `read_branch` reads it without a cursor. `after`
+    /// at the head reads nothing. A node that is not on the current path,
+    /// such as one of an abandoned fork or of another chat, is a conflict.
+    /// The walk stops at `after`, so a page costs what it holds; only a page
+    /// that stops at its bounds first checks that `after` is on the path.
+    pub fn read_branch_after(
+        &self,
+        id: BranchId,
+        after: NodeId,
+        limit: u32,
+    ) -> Result<Vec<ConversationNode>> {
+        query_limit(limit)?;
+        let branch = branch(&self.connection, id)?;
+        let page = read_history_page(
+            &self.connection,
+            branch.session_id,
+            branch.head,
+            Some(after),
+            limit,
+        )?;
+        let on_path = match page.last() {
+            Some(oldest) if oldest.parent == Some(after) => true,
+            // The walk reached the root without meeting `after`.
+            Some(oldest) if oldest.parent.is_none() => false,
+            None if branch.head == Some(after) => true,
+            // The page stopped at its bounds before `after`.
+            _ => is_ancestor(&self.connection, branch.session_id, branch.head, after)?,
+        };
+        if !on_path {
+            return Err(StoreError::Conflict(
+                "node cursor is not on the requested branch's current path".into(),
+            ));
+        }
+        Ok(page)
     }
 
     /// A page of `node` and its ancestors, newest first: `node` itself, then

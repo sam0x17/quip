@@ -795,8 +795,10 @@ journal format or the library APIs.
   Claude and Codex effort choice and `/login`'s Recheck, for the Claude and
   Codex transports' one-time notices in turn previews, for each chat's saved
   tool selection, for the pause of an agent whose chat cannot run, for a
-  turn that replaces a paused one and for system prompt sections stored as
-  blobs. Run
+  turn that replaces a paused one, for system prompt sections stored as
+  blobs, for reading only the messages after those a terminal shows, for
+  reading the picker's chats 100 at a time and for finding the chat
+  `quip continue` opens in one request. Run
   `quip restart` after updating; until then the client reports a version
   mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
@@ -947,6 +949,59 @@ journal format or the library APIs.
 
 ### Fixed
 
+- The picker that `quip resume`, `-r` and `/resume` open reads what its rows
+  show of each chat (the first prompt, message count, run, goal, sub-agent
+  and mail badges) for up to 100 chats in one request, where it asked for
+  each chat on its own, up to 4,096 requests before it showed the list.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
+- `quip continue` and `-c` ask the daemon for the directory's newest chat in
+  one request, where they read the chat list 100 chats at a time, newest
+  first, until a chat stored there turned up.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
+- A terminal following a chat reads only the messages added since its last
+  read and prepares only those for display, where every new reply, tool
+  result or other message made it read and prepare the chat's whole newest
+  page of up to 100 messages again. A branch switch and `/latest` still read
+  the whole page.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
+- The footer's `↑`, `↓`, `R` and `W` count the whole chat, every branch and
+  the history above the newest page included, from the same totals as
+  `/session`, and the first frame that shows a chat already has them. Before,
+  they counted only the messages this terminal had read on the active branch
+  since the chat opened, so a long chat started from its newest page, another
+  branch started again from that branch's page, and abandoned branches never
+  counted. `↑` now leaves out the cached part of the prompt, which `R` and `W`
+  show, where it counted the whole prompt for replies from local models.
+  `/session` and `quip rpc`'s session statistics count the whole prompt of
+  Claude and Codex replies, their cache included, where they counted only the
+  larger of their input and their cache. Replies
+  that arrive afterwards are added as they are read; when more arrive at once
+  than one page holds, the chat is counted again. When the daemon cannot
+  count a chat, the footer counts the messages read, as before.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
+- The footer shows `(detached)` after the directory when the chat's repository
+  has a detached `HEAD`, where it showed no branch, and a chat whose directory
+  is gone shows the branch of the repository around it. The terminal reads the
+  branch from the repository's `.git` and `HEAD` files instead of running
+  `git` each time a chat opens, which took about 7 ms on a Mac; only a
+  reftable repository, whose `HEAD` names no branch, still asks `git`.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
+- A key or a paste shows on screen at once, also while a turn streams or a
+  shell runs, where it waited up to 33 ms for the terminal's next draw tick.
+  Other changes, such as streamed text and a chat that opens, are drawn at
+  most every 16 ms instead of on that tick, and spinners still turn on a
+  33 ms tick while work is under way. Keys typed or pasted together, as
+  one read of the terminal returns them, share one frame drawn after the
+  last of them.
+  [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
+- Each frame reaches the terminal as one synchronized update (`ESC[?2026h`
+  … `ESC[?2026l`), in fullscreen and in the regular layout, so a terminal
+  that supports synchronized output never shows a frame half drawn; other
+  terminals ignore the two sequences. Before, only a full reprint of the
+  regular layout was synchronized. A frame cut short by a crash or a failed
+  write still ends its update, and restoring the terminal on exit or
+  suspend ends any update first, so such a terminal never keeps waiting
+  for a frame's end with the restored screen hidden.
 - A chat open while Quip updates or restarts the daemon no longer shows a
   bare `No such file or directory (os error 2)`. It shows `Updating Quip to
   1e0240e8… (12s)`, `Restarting the daemon…` or `Starting the daemon…` while

@@ -3,6 +3,7 @@
 mod agent;
 mod compact;
 mod diff;
+mod follow;
 mod group;
 mod notices;
 mod session;

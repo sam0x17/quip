@@ -27,7 +27,8 @@ impl Store {
                          ELSE record -> '$.payload.data.usage' END,
                     (SELECT COUNT(*) FROM json_each(record, '$.payload.data.content') AS blocks
                      WHERE blocks.value ->> '$.type' = 'tool_call'),
-                    COALESCE(json_array_length(record, '$.payload.data.partial_response.tool_calls'), 0)
+                    COALESCE(json_array_length(record, '$.payload.data.partial_response.tool_calls'), 0),
+                    record ->> '$.payload.data.model'
                FROM nodes WHERE session_id = ?1 AND
                     (record ->> '$.payload.type' IN ('message','user_shell')
                      OR (record ->> '$.payload.type' = 'interrupted_assistant'
@@ -55,7 +56,11 @@ impl Store {
             if usage && let Some(json) = row.get::<_, Option<String>>(3)? {
                 let usage: Option<TokenUsage> = serde_json::from_str(&json)?;
                 if let Some(usage) = usage {
-                    add_usage(&mut stats.usage, usage, kind == "imported_metadata");
+                    // Imported entries and Claude and Codex replies keep the
+                    // cache apart from their input.
+                    let cache_apart = kind == "imported_metadata"
+                        || TokenUsage::cache_apart_for(row.get::<_, Option<String>>(6)?.as_deref());
+                    add_usage(&mut stats.usage, usage, cache_apart);
                 }
             }
         }
@@ -172,17 +177,12 @@ fn count_message(stats: &mut SessionStats, role: Option<&str>, calls: u64) -> bo
     false
 }
 
-fn add_usage(totals: &mut TokenUsage, usage: TokenUsage, imported: bool) {
-    // Session files store disjoint prompt buckets. Quip's native OpenAI prompt_tokens
-    // already includes the cache and must be added exactly once.
-    let cache = usage.cache_read.saturating_add(usage.cache_write);
-    let prompt = if imported {
-        usage.input.saturating_add(cache)
-    } else {
-        // An interrupted stream can deliver cache detail before its prompt total.
-        usage.input.max(cache)
-    };
-    totals.input = totals.input.saturating_add(prompt);
+/// Adds `usage` to `totals`, whose input counts the whole prompt. Session
+/// files, imported entries and Claude and Codex replies store disjoint prompt
+/// buckets (`cache_apart`); Quip's native OpenAI prompt_tokens already
+/// includes the cache and must be added exactly once.
+fn add_usage(totals: &mut TokenUsage, usage: TokenUsage, cache_apart: bool) {
+    totals.input = totals.input.saturating_add(usage.prompt(cache_apart));
     totals.output = totals.output.saturating_add(usage.output);
     totals.cache_read = totals.cache_read.saturating_add(usage.cache_read);
     totals.cache_write = totals.cache_write.saturating_add(usage.cache_write);

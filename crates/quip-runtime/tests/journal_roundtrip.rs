@@ -549,7 +549,10 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// resource reloads, protocol 9 the Claude and Codex effort choice and
 /// provider rechecks, protocol 10 the transports' one-time notices in turn
 /// previews, protocol 11 per-chat tool flags, and protocol 12 system
-/// sections stored as blobs. A client of any protocol
+/// sections stored as blobs, reads of the nodes after a shown one
+/// (`ReadBranchAfter`), the picker's cards in one request
+/// (`ListSessionCards`) and the chat `quip continue` opens
+/// (`LatestSessionAt`). A client of any protocol
 /// from 3 up to the current one is refused with a mismatch, even for a
 /// request every version knows, and a current client reads the catalog,
 /// which is empty without an inference backend. The range and the message
