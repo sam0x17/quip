@@ -99,11 +99,19 @@ impl EditSession {
                     || change.path == "execution.model"
             });
         // Only `next_daemon_start` leaves wait for the rest, and the prompt
-        // and skills unless the daemon reads them at each turn.
-        let live = |change: &SettingsChange| applies_live(change, reads_turn);
+        // and skills unless the daemon reads them at each turn. Managed oMLX
+        // runs only on Apple silicon, so elsewhere its default model goes to
+        // the rest too, which refuses the engine.
+        let foreign_model = |change: &SettingsChange| {
+            !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                && change.path == "execution.model"
+                && change.class == ApplyClass::NextTurn
+        };
+        let live =
+            |change: &SettingsChange| applies_live(change, reads_turn) && !foreign_model(change);
         let restart = changed
             .iter()
-            .any(|change| change.class == ApplyClass::DaemonStart);
+            .any(|change| change.class == ApplyClass::DaemonStart || foreign_model(change));
         if !changed.is_empty() && !restart {
             let message = match turn {
                 None | Some(Ok(true)) => {

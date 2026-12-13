@@ -167,7 +167,9 @@ async fn permissions_and_a_model_on_a_busy_managed_daemon_save_the_permissions_a
 
 /// A default model saved on managed oMLX applies at the next turn (design
 /// section 7.5): it is saved live, with the permissions, and nothing calls
-/// the rest, so no service restarts.
+/// the rest, so no service restarts. Managed oMLX runs on Apple silicon
+/// only.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[tokio::test]
 async fn a_managed_omlx_default_model_saves_live_without_a_restart() {
     for (permissions, message) in [
@@ -688,7 +690,10 @@ async fn a_combined_save_without_a_daemon_saves_the_permissions_and_names_the_re
             SettingsSource.agent_permissions(&paths),
             Some(AgentPermissions::FULL)
         );
-        if backend == Backend::Llama {
+        // Managed oMLX runs on Apple silicon only; elsewhere its model waits
+        // with the rest, which cannot activate it, as llama.cpp's here.
+        let omlx_here = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        if backend == Backend::Llama || backend == Backend::Omlx && !omlx_here {
             assert!(
                 applied
                     .message
