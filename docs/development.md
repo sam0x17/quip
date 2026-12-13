@@ -342,8 +342,8 @@ to an apply class:
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
-| `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
-| `next_daemon_start` | `[execution]`, `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
+| `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]`, and `execution.model` when the saved settings stay on managed oMLX | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels. A new default model applies to new chats and to chats without a model of their own; one the engine does not serve yet joins it first, as described under [Installed models in the oMLX engine](#installed-models-in-the-omlx-engine) |
+| `next_daemon_start` | `[execution]` (with `execution.model` on every other engine, or when the engine changes), `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
@@ -358,9 +358,14 @@ set, which `quip setup` does while the switch is on. `/settings` refuses to
 turn it on without one. The classes are
 this build's. A running daemon from before live settings reads `next_turn`
 settings only when it starts, so with such a daemon `activation` is
-`next_daemon_start` instead of `next_turn`. `settings show --json` prints the saved
+`next_daemon_start` instead of `next_turn`. The class of `execution.model`
+depends on the engine: a change is `next_turn` when the settings before and
+after both choose managed oMLX, whose daemon reads the default model at each
+turn, and `next_daemon_start` otherwise. `settings show --json` prints the saved
 settings, `applied_record` (the daemon's startup record), `apply_classes` (the
-table above) and `live`. `live` is `null` when no daemon answers within two
+table above, whose engine-dependent rows also carry the `mode` they apply to,
+such as `{"path": "execution.model", "class": "next_turn", "mode":
+"managed_omlx"}`) and `live`. `live` is `null` when no daemon answers within two
 seconds. Otherwise it holds `settings`, the daemon's two applied revisions, and
 `applied`, whose `state` is one of `started`, `applied_live`,
 `restart_required` (with `paths`), `overrides` (with `changes_applied`),
@@ -397,9 +402,14 @@ Skills. Use the arrow keys to move and Space or Enter to toggle a checkbox.
 Fullscreen mode also accepts clicks. Choose **Save and apply changes** to save
 the draft.
 A draft that changes only the prompt, skills, context policy, default thinking
-level, goal recovery, agents, Lightpanda, appearance or update checks is saved
-without restarting the daemon; new turns use a saved prompt, skills, context
-policy and default level. A daemon from before live settings still restarts to
+level, goal recovery, agents, Lightpanda, appearance or update checks, or on
+managed oMLX the model, is saved without restarting the daemon; new turns use a
+saved prompt, skills, context policy, default level and default model. On
+managed oMLX the Model row lists the installed models and marks the others
+`Install it from /model`, which it does not choose: `/model` installs them. A
+daemon from before the default model applied at the next turn lists the model
+as waiting for a restart after such a save, and the panel then applies it with
+a restart as before. A daemon from before live settings still restarts to
 apply a prompt or skill change. When a daemon is listening but cannot be
 inspected, for example because it does not answer within two seconds, a prompt
 or skill change is saved and the panel reports that its application is pending.
@@ -3329,9 +3339,10 @@ The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
 saved directory. Downloading stages the files for future activation: to switch
 every chat to a downloaded model, choose it in `/settings` on the Model row. On
-Apple Silicon with managed oMLX, `/settings` also downloads a model that is not
-downloaded yet before it switches; on Linux it refuses files that are not
-verified. Without a managed engine, `quip setup --model ID` (on Linux
+Apple Silicon with managed oMLX, `/settings` offers only installed models,
+marks the others `Install it from /model`, and the choice applies at the next
+turn without a restart; on Linux it refuses files that are not verified.
+Without a managed engine, `quip setup --model ID` (on Linux
 `quip setup --linux-candidate --model ID`) sets one up with the model and
 downloads it if needed. `quip model download` picks its files by operating
 system alone, so on an Intel Mac or ARM64 Linux, where Quip manages no engine,
@@ -3469,10 +3480,11 @@ in the background; start it with quip start, or run quip model download ID
 to download in this terminal.` An answer this quip cannot read, as from a
 later service, is an error that names `quip restart`, never a missing
 service. An installed model is used like a downloaded one: choose it in
-`/settings` on the Model row, which restarts the service to load it; the
-job's last line says so. On a Mac the managed oMLX engine also serves every
-installed model from its next start, so a chat can pick it in `/model`
-([Installed models in the oMLX engine](#installed-models-in-the-omlx-engine)).
+`/settings` on the Model row; the job's last line says so. On a Mac the
+managed oMLX engine adds it while it runs, so a chat can pick it in `/model`
+at once, and the default changes at the next turn without a restart
+([Installed models in the oMLX engine](#installed-models-in-the-omlx-engine));
+on Linux the save restarts the service to load it.
 
 In the TUI, `/model` starts and follows the same jobs: Enter on an Available
 row, or `/model install ID`, opens the install screens, and the footer shows a
@@ -3621,10 +3633,9 @@ keeps the resolved instance count and the aliases `local-qwen4`,
 other model gets one instance, `models/<id>-instance-1`, serving the alias
 `local-<id>` at its own context ceiling, with its own `trust_remote_code`
 and PLE offload only for a Qwen4. A generation with one model stages the
-bytes it always did. A model installed while the engine runs joins at the
-engine's next start: a daemon start, `quip engine start` or `restart`, or the
-relaunch after a capacity probe. A model whose reviewed code changed is left
-out with a line in the daemon's log that names its repair (`quip model
+bytes it always did. A model installed while the engine runs joins it
+without a restart, as described below. A model whose reviewed code changed is
+left out with a line in the daemon's log that names its repair (`quip model
 download ID`), and the engine starts with the others. `quip model list`, `quip
 doctor` and other clients without a daemon list the installed models the
 same way. On Linux the llama.cpp router still serves only the configured
@@ -3702,6 +3713,52 @@ unloads the one model it serves. The field is additive
 and left out for other models and by older daemons, which a client reads as
 before; a later receipt source reads as `unknown`. `PROTOCOL_VERSION` stays
 at 11.
+
+A model installed while the engine runs joins it without a daemon or chat
+restart (design sections 7.3 and 7.5). The daemon reads the installed models
+again when one of its install jobs finishes, and when a turn or a catalog
+listing asks for a saved default model it does not list, at most once every 10
+seconds for the latter, which covers a model `quip model download` installed
+in a terminal. A model found then is listed at once: `ListChatModels` and
+`GetChatModels` show it with the ceilings the next generation resolves for it,
+and a chat can pick it in `/model`. The running generation is immutable, since
+oMLX's reload unloads every model anyway, so the controller swaps to a new
+generation that serves every installed model, at a drain point: when no
+local request runs or waits on the engine and either no model is loaded or a
+request waits for an added model. A request for an added model waits for the
+swap in the route request, as requests wait during any engine transition; its
+turn shows `Waiting for the engine…`, and `Loading the model…` while the new
+generation then loads it. If busy chats keep the engine from draining for 120
+seconds after such a request began to wait, the swap takes a request
+boundary: it holds the transition, so new requests wait, and requests in
+flight finish first, within another 120 seconds. If they do not, nothing
+changes, the daemon's log says why, and the swap is tried again 5 seconds
+later. The swap stops the generation the way `quip engine stop` does, without
+recording an inhibited engine, and launches the next one as a probe's relaunch
+does. Other chats are never restarted: a chat in the middle of a turn finishes
+its request first, and its next request reloads its model in the new
+generation. A launch that fails leaves the engine stopped, which the daemon's
+log names with `quip engine start`. One swap adds every model installed by
+then. An automatic probe waits while a swap is pending; a probe a user starts
+runs, and its relaunch serves every installed model, so it takes the swap's
+place. A stopped engine lists the models its next start serves. There is no
+**Activate now** yet; the swap waits for its drain point.
+
+The managed oMLX daemon reads `execution.model` from the saved settings at
+each turn (`HotSettings.default_model`). When the engine serves the saved
+default, new chats and chats without a model of their own use it from their
+next turn, `ListChatModels` names it as the default, and the display profile
+shows its thinking level; a running turn keeps its model. A saved default the
+engine does not list yet has the installed models read again; until it is
+listed, such chats use the configured model the daemon started with. The
+configured model stays the generation's default alias and the one capacity
+health follows until the daemon restarts. `engine/transitions.rs` orders the
+transitions that wait for the engine: a held `quip engine stop`, then
+production starting again after a probe, then the swap, then the automatic
+probe. A lifecycle stop and `quip engine stop` cancel a running probe; every
+other request that arrives during a transition is answered busy and asked
+again, as before. On Linux the llama.cpp router serves only the configured
+model, and `execution.model` stays `next_daemon_start` there.
 
 ### Download retries and transport failures
 
@@ -7896,18 +7953,21 @@ be read, as `quip model available` reports them. A curated model that is
 installed but that the daemon does not serve is listed under **Installed** as
 `downloaded`. Highlighting a curated row dims the **Effort** and **Context**
 rows, which do not apply to it and cannot take focus, and the line under them
-says what to do for the saved engine. On a Mac with managed oMLX, `/settings`
-downloads too: "Choose Qwen4 35B A3B Standard (8-bit) in /settings on the Model
-row to download it, 62.1 GB, and switch to it, or run `quip model download
-qwen4-standard` in a terminal to download it only." On Linux the terminal
-downloads first: "Run `quip model download qwen4-standard` in a terminal to
-download Qwen4 35B A3B Standard (Q3_K_M), 30.6 GB, then choose it in /settings
-on the Model row." Without a managed engine, or with an external endpoint, the
-line names `quip setup --model ID` (on Linux with `--linux-candidate`) besides
-the download, and when the settings cannot be read it names `quip doctor`. A
+says what to do for the saved engine. The terminal downloads first, since
+`/settings` offers only installed models: "Run `quip model download
+qwen4-standard` in a terminal to download Qwen4 35B A3B Standard (Q3_K_M),
+30.6 GB, then choose it in /settings on the Model row." On a Mac with managed
+oMLX an installed one says "Qwen4 35B A3B Standard (8-bit) is downloaded.
+Choose it in /settings on the Model row to make it the default for every chat
+from its next turn, with no restart.", and an earlier install's copy names
+`quip setup --model ID`, which verifies and reuses its files. Without a
+managed engine, or with an external endpoint, the line names `quip setup
+--model ID` (on Linux with `--linux-candidate`) besides the download, and
+when the settings cannot be read it names `quip doctor`. A
 partial download is finished, files without a receipt are verified with no
-download, and an earlier install's files are verified and reused, each as the
-line says. Commands for a chat started with `--config-dir` name that directory.
+download, and an earlier install's files are verified and reused by setup,
+each as the line says. Commands for a chat started with `--config-dir` name
+that directory.
 
 Enter on an Available row that is not installed, partly downloaded, not
 verified or could not be checked installs it through the Quip service
@@ -7963,10 +8023,12 @@ keeps going. A paused job does not change by itself, so the worker reads the
 jobs at the idle pace while only paused ones are left. When the job ends the
 screen shows its result: **Model installed** offers **Use for all agents**,
 which opens `/settings` on the Model row with the model selected, where the
-save switches every agent and restarts the Quip service to load it (without
-a managed engine, **Copy setup command** instead), and, for the model the
-settings already run, **Measure capacity**, which opens `/probe`'s plan;
-**Install failed** shows the job's reason with this screen's next step, such
+save makes it every agent's default from the next turn without a restart on
+a Mac, and on Linux switches every agent and restarts the Quip service to
+load it (without a managed engine, **Copy setup command** instead), and, for
+the model the settings already run, **Measure capacity**, which opens
+`/probe`'s plan; **Install failed** shows the job's reason with this
+screen's next step, such
 as "Free space there, then choose Try again; the files already downloaded are
 kept.", and **Try again** when installing again would continue; a
 `needs_terminal` job offers **Try again**, since a dropped connection may

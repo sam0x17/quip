@@ -72,9 +72,8 @@ journal format or the library APIs.
   `qwen4-abliterated`. Each start of the engine stages the configured model
   as before and each other installed model with one instance, the alias
   `local-ID` and the context ceiling of its own capacity receipt, or the
-  conservative fallback without one; a model installed while the engine runs
-  joins at its next start. The engine keeps one model loaded at a time: a
-  request for another model waits, shown as `Loading the model…` and
+  conservative fallback without one. The engine keeps one model loaded at a
+  time: a request for another model waits, shown as `Loading the model…` and
   `• loading MODEL` on the path line, until the loaded model has no request
   in flight, and Quip then unloads it before the other model loads. If oMLX
   does not free the loaded model, it stays loaded and the waiting turn is
@@ -86,6 +85,22 @@ journal format or the library APIs.
   protocol stays at 11), and `capacity/applied.json` records each other
   model's limits, in schema version 2 only while the engine serves more than
   one model.
+- On a Mac, a model installed while the managed oMLX engine runs joins it
+  without a restart. `/model` lists it as soon as the install finishes, and
+  the engine starts a generation that serves it at a drain point: when
+  nothing runs on it and no model is loaded, or when a chat asks for the new
+  model, whose turn shows `Waiting for the engine…` meanwhile. Busy chats
+  delay the swap by two minutes at most; then new requests wait while the
+  requests in flight finish. Other chats keep their turns, and their next
+  request reloads their model. The model `/settings` saves as the default
+  applies to new chats and to chats without a model of their own from their
+  next turn, with no restart: `execution.model` is `next_turn` while the
+  settings stay on managed oMLX, and `quip settings show --json` lists that
+  row with its `mode`. The `/settings` Model row offers the installed
+  models and marks the others `Install it from /model`; it no longer
+  downloads one itself, and `quip setup --model ID` reuses an earlier
+  install's copy. Managed llama.cpp on Linux still restarts to change the
+  model.
 - Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
   or `"all"`, every GPU that can run the model, including one added later;
   otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set
