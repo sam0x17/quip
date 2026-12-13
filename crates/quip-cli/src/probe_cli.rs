@@ -347,15 +347,21 @@ fn partial_offload_line(paths: &RuntimePaths, run: &CapacityRun) -> Option<Strin
 }
 
 /// The line for the partial-offload alternative of `report`, if it has
-/// one.
+/// one. A report of a split, which lists its GPUs, says the receipt was
+/// measured on the GPUs.
 fn partial_offload_text(report: &quip_runtime::capacity::CapacityProbeReport) -> Option<String> {
     let alternative = report
         .alternatives
         .iter()
         .find(|alternative| alternative.is_partial_offload())?;
     let reason = alternative.reason.as_deref()?;
+    let gpu = if report.devices.is_empty() {
+        "GPU"
+    } else {
+        "GPUs"
+    };
     let mut line = format!(
-        "Partial offload: {reason}. The receipt keeps {} tokens, measured entirely on the GPU.",
+        "Partial offload: {reason}. The receipt keeps {} tokens, measured entirely on the {gpu}.",
         grouped(report.decision.context_tokens)
     );
     if reason.contains(" passed") {

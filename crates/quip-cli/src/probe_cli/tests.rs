@@ -935,4 +935,30 @@ async fn partial_offload_is_for_llama_and_its_result_says_how_to_use_it() {
         "Partial offload: with CPU spill: 262,144 did not load. The receipt keeps 184,320 \
          tokens, measured entirely on the GPU."
     );
+
+    // A split's report lists its GPUs, and the line names them.
+    report.decision.context_tokens = 933_888;
+    report.devices = serde_json::from_value(serde_json::json!([
+        {"cuda_index": 0, "uuid": "GPU-ce7fc115-a5a0-e854-7230-66f5e1a81583",
+         "label": "GPU 0 (GPU-ce7fc115…)", "free_idle_mib": 24_066, "layers": [0, 19],
+         "projector": true, "output": false},
+        {"cuda_index": 1, "uuid": "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591",
+         "label": "GPU 1 (GPU-e97ced9a…)", "free_idle_mib": 24_210, "layers": [20, 39],
+         "projector": false, "output": true},
+    ]))
+    .unwrap();
+    let mut split = alternative(
+        "with CPU spill: 1,048,576 passed, recall exact, decode 108 tokens/s at depth (+0%); \
+         the load still fit entirely on the GPUs",
+    );
+    split.context_tokens = Some(1_048_576);
+    report.alternatives[0] = split;
+    assert_eq!(
+        partial_offload_text(&report).unwrap(),
+        "Partial offload: with CPU spill: 1,048,576 passed, recall exact, decode 108 tokens/s at \
+         depth (+0%); the load still fit entirely on the GPUs. The receipt keeps 933,888 tokens, \
+         measured entirely on the GPUs. To use 1,048,576 tokens, run `quip settings set \
+         capacity.allow_partial_offload true` and pin context_tokens = 1048576 with `quip \
+         settings edit`; replies at that depth are slower."
+    );
 }
