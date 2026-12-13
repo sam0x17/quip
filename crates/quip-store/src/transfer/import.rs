@@ -69,7 +69,7 @@ impl Store {
                 return Ok((session(&tx, existing)?, false));
             }
             schema::activate_session_transfer(&tx, self.path.as_deref())?;
-            tx.commit()?;
+            crate::txn::commit(tx, "transfer.import", self.path.as_deref())?;
         }
         let tx = self
             .connection
@@ -100,7 +100,7 @@ impl Store {
             ));
         }
         let chat = importer.finish(&header, &digest)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "transfer.import", self.path.as_deref())?;
         Ok((chat, true))
     }
 }

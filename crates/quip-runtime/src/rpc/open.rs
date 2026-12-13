@@ -82,6 +82,13 @@ pub(crate) async fn open(
             }
         },
     };
+    let session = if created_here {
+        session
+    } else {
+        turn::check_directory(control, session)
+            .await
+            .map_err(daemon_error)?
+    };
     let session_id = session.id;
     let origin = if created_here {
         ChatOrigin::Created
@@ -105,6 +112,13 @@ pub(crate) async fn open(
         eprintln!("{warning}");
     }
     applied.map_err(daemon_error)?;
+    if setup.approve.is_none()
+        && let Some(notice) = chat_setup::read_trust_notice(control, session_id)
+            .await
+            .map_err(daemon_error)?
+    {
+        eprintln!("{notice}");
+    }
     let ServerResult::Session(session) = control
         .request(ClientAction::GetSession { session_id })
         .await

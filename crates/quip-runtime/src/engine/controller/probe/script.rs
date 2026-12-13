@@ -176,13 +176,15 @@ impl Measurement for ScriptedMeasurement {
             Ok(lease) => lease,
             Err(error) => return Measured::Failed(error.to_string()),
         };
-        let child = tokio::process::Command::new("/bin/sleep")
-            .arg("600")
-            .process_group(0)
-            .stdin(Stdio::from(lease))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let child = quip_types::spawning::exclusive(|| {
+            tokio::process::Command::new("/bin/sleep")
+                .arg("600")
+                .process_group(0)
+                .stdin(Stdio::from(lease))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
         let mut child = match child {
             Ok(child) => child,
             Err(error) => return Measured::Failed(error.to_string()),

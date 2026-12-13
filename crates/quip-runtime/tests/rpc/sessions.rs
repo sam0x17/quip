@@ -180,21 +180,23 @@ async fn new_switched_forked_and_cloned_chats_are_bound_after_a_resync() {
     )
     .await;
     failure(&response, "unsupported");
-    let (response, before) = host
-        .call_among_events(json!({"id": "new", "type": "new_session"}))
-        .await;
+    let commands = quip_test_support::rpc_fixture::inputs("session-switch");
+    let (response, before) = host.call_among_events(commands[0].clone()).await;
     let created = rebound(&response, &before, false);
+    let mut records = before;
+    records.push(response);
     assert_ne!(created, session.id);
     assert_eq!(state(&mut host).await, (created, 0));
     let response = call(&mut host, json!({"id": "where", "type": "get_state"})).await;
     assert_eq!(data(&response)["cwd"], fixture.cwd.to_str().unwrap());
 
-    let (response, before) = host
-        .call_among_events(json!({
-            "id": "back", "type": "switch_session", "sessionPath": session.id.to_string()
-        }))
-        .await;
+    let mut back = commands[1].clone();
+    back["sessionPath"] = json!(session.id);
+    let (response, before) = host.call_among_events(back).await;
     assert_eq!(rebound(&response, &before, false), session.id);
+    records.extend(before);
+    records.push(response.clone());
+    quip_test_support::rpc_fixture::verify("session-switch", &records);
     assert_eq!(data(&response)["imported"], false);
     assert_eq!(state(&mut host).await, (session.id, 2));
     // The bound chat stays bound.

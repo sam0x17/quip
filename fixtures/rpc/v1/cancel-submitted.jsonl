@@ -1,0 +1,4 @@
+{"dir":"in","record":{"type":"set_session_name","id":"rename","name":"a"}}
+{"dir":"in","record":{"type":"cancel","id":"stop rename","targetId":"rename"}}
+{"dir":"out","record":{"type":"response","id":"stop rename","command":"cancel","success":true,"data":{"state":"too_late"}}}
+{"dir":"out","record":{"type":"response","id":"rename","command":"set_session_name","success":true,"commandId":"$uuid:rename"}}

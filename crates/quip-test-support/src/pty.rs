@@ -312,6 +312,8 @@ impl std::error::Error for Timeout {}
 pub struct Activity {
     pub chunks: u64,
     pub bytes: u64,
+    /// Also catches a control sequence that is undone within one read.
+    pub saw_escape: bool,
     pub first_chunk: Option<Instant>,
     pub last_chunk: Option<Instant>,
     /// Synchronized-output frame ends (`CSI ? 2026 l`).
@@ -838,6 +840,7 @@ fn parse_chunks(chunks: mpsc::Receiver<(Instant, Vec<u8>)>, shared: &Shared, wri
             let activity = &mut state.activity;
             activity.chunks += 1;
             activity.bytes += bytes.len() as u64;
+            activity.saw_escape |= bytes.contains(&0x1b);
             activity.first_chunk.get_or_insert(at);
             activity.last_chunk = Some(at);
             activity.frame_ends += frame_ends;

@@ -70,7 +70,7 @@ impl Store {
             after,
             CommandResult::Compaction(status.clone()),
         )?;
-        tx.commit()?;
+        crate::txn::commit(tx, "compact.checkpoint", self.path.as_deref())?;
         Ok(status)
     }
 }

@@ -29,7 +29,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let waiting = register(&tx, lease, invocation, wait, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.register_wait", self.path.as_deref())?;
         Ok(waiting)
     }
 

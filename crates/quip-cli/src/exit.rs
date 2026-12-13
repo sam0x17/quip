@@ -41,11 +41,13 @@ pub enum ExitCode {
     AuthRejected,
     /// This client received Ctrl-C.
     CtrlC,
+    HungUp,
+    Terminated,
 }
 
 impl ExitCode {
     #[cfg(test)]
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Ok,
         Self::Error,
         Self::Usage,
@@ -57,6 +59,8 @@ impl ExitCode {
         Self::Unreachable,
         Self::AuthRejected,
         Self::CtrlC,
+        Self::HungUp,
+        Self::Terminated,
     ];
 
     pub fn code(self) -> i32 {
@@ -72,6 +76,8 @@ impl ExitCode {
             Self::Unreachable => 8,
             Self::AuthRejected => 9,
             Self::CtrlC => 130,
+            Self::HungUp => 129,
+            Self::Terminated => 143,
         }
     }
 }
@@ -217,7 +223,7 @@ mod tests {
     #[test]
     fn codes_match_the_documented_table() {
         let codes: Vec<i32> = ExitCode::ALL.iter().map(|code| code.code()).collect();
-        assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 130]);
+        assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 130, 129, 143]);
     }
 
     #[test]

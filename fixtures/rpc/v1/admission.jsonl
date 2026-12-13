@@ -1,0 +1,8 @@
+{"dir":"in","record":{"type":"get_state","id":"active"}}
+{"dir":"out","record":{"type":"response","id":"active","command":"get_state","success":false,"code":"duplicate_id","retryable":false}}
+{"dir":"in","record":{"type":"get_messages","id":"overflow"}}
+{"dir":"out","record":{"type":"response","id":"overflow","command":"get_messages","success":false,"code":"busy","retryable":true}}
+{"dir":"in","record":{"type":"ping","id":"oversize","padding":"This line exceeds the test reader limit of 64 bytes."}}
+{"dir":"out","record":{"type":"response","command":"parse","success":false,"code":"too_large","retryable":false}}
+{"dir":"in","record":{"type":"ping","id":"alive"}}
+{"dir":"out","record":{"type":"response","id":"alive","command":"ping","success":true}}

@@ -7,52 +7,10 @@
 
 use super::*;
 use quip_runtime::{Settings, SettingsStore, settings::ExtensionSettings};
-use std::{
-    path::Path,
-    process::Stdio,
-    sync::{Mutex, OnceLock},
-};
 
 const GREET: &str = "ext__hello__greet";
 
-fn hello_extension() -> PathBuf {
-    static BINARY: OnceLock<PathBuf> = OnceLock::new();
-    static BUILD: Mutex<()> = Mutex::new(());
-    let _build = BUILD.lock().unwrap_or_else(|error| error.into_inner());
-    BINARY
-        .get_or_init(|| {
-            if let Some(path) = std::env::var_os("QUIP_TEST_HELLO_EXTENSION") {
-                return path.into();
-            }
-            let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            // The test runs in this crate's directory and the build in the
-            // workspace, so a relative target directory is made absolute
-            // once, against the workspace, for both of them.
-            let target = std::env::var_os("CARGO_TARGET_DIR")
-                .map(|dir| workspace.join(dir))
-                .unwrap_or_else(|| workspace.join("target"))
-                .join("hello-extension-fixture");
-            let status = std::process::Command::new(option_env!("CARGO").unwrap_or("cargo"))
-                .current_dir(&workspace)
-                .args([
-                    "build",
-                    "--quiet",
-                    "--locked",
-                    "--offline",
-                    "-p",
-                    "quip-hello-extension",
-                    "--target-dir",
-                ])
-                .arg(&target)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status()
-                .expect("cargo must be available to build the example extension");
-            assert!(status.success(), "building quip-hello-extension failed");
-            fs::canonicalize(target.join("debug/quip-hello-extension")).unwrap()
-        })
-        .clone()
-}
+use quip_test_support::fixture_bin::hello_extension;
 
 fn configure(
     fixture: &Fixture,

@@ -998,7 +998,7 @@ impl Spawned {
         command.arg("--port").arg(address.port().to_string());
 
         drop(reservation);
-        let child = command.spawn()?;
+        let child = quip_types::spawning::exclusive(|| command.spawn())?;
         let pid = child.id().ok_or(LlamaError::StartupExit)?;
         let owned: ListenerCheck = Arc::new(move || owns_listener(pid, address).unwrap_or(false));
         Ok(Self {

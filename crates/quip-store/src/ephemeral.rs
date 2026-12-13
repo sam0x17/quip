@@ -20,7 +20,7 @@ impl Store {
         if inserted == 0 {
             effect_state(&tx, run, id)?;
         }
-        tx.commit()?;
+        crate::txn::commit(tx, "ephemeral.start", self.path.as_deref())?;
         Ok(inserted == 1)
     }
 
@@ -111,7 +111,7 @@ impl Store {
                 params![next, id.to_string(), run.to_string()],
             )?;
         }
-        tx.commit()?;
+        crate::txn::commit(tx, "ephemeral.update", self.path.as_deref())?;
         Ok(())
     }
 

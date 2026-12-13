@@ -3,39 +3,15 @@ use quip_models::{
     MemoryRejection, ModelEvent, ModelProvider, OpenAiProvider, ProviderProfile, RequestMessage,
     StreamLimits, TokenCountExactness, ToolCall, UserContent, catalog::ReasoningLevel,
 };
+use quip_test_support::http::{self, Body, Exchange, FakeHttp, Reply};
 use quip_types::{ToolDefinition, TransientCause};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     task::JoinHandle,
 };
-
-async fn read_request(stream: TcpStream) -> (TcpStream, Value, Vec<String>) {
-    let mut reader = BufReader::new(stream);
-    let mut headers = Vec::new();
-    let mut length = 0;
-    loop {
-        let mut line = String::new();
-        assert!(reader.read_line(&mut line).await.unwrap() > 0);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = value.trim().parse::<usize>().unwrap();
-        }
-        headers.push(line);
-    }
-    assert!(length < 1024 * 1024);
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).await.unwrap();
-    (
-        reader.into_inner(),
-        serde_json::from_slice(&body).unwrap(),
-        headers,
-    )
-}
 
 async fn fake_server(
     status: u16,
@@ -54,41 +30,19 @@ async fn fake_server_route(
     chunks: Vec<Vec<u8>>,
     count_path: Option<&'static str>,
 ) -> (EndpointConfig, JoinHandle<Value>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!(
-        "http://{}/v1/chat/completions?access_token=query-secret",
-        listener.local_addr().unwrap()
-    );
-    let address = listener.local_addr().unwrap();
-    let expected_path = format!(
-        "POST {} ",
-        count_path.unwrap_or("/v1/chat/completions?access_token=query-secret")
-    );
-    let content_type = content_type.to_owned();
+    const CHAT: &str = "/v1/chat/completions?access_token=query-secret";
+    let reply = Reply::new(status, Body::Chunks(chunks)).with_header("Content-Type", content_type);
+    let server = FakeHttp::start(vec![Exchange::any(reply)]).await;
+    let address = server.address();
+    let endpoint = server.url(CHAT);
     let task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (mut stream, body, headers) = read_request(stream).await;
-        assert!(headers[0].starts_with(&expected_path));
-        assert!(
-            headers
-                .iter()
-                .any(|line| line.eq_ignore_ascii_case("authorization: Bearer api-secret\r\n"))
-        );
-        stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-        for chunk in chunks {
-            let frame = [
-                format!("{:x}\r\n", chunk.len()).into_bytes(),
-                chunk,
-                b"\r\n".to_vec(),
-            ]
-            .concat();
-            if stream.write_all(&frame).await.is_err() {
-                return body;
-            }
-            tokio::task::yield_now().await;
-        }
-        let _ = stream.write_all(b"0\r\n\r\n").await;
-        body
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, count_path.unwrap_or(CHAT));
+        assert_eq!(request.header("authorization"), Some("Bearer api-secret"));
+        request.json()
     });
     let mut config = EndpointConfig::new(&endpoint)
         .unwrap()
@@ -371,8 +325,11 @@ async fn cancellation_closes_the_response_and_preserves_partial_text() {
     ))
     .unwrap();
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (mut stream, _, _) = read_request(stream).await;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = http::receive(&mut stream).await;
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path(), "/v1/chat/completions");
+        request.json();
         stream
             .write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",

@@ -121,8 +121,11 @@ pub mod update_queue;
 pub use browser::LightpandaConfig;
 pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
+#[doc(hidden)]
+pub use client::proxy_ipc as proxy_rpc;
+#[cfg(feature = "client")]
 pub use client::{
-    Client, NEWER_DAEMON_HINT, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_rpc,
+    Client, NEWER_DAEMON_HINT, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_ipc,
     reconciliation, refused_as_older, refused_unread,
 };
 pub use environment::{EnvironmentStore, NameDiff, SessionCreation};

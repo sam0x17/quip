@@ -1,4 +1,5 @@
 use quip_store::{Store, StoreError};
+use quip_test_support::journal::TriggerFault;
 use quip_types::*;
 use std::sync::{Arc, Barrier};
 
@@ -422,7 +423,6 @@ fn failed_publication_rolls_back_the_settlement_and_preserves_the_reserved_node_
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");
     let mut store = Store::open(&path).unwrap();
-    let db = rusqlite::Connection::open(&path).unwrap();
     let scope = chat(&mut store, None);
     let shell = request(scope, "false", true);
     store.start_user_shell(&shell, 1).unwrap();
@@ -441,7 +441,7 @@ fn failed_publication_rolls_back_the_settlement_and_preserves_the_reserved_node_
     ));
     let mut final_record = result(&shell, "stderr");
     final_record.status = UserShellStatus::Failed("capture failed".into());
-    db.execute_batch("CREATE TRIGGER fail_shell_append BEFORE INSERT ON nodes BEGIN SELECT RAISE(ABORT, 'fixture failure'); END").unwrap();
+    let fault = TriggerFault::fail_insert(&path, "nodes", "1");
     assert!(store.finish_user_shell(&final_record, 2).is_err());
     assert_eq!(revision(&store, scope), 0);
     assert_eq!(
@@ -453,7 +453,7 @@ fn failed_publication_rolls_back_the_settlement_and_preserves_the_reserved_node_
         UserShellStatus::Running
     );
     assert!(!store.start_user_shell(&shell, 3).unwrap());
-    db.execute_batch("DROP TRIGGER fail_shell_append").unwrap();
+    drop(fault);
     store.finish_user_shell(&final_record, 3).unwrap();
     let NodePayload::UserShell(body) = store
         .get_session_node(scope.session_id, NodeId(shell.id.0))

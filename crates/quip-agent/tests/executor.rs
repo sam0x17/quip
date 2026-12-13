@@ -39,6 +39,7 @@ use quip_models::{
     },
 };
 use quip_store::{BlobStore, CommandExecution, InputBoundary, Store};
+use quip_test_support::http::{self, Body, Exchange, FakeHttp, WireFault};
 use quip_tools::{
     Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
 };
@@ -53,7 +54,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{Notify, Semaphore},
     task::JoinHandle,
@@ -753,91 +754,58 @@ fn capacity_error() -> Reply {
     }
 }
 
-async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
-    let mut reader = BufReader::new(stream);
-    let mut length = None;
-    loop {
-        let mut line = String::new();
-        assert!(reader.read_line(&mut line).await.unwrap() > 0);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = Some(value.trim().parse::<usize>().unwrap());
-        }
-    }
-    let length = length.expect("provider request needs a bounded content length");
-    // Image tests send multi-MiB data URLs.
-    assert!(length < 8 * 1024 * 1024);
-    let mut bytes = vec![0; length];
-    reader.read_exact(&mut bytes).await.unwrap();
-    (reader.into_inner(), serde_json::from_slice(&bytes).unwrap())
+async fn read_request(mut stream: TcpStream) -> (TcpStream, Value) {
+    let request = quip_test_support::http::receive(&mut stream).await;
+    (stream, request.json())
 }
 
+// Token counts and completions share one ordered script in these tests.
 struct FakeServer {
     address: std::net::SocketAddr,
     endpoint: EndpointConfig,
-    sent: Arc<Notify>,
-    sent_count: Arc<AtomicUsize>,
-    task: JoinHandle<Vec<Value>>,
+    http: FakeHttp,
 }
 
 impl FakeServer {
     async fn start(replies: Vec<Reply>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let endpoint =
-            EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap();
-        let sent = Arc::new(Notify::new());
-        let notify = sent.clone();
-        let sent_count = Arc::new(AtomicUsize::new(0));
-        let count = sent_count.clone();
-        let task = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for reply in replies {
-                let (stream, _) = listener.accept().await.unwrap();
-                let (mut stream, request) = read_request(stream).await;
-                requests.push(request);
-                let content_type = if reply.status == 200 {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                };
-                stream.write_all(format!("HTTP/1.1 {} Fixture\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", reply.status).as_bytes()).await.unwrap();
-                let frame = [
-                    format!("{:x}\r\n", reply.bytes.len()).into_bytes(),
-                    reply.bytes,
-                    b"\r\n".to_vec(),
-                ]
-                .concat();
-                if stream.write_all(&frame).await.is_err() {
-                    break;
+        let script = replies
+            .into_iter()
+            .map(|reply| {
+                let mut response = http::Reply::new(reply.status, Body::Chunks(vec![reply.bytes]));
+                if reply.status != 200 {
+                    response = response.with_header("Content-Type", "application/json");
                 }
-                count.fetch_add(1, Ordering::SeqCst);
-                notify.notify_one();
                 if reply.hold_open {
-                    let mut byte = [0; 1];
-                    let _ = stream.read(&mut byte).await;
-                } else {
-                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                    response = response.with_fault(WireFault::HoldOpen);
                 }
-            }
-            requests
-        });
+                Exchange::any(response)
+            })
+            .collect();
+        let http = FakeHttp::start(script).await;
+        let address = http.address();
+        let endpoint = EndpointConfig::new(&http.url("/v1/chat/completions")).unwrap();
         Self {
             address,
             endpoint,
-            sent,
-            sent_count,
-            task,
+            http,
         }
     }
 
     async fn finish(self) -> Vec<Value> {
-        tokio::time::timeout(Duration::from_secs(5), self.task)
+        self.http
+            .finish()
             .await
-            .expect("fake provider must finish without more inference requests")
-            .unwrap()
+            .into_iter()
+            .map(|request| {
+                assert_eq!(request.method, "POST");
+                assert!(
+                    matches!(request.path(), "/v1/chat/completions" | "/tokenize"),
+                    "{}",
+                    request.target
+                );
+                request.json()
+            })
+            .collect()
     }
 }
 
@@ -1223,7 +1191,7 @@ async fn cancellation_during_a_partial_tool_stream_pauses_without_dispatch() {
     let fixture = Fixture::new(server.endpoint.clone());
     let cancellation = Cancellation::new();
     let cancel = async {
-        server.sent.notified().await;
+        server.http.wait_for_replies(1).await;
         cancellation.cancel();
     };
     let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1944,7 +1912,7 @@ async fn a_kept_failed_attempt_names_the_model_its_route_requested() {
         let cancellation = Cancellation::new();
         let cancel = async {
             if cancelled {
-                server.sent.notified().await;
+                server.http.wait_for_replies(1).await;
                 cancellation.cancel();
             }
         };
@@ -2698,9 +2666,7 @@ async fn cancellation_during_summary_preserves_the_original_history_without_chec
     let original = fixture.history();
     let cancellation = Cancellation::new();
     let cancel_summary = async {
-        while server.sent_count.load(Ordering::SeqCst) < 2 {
-            server.sent.notified().await;
-        }
+        server.http.wait_for_replies(2).await;
         assert_eq!(inference.active.load(Ordering::SeqCst), 1);
         assert_eq!(inference.calls.load(Ordering::SeqCst), 1);
         cancellation.cancel();

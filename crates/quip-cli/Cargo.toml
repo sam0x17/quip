@@ -17,13 +17,19 @@ include = [
     # Tests that read the repository's shared fixtures/, use the workspace's
     # test harness or share quip-models' fake providers need the workspace;
     # they run in CI, not from the package.
+    "!tests/daemon_service.rs",
+    "!tests/doctor.rs",
     "!tests/environment_privacy.rs",
     "!tests/external_export.rs",
     "!tests/fault_plans.rs",
+    "!tests/failure_matrix.rs",
+    "!tests/failure_matrix/**",
     "!tests/foreign_import.rs",
     "!tests/print.rs",
     "!tests/print/**",
+    "!tests/reconcile.rs",
     "!tests/resume_gates.rs",
+    "!tests/rpc.rs",
     "!tests/session_transfer.rs",
     "!tests/skill_transfer.rs",
     "Cargo.toml",
@@ -67,8 +73,9 @@ quip-models = { workspace = true, features = ["mirror", "test-fixtures"] }
 quip-runtime = { workspace = true, features = ["client", "server", "test-fixtures"] }
 quip-external-session.workspace = true
 quip-store.workspace = true
-# Bounded child processes for the fault plan tests, which the package leaves out.
-quip-test-support = { path = "../quip-test-support" }
+# Test daemons exercise fault points in a private home.
+quip-types = { workspace = true, features = ["fault-injection"] }
+quip-test-support = { path = "../quip-test-support", features = ["pty", "store", "process-daemon"] }
 rusqlite.workspace = true
 ruzstd = "0.9.1"
 # Pseudo-terminals for tests that start the CLI as a terminal client.

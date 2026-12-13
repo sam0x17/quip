@@ -2853,6 +2853,7 @@ mod tests {
     pub(super) fn model_state(app: &App) -> ChatModelState {
         use ReasoningLevel::*;
         ChatModelState {
+            turn_preferences: None,
             session_id: app.session.as_ref().unwrap().id,
             preferences: ChatModelPreferences {
                 revision: 5,

@@ -495,9 +495,9 @@ async fn a_changed_image_setting_applies_to_the_next_request_of_a_turn() {
     ])
     .await;
     let mut fixture = Fixture::new(server.endpoint.clone());
-    // Blocked from the first answer on.
-    let answered = server.sent_count.clone();
-    fixture.executor.image_policy = Some(Arc::new(move || answered.load(Ordering::SeqCst) > 0));
+    // Block images once the first request has reached the server.
+    let arrivals = server.http.arrivals();
+    fixture.executor.image_policy = Some(Arc::new(move || *arrivals.borrow() > 0));
     let source = screenshot(&fixture, 0);
     fixture.append(user_image(
         "What does this screenshot show?",

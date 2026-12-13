@@ -12,6 +12,7 @@ mod chat_models;
 mod chat_tools;
 mod commands;
 mod compact;
+mod consistency;
 mod environment_binding;
 mod ephemeral;
 mod error;
@@ -29,6 +30,7 @@ mod supersede;
 mod tool_patch;
 mod tool_summaries;
 mod transfer;
+mod txn;
 mod user_shell;
 
 pub use agents::delivery::MailLimits;
@@ -40,6 +42,7 @@ pub use agents::{
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
 pub use compact::checkpoint_payload;
+pub use consistency::ConsistencyReport;
 pub use environment_binding::{
     AgentWorktree, DirectoryRewrite, DirectoryUse, EnvironmentReferences, read_environment_holders,
     read_environment_references, read_environment_roots, sessions_under, worktrees_under,
@@ -160,6 +163,18 @@ impl Store {
         let path = std::path::absolute(path)?;
         let mut connection = Connection::open(&path)?;
         schema::initialize(&mut connection, Some(&path))?;
+        if let Some(extra) = quip_types::fault::param("journal.max_page_count", Some(&path)) {
+            let pages: i64 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
+            let cap = pages
+                .checked_add_unsigned(extra)
+                .ok_or_else(|| StoreError::Invalid("test page limit overflow".into()))?;
+            let actual: i64 =
+                connection
+                    .pragma_update_and_check(None, "max_page_count", cap, |row| row.get(0))?;
+            if actual != cap {
+                return Err(StoreError::Invalid("could not set test page limit".into()));
+            }
+        }
         Ok(Self {
             connection,
             path: Some(path),
@@ -214,7 +229,7 @@ impl Store {
             schema::activate_input_queue(&tx, self.path.as_deref())?;
         }
         let execution = execute_command(&tx, self.path.as_deref(), request, &hash, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, request.command.name(), self.path.as_deref())?;
         Ok(execution)
     }
 
@@ -780,7 +795,7 @@ impl Store {
             }
         }
         user_shell::recover(&tx, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "recover.interrupted", self.path.as_deref())?;
         Ok(changed)
     }
 }

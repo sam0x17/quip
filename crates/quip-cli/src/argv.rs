@@ -5,7 +5,7 @@
 //! and still take it from the next argument.
 //!
 //! Only the chat's own arguments are rewritten: those before the first
-//! subcommand and after `resume` or `continue`. Nothing after `--` and no flag
+//! subcommand and after `resume`, `continue` or `rpc`. Nothing after `--` and no flag
 //! value changes, and how many values a flag takes comes from the clap
 //! definition itself. A chat argument clap would misread, such as `-ntt`,
 //! which it reads as `-n tt`, is marked to be refused as typed instead.
@@ -39,7 +39,7 @@ const MULTI_CHAR_SHORT_FLAGS: [(&str, &str); 8] = [
 
 /// The subcommands that take the chat flags, whose arguments are rewritten
 /// like the top-level ones.
-const CHAT_SUBCOMMANDS: [&str; 2] = ["resume", "continue"];
+const CHAT_SUBCOMMANDS: [&str; 3] = ["resume", "continue", "rpc"];
 
 const LIST_MODELS: &str = "list-models";
 
@@ -110,6 +110,13 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
                 None => (long, false),
             };
             match find_long(scope, name) {
+                // With subcommand precedence, clap otherwise treats the
+                // value of --mode as the rpc subcommand.
+                Some(_)
+                    if name == "mode" && !attached && args.next_if(|v| v == "rpc").is_some() =>
+                {
+                    normalized.push("--mode=rpc".into());
+                }
                 Some(_) if name == LIST_MODELS && !attached => {
                     // The upstream rule: the next argument is the search unless it
                     // looks like a flag or a file attachment.
@@ -885,6 +892,13 @@ mod tests {
                 .unwrap();
             crate::Arguments::from_arg_matches(&matches).unwrap()
         };
+        let rpc = parse(&["--mode", "rpc", "-nt"]);
+        assert!(matches!(rpc.mode, Some(crate::ChatMode::Rpc)));
+        assert!(rpc.command.is_none() && rpc.chat.no_tools);
+        assert_eq!(
+            line(&["--", "--mode", "rpc"]).args,
+            ["quip", "--", "--mode", "rpc"]
+        );
         let listed = parse(&["--list-models", "qwen", "hello"]);
         assert_eq!(listed.chat.list_models, Some(Some("qwen".into())));
         assert_eq!(listed.prompt, ["hello"]);

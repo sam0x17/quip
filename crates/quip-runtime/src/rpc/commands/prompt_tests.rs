@@ -763,8 +763,12 @@ async fn a_turn_blocked_on_an_unknown_effect_says_how_to_record_it() {
     );
     for id in ["prompt", "resume"] {
         assert_eq!(answered[id]["code"], "conflict", "{}", answered[id]);
-        assert_eq!(answered[id]["error"], expected, "{}", answered[id]);
     }
+    assert_eq!(answered["prompt"]["error"], expected);
+    assert_eq!(
+        answered["resume"]["error"],
+        format!("conflict: unknown tool outcomes require reconciliation before resume\n{expected}")
+    );
     assert_eq!(*rpc.daemon.turn_actions.lock().unwrap(), ["resume"]);
 
     // A start refused in place of a paused turn keeps the daemon's reason.

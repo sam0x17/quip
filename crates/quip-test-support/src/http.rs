@@ -531,6 +531,12 @@ impl FakeHttp {
         timings
     }
 
+    /// Follow the number of complete requests captured, including those
+    /// that arrived before subscribing. Updated before the reply is sent.
+    pub fn arrivals(&self) -> watch::Receiver<usize> {
+        self.shared.arrivals.subscribe()
+    }
+
     /// Waits up to [`DEFAULT`] until `n` replies have ended, and returns
     /// their timings ordered by request.
     pub async fn wait_for_replies(&self, n: usize) -> Vec<ReplyTiming> {
@@ -842,7 +848,12 @@ async fn connection(shared: Arc<Shared>, mut stream: TcpStream) {
         counted: false,
     };
     let mut started = None;
-    let request = match read_request(&mut stream, &shared.limits, &mut busy, &mut started).await {
+    let request = match read_request(&mut stream, &shared.limits, &mut || {
+        started.get_or_insert_with(Instant::now);
+        busy.start();
+    })
+    .await
+    {
         Ok(Some(request)) => request,
         Ok(None) => return,
         Err(refusal) => {
@@ -934,18 +945,29 @@ fn compute(shared: &Shared, responder: &Responder, request: &CapturedRequest) ->
     Reply::json(status, serde_json::json!({"error": {"message": problem}}))
 }
 
+/// Receive one request under the default time and size limits. For fixtures
+/// that need the connection to send a custom reply or watch for disconnect.
+/// Panics on malformed or incomplete input. Each connection carries one request.
+pub async fn receive(stream: &mut TcpStream) -> CapturedRequest {
+    bounded_for(DEFAULT, "a complete HTTP request", async {
+        read_request(stream, &Limits::default(), &mut || {})
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.problem))
+            .expect("client closed before sending one complete HTTP request")
+    })
+    .await
+}
+
 async fn read_more(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
-    busy: &mut Busy,
-    started: &mut Option<Instant>,
+    on_data: &mut impl FnMut(),
 ) -> bool {
     let mut chunk = [0; 16 * 1024];
     match stream.read(&mut chunk).await {
         Ok(0) | Err(_) => false,
         Ok(read) => {
-            started.get_or_insert_with(Instant::now);
-            busy.start();
+            on_data();
             buffer.extend_from_slice(&chunk[..read]);
             true
         }
@@ -967,8 +989,7 @@ fn refusal(status: u16, problem: String) -> Refusal {
 async fn read_request(
     stream: &mut TcpStream,
     limits: &Limits,
-    busy: &mut Busy,
-    started: &mut Option<Instant>,
+    on_data: &mut impl FnMut(),
 ) -> Result<Option<CapturedRequest>, Refusal> {
     let too_large = || {
         refusal(
@@ -984,7 +1005,7 @@ async fn read_request(
         if buffer.len() > limits.max_header_bytes {
             return Err(too_large());
         }
-        if !read_more(stream, &mut buffer, busy, started).await {
+        if !read_more(stream, &mut buffer, on_data).await {
             return Ok(None);
         }
     };
@@ -1038,7 +1059,7 @@ async fn read_request(
             return Err(too_long());
         }
         while rest.len() < length {
-            if !read_more(stream, &mut rest, busy, started).await {
+            if !read_more(stream, &mut rest, on_data).await {
                 return Ok(None);
             }
         }
@@ -1056,7 +1077,7 @@ async fn read_request(
                 if rest.len() > 64 {
                     return Err(refusal(400, "malformed chunk size line".into()));
                 }
-                if !read_more(stream, &mut rest, busy, started).await {
+                if !read_more(stream, &mut rest, on_data).await {
                     return Ok(None);
                 }
             };
@@ -1069,7 +1090,7 @@ async fn read_request(
             }
             let needed = line_end + 2 + size + 2;
             while rest.len() < needed {
-                if !read_more(stream, &mut rest, busy, started).await {
+                if !read_more(stream, &mut rest, on_data).await {
                     return Ok(None);
                 }
             }

@@ -388,7 +388,7 @@ impl Store {
             }
             rewrite.sessions.push(chat.id);
         }
-        tx.commit()?;
+        crate::txn::commit(tx, "environment.rewrite_cwd_prefix", self.path.as_deref())?;
         Ok(rewrite)
     }
 }

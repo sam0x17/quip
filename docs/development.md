@@ -3243,9 +3243,9 @@ the advice to move it aside, and every save refuses with the same text.
 saved, how many folder decisions (chosen, or following a parent folder) and
 chat decisions it holds, or, as a failed check, why it cannot be read and
 that it should be moved aside.
-`allow`, `deny` and `revoke` exit 3 where `QUIP_TOOL_PROCESS` is set, which
-nothing sets until tool processes are marked, and `quip rpc` there answers a
-trust choice with `InvalidRequest` without sending it to the daemon. An agent
+Where `QUIP_TOOL_PROCESS` is set, `allow`, `deny`, `revoke` and a session
+RPC launch with a trust choice exit 3. The raw IPC proxy refuses a trust
+choice with `InvalidRequest` before forwarding it to the daemon. An agent
 with full access can still edit the store file or run `quip --approve`, so
 this only keeps a model from deciding by accident.
 
@@ -6426,8 +6426,11 @@ history, two held calls answered by call id, in whatever order Codex asks,
 making exactly one next request with the outputs in the calls' order, an
 inject on an idle thread extending the request exactly, an interrupt of a
 stalled response making no further request, a 429 making one request and no
-retry, an unreachable provider failing within 2 s, and the canaries never
-firing. No model call is made and nothing connects anywhere but loopback.
+retry, an unreachable provider failing within 60 s, and the canaries never
+firing. Calibration has two minutes overall. A version check that lasts
+more than 250 ms shows `Checking Codex compatibility` through the preview
+wait `codex_calibration`. The wait ends when the check returns. No model
+call is made and nothing connects anywhere but loopback.
 `CalibrationStore` keeps each `CalibrationRecord` (version, binary digest,
 pass, raw events, failures by kind, the Quip version that ran it) owner-only
 in `calibration/<version>-<sha16>.json`, so a version and binary calibrate
@@ -6522,7 +6525,8 @@ under `sandbox-exec` with every outbound connection denied but loopback and
 Unix sockets (`QUIP_CODEX_PIPE_REAL_UNSANDBOXED=1` turns that off), which
 checks that calibration needs nothing else. It never touches the real
 `CODEX_HOME`, daemon or account. Without the variable it passes at once.
-The versions it passed on are `TESTED_CODEX_PIPE` (0.175.0); a newer Codex
+The versions it passed on are `TESTED_CODEX_PIPE` (0.175.0, 0.177.3 and
+0.177.4). An untested Codex above the minimum
 calibrates once in the daemon and runs with the untested-version notice. A
 version whose calibration failed or could not finish keeps that refusal as
 the daemon's Codex state in `/model` and `/login`
@@ -9490,14 +9494,22 @@ clears it. A failed attempt in an `interrupted_assistant` node carries
 An `agent_mail` node's items keep their `context`, so mail from `quip deliver`
 shows `"origin": "external"` and an `external` object with its `label`,
 `message_id` and `expects_reply`; it is never a user message.
-Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
-as JSONL without adding human-readable text to stdout.
-A session-level JSONL RPC is in development. Its records,
-error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
-separately from the daemon's local protocol. It refuses an `id` that is not a string of at most 256
-bytes with an `invalid_request` failure that names the command but has no `id`.
-`quip_runtime::rpc::serve_rpc`, in the client build, serves it over any pair
-of byte streams; the command line does not start it yet. It checks the daemon
+Diagnostics go to stderr. For a single turn, `--mode json` writes a version
+3 session header followed by session events through `agent_settled`.
+`--json` keeps the native records described above.
+
+### Session RPC
+
+`quip rpc` and `quip --mode rpc` start [session RPC](rpc.md). The previous
+raw daemon proxy is available as `quip rpc --raw-ipc`. The session protocol
+is `quip-rpc` version 1 in `quip_types::rpc`, versioned separately from the
+daemon. On startup the CLI checks the saved working directory and applies
+the chat flags. A trust choice applies on every binding, including a return
+to a previous chat. Without a choice, trust notices go to stderr.
+An invalid request ID fails with `invalid_request` and no `id`. Use strings
+up to 256 UTF-8 bytes.
+`quip_runtime::rpc::serve_rpc` in the client build accepts any pair of
+byte streams. It checks the daemon
 with `Status`, reporting one that does not answer within 5 s as `busy`, as at
 its 64-connection cap, and asks for `WaitEvents` heads, so a daemon from before
 that action fails with a `quip restart` hint before any chat is made. It then
@@ -9509,26 +9521,29 @@ continuing in a directory without a saved chat starts a new saved chat there,
 named by the name flag, where print mode's `--continue` fails as not found.
 Each input line runs in its own task and gets
 one response with its `id` when it finishes, in any order. `hello`, `ping`,
-`cancel`, `subscribe`, `abort` and `abort_bash` run at once, waiting for no
+`cancel`, `subscribe`, `abort`, `abort_retry` and `abort_bash` run at once, waiting for no
 other command, though `abort` answers only once the turn has stopped. The
 read commands share at most two general daemon
 connections, closed after 45 s unused, before the daemon's 60 s idle limit,
 and at most two of `get_messages`, `get_entries`, `get_tree`,
 `get_fork_messages`, `get_last_assistant_text` and `read_blob` run at a time:
 `get_state`, `get_available_models`, `get_available_thinking_levels`,
-`get_session_stats`, `get_commands`, `get_queue`, and the steering and
-follow-up modes, which accept only `one-at-a-time`. As in the reference agent 1.8,
+`get_session_stats`, `get_commands`, `get_queue` and `get_events` share the
+read pool. `get_commands` includes available `skill:` entries. As in the
+reference agent 1.8,
 `get_fork_messages` lists the user messages of every branch in the order they
 were written, and `get_last_assistant_text` passes over replies that only
 call tools and stopped or failed replies without text. Other commands answer
 `Unknown command` until they are served. At most 32 requests are in flight
-beside `hello`, `ping`, `cancel`, `subscribe`, `abort` and `abort_bash`; `cancel` drops a read's daemon request,
+beside the seven control commands. Cancelling a read drops its daemon request,
 which closes that connection. Results have the reference agent's shapes: `AgentMessage` values,
 session entries with ISO times, and models with zero costs and no `baseUrl`.
 Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
 result over the 64 MiB record limit fails `too_large` with a paging hint,
-before stored text past that limit is read. The
-control connection holds an ephemeral chat for the process and sends `Status`
+before stored text past that limit is read. An unreadable system section
+in `get_entries` or `get_tree` retains its blob reference. Other sections
+stay readable. Missing message bodies still fail the inline read.
+The control connection holds an ephemeral chat for the process and sends `Status`
 whenever it has been idle for 30 s, whatever stdout is doing. Other
 connections bind to the chat by replaying its creation request, which the
 daemon answers from the chat's stored receipt. A chat the daemon made again
@@ -9606,13 +9621,20 @@ read, each answered before the next starts: `new_session`, `switch_session`,
 `fork`, `clone`, `set_session_name`, `delete_session`, `set_model`,
 `cycle_model`, `set_thinking_level`, `cycle_thinking_level`,
 `set_context_tokens`, `prompt`, `steer`, `follow_up`, `clear_queue` and
-`resume_run`. `cancel` stops one until it sends its durable command;
+`resume_run`. The same ordering applies to the CLI's saved preference edits.
+`set_auto_retry` and `set_auto_compaction` take a boolean `enabled`.
+`set_steering_mode` and `set_follow_up_mode` take `mode` equal to `all` or
+`one-at-a-time`. The settings store checks for concurrent edits.
+`get_state` reports the live settings. A scheduled retry emits
+`auto_retry_start` after `agent_end` and `auto_retry_end` on success or
+failure. `abort_retry` asks the daemon to pause only during retry backoff.
+`cancel` stops a change until it sends its durable command,
 after that it answers `too_late` and the command completes. A read waits for
 the changes read before it, though not for other reads, and holds up no change
 read after it, so it describes the chat those changes bound and what they
 changed and is answered after them: a `get_state` or `get_messages` sent right
 after `switch_session` reads the new chat, and one sent after a rename has the
-new name. `hello`, `ping`, `cancel`, `subscribe`, `abort` and `abort_bash` wait for nothing. Renames, deletion
+new name. Control commands bypass this ordering. Renames, deletion
 and model changes read the chat's revision just before they send and, when
 another client changed the chat in between, read it and send once more, so the
 last writer wins; with `expectedRevision`, the `sessionRevision` or
@@ -11051,8 +11073,8 @@ directory; and a skill, which is a `SKILL.md`, a Markdown file directly in
 directory below `.agents/skills`. Quip settings include what decides which
 programs Quip starts: `quip settings init`, `edit`, `update`, `set` and
 `permissions` with a preset; `quip mcp` and `quip extension` with `enable` or
-`disable`; `quip trust allow`, `deny` and `revoke`; `quip rpc`, which forwards
-any client request; `quip -a` or `--approve` before the subcommand or after
+`disable`; `quip trust allow`, `deny` and `revoke`; `quip rpc`, which can
+edit preferences and includes the raw IPC proxy option; `quip -a` or `--approve` before the subcommand or after
 `resume` or `continue`, unless a later `--no-approve` overrides it; writes to a
 settings file, to a project's `.quip/mcp.json` or the legacy project
 directory's `mcp.json`, to anything under `.quip/extensions/` and to

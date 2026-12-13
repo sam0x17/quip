@@ -867,7 +867,7 @@ impl Supervisor {
                     .await
                     .map_err(|error| RuntimeError::State(error.to_string()))?;
                 if current.epoch == run.lease.epoch && !current.state.is_terminal() {
-                    return Err(RuntimeError::State(error.to_string()));
+                    return Err(RuntimeError::State(store_error(error).message));
                 }
             }
         }
@@ -970,6 +970,9 @@ impl Supervisor {
                 self.start(*request, true, control.ephemeral).await
             }
             ClientAction::CancelTurn(request) => self.cancel(*request, control.ephemeral).await,
+            ClientAction::CancelScheduledRetry { session_id } => {
+                self.cancel_retry(session_id, control.ephemeral).await
+            }
             ClientAction::Execute(request) => self.archive(*request, control.ephemeral).await,
             ClientAction::GoalCommand(request) => self.control_goal(*request).await,
             ClientAction::AgentCommand(request) => self.control_agent(*request).await,
@@ -1694,6 +1697,24 @@ impl Supervisor {
         );
     }
 
+    async fn cancel_retry(
+        &mut self,
+        session_id: SessionId,
+        ephemeral: Option<Arc<EphemeralChat>>,
+    ) -> std::result::Result<ServerResult, ProtocolError> {
+        let journal = ephemeral
+            .as_ref()
+            .map_or(&self.journal, |chat| &chat.journal);
+        let pausing = journal
+            .call(move |store| store.pause_scheduled_retry(session_id, crate::now_ms()))
+            .await
+            .map_err(store_error)?;
+        if let Some(run) = &pausing {
+            self.signal_pause(run.lease());
+        }
+        Ok(ServerResult::ActiveRun(pausing))
+    }
+
     async fn cancel(
         &mut self,
         request: CommandRequest,
@@ -1712,6 +1733,11 @@ impl Supervisor {
             .execute_with_disposition(request)
             .await
             .map_err(store_error)?;
+        self.signal_pause(lease);
+        Ok(ServerResult::Command(Box::new(execution.outcome)))
+    }
+
+    fn signal_pause(&self, lease: RunLease) {
         if let Some(active) = self
             .active
             .get(&lease.run_id)
@@ -1720,7 +1746,6 @@ impl Supervisor {
             active.cancellation.cancel();
         }
         self.notify_agent_scheduler();
-        Ok(ServerResult::Command(Box::new(execution.outcome)))
     }
 
     pub async fn shutdown(&mut self, controls: &mut mpsc::Receiver<Control>) -> Result<()> {
@@ -1785,6 +1810,9 @@ pub(crate) fn protocol(code: ErrorCode, message: impl Into<String>) -> ProtocolE
 }
 
 pub(crate) fn store_error(error: quip_store::StoreError) -> ProtocolError {
+    if error.is_storage_full() {
+        return ProtocolError::storage_full(quip_types::StorageArea::Journal);
+    }
     protocol(error.code(), error.to_string())
 }
 

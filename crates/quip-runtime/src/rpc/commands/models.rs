@@ -375,6 +375,7 @@ mod tests {
 
     fn state(models: Vec<ChatModel>, model: &str, thinking: &str) -> ChatModelState {
         ChatModelState {
+            turn_preferences: None,
             session_id: SessionId::new(),
             preferences: ChatModelPreferences::default(),
             models,

@@ -41,6 +41,7 @@ impl State {
             Self::Wait(TurnWait::Queued { ahead }) => format!("quip: Queued ({ahead} ahead)…"),
             Self::Wait(TurnWait::Engine) => "quip: Waiting for the engine…".into(),
             Self::Wait(TurnWait::Model) => "quip: Loading the model…".into(),
+            Self::Wait(TurnWait::CodexCalibration) => "quip: Checking Codex compatibility…".into(),
             Self::Wait(TurnWait::Unknown) => return None,
             // The engine had no room for the model: say so, with its figures.
             Self::Retry {
@@ -215,6 +216,10 @@ mod tests {
         assert_eq!(
             State::Wait(TurnWait::Model).line().unwrap(),
             "quip: Loading the model…"
+        );
+        assert_eq!(
+            State::Wait(TurnWait::CodexCalibration).line().unwrap(),
+            "quip: Checking Codex compatibility…"
         );
         assert_eq!(State::Wait(TurnWait::Unknown).line(), None);
         assert_eq!(State::Wait(TurnWait::Engine).record(), None);

@@ -315,6 +315,7 @@ mod notice_tests {
             untested: false,
         };
         let state = |model: ChatModel| ChatModelState {
+            turn_preferences: None,
             session_id: SessionId::new(),
             preferences: ChatModelPreferences::default(),
             display: DisplayProfile {

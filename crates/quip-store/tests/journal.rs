@@ -1,6 +1,7 @@
 use quip_store::{
     CommandDisposition, MAX_PAGE_BYTES, MAX_RECORD_BYTES, SCHEMA_VERSION, Store, StoreError,
 };
+use quip_test_support::journal::TriggerFault;
 use quip_types::*;
 use rusqlite::Connection;
 use serde_json::json;
@@ -347,6 +348,7 @@ fn immutable_branch_paths_survive_selection_edits_and_compaction() {
             .len(),
         2
     );
+    store.check_consistency().unwrap();
     let foreign = create(&mut store, None, "foreign");
     let foreign_node = append(
         &mut store,
@@ -464,9 +466,11 @@ fn restart_marks_started_unknown_and_leaves_prepared_unexecuted() {
     assert_eq!(execution.disposition, CommandDisposition::Applied);
     let start_receipt = execution.outcome;
     assert_eq!(store.get_tool(started.id).unwrap().process, None);
+    assert_eq!(store.check_consistency().unwrap().started_tools, 1);
     drop(store);
     let mut store = Store::open(&path).unwrap();
     let recovered = store.recover_interrupted(30).unwrap();
+    assert_eq!(store.check_consistency().unwrap().started_tools, 0);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].state, RunState::Blocked);
     assert!(recovered[0].epoch > run.epoch);
@@ -914,13 +918,12 @@ fn rollback_between_projection_and_receipt_also_rolls_back_consumption() {
         }),
     });
     let sequence = store.last_event_sequence().unwrap();
-    let fault = Connection::open(&path).unwrap();
-    fault.execute_batch(&format!("CREATE TRIGGER fail_receipt BEFORE INSERT ON commands WHEN NEW.id = '{}' BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",request.id)).unwrap();
+    let fault = TriggerFault::fail_receipt(&path, request.id);
     assert!(store.execute(&request, 10).is_err());
     assert_eq!(store.last_event_sequence().unwrap(), sequence);
     assert_eq!(store.get_branch(child.active_branch).unwrap().head, None);
     assert_eq!(store.mailbox_cursor(child.id).unwrap().consumed, 0);
-    fault.execute_batch("DROP TRIGGER fail_receipt;").unwrap();
+    drop(fault);
     store.execute(&request, 11).unwrap();
     assert_eq!(store.last_event_sequence().unwrap(), sequence + 2);
     assert_eq!(store.mailbox_cursor(child.id).unwrap().consumed, 1);

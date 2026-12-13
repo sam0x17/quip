@@ -211,7 +211,9 @@ impl Pool {
     /// Sends a request on the control connection, opening it again if it
     /// broke. A request the daemon closed the connection on before answering
     /// is sent once more on a new connection, as journaled commands carry
-    /// their own IDs. The request runs in its own task: dropping the returned
+    /// their own IDs. A conditional retry pause is sent only once, since a
+    /// second attempt could find a new backoff. The request runs in its own
+    /// task: dropping the returned
     /// future stops the wait, never the request.
     pub async fn control(self: &Arc<Self>, action: ClientAction) -> Result<ServerResult, RpcError> {
         let pool = self.clone();
@@ -222,6 +224,11 @@ impl Pool {
                 if control.is_none() {
                     *control = Some(pool.open().await?);
                     fresh = true;
+                }
+                // A failed replay deliberately leaves an unbound connection
+                // for ping and keepalive. Never submit chat work on it.
+                if !matches!(action, ClientAction::Status) {
+                    pool.binding.check()?;
                 }
                 let result = control
                     .as_mut()
@@ -235,7 +242,10 @@ impl Pool {
                     Err(error) => daemon_error(error),
                 };
                 *control = None;
-                if fresh || error.code != RpcErrorCode::DaemonUnavailable {
+                if fresh
+                    || error.code != RpcErrorCode::DaemonUnavailable
+                    || matches!(action, ClientAction::CancelScheduledRetry { .. })
+                {
                     return Err(error);
                 }
             }
@@ -741,6 +751,32 @@ mod tests {
             pool.general().await.err().unwrap().code,
             RpcErrorCode::SessionUnavailable
         );
+    }
+
+    #[tokio::test]
+    async fn retry_abort_cannot_cross_a_failed_ephemeral_replay() {
+        let fixture = fixture();
+        let id = SessionId::new();
+        let (control, pid) = handshake(&fixture.paths, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let pool = Pool::new(
+            fixture.paths.clone(),
+            tuning(),
+            Binding::ephemeral(&session(id, 0), open_ephemeral(id), pid, 0),
+            control,
+        );
+        pool.control.lock().await.take();
+        fixture.daemon.refuse_replay(ErrorCode::Conflict);
+        pool.binding.check().unwrap();
+        let result = pool
+            .control(ClientAction::CancelScheduledRetry { session_id: id })
+            .await;
+        assert_eq!(result.unwrap_err().code, RpcErrorCode::SessionUnavailable);
+        assert!(matches!(
+            pool.control(ClientAction::Status).await.unwrap(),
+            ServerResult::Status { .. }
+        ));
     }
 
     #[tokio::test]

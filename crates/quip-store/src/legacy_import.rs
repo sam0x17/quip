@@ -187,7 +187,7 @@ impl Store {
                     ));
                 }
                 insert_receipt(&tx, request.command_id, &request_hash, &saved)?;
-                tx.commit()?;
+                crate::txn::commit(tx, "legacy_import.publish", self.path.as_deref())?;
                 return Ok(LegacyImportOutcome {
                     revision: saved,
                     applied: false,
@@ -243,7 +243,7 @@ impl Store {
         }
         let saved = publish(&tx, request, input, graph, latest.as_ref(), reconvert, now)?;
         insert_receipt(&tx, request.command_id, &request_hash, &saved)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "legacy_import.publish", self.path.as_deref())?;
         Ok(LegacyImportOutcome {
             revision: saved,
             applied: true,
@@ -406,7 +406,7 @@ impl Store {
                 true,
                 now,
             )?;
-            tx.commit()?;
+            crate::txn::commit(tx, "legacy_import.bind_environment", self.path.as_deref())?;
             return Ok(chat);
         }
         chat.environment = Some(environment);
@@ -425,7 +425,7 @@ impl Store {
             },
             now,
         )?;
-        tx.commit()?;
+        crate::txn::commit(tx, "legacy_import.bind_environment", self.path.as_deref())?;
         Ok(chat)
     }
 }

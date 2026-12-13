@@ -36,7 +36,7 @@
 //! brought it, so `abort` can wait until the run it paused stops working
 //! and its records are queued without holding a daemon connection.
 
-mod translate;
+pub(super) mod translate;
 
 pub(crate) use translate::{Delta, Manual, delta};
 

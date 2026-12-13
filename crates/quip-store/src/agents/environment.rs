@@ -29,7 +29,7 @@ impl BindingProblem {
             ErrorDetail::EnvironmentUnavailable { problem, .. } => {
                 Some(Self::Environment(*problem))
             }
-            ErrorDetail::Unknown => None,
+            ErrorDetail::StorageFull { .. } | ErrorDetail::Unknown => None,
         }
     }
 
@@ -100,7 +100,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let paused = pause(&tx, &limits, id, expected_revision, problem, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.pause_for_environment", self.path.as_deref())?;
         Ok(paused)
     }
 
@@ -120,7 +120,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let resumed = resume(&tx, &limits, id, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.resume_after_environment", self.path.as_deref())?;
         Ok(resumed)
     }
 

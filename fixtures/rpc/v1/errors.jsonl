@@ -1,0 +1,4 @@
+{"dir":"in","record":{"type":"unknown_command","id":"unknown_command"}}
+{"dir":"out","record":{"type":"response","id":"unknown_command","command":"unknown_command","success":false,"code":"unknown_command"}}
+{"dir":"in","record":"{"}
+{"dir":"out","record":{"type":"response","command":"parse","success":false,"code":"parse_error"}}

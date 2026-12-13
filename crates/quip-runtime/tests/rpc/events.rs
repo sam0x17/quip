@@ -576,8 +576,9 @@ async fn a_rewound_stream_replays_journal_events_and_the_runs_after_its_cursor()
         .call(json!({"id": "past", "type": "subscribe", "after": head + 1}))
         .await;
     failure(&past, "invalid_request");
-    host.send_all(&[json!({"id": "rewind", "type": "subscribe", "after": cursor})])
-        .await;
+    let mut commands = quip_test_support::rpc_fixture::inputs("resync-replay");
+    commands[0]["after"] = json!(cursor);
+    host.send_all(&commands).await;
     let (replayed, responses) = until(&mut host, settled).await;
     let response = match responses.as_slice() {
         [response] => response.clone(),
@@ -585,6 +586,9 @@ async fn a_rewound_stream_replays_journal_events_and_the_runs_after_its_cursor()
         _ => panic!("one response: {responses:?}"),
     };
     assert_eq!(data(&response), &json!({"cursor": cursor, "head": head}));
+    let mut replay = replayed.clone();
+    replay.push(response.clone());
+    quip_test_support::rpc_fixture::verify("resync-replay", &replay);
     assert_eq!(
         replayed[0],
         json!({"type": "resync", "reason": "replay", "cursor": cursor})

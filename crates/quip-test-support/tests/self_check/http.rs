@@ -544,6 +544,10 @@ async fn a_refused_endpoint_refuses_until_a_server_takes_its_port() {
         assert!(endpoint.ends_with("/v1/chat/completions"), "{endpoint}");
         let address = url_address(&endpoint);
         match TcpStream::connect(address).await {
+            // A listener can take the released port and close it during
+            // connect. A reset proves nothing about refusal. Try another
+            // port, still requiring a refusal and a successful round trip.
+            Err(error) if error.kind() == ErrorKind::ConnectionReset && attempt < 3 => continue,
             Err(error) => assert_eq!(error.kind(), ErrorKind::ConnectionRefused),
             // A parallel test or another process bound the released port
             // before the probe; try a new one.
@@ -566,4 +570,35 @@ async fn a_refused_endpoint_refuses_until_a_server_takes_its_port() {
         server.finish().await;
         break;
     }
+}
+
+#[tokio::test]
+async fn receive_leaves_the_socket_available_for_a_custom_reply() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = send(listener.local_addr().unwrap(), &post("/some?query", b"{}")).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let request = quip_test_support::http::receive(&mut socket).await;
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/some?query");
+    assert_eq!(request.header("Host"), Some("fixture"));
+    assert_eq!(request.json(), json!({}));
+    socket.write_all(b"ok").await.unwrap();
+    socket.shutdown().await.unwrap();
+    assert_eq!(
+        read_response(&mut client, Duration::from_secs(1)).await,
+        (b"ok".to_vec(), End::Eof)
+    );
+}
+
+#[tokio::test]
+#[should_panic(expected = "exceed")]
+async fn receive_rejects_an_oversized_declaration_before_reading_the_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _client = send(
+        listener.local_addr().unwrap(),
+        b"POST / HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n",
+    )
+    .await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    quip_test_support::http::receive(&mut socket).await;
 }

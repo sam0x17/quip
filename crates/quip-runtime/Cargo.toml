@@ -20,8 +20,13 @@ include = [
     # providers need the workspace; they run in CI, not from the package.
     "!tests/external_export.rs",
     "!tests/foreign_import.rs",
+    "!tests/failure_matrix.rs",
+    "!tests/failure_matrix/**",
     "!tests/read_pages.rs",
+    "!tests/real_shell.rs",
     "!tests/rpc_extensions.rs",
+    "!tests/rpc.rs",
+    "!tests/rpc/**",
     "!tests/session_transfer.rs",
     "!tests/turn_execution.rs",
     "!tests/turn_execution/**",
@@ -84,7 +89,7 @@ nix = { version = "0.30.1", default-features = false, features = ["time"] }
 
 [dev-dependencies]
 # The shared MCP fakes, for tests the package leaves out.
-quip-test-support = { path = "../quip-test-support" }
+quip-test-support = { path = "../quip-test-support", features = ["runtime"] }
 # Fault points in this crate's test builds only (quip_types::fault).
 quip-types = { workspace = true, features = ["fault-injection"] }
 tempfile.workspace = true

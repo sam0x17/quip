@@ -32,6 +32,8 @@ use support::*;
 mod ephemeral;
 #[path = "rpc/events.rs"]
 mod events;
+#[path = "rpc/fixtures.rs"]
+mod fixtures;
 #[path = "rpc/jobs.rs"]
 mod jobs;
 #[path = "rpc/reads.rs"]

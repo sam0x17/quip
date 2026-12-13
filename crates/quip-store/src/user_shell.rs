@@ -69,7 +69,7 @@ impl Store {
             "INSERT INTO user_shells(id, session_id, branch_id, state, record) VALUES (?1, ?2, ?3, 'running', ?4)",
             params![request.id.to_string(), session.id.to_string(), branch.id.to_string(), encoded],
         )?;
-        tx.commit()?;
+        crate::txn::commit(tx, "user_shell.start", self.path.as_deref())?;
         Ok(true)
     }
 
@@ -127,7 +127,7 @@ impl Store {
                 params![encoded, id.to_string()],
             )?;
         }
-        tx.commit()?;
+        crate::txn::commit(tx, "user_shell.bind", self.path.as_deref())?;
         Ok(())
     }
 
@@ -169,7 +169,7 @@ impl Store {
             params![encoded, id.to_string()],
         )?;
         publish_ready(&tx, record.request.branch_id, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "user_shell.finish", self.path.as_deref())?;
         Ok(())
     }
 }

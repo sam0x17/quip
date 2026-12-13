@@ -10,6 +10,7 @@ use quip_runtime::daemon_state::{
     is_draining,
 };
 use quip_runtime::prompt::UserPrompt;
+use quip_runtime::rpc::JsonStream;
 use quip_runtime::turn::{self, BlobChunks};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::*;
@@ -30,10 +31,19 @@ const PAGE_SIZE: u32 = 128;
 /// for a new chat's baseline and hash its folder's files.
 const TRUST_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Text,
+    /// Quip's versioned --json records.
+    Native,
+    /// The session header and session events of --mode json.
+    Session,
+}
+
 pub struct PrintOptions {
     pub selection: SessionSelection,
     pub prompt: UserPrompt,
-    pub json: bool,
+    pub format: Format,
     /// Report waits on stderr even when it is not a terminal.
     pub verbose: bool,
     /// The model and tool flags, applied to the selected chat before the
@@ -119,7 +129,8 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     options.prompt.validate_limits()?;
     let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut output = Output::new()?;
-    let mut status = StatusLines::new(options.json, options.verbose, io::stderr().is_terminal());
+    let native = options.format == Format::Native;
+    let mut status = StatusLines::new(native, options.verbose, io::stderr().is_terminal());
     // An update or restart of the user service leaves no daemon for a
     // while; print mode waits for the next one, saying so.
     let mut client = tokio::select! {
@@ -146,6 +157,7 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         session,
         ephemeral,
         command,
+        stream,
         notice,
     } = loop {
         let result = tokio::select! {
@@ -256,7 +268,8 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         output: Vec::new(),
         completed_barrier: None,
         completed_run: None,
-        header_pending: options.json,
+        header_pending: native || stream.is_some(),
+        stream,
         notices: Vec::new(),
         polled: false,
         wait: None,
@@ -291,7 +304,7 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
                 };
                 eprintln!("Pause requested for run {}; waiting for cleanup. Press Ctrl-C again to detach.", lease.run_id);
             }
-            result = monitor(&mut client, &mut progress, &mut output, options.json, &mut status) => {
+            result = monitor(&mut client, &mut progress, &mut output, native, &mut status) => {
                 // The daemon went away while the turn ran, as for an
                 // update: follow the turn from the next daemon, from the
                 // cursor already read.
@@ -307,7 +320,7 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
                             // A notice published after the last look is
                             // still shown; the daemon keeps a finished run's
                             // preview a while.
-                            let last = poll_preview(&mut client, &mut progress, &mut output, options.json, false);
+                            let last = poll_preview(&mut client, &mut progress, &mut output, native, false);
                             let _ = tokio::time::timeout(Duration::from_millis(500), last).await;
                         }
                         break;
@@ -329,7 +342,7 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         }
     }
     tokio::select! {
-        result = finish(&mut client, &progress, &mut output, options.json, user_interrupt) => result.map_err(|error| observation_error(error, user_interrupt))?,
+        result = finish(&mut client, &progress, &mut output, native, user_interrupt) => result.map_err(|error| observation_error(error, user_interrupt))?,
         _ = interrupts.recv() => {
             return Err(Box::new(PrintExitError::from_run(&progress.run, true, true)));
         }
@@ -535,6 +548,7 @@ struct Prepared {
     session: Session,
     ephemeral: bool,
     command: CommandRequest,
+    stream: Option<JsonStream>,
     /// The project trust notice for stderr.
     notice: Option<&'static str>,
 }
@@ -596,10 +610,16 @@ async fn select_and_prepare(
         })??,
     };
     let command = prepare_turn(client, &session, run_id, options.prompt.clone()).await?;
+    let stream = if options.format == Format::Session {
+        Some(JsonStream::prepare(client, &session).await?)
+    } else {
+        None
+    };
     Ok(Prepared {
         session,
         ephemeral,
         command,
+        stream,
         notice,
     })
 }
@@ -635,6 +655,7 @@ struct Progress {
     completed_barrier: Option<EventSequence>,
     completed_run: Option<Run>,
     header_pending: bool,
+    stream: Option<JsonStream>,
     /// The provider notices already shown (CP §3.4), each once.
     notices: Vec<String>,
     /// Whether a preview was asked for while the run was running.
@@ -655,20 +676,28 @@ async fn monitor(
     json: bool,
     status: &mut StatusLines,
 ) -> Result<()> {
+    // The first interrupt cancels this future. A submitted batch belongs
+    // to the writer until it acknowledges every record, including the last.
+    output.flush().await?;
     if progress.header_pending {
         progress.header_pending = false;
-        output
-            .json(serde_json::json!({
+        let header = match &progress.stream {
+            Some(stream) => stream.header(),
+            None => serde_json::json!({
                 "version":1,"type":"session_start","session_id":progress.session_id,
                 "run_id":progress.run.id,"lease":progress.lease,
-            }))
-            .await?;
+            }),
+        };
+        output.json(header).await?;
     }
     // A signal can interrupt a JSON write after its terminal event was already
     // applied. Reattachment must finish that attempt, even if another client has
     // since resumed this RunId with a new fencing epoch.
     if settled(progress.run.state) {
         return Ok(());
+    }
+    if progress.stream.is_some() {
+        return monitor_session(client, progress, output, status).await;
     }
     loop {
         let ServerResult::Events(events) = request(
@@ -687,10 +716,11 @@ async fn monitor(
             if event.sequence <= progress.after {
                 return Err("daemon event cursor did not advance".into());
             }
-            progress.after = event.sequence;
             if event.session_id != progress.session_id {
+                progress.after = event.sequence;
                 continue;
             }
+            progress.after = event.sequence;
             match &event.event {
                 Event::NodeAppended { node, .. } if node.branch_id == progress.run.branch_id => {
                     match &node.payload {
@@ -773,6 +803,59 @@ async fn monitor(
     }
 }
 
+/// Read a session's preview and journal together. A separate preview poll
+/// can return a later generation before its intervening tool events.
+async fn monitor_session(
+    client: &mut Client,
+    progress: &mut Progress,
+    output: &mut Output,
+    status: &mut StatusLines,
+) -> Result<()> {
+    loop {
+        let action = ClientAction::WaitEvents {
+            session_id: progress.session_id,
+            after: progress.after,
+            limit: PAGE_SIZE,
+            preview: Some(PreviewWatch {
+                run_id: progress.run.id,
+                after: progress.preview.clone(),
+            }),
+            wait_ms: 1_000,
+        };
+        let ServerResult::EventWait(wait) = request(client, action).await? else {
+            return Err("daemon returned the wrong session event page".into());
+        };
+        progress.polled = true;
+        for event in wait.events {
+            if event.sequence <= progress.after || event.session_id != progress.session_id {
+                return Err("daemon returned an invalid session event".into());
+            }
+            let stream = progress.stream.as_mut().expect("session output");
+            let records = stream.event(client, &event).await?;
+            progress.after = event.sequence;
+            if let Event::RunChanged(run) = event.event
+                && run.id == progress.run.id
+            {
+                progress.run = run;
+            }
+            output.records(records).await?;
+            if settled(progress.run.state) {
+                show_preview(wait.preview, progress, output, false, false).await?;
+                return Ok(());
+            }
+        }
+        if progress.after >= wait.session_head {
+            progress.after = wait.head.max(progress.after);
+            show_preview(wait.preview, progress, output, false, true).await?;
+        }
+        if status.follows_turn() {
+            status
+                .report(State::of_turn(&progress.run, progress.wait), output)
+                .await?;
+        }
+    }
+}
+
 /// Asks for the run's live preview and keeps what the run waits for from a
 /// new one: in JSON mode it is a `preview` record when `emit_preview`, and
 /// in every mode each provider notice it carries is shown once, as a
@@ -796,6 +879,16 @@ async fn poll_preview(
     else {
         return Err("daemon returned the wrong preview response".into());
     };
+    show_preview(preview, progress, output, json, emit_preview).await
+}
+
+async fn show_preview(
+    preview: Option<TurnPreview>,
+    progress: &mut Progress,
+    output: &mut Output,
+    json: bool,
+    emit_preview: bool,
+) -> Result<()> {
     let Some(preview) = preview.filter(|preview| preview.lease == progress.lease) else {
         return Ok(());
     };
@@ -806,6 +899,11 @@ async fn poll_preview(
     progress.wait = (preview.phase == TurnPhase::WaitingForModel)
         .then_some(preview.wait)
         .flatten();
+    if emit_preview && let Some(stream) = &mut progress.stream {
+        output
+            .records(stream.preview(&preview, progress.after))
+            .await?;
+    }
     if json && emit_preview {
         output.json(serde_json::json!({"version":1,"type":"preview","run_id":progress.run.id,"preview":preview})).await?;
     }
@@ -889,6 +987,9 @@ async fn finish(
     json: bool,
     user_interrupt: bool,
 ) -> Result<()> {
+    if progress.stream.is_some() {
+        return Ok(());
+    }
     if json {
         // A typed error before the end of a run that an unusable provider
         // blocked (EP §6.11).
@@ -949,9 +1050,12 @@ struct WriteTask {
     reply: oneshot::Sender<io::Result<()>>,
 }
 
-/// A slow pipe holds at most one queued record. A dedicated thread avoids
+/// A slow pipe holds at most one event batch. A dedicated thread avoids
 /// keeping Tokio's blocking pool alive indefinitely after client interruption.
-struct Output(mpsc::Sender<WriteTask>);
+struct Output {
+    sender: mpsc::Sender<WriteTask>,
+    pending: Option<oneshot::Receiver<io::Result<()>>>,
+}
 
 impl Output {
     fn new() -> io::Result<Self> {
@@ -970,22 +1074,83 @@ impl Output {
                     }
                 }
             })?;
-        Ok(Self(sender))
+        Ok(Self {
+            sender,
+            pending: None,
+        })
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        if let Some(result) = &mut self.pending {
+            result.await.map_err(|_| "stdout writer stopped")??;
+            self.pending = None;
+        }
+        Ok(())
     }
 
     async fn bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
+        self.flush().await?;
         let (reply, result) = oneshot::channel();
-        self.0
-            .send(WriteTask { bytes, reply })
-            .await
+        // Only one write may be outstanding. Submit and remember its
+        // acknowledgement without a cancellation point between them.
+        self.sender
+            .try_send(WriteTask { bytes, reply })
             .map_err(|_| "stdout writer stopped")?;
-        result.await.map_err(|_| "stdout writer stopped")??;
-        Ok(())
+        self.pending = Some(result);
+        self.flush().await
+    }
+
+    async fn records(&mut self, records: Vec<serde_json::Value>) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut bytes, &record)?;
+            bytes.push(b'\n');
+        }
+        self.bytes(bytes).await
     }
 
     async fn json(&mut self, value: serde_json::Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
         bytes.push(b'\n');
         self.bytes(bytes).await
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn interrupt_during_a_stalled_write_keeps_the_whole_terminal_batch() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let mut output = Output {
+            sender,
+            pending: None,
+        };
+        let records = vec![json!({"type":"agent_end"}), json!({"type":"agent_settled"})];
+        // As in the signal branch, drop the pending monitor future with
+        // the writer holding a partial record and the run already settled.
+        let task = tokio::select! {
+            result = output.records(records.clone()) => panic!("early write {result:?}"),
+            task = receiver.recv() => task.unwrap(),
+        };
+        assert!(output.pending.is_some());
+        let mut lines = task.bytes.split(|byte| *byte == b'\n');
+        for record in records {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(lines.next().unwrap()).unwrap(),
+                record
+            );
+        }
+        assert_eq!(lines.next(), Some(&[][..]));
+        assert!(lines.next().is_none());
+        task.reply.send(Ok(())).unwrap();
+        output.flush().await.unwrap();
+        assert!(output.pending.is_none());
+        assert!(receiver.try_recv().is_err());
     }
 }

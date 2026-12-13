@@ -22,7 +22,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let outcome = deliver(&tx, self.path.as_deref(), &limits, policy, request, now)?;
         if matches!(&outcome, ExternalMailOutcome::Accepted(receipt) if !receipt.duplicate) {
-            tx.commit()?;
+            crate::txn::commit(tx, "agent.deliver_external", self.path.as_deref())?;
         }
         Ok(outcome)
     }

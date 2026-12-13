@@ -89,7 +89,7 @@ impl Store {
                 sql_integer(outcome.last_event)?
             ],
         )?;
-        tx.commit()?;
+        crate::txn::commit(tx, "goal.operation", self.path.as_deref())?;
         Ok(GoalOperationExecution {
             outcome,
             disposition: CommandDisposition::Applied,

@@ -461,17 +461,19 @@ impl StepProcess {
         limits: Limits,
     ) -> Result<Self, LaunchError> {
         let mut child = spawn_retrying(|| {
-            tokio::process::Command::new(&command.program)
-                .args(&command.args)
-                .env_clear()
-                .envs(command.env.iter().map(|(name, value)| (name, value)))
-                .current_dir(&command.cwd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0)
-                .kill_on_drop(false)
-                .spawn()
+            quip_types::spawning::exclusive(|| {
+                tokio::process::Command::new(&command.program)
+                    .args(&command.args)
+                    .env_clear()
+                    .envs(command.env.iter().map(|(name, value)| (name, value)))
+                    .current_dir(&command.cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .process_group(0)
+                    .kill_on_drop(false)
+                    .spawn()
+            })
         })
         .await
         .map_err(|error| LaunchError::Start(error.kind()))?;

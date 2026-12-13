@@ -388,3 +388,116 @@ async fn abort_keeps_the_queue_which_clear_queue_takes_and_resume_run_goes_on() 
     assert_eq!(host.close().await, RpcExit::InputClosed);
     daemon.stop().await;
 }
+
+/// Send an actual HTTP failure through the model client. A new request
+/// after the scheduled delay should belong to the original prompt.
+async fn rate_limit(listener: &TcpListener) {
+    let (mut stream, body) = requested(listener).await;
+    assert_eq!(user_texts(&body), ["Try once more"]);
+    let error = r#"{"error":{"message":"capacity busy","type":"rate_limit_error"}}"#;
+    let header = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
+        error.len()
+    );
+    bounded(stream.write_all(header.as_bytes())).await.unwrap();
+    bounded(stream.shutdown()).await.unwrap();
+}
+
+async fn retry_fixture(delay_ms: u64) -> (Fixture, TcpListener, Daemon, Host, Vec<Value>) {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let policy = quip_runtime::RetryPolicy {
+        base_delay_ms: delay_ms,
+        max_delay_ms: delay_ms,
+        ..quip_runtime::RetryPolicy::BASELINE
+    };
+    let (daemon, mut client) = fixture.start_with_retry(&endpoint, None, policy).await;
+    let (_, mut host) = saved_chat(&fixture, &mut client).await;
+    host.send_all(&quip_test_support::rpc_fixture::inputs("retry"))
+        .await;
+    rate_limit(&listener).await;
+    let records = through(&mut host, |record| record["type"] == "auto_retry_start").await;
+    let retry = records.last().unwrap();
+    assert_eq!(retry["attempt"], 1);
+    assert!(retry["maxAttempts"].as_u64().unwrap() >= 1);
+    assert!(retry["delayMs"].as_u64().unwrap() > 0);
+    assert!(retry["errorMessage"].is_string());
+    let end = records
+        .iter()
+        .find(|record| record["type"] == "agent_end")
+        .unwrap();
+    assert_eq!(end["willRetry"], true);
+    assert!(!records.iter().any(settled));
+    (fixture, listener, daemon, host, records)
+}
+
+#[tokio::test]
+async fn an_http_429_then_success_retries_the_prompt_and_settles_once() {
+    let (_fixture, listener, daemon, mut host, mut records) = retry_fixture(50).await;
+    let (mut stream, body) = requested(&listener).await;
+    assert_eq!(user_texts(&body), ["Try once more"]);
+    reply(&mut stream, "Recovered").await;
+    records.extend(through(&mut host, settled).await);
+    quip_test_support::rpc_fixture::verify("retry", &records);
+    let lifecycle = kinds(&records)
+        .into_iter()
+        .filter(|kind| kind.starts_with("agent_") || kind.starts_with("auto_retry_"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lifecycle,
+        [
+            "agent_start",
+            "agent_end",
+            "auto_retry_start",
+            "agent_start",
+            "auto_retry_end",
+            "agent_end",
+            "agent_settled"
+        ]
+    );
+    let end = records
+        .iter()
+        .find(|record| record["type"] == "auto_retry_end")
+        .unwrap();
+    assert_eq!(end["success"], true);
+    assert_eq!(end["attempt"], 1);
+    let ping = host.call(json!({"id":"check","type":"ping"})).await;
+    assert_eq!(ping["success"], true);
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn abort_retry_cancels_a_real_backoff_and_leaves_the_next_prompt_alone() {
+    let (_fixture, listener, daemon, mut host, mut records) = retry_fixture(30_000).await;
+    let (response, events) = host
+        .call_among_events(json!({"id":"cancel","type":"abort_retry"}))
+        .await;
+    assert_eq!(response["success"], true, "{response}");
+    records.extend(events);
+    if !records.iter().any(settled) {
+        records.extend(through(&mut host, settled).await);
+    }
+    let ends = records
+        .iter()
+        .filter(|record| record["type"] == "auto_retry_end")
+        .collect::<Vec<_>>();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["attempt"], 1);
+    assert_eq!(ends[0]["success"], false);
+    assert_eq!(ends[0]["finalError"], "Retry cancelled");
+    assert_eq!(records.iter().filter(|record| settled(record)).count(), 1);
+    host.send_all(&[json!({"id":"next","type":"prompt","message":"New turn"})])
+        .await;
+    let (mut stream, body) = requested(&listener).await;
+    assert_eq!(user_texts(&body).last().unwrap(), "New turn");
+    let (response, _) = host
+        .call_among_events(json!({"id":"noop","type":"abort_retry"}))
+        .await;
+    assert_eq!(response["success"], true);
+    reply(&mut stream, "Done").await;
+    let next = through(&mut host, settled).await;
+    assert_eq!(next.last().unwrap()["aborted"], false);
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    daemon.stop().await;
+}

@@ -732,8 +732,19 @@ impl<'a> ProviderUnavailable<'a> {
     }
 }
 
+/// Values in effect for queued input and failed model requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnPreferences {
+    pub steering: crate::QueueMode,
+    pub follow_up: crate::QueueMode,
+    pub auto_retry: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatModelState {
+    /// Live delivery and retry preferences. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_preferences: Option<ChatTurnPreferences>,
     pub session_id: SessionId,
     pub preferences: ChatModelPreferences,
     pub models: Vec<ChatModel>,
@@ -917,6 +928,7 @@ mod tests {
     #[test]
     fn saved_level_fields_keep_their_spelling_and_older_clients_ignore_them() {
         let state = ChatModelState {
+            turn_preferences: None,
             session_id: SessionId::new(),
             preferences: ChatModelPreferences {
                 revision: 2,

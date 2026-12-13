@@ -120,6 +120,12 @@ pub fn with_refused_then(
             Refused::MissingValue(flag) if flag == "--name" || flag == "-n" => {
                 "--name requires a value".to_owned()
             }
+            Refused::MissingValue(flag) if flag == "--mode" => {
+                "--mode requires text, json, or rpc".to_owned()
+            }
+            Refused::InvalidValue { flag, value } if flag == "--mode" => {
+                format!(r#"Invalid mode "{value}". Valid values: text, json, rpc"#)
+            }
             Refused::MissingValue(flag) if flag == "--tui-mode" => {
                 "--tui-mode requires regular or fullscreen".to_owned()
             }
@@ -176,11 +182,28 @@ pub fn print(diagnostics: &[Diagnostic]) {
 /// exits 1: a message with its own `Error: ` prefix or none, possibly over
 /// several lines. `main` prints it and exits 1.
 #[derive(Debug)]
-pub struct Failure(String);
+pub struct Failure {
+    message: String,
+    missing_session: bool,
+}
 
 impl Failure {
     pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            missing_session: false,
+        }
+    }
+
+    pub fn no_session(reference: &str) -> Self {
+        Self {
+            message: format!("No session found matching '{reference}'"),
+            missing_session: true,
+        }
+    }
+
+    pub fn missing_session(&self) -> bool {
+        self.missing_session
     }
 
     /// The text when the working directory was removed under the process.
@@ -196,7 +219,7 @@ impl Failure {
 
     /// Each line is colored on its own, as chalk colors a message with line breaks.
     fn styled(&self, color: bool) -> String {
-        let text = crate::terminal_safe(&self.0);
+        let text = crate::terminal_safe(&self.message);
         if !color {
             return text;
         }
@@ -209,7 +232,7 @@ impl Failure {
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 

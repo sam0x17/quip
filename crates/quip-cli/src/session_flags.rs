@@ -196,9 +196,7 @@ async fn lookup(
     {
         return Ok(chat);
     }
-    Err(Missed::Stop(Box::new(Failure::new(format!(
-        "No session found matching '{reference}'"
-    )))))
+    Err(Missed::Stop(Box::new(Failure::no_session(reference))))
 }
 
 /// The ephemeral chat with this ID, while it runs.

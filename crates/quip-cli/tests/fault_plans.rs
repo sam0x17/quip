@@ -1,10 +1,6 @@
-//! How the `quip` binary treats fault plans. A workspace test build enables
-//! `quip-types/fault-injection`, and CI runs these tests only in that build.
-//! A lone `cargo test -p quip-cli --test fault_plans` builds `quip` without
-//! the feature and runs the other half, which CI does not: there the shipped
-//! binary's behavior rests on CI's dependency-tree check that no ordinary
-//! build enables the feature, and on the `quip-types` tests without it, which
-//! show that every point is then inert and nothing reads the plan.
+//! How the test build of the CLI treats fault plans. Its development
+//! dependency enables fault injection. The dependency-tree check and the
+//! installed CLI rehearsal cover ordinary builds.
 
 use quip_test_support::{bounded, process::ChildGuard};
 use std::{

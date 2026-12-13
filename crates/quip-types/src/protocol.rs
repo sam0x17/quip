@@ -578,6 +578,11 @@ pub enum ClientAction {
     ResumeTurn(Box<CommandRequest>),
     /// Runtime accepts exactly RequestRunPause, then signals cancellation.
     CancelTurn(Box<CommandRequest>),
+    /// Pause only a backoff that is still scheduled when the journal
+    /// applies the request. Replies with the paused run, or ActiveRun(None).
+    CancelScheduledRetry {
+        session_id: SessionId,
+    },
     GoalCommand(Box<GoalRequest>),
     GetGoal {
         session_id: SessionId,
@@ -1044,6 +1049,23 @@ impl ProtocolError {
         }
     }
 
+    /// This needs user action. Automatic retries for a busy daemon cannot
+    /// make a full device writable.
+    pub fn storage_full(area: StorageArea) -> Self {
+        let target = match area {
+            StorageArea::Journal => "journal",
+            StorageArea::Blobs => "chat files",
+            StorageArea::Environment => "chat environment",
+            StorageArea::Settings => "settings",
+            StorageArea::Other => "data",
+        };
+        Self::new(
+            ErrorCode::Internal,
+            format!("No space left on device while writing the {target}. Free space, then retry."),
+        )
+        .with_detail(ErrorDetail::StorageFull { area })
+    }
+
     pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
         self.detail = Some(detail);
         self
@@ -1136,6 +1158,8 @@ pub struct ContextMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ErrorDetail {
+    /// The write could not be persisted. Free space before retrying.
+    StorageFull { area: StorageArea },
     /// The directory the chat would run in does not exist: its override when
     /// it has one, else its stored `cwd`.
     MissingWorkingDirectory {
@@ -1154,6 +1178,18 @@ pub enum ErrorDetail {
     },
     #[serde(other)]
     Unknown,
+}
+
+/// Which storage needs attention. Never carries private paths or file names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageArea {
+    Journal,
+    Blobs,
+    Environment,
+    Settings,
+    #[serde(other)]
+    Other,
 }
 
 /// What is wrong with a chat's environment snapshot.

@@ -797,7 +797,7 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. } | ClientAction::ListChatModels)
+                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::CancelScheduledRetry { .. } | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. } | ClientAction::ListChatModels)
                         || matches!(&control.action, ClientAction::BranchSummary(action)
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -1422,7 +1422,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     };
                     let reference = blobs
                         .put(bytes.as_slice(), media_type, limit as u64)
-                        .map_err(store_error)?;
+                        .map_err(|error| {
+                            if error.is_storage_full() {
+                                ProtocolError::storage_full(quip_types::StorageArea::Blobs)
+                            } else {
+                                store_error(error)
+                            }
+                        })?;
                     Ok(ServerResult::StoredBlob(reference))
                 })
                 .await
@@ -1441,6 +1447,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ClientAction::StartTurn(_)
                     | ClientAction::ResumeTurn(_)
                     | ClientAction::CancelTurn(_)
+                    | ClientAction::CancelScheduledRetry { .. }
                     | ClientAction::GoalCommand(_)
                     | ClientAction::GetMcpStatus
                     | ClientAction::GetExtensionStatus
@@ -1655,6 +1662,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             _ => None,
         },
         ClientAction::GetChatModels { session_id }
+        | ClientAction::CancelScheduledRetry { session_id }
         | ClientAction::CheckProvider { session_id, .. }
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
@@ -1822,6 +1830,7 @@ fn dispatch(
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
+        | ClientAction::CancelScheduledRetry { .. }
         | ClientAction::GetMcpStatus
         | ClientAction::GetExtensionStatus
         | ClientAction::ListExtensionCommands { .. }

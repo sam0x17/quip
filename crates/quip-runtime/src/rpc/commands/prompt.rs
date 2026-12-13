@@ -193,8 +193,10 @@ fn not_running(message: &str) -> RpcError {
     RpcError::new(RpcErrorCode::NotRunning, message)
 }
 
-/// The answer to a prompt in a chat whose blocked turn goes on with
-/// `resume_run`, with the reason it is blocked.
+// Both conflict replies can acquire more specific recovery instructions
+// after we inspect the unfinished run's tool calls.
+const RESUME_HINT: &str = "; send resume_run to continue it.";
+
 fn blocked(run: &Run) -> RpcError {
     let reason = run
         .reason
@@ -202,7 +204,7 @@ fn blocked(run: &Run) -> RpcError {
         .map(|reason| format!(": {reason}"))
         .unwrap_or_default();
     conflict(&format!(
-        "The unfinished turn is blocked{reason}; send resume_run to continue it."
+        "The unfinished turn is blocked{reason}{RESUME_HINT}"
     ))
 }
 
@@ -214,7 +216,7 @@ fn not_replaced(error: &RpcError) -> RpcError {
         .strip_prefix("conflict: ")
         .unwrap_or(&error.message);
     conflict(&format!(
-        "An unfinished turn cannot be replaced: {reason}; send resume_run to continue it."
+        "An unfinished turn cannot be replaced: {reason}{RESUME_HINT}"
     ))
 }
 
@@ -295,7 +297,17 @@ async fn unless_unsettled(pool: &Arc<Pool>, run: Option<&Run>, error: RpcError) 
     }
     match unknown_tools(pool, run.id).await {
         Ok(unknown) if !unknown.is_empty() => {
-            unsettled(run.id, &unknown, pool.binding.ephemeral_chat())
+            let mut hint = unsettled(run.id, &unknown, pool.binding.ephemeral_chat());
+            // Keep the refusal, including a daemon conflict that may give
+            // more detail. A plain resume would still fail at this point.
+            let reason = error
+                .message
+                .strip_suffix(RESUME_HINT)
+                .unwrap_or(&error.message);
+            if reason != "The unfinished turn is blocked" {
+                hint.message = format!("{reason}\n{}", hint.message);
+            }
+            hint
         }
         // A failed look leaves the refusal as it was.
         _ => error,
@@ -913,6 +925,36 @@ async fn active_run(pool: &Arc<Pool>) -> Result<Option<Run>, RpcError> {
     }
 }
 
+/// A retry abort leaves other work, including an ordinary wait, alone.
+pub(super) async fn abort_retry(shared: &Arc<Shared>, ticket: &Ticket) -> super::Outcome {
+    let pool = shared.pool();
+    pool.binding.check()?;
+    let _guard = shared.turns.gate.write().await;
+    ticket.submit()?;
+    let session_id = pool.binding.session_id;
+    match pool
+        .control(ClientAction::CancelScheduledRetry { session_id })
+        .await?
+    {
+        ServerResult::ActiveRun(_) => Ok(Data::None),
+        _ => Err(unexpected("scheduled retry")),
+    }
+}
+
+async fn pause(pool: &Arc<Pool>, run: &Run) -> Result<(), RpcError> {
+    if run.pause_requested {
+        return Ok(());
+    }
+    let command = Command::RequestRunPause { lease: run.lease() };
+    let action = ClientAction::CancelTurn(Box::new(CommandRequest::new(command)));
+    match pool.control(action).await {
+        Ok(_) => Ok(()),
+        // Another client may have paused or resumed the run first.
+        Err(error) if error.code == RpcErrorCode::Conflict => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Stops what `abort` stops, without waiting for the turn: cancels the
 /// prompts, queued messages and resumes that have not sent their command,
 /// stops this process's compactions of the chat, waits for the starts and
@@ -929,18 +971,8 @@ pub(crate) async fn stop(shared: &Arc<Shared>, before: u64) -> Result<Stopped, R
     let gate = shared.turns.gate.write().await;
     let floor = session_head(&pool).await?;
     let run = active_run(&pool).await?.filter(|run| working(run.state));
-    if let Some(run) = &run
-        && !run.pause_requested
-    {
-        let pause = Command::RequestRunPause { lease: run.lease() };
-        let pause = ClientAction::CancelTurn(Box::new(CommandRequest::new(pause)));
-        match pool.control(pause).await {
-            Ok(_) => {}
-            // The turn ended, or was resumed or paused by another client,
-            // first: the wait below sees which.
-            Err(error) if error.code == RpcErrorCode::Conflict => {}
-            Err(error) => return Err(error),
-        }
+    if let Some(run) = &run {
+        pause(&pool, run).await?;
     }
     drop(gate);
     Ok(Stopped {

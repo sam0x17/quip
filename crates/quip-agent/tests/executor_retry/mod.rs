@@ -1130,9 +1130,7 @@ async fn only_model_failures_carry_a_failure_record() {
     enable_retry(&mut fixture, Arc::new(TestClock::default()));
     let cancellation = Cancellation::new();
     let cancel = async {
-        while server.sent_count.load(Ordering::SeqCst) < 1 {
-            server.sent.notified().await;
-        }
+        server.http.wait_for_replies(1).await;
         cancellation.cancel();
     };
     let (outcome, ()) = tokio::join!(run(&fixture, cancellation.clone()), cancel);

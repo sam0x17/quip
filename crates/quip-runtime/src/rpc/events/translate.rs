@@ -140,6 +140,7 @@ impl ManualCompaction {
 
 struct RunTrack {
     id: RunId,
+    retry_attempt: Option<u32>,
     epoch: u64,
     state: RunState,
 }
@@ -238,6 +239,13 @@ pub(crate) struct Translator {
     notices: (Option<RunLease>, Vec<String>),
 }
 
+fn live_retry(run: &Run) -> Option<u32> {
+    run.model_retry
+        .as_ref()
+        .filter(|retry| retry.is_live())
+        .map(|retry| retry.attempt)
+}
+
 fn retry_scheduled(run: &Run) -> bool {
     run.state == RunState::Waiting
         && run
@@ -326,6 +334,7 @@ impl Translator {
         if let Some(run) = run {
             translator.run = Some(RunTrack {
                 id: run.id,
+                retry_attempt: live_retry(&run),
                 epoch: run.epoch,
                 state: run.state,
             });
@@ -751,11 +760,34 @@ impl Translator {
             .run
             .replace(RunTrack {
                 id: run.id,
+                retry_attempt: live_retry(run),
                 epoch: run.epoch,
                 state: run.state,
             })
-            .filter(|track| track.id == run.id)
-            .map(|track| (track.state, track.epoch));
+            .filter(|track| track.id == run.id);
+        // Several run snapshots can describe the same attempt. Only its
+        // transition out of a live retry closes the retry in the stream.
+        if let Some(attempt) = was.as_ref().and_then(|track| track.retry_attempt) {
+            match &run.model_retry {
+                None => self.session(
+                    "auto_retry_end",
+                    json!({"success": true, "attempt": attempt}),
+                ),
+                Some(retry) if !retry.is_live() => {
+                    let error = match retry.status {
+                        ModelRetryStatus::Cancelled => "Retry cancelled",
+                        ModelRetryStatus::Interrupted => "Retry interrupted",
+                        _ => &retry.error,
+                    };
+                    self.session(
+                        "auto_retry_end",
+                        json!({"success": false, "attempt": attempt, "finalError": error}),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let was = was.map(|track| (track.state, track.epoch));
         let ours = self.live_run() == Some(run.id);
         match run.state {
             RunState::Running => {
@@ -782,6 +814,19 @@ impl Translator {
                 if ours {
                     self.close_turn();
                     self.end_agent(true, false, false);
+                    if let Some(retry) = &run.model_retry
+                        && let ModelRetryStatus::Scheduled { delay_ms, .. } = retry.status
+                    {
+                        self.session(
+                            "auto_retry_start",
+                            json!({
+                                "attempt": retry.attempt,
+                                "maxAttempts": retry.max_attempts,
+                                "delayMs": delay_ms,
+                                "errorMessage": retry.error,
+                            }),
+                        );
+                    }
                 }
             }
             RunState::Waiting => {

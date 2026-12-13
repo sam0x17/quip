@@ -44,16 +44,18 @@ impl CommandRunner for SystemCommandRunner {
                     "invalid manager command bounds".into(),
                 ));
             }
-            let mut child = tokio::process::Command::new(command.program)
-                .args(command.arguments)
-                .current_dir(command.working_directory)
-                .env_clear()
-                .envs(command.environment)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
+            let mut child = quip_types::spawning::exclusive(|| {
+                tokio::process::Command::new(command.program)
+                    .args(command.arguments)
+                    .current_dir(command.working_directory)
+                    .env_clear()
+                    .envs(command.environment)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+            })?;
             let stdout = child
                 .stdout
                 .take()

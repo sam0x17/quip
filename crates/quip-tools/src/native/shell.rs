@@ -936,7 +936,7 @@ impl BackgroundJob {
 pub struct SpooledJob {
     process: OwnedProcess,
     spool: super::Spool,
-    spooler: Option<Child>,
+    spooler: Option<tokio::process::Child>,
     identity: ProcessIdentity,
     command: String,
     deadline: Instant,
@@ -984,16 +984,29 @@ impl SpooledJob {
                     return None;
                 }
                 _ = sleep_until(self.deadline) => break Stop::TimedOut,
+                // Only a restarted daemon has to infer completion from
+                // the file lock. This daemon can await its own helper.
+                status = async {
+                    match &mut self.spooler {
+                        Some(child) => child.wait().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.spooler = None;
+                    if !status.is_ok_and(|exit| exit.success()) {
+                        break Stop::CaptureFailed;
+                    }
+                    if self.shell_exited {
+                        break Stop::Finished;
+                    }
+                }
                 _ = poll.tick() => {
-                    self.reap_spooler();
                     match self.process.exited() {
                         Ok(exited) => self.shell_exited |= exited,
                         Err(_) => break Stop::CaptureFailed,
                     }
-                    match self.spool.complete() {
-                        Ok(true) if self.shell_exited => break Stop::Finished,
-                        Ok(_) => {}
-                        Err(_) => break Stop::CaptureFailed,
+                    if self.shell_exited && self.spooler.is_none() {
+                        break Stop::Finished;
                     }
                     if self.spool.len().is_ok_and(|length| length >= self.limit) {
                         break Stop::OutputLimit;
@@ -1017,22 +1030,17 @@ impl SpooledJob {
                 }
             }
         }
-        // Wait briefly for every holder of the output to close it.
-        let drain_deadline = Instant::now() + DRAIN_TIMEOUT;
-        while !self.spool.complete().unwrap_or(false) {
-            if Instant::now() >= drain_deadline {
-                notes.push(
+        // The helper exits after EOF and the last write. Wait for that
+        // event directly. A descendant outside the group can keep its
+        // output open past the deadline, so never wait without a bound.
+        if let Some(mut spooler) = self.spooler.take() {
+            match wait_for_spooler(&mut spooler, DRAIN_TIMEOUT).await {
+                Ok(Some(status)) if status.success() => {}
+                Ok(None) => notes.push(
                     "A process outside the stopped group may still hold its output.".to_owned(),
-                );
-                break;
+                ),
+                _ => notes.push("The job's output could not be saved completely.".to_owned()),
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-        if let Some(mut spooler) = self.spooler.take()
-            && !spooler.try_wait().is_ok_and(|status| status.is_some())
-        {
-            // It ends once that holder closes the pipe; reap it then.
-            std::thread::spawn(move || spooler.wait());
         }
         let exit_code = match self.process.reap() {
             Ok(status) => Some(exit_code(status)),
@@ -1075,13 +1083,19 @@ impl SpooledJob {
         // The spooler runs on; whoever outlives this daemon reaps it.
         drop(self.spooler.take());
     }
+}
 
-    fn reap_spooler(&mut self) {
-        if let Some(spooler) = &mut self.spooler
-            && spooler.try_wait().is_ok_and(|status| status.is_some())
-        {
-            self.spooler = None;
-        }
+/// The child is never killed on drop. On timeout Tokio reaps it when
+/// the last process holding the output pipe closes it.
+async fn wait_for_spooler(
+    child: &mut tokio::process::Child,
+    limit: Duration,
+) -> io::Result<Option<ExitStatus>> {
+    match tokio::time::timeout(limit, child.wait()).await {
+        Ok(status) => status.map(Some),
+        // The reactor may wake after the timer even though the child has
+        // already exited. Check once without blocking before reporting it.
+        Err(_) => child.try_wait(),
     }
 }
 
@@ -1358,6 +1372,42 @@ pub(super) fn parse_linux_stat(raw: &[u8]) -> io::Result<LinuxStat> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn spool_drain_waits_for_eof_and_leaves_a_live_writer_alone_on_timeout() {
+        use super::*;
+        let mut child = quip_types::spawning::exclusive(|| {
+            tokio::process::Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+        })
+        .unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        assert!(
+            wait_for_spooler(&mut child, Duration::from_millis(10))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        writer.write_all(b"last chunk").await.unwrap();
+        drop(writer);
+        assert!(
+            wait_for_spooler(&mut child, Duration::from_secs(5))
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            wait_for_spooler(&mut child, Duration::ZERO)
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+
     #[test]
     fn terminal_leader_inspection_is_separate_from_forced_cleanup() {
         use super::*;

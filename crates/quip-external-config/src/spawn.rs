@@ -456,7 +456,7 @@ const BUSY_ATTEMPTS: u64 = 5;
 pub(crate) fn spawn_retrying_busy(command: &mut Command) -> io::Result<Child> {
     let mut attempt = 1;
     loop {
-        match command.spawn() {
+        match quip_types::spawning::exclusive(|| command.spawn()) {
             Err(error)
                 if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < BUSY_ATTEMPTS =>
             {

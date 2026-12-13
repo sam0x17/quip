@@ -15,13 +15,7 @@ use quip_runtime::{
 };
 use quip_types::*;
 use serde_json::json;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 use tokio::time::sleep;
 
 // The extension tests use part of the shared harness.
@@ -30,43 +24,7 @@ use tokio::time::sleep;
 mod support;
 use support::*;
 
-fn hello_extension() -> PathBuf {
-    static BINARY: OnceLock<PathBuf> = OnceLock::new();
-    static BUILD: Mutex<()> = Mutex::new(());
-    let _build = BUILD.lock().unwrap_or_else(|error| error.into_inner());
-    BINARY
-        .get_or_init(|| {
-            if let Some(path) = std::env::var_os("QUIP_TEST_HELLO_EXTENSION") {
-                return path.into();
-            }
-            let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            // A relative target directory is made absolute against the
-            // workspace, where the build runs.
-            let target = std::env::var_os("CARGO_TARGET_DIR")
-                .map(|dir| workspace.join(dir))
-                .unwrap_or_else(|| workspace.join("target"))
-                .join("hello-extension-fixture");
-            let status = std::process::Command::new(option_env!("CARGO").unwrap_or("cargo"))
-                .current_dir(&workspace)
-                .args([
-                    "build",
-                    "--quiet",
-                    "--locked",
-                    "--offline",
-                    "-p",
-                    "quip-hello-extension",
-                    "--target-dir",
-                ])
-                .arg(&target)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status()
-                .expect("cargo must be available to build the example extension");
-            assert!(status.success(), "building quip-hello-extension failed");
-            fs::canonicalize(target.join("debug/quip-hello-extension")).unwrap()
-        })
-        .clone()
-}
+use quip_test_support::fixture_bin::hello_extension;
 
 /// Enables the hello extension with `args` before the daemon starts.
 fn configure(fixture: &Fixture, args: &[&str]) {
