@@ -252,7 +252,11 @@ struct Inventory {
     next: Option<Arc<GenerationCapacity>>,
     /// The models it adds, as chats list them.
     added: Vec<ChatModel>,
-    /// When a request first waited for one of them.
+    /// The requests that wait for one of them now. Each holds a
+    /// [`Waiter`], which counts it until its wait ends, however it ends.
+    waiters: usize,
+    /// When the first of the requests waiting now began to wait; `None`
+    /// once none waits.
     wanted_since: Option<Instant>,
     /// A swap the engine refused as busy is tried again from here.
     retry_at: Option<Instant>,
@@ -269,6 +273,7 @@ impl Inventory {
         Self {
             next: None,
             added: Vec::new(),
+            waiters: 0,
             wanted_since: None,
             retry_at: None,
             deferred: None,
@@ -276,11 +281,40 @@ impl Inventory {
         }
     }
 
+    /// Forget the added models. The requests still waiting stay counted:
+    /// each looks again and stops waiting.
     fn clear(&mut self) {
         *self = Self {
+            waiters: self.waiters,
+            wanted_since: self.wanted_since,
             swap_wait: self.swap_wait,
             ..Self::new()
         };
+    }
+}
+
+/// Counts a request that waits for a model only the next generation
+/// serves, from its first look until its wait ends: it got a route, or
+/// its turn was cancelled and the wait dropped. The last one to leave
+/// clears the wait's start, so a swap waits for its drain point again.
+struct Waiter<'a>(&'a EngineRoutes);
+
+impl<'a> Waiter<'a> {
+    fn enter(routes: &'a EngineRoutes) -> Self {
+        let mut inventory = routes.inventory();
+        inventory.waiters += 1;
+        inventory.wanted_since.get_or_insert_with(Instant::now);
+        Self(routes)
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut inventory = self.0.inventory();
+        inventory.waiters -= 1;
+        if inventory.waiters == 0 {
+            inventory.wanted_since = None;
+        }
     }
 }
 
@@ -303,7 +337,9 @@ pub(crate) enum SwapCheck {
 pub(crate) enum SwapEnd {
     /// The new generation serves them.
     Swapped,
-    /// Nothing changed, as there was nothing to add.
+    /// Nothing changed: nothing was to be added, the drain point passed
+    /// before the swap began, or the requests that waited for the added
+    /// models went away while it waited for the others to finish.
     Unchanged,
     /// Nothing changed, as the engine did not drain in time; the swap is
     /// tried again shortly.
@@ -585,7 +621,8 @@ impl EngineRoutes {
     /// (design section 7.3): due at a drain point, when no request runs or
     /// waits on the engine and either no model is loaded or a request waits
     /// for an added model; or once such a request has waited the whole
-    /// bound, when the swap takes a request boundary.
+    /// bound, when the swap takes a request boundary. Only a request that
+    /// still waits counts: one whose turn was cancelled does not.
     pub(crate) fn swap_check(&self) -> SwapCheck {
         let (wanted_since, swap_wait) = {
             let inventory = self.inventory();
@@ -598,20 +635,27 @@ impl EngineRoutes {
                     SwapCheck::Waiting
                 };
             }
-            (inventory.wanted_since, inventory.swap_wait)
+            let wanted_since = inventory.wanted_since.filter(|_| inventory.waiters > 0);
+            (wanted_since, inventory.swap_wait)
         };
         if self.current.lock().expect("engine routes mutex").is_none() {
             // A stopped engine serves them when it starts.
             return SwapCheck::None;
         }
         let drained = self.local_activity() == (0, 0);
-        if drained && (wanted_since.is_some() || self.resident().is_none())
+        if drained && self.swap_wanted()
             || wanted_since.is_some_and(|since| since.elapsed() >= swap_wait)
         {
             SwapCheck::Due
         } else {
             SwapCheck::Waiting
         }
+    }
+
+    /// Whether a swap gains anything now: a request waits for an added
+    /// model, or no model is loaded, so no chat reloads its model for it.
+    fn swap_wanted(&self) -> bool {
+        self.inventory().waiters > 0 || self.resident().is_none()
     }
 
     /// The swap changed nothing for `reason`, and is tried again shortly.
@@ -634,7 +678,7 @@ impl EngineRoutes {
     }
 
     /// Whether a request for `model` waits for the next generation, which
-    /// adds it. The first such request starts the swap's bound.
+    /// adds it. The first such request to wait starts the swap's bound.
     fn waits_for_next(&self, model: &str) -> bool {
         let served = self
             .current
@@ -642,15 +686,7 @@ impl EngineRoutes {
             .expect("engine routes mutex")
             .as_ref()
             .is_none_or(|generation| generation.capacity.serves(model));
-        if served {
-            return false;
-        }
-        let mut inventory = self.inventory();
-        if !inventory.added.iter().any(|row| row.id == model) {
-            return false;
-        }
-        inventory.wanted_since.get_or_insert_with(Instant::now);
-        true
+        !served && self.inventory().added.iter().any(|row| row.id == model)
     }
 
     /// Bound the swap's waits by `wait` instead of two minutes.
@@ -708,6 +744,9 @@ impl EngineRoutes {
         model: &str,
         requested: Option<u64>,
     ) -> Option<InferenceRoute> {
+        // Counts this request among those waiting for the next generation
+        // until it stops waiting, also when its turn is cancelled.
+        let mut waiter = None;
         let _transition = loop {
             // Subscribed before looking, so a generation published in
             // between is not missed.
@@ -717,9 +756,11 @@ impl EngineRoutes {
                 break transition;
             }
             drop(transition);
+            waiter.get_or_insert_with(|| Waiter::enter(self));
             self.wanted.notify_one();
             generations.changed().await.ok()?;
         };
+        drop(waiter);
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
         let route = generation.inference.route_model(session, model)?;
@@ -992,12 +1033,23 @@ impl EngineController {
         };
         let routes = managed.routes.clone();
         let _transition = routes.transition.lock().await;
-        if routes.swap_check() == SwapCheck::None || managed.process.is_none() {
+        // The requests that made it due may have gone away while the swap
+        // waited for the transition.
+        if routes.swap_check() == SwapCheck::None
+            || !routes.swap_wanted()
+            || managed.process.is_none()
+        {
             return Ok(SwapEnd::Unchanged);
         }
         let wait = routes.inventory().swap_wait;
         let deadline = Instant::now() + wait;
         while routes.local_activity() != (0, 0) {
+            // The requests that waited for an added model went away while
+            // the swap held new ones, and a model is loaded: the swap
+            // waits for its drain point again, and they run on.
+            if !routes.swap_wanted() {
+                return Ok(SwapEnd::Unchanged);
+            }
             if Instant::now() >= deadline {
                 return Ok(routes.defer_swap(format!(
                     "model requests were still running after {} seconds",
@@ -1874,6 +1926,86 @@ mod tests {
                 controller.swap_inventory(paths).await.unwrap(),
                 SwapEnd::Unchanged
             ));
+            controller
+                .command(paths, EngineCommand::Stop { force: false })
+                .await
+                .unwrap();
+        }
+
+        /// A request that waited for an added model and was cancelled no
+        /// longer counts: with a model loaded and nobody waiting, the swap
+        /// waits for its drain point, however long ago that request began
+        /// to wait. A swap a waiting request made due ends with nothing
+        /// changed once that request goes away, and new requests on the
+        /// loaded model run on.
+        #[tokio::test]
+        async fn a_cancelled_wait_for_an_added_model_leaves_the_swap_waiting() {
+            let (fixture, plan) = Fixture::new(None);
+            let paths = &fixture.paths;
+            let (mut controller, config) = EngineController::initialize(paths, Some(plan), None)
+                .await
+                .unwrap();
+            let routes = config.unwrap().engine_routes.clone().unwrap();
+            routes.set_swap_wait(Duration::from_millis(300));
+            controller.install("qwen4-standard");
+            controller.refresh_inventory(paths).await;
+            let busy = |routes: Arc<EngineRoutes>| async move {
+                let route = routes
+                    .route_model(SessionId::new(), None, false, fixture.model, None)
+                    .await
+                    .unwrap();
+                route.gate.as_ref().unwrap().check_dispatch().await.unwrap();
+                route
+            };
+            let wait_for_added = |routes: Arc<EngineRoutes>| {
+                tokio::spawn(async move {
+                    routes
+                        .route_model(SessionId::new(), None, false, "qwen4-standard", None)
+                        .await
+                        .is_some()
+                })
+            };
+
+            // A request on the configured model is in flight, which loads
+            // it, and a chat's turn that waits for the new model is
+            // cancelled.
+            let first = busy(routes.clone()).await;
+            let waiting = wait_for_added(routes.clone());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!waiting.is_finished());
+            waiting.abort();
+            assert!(waiting.await.unwrap_err().is_cancelled());
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+            drop(first);
+            assert_eq!(routes.resident().as_deref(), Some(fixture.model));
+            assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+
+            // This time the request waits the whole bound, which makes the
+            // swap due, and goes away while the swap holds new requests.
+            let second = busy(routes.clone()).await;
+            let waiting = wait_for_added(routes.clone());
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert_eq!(routes.swap_check(), SwapCheck::Due);
+            let before = fixture.generations();
+            let started = Instant::now();
+            let (end, ()) = tokio::join!(controller.swap_inventory(paths), async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                waiting.abort();
+            });
+            assert!(matches!(end.unwrap(), SwapEnd::Unchanged));
+            assert!(started.elapsed() < Duration::from_millis(300));
+            assert_eq!(fixture.generations(), before);
+            assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+            let third = tokio::time::timeout(Duration::from_millis(100), async {
+                routes
+                    .route_model(SessionId::new(), None, false, fixture.model, None)
+                    .await
+            })
+            .await
+            .unwrap();
+            assert!(third.is_some());
+            drop((second, third));
             controller
                 .command(paths, EngineCommand::Stop { force: false })
                 .await
