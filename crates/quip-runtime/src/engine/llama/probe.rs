@@ -656,7 +656,15 @@ impl LlamaOracle {
         self.admit().await?;
         let mark = self.placement.mark().await;
         let started = Instant::now();
-        match self.router.control.load(&self.router.model_id).await {
+        // With --models-memory-margin the router waits for its measurement
+        // child before acknowledging the load. A fitted split can take
+        // longer than the three seconds allowed for a status query.
+        match self
+            .router
+            .control
+            .load_with_timeout(&self.router.model_id, STARTUP_TIMEOUT)
+            .await
+        {
             // A load already under way is followed like a new one.
             Ok(_) => Ok((mark, started)),
             Err(LlamaError::Starting | LlamaError::Unreachable) => Err(OracleError::Disconnected),

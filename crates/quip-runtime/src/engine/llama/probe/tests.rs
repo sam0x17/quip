@@ -885,6 +885,18 @@ fn measured(compute: u64, free: u64, host_compute: u64) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn the_probe_waits_for_memory_measurement_without_retrying_the_load() {
+    let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.fake.with(|state| {
+        state.measurement_delay =
+            crate::engine::llama::CONTROL_TIMEOUT + Duration::from_millis(250);
+    });
+    harness.oracle.ready_to_count().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.status(), "loaded");
+}
+
+#[tokio::test]
 async fn a_probe_load_reads_the_memory_report_and_figures_and_recall_is_checked() {
     let mut harness = Harness::new(FULL_RSS_KIB).await;
     harness.oracle.ready_to_count().await.unwrap();

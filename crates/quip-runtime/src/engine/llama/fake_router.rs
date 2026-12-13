@@ -285,6 +285,7 @@ pub(super) struct RouterState {
     pub unload_requests: usize,
     pub unload_delay: Duration,
     pub load_requests: usize,
+    pub measurement_delay: Duration,
     pub load: LoadScript,
     pub load_delay: Duration,
     /// The `memory` object of the next `status_change` event for a load.
@@ -346,6 +347,7 @@ impl Default for RouterState {
             unload_requests: 0,
             unload_delay: Duration::ZERO,
             load_requests: 0,
+            measurement_delay: Duration::ZERO,
             load: LoadScript::Succeed,
             load_delay: Duration::from_millis(50),
             memory: None,
@@ -658,6 +660,12 @@ impl FakeRouter {
         if method == "GET" && path == "/v1/models" && self.with(|state| state.drop_status) {
             // Drop the connection without an answer.
             return;
+        }
+        if method == "POST" && path == "/models/load" {
+            let delay = self.with(|state| state.measurement_delay);
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
         }
         if method == "POST" && path == "/v1/chat/completions/input_tokens" {
             // Like chat requests, b13085 without autoload refuses a count for

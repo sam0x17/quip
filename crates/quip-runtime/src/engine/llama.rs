@@ -1611,9 +1611,18 @@ impl Control {
     }
 
     async fn load(&self, model_id: &str) -> Result<load::LoadRequest, LlamaError> {
+        self.load_with_timeout(model_id, CONTROL_TIMEOUT).await
+    }
+
+    async fn load_with_timeout(
+        &self,
+        model_id: &str,
+        timeout: Duration,
+    ) -> Result<load::LoadRequest, LlamaError> {
         let response = self
             .client
             .post(format!("http://{}/models/load", self.address))
+            .timeout(timeout)
             .bearer_auth(&self.api_key)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::json!({ "model": model_id }).to_string())
