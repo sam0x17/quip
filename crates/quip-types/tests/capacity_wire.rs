@@ -107,6 +107,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
             measured_at: Some(1_796_774_400_000),
             reason: "measured on 2026-12-09".into(),
             memory: vec![MemoryMode::SsdPle, MemoryMode::SsdPle],
+            gpus: Vec::new(),
         }),
         run: Some(CapacityRun {
             run_id: "0193a0b0-0000-7000-8000-000000000000".into(),
@@ -174,6 +175,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
         cap_notice: Some("Capacity errors at 430,000 tokens (2 in 24 h)".into()),
         suspect: None,
         degraded: None,
+        pipeline_off: None,
     });
     unhealthy.auto_probe = AutoProbe::Idle;
     unhealthy.run.as_mut().unwrap().automatic = true;
@@ -214,6 +216,45 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
     assert!(!sparse.applies_at_next_start);
     let none: CapacityStatus = serde_json::from_value(json!({"backend": "none"})).unwrap();
     assert_eq!((none.current, none.run, none.work), (None, None, None));
+}
+
+/// The GPUs a split launch runs on are sent only by a daemon on a host
+/// that lists several; a reply without them reads as none.
+#[test]
+fn a_capacity_summary_names_its_gpus_only_when_there_are_several() {
+    let summary = CapacitySummary {
+        context_tokens: 765_952,
+        instances: 1,
+        automatic: true,
+        measured_at: Some(1_796_774_400_000),
+        reason: "measured on 2026-12-09 across 2 GPUs; configured 1,048,576".into(),
+        memory: Vec::new(),
+        gpus: vec![
+            "GPU 0 (GPU-e97ced9a…)".into(),
+            "GPU 1 (GPU-f3a81c52…)".into(),
+        ],
+    };
+    round_trip(
+        &summary,
+        json!({
+            "context_tokens": 765_952,
+            "instances": 1,
+            "automatic": true,
+            "measured_at": 1_796_774_400_000_u64,
+            "reason": "measured on 2026-12-09 across 2 GPUs; configured 1,048,576",
+            "gpus": ["GPU 0 (GPU-e97ced9a…)", "GPU 1 (GPU-f3a81c52…)"],
+        }),
+    );
+    let single = CapacitySummary {
+        gpus: Vec::new(),
+        ..summary
+    };
+    let value = serde_json::to_value(&single).unwrap();
+    assert!(value.get("gpus").is_none(), "{value}");
+    assert_eq!(
+        serde_json::from_value::<CapacitySummary>(value).unwrap(),
+        single
+    );
 }
 
 #[test]

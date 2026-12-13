@@ -17,7 +17,10 @@
 //!   from two measured points when a measurement missed the prediction by
 //!   more than 3%, and a pass with room for at least one more step of
 //!   context steps up once. At most four loads search, and the validation
-//!   steps down 4,096 tokens once.
+//!   steps down 4,096 tokens once. A split across several GPUs keeps a
+//!   track per GPU, each corrected from its own measurements: the ceiling
+//!   is the largest context every GPU holds, a pass needs the reserve free
+//!   on each, and the GPU that binds sets the step.
 
 mod linux;
 mod mac;
@@ -25,9 +28,9 @@ mod mac;
 mod tests;
 
 pub use linux::{
-    ASSUMED_OPTIMISM_PERCENT, DECODE_RATIO_PERCENT, LinuxLoad, LinuxPlan, LinuxResult, LinuxSearch,
-    LinuxSearchInputs, LoadPurpose, MAX_LINUX_LOADS, MAX_LINUX_VALIDATIONS, REFIT_ERROR_PERCENT,
-    SECOND_POINT_TOKENS, decode_holds,
+    ASSUMED_OPTIMISM_PERCENT, DECODE_RATIO_PERCENT, DeviceReading, DeviceTrack, LinuxLoad,
+    LinuxPlan, LinuxResult, LinuxSearch, LinuxSearchInputs, LoadPurpose, MAX_LINUX_LOADS,
+    MAX_LINUX_VALIDATIONS, REFIT_ERROR_PERCENT, SECOND_POINT_TOKENS, decode_holds,
 };
 pub use mac::{
     GUARD_BACKOFF_PERCENT, IMPLAUSIBLE_SLOPE_FACTOR, MAC_CALIBRATION_TOKENS, MAC_DECODE_FLOOR,

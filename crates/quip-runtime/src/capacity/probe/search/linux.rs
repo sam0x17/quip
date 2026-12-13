@@ -2,9 +2,10 @@
 
 use crate::capacity::{
     PredictedLoad, VramPoint, grouped,
+    host::eligibility::and_list,
     plan::{
         GPU_CREEP_BYTES, GPU_RESERVE_BYTES, GRANULARITY, MIB, MINIMUM_CONTEXT, VramModel,
-        available_vram, largest_context, round_down,
+        available_vram, largest_context, round_down, split::LayerLayout, vram::DeviceLoad,
     },
     probe::{LoadCosts, LoadPrediction},
 };
@@ -42,25 +43,75 @@ pub fn decode_holds(shallow: f64, deep: f64) -> bool {
 }
 
 /// What a Linux search starts from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinuxSearchInputs {
     pub model: VramModel,
-    /// `memory.free` with no Quip worker: the lowest over the start gate.
-    pub free_bytes: u64,
     /// The model limit `L`.
     pub model_limit: u64,
+    /// Each GPU the search measures on, in CUDA order: one, or each GPU of
+    /// a split by layers.
+    pub devices: Vec<DeviceTrack>,
+    /// The weights' layer layout a split divides; `None` on one GPU.
+    pub layout: Option<LayerLayout>,
+}
+
+impl LinuxSearchInputs {
+    /// A search on one GPU with `free_bytes` free and no Quip worker.
+    pub fn one(model: VramModel, free_bytes: u64, model_limit: u64) -> Self {
+        Self {
+            model,
+            model_limit,
+            devices: vec![DeviceTrack {
+                label: None,
+                free_bytes,
+                share: None,
+            }],
+            layout: None,
+        }
+    }
+}
+
+/// One GPU of a search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceTrack {
+    /// Such as `GPU 1 (GPU-f3a81c52…)` on a split; `None` on one GPU.
+    pub label: Option<String>,
+    /// `memory.free` with no Quip worker: the lowest over the start gate.
+    pub free_bytes: u64,
+    /// What the GPU holds of the fixed split; `None` on one GPU, which
+    /// holds the whole model.
+    pub share: Option<DeviceLoad>,
+}
+
+/// One GPU's reading after a load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceReading {
+    /// The worker's memory on the GPU.
+    pub vram_bytes: u64,
+    /// The GPU's free memory.
+    pub free_bytes: u64,
 }
 
 /// How a search load ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinuxLoad {
-    /// The worker failed to load, or loaded with part of the model off the
-    /// GPU, before its VRAM could be measured.
+    /// The worker failed to load, loaded with part of the model off the
+    /// GPUs, or loaded a split only after llama.cpp turned pipeline
+    /// parallelism off, before its VRAM could be measured.
     Failed,
-    /// The worker loaded fully on the GPU and answered a production-shaped
-    /// request. `vram_bytes` is the worker's GPU memory, and `free_bytes`
-    /// the GPU's free memory, after it.
-    Measured { vram_bytes: u64, free_bytes: u64 },
+    /// The worker loaded fully on the GPUs and answered a production-shaped
+    /// request: each GPU's reading after it, in CUDA order.
+    Measured(Vec<DeviceReading>),
+}
+
+impl LinuxLoad {
+    /// A load measured on one GPU.
+    pub fn measured(vram_bytes: u64, free_bytes: u64) -> Self {
+        Self::Measured(vec![DeviceReading {
+            vram_bytes,
+            free_bytes,
+        }])
+    }
 }
 
 /// Why the search loads at a context.
@@ -98,10 +149,10 @@ pub struct LinuxPlan {
     /// The first load's context, or `None` when the prediction is under
     /// the minimum.
     pub start_tokens: Option<u64>,
-    /// `A`: the VRAM the worker may use.
-    pub available_bytes: u64,
-    /// The prediction of the first load.
-    pub predicted_vram_bytes: Option<u64>,
+    /// `A`: the VRAM the worker may use on each GPU, in CUDA order.
+    pub available_bytes: Vec<u64>,
+    /// The prediction of the first load on each GPU.
+    pub predicted_vram_bytes: Option<Vec<u64>>,
     /// Whether the first load comes from the page cache.
     pub first_load: PredictedLoad,
     /// What a cold or unknown first load may cost.
@@ -122,25 +173,33 @@ impl LinuxPlan {
         Self {
             start_tokens,
             available_bytes: search.available_bytes(),
-            predicted_vram_bytes: start_tokens.map(|context| search.predict(context)),
+            predicted_vram_bytes: start_tokens.map(|context| search.predict_devices(context)),
             first_load,
             notice: prediction.notice(costs.estimate(first_load), last_swap_out_bytes),
             planned_loads: costs.plan(first_load, 2),
         }
     }
 
-    /// The plan's line, as the progress shows it before the first load.
+    /// The plan's line, as the progress shows it before the first load. A
+    /// split lists each GPU's figure in CUDA order.
     pub fn line(&self) -> String {
-        let mut line = match (self.start_tokens, self.predicted_vram_bytes) {
+        let mib = |values: &[u64], round: fn(u64) -> u64| {
+            and_list(
+                &values
+                    .iter()
+                    .map(|bytes| grouped(round(*bytes)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let available = mib(&self.available_bytes, |bytes| bytes / MIB);
+        let mut line = match (self.start_tokens, &self.predicted_vram_bytes) {
             (Some(start), Some(vram)) => format!(
-                "Load at {} tokens: {} MiB predicted of {} MiB available.",
+                "Load at {} tokens: {} MiB predicted of {available} MiB available.",
                 grouped(start),
-                grouped(vram.div_ceil(MIB)),
-                grouped(self.available_bytes / MIB)
+                mib(vram, |bytes| bytes.div_ceil(MIB)),
             ),
             _ => format!(
-                "{} MiB of GPU memory hold less than {} tokens of context.",
-                grouped(self.available_bytes / MIB),
+                "{available} MiB of GPU memory hold less than {} tokens of context.",
                 grouped(MINIMUM_CONTEXT)
             ),
         };
@@ -156,28 +215,44 @@ impl LinuxPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinuxResult {
     pub context_tokens: u64,
-    /// The worker's VRAM and the GPU's free memory measured at the context.
-    pub vram_bytes: Option<u64>,
-    pub free_bytes: Option<u64>,
+    /// The worker's VRAM on each GPU measured at the context, in CUDA
+    /// order.
+    pub vram_bytes: Option<Vec<u64>>,
+    /// Each GPU's free memory after the load at the context.
+    pub free_bytes: Option<Vec<u64>>,
     /// A validation passed at the context.
     pub validated: bool,
     pub limited_by: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Passed {
     context: u64,
-    vram_bytes: u64,
-    free_bytes: u64,
+    readings: Vec<DeviceReading>,
+}
+
+/// One GPU's measurements and the memory its share may use.
+#[derive(Clone, Debug)]
+struct Track {
+    label: Option<String>,
+    share: Option<DeviceLoad>,
+    /// `A`: the VRAM the worker may use on the GPU.
+    available: u64,
+    /// Measured worker VRAM on the GPU, by context.
+    points: Vec<VramPoint>,
 }
 
 /// Chooses the Linux loads. See the [module](super).
+///
+/// On a split each GPU is a track with its own share of the fixed split,
+/// its own available memory and its own measured points, which correct its
+/// own prediction. The ceiling is the largest context every track holds,
+/// so the GPU that binds limits it; a load passes only with the reserve and
+/// the creep allowance free on every GPU.
 #[derive(Clone, Debug)]
 pub struct LinuxSearch {
     inputs: LinuxSearchInputs,
-    available: u64,
-    /// Measured worker VRAM, by context.
-    points: Vec<VramPoint>,
+    tracks: Vec<Track>,
     /// A load failed before its VRAM was measured.
     unmeasured_failure: bool,
     /// A measurement missed the planning prediction by more than
@@ -197,18 +272,28 @@ pub struct LinuxSearch {
 
 impl LinuxSearch {
     /// Start at the planning model's ceiling for `A = free - reserve -
-    /// creep`, capped at the model limit.
+    /// creep` on each GPU, capped at the model limit.
     pub fn new(inputs: LinuxSearchInputs) -> Self {
         Self::resume(inputs, &[])
     }
 
     /// Start from VRAM measured by an earlier run of the same profile: the
-    /// first load goes to the corrected ceiling.
+    /// first load goes to the corrected ceiling. A split's points name
+    /// their GPU by its CUDA index; a point of another shape is left out.
     pub fn resume(inputs: LinuxSearchInputs, points: &[VramPoint]) -> Self {
+        let tracks = inputs
+            .devices
+            .iter()
+            .map(|device| Track {
+                label: device.label.clone(),
+                share: device.share,
+                available: available_vram(device.free_bytes),
+                points: Vec::new(),
+            })
+            .collect();
         let mut search = Self {
             inputs,
-            available: available_vram(inputs.free_bytes),
-            points: Vec::new(),
+            tracks,
             unmeasured_failure: false,
             missed: false,
             failed_at: None,
@@ -221,8 +306,16 @@ impl LinuxSearch {
             validated: None,
             validation_failed_at: None,
         };
+        let split = search.split();
         for point in points {
-            search.add_point(*point);
+            let index = match point.cuda_index {
+                None if !split => 0,
+                Some(index) if split => index as usize,
+                _ => continue,
+            };
+            if index < search.tracks.len() {
+                search.add_point(index, point.context_tokens, point.bytes);
+            }
         }
         search.next = search
             .ceiling()
@@ -231,16 +324,33 @@ impl LinuxSearch {
         search
     }
 
-    pub fn available_bytes(&self) -> u64 {
-        self.available
+    /// Whether the search measures a split across several GPUs.
+    fn split(&self) -> bool {
+        self.tracks.len() > 1
+    }
+
+    /// `A` on each GPU, in CUDA order.
+    pub fn available_bytes(&self) -> Vec<u64> {
+        self.tracks.iter().map(|track| track.available).collect()
     }
 
     pub fn loads(&self) -> u32 {
         self.loads
     }
 
-    pub fn points(&self) -> &[VramPoint] {
-        &self.points
+    /// Every measured point; a split's name their GPU's CUDA index.
+    pub fn points(&self) -> Vec<VramPoint> {
+        let split = self.split();
+        self.tracks
+            .iter()
+            .enumerate()
+            .flat_map(|(index, track)| {
+                track.points.iter().map(move |point| VramPoint {
+                    cuda_index: split.then_some(index as u32),
+                    ..*point
+                })
+            })
+            .collect()
     }
 
     /// The next search load, or `None` once the search is done.
@@ -250,29 +360,55 @@ impl LinuxSearch {
 
     /// The context the planning model predicts.
     pub fn planned_ceiling(&self) -> Option<u64> {
-        self.inputs
-            .model
-            .ceiling(self.available, self.inputs.model_limit)
+        largest_context(self.inputs.model_limit, |context| {
+            self.tracks
+                .iter()
+                .all(|track| self.planned(track, context) <= track.available)
+        })
     }
 
-    /// The worker VRAM at `context` by the measurements so far: a line
-    /// through two or more measured points where the overhead is linear,
-    /// else the planning model moved by the error of the largest measured
-    /// point, else the planning model, 3% higher after a load failed
-    /// unmeasured.
+    /// The planning model's VRAM of `track` at `context`: the whole model's
+    /// on one GPU, or the GPU's share of a split.
+    fn planned(&self, track: &Track, context: u64) -> u64 {
+        match (track.share, &self.inputs.layout) {
+            (Some(share), Some(layout)) => {
+                self.inputs.model.predict_device(layout, &share, context)
+            }
+            _ => self.inputs.model.predict(context),
+        }
+    }
+
+    /// The worker VRAM at `context` by the measurements so far, summed over
+    /// the GPUs.
     pub fn predict(&self, context: u64) -> u64 {
-        let model = &self.inputs.model;
+        self.predict_devices(context).iter().sum()
+    }
+
+    /// The worker VRAM on each GPU at `context` by its measurements so far:
+    /// a line through two or more measured points where the overhead is
+    /// linear, else the planning model moved by the error of the largest
+    /// measured point, else the planning model, 3% higher after a load
+    /// failed unmeasured.
+    pub fn predict_devices(&self, context: u64) -> Vec<u64> {
+        self.tracks
+            .iter()
+            .map(|track| self.predict_track(track, context))
+            .collect()
+    }
+
+    fn predict_track(&self, track: &Track, context: u64) -> u64 {
         if context >= self.linear_start()
-            && let Some((intercept, slope)) = self.fit()
+            && let Some((intercept, slope)) = self.fit(track)
         {
             return (intercept + slope * context as f64).max(0.0).ceil() as u64;
         }
-        if let Some(point) = self.points.iter().max_by_key(|point| point.context_tokens) {
-            let error = i128::from(point.bytes) - i128::from(model.predict(point.context_tokens));
-            return u64::try_from((i128::from(model.predict(context)) + error).max(0))
+        if let Some(point) = track.points.iter().max_by_key(|point| point.context_tokens) {
+            let error =
+                i128::from(point.bytes) - i128::from(self.planned(track, point.context_tokens));
+            return u64::try_from((i128::from(self.planned(track, context)) + error).max(0))
                 .unwrap_or(u64::MAX);
         }
-        let planned = model.predict(context);
+        let planned = self.planned(track, context);
         if self.unmeasured_failure {
             planned.saturating_add(planned / 100 * ASSUMED_OPTIMISM_PERCENT)
         } else {
@@ -280,20 +416,33 @@ impl LinuxSearch {
         }
     }
 
-    /// The per-token cost by the measurements, in bytes: the fitted slope,
-    /// or the planning model's.
+    /// The per-token cost by the measurements, in bytes, summed over the
+    /// GPUs: each fitted slope, or the planning model's.
     pub fn bytes_per_token(&self) -> u64 {
-        self.slope().round() as u64
+        self.tracks
+            .iter()
+            .map(|track| self.slope(track))
+            .sum::<f64>()
+            .round() as u64
     }
 
-    fn slope(&self) -> f64 {
-        self.fit()
-            .map(|(_, slope)| slope)
-            .unwrap_or(self.inputs.model.overhead.bytes_per_token as f64)
+    /// The per-token cost of `track`: its fitted slope, or the planning
+    /// model's, which on a split is the cost of its own KV cache and the
+    /// pipeline's copies, measured between two linear contexts.
+    fn slope(&self, track: &Track) -> f64 {
+        if let Some((_, slope)) = self.fit(track) {
+            return slope;
+        }
+        if track.share.is_none() {
+            return self.inputs.model.overhead.bytes_per_token as f64;
+        }
+        let low = self.linear_start().max(MINIMUM_CONTEXT);
+        let high = low + GRANULARITY;
+        (self.planned(track, high) as f64 - self.planned(track, low) as f64) / GRANULARITY as f64
     }
 
-    /// The largest context the corrected model fits in `A`, below any
-    /// failed load.
+    /// The largest context the corrected model fits in `A` on every GPU,
+    /// below any failed load.
     fn ceiling(&self) -> Option<u64> {
         let limit = match self.failed_at {
             Some(failed) => self
@@ -302,7 +451,11 @@ impl LinuxSearch {
                 .min(failed.saturating_sub(GRANULARITY)),
             None => self.inputs.model_limit,
         };
-        largest_context(limit, |context| self.predict(context) <= self.available)
+        largest_context(limit, |context| {
+            self.tracks
+                .iter()
+                .all(|track| self.predict_track(track, context) <= track.available)
+        })
     }
 
     /// Where the overhead becomes linear: the last overhead point.
@@ -315,12 +468,12 @@ impl LinuxSearch {
             .map_or(0, |(context, _)| *context)
     }
 
-    /// The least-squares line `(intercept, slope)` through the measured
-    /// points in the linear range, when there are two contexts and it
-    /// rises.
-    fn fit(&self) -> Option<(f64, f64)> {
+    /// The least-squares line `(intercept, slope)` through `track`'s
+    /// measured points in the linear range, when there are two contexts
+    /// and it rises.
+    fn fit(&self, track: &Track) -> Option<(f64, f64)> {
         let start = self.linear_start();
-        let points: Vec<(f64, f64)> = self
+        let points: Vec<(f64, f64)> = track
             .points
             .iter()
             .filter(|point| point.context_tokens >= start)
@@ -343,27 +496,50 @@ impl LinuxSearch {
         (slope > 0.0).then_some((mean_y - slope * mean_x, slope))
     }
 
+    /// The linear contexts measured on every GPU.
     fn linear_points(&self) -> usize {
         let start = self.linear_start();
-        let mut contexts: Vec<u64> = self
-            .points
+        self.tracks
             .iter()
-            .map(|point| point.context_tokens)
-            .filter(|context| *context >= start)
-            .collect();
-        contexts.sort_unstable();
-        contexts.dedup();
-        contexts.len()
+            .map(|track| {
+                let mut contexts: Vec<u64> = track
+                    .points
+                    .iter()
+                    .map(|point| point.context_tokens)
+                    .filter(|context| *context >= start)
+                    .collect();
+                contexts.sort_unstable();
+                contexts.dedup();
+                contexts.len()
+            })
+            .min()
+            .unwrap_or_default()
     }
 
-    fn add_point(&mut self, point: VramPoint) {
-        let planned = self.inputs.model.predict(point.context_tokens);
-        if point.bytes.abs_diff(planned) * 100 > planned * REFIT_ERROR_PERCENT {
+    fn add_point(&mut self, index: usize, context: u64, bytes: u64) {
+        let planned = self.planned(&self.tracks[index], context);
+        if bytes.abs_diff(planned) * 100 > planned * REFIT_ERROR_PERCENT {
             self.missed = true;
         }
-        self.points
-            .retain(|known| known.context_tokens != point.context_tokens);
-        self.points.push(point);
+        let track = &mut self.tracks[index];
+        track.points.retain(|known| known.context_tokens != context);
+        track.points.push(VramPoint {
+            context_tokens: context,
+            bytes,
+            cuda_index: None,
+        });
+    }
+
+    /// Add one reading for each GPU at `context`; readings of another
+    /// count of GPUs add nothing and say so.
+    fn add_readings(&mut self, context: u64, readings: &[DeviceReading]) -> bool {
+        if readings.len() != self.tracks.len() {
+            return false;
+        }
+        for (index, reading) in readings.iter().enumerate() {
+            self.add_point(index, context, reading.vram_bytes);
+        }
+        true
     }
 
     fn fail_at(&mut self, context: u64) {
@@ -371,8 +547,8 @@ impl LinuxSearch {
     }
 
     /// Record how the [next load](Self::next_load) ended, and plan the
-    /// one after it. Returns whether the load passed: fully on the GPU with
-    /// at least the reserve and the creep allowance free.
+    /// one after it. Returns whether the load passed: fully on the GPUs
+    /// with at least the reserve and the creep allowance free on each.
     pub fn record_load(&mut self, load: LinuxLoad) -> bool {
         let Some((context, purpose)) = self.next.take() else {
             return false;
@@ -387,37 +563,34 @@ impl LinuxSearch {
     }
 
     /// Add a load's measurement, updating the best pass or the failures.
+    /// A failed load, such as a split whose pipeline fell back, adds no
+    /// point to any GPU.
     fn observe(&mut self, context: u64, load: LinuxLoad) -> bool {
-        match load {
-            LinuxLoad::Failed => {
-                if self.points.is_empty() {
+        let readings = match load {
+            LinuxLoad::Measured(readings) if self.add_readings(context, &readings) => readings,
+            _ => {
+                if self.tracks.iter().all(|track| track.points.is_empty()) {
                     self.unmeasured_failure = true;
                 }
                 self.fail_at(context);
-                false
+                return false;
             }
-            LinuxLoad::Measured {
-                vram_bytes,
-                free_bytes,
-            } => {
-                self.add_point(VramPoint {
-                    context_tokens: context,
-                    bytes: vram_bytes,
-                });
-                if free_bytes < REQUIRED_FREE_BYTES {
-                    self.fail_at(context);
-                    return false;
-                }
-                if self.best.is_none_or(|best| context >= best.context) {
-                    self.best = Some(Passed {
-                        context,
-                        vram_bytes,
-                        free_bytes,
-                    });
-                }
-                true
-            }
+        };
+        if readings
+            .iter()
+            .any(|reading| reading.free_bytes < REQUIRED_FREE_BYTES)
+        {
+            self.fail_at(context);
+            return false;
         }
+        if self
+            .best
+            .as_ref()
+            .is_none_or(|best| context >= best.context)
+        {
+            self.best = Some(Passed { context, readings });
+        }
+        true
     }
 
     fn plan_next(
@@ -438,34 +611,62 @@ impl LinuxSearch {
             && self.linear_points() < 2
             && SECOND_POINT_TOKENS < context
             && below_failure(SECOND_POINT_TOKENS)
-            && !self
-                .points
-                .iter()
-                .any(|point| point.context_tokens == SECOND_POINT_TOKENS)
+            && !self.tracks.iter().any(|track| {
+                track
+                    .points
+                    .iter()
+                    .any(|point| point.context_tokens == SECOND_POINT_TOKENS)
+            })
         {
             return Some((SECOND_POINT_TOKENS, LoadPurpose::SecondPoint));
         }
-        let best = self.best.map_or(0, |best| best.context);
+        let best = self.best.as_ref().map_or(0, |best| best.context);
         self.ceiling()
             .filter(|ceiling| *ceiling > best && *ceiling >= MINIMUM_CONTEXT)
             .filter(|ceiling| below_failure(*ceiling))
             .map(|ceiling| (ceiling, LoadPurpose::Ceiling))
     }
 
-    /// One step up from a pass at `context` when its free memory past the
-    /// reserve holds at least one more 4,096-token step: by as many steps
-    /// as it holds, at the corrected per-token cost.
+    /// How many 4,096-token steps each GPU's free memory past the reserve
+    /// holds after the pass at `best`, at its corrected per-token cost;
+    /// `None` for a GPU under the reserve or without a cost.
+    fn headroom_steps(&self, best: &Passed) -> Vec<Option<u64>> {
+        self.tracks
+            .iter()
+            .zip(&best.readings)
+            .map(|(track, reading)| {
+                let headroom = reading.free_bytes.checked_sub(REQUIRED_FREE_BYTES)?;
+                let per_step = self.slope(track) * GRANULARITY as f64;
+                (per_step > 0.0).then(|| (headroom as f64 / per_step).floor() as u64)
+            })
+            .collect()
+    }
+
+    /// The GPU of a pass whose free memory holds the fewest steps: the one
+    /// that binds.
+    fn binding(&self, best: &Passed) -> Option<usize> {
+        self.headroom_steps(best)
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, steps)| steps.unwrap_or_default())
+            .map(|(index, _)| index)
+    }
+
+    /// One step up from a pass at `context` when the free memory past the
+    /// reserve on every GPU holds at least one more 4,096-token step: by as
+    /// many steps as the GPU that binds holds, at its corrected per-token
+    /// cost.
     fn step_up(&self, context: u64) -> Option<u64> {
         if self.stepped_up || context >= self.inputs.model_limit {
             return None;
         }
-        let best = self.best.filter(|best| best.context == context)?;
-        let headroom = best.free_bytes.checked_sub(REQUIRED_FREE_BYTES)?;
-        let per_step = self.slope() * GRANULARITY as f64;
-        if per_step <= 0.0 {
-            return None;
-        }
-        let steps = (headroom as f64 / per_step).floor() as u64;
+        let best = self.best.as_ref().filter(|best| best.context == context)?;
+        let steps = self
+            .headroom_steps(best)
+            .into_iter()
+            .collect::<Option<Vec<u64>>>()?
+            .into_iter()
+            .min()?;
         let mut up = context
             .saturating_add(steps.saturating_mul(GRANULARITY))
             .min(round_down(self.inputs.model_limit));
@@ -485,25 +686,22 @@ impl LinuxSearch {
             return Some(context);
         }
         (self.validations == 0)
-            .then_some(self.best?.context)
+            .then_some(self.best.as_ref()?.context)
             .filter(|context| *context >= MINIMUM_CONTEXT)
     }
 
-    /// Whether the GPU's free memory after a load at `context` leaves the
-    /// reserve. A reload for a validation records its measurement too.
+    /// Whether the free memory after a load at `context` leaves the
+    /// reserve on every GPU. A reload for a validation records its
+    /// measurement too.
     pub fn record_validation_load(&mut self, context: u64, load: LinuxLoad) -> bool {
         let passed = match load {
-            LinuxLoad::Failed => false,
-            LinuxLoad::Measured {
-                vram_bytes,
-                free_bytes,
-            } => {
-                self.add_point(VramPoint {
-                    context_tokens: context,
-                    bytes: vram_bytes,
-                });
-                free_bytes >= REQUIRED_FREE_BYTES
+            LinuxLoad::Measured(readings) => {
+                self.add_readings(context, &readings)
+                    && readings
+                        .iter()
+                        .all(|reading| reading.free_bytes >= REQUIRED_FREE_BYTES)
             }
+            LinuxLoad::Failed => false,
         };
         if !passed {
             self.record_validation(context, false);
@@ -531,15 +729,24 @@ impl LinuxSearch {
     pub fn result(&self) -> Option<LinuxResult> {
         let context = self.validated?;
         let measured = self
-            .points
+            .tracks
             .iter()
-            .find(|point| point.context_tokens == context)
-            .map(|point| point.bytes);
-        let free = self.best.filter(|best| best.context == context);
+            .map(|track| {
+                track
+                    .points
+                    .iter()
+                    .find(|point| point.context_tokens == context)
+                    .map(|point| point.bytes)
+            })
+            .collect::<Option<Vec<u64>>>();
+        let best = self.best.as_ref().filter(|best| best.context == context);
+        let reading = |field: fn(&DeviceReading) -> u64| {
+            best.map(|best| best.readings.iter().map(field).collect::<Vec<_>>())
+        };
         Some(LinuxResult {
             context_tokens: context,
-            vram_bytes: measured.or(free.map(|best| best.vram_bytes)),
-            free_bytes: free.map(|best| best.free_bytes),
+            vram_bytes: measured.or_else(|| reading(|reading| reading.vram_bytes)),
+            free_bytes: reading(|reading| reading.free_bytes),
             validated: true,
             limited_by: self.reason(context),
         })
@@ -547,7 +754,12 @@ impl LinuxSearch {
 
     /// Why nothing validated, for a failed run.
     pub fn failure(&self) -> String {
-        match (self.best, self.validation_failed_at) {
+        let fits = if self.split() {
+            "these GPUs fit"
+        } else {
+            "this GPU fits"
+        };
+        match (&self.best, self.validation_failed_at) {
             (_, Some(failed)) => format!(
                 "validation failed at {} tokens and 4,096 tokens below it",
                 grouped(failed + GRANULARITY)
@@ -555,12 +767,12 @@ impl LinuxSearch {
             (Some(_), None) => "no validation ran".into(),
             (None, None) => match self.ceiling() {
                 Some(ceiling) if ceiling < MINIMUM_CONTEXT => format!(
-                    "needs at least {} tokens of context; this GPU fits {}",
+                    "needs at least {} tokens of context; {fits} {}",
                     grouped(MINIMUM_CONTEXT),
                     grouped(ceiling)
                 ),
                 None => format!(
-                    "needs at least {} tokens of context; this GPU fits none",
+                    "needs at least {} tokens of context; {fits} none",
                     grouped(MINIMUM_CONTEXT)
                 ),
                 Some(_) => format!(
@@ -579,19 +791,32 @@ impl LinuxSearch {
         if let Some(failed) = self.validation_failed_at.filter(|failed| *failed > context) {
             return format!("validation failed at {} tokens", grouped(failed));
         }
-        let per_step = (self.slope() * GRANULARITY as f64).ceil() as u64;
-        match self.best.filter(|best| best.context == context) {
-            Some(best) => format!(
-                "GPU memory: {} MiB free at {} tokens, and 4,096 more tokens need about {} MiB \
-                 beyond the {} MiB reserve",
-                grouped(best.free_bytes / MIB),
-                grouped(context),
-                grouped(per_step.div_ceil(MIB)),
-                grouped(REQUIRED_FREE_BYTES / MIB)
-            ),
-            None => format!(
+        let Some((best, index)) = self
+            .best
+            .as_ref()
+            .filter(|best| best.context == context)
+            .and_then(|best| Some((best, self.binding(best)?)))
+        else {
+            return format!(
                 "GPU memory: a load at {} tokens failed",
                 grouped(self.failed_at.unwrap_or(context + GRANULARITY))
+            );
+        };
+        let track = &self.tracks[index];
+        let per_step = (self.slope(track) * GRANULARITY as f64).ceil() as u64;
+        let free = grouped(best.readings[index].free_bytes / MIB);
+        let need = grouped(per_step.div_ceil(MIB));
+        let reserve = grouped(REQUIRED_FREE_BYTES / MIB);
+        match &track.label {
+            Some(label) => format!(
+                "GPU memory: {label} has {free} MiB free at {} tokens, and 4,096 more tokens \
+                 need about {need} MiB on it beyond the {reserve} MiB reserve",
+                grouped(context)
+            ),
+            None => format!(
+                "GPU memory: {free} MiB free at {} tokens, and 4,096 more tokens need about \
+                 {need} MiB beyond the {reserve} MiB reserve",
+                grouped(context)
             ),
         }
     }

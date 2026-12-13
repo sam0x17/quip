@@ -91,6 +91,7 @@ fn unmeasured(auto_probe: AutoProbe) -> CapacityStatus {
             measured_at: None,
             reason: "conservative automatic limit; not measured on this host".into(),
             memory: vec![MemoryMode::Resident],
+            gpus: Vec::new(),
         }),
         run: None,
         work: None,

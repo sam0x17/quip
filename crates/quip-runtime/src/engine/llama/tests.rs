@@ -41,15 +41,41 @@ pub(super) fn fixture(root: &Path) -> LlamaConfig {
         gpu_reading: None,
         allow_partial_offload: false,
         health: None,
+        layer_layout: quip_models::catalog::linux_model_files(
+            quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap(),
+        )
+        .weights_bytes
+        .layer_layout,
+        model_limit: 1_048_576,
     }
 }
 
-pub(super) fn device(read: GpuRead) -> GpuDevice {
-    GpuDevice {
-        uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
+/// The UUIDs of the fixture's GPUs: its one RTX 4090, and a second one the
+/// split tests add.
+pub(super) const FIXTURE_GPUS: [&str; 2] = [
+    "GPU-00000001-2345-6789-abcd-ef0123456789",
+    "GPU-00000002-2345-6789-abcd-ef0123456789",
+];
+
+/// A driver that lists `uuids`.
+pub(super) fn listing(uuids: &[&str]) -> GpuList {
+    let uuids: Vec<String> = uuids.iter().map(|uuid| (*uuid).to_owned()).collect();
+    Arc::new(move || Ok(uuids.clone()))
+}
+
+/// The fixture's one GPU, an RTX 4090, on a driver that lists both
+/// [`FIXTURE_GPUS`].
+pub(super) fn device(read: GpuRead) -> GpuSet {
+    GpuSet {
+        gpus: vec![LaunchedGpu {
+            uuid: FIXTURE_GPUS[0].into(),
+            label: "GPU 0 (GPU-00000001…)".into(),
+            memory_total_mib: Some(24_564),
+            qualified: true,
+        }],
         driver: "580.95.05".into(),
-        qualified: true,
         read,
+        list: listing(&FIXTURE_GPUS),
     }
 }
 
@@ -76,9 +102,13 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
         lease_directory,
         preset_digest,
         probe_claim,
+        expected,
+        split,
     } = config
         .prepare_blocking(Some(&device(unreadable_gpu())))
         .unwrap();
+    assert_eq!(expected, placement::Expectation::one(config.placement));
+    assert_eq!(split, None);
     assert!(probe_claim.is_none());
     assert_eq!(key.len(), 64);
     let root = &config.working_directory;
@@ -179,7 +209,7 @@ fn the_router_runs_offline_in_a_private_home_without_the_daemon_environment() {
 
 /// The preset digest of the fixture, changed by `change`, staged in a fresh
 /// state directory.
-fn preset_digest(change: impl FnOnce(&mut LlamaConfig, &mut GpuDevice)) -> String {
+fn preset_digest(change: impl FnOnce(&mut LlamaConfig, &mut GpuSet)) -> String {
     let root = private_temp();
     let mut config = fixture(root.path());
     fs::write(&config.executable, []).unwrap();
@@ -203,7 +233,7 @@ fn the_vram_records_key_ignores_only_the_context_and_output_sizes() {
     );
     for changed in [
         preset_digest(|config, _| config.backend = "other-backend".into()),
-        preset_digest(|_, gpu| gpu.uuid = "GPU-other".into()),
+        preset_digest(|_, gpu| gpu.gpus[0].uuid = "GPU-other".into()),
         preset_digest(|_, gpu| gpu.driver = "590.1".into()),
         preset_digest(|config, _| config.model_id = "other-model".into()),
         // Another quantization tier under the same file names.
@@ -285,6 +315,7 @@ fn the_capacity_preset_digest_ignores_only_the_context_and_output_sizes() {
         host_bytes: 12_071_609_728,
         projector_bytes: 899_263_424,
     };
+    let one = GpuLayout::one();
     let preset = |context, output| {
         PresetText::new(
             "local-qwen4",
@@ -292,18 +323,20 @@ fn the_capacity_preset_digest_ignores_only_the_context_and_output_sizes() {
             context,
             output,
             Compute::FullOffload,
+            &one,
         )
         .text()
     };
-    let base = capacity_digest(&preset(32_768, 1_024), placement);
+    let base = capacity_digest(&preset(32_768, 1_024), placement, 1);
     // A change here invalidates every Linux receipt. The digest covers the
     // placement rules as well as the preset.
     assert_eq!(
         base,
         "sha256:a9dbbc29ec49dc63e37bdd9098df234e5ee1edc4aaf48a73bf3e64786621bddc"
     );
-    assert_eq!(base, capacity_digest(&preset(131_072, 4_096), placement));
-    let text = |weights, compute| PresetText::new("local-qwen4", weights, 32_768, 1_024, compute);
+    assert_eq!(base, capacity_digest(&preset(131_072, 4_096), placement, 1));
+    let text =
+        |weights, compute| PresetText::new("local-qwen4", weights, 32_768, 1_024, compute, &one);
     let cpu = text("model.Q3_K_M.gguf", Compute::Cpu).text();
     let tier = text("model.Q4_K_M.gguf", Compute::FullOffload).text();
     let partial = text("model.Q3_K_M.gguf", Compute::PartialOffload).text();
@@ -315,12 +348,13 @@ fn the_capacity_preset_digest_ignores_only_the_context_and_output_sizes() {
     );
     assert!(!partial.contains("fit = off"), "{partial}");
     for changed in [
-        capacity_digest(&cpu, placement),
-        capacity_digest(&tier, placement),
-        capacity_digest(&partial, placement),
+        capacity_digest(&cpu, placement, 1),
+        capacity_digest(&tier, placement, 1),
+        capacity_digest(&partial, placement, 1),
         capacity_digest(
             &preset(32_768, 1_024).replace("fit = off", "fit = on"),
             placement,
+            1,
         ),
         capacity_digest(
             &preset(32_768, 1_024),
@@ -328,7 +362,10 @@ fn the_capacity_preset_digest_ignores_only_the_context_and_output_sizes() {
                 projector_bytes: 1,
                 ..placement
             },
+            1,
         ),
+        // The same text judged by the split's rules.
+        capacity_digest(&preset(32_768, 1_024), placement, 2),
     ] {
         assert_ne!(base, changed);
     }
@@ -337,22 +374,543 @@ fn the_capacity_preset_digest_ignores_only_the_context_and_output_sizes() {
     let entry =
         quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
     let files = quip_models::catalog::linux_model_files(entry);
-    let digest = capacity_preset_digest(entry.id, files);
-    assert!(
-        digest.starts_with("sha256:") && digest.len() == 71,
-        "{digest}"
+    let digest = capacity_preset_digest(entry.id, files, &one);
+    // A change here invalidates every Linux receipt of one GPU.
+    assert_eq!(
+        digest,
+        "sha256:bcce2e7869d2d78d5297b5fd34f7d49bec30acb5cbfc1dc99e4267acc48a3081"
     );
-    assert_eq!(digest, capacity_preset_digest(entry.id, files));
+    assert_eq!(digest, capacity_preset_digest(entry.id, files, &one));
     // Every probe measures with the full-offload keys, so the receipt's
     // digest is theirs whatever `allow_partial_offload` says.
-    let full = PresetText::new(entry.id, files.weights, 32_768, 1_024, Compute::FullOffload);
+    let full = PresetText::new(
+        entry.id,
+        files.weights,
+        32_768,
+        1_024,
+        Compute::FullOffload,
+        &one,
+    );
     assert_eq!(
         digest,
         capacity_digest(
             &full.text(),
             WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
+            1,
         )
     );
+}
+
+/// One GPU keeps the preset, its VRAM records key and its capacity digest
+/// byte for byte, so the records and receipts of every existing host stay
+/// current.
+#[test]
+fn one_gpu_keeps_its_preset_and_digests() {
+    let root = private_temp();
+    let config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    let Prepared { preset_digest, .. } = config
+        .prepare_blocking(Some(&device(unreadable_gpu())))
+        .unwrap();
+    assert_eq!(
+        preset_digest,
+        "30d03535ead5d50a004c554bb48c83eb6db4d10171d0e1a91cdb9d9d06dfc69d"
+    );
+    assert_eq!(
+        fs::read_to_string(config.working_directory.join("models.ini")).unwrap(),
+        "version = 1\n[local-qwen4]\nmodel = weights/model.Q3_K_M.gguf\nmmproj = \
+         projector.gguf\nctx-size = 4096\npredict = 256\nsleep-idle-seconds = -1\nlazy-mode = \
+         auto\nspec-type = none\ndevice = CUDA0\nn-gpu-layers = all\nfit = off\n"
+    );
+    let key = PresetKey {
+        backend: "fixture-backend",
+        device: Some(("GPU-00000001-2345-6789-abcd-ef0123456789", "580.95.05")),
+        model: "version = 1\n[local-qwen4]\nmodel = weights/model.gguf\nmmproj = projector.gguf\n",
+        runtime: "sleep-idle-seconds = -1\ndevice = CUDA0\nn-gpu-layers = all\nfit = off\n",
+        router_arguments: &ROUTER_ARGUMENTS,
+        placement: WeightPlacement {
+            gpu_bytes: 17_157_345_792,
+            host_bytes: 12_071_609_728,
+            projector_bytes: 899_263_424,
+        },
+        files: [("model.gguf", 29_715_747_712), ("mmproj.gguf", 899_283_680)],
+    };
+    assert_eq!(
+        key.digest(),
+        "82deb42bd996faae15d1920b1e95758ae3b7490f7ef51e6fe18427998d488f7a"
+    );
+    // A one-GPU layout plans nothing.
+    let devices = [SplitDevice {
+        uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
+        memory_total_mib: 24_564,
+    }];
+    assert_eq!(
+        GpuLayout::plan(&devices, None, 0, None, 1_048_576),
+        Ok(GpuLayout::one())
+    );
+}
+
+/// Two RTX 4090s of 24,564 MiB, as the split planner reads them.
+fn two_4090s() -> Vec<SplitDevice> {
+    [
+        "GPU-00000001-2345-6789-abcd-ef0123456789",
+        "GPU-00000002-2345-6789-abcd-ef0123456789",
+    ]
+    .into_iter()
+    .map(|uuid| SplitDevice {
+        uuid: uuid.into(),
+        memory_total_mib: 24_564,
+    })
+    .collect()
+}
+
+/// The fixture's layout across two RTX 4090s.
+fn split_layout() -> GpuLayout {
+    let config = fixture(&private_temp().keep());
+    GpuLayout::plan(
+        &two_4090s(),
+        config.layer_layout,
+        config.placement.projector_bytes,
+        config.overhead.as_ref(),
+        config.model_limit,
+    )
+    .unwrap()
+}
+
+#[test]
+fn full_context_fit_keeps_one_entire_slot_and_leaves_headroom_on_each_gpu() {
+    for (layout, devices) in [(GpuLayout::one(), "CUDA0"), (split_layout(), "CUDA0,CUDA1")] {
+        let preset = |compute| {
+            PresetText::new(
+                "local-qwen4",
+                "model.gguf",
+                1_048_576,
+                32_768,
+                compute,
+                &layout,
+            )
+            .text()
+        };
+        let fit = preset(Compute::PartialOffload);
+        assert!(fit.contains("ctx-size = 1048576\npredict = 32768\n"));
+        assert!(fit.contains(&format!(
+            "device = {devices}\nfit-target = 1280\nfit-ctx = 1048576\n"
+        )));
+        assert!(!fit.contains("override-tensor"));
+        assert!(!fit.contains("tensor-split"));
+        let full = preset(Compute::FullOffload);
+        assert!(full.contains("fit = off"));
+        assert!(!full.contains("fit-ctx"));
+        assert!(!full.contains("fit-target"));
+    }
+}
+
+/// Several GPUs list every GPU. Full offload splits the layers in the
+/// planned counts and, with pipeline parallelism off, adds a tensor
+/// override that matches nothing; partial offload leaves both to
+/// llama.cpp's fit, which the override would abort.
+#[test]
+fn several_gpus_split_the_layers_in_the_preset() {
+    let off = split_layout();
+    assert_eq!(off.gpus, 2);
+    assert_eq!(off.counts, [20, 22]);
+    assert_eq!(off.pipeline, PipelineMode::Off);
+    // Each GPU's share is its blocks, with the output layer on the last;
+    // together they are the weights the backend allocates.
+    let config = fixture(&private_temp().keep());
+    assert_eq!(off.shares.iter().sum::<u64>(), config.placement.gpu_bytes);
+    assert_eq!(off.shares[0].div_ceil(1 << 20), 8_122);
+    let on = GpuLayout {
+        pipeline: PipelineMode::On,
+        ..off.clone()
+    };
+    let full = Compute::FullOffload.keys(&on, 32_768);
+    assert_eq!(
+        full,
+        "device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\nn-gpu-layers = all\n\
+         fit = off\n"
+    );
+    assert_eq!(
+        Compute::FullOffload.keys(&off, 32_768),
+        format!("{full}override-tensor = ^quip-no-match$=CUDA0\n")
+    );
+    for layout in [&on, &off] {
+        assert_eq!(
+            Compute::PartialOffload.keys(layout, 32_768),
+            "device = CUDA0,CUDA1\nfit-target = 1024\n"
+        );
+        assert_eq!(
+            Compute::Cpu.keys(layout, 32_768),
+            "device = none\nngl = 0\n"
+        );
+    }
+    let three = GpuLayout {
+        gpus: 3,
+        counts: vec![15, 13, 14],
+        ..off.clone()
+    };
+    assert!(
+        Compute::FullOffload.keys(&three, 32_768).starts_with(
+            "device = CUDA0,CUDA1,CUDA2\nsplit-mode = layer\ntensor-split = 15,13,14\n"
+        )
+    );
+
+    // The capacity digest covers the device list, the split and the
+    // override, and the split's placement rules.
+    let entry =
+        quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+    let files = quip_models::catalog::linux_model_files(entry);
+    let one = capacity_preset_digest(entry.id, files, &GpuLayout::one());
+    let split = capacity_preset_digest(entry.id, files, &off);
+    assert_eq!(
+        GpuLayout::for_tier(entry, files, &two_4090s()),
+        Ok(off.clone())
+    );
+    let with = capacity_preset_digest(entry.id, files, &on);
+    let other = capacity_preset_digest(
+        entry.id,
+        files,
+        &GpuLayout {
+            counts: vec![21, 21],
+            ..off.clone()
+        },
+    );
+    let digests = [&one, &split, &with, &other];
+    for (index, digest) in digests.iter().enumerate() {
+        assert_eq!(
+            digests.iter().filter(|other| other == &digest).count(),
+            1,
+            "{index}"
+        );
+    }
+    let text = PresetText::new(
+        entry.id,
+        files.weights,
+        32_768,
+        1_024,
+        Compute::FullOffload,
+        &off,
+    );
+    let placement = WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes);
+    assert_eq!(split, capacity_digest(&text.text(), placement, 2));
+    assert_ne!(split, capacity_digest(&text.text(), placement, 1));
+
+    // A split needs each GPU's total memory, the tier's layer layout and
+    // the build's coefficients.
+    let config = fixture(&private_temp().keep());
+    assert!(GpuLayout::plan(&two_4090s(), None, 0, config.overhead.as_ref(), 1_048_576).is_err());
+    assert!(GpuLayout::plan(&two_4090s(), config.layer_layout, 0, None, 1_048_576).is_err());
+}
+
+/// The used GPUs of a reading, which come from the GPUs it lists, in CUDA
+/// order.
+#[test]
+fn a_launch_uses_every_gpu_the_reading_lists_in_cuda_order() {
+    use crate::capacity::host::{
+        EligibilityOptions, GpuChoice, LLAMA_GPU,
+        gpu::tests::{FIRST, SECOND, device as gpu, indexed},
+    };
+    let rtx_4090 = |uuid| gpu(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "580.95.05");
+    let devices = vec![rtx_4090(SECOND), rtx_4090(FIRST)];
+    let details = vec![indexed(SECOND, 0), indexed(FIRST, 1)];
+    let reading = |devices: Vec<_>, choice: GpuChoice| DetectedGpus {
+        selection: LLAMA_GPU.select_all(
+            &devices,
+            Some(&details),
+            EligibilityOptions::default(),
+            &choice,
+        ),
+        devices,
+        details: Some(details.clone()),
+        choice,
+    };
+    let both = reading(devices.clone(), GpuChoice::All);
+    let set = GpuSet::of(&both, "580.95.05".into(), unreadable_gpu(), listing(&[])).unwrap();
+    assert_eq!(set.visible_devices(), format!("{FIRST},{SECOND}"));
+    assert_eq!(
+        set.gpus
+            .iter()
+            .map(|gpu| gpu.label.as_str())
+            .collect::<Vec<_>>(),
+        ["GPU 1 (GPU-00000001…)", "GPU 0 (GPU-00000002…)"]
+    );
+    assert_eq!(set.split_devices().unwrap(), two_4090s());
+
+    // The first GPU of the set a later listing of the driver leaves out,
+    // whatever the case of its UUID.
+    let listed = |uuids: &[&str]| {
+        uuids
+            .iter()
+            .map(|uuid| (*uuid).to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        set.unlisted(&listed(&[FIRST]))
+            .map(|gpu| gpu.label.as_str()),
+        Some("GPU 0 (GPU-00000002…)")
+    );
+    assert_eq!(
+        set.unlisted(&listed(&[SECOND]))
+            .map(|gpu| gpu.label.as_str()),
+        Some("GPU 1 (GPU-00000001…)")
+    );
+    assert_eq!(
+        set.unlisted(&listed(&[&SECOND.to_uppercase(), FIRST])),
+        None
+    );
+
+    // One chosen GPU is one UUID.
+    let second = reading(devices.clone(), GpuChoice::listed([SECOND]));
+    let set = GpuSet::of(&second, "580.95.05".into(), unreadable_gpu(), listing(&[])).unwrap();
+    assert_eq!(set.visible_devices(), SECOND);
+
+    // Nothing used is today's error.
+    let none = reading(
+        devices,
+        GpuChoice::listed(["GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192"]),
+    );
+    assert!(matches!(
+        GpuSet::of(&none, "580.95.05".into(), unreadable_gpu(), listing(&[])),
+        Err(LlamaError::ChosenGpusUnavailable(_))
+    ));
+}
+
+/// A split needs each GPU's total memory: a launch without one fails
+/// before anything is staged, naming the GPU.
+#[test]
+fn a_split_without_a_gpus_total_memory_does_not_launch() {
+    let root = private_temp();
+    let config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    let mut set = two_gpus(unreadable_gpu());
+    set.gpus[1].memory_total_mib = None;
+    let Err(error) = config.prepare_blocking(Some(&set)) else {
+        panic!("staged a split without a GPU's total");
+    };
+    assert_eq!(
+        error.to_string(),
+        "managed llama.cpp cannot split the model across 2 GPUs: nvidia-smi does not report \
+         the total memory of GPU 1 (GPU-00000002…)"
+    );
+    assert!(!config.working_directory.join("models.ini").exists());
+    // With it, the split stages, with each GPU's UUID in CUDA order.
+    set.gpus[1].memory_total_mib = Some(24_564);
+    let Prepared { command, .. } = config.prepare_blocking(Some(&set)).unwrap();
+    assert!(command.as_std().get_envs().any(|variable| variable
+        == (
+            OsStr::new("CUDA_VISIBLE_DEVICES"),
+            Some(OsStr::new(
+                "GPU-00000001-2345-6789-abcd-ef0123456789,GPU-00000002-2345-6789-abcd-ef0123456789"
+            ))
+        )));
+    let preset = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
+    assert!(
+        preset.ends_with(
+            "device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\nn-gpu-layers = all\n\
+             fit = off\noverride-tensor = ^quip-no-match$=CUDA0\n"
+        ),
+        "{preset}"
+    );
+}
+
+/// A probe on two GPUs measures the split its routers launch: each GPU's
+/// blocks and share in CUDA order, the counts and the pipeline mode. One
+/// GPU has no split, and a GPU without its total memory cannot be split.
+#[test]
+fn a_probe_on_two_gpus_measures_the_split_its_routers_launch() {
+    let entry =
+        quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+    let files = quip_models::catalog::linux_model_files(entry);
+    let gpus = two_gpus(unreadable_gpu()).gpus;
+    let split = probe_split(entry, files, &gpus).unwrap().unwrap();
+    let layout = GpuLayout::for_tier(entry, files, &two_4090s()).unwrap();
+    assert_eq!(split.counts, [20, 22]);
+    assert_eq!(split.counts, layout.counts);
+    assert_eq!(split.pipeline, layout.pipeline);
+    assert_eq!(Some(split.layout), layout.layer_layout);
+    assert_eq!(
+        split
+            .devices
+            .iter()
+            .map(|gpu| (
+                gpu.label.as_str(),
+                gpu.blocks.clone(),
+                gpu.load.projector,
+                gpu.load.output,
+                gpu.memory_total_mib,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("GPU 0 (GPU-00000001…)", 0..20, true, false, Some(24_564)),
+            ("GPU 1 (GPU-00000002…)", 20..40, false, true, Some(24_564)),
+        ]
+    );
+    assert!(probe_split(entry, files, &gpus[..1]).unwrap().is_none());
+    let mut unknown = gpus;
+    unknown[1].memory_total_mib = None;
+    assert_eq!(
+        probe_split(entry, files, &unknown).unwrap_err(),
+        "nvidia-smi does not report the total memory of GPU 1 (GPU-00000002…)"
+    );
+}
+
+/// The fixture's RTX 4090 and a second one, in CUDA order, whose first GPU
+/// `read` reads.
+pub(super) fn two_gpus(read: GpuRead) -> GpuSet {
+    let mut set = device(read);
+    set.gpus.push(LaunchedGpu {
+        uuid: FIXTURE_GPUS[1].into(),
+        label: "GPU 1 (GPU-00000002…)".into(),
+        memory_total_mib: Some(24_564),
+        qualified: true,
+    });
+    set
+}
+
+/// The placement expectation of a split of the fixture's weights across
+/// [`two_gpus`], each GPU with `model_bytes`, pipeline parallelism expected
+/// at `pipeline_context` tokens.
+fn split_expectation(
+    weights: WeightPlacement,
+    model_bytes: [Option<u64>; 2],
+    pipeline_context: Option<u64>,
+) -> placement::Expectation {
+    placement::Expectation {
+        weights,
+        split: Some(placement::SplitExpectation {
+            gpus: ["GPU 0 (GPU-00000001…)", "GPU 1 (GPU-00000002…)"]
+                .into_iter()
+                .zip(model_bytes)
+                .map(|(label, model_bytes)| placement::GpuShare {
+                    label: label.into(),
+                    model_bytes,
+                })
+                .collect(),
+            pipeline_context,
+            copy_bytes_per_token: placement::PIPELINE_COPY_BYTES_PER_TOKEN,
+        }),
+    }
+}
+
+/// What every load of a launch must put where. One GPU keeps its check. A
+/// full-offload split checks each GPU's share of the weights, its blocks
+/// and the output layer on the last, and with pipeline parallelism on
+/// whether llama.cpp kept it at the launch's context; partial offload
+/// leaves the shares to llama.cpp's fit and expects no pipeline
+/// parallelism.
+#[test]
+fn a_split_expects_each_gpus_share_and_its_pipeline_parallelism() {
+    let weights = fixture(&private_temp().keep()).placement;
+    assert_eq!(
+        GpuLayout::one().expectation(
+            &device(unreadable_gpu()),
+            weights,
+            Compute::FullOffload,
+            184_320
+        ),
+        placement::Expectation::one(weights)
+    );
+    let set = two_gpus(unreadable_gpu());
+    let on = GpuLayout {
+        pipeline: PipelineMode::On,
+        ..split_layout()
+    };
+    let off = GpuLayout {
+        pipeline: PipelineMode::Off,
+        ..on.clone()
+    };
+    let shares = fake_router::split_shares(&[20, 22]);
+    assert_eq!(on.shares, shares);
+    let full = [Some(shares[0]), Some(shares[1])];
+    let expected = on.expectation(&set, weights, Compute::FullOffload, 262_144);
+    assert_eq!(expected, split_expectation(weights, full, Some(262_144)));
+    assert_eq!(expected.gpus(), 2);
+    assert_eq!(
+        off.expectation(&set, weights, Compute::FullOffload, 262_144),
+        split_expectation(weights, full, None)
+    );
+    for layout in [&on, &off] {
+        assert_eq!(
+            layout.expectation(&set, weights, Compute::PartialOffload, 262_144),
+            split_expectation(weights, [None, None], None)
+        );
+    }
+}
+
+/// Production and probe routers judge every load by the expectation their
+/// staged launch carries, and read a report row for each GPU it names: on
+/// two GPUs with full offload each GPU's share, and pipeline parallelism at
+/// the launch's context when the split runs with it; with partial offload
+/// neither. A CPU launch and a launch on one GPU expect today's check.
+#[test]
+fn a_staged_split_carries_each_gpus_share_to_its_placement_check() {
+    let staged = |device: Option<GpuSet>, allow_partial_offload| {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.context_tokens = 262_144;
+        config.allow_partial_offload = allow_partial_offload;
+        fs::write(&config.executable, []).unwrap();
+        let Prepared { expected, .. } = config.prepare_blocking(device.as_ref()).unwrap();
+        (config.placement, expected)
+    };
+    let shares = fake_router::split_shares(&[20, 22]);
+    let (weights, full) = staged(Some(two_gpus(unreadable_gpu())), false);
+    assert_eq!(
+        full,
+        split_expectation(
+            weights,
+            [Some(shares[0]), Some(shares[1])],
+            (PIPELINE_MODE == PipelineMode::On).then_some(262_144)
+        )
+    );
+    assert_eq!(full.gpus(), 2);
+    let (weights, partial) = staged(Some(two_gpus(unreadable_gpu())), true);
+    assert_eq!(partial, split_expectation(weights, [None, None], None));
+    for (device, partial) in [
+        (Some(device(unreadable_gpu())), false),
+        (None, false),
+        (None, true),
+    ] {
+        let (weights, expected) = staged(device, partial);
+        assert_eq!(expected, placement::Expectation::one(weights));
+        assert_eq!(expected.gpus(), 1);
+    }
+}
+
+/// A staged split hands the production router each GPU's part of the
+/// model, which sizes the free memory a load needs on that GPU, and the
+/// pinned host memory of the split's graph inputs at the launch's context,
+/// which a load needs beside the 16 GiB floor: one copy of them in Quip's
+/// pipeline mode. Partial offload keeps both, since llama.cpp's fit may
+/// still put every layer on the GPUs, and counts four copies, since its
+/// preset has no override to keep pipeline parallelism off. A launch on one
+/// GPU or none has no split, so its load needs today's figures.
+#[test]
+fn a_staged_split_carries_each_gpus_part_to_its_admission() {
+    let staged = |device: Option<GpuSet>, allow_partial_offload| {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.context_tokens = 262_144;
+        config.allow_partial_offload = allow_partial_offload;
+        fs::write(&config.executable, []).unwrap();
+        let Prepared { split, .. } = config.prepare_blocking(device.as_ref()).unwrap();
+        split
+    };
+    let split = |mode: PipelineMode| load::SplitLoad {
+        layout: *fake_router::q3_layout(),
+        devices: fake_router::split_loads(&[20, 22]),
+        host_bytes: mode.host_bytes(262_144),
+    };
+    assert_eq!(PIPELINE_MODE, PipelineMode::Off);
+    for (partial, mode) in [(false, PIPELINE_MODE), (true, PipelineMode::On)] {
+        assert_eq!(
+            staged(Some(two_gpus(unreadable_gpu())), partial),
+            Some(split(mode)),
+            "partial offload {partial}"
+        );
+        assert_eq!(staged(Some(device(unreadable_gpu())), partial), None);
+        assert_eq!(staged(None, partial), None);
+    }
 }
 
 #[test]
@@ -501,7 +1059,7 @@ fn model_state_reads_a_failed_load_and_its_exit_code() {
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
     use super::*;
-    use crate::engine::llama::fake_router::memory;
+    use crate::engine::llama::fake_router::{memory, split_memory};
     use quip_types::EngineActivity;
     use std::{
         io::{BufRead, BufReader},
@@ -653,7 +1211,7 @@ pub(crate) mod linux {
         launch_router_on(config, None).await
     }
 
-    async fn launch_router_on(config: LlamaConfig, device: Option<GpuDevice>) -> LlamaEngine {
+    async fn launch_router_on(config: LlamaConfig, device: Option<GpuSet>) -> LlamaEngine {
         write_fixture_router(&config);
         LlamaEngine::launch(config, device).await.unwrap()
     }
@@ -682,10 +1240,11 @@ pub(crate) mod linux {
         Arc::new(|_| {
             Ok(gpu::GpuState {
                 available_ram_kib: 64 * 1024 * 1024,
-                free_mib: 24_066,
-                total_mib: Some(24_564),
-                owned: Vec::new(),
-                foreign: Vec::new(),
+                devices: vec![gpu::DeviceState {
+                    free_mib: 24_066,
+                    total_mib: Some(24_564),
+                    ..gpu::DeviceState::default()
+                }],
             })
         })
     }
@@ -975,18 +1534,20 @@ pub(crate) mod linux {
         let gpu = device(Arc::new(move |_| {
             Ok(gpu::GpuState {
                 available_ram_kib: 64 * 1024 * 1024,
-                free_mib: 24_066,
-                total_mib: Some(24_564),
-                owned: Vec::new(),
-                foreign: if python.load(Ordering::Acquire) {
-                    vec![gpu::ComputeApp {
-                        pid: 48_213,
-                        name: Some("python3".into()),
-                        used_mib: Some(600),
-                    }]
-                } else {
-                    Vec::new()
-                },
+                devices: vec![gpu::DeviceState {
+                    free_mib: 24_066,
+                    total_mib: Some(24_564),
+                    foreign: if python.load(Ordering::Acquire) {
+                        vec![gpu::ComputeApp {
+                            pid: 48_213,
+                            name: Some("python3".into()),
+                            used_mib: Some(600),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    ..gpu::DeviceState::default()
+                }],
             })
         }));
         let mut engine = launch_router_on(config, Some(gpu)).await;
@@ -1064,10 +1625,11 @@ pub(crate) mod linux {
         let gpu = device(Arc::new(|_| {
             Ok(gpu::GpuState {
                 available_ram_kib: 64 * 1024 * 1024,
-                free_mib: 19_000,
-                total_mib: Some(24_564),
-                owned: Vec::new(),
-                foreign: Vec::new(),
+                devices: vec![gpu::DeviceState {
+                    free_mib: 19_000,
+                    total_mib: Some(24_564),
+                    ..gpu::DeviceState::default()
+                }],
             })
         }));
         let mut engine = launch_router_on(config, Some(gpu)).await;
@@ -1083,6 +1645,120 @@ pub(crate) mod linux {
         assert!(!generation.join("model-state").exists());
         drop(lease);
         engine.stop(false).await.unwrap();
+    }
+
+    /// Drive `dispatch` until the engine's GPU wait reads `expected`; the
+    /// dispatch must not end before it does.
+    async fn until_gpu_wait<F>(engine: &LlamaEngine, dispatch: &mut F, expected: &str)
+    where
+        F: std::future::Future<Output = Result<(), String>> + Unpin,
+    {
+        let waited = timeout(Duration::from_secs(15), async {
+            loop {
+                tokio::select! {
+                    result = &mut *dispatch => panic!("the dispatch must wait, not end with {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                if engine.gpu_wait().as_deref() == Some(expected) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "the dispatch never waited with {expected:?}; it waits with {:?}",
+            engine.gpu_wait()
+        );
+    }
+
+    /// A launch on two GPUs admits its loads on each: the dispatch waits
+    /// while another compute job uses GPU 1, then while GPU 1 has less free
+    /// memory than its share of the model needs, and each wait names GPU 1
+    /// in the engine's `gpu_wait` with how to run without it. Once GPU 1 is
+    /// free the split loads. Only the split's own need holds the second
+    /// wait: the whole model's estimate at this context, 19,413 MiB, fits
+    /// GPU 0's free memory.
+    #[tokio::test]
+    async fn a_split_waits_for_gpu_1_by_name_and_loads_once_it_is_free() {
+        let root = private_temp();
+        let config = fixture(root.path());
+        let generation = config.working_directory.clone();
+        let gpu_at = |index: usize, free_mib, foreign| gpu::DeviceState {
+            uuid: FIXTURE_GPUS[index].into(),
+            index: Some(index as u32),
+            free_mib,
+            total_mib: Some(24_564),
+            foreign,
+            ..gpu::DeviceState::default()
+        };
+        let python = vec![gpu::ComputeApp {
+            pid: 48_213,
+            name: Some("python3".into()),
+            used_mib: Some(600),
+        }];
+        let reading = Arc::new(std::sync::Mutex::new(gpu::GpuState {
+            available_ram_kib: 64 * 1024 * 1024,
+            devices: vec![gpu_at(0, 24_066, Vec::new()), gpu_at(1, 23_416, python)],
+        }));
+        let read = reading.clone();
+        let set = two_gpus(Arc::new(move |_| Ok(read.lock().unwrap().clone())));
+        let mut engine = launch_router_on(config, Some(set)).await;
+        let gate = engine.gate();
+        // A full split load reports each GPU's share of the weights.
+        fs::write(
+            generation.join("memory"),
+            split_memory(&[20, 22], 4_096, 4).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            generation.join("metrics"),
+            "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
+        )
+        .unwrap();
+
+        let lease = gate.acquire().unwrap();
+        let mut dispatch = gate.check_dispatch();
+        until_gpu_wait(
+            &engine,
+            &mut dispatch,
+            "Another compute job is using GPU 1 (GPU-00000002…). Process 48213 (python3) uses 600 \
+             MiB on GPU 1. To run without GPU 1, run quip settings set capacity.gpus 0, then quip \
+             engine restart --force, which ends this turn.",
+        )
+        .await;
+        // The job ends, but GPU 1 has less free memory than the estimate of
+        // its share at 4,096 tokens.
+        reading.lock().unwrap().devices[1] = gpu_at(1, 9_000, Vec::new());
+        until_gpu_wait(
+            &engine,
+            &mut dispatch,
+            "GPU 1 (GPU-00000002…) has 9,000 MiB free; its share of the 4,096-token context \
+             needs an estimated 10,075 MiB. No compute process uses GPU 1. Unless a display or \
+             other non-compute use releases memory, its share of the context does not fit GPU \
+             1; lower context_tokens. To run without GPU 1, run quip settings set capacity.gpus \
+             0, then quip engine restart --force, which ends this turn.",
+        )
+        .await;
+        // The router never saw a load.
+        assert!(!generation.join("model-state").exists());
+
+        // Once GPU 1 has the memory, the next reading admits the dispatch
+        // and the split loads.
+        reading.lock().unwrap().devices[1] = gpu_at(1, 24_016, Vec::new());
+        timeout(Duration::from_secs(15), dispatch)
+            .await
+            .expect("the dispatch kept waiting")
+            .unwrap();
+        assert_eq!(engine.gpu_wait(), None);
+        assert_eq!(
+            fs::read_to_string(generation.join("model-state")).unwrap(),
+            "loaded"
+        );
+        let worker = model_pid(&generation);
+        drop(lease);
+        engine.stop(false).await.unwrap();
+        kill_process(worker, Signal::KILL).unwrap();
     }
 
     #[tokio::test]

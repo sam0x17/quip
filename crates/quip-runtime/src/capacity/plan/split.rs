@@ -24,31 +24,53 @@ use super::{
     vram::{DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, VramModel},
 };
 pub use quip_models::catalog::LayerLayout;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 #[cfg(test)]
 mod tests;
 
 /// Memory each GPU of a split keeps for the driver and a display, besides
-/// the reserve and the creep allowance. The RTX 4090 that drives a display
-/// in the qualification had 498 of its 24,564 MiB in use with nothing
-/// loaded.
+/// the reserve and the creep allowance. The RTX 4090 that drove a display
+/// in the one-GPU qualification had 498 of its 24,564 MiB in use with
+/// nothing loaded; in the two-GPU qualification of 2026-12-12 the card that
+/// drives the display had 493 in use and the other 482, which this still
+/// covers. A display that uses more lowers the live ceiling, which plans on
+/// free memory, not the split.
 pub const SPLIT_DRIVER_ALLOWANCE_BYTES: u64 = 512 * MIB;
 
 /// Copies of each input passed between GPUs that llama.cpp's scheduler
-/// keeps with pipeline parallelism on (`GGML_SCHED_MAX_COPIES`).
+/// keeps with pipeline parallelism on (`GGML_SCHED_MAX_COPIES`); one
+/// without it.
 pub const PIPELINE_COPIES: u64 = 4;
-/// The F16 KQ mask per context token at the 512-token micro-batch, the
-/// largest such input: `2 × n_ubatch` bytes.
-pub const MASK_BYTES_PER_TOKEN: u64 = 1_024;
-/// The fixed part of each GPU's pipeline copies: four copies of the 16 MiB
-/// hyper-connection residual a 512-token micro-batch passes to the next GPU.
-pub const PIPELINE_FIXED_BYTES: u64 = 64 * MIB;
+/// What each further copy of a split's inputs takes on a GPU per context
+/// token. The design took one copy to be the F16 KQ mask at the 512-token
+/// micro-batch, `2 × n_ubatch` = 1,024 bytes per token, but the two-GPU
+/// qualification measured the compute rows with and without pipeline
+/// parallelism at 262,144 and 524,288 tokens 801 bytes per token apart on
+/// both GPUs: three more copies of 267 bytes.
+pub const PIPELINE_COPY_DEVICE_BYTES_PER_TOKEN: u64 = 267;
+/// The fixed part of what pipeline parallelism adds to the first GPU of a
+/// split, measured with the slope above.
+pub const PIPELINE_FIRST_FIXED_BYTES: u64 = 71_100_544;
+/// The same for every later GPU, 64 MiB more than the first: they also
+/// keep copies of the hyper-connection residual a micro-batch passes on.
+pub const PIPELINE_OTHER_FIXED_BYTES: u64 = 138_197_504;
+/// What one copy of a split's graph inputs takes in pinned host memory per
+/// context token: the `Host` row's compute bytes grew by 271 bytes per
+/// token with one copy and by 1,084, four times as much, with four.
+pub const HOST_COPY_BYTES_PER_TOKEN: u64 = 271;
+/// The fixed pinned host bytes of a split's graph inputs with one copy.
+pub const HOST_INPUT_FIXED_BYTES: u64 = 21_105_984;
+/// The fixed pinned host bytes each further copy adds: the `Host` row held
+/// 46,675,200 fixed bytes with four copies.
+pub const HOST_COPY_FIXED_BYTES: u64 = 8_523_072;
 
 /// Whether llama.cpp runs a split with pipeline parallelism, which overlaps
 /// micro-batches across the GPUs during prefill at the cost of keeping
 /// copies of the inputs passed between them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PipelineMode {
     /// llama.cpp's default for a full-offload layer split.
     On,
@@ -56,10 +78,14 @@ pub enum PipelineMode {
     Off,
 }
 
-/// The pipeline mode Quip splits with. Provisional: the two-GPU hardware
-/// qualification keeps it on only if it makes a 120K-token prefill at least
-/// 15% faster.
-pub const PIPELINE_MODE: PipelineMode = PipelineMode::On;
+/// The pipeline mode Quip splits with. The two-GPU qualification of
+/// 2026-12-12 kept it off: it made a 120K-token prefill on two RTX 4090s
+/// only 1.018 times as fast (1.074 at 500K tokens), below the 1.15 the
+/// mode needs to be worth its copies. Off, the full-offload preset carries
+/// the tensor override, every GPU's share has no pipeline copies, the host
+/// keeps one copy of the graph inputs, and llama.cpp has no parallelism to
+/// drop.
+pub const PIPELINE_MODE: PipelineMode = PipelineMode::Off;
 
 impl PipelineMode {
     /// `on` or `off`, as reports print it.
@@ -70,27 +96,39 @@ impl PipelineMode {
         }
     }
 
-    /// `E(C)`: what pipeline parallelism adds to each GPU of a split at
-    /// `context` tokens, the extra copies of the KQ mask and the residual.
-    pub fn device_bytes(self, context: u64) -> u64 {
+    /// The copies llama.cpp keeps of a split's inputs.
+    pub fn copies(self) -> u64 {
         match self {
-            Self::On => ((PIPELINE_COPIES - 1) * MASK_BYTES_PER_TOKEN)
+            Self::On => PIPELINE_COPIES,
+            Self::Off => 1,
+        }
+    }
+
+    /// `E(C)`: what pipeline parallelism adds to a GPU of a split at
+    /// `context` tokens, the first GPU when `first`: the further copies of
+    /// the split's inputs, as the two-GPU qualification measured them.
+    pub fn device_bytes(self, first: bool, context: u64) -> u64 {
+        let fixed = if first {
+            PIPELINE_FIRST_FIXED_BYTES
+        } else {
+            PIPELINE_OTHER_FIXED_BYTES
+        };
+        match self {
+            Self::On => ((PIPELINE_COPIES - 1) * PIPELINE_COPY_DEVICE_BYTES_PER_TOKEN)
                 .saturating_mul(context)
-                .saturating_add(PIPELINE_FIXED_BYTES),
+                .saturating_add(fixed),
             Self::Off => 0,
         }
     }
 
     /// `H(C)`: the pinned host memory of a split's graph inputs at
-    /// `context` tokens, whose KQ mask llama.cpp keeps in one copy, or in
-    /// one per pipeline copy. On one GPU this is part of the measured host
-    /// use.
+    /// `context` tokens, which llama.cpp keeps in one copy, or in one per
+    /// pipeline copy. On one GPU this is part of the measured host use.
     pub fn host_bytes(self, context: u64) -> u64 {
-        let copies = match self {
-            Self::On => PIPELINE_COPIES,
-            Self::Off => 1,
-        };
-        (copies * MASK_BYTES_PER_TOKEN).saturating_mul(context)
+        let copies = self.copies();
+        (copies * HOST_COPY_BYTES_PER_TOKEN)
+            .saturating_mul(context)
+            .saturating_add(HOST_INPUT_FIXED_BYTES + (copies - 1) * HOST_COPY_FIXED_BYTES)
     }
 }
 
@@ -128,6 +166,76 @@ pub struct DeviceShare {
     pub predicted_bytes: Option<u64>,
 }
 
+/// What one GPU holds of the model, as the plan, setup and the doctor name
+/// it: `layers 0–19 and the vision projector` on the first GPU of a split,
+/// `every layer, the vision projector and the output layer` on one GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuHolding {
+    /// The allocated blocks, such as `0..20`; `None` when the GPU holds
+    /// every layer.
+    pub blocks: Option<Range<u32>>,
+    pub projector: bool,
+    pub output: bool,
+}
+
+impl GpuHolding {
+    /// The whole model on one GPU.
+    pub fn whole() -> Self {
+        Self {
+            blocks: None,
+            projector: true,
+            output: true,
+        }
+    }
+
+    /// The share `share` of a split.
+    pub fn of(share: &DeviceShare) -> Self {
+        Self::split(share.blocks.clone(), &share.load)
+    }
+
+    /// The blocks `blocks` of a split with what `load` puts beside them.
+    pub fn split(blocks: Range<u32>, load: &DeviceLoad) -> Self {
+        Self {
+            blocks: Some(blocks),
+            projector: load.projector,
+            output: load.output,
+        }
+    }
+
+    /// The first and last block of a split's share, as reports and the
+    /// plan's JSON give them; `None` for the whole model or an empty run.
+    pub fn layers(&self) -> Option<[u32; 2]> {
+        self.blocks
+            .as_ref()
+            .filter(|blocks| !blocks.is_empty())
+            .map(|blocks| [blocks.start, blocks.end - 1])
+    }
+
+    /// Such as `layers 0–19 and the vision projector`, `layers 20–39 and
+    /// the output layer` or `every layer, the vision projector and the
+    /// output layer`.
+    pub fn text(&self) -> String {
+        let mut parts = Vec::new();
+        match (&self.blocks, self.layers()) {
+            (None, _) => parts.push("every layer".to_owned()),
+            (Some(_), Some([first, last])) if first == last => parts.push(format!("layer {first}")),
+            (Some(_), Some([first, last])) => parts.push(format!("layers {first}–{last}")),
+            (Some(_), None) => {}
+        }
+        if self.projector {
+            parts.push("the vision projector".to_owned());
+        }
+        if self.output {
+            parts.push("the output layer".to_owned());
+        }
+        match parts.as_slice() {
+            [] => "no layer".to_owned(),
+            [only] => only.clone(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        }
+    }
+}
+
 /// A layer split and the context it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitPlan {
@@ -160,7 +268,7 @@ pub struct SplitPlan {
 /// `mac_profile.context_tokens`, never a context pin. The counts leave the
 /// most headroom at the static ceiling, which the limit caps, so a lower
 /// limit can move them: three RTX 4090s split 15, 13 and 14 slots at
-/// 1,048,576 tokens and 14 each at 524,288.
+/// 1,048,576 tokens and 13, 15 and 14 at 524,288.
 ///
 /// When no context of at least 32,768 tokens fits, the counts are
 /// proportional to the usable memory, rounded by largest remainder, with

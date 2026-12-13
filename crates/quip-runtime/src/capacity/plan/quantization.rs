@@ -66,6 +66,21 @@ pub struct TierSplit {
     /// The CUDA index of the GPU whose memory stops the context from
     /// growing by another 4,096 tokens; `None` when the model limit does.
     pub limited_by: Option<usize>,
+    /// The tier's layer layout the split divides.
+    pub layout: &'static LayerLayout,
+}
+
+impl TierSplit {
+    /// Each GPU's predicted share at `context` tokens with `model`, the
+    /// tier's model, in CUDA order: at the chosen context, or a context
+    /// pin below it.
+    pub fn predict_at(&self, model: &VramModel, context: u64) -> Vec<u64> {
+        self.plan
+            .devices
+            .iter()
+            .map(|share| model.predict_device(self.layout, &share.load, context))
+            .collect()
+    }
 }
 
 /// One GPU's memory at a split's chosen context.
@@ -105,10 +120,21 @@ pub enum NoTier {
     /// GPU memory for a 32,768-token context with Q3_K_M (…); this GPU has
     /// 14,950 MiB free`.
     Busy { tier: String, requirement: String },
+    /// The same for a split: one GPU, `gpu` (such as `GPU 1
+    /// (GPU-f3a81c52…)`), needs `need_mib` of free memory for its share of
+    /// the minimum context. `requirement` reads `needs 10,393 MiB of free
+    /// memory on GPU 1 (…) for its share of a 32,768-token context with
+    /// Q3_K_M; it has 9,872 MiB free`.
+    BusyShare {
+        tier: String,
+        gpu: String,
+        need_mib: u64,
+        requirement: String,
+    },
     /// No free memory would let these GPUs hold the tier: a GPU's share is
     /// larger than its total memory, a GPU's total memory is unknown, or
     /// the tier has no per-layer sizes for a split. `requirement` has the
-    /// same shape, such as `needs 12,485 MiB of memory on GPU 0 (…) for its
+    /// same shape, such as `needs 12,279 MiB of memory on GPU 0 (…) for its
     /// share of a 32,768-token context with Q3_K_M, more than its 8,192 MiB
     /// in total`.
     Unfit { tier: String, requirement: String },
@@ -119,9 +145,9 @@ pub enum NoTier {
 impl fmt::Display for NoTier {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Busy { requirement, .. } | Self::Unfit { requirement, .. } => {
-                formatter.write_str(requirement)
-            }
+            Self::Busy { requirement, .. }
+            | Self::BusyShare { requirement, .. }
+            | Self::Unfit { requirement, .. } => formatter.write_str(requirement),
             Self::Unpinned => formatter
                 .write_str("no quantization tier of this model has download pins for llama.cpp"),
         }
@@ -333,6 +359,7 @@ impl Gpus<'_> {
                 plan: split.plan.clone(),
                 devices,
                 limited_by,
+                layout: split.layout,
             }
         });
         TierChoice {
@@ -376,10 +403,12 @@ impl Gpus<'_> {
                 requirement: requirement(tier.tier, model, self.single_free()),
             },
             Some(split) => {
-                let requirement = self.split_requirement(tier.tier, model, split);
+                let (requirement, gpu, need) = self.split_requirement(tier.tier, model, split);
                 if split.plan.static_ceiling.is_some() {
-                    NoTier::Busy {
+                    NoTier::BusyShare {
                         tier: id,
+                        gpu,
+                        need_mib: mib_ceil(need),
                         requirement,
                     }
                 } else {
@@ -419,7 +448,13 @@ impl Gpus<'_> {
     /// Why a split does not hold the minimum context: the share of the GPU
     /// that misses it by the most, against its total memory when no split
     /// fits the GPUs' sizes, and against its free memory otherwise.
-    fn split_requirement(&self, tier: &QuantTier, model: &VramModel, split: &Split) -> String {
+    /// The text comes with the GPU's label and the bytes it needs.
+    fn split_requirement(
+        &self,
+        tier: &QuantTier,
+        model: &VramModel,
+        split: &Split,
+    ) -> (String, String, u64) {
         let fits_sizes = split.plan.static_ceiling.is_some();
         let (device, need, have) = split
             .plan
@@ -453,7 +488,7 @@ impl Gpus<'_> {
                 }
             })
             .expect("a split has GPUs");
-        if fits_sizes {
+        let text = if fits_sizes {
             format!(
                 "needs {} MiB of free memory on {} for its share of a {}-token context with {}; \
                  it has {} MiB free",
@@ -473,7 +508,8 @@ impl Gpus<'_> {
                 tier.id,
                 grouped(mib_floor(have)),
             )
-        }
+        };
+        (text, device.label.clone(), need)
     }
 }
 

@@ -241,6 +241,7 @@ fn summary(tokens: u64, reason: &str) -> CapacitySummary {
         measured_at: None,
         reason: reason.into(),
         memory: Vec::new(),
+        gpus: Vec::new(),
     }
 }
 
@@ -945,6 +946,146 @@ async fn partial_offload_is_for_llama_and_its_result_says_how_to_use_it() {
         "Partial offload: with CPU spill: 262,144 did not load. The receipt keeps 184,320 \
          tokens, measured entirely on the GPU."
     );
+
+    // A split's report lists its GPUs, and the line names them.
+    report.decision.context_tokens = 933_888;
+    report.devices = serde_json::from_value(serde_json::json!([
+        {"cuda_index": 0, "uuid": "GPU-ce7fc115-a5a0-e854-7230-66f5e1a81583",
+         "label": "GPU 0 (GPU-ce7fc115…)", "free_idle_mib": 24_066, "layers": [0, 19],
+         "projector": true, "output": false},
+        {"cuda_index": 1, "uuid": "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591",
+         "label": "GPU 1 (GPU-e97ced9a…)", "free_idle_mib": 24_210, "layers": [20, 39],
+         "projector": false, "output": true},
+    ]))
+    .unwrap();
+    let mut split = alternative(
+        "with CPU spill: 1,048,576 passed, recall exact, decode 108 tokens/s at depth (+0%); \
+         the load still fit entirely on the GPUs",
+    );
+    split.context_tokens = Some(1_048_576);
+    report.alternatives[0] = split;
+    assert_eq!(
+        partial_offload_text(&report).unwrap(),
+        "Partial offload: with CPU spill: 1,048,576 passed, recall exact, decode 108 tokens/s at \
+         depth (+0%); the load still fit entirely on the GPUs. The receipt keeps 933,888 tokens, \
+         measured entirely on the GPUs. To use 1,048,576 tokens, run `quip settings set \
+         capacity.allow_partial_offload true` and pin context_tokens = 1048576 with `quip \
+         settings edit`; replies at that depth are slower."
+    );
+}
+
+fn keys(value: &serde_json::Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn probe_plan_reports_the_supplied_host_without_a_daemon_or_engine() {
+    use quip_runtime::capacity::host::{LinuxFacts, MacFacts, PlatformFacts};
+    for (os, arch, platform, backend) in [
+        (
+            "linux",
+            "x86_64",
+            PlatformFacts::Linux(LinuxFacts::default()),
+            "llama.cpp",
+        ),
+        (
+            "macos",
+            "aarch64",
+            PlatformFacts::Mac(MacFacts {
+                chip: Some("Apple M5 Max".into()),
+                os_version: Some("26.0".into()),
+                memory_bytes: Some(128 << 30),
+                ..Default::default()
+            }),
+            "omlx",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths {
+            state: root.path().join("state"),
+            config: root.path().join("config"),
+        };
+        let host = HostFacts {
+            os: os.into(),
+            arch: arch.into(),
+            platform,
+        };
+        let plan = build_plan_on(
+            &paths,
+            &Settings::default(),
+            &host,
+            &NvidiaSmi::new(root.path().join("missing-driver")),
+        );
+        let text = plan.render();
+        for section in [
+            "Capacity plan (no daemon or engine was started)\n",
+            "\nHost\n  operating system: ",
+            "\nEligibility\n",
+            "\nCapacity receipt\n  No capacity measurement for this host and profile.\n",
+            "\nPins\n  Context: automatic\n",
+            "\nPredicted decision\n",
+            "\nFallback without a matching receipt: ",
+            "\nDuration: ",
+        ] {
+            assert!(text.contains(section), "{section:?} missing from:\n{text}");
+        }
+
+        let plan = serde_json::to_value(plan).unwrap();
+        assert_eq!(
+            keys(&plan),
+            [
+                "backend",
+                "duration",
+                "eligibility",
+                "fallback",
+                "host",
+                "model",
+                "notes",
+                "pins",
+                "prediction",
+                "profile",
+                "receipt",
+                "schema"
+            ]
+        );
+        assert_eq!(plan["schema"], "quip-probe-plan-v1");
+        assert_eq!(plan["host"]["os"], os);
+        assert_eq!(plan["host"]["arch"], arch);
+        // Only the first 8 digits of the fingerprint, and facts as people read
+        // them.
+        let fingerprint = plan["host"]["fingerprint"].as_str().unwrap();
+        assert!(
+            fingerprint.starts_with("sha256:") && fingerprint.ends_with('…'),
+            "{fingerprint}"
+        );
+        assert_eq!(fingerprint.chars().count(), "sha256:".len() + 8 + 1);
+        let facts = plan["host"]["facts"].as_array().unwrap();
+        assert!(facts.len() >= 2);
+        assert_eq!(facts[0]["label"], "operating system");
+        assert_eq!(facts[0]["value"], os);
+        assert_eq!(
+            keys(&plan["eligibility"]),
+            ["eligible", "gpu", "notices", "unmet"]
+        );
+        assert_eq!(plan["receipt"]["state"], "missing");
+        assert!(plan["prediction"]["instances"].as_u64().is_some());
+        assert!(plan["prediction"]["quantizations"].is_array());
+        assert!(plan["duration"]["disruption"].as_str().is_some());
+        assert_eq!(plan["backend"], backend);
+        assert_eq!(plan["profile"], "setup");
+        if os == "linux" {
+            assert_eq!(plan["eligibility"]["eligible"], false);
+            assert!(plan["prediction"]["error"].is_string());
+        }
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    }
 }
 
 fn sample_probe_report() -> quip_runtime::capacity::CapacityProbeReport {
@@ -993,9 +1134,21 @@ fn full_context_requires_exact_input_and_the_entire_reply_budget() {
     let mut load = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
     load.context_tokens = Some(quip_types::FULL_CONTEXT_TOKENS);
     load.effective_context_tokens = Some(quip_types::FULL_CONTEXT_TOKENS);
+    load.min_gpu_free_bytes = Some(1 << 30);
+    load.min_host_available_bytes = Some(8 << 30);
+    load.placement = Some(quip_runtime::capacity::PlacementFacts {
+        verdict: quip_runtime::capacity::PlacementVerdict::Spilled,
+        signals: vec![quip_runtime::capacity::PlacementSignal::MemoryReport],
+        worker_vram_bytes: None,
+        expected_vram_bytes: None,
+        rss_file_bytes: None,
+        gpu_free_bytes: load.min_gpu_free_bytes,
+    });
     report.steps.push(load.clone());
     let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
     step.context_tokens = Some(1_048_576);
+    step.min_gpu_free_bytes = load.min_gpu_free_bytes;
+    step.min_host_available_bytes = load.min_host_available_bytes;
     step.prompt_tokens = Some(32_768);
     report.steps.push(step.clone());
     assert!(check_full_context(&report).is_err());
@@ -1022,6 +1175,14 @@ fn full_context_requires_exact_input_and_the_entire_reply_budget() {
         report.steps.push(step.clone());
         assert_eq!(check_full_context(&report).is_ok(), pass);
     }
+    let mut missing = load.clone();
+    missing.placement = None;
+    report.steps.push(missing);
+    report.steps.push(step.clone());
+    assert!(check_full_context(&report).is_err());
+    report.steps.push(load.clone());
+    report.steps.push(step.clone());
+    assert!(check_full_context(&report).is_ok());
     report.profile.host.push('0');
     assert!(check_full_context(&report).is_err());
     report.profile.host = quip_runtime::capacity::fingerprint(&report.host_facts);

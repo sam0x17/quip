@@ -585,6 +585,7 @@ impl EngineRoutes {
                 runs: Arc::default(),
             });
         assert!(replaced.is_none(), "engine generation still published");
+        self.windows.stale.store(false, Ordering::Release);
         // A launch serves every model installed by then.
         self.inventory().clear();
         self.generations.send_modify(|count| *count += 1);
@@ -966,13 +967,21 @@ impl EngineRoutes {
         drop(waiter);
         if requested == Some(FULL_CONTEXT_TOKENS)
             && self.offers_full_window(model)
-            && self.capacity().of(model).0.limit < FULL_CONTEXT_TOKENS
+            && self.capacity().requires_full_window_swap(model)
         {
             let answer = self.windows.request(session, run, private, model);
             drop(transition);
             name_route_wait(TurnWait::Model);
             self.wanted.notify_one();
             return answer.await.unwrap_or_else(|_| None.into());
+        }
+        if requested == Some(FULL_CONTEXT_TOKENS) && !self.serves_full_window(model) {
+            if !self.is_available() {
+                return None.into();
+            }
+            return Routing::Blocked(
+                "The 1M window is unavailable. Run quip probe --full-context or select a smaller context in /model.".into(),
+            );
         }
         let mut route = self.route_current(session, run, private, model, requested);
         // When the current generation already supports 1M, a later

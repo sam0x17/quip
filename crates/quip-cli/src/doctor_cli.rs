@@ -982,21 +982,28 @@ fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> 
     if let Some(memory) = view.memory() {
         detail.push_str(&format!(" Model memory: {}.", memory.label()));
     }
-    let fallback = capacity.automatic && view.unmeasured();
+    let unmeasured = capacity.automatic && view.unmeasured();
     if let Some(problem) = view.receipt_problem() {
         status = Status::Notice;
         detail.push(' ');
         detail.push_str(&problem);
         detail.push_str(&format!(" Using {} tokens", grouped(capacity.limit)));
-        detail.push_str(if fallback {
-            ", the conservative default, until it is measured again."
-        } else {
-            "."
-        });
-    } else if fallback && view.managed() {
+        match capacity.floor {
+            // A measurement on fewer of the GPUs stands in for the fallback.
+            Some(floor) if unmeasured => detail.push_str(&format!(
+                ", provisional from a measurement on {}, until a probe measures the {} GPUs.",
+                crate::capacity_view::gpus(floor.gpus),
+                capacity.gpus
+            )),
+            None if unmeasured => {
+                detail.push_str(", the conservative default, until it is measured again.");
+            }
+            _ => detail.push('.'),
+        }
+    } else if unmeasured && view.managed() {
         status = Status::Notice;
     }
-    if (fallback || view.receipt_problem().is_some()) && view.managed() {
+    if (unmeasured || view.receipt_problem().is_some()) && view.managed() {
         detail.push_str(" Run `quip probe` to measure the largest context this host holds.");
         if view.auto_probe == quip_types::AutoProbe::Idle {
             detail.push_str(&format!(" {AUTO_PROBE_IDLE_NOTE}"));
@@ -1280,7 +1287,7 @@ mod tests {
     use super::*;
     use crate::capacity_view::{
         Change, Parts, stale_changes,
-        tests::{MEASURED_AT, mac_target, receipt, view},
+        tests::{MEASURED_AT, mac_target, receipt, split_target, subset_floor, view},
     };
     use quip_runtime::{
         capacity::{
@@ -1532,6 +1539,9 @@ mod tests {
             },
             alternatives: Vec::new(),
             quantizations: Vec::new(),
+            devices: Vec::new(),
+            tensor_split: Vec::new(),
+            pipeline: None,
         }
     }
 
@@ -1757,6 +1767,95 @@ mod tests {
         );
     }
 
+    /// Beside a stale receipt, a measurement on fewer of the GPUs sets the
+    /// ceiling: the doctor calls it provisional, never the conservative
+    /// default, and still suggests a probe, and the JSON says the fallback
+    /// does not apply and names the floor. Without a receipt it says the
+    /// same, and without the floor the fallback applies.
+    #[test]
+    fn a_provisional_floor_is_not_the_conservative_default() {
+        let target = split_target();
+        let mut one_gpu = target.profile.clone();
+        one_gpu.backend_revision = "b9000 preset:89abcdef".into();
+        let stale = ReceiptLookup::Stale {
+            receipt: CapacityReceipt::new(
+                one_gpu,
+                184_320,
+                MEASURED_AT,
+                "quip-probe v1 llama.cpp k=1: fixture; run r1",
+            ),
+            changed: Default::default(),
+        };
+        let listed = Change {
+            label: "GPUs listed".into(),
+            before: "GPU-e97ced9a…".into(),
+            after: "GPU-e97ced9a… and GPU-f3a81c52…".into(),
+        };
+        let ceiling = "Context ceiling 184,320 tokens (measured on 2026-12-09 on 1 GPU; \
+                       provisional across 2 GPUs until a probe measures them); requested \
+                       automatic. 1 instance. Model memory: SSD-backed embeddings.";
+        let floored = view(
+            target.clone(),
+            stale.clone(),
+            Parts {
+                changes: vec![listed.clone()],
+                ..subset_floor()
+            },
+        );
+        assert_eq!(
+            capacity_detail(&floored, Applies::EngineStart, None),
+            (
+                Status::Notice,
+                ceiling.to_owned()
+                    + " The saved measurement of 184,320 tokens from 2026-12-09 is for another \
+                       profile: GPUs listed GPU-e97ced9a… → GPU-e97ced9a… and GPU-f3a81c52…. \
+                       Using 184,320 tokens, provisional from a measurement on 1 GPU, until a \
+                       probe measures the 2 GPUs."
+                    + PROBE
+                    + CHOOSE
+            )
+        );
+        let json = floored.json(None);
+        assert_eq!(json["context_tokens"], 184_320);
+        assert_eq!(
+            json["fallback"],
+            serde_json::json!({ "context_tokens": 32_768, "applies": false })
+        );
+        assert_eq!(
+            json["floor"],
+            serde_json::json!({
+                "context_tokens": 184_320,
+                "measured_at": MEASURED_AT,
+                "gpus": 1,
+                "launch_gpus": 2,
+            })
+        );
+
+        let missing = view(target.clone(), ReceiptLookup::Missing, subset_floor());
+        assert_eq!(
+            capacity_detail(&missing, Applies::EngineStart, None),
+            (Status::Notice, ceiling.to_owned() + PROBE + CHOOSE)
+        );
+        assert_eq!(missing.json(None)["fallback"]["applies"], false);
+
+        let fallback = view(
+            target,
+            stale,
+            Parts {
+                changes: vec![listed],
+                ..Parts::default()
+            },
+        );
+        let (_, detail) = capacity_detail(&fallback, Applies::EngineStart, None);
+        assert!(
+            detail.contains("Using 32,768 tokens, the conservative default, until it is measured"),
+            "{detail}"
+        );
+        let json = fallback.json(None);
+        assert_eq!(json["fallback"]["applies"], true);
+        assert!(json["floor"].is_null(), "{json}");
+    }
+
     /// The JSON carries the receipt, pins, fallback, stale fields, last run
     /// and the last launch, and no GPU UUID beyond its last four characters.
     #[test]
@@ -1831,6 +1930,7 @@ mod tests {
                 health: Some(health),
                 auto_probe: quip_types::AutoProbe::Off,
                 unreadable: Vec::new(),
+                floor: None,
             },
         );
         let (status, detail) = capacity_detail(&view, Applies::EngineStart, None);

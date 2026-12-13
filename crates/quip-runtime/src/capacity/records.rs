@@ -9,6 +9,9 @@
 //!   launch.
 //! - `capacity/history.json`: an audit of the receipts probes applied, with
 //!   the limits before and after, newest last.
+//! - `capacity/<backend>-<model>.validations.json`: earlier measurements a
+//!   change of GPUs restores, carries over or floors from, kept by
+//!   [`validations`](super::validations).
 //!
 //! Every record is owner-only, versioned, bounded and rejects unknown
 //! fields. Older builds ignore these files, so none of them affects a
@@ -19,7 +22,7 @@ use super::{
     MAX_CAPACITY_RECEIPT_BYTES, MeasuredCapacity, ProfileChanges, RECEIPT_DIRECTORY, ReceiptLookup,
     fingerprint, profile_file_stem, settings_io,
 };
-use crate::settings::filesystem::Directory;
+use crate::{capacity::plan::split::PipelineMode, settings::filesystem::Directory};
 use quip_types::TimestampMs;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -29,10 +32,8 @@ use std::{
 };
 
 pub const CAPACITY_RECORD_SCHEMA_VERSION: u32 = 1;
-/// `applied.json`'s schema when the generation served other models: 2 adds
-/// [`AppliedCapacity::models`]. A record without them keeps schema 1, which
-/// earlier builds read, and a record of schema 1 reads as one without
-/// other models.
+/// Schema 2 names the GPUs or additional models of a generation. Without
+/// either field, a record keeps schema 1 for earlier readers.
 pub const APPLIED_CAPACITY_SCHEMA_VERSION: u32 = 2;
 /// The other models one `applied.json` records at most.
 pub const MAX_APPLIED_MODELS: usize = 32;
@@ -89,6 +90,54 @@ pub struct CapacityProbeReport {
     /// Each quantization tier's predicted ceiling or why it is ineligible.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quantizations: Vec<QuantizationCandidate>,
+    /// Each GPU of a split by layers, in CUDA order; empty on one GPU.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<ProbeDevice>,
+    /// The split's `tensor-split` counts; empty on one GPU.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tensor_split: Vec<u32>,
+    /// The split's pipeline parallelism, `on` or `off`; absent on one GPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<PipelineMode>,
+}
+
+/// One GPU of a probe split by layers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeDevice {
+    pub cuda_index: u32,
+    pub uuid: String,
+    /// Such as `GPU 1 (GPU-f3a81c52…)`.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_mib: Option<u64>,
+    /// `memory.free` with no Quip worker: the lowest over the start gate.
+    pub free_idle_mib: u64,
+    /// The first and last block the GPU holds.
+    pub layers: [u32; 2],
+    /// The GPU holds the vision projector.
+    pub projector: bool,
+    /// The GPU holds the output layer.
+    pub output: bool,
+}
+
+/// One GPU's memory after a load of a split: the router's memory report
+/// row in bytes, and the worker's memory and the GPU's free memory from
+/// `nvidia-smi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeDeviceMemory {
+    pub cuda_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_mib: Option<u64>,
 }
 
 /// Host conditions when the probe started.
@@ -200,12 +249,36 @@ pub struct ProbeStep {
     pub placement: Option<PlacementFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<ProbeLoad>,
+    /// Each GPU's memory after a load of a split, in CUDA order; empty on
+    /// one GPU.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_memory: Vec<ProbeDeviceMemory>,
+    /// The router report's host compute bytes after a load of a split,
+    /// which holds the pinned copies of its graph inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_compute: Option<u64>,
+    /// A load of a split fit only after llama.cpp turned pipeline
+    /// parallelism off, so it failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pipeline_fell_back: bool,
     /// A short reason without prompt or response text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
 impl ProbeStep {
+    /// The lowest reading on any one card and the lowest available RAM
+    /// during a Linux trial step must both cover their reserves.
+    fn linux_headroom(&self) -> bool {
+        use super::{plan::GPU_RESERVE_BYTES, probe::contract::LINUX_ABORT_AVAILABLE_KIB};
+
+        self.min_gpu_free_bytes
+            .is_some_and(|bytes| bytes >= GPU_RESERVE_BYTES)
+            && self
+                .min_host_available_bytes
+                .is_some_and(|bytes| bytes >= LINUX_ABORT_AVAILABLE_KIB * 1024)
+    }
+
     pub fn new(kind: ProbeStepKind, outcome: ProbeStepOutcome) -> Self {
         Self {
             kind,
@@ -227,6 +300,9 @@ impl ProbeStep {
             limit_bytes: None,
             placement: None,
             load: None,
+            device_memory: Vec::new(),
+            host_compute: None,
+            pipeline_fell_back: false,
             detail: None,
         }
     }
@@ -435,6 +511,39 @@ pub struct QuantizationCandidate {
 }
 
 impl CapacityProbeReport {
+    /// A fit trial lets llama.cpp choose the split. The profile still
+    /// identifies the GPUs in CUDA order, even without a fixed layer plan.
+    fn linux_load_headroom(&self, load: &ProbeStep) -> bool {
+        use super::{
+            host::inventory::{split_gpu_token, token_gpu_count},
+            plan::GPU_RESERVE_BYTES,
+            probe::LinuxContract,
+        };
+
+        let (_, token) = split_gpu_token(&self.profile.backend_revision);
+        let Some(count) = token_gpu_count(token) else {
+            return false;
+        };
+        if !load.linux_headroom() || count == 0 {
+            return false;
+        }
+        if count == 1 {
+            return load.device_memory.is_empty()
+                && load
+                    .placement
+                    .as_ref()
+                    .and_then(|placement| placement.gpu_free_bytes)
+                    .is_some_and(|bytes| bytes >= GPU_RESERVE_BYTES);
+        }
+        load.device_memory.len() == count as usize
+            && load.device_memory.iter().enumerate().all(|(index, row)| {
+                row.cuda_index as usize == index
+                    && row
+                        .free_mib
+                        .is_some_and(|free| free >= LinuxContract::V1.reserve_mib)
+            })
+    }
+
     /// The last attempt must have served the exact input and allowed
     /// the full output budget on a single sequence.
     pub fn full_context_passed(&self) -> bool {
@@ -455,6 +564,7 @@ impl CapacityProbeReport {
                     load.outcome == ProbeStepOutcome::Passed
                         && load.context_tokens == Some(FULL_CONTEXT_TOKENS)
                         && load.effective_context_tokens == Some(FULL_CONTEXT_TOKENS)
+                        && self.linux_load_headroom(load)
                 });
         window_confirmed
             && self.profile.ple_ssd_offload == ssd
@@ -469,6 +579,7 @@ impl CapacityProbeReport {
                 step.kind == ProbeStepKind::Validate
                     && step.outcome == ProbeStepOutcome::Passed
                     && step.context_tokens == Some(FULL_CONTEXT_TOKENS)
+                    && (ssd || step.linux_headroom())
                     && step.full_context.is_some_and(|usage| {
                         usage.output_limit == FULL_CONTEXT_OUTPUT
                             && (1..=u64::from(usage.output_limit)).contains(&usage.generated)
@@ -712,6 +823,10 @@ pub struct CalibrationPoint {
 pub struct VramPoint {
     pub context_tokens: u64,
     pub bytes: u64,
+    /// The GPU of a split the worker's memory was on, by its CUDA index;
+    /// absent on one GPU, where the point is the whole worker's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_index: Option<u32>,
 }
 
 impl ProbeRun {
@@ -817,6 +932,11 @@ pub struct AppliedCapacity {
     pub automatic: bool,
     /// The effective ceiling's reason, as [`ContextCapacity::reason`] says.
     pub reason: String,
+    /// The GPUs the generation launched on, by UUID in CUDA order, on a
+    /// host whose driver lists more than one GPU; empty otherwise, and then
+    /// left out, so a one-GPU host's record is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<String>,
     /// The other installed models the generation served beside `model`,
     /// each with the limits its own receipt or fallback gave it. Schema 1
     /// records have none.
@@ -886,28 +1006,35 @@ impl AppliedCapacity {
             instances,
             automatic: capacity.automatic,
             reason: capacity.reason(),
+            gpus: Vec::new(),
             models: Vec::new(),
         }
     }
 
-    /// This record with `models`, the other models the generation served.
-    /// Only a record that names some takes schema 2, so a generation with
-    /// one model stays readable by builds from before the field.
-    pub fn serving(self, models: Vec<AppliedModel>) -> Self {
-        let schema_version = if models.is_empty() {
+    /// Record the GPUs selected on a host listing several devices.
+    pub(crate) fn on_gpus(mut self, gpus: Vec<String>) -> Self {
+        self.gpus = gpus;
+        self.with_schema()
+    }
+
+    /// Record the other models the generation served.
+    pub fn serving(mut self, models: Vec<AppliedModel>) -> Self {
+        self.models = models;
+        self.with_schema()
+    }
+
+    fn with_schema(mut self) -> Self {
+        self.schema_version = if self.models.is_empty() && self.gpus.is_empty() {
             CAPACITY_RECORD_SCHEMA_VERSION
         } else {
             APPLIED_CAPACITY_SCHEMA_VERSION
         };
-        Self {
-            schema_version,
-            models,
-            ..self
-        }
+        self
     }
 
     fn validate(&self) -> Result<(), &'static str> {
         match self.schema_version {
+            // Early split builds already wrote GPU lists under schema 1.
             CAPACITY_RECORD_SCHEMA_VERSION if self.models.is_empty() => {}
             APPLIED_CAPACITY_SCHEMA_VERSION => {}
             _ => return Err("unsupported applied capacity schema"),
@@ -925,6 +1052,11 @@ impl AppliedCapacity {
                     || model.context_tokens < 2
                     || !valid_receipt_digest(model.receipt_digest.as_deref())
             })
+            || self.gpus.len() > 16
+            || !self
+                .gpus
+                .iter()
+                .all(|uuid| super::host::gpu::valid_uuid(uuid))
         {
             return Err("applied capacity record is malformed");
         }
@@ -1100,6 +1232,24 @@ fn report_name(backend: &str, model: &str) -> String {
     format!("report-{}.json", profile_file_stem(backend, model))
 }
 
+fn full_profile_name(profile: &CapacityProfile) -> String {
+    let key = profile.digest();
+    format!("full-profile-{}.json", key.trim_start_matches("sha256:"))
+}
+
+pub(super) fn read_full_context_profile(
+    state_dir: &Path,
+    profile: &CapacityProfile,
+) -> io::Result<Option<CapacityProbeReport>> {
+    let report = read_named_report(
+        state_dir,
+        &profile.backend,
+        &profile.model,
+        &full_profile_name(profile),
+    )?;
+    Ok(report.filter(|report| &report.profile == profile))
+}
+
 /// Keep trial reports apart from ordinary measurements. A user can inspect
 /// the trial without losing the evidence for the active receipt.
 pub(crate) fn write_full_context_report(
@@ -1111,13 +1261,18 @@ pub(crate) fn write_full_context_report(
         report_name(&report.profile.backend, &report.profile.model)
     );
     let directory = state_dir.join(RECEIPT_DIRECTORY);
-    write_record(
-        &directory,
-        &name,
-        report,
-        MAX_CAPACITY_REPORT_BYTES,
-        CapacityProbeReport::validate,
-    )?;
+    // The CLI checks the latest report against its run ID. Admission only
+    // reads the exact profile, published last. A later trial on one GPU
+    // therefore leaves the evidence for a two-GPU launch intact.
+    for file in [&name, &full_profile_name(&report.profile)] {
+        write_record(
+            &directory,
+            file,
+            report,
+            MAX_CAPACITY_REPORT_BYTES,
+            CapacityProbeReport::validate,
+        )?;
+    }
     Ok(directory.join(name))
 }
 
@@ -1300,8 +1455,46 @@ pub(crate) fn read_record<T: DeserializeOwned>(
     let Some(bytes) = directory.read(name, max).map_err(settings_io)? else {
         return Ok(None);
     };
+    decode_record(&bytes, validate).map(Some)
+}
+
+/// A record file's bytes, read without its format's limits, so that a
+/// reader can learn which format it is before applying them.
+pub(crate) enum RecordBytes {
+    Missing,
+    /// The file is larger than the reader's cap and was not read.
+    Oversize,
+    Read(Vec<u8>),
+}
+
+/// The bytes of record `name` under `directory` when it holds at most
+/// `max` of them. The file must be owner-only, as for [`read_record`].
+pub(crate) fn read_record_bytes(
+    directory: &Path,
+    name: &str,
+    max: usize,
+) -> io::Result<RecordBytes> {
+    let Some(directory) = Directory::open(directory).map_err(settings_io)? else {
+        return Ok(RecordBytes::Missing);
+    };
+    let read = directory
+        .read_unless(name, max, |key| key.size > max as u64)
+        .map_err(settings_io)?;
+    Ok(match read {
+        None => RecordBytes::Missing,
+        Some((_, None)) => RecordBytes::Oversize,
+        Some((_, Some(bytes))) => RecordBytes::Read(bytes),
+    })
+}
+
+/// Decode and validate a record from `bytes` that a reader has already
+/// held to the record's size limit, with the bounds every record keeps.
+pub(crate) fn decode_record<T: DeserializeOwned>(
+    bytes: &[u8],
+    validate: impl FnOnce(&T) -> Result<(), &'static str>,
+) -> io::Result<T> {
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| invalid_data("malformed capacity record"))?;
+        serde_json::from_slice(bytes).map_err(|_| invalid_data("malformed capacity record"))?;
     check_bounds(&value, 0).map_err(invalid_data)?;
     let record: T = serde_json::from_value(value).map_err(|error| {
         // Name an unknown field, which a newer build may have written, but
@@ -1319,7 +1512,7 @@ pub(crate) fn read_record<T: DeserializeOwned>(
         }
     })?;
     validate(&record).map_err(invalid_data)?;
-    Ok(Some(record))
+    Ok(record)
 }
 
 /// Text stays short and free of control characters, field names are short
@@ -1467,6 +1660,94 @@ mod tests {
                 predicted_context_tokens: None,
                 reason: Some("23,156 MiB at 8,192 tokens; 23,010 MiB available".into()),
             }],
+            devices: Vec::new(),
+            tensor_split: Vec::new(),
+            pipeline: None,
+        }
+    }
+
+    fn linux_full_report() -> CapacityProbeReport {
+        use quip_types::{FULL_CONTEXT_MIN_INPUT, FULL_CONTEXT_OUTPUT, FULL_CONTEXT_TOKENS};
+
+        let mut trial = report();
+        trial.host_facts = vec![HostFact::new("os", "linux")];
+        trial.profile.host = fingerprint(&trial.host_facts);
+        trial.profile.backend = "llama.cpp".into();
+        trial.profile.backend_revision = "b13085".into();
+        trial.decision.context_tokens = FULL_CONTEXT_TOKENS;
+        trial.decision.output_tokens = FULL_CONTEXT_OUTPUT;
+        let mut load = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
+        load.context_tokens = Some(FULL_CONTEXT_TOKENS);
+        load.effective_context_tokens = Some(FULL_CONTEXT_TOKENS);
+        load.placement = trial.steps[0].placement.clone();
+        load.min_gpu_free_bytes = Some(1 << 30);
+        load.min_host_available_bytes = Some(8 << 30);
+        let mut recall = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
+        recall.min_gpu_free_bytes = load.min_gpu_free_bytes;
+        recall.min_host_available_bytes = load.min_host_available_bytes;
+        recall.context_tokens = Some(FULL_CONTEXT_TOKENS);
+        recall.prompt_tokens = Some(FULL_CONTEXT_MIN_INPUT);
+        recall.full_context = Some(FullContextUsage {
+            backend_input: FULL_CONTEXT_MIN_INPUT,
+            output_limit: FULL_CONTEXT_OUTPUT,
+            generated: 17,
+        });
+        trial.steps = vec![load, recall];
+        trial
+    }
+
+    #[test]
+    fn linux_full_context_needs_both_reserves_during_load_and_recall() {
+        let mut trial = linux_full_report();
+        assert!(trial.full_context_passed());
+        for index in [0, 1] {
+            for gpu in [None, Some((1 << 30) - 1)] {
+                let mut missing = trial.clone();
+                missing.steps[index].min_gpu_free_bytes = gpu;
+                assert!(!missing.full_context_passed());
+            }
+            for host in [None, Some((8 << 30) - 1)] {
+                let mut missing = trial.clone();
+                missing.steps[index].min_host_available_bytes = host;
+                assert!(!missing.full_context_passed());
+            }
+        }
+        trial.steps[0].placement = None;
+        assert!(!trial.full_context_passed());
+        // A separate post-load reading can be lower than the watch saw.
+        let mut placement = report().steps[0].placement.clone().unwrap();
+        placement.gpu_free_bytes = Some((1 << 30) - 1);
+        trial.steps[0].placement = Some(placement);
+        assert!(!trial.full_context_passed());
+    }
+
+    #[test]
+    fn a_full_context_fit_needs_a_post_load_reserve_for_each_gpu_in_the_profile() {
+        let mut trial = linux_full_report();
+        trial.profile.backend_revision.push_str(" gpus:2-01234567");
+        assert!(!trial.full_context_passed());
+        let reading = |cuda_index, free_mib| ProbeDeviceMemory {
+            cuda_index,
+            model: None,
+            context: None,
+            compute: None,
+            worker_mib: None,
+            free_mib,
+        };
+        let first = reading(0, Some(16_384));
+        let second = reading(1, Some(1_024));
+        trial.steps[0].device_memory = vec![first, second];
+        assert!(trial.full_context_passed());
+        for rows in [
+            vec![first],
+            vec![first, first],
+            vec![second, first],
+            vec![first, reading(1, None)],
+            vec![first, reading(1, Some(1_023))],
+            vec![first, second, reading(2, Some(1_024))],
+        ] {
+            trial.steps[0].device_memory = rows;
+            assert!(!trial.full_context_passed());
         }
     }
 
@@ -1701,6 +1982,25 @@ mod tests {
     }
 
     #[test]
+    fn full_context_reports_survive_another_device_selection() {
+        let (_root, state) = super::super::tests::state();
+        let first = linux_full_report();
+        let mut other = first.clone();
+        other.profile.backend_revision.push_str(" gpus:1-01234567");
+        write_full_context_report(&state, &first).unwrap();
+        write_full_context_report(&state, &other).unwrap();
+        for trial in [&first, &other] {
+            let saved = read_full_context_profile(&state, &trial.profile)
+                .unwrap()
+                .unwrap();
+            assert_eq!(&saved, trial);
+        }
+        let latest =
+            read_full_context_report(&state, &other.profile.backend, &other.profile.model).unwrap();
+        assert_eq!(latest, Some(other));
+    }
+
+    #[test]
     fn a_report_is_read_only_under_its_own_backend_and_model() {
         let (_root, state) = super::super::tests::state();
         write_report(&state, &report()).unwrap();
@@ -1783,6 +2083,43 @@ mod tests {
         assert!(write_applied(&state, &malformed).is_err());
     }
 
+    /// A generation on a host that lists several GPUs names the ones it
+    /// launched on; a one-GPU host's record has no `gpus` at all, and a
+    /// record from before them reads as none.
+    #[test]
+    fn applied_capacity_names_the_gpus_of_a_host_that_lists_several() {
+        use super::super::host::gpu::tests::{FIRST, SECOND};
+        let (_root, state) = super::super::tests::state();
+        let single = applied();
+        let value = serde_json::to_value(&single).unwrap();
+        assert!(value.get("gpus").is_none(), "{value}");
+        let split = single.clone().on_gpus(vec![FIRST.into(), SECOND.into()]);
+        assert_eq!(split.schema_version, APPLIED_CAPACITY_SCHEMA_VERSION);
+        assert_eq!(split.clone().serving(Vec::new()), split);
+        let legacy = AppliedCapacity {
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+            ..split.clone()
+        };
+        write_applied(&state, &legacy).unwrap();
+        assert_eq!(read_applied(&state).unwrap(), Some(legacy));
+        write_applied(&state, &split).unwrap();
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(state.join("capacity/applied.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["gpus"], serde_json::json!([FIRST, SECOND]));
+        assert_eq!(read_applied(&state).unwrap(), Some(split.clone()));
+        write_applied(&state, &single).unwrap();
+        assert_eq!(read_applied(&state).unwrap(), Some(single));
+
+        for gpus in [vec!["not a uuid".to_owned()], vec![FIRST.to_owned(); 17]] {
+            let malformed = AppliedCapacity {
+                gpus,
+                ..split.clone()
+            };
+            assert!(write_applied(&state, &malformed).is_err());
+        }
+    }
+
     #[test]
     fn applied_capacity_records_each_other_model_and_still_reads_schema_one() {
         let (_root, state) = super::super::tests::state();
@@ -1807,6 +2144,15 @@ mod tests {
         );
         assert_eq!(unmeasured.receipt_digest, None);
         let record = applied().serving(vec![other.clone()]);
+        let gpus = vec![super::super::host::gpu::tests::FIRST.to_owned()];
+        let combined = record.clone().on_gpus(gpus.clone());
+        assert_eq!(
+            combined,
+            applied().on_gpus(gpus).serving(vec![other.clone()])
+        );
+        assert_eq!(combined.schema_version, APPLIED_CAPACITY_SCHEMA_VERSION);
+        write_applied(&state, &combined).unwrap();
+        assert_eq!(read_applied(&state).unwrap(), Some(combined));
         assert_eq!(record.schema_version, APPLIED_CAPACITY_SCHEMA_VERSION);
         write_applied(&state, &record).unwrap();
         let path = state.join("capacity/applied.json");

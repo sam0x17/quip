@@ -155,11 +155,15 @@ pub(crate) fn mac_sampler(clock: &Arc<ManualClock>, first: MacFrame) -> (MacSamp
     (sampler, mac)
 }
 
-/// The selected GPU and the compute processes at one time.
+/// The selected GPU, the other GPU and the compute processes at one time.
 #[derive(Clone, Debug)]
 pub(crate) struct GpuFrame {
     pub free_mib: Option<u64>,
     pub utilization_percent: Option<u8>,
+    /// `OTHER_GPU`'s, which only a split's sampler reads: nearly full and
+    /// busy unless a test says otherwise.
+    pub other_free_mib: Option<u64>,
+    pub other_utilization_percent: Option<u8>,
     pub apps: Vec<GpuComputeApp>,
     /// The compute-process query fails.
     pub apps_fail: bool,
@@ -173,6 +177,8 @@ impl GpuFrame {
         Self {
             free_mib: Some(24_066),
             utilization_percent: Some(0),
+            other_free_mib: Some(1),
+            other_utilization_percent: Some(100),
             apps: Vec::new(),
             apps_fail: false,
             usage_fail: false,
@@ -231,8 +237,8 @@ impl GpuInventory for ScriptedGpus {
         Ok(vec![
             GpuUsage {
                 uuid: OTHER_GPU.into(),
-                free_mib: Some(1),
-                utilization_percent: Some(100),
+                free_mib: frame.other_free_mib,
+                utilization_percent: frame.other_utilization_percent,
             },
             GpuUsage {
                 uuid: SELECTED.into(),
@@ -546,11 +552,11 @@ fn a_linux_sample_reads_the_selected_gpu_host_memory_pressure_swap_and_worker() 
     proc.pressure(1.25, 0.5);
     proc.vmstat(4_567, 891_011);
     assert_eq!(sampler.interval(), Duration::from_secs(1));
-    assert_eq!(sampler.gpu_uuid(), SELECTED);
+    assert_eq!(sampler.gpu_uuids(), [SELECTED]);
 
     // Before the router's group is known, every compute process is foreign.
     let sample = sampler.sample();
-    let gpu = sample.gpu.as_ref().unwrap();
+    let gpu = &sample.gpus.as_ref().unwrap()[0];
     assert_eq!(
         gpu.foreign.iter().map(|app| app.pid).collect::<Vec<_>>(),
         [WORKER, FOREIGN]
@@ -568,23 +574,27 @@ fn a_linux_sample_reads_the_selected_gpu_host_memory_pressure_swap_and_worker() 
     let sample = sampler.sample();
     assert_eq!(sample.at, Duration::from_secs(101));
     assert_eq!(
-        sample.gpu,
-        Some(GpuSample {
+        sample.gpus,
+        Some(vec![GpuSample {
+            label: None,
             free_mib: Some(1_104),
             utilization_percent: Some(97),
             owned: vec![GpuProcess {
                 pid: WORKER,
                 name: None,
                 used_mib: Some(22_944),
+                gpu: None,
             }],
             foreign: vec![GpuProcess {
                 pid: FOREIGN,
                 name: Some("python3".into()),
                 used_mib: Some(9_216),
+                gpu: None,
             }],
-        })
+        }])
     );
-    assert_eq!(sample.gpu.as_ref().unwrap().owned_mib(), Some(22_944));
+    assert_eq!(sample.owned_mib(), Some(22_944));
+    assert_eq!(sample.free_mib(), Some(1_104));
     assert_eq!(sample.available_kib(), Some(38_342 * 1024));
     let pressure = sample.pressure.unwrap();
     assert_eq!(
@@ -618,9 +628,9 @@ fn a_linux_sample_reads_the_selected_gpu_host_memory_pressure_swap_and_worker() 
         used_mib: None,
     });
     gpus.script.at(Duration::from_secs(102), later);
-    assert_eq!(sampler.sample().gpu.unwrap().foreign.len(), 1);
+    assert_eq!(sampler.sample().gpu_samples()[0].foreign.len(), 1);
     clock.advance(LINUX_SAMPLE_INTERVAL);
-    let foreign = sampler.sample().gpu.unwrap().foreign;
+    let foreign = sampler.sample().gpus.unwrap().remove(0).foreign;
     assert_eq!(
         foreign,
         [
@@ -628,14 +638,120 @@ fn a_linux_sample_reads_the_selected_gpu_host_memory_pressure_swap_and_worker() 
                 pid: FOREIGN,
                 name: None,
                 used_mib: Some(9_216),
+                gpu: None,
             },
             GpuProcess {
                 pid: 61_003,
                 name: None,
                 used_mib: None,
+                gpu: None,
             },
         ]
     );
+}
+
+/// A split's sampler reads each of its GPUs from the same two queries, in
+/// CUDA order, and labels each GPU and its processes so a message names
+/// the GPU at fault. Totals need every GPU's reading.
+#[test]
+fn a_linux_sample_reads_every_gpu_of_a_split_from_one_query_of_each_kind() {
+    const FIRST: &str = "GPU 0 (GPU-00000001…)";
+    const SECOND: &str = "GPU 1 (GPU-00000002…)";
+    let clock = Arc::new(ManualClock::at(Duration::from_secs(100)));
+    let gpus = ScriptedGpus::new(
+        &clock,
+        GpuFrame {
+            free_mib: Some(1_130),
+            utilization_percent: Some(3),
+            other_free_mib: Some(2_060),
+            other_utilization_percent: Some(4),
+            ..GpuFrame::idle()
+        }
+        .with_app(SELECTED, WORKER, Some(22_880))
+        .with_app(OTHER_GPU, WORKER, Some(22_150))
+        .with_app(OTHER_GPU, FOREIGN, Some(642))
+        // A GPU outside the split is not the probe's concern.
+        .with_app(
+            "GPU-00000003-2345-6789-abcd-ef0123456789",
+            70_000,
+            Some(4_000),
+        ),
+    );
+    let proc = FakeProc::new();
+    let mut sampler = LinuxSampler::watching(
+        gpus.clone(),
+        proc.root(),
+        clock.clone(),
+        vec![
+            SampledGpu {
+                uuid: SELECTED.into(),
+                label: Some(FIRST.into()),
+            },
+            SampledGpu {
+                uuid: OTHER_GPU.into(),
+                label: Some(SECOND.into()),
+            },
+        ],
+    );
+    proc.process(ROUTER, ROUTER, 900, "llama-server");
+    proc.process(WORKER, ROUTER, 1_000, "llama-server");
+    proc.process(FOREIGN, FOREIGN, 5, "python3");
+    sampler.own_group(Some(ROUTER));
+    assert_eq!(sampler.gpu_uuids(), [SELECTED, OTHER_GPU]);
+
+    let sample = sampler.sample();
+    assert_eq!(
+        *gpus.queries.lock().unwrap(),
+        2,
+        "two queries for both GPUs"
+    );
+    let worker = |used_mib, gpu: &str| GpuProcess {
+        pid: WORKER,
+        name: None,
+        used_mib: Some(used_mib),
+        gpu: Some(gpu.into()),
+    };
+    assert_eq!(
+        sample.gpus,
+        Some(vec![
+            GpuSample {
+                label: Some(FIRST.into()),
+                free_mib: Some(1_130),
+                utilization_percent: Some(3),
+                owned: vec![worker(22_880, FIRST)],
+                foreign: Vec::new(),
+            },
+            GpuSample {
+                label: Some(SECOND.into()),
+                free_mib: Some(2_060),
+                utilization_percent: Some(4),
+                owned: vec![worker(22_150, SECOND)],
+                foreign: vec![GpuProcess {
+                    pid: FOREIGN,
+                    name: Some("python3".into()),
+                    used_mib: Some(642),
+                    gpu: Some(SECOND.into()),
+                }],
+            },
+        ])
+    );
+    assert_eq!(sample.free_mib(), Some(3_190));
+    assert_eq!(sample.owned_mib(), Some(45_030));
+    let foreign = sample.foreign().unwrap();
+    assert_eq!(
+        format!("{foreign} is using {}", foreign.gpu_name()),
+        "process 61002 (python3) is using GPU 1 (GPU-00000002…)"
+    );
+
+    // One GPU without its free memory leaves the total unknown; a failed
+    // compute-process query leaves every GPU out.
+    gpus.script.change(|frame| frame.other_free_mib = None);
+    let sample = sampler.sample();
+    assert_eq!(sample.gpu_samples()[0].free_mib, Some(1_130));
+    assert_eq!(sample.free_mib(), None);
+    gpus.script.change(|frame| frame.apps_fail = true);
+    let sample = sampler.sample();
+    assert_eq!((sample.foreign(), sample.gpus.as_ref()), (None, None));
 }
 
 #[test]
@@ -651,12 +767,12 @@ fn a_linux_sample_leaves_unreadable_values_out_and_never_reads_a_reused_worker_p
     // A failed compute-process query leaves the GPU out; a failed usage
     // query leaves only its fields unknown.
     gpus.script.change(|frame| frame.apps_fail = true);
-    assert_eq!(sampler.sample().gpu, None);
+    assert_eq!(sampler.sample().gpus, None);
     gpus.script.change(|frame| {
         frame.apps_fail = false;
         frame.usage_fail = true;
     });
-    let gpu = sampler.sample().gpu.unwrap();
+    let gpu = sampler.sample().gpus.unwrap().remove(0);
     assert_eq!((gpu.free_mib, gpu.utilization_percent), (None, None));
 
     // A kernel without pressure stall information.
@@ -705,7 +821,7 @@ fn a_process_group_stays_the_probes_only_while_its_leader_is_the_router() {
     proc.process(WORKER, ROUTER, 1_000, "llama-server");
     sampler.own_group(Some(ROUTER));
     let owned = |sampler: &mut LinuxSampler| {
-        let gpu = sampler.sample().gpu.unwrap();
+        let gpu = sampler.sample().gpus.unwrap().remove(0);
         (
             gpu.owned.iter().map(|app| app.pid).collect::<Vec<_>>(),
             gpu.foreign.iter().map(|app| app.pid).collect::<Vec<_>>(),
@@ -766,7 +882,11 @@ fn a_linux_sample_reads_nvidia_smi_at_its_fixed_queries() {
     // Another test's fork can briefly hold the new script open for writing.
     let mut gpu = None;
     for _ in 0..50 {
-        gpu = sampler.sample().gpu.filter(|gpu| gpu.free_mib.is_some());
+        gpu = sampler
+            .sample()
+            .gpus
+            .map(|mut gpus| gpus.remove(0))
+            .filter(|gpu| gpu.free_mib.is_some());
         if gpu.is_some() {
             break;
         }
@@ -775,6 +895,7 @@ fn a_linux_sample_reads_nvidia_smi_at_its_fixed_queries() {
     assert_eq!(
         gpu,
         Some(GpuSample {
+            label: None,
             free_mib: Some(1_104),
             utilization_percent: Some(97),
             owned: Vec::new(),
@@ -782,6 +903,7 @@ fn a_linux_sample_reads_nvidia_smi_at_its_fixed_queries() {
                 pid: FOREIGN,
                 name: None,
                 used_mib: Some(9_216),
+                gpu: None,
             }],
         })
     );

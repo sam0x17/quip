@@ -35,6 +35,17 @@ pub const MAC_HARD_BUDGET: Duration = Duration::from_secs(45 * 60);
 /// Soft and hard time budgets of one quantization tier on Linux.
 pub const LINUX_SOFT_BUDGET: Duration = Duration::from_secs(8 * 60);
 pub const LINUX_HARD_BUDGET: Duration = Duration::from_secs(20 * 60);
+/// The same for one copy split by layers across several GPUs, whose
+/// ceiling is several times one GPU's: the near-full recall prompt at it
+/// alone may take minutes to prefill. The two-GPU qualification of
+/// 2026-12-12 put a probe at about 420 seconds at the ceiling without
+/// pipeline parallelism, the mode Quip splits with: a load, a 32K prefill
+/// and two near-full prefills of about 205 seconds each. With it, at its
+/// lower ceiling, the near-full prefills took 145 seconds at 763,850 tokens
+/// and the probe about 300. One and a half times and four times either stay
+/// under these, which hold until a probe on a split host is timed.
+pub const LINUX_SPLIT_SOFT_BUDGET: Duration = Duration::from_secs(15 * 60);
+pub const LINUX_SPLIT_HARD_BUDGET: Duration = Duration::from_secs(40 * 60);
 
 /// How much of a load's files is in the page cache before the load.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,7 +336,17 @@ impl TimeBudget {
 
     /// 8 minutes soft and 20 hard, for one quantization tier.
     pub fn linux(clock: Arc<dyn Clock>) -> Self {
-        Self::new(clock, LINUX_SOFT_BUDGET, LINUX_HARD_BUDGET)
+        Self::linux_on(clock, 1)
+    }
+
+    /// [`TimeBudget::linux`] on `gpus` GPUs: 15 minutes soft and 40 hard
+    /// for a split across several.
+    pub fn linux_on(clock: Arc<dyn Clock>, gpus: usize) -> Self {
+        if gpus > 1 {
+            Self::new(clock, LINUX_SPLIT_SOFT_BUDGET, LINUX_SPLIT_HARD_BUDGET)
+        } else {
+            Self::new(clock, LINUX_SOFT_BUDGET, LINUX_HARD_BUDGET)
+        }
     }
 
     pub fn elapsed(&self) -> Duration {

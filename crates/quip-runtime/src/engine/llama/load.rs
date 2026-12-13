@@ -19,6 +19,13 @@
 //! reading or a dip in available system memory is waited out too, the former
 //! for a minute at most.
 //!
+//! A model split across several GPUs is admitted on each: every GPU must
+//! have no other compute process and the free memory its own share needs,
+//! from that GPU's record of the last full load or its part of the
+//! estimate, and the host must also have the split's pinned graph inputs
+//! available beside the 16 GiB floor. A GPU of the split that the driver no longer
+//! lists refuses the dispatch until the engine restarts without it.
+//!
 //! A load that spills, or that fails, is unloaded and waits the same way when
 //! the same load fit before or another compute process was on the GPU around
 //! it; otherwise the load does not fit this GPU and the run is blocked. A load
@@ -47,16 +54,23 @@
 mod tests;
 
 use super::{
-    GpuRead, LlamaError, ModelState, Router,
-    gpu::{Admission, GpuState, LoadNeed, NeedSource, admission},
+    GpuRead, LlamaError, ModelState, Router, WeightPlacement,
+    gpu::{
+        Admission, GpuState, LoadNeed, MINIMUM_AVAILABLE_RAM_KIB, NeedSource, Refusal, admission,
+        gone_while_waiting,
+    },
     idle::{Activity, GpuWait},
-    placement::{Mark, PlacementCheck, Verdict, Worker, WorkerVram, classify},
+    placement::{Evidence, Mark, PlacementCheck, Verdict, Worker, WorkerVram},
     vram::{ExpectedVram, FullLoad},
 };
 use crate::capacity::{
     PlacementVerdict, grouped,
     health::HealthMonitor,
-    plan::vram::{VramModel, required_free_bytes},
+    host::eligibility::and_list,
+    plan::{
+        split::LayerLayout,
+        vram::{DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, VramModel, required_free_bytes},
+    },
 };
 use std::{
     collections::BTreeSet,
@@ -160,17 +174,25 @@ impl Drop for Waiting<'_> {
 struct Failure {
     /// When the load was requested, on the wait clock.
     at: Instant,
-    /// The lowest free GPU memory seen when the load was admitted and after
-    /// it failed.
-    free_mib: u64,
-    /// The foreign compute processes after it failed.
-    compute: BTreeSet<u32>,
+    /// The lowest free memory of each GPU, in CUDA order, seen when the
+    /// load was admitted and after it failed.
+    free_mib: Vec<u64>,
+    /// The foreign compute processes after it failed, by GPU.
+    compute: BTreeSet<(usize, u32)>,
     message: String,
 }
 
 impl Failure {
+    /// The retry interval has passed and some GPU has more free memory, or
+    /// the compute processes changed.
     fn may_retry(&self, now: Instant, gpu: &GpuState, interval: Duration) -> bool {
-        now >= self.at + interval && (gpu.free_mib > self.free_mib || compute(gpu) != self.compute)
+        now >= self.at + interval
+            && (gpu
+                .devices
+                .iter()
+                .zip(&self.free_mib)
+                .any(|(device, lowest)| device.free_mib > *lowest)
+                || gpu.foreign() != self.compute)
     }
 }
 
@@ -207,10 +229,6 @@ enum Admit {
     /// Go ahead; with GPU offload, the reading that admitted the dispatch.
     Go(Option<GpuState>),
     Wait(String),
-}
-
-fn compute(gpu: &GpuState) -> BTreeSet<u32> {
-    gpu.foreign.iter().map(|app| app.pid).collect()
 }
 
 /// How one pass of the load loop ended.
@@ -259,15 +277,67 @@ pub(super) enum LoadError {
 }
 
 /// What full GPU offload checks around each load.
+/// The persistent notice of a split load llama.cpp kept without pipeline
+/// parallelism (design section 2.6).
+pub(super) const PIPELINE_OFF_NOTICE: &str = "llama.cpp turned pipeline parallelism off for this \
+     load because its compute buffers did not fit with it on, so prompts prefill more slowly. A \
+     capacity probe finds a context that fits with it on.";
+
 pub(super) struct Offload {
     pub placement: PlacementCheck,
-    /// Reads the host and GPU without creating a CUDA context.
+    /// Reads the host and every GPU of the launch without creating a CUDA
+    /// context.
     pub gpu: GpuRead,
-    /// The last full load of this preset and context.
+    /// The last full load of this preset and context on each GPU.
     pub expected: ExpectedVram,
     /// The planning estimate of the worker's VRAM for this model and
     /// backend build, which sizes a load until a full load is recorded.
     pub estimate: Option<VramModel>,
+    /// What each GPU holds of a model split across several; `None` on one
+    /// GPU.
+    pub split: Option<SplitLoad>,
+}
+
+/// What each GPU of a split launch holds, which sizes each GPU's need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SplitLoad {
+    /// The weights' layer layout the split divides.
+    pub layout: LayerLayout,
+    /// Each GPU's part of the model with full offload, in CUDA order.
+    pub devices: Vec<DeviceLoad>,
+    /// `H(C)`: the pinned host memory of the split's graph inputs at the
+    /// launch's context, which a load needs available beside the 16 GiB
+    /// floor.
+    pub host_bytes: u64,
+}
+
+/// The free memory a load needs at least on each GPU, in MiB and CUDA
+/// order, when nothing better is known: what `weights` puts on the GPU, or
+/// for a split each GPU's blocks with the projector on the first and the
+/// output layer on the last, plus a fixed overhead and the reserve. The
+/// context is left out, so this only catches clear shortfalls.
+pub(super) fn lower_bound_mib(weights: WeightPlacement, split: Option<&SplitLoad>) -> Vec<u64> {
+    let Some(split) = split else {
+        return vec![weights.gpu_mib() + FALLBACK_OVERHEAD_MIB + RESERVE_MIB];
+    };
+    split
+        .devices
+        .iter()
+        .map(|load| {
+            let bytes = load.block_bytes
+                + if load.projector {
+                    weights.projector_bytes
+                } else {
+                    0
+                }
+                + if load.output {
+                    split.layout.output_bytes
+                } else {
+                    0
+                };
+            bytes.div_ceil(MIB) + FALLBACK_OVERHEAD_MIB + RESERVE_MIB
+        })
+        .collect()
 }
 
 pub(super) struct Loader {
@@ -463,15 +533,21 @@ impl Loader {
                     // compute job.
                     let full_window =
                         u64::from(self.context_tokens) == quip_types::FULL_CONTEXT_TOKENS;
-                    return Ok(match self.admit(None, None, dispatch).await? {
+                    return Ok(match self.admit(None, false, None, dispatch).await? {
                         Admit::Wait(message) => Pass::Wait(message),
-                        Admit::Go(Some(gpu)) if full_window && gpu.free_mib < RESERVE_MIB => {
-                            return Err(LoadError::Host(format!(
-                                "The 1M window needs {RESERVE_MIB} MiB free on the GPU after loading. Only {} MiB remain.",
-                                gpu.free_mib
-                            )));
-                        }
-                        Admit::Go(_) => {
+                        Admit::Go(gpu) => {
+                            if full_window
+                                && let Some(state) = gpu
+                                && let Some(device) = state
+                                    .devices
+                                    .iter()
+                                    .find(|device| device.free_mib < RESERVE_MIB)
+                            {
+                                return Err(LoadError::Host(format!(
+                                    "The 1M window needs {RESERVE_MIB} MiB free on the GPU after loading. Only {} MiB remain on {}.",
+                                    device.free_mib, device.uuid
+                                )));
+                            }
                             // Recheck even a previously verified worker. The
                             // profile was qualified by a separate process.
                             if full_window && !self.router.full_slot().await.unwrap_or(false) {
@@ -511,7 +587,7 @@ impl Loader {
                         });
                     }
                     match self
-                        .admit(self.need(), state.failure.as_ref(), dispatch)
+                        .admit(self.need(), true, state.failure.as_ref(), dispatch)
                         .await?
                     {
                         Admit::Wait(message) => return Ok(Pass::Wait(message)),
@@ -566,26 +642,46 @@ impl Loader {
         }
     }
 
-    /// The free GPU memory a load needs, or nothing without GPU offload or
-    /// when partial offload may put what does not fit on the CPU.
+    /// The free memory a load needs on each GPU, or nothing without GPU
+    /// offload or when partial offload may put what does not fit on the
+    /// CPU.
     fn need(&self) -> Option<LoadNeed> {
         if self.keep_partial {
             return None;
         }
         let offload = self.offload.as_ref()?;
-        let (mib, source) = match (offload.expected.last(), offload.estimate) {
+        let context = u64::from(self.context_tokens);
+        let weights = offload.placement.expected();
+        let (mib, source) = match (offload.expected.last(), offload.estimate, &offload.split) {
             // A load that fit with less than the reserve free does not wait
-            // for more.
-            (Some(last), _) => (
-                last.worker_mib + RESERVE_MIB.min(last.free_after_mib),
+            // for more, on any GPU.
+            (Some(last), _, _) => (
+                last.iter()
+                    .map(|last| last.worker_mib + RESERVE_MIB.min(last.free_after_mib))
+                    .collect(),
                 NeedSource::Measured,
             ),
-            (None, Some(estimate)) => (
-                required_free_bytes(&estimate, u64::from(self.context_tokens)).div_ceil(MIB),
+            (_, Some(estimate), None) => (
+                vec![required_free_bytes(&estimate, context).div_ceil(MIB)],
                 NeedSource::Estimated,
             ),
-            (None, None) => (
-                offload.placement.expected().gpu_mib() + FALLBACK_OVERHEAD_MIB + RESERVE_MIB,
+            // `P(C)` of each GPU's share, plus the reserve and the creep
+            // allowance.
+            (_, Some(estimate), Some(split)) => (
+                split
+                    .devices
+                    .iter()
+                    .map(|load| {
+                        (estimate.predict_device(&split.layout, load, context)
+                            + GPU_RESERVE_BYTES
+                            + GPU_CREEP_BYTES)
+                            .div_ceil(MIB)
+                    })
+                    .collect(),
+                NeedSource::Estimated,
+            ),
+            (_, None, split) => (
+                lower_bound_mib(weights, split.as_ref()),
                 NeedSource::LowerBound,
             ),
         };
@@ -596,13 +692,29 @@ impl Loader {
         })
     }
 
-    /// Check the dispatch against the GPU. Without GPU offload everything is
-    /// admitted. Before the dispatch first waits, an unreadable GPU or low
-    /// system memory blocks it; once it waits, both are waited out, an
-    /// unreadable GPU for at most `UNREADABLE_READINGS` readings in a row.
+    /// The system memory a dispatch needs available: 16 GiB, and for a
+    /// load split across several GPUs also the split's pinned graph inputs,
+    /// which a loaded model already holds.
+    fn minimum_ram_kib(&self, loading: bool) -> u64 {
+        let inputs = match &self.offload {
+            Some(Offload {
+                split: Some(split), ..
+            }) if loading => split.host_bytes.div_ceil(1024),
+            _ => 0,
+        };
+        MINIMUM_AVAILABLE_RAM_KIB + inputs
+    }
+
+    /// Check the dispatch against the GPU; `loading` says whether it loads
+    /// the model first. Without GPU offload everything is admitted. Before
+    /// the dispatch first waits, an unreadable GPU, low system memory or a
+    /// GPU of a split the driver no longer lists blocks it; once it waits,
+    /// all are waited out, an unreadable GPU for at most
+    /// `UNREADABLE_READINGS` readings in a row.
     async fn admit(
         &self,
         need: Option<LoadNeed>,
+        loading: bool,
         failure: Option<&Failure>,
         dispatch: &mut Dispatch,
     ) -> Result<Admit, LoadError> {
@@ -625,12 +737,18 @@ impl Loader {
             ));
         };
         dispatch.unreadable = 0;
-        match admission(&gpu, need) {
-            Admission::Refuse(message) if dispatch.waited => Ok(Admit::Wait(format!(
-                "{message}; {} GiB is available. Waiting for system memory.",
-                gib(gpu.available_ram_kib)
-            ))),
-            Admission::Refuse(message) | Admission::Block(message) => Err(LoadError::Host(message)),
+        match admission(&gpu, need.as_ref(), self.minimum_ram_kib(loading)) {
+            Admission::Refuse(Refusal::HostMemory(message)) if dispatch.waited => {
+                Ok(Admit::Wait(format!(
+                    "{message}; {} GiB is available. Waiting for system memory.",
+                    gib(gpu.available_ram_kib)
+                )))
+            }
+            Admission::Refuse(Refusal::GpuGone { label }) if dispatch.waited => {
+                Ok(Admit::Wait(gone_while_waiting(&label)))
+            }
+            Admission::Refuse(refusal) => Err(LoadError::Host(refusal.into_message())),
+            Admission::Block(message) => Err(LoadError::Host(message)),
             Admission::Wait(message) => Ok(Admit::Wait(message)),
             Admission::Admit => Ok(
                 match failure.filter(|failure| {
@@ -657,17 +775,29 @@ impl Loader {
     ) -> Option<Failure> {
         let offload = self.offload.as_ref()?;
         let readings: Vec<&GpuState> = admitted.into_iter().chain(after.as_ref()).collect();
-        let beside = readings.iter().any(|gpu| !gpu.foreign.is_empty());
+        let beside = readings.iter().any(|gpu| gpu.busy());
         if offload.expected.last().is_none() && !beside {
             return None;
         }
+        let gpus = readings.first()?.devices.len();
+        let free_mib = (0..gpus)
+            .map(|index| {
+                readings
+                    .iter()
+                    .filter_map(|gpu| gpu.devices.get(index))
+                    .map(|device| device.free_mib)
+                    .min()
+                    .unwrap_or_default()
+            })
+            .collect();
         Some(Failure {
             at,
-            free_mib: readings.iter().map(|gpu| gpu.free_mib).min()?,
-            compute: compute(after.as_ref().or(admitted)?),
+            free_mib,
+            compute: after.as_ref().or(admitted)?.foreign(),
             message: format!(
-                "{error}. Waiting for more free GPU memory or a change in the GPU's compute \
+                "{error}. Waiting for more free GPU memory or a change in the {} compute \
                  processes; {}",
+                if gpus > 1 { "GPUs'" } else { "GPU's" },
                 self.retry_note()
             ),
         })
@@ -734,46 +864,65 @@ impl Loader {
             None => None,
         };
         let gpu = self.gpu_state().await;
+        // The worker's VRAM on each GPU of the launch, when the driver
+        // reports it on every one.
         let used = gpu
             .as_ref()
             .zip(worker)
             .and_then(|(gpu, worker)| gpu.worker_mib(worker.pid));
-        let vram = offload
+        let vram: Vec<WorkerVram> = offload
             .expected
             .last()
-            .zip(used)
-            .map(|(last, used_mib)| WorkerVram {
-                used_mib,
-                expected_mib: last.worker_mib,
-            });
-        let verdict = classify(placement.expected(), report, resident, vram);
-        if verdict == Verdict::Full {
+            .zip(used.as_ref())
+            .filter(|(last, used)| last.len() == used.len())
+            .map(|(last, used)| {
+                last.iter()
+                    .zip(used)
+                    .map(|(last, &used_mib)| WorkerVram {
+                        used_mib,
+                        expected_mib: last.worker_mib,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let verdict = placement.classify(report.as_ref(), resident, &vram);
+        if verdict.is_full() {
+            // The model is entirely on the GPUs, so a load whose pipeline
+            // parallelism llama.cpp turned off is kept, with a notice.
+            let fell_back = verdict == Verdict::FellBack;
             if let Some(health) = &self.health {
-                health.full_load();
+                health.full_load(fell_back.then(|| PIPELINE_OFF_NOTICE.to_owned()));
             }
             state.worker = worker;
             state.kept = None;
-            // Another compute job could have changed what the GPU had free.
-            if let (Some(gpu), Some(worker_mib)) = (&gpu, used)
-                && gpu.foreign.is_empty()
+            // Another compute job on any GPU could have changed what it had
+            // free, and a load that fell back is never a measurement.
+            if let (Some(gpu), Some(used)) = (&gpu, used)
+                && !gpu.busy()
+                && !fell_back
             {
                 offload
                     .expected
-                    .record(FullLoad {
-                        worker_mib,
-                        free_after_mib: gpu.free_mib,
-                    })
+                    .record(
+                        used.iter()
+                            .zip(&gpu.devices)
+                            .map(|(&worker_mib, device)| FullLoad {
+                                worker_mib,
+                                free_after_mib: device.free_mib,
+                            })
+                            .collect(),
+                    )
                     .await;
             }
             return Ok(());
         }
-        let foreign = gpu.as_ref().is_some_and(|gpu| !gpu.foreign.is_empty());
+        let foreign = gpu.as_ref().is_some_and(GpuState::busy);
         let reported = match verdict {
             Verdict::Spilled(_) => PlacementVerdict::Spilled,
             _ => PlacementVerdict::Unknown,
         };
         if self.keep_partial {
-            let notice = self.kept_message(verdict);
+            let notice = self.kept_message(&verdict);
             if let Some(health) = &self.health {
                 health.degraded_load(
                     reported,
@@ -792,49 +941,68 @@ impl Loader {
         state.worker = None;
         state.kept = None;
         let unloaded = self.unload().await.is_ok();
-        Err(LoadError::Placement {
-            verdict,
-            message: self.placement_message(verdict, unloaded),
-        })
+        let message = self.placement_message(&verdict, unloaded);
+        Err(LoadError::Placement { verdict, message })
     }
 
     /// The persistent notice of a degraded load `allow_partial_offload`
     /// keeps.
-    fn kept_message(&self, verdict: Verdict) -> String {
+    fn kept_message(&self, verdict: &Verdict) -> String {
         let model = &self.router.model_id;
+        let gpu = self.gpu_noun();
         let what = match verdict {
+            Verdict::Spilled(
+                evidence @ (Evidence::DeviceShort { .. } | Evidence::DeviceVramShort { .. }),
+            ) => {
+                format!("llama.cpp put part of {model} on the CPU: {evidence}")
+            }
             Verdict::Spilled(evidence) => {
                 format!("llama.cpp loaded {model} with part of it on the CPU ({evidence})")
             }
             Verdict::Unknown(evidence) => format!(
-                "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU \
+                "Quip could not confirm that llama.cpp loaded {model} entirely on the {gpu} \
                  ({evidence})"
             ),
-            Verdict::Full => unreachable!("a full load needs no notice"),
+            Verdict::Full | Verdict::FellBack => unreachable!("a full load needs no notice"),
         };
         format!(
             "{what}. allow_partial_offload keeps the load, so replies at the {}-token context \
-             may be slower; the next load after an idle unload tries the GPU again.",
+             may be slower; the next load after an idle unload tries the {gpu} again.",
             grouped(u64::from(self.context_tokens))
         )
     }
 
-    fn placement_message(&self, verdict: Verdict, unloaded: bool) -> String {
+    /// The GPU, or for a load split across several GPUs the GPUs, as the
+    /// placement messages name them.
+    fn gpu_noun(&self) -> &'static str {
+        self.offload
+            .as_ref()
+            .map_or("GPU", |offload| offload.placement.expectation().gpu_noun())
+    }
+
+    fn placement_message(&self, verdict: &Verdict, unloaded: bool) -> String {
         let model = &self.router.model_id;
+        let gpu = self.gpu_noun();
         let action = if unloaded {
             "Quip unloaded it"
         } else {
             "Quip asked llama.cpp to unload it but could not confirm the unload"
         };
         match verdict {
+            Verdict::Spilled(
+                evidence @ (Evidence::DeviceShort { .. } | Evidence::DeviceVramShort { .. }),
+            ) => format!(
+                "llama.cpp put part of {model} on the CPU: {evidence}, so {action}{}",
+                self.hint()
+            ),
             Verdict::Spilled(evidence) => format!(
-                "llama.cpp loaded {model} with part of it on the CPU instead of the GPU ({evidence}), so {action}{}",
+                "llama.cpp loaded {model} with part of it on the CPU instead of the {gpu} ({evidence}), so {action}{}",
                 self.hint()
             ),
             Verdict::Unknown(evidence) => format!(
-                "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU ({evidence}), so {action}"
+                "Quip could not confirm that llama.cpp loaded {model} entirely on the {gpu} ({evidence}), so {action}"
             ),
-            Verdict::Full => unreachable!("a full load needs no message"),
+            Verdict::Full | Verdict::FellBack => unreachable!("a full load needs no message"),
         }
     }
 
@@ -875,10 +1043,29 @@ fn gib(kib: u64) -> String {
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 
+/// What each GPU had free after a failed load: `; the GPU had 24,072 MiB
+/// free` on one GPU, and each GPU by name on several.
 fn gpu_facts(gpu: Option<&GpuState>) -> String {
-    match gpu {
-        Some(gpu) => format!("; the GPU had {} MiB free", grouped(gpu.free_mib)),
-        None => String::new(),
+    match gpu.map(|gpu| gpu.devices.as_slice()) {
+        Some([device]) => format!("; the GPU had {} MiB free", grouped(device.free_mib)),
+        Some(devices) if !devices.is_empty() => {
+            let each: Vec<String> = devices
+                .iter()
+                .map(|device| {
+                    if device.unlisted {
+                        format!("{} was no longer listed", device.label())
+                    } else {
+                        format!(
+                            "{} had {} MiB free",
+                            device.label(),
+                            grouped(device.free_mib)
+                        )
+                    }
+                })
+                .collect();
+            format!("; {}", and_list(&each))
+        }
+        _ => String::new(),
     }
 }
 

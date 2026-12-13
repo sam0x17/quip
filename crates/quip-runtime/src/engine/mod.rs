@@ -22,7 +22,7 @@ pub(crate) use controller::{
 pub use controller::{EngineIntent, INVALID_ENGINE_INTENT, read_engine_intent};
 pub use generations::{ProbeEngineClaim, ProbeGenerations};
 pub use linux_managed::{
-    ManagedLlamaPlan, candidate_host, check_candidate_host, runs_managed_llama,
+    ManagedLlamaPlan, ProbeStartError, candidate_host, check_candidate_host, runs_managed_llama,
 };
 use quip_types::{EngineActivity, ErrorCode};
 

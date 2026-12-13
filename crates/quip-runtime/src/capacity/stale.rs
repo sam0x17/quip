@@ -188,7 +188,7 @@ fn gpus_used(token: Option<&str>, used: Option<&[String]>, facts: Option<&[HostF
 }
 
 /// The GPUs host facts list, as `(uuid, model)` in their fact order.
-fn listed_gpus(facts: &[HostFact]) -> Vec<(Option<String>, String)> {
+pub(super) fn listed_gpus(facts: &[HostFact]) -> Vec<(Option<String>, String)> {
     let value = |name: String| {
         facts
             .iter()
@@ -206,7 +206,7 @@ fn listed_gpus(facts: &[HostFact]) -> Vec<(Option<String>, String)> {
 /// The UUID of the GPU the one-GPU rule picks among host facts, which
 /// name each GPU's model and UUID but not its compute capability: the
 /// qualified model with the lowest UUID, or the only GPU.
-fn legacy_fact(facts: &[HostFact]) -> Option<String> {
+pub(super) fn legacy_fact(facts: &[HostFact]) -> Option<String> {
     let gpus = listed_gpus(facts);
     let qualified = gpus
         .iter()
@@ -375,6 +375,9 @@ mod tests {
             },
             alternatives: Vec::new(),
             quantizations: Vec::new(),
+            devices: Vec::new(),
+            tensor_split: Vec::new(),
+            pipeline: None,
         }
     }
 
@@ -570,6 +573,7 @@ mod tests {
             listed: 2,
             legacy: Some(E97.into()),
             used: vec![F3A.into()],
+            memory_total_mib: vec![Some(24_564)],
         });
         let token = second.token().unwrap();
         // The other GPU has another preset in a later build; only the set
@@ -602,6 +606,7 @@ mod tests {
                 listed: 2,
                 legacy: Some(E97.into()),
                 used: vec![E97.into()],
+                memory_total_mib: vec![Some(24_564)],
             }),
         );
         assert_eq!(

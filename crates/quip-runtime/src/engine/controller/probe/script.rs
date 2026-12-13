@@ -282,5 +282,6 @@ fn probe_result(result: ScriptedResult, offload: Option<u64>) -> ProbeResult {
         vram_model: None,
         method_label: "scripted".into(),
         method_summary: format!("validated {}", result.context_tokens),
+        split: None,
     }
 }

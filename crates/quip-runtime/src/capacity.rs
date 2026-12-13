@@ -13,9 +13,12 @@
 //! resolves an external endpoint's receipt when it starts.
 //!
 //! The probe's private records, its report, run, candidate and applied
-//! records, live beside the receipts under `<state>/capacity/`. The host's
-//! facts and the managed backends' requirements are in [`host`], and the
-//! probe's recall request and engine oracles in [`probe`].
+//! records, live beside the receipts under `<state>/capacity/`, and so do
+//! the earlier measurements of [`validations`], which restore, carry over
+//! or floor a managed llama.cpp launch's context after a change of GPUs.
+//! The host's facts and the managed backends' requirements are in
+//! [`host`], and the probe's recall request and engine oracles in
+//! [`probe`].
 
 pub mod auto_probe;
 pub mod elastic;
@@ -29,6 +32,7 @@ mod records;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use records::write_full_context_report;
 mod stale;
+pub mod validations;
 
 pub use fingerprint::{
     HOST_FINGERPRINT_SCHEMA, HostFact, fingerprint, host_facts, host_fingerprint,
@@ -40,16 +44,17 @@ pub use records::{
     FullContextUsage, MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
     MAX_CAPACITY_REPORT_BYTES, MAX_PROBE_RUN_BYTES, MemoryModel, OverheadPoint,
     PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementSignal, PlacementVerdict, PredictedLoad,
-    ProbeAlternative, ProbeConditions, ProbeDecision, ProbeEngine, ProbeLoad, ProbeMeasurements,
-    ProbePhase, ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome, QuantizationCandidate,
-    RESUME_LIFETIME_MS, VramFit, VramPoint, alternative_candidate_id, append_capacity_event,
-    read_applied, read_candidate, read_capacity_history, read_full_context_report, read_probe_run,
-    read_report, report_path, write_applied, write_candidate, write_probe_run, write_report,
+    ProbeAlternative, ProbeConditions, ProbeDecision, ProbeDevice, ProbeDeviceMemory, ProbeEngine,
+    ProbeLoad, ProbeMeasurements, ProbePhase, ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome,
+    QuantizationCandidate, RESUME_LIFETIME_MS, VramFit, VramPoint, alternative_candidate_id,
+    append_capacity_event, read_applied, read_candidate, read_capacity_history,
+    read_full_context_report, read_probe_run, read_report, report_path, write_applied,
+    write_candidate, write_probe_run, write_report,
 };
 pub use stale::{StaleChange, StaleField, staleness, staleness_with_facts};
 
 use crate::{
-    capacity::host::{GpuFacts, HostFacts},
+    capacity::host::{GpuFacts, GpuSetFacts, HostFacts},
     engine::llama_weights::GgufTier,
     settings::{
         ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
@@ -302,16 +307,7 @@ impl CapacityTarget {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
             return Self::for_settings_on(settings, host, gpus);
         };
-        let entry = quip_models::catalog::catalog_entry(&managed.model)?;
-        let tier = settings
-            .model_storage
-            .destination(config_dir, &managed.model)
-            .ok()
-            .and_then(|weights| {
-                crate::engine::llama_weights::verified_weights(config_dir, &managed.model, &weights)
-                    .ok()
-            })
-            .map_or_else(|| GgufTier::setup(entry), |verified| verified.tier);
+        let (_, tier) = installed_tier(settings, config_dir, managed)?;
         Self::llama(
             managed,
             tier,
@@ -434,7 +430,11 @@ impl CapacityTarget {
     /// leaves the profile alone: every probe measures the ceiling entirely
     /// on the GPU, so a receipt applies under either setting. `gpus` adds
     /// its set token to the backend revision when the launch does not use
-    /// the legacy GPU alone, so measurements of different GPUs never mix.
+    /// the legacy GPU alone, so measurements of different GPUs never mix,
+    /// and the preset digest of a launch on several GPUs covers their
+    /// split. `None` for a model outside the catalog, or for a set whose
+    /// split cannot be planned, which cannot launch either: a GPU's total
+    /// memory is unknown, or the tier pins no layer layout.
     pub(crate) fn llama(
         managed: &ManagedLlamaSettings,
         tier: GgufTier,
@@ -446,19 +446,9 @@ impl CapacityTarget {
         let candidate = entry.linux_candidate;
         let model_limit = u64::from(entry.mac_profile.context_tokens);
         let configured = managed.context_tokens.map_or(model_limit, u64::from);
-        let mut backend_revision = format!(
-            "{} bin:{} cuda:{} preset:{}",
-            candidate.backend_source_revision,
-            short_digest(&crate::engine::linux_provision::binary_identity()),
-            short_digest(&crate::engine::linux_provision::runtime_identity()),
-            short_digest(&crate::engine::llama::capacity_preset_digest(
-                entry.id, tier.files,
-            )),
-        );
-        if let Some(token) = gpus.token() {
-            backend_revision.push(' ');
-            backend_revision.push_str(&token);
-        }
+        let LlamaSet {
+            backend_revision, ..
+        } = LlamaSet::plan(entry, tier, gpus)?;
         Some(Self {
             profile: CapacityProfile {
                 host: fingerprint(&host.fingerprint_facts()),
@@ -484,6 +474,30 @@ impl CapacityTarget {
         })
     }
 
+    /// The trial always uses one slot. Fitted Linux loads include their
+    /// placement options and even a legacy single GPU in the identity.
+    pub(crate) fn full_context_profile(&self) -> CapacityProfile {
+        let mut profile = self.profile.clone();
+        profile.instances = 1;
+        profile.ple_ssd_offload = profile.backend == "omlx";
+        if !profile.ple_ssd_offload {
+            let (base, previous) = host::inventory::split_gpu_token(&profile.backend_revision);
+            let devices = self
+                .gpus
+                .known()
+                .filter(|set| !set.used.is_empty())
+                .map(|set| host::inventory::set_token(&set.used));
+            let fit = digest(&[crate::engine::llama::FULL_FIT]);
+            let mut revision = format!("{base} fit:{}", short_digest(&fit));
+            if let Some(token) = devices.as_deref().or(previous) {
+                revision.push(' ');
+                revision.push_str(token);
+            }
+            profile.backend_revision = revision;
+        }
+        profile
+    }
+
     /// A separate 1M validation applies only to the exact backend, weights
     /// and host that passed it. The ordinary instance count and memory
     /// mode can differ. No ordinary receipt is changed by this lookup.
@@ -493,10 +507,8 @@ impl CapacityTarget {
         if self.model_limit? < FULL_CONTEXT_TOKENS || self.gpus == GpuFacts::Unknown {
             return None;
         }
-        let mut profile = self.profile.clone();
-        profile.instances = 1;
-        profile.ple_ssd_offload = profile.backend == "omlx";
-        let report = read_full_context_report(state, &profile.backend, &profile.model).ok()??;
+        let profile = self.full_context_profile();
+        let report = records::read_full_context_profile(state, &profile).ok()??;
         if report.profile != profile
             || !report.facts_match_profile()
             || report.probe_version != probe::search::PROBE_VERSION
@@ -518,6 +530,26 @@ impl CapacityTarget {
         ))
     }
 
+    /// What this build writes for a launch of this managed llama.cpp
+    /// target's model and weights on `gpus`: the backend revision, set
+    /// token included, and the static ceiling of their split. `None` for
+    /// another backend, for weights of a tier whose files this build does
+    /// not pin, or for a set whose split cannot be planned.
+    pub(crate) fn llama_set(&self, gpus: &GpuSetFacts) -> Option<LlamaSet> {
+        let entry = quip_models::catalog::catalog_entry(&self.profile.model)?;
+        if entry.linux_candidate.backend != self.profile.backend {
+            return None;
+        }
+        // Launches name the tier of the verified weights, whose pin is the
+        // tier setup installs.
+        let tier = GgufTier::setup(entry);
+        let (_, id) = self.profile.weights.rsplit_once(':')?;
+        if id != tier.id {
+            return None;
+        }
+        LlamaSet::plan(entry, tier, &GpuFacts::Known(gpus.clone()))
+    }
+
     /// Read and classify this profile's receipt under its instance policy.
     /// While the GPUs a managed llama.cpp launch uses are unknown, no
     /// receipt is found: the profile then names no GPU set, so the receipt
@@ -536,6 +568,18 @@ impl CapacityTarget {
 
     /// The effective limits for an already classified receipt.
     pub fn resolve_lookup(&self, lookup: ReceiptLookup) -> ContextCapacity {
+        self.resolve_with_floor(lookup, None)
+    }
+
+    /// The effective limits for an already classified receipt, with the
+    /// provisional `floor` a measurement on fewer of the launch's GPUs
+    /// gives an automatic context that has no matching receipt.
+    pub fn resolve_with_floor(
+        &self,
+        lookup: ReceiptLookup,
+        floor: Option<SubsetFloor>,
+    ) -> ContextCapacity {
+        let (_, token) = host::inventory::split_gpu_token(&self.profile.backend_revision);
         ContextCapacity::build(
             Limits {
                 configured: self.configured,
@@ -544,9 +588,125 @@ impl CapacityTarget {
                 fallback: self.fallback,
                 instances: self.instances,
                 measurement_bounds_pin: !self.allow_partial_offload,
+                gpus: host::inventory::token_gpu_count(token).unwrap_or(1),
+                floor,
             },
             lookup,
         )
+    }
+
+    /// The receipt lookup and the limits a launch of this target resolves
+    /// from the receipts under `state_dir` on a host with `host_facts`:
+    /// for a missing or stale receipt, an earlier measurement of
+    /// [`validations`] restores or carries over a receipt, or sets a
+    /// provisional floor. Nothing is written; the daemon writes the
+    /// restored receipt when it launches.
+    pub fn resolve_earlier(
+        &self,
+        state_dir: &Path,
+        host_facts: &[HostFact],
+    ) -> (ReceiptLookup, ContextCapacity) {
+        let earlier = validations::resolve(state_dir, self, host_facts, self.lookup(state_dir));
+        let capacity = self.resolve_with_floor(earlier.lookup.clone(), earlier.floor);
+        (earlier.lookup, capacity)
+    }
+}
+
+/// The catalog model of `managed` and the quantization tier of its
+/// verified weights under `config_dir`, or the tier setup installs without
+/// them.
+fn installed_tier(
+    settings: &Settings,
+    config_dir: &Path,
+    managed: &ManagedLlamaSettings,
+) -> Option<(&'static quip_models::catalog::CatalogEntry, GgufTier)> {
+    let entry = quip_models::catalog::catalog_entry(&managed.model)?;
+    let tier = settings
+        .model_storage
+        .destination(config_dir, &managed.model)
+        .ok()
+        .and_then(|weights| {
+            crate::engine::llama_weights::verified_weights(config_dir, &managed.model, &weights)
+                .ok()
+        })
+        .map_or_else(|| GgufTier::setup(entry), |verified| verified.tier);
+    Some((entry, tier))
+}
+
+/// What each GPU of `set`'s used GPUs, in CUDA order, holds of the model
+/// managed llama.cpp runs with these settings and the weights installed
+/// under `config_dir` (or the tier setup installs): the whole model on one
+/// GPU, and on several each GPU's layers of the split a launch plans.
+/// `None` for other backends, when a GPU's total memory is unknown or the
+/// weights pin no layer layout, which a split is planned from, and on
+/// several GPUs with `allow_partial_offload`, whose preset carries no split:
+/// llama.cpp's fit divides the layers among them at load.
+pub fn installed_holdings(
+    settings: &Settings,
+    config_dir: &Path,
+    set: &GpuSetFacts,
+) -> Option<Vec<plan::GpuHolding>> {
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
+        return None;
+    };
+    match set.used.len() {
+        0 => None,
+        1 => Some(vec![plan::GpuHolding::whole()]),
+        _ if settings.capacity.allow_partial_offload => None,
+        _ => {
+            let (entry, tier) = installed_tier(settings, config_dir, managed)?;
+            crate::engine::llama::GpuLayout::for_tier(entry, tier.files, &set.split_devices()?)
+                .ok()
+                .map(|layout| layout.holdings())
+        }
+    }
+}
+
+/// What this build writes for a launch of a managed llama.cpp model on a
+/// set of GPUs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LlamaSet {
+    /// The receipt profile's backend revision, with the set token when the
+    /// set needs one.
+    pub(crate) backend_revision: String,
+    /// The largest context the split across several GPUs fits on their
+    /// total memory; `None` for one GPU.
+    pub(crate) static_ceiling: Option<u64>,
+}
+
+impl LlamaSet {
+    /// The revision of a launch of `entry` with the weights of `tier` on
+    /// `gpus`, whose preset carries the split across several of them.
+    fn plan(
+        entry: &quip_models::catalog::CatalogEntry,
+        tier: GgufTier,
+        gpus: &GpuFacts,
+    ) -> Option<Self> {
+        let candidate = entry.linux_candidate;
+        let layout = match gpus.known().filter(|set| set.used.len() > 1) {
+            Some(set) => {
+                crate::engine::llama::GpuLayout::for_tier(entry, tier.files, &set.split_devices()?)
+                    .ok()?
+            }
+            None => crate::engine::llama::GpuLayout::one(),
+        };
+        let mut backend_revision = format!(
+            "{} bin:{} cuda:{} preset:{}",
+            candidate.backend_source_revision,
+            short_digest(&crate::engine::linux_provision::binary_identity()),
+            short_digest(&crate::engine::linux_provision::runtime_identity()),
+            short_digest(&crate::engine::llama::capacity_preset_digest(
+                entry.id, tier.files, &layout,
+            )),
+        );
+        if let Some(token) = gpus.token() {
+            backend_revision.push(' ');
+            backend_revision.push_str(&token);
+        }
+        Some(Self {
+            backend_revision,
+            static_ceiling: layout.static_ceiling(),
+        })
     }
 }
 
@@ -736,6 +896,20 @@ pub enum IgnoredReceipt {
     Invalid,
 }
 
+/// A provisional ceiling for an automatic context that a measurement on
+/// some of the GPUs a launch uses gives it until a probe measures them all
+/// (`/model` reads `measured on 2026-12-09 on 1 GPU; provisional across 2
+/// GPUs until a probe measures them`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubsetFloor {
+    /// The measured context, at most the static ceiling of the split
+    /// across every GPU the launch uses.
+    pub tokens: u64,
+    pub measured_at_ms: TimestampMs,
+    /// How many GPUs the measurement used.
+    pub gpus: u32,
+}
+
 #[derive(Clone, Copy)]
 struct Limits {
     configured: u64,
@@ -746,6 +920,9 @@ struct Limits {
     /// A measurement lowers a context pin above it. Only partial offload
     /// lets a pin run past the full-offload measurement.
     measurement_bounds_pin: bool,
+    /// How many GPUs the profile's launch uses.
+    gpus: u32,
+    floor: Option<SubsetFloor>,
 }
 
 /// The effective ceiling and the limits that produced it.
@@ -768,6 +945,16 @@ pub struct ContextCapacity {
     /// A measurement lowers a context pin above it, unless partial offload
     /// lets the pin run past the full-offload measurement.
     pub measurement_bounds_pin: bool,
+    /// How many GPUs the profile's launch uses, from the set token of its
+    /// backend revision: 1 without one.
+    pub gpus: u32,
+    /// The provisional ceiling a measurement on fewer of the launch's GPUs
+    /// set, when no receipt matches and the context is automatic.
+    pub floor: Option<SubsetFloor>,
+    /// Labels of the GPUs the launch uses, in CUDA order, such as
+    /// `GPU 0 (GPU-e97ced9a…)`; filled only on a host whose driver lists
+    /// more than one GPU, so a one-GPU host's status is unchanged.
+    pub gpu_labels: Vec<String>,
 }
 
 impl ContextCapacity {
@@ -789,6 +976,8 @@ impl ContextCapacity {
                 fallback: configured,
                 instances: InstancePolicy::Pinned(instances),
                 measurement_bounds_pin: true,
+                gpus: 1,
+                floor: None,
             },
             lookup,
         )
@@ -815,8 +1004,15 @@ impl ContextCapacity {
             ),
             ReceiptLookup::Invalid(_) => (None, Some(IgnoredReceipt::Invalid), None),
         };
+        // A floor stands in for the fallback only above it, for an
+        // automatic context that no receipt measures.
+        let floor = limits.floor.filter(|floor| {
+            limits.automatic && measured.is_none() && floor.tokens > limits.fallback
+        });
         let base = if limits.automatic && measured.is_none() {
-            limits.fallback.min(limits.configured)
+            floor
+                .map_or(limits.fallback, |floor| floor.tokens)
+                .min(limits.configured)
         } else {
             limits.configured
         };
@@ -843,6 +1039,9 @@ impl ContextCapacity {
             instances,
             instance_policy: limits.instances,
             measurement_bounds_pin: limits.measurement_bounds_pin,
+            gpus: limits.gpus,
+            floor,
+            gpu_labels: Vec::new(),
         }
     }
 
@@ -851,6 +1050,7 @@ impl ContextCapacity {
         Self {
             measured: None,
             ignored: Some(IgnoredReceipt::Invalid),
+            gpu_labels: self.gpu_labels,
             ..Self::build(
                 Limits {
                     configured: self.configured,
@@ -859,6 +1059,8 @@ impl ContextCapacity {
                     fallback: self.fallback,
                     instances: self.instance_policy,
                     measurement_bounds_pin: self.measurement_bounds_pin,
+                    gpus: self.gpus,
+                    floor: None,
                 },
                 ReceiptLookup::Missing,
             )
@@ -890,15 +1092,20 @@ impl ContextCapacity {
     pub fn cause(&self) -> String {
         let model_clamp = self.model_limit == Some(self.limit) && self.limit < self.configured;
         if let Some(measured) = self.measured {
-            let date = utc_date(measured.at_ms);
+            // A measurement across several GPUs says so.
+            let date = match self.gpus {
+                0 | 1 => utc_date(measured.at_ms),
+                gpus => format!("{} across {gpus} GPUs", utc_date(measured.at_ms)),
+            };
             if measured.tokens == self.limit {
                 return format!("measured on {date}");
             }
             if measured.tokens < self.limit {
                 return format!(
                     "context pin with partial offload; measured {} on {date} with the model \
-                     entirely on the GPU",
-                    grouped(measured.tokens)
+                     entirely on the {}",
+                    grouped(measured.tokens),
+                    if self.gpus > 1 { "GPUs" } else { "GPU" }
                 );
             }
             let clamp = if model_clamp {
@@ -907,6 +1114,14 @@ impl ContextCapacity {
                 "clamped by the backend launch limit"
             };
             return format!("{clamp}; measured {} on {date}", grouped(measured.tokens));
+        }
+        if let Some(floor) = self.floor.filter(|floor| floor.tokens == self.limit) {
+            return format!(
+                "measured on {} on {}; provisional across {} GPUs until a probe measures them",
+                utc_date(floor.measured_at_ms),
+                gpu_count(floor.gpus),
+                self.gpus
+            );
         }
         let base = if model_clamp {
             "clamped by the model limit"
@@ -948,7 +1163,7 @@ impl ContextCapacity {
         } else if measured {
             "Raising it requires a larger context_tokens in the backend settings and a new \
              capacity measurement."
-        } else if self.conservative() {
+        } else if self.conservative() || self.floor.is_some() {
             "Raising it requires a capacity measurement or a context_tokens pin in the backend \
              settings."
         } else {
@@ -1164,6 +1379,15 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
+/// `1 GPU` or `2 GPUs`.
+fn gpu_count(gpus: u32) -> String {
+    if gpus == 1 {
+        "1 GPU".into()
+    } else {
+        format!("{gpus} GPUs")
+    }
+}
+
 /// Group digits by thousands for reports, e.g. `1,048,576`.
 pub fn grouped(value: u64) -> String {
     let digits = value.to_string();
@@ -1175,6 +1399,17 @@ pub fn grouped(value: u64) -> String {
         text.push(digit);
     }
     text
+}
+
+/// KiB of system memory as GiB: whole GiB as `16 GiB`, otherwise one
+/// decimal rounded up, so a need never reads as less than it is.
+pub fn ram_gib(kib: u64) -> String {
+    const GIB_KIB: u64 = 1024 * 1024;
+    if kib.is_multiple_of(GIB_KIB) {
+        return format!("{} GiB", kib / GIB_KIB);
+    }
+    let tenths = (kib * 10).div_ceil(GIB_KIB);
+    format!("{}.{} GiB", tenths / 10, tenths % 10)
 }
 
 /// The UTC calendar date of a Unix timestamp in milliseconds.

@@ -58,12 +58,13 @@ fn pressure(some: f64, full: f64) -> Pressure {
 fn linux_sample(at: f64) -> LinuxSample {
     LinuxSample {
         at: seconds(at),
-        gpu: Some(GpuSample {
+        gpus: Some(vec![GpuSample {
+            label: None,
             free_mib: Some(24_066),
             utilization_percent: Some(0),
             owned: Vec::new(),
             foreign: Vec::new(),
-        }),
+        }]),
         memory: Some(MemInfo {
             total_kib: Some(64_295_880),
             available_kib: Some(41 * KIB_PER_GIB),
@@ -94,6 +95,7 @@ fn foreign(pid: u32, used_mib: Option<u64>) -> GpuProcess {
         pid,
         name: Some("python3".into()),
         used_mib,
+        gpu: None,
     }
 }
 
@@ -191,7 +193,7 @@ fn a_linux_start_gate_passes_and_each_condition_fails_in_isolation() {
     // No foreign compute process in any of the three samples.
     assert_eq!(
         gate(&|sample| {
-            sample.gpu.as_mut().unwrap().foreign = vec![foreign(FOREIGN, Some(9_216))];
+            sample.gpus.as_mut().unwrap()[0].foreign = vec![foreign(FOREIGN, Some(9_216))];
         }),
         Err(vec![GateFailure::ForeignCompute(foreign(
             FOREIGN,
@@ -201,10 +203,11 @@ fn a_linux_start_gate_passes_and_each_condition_fails_in_isolation() {
     // The probe's own processes do not count.
     assert_eq!(
         gate(&|sample| {
-            sample.gpu.as_mut().unwrap().owned = vec![GpuProcess {
+            sample.gpus.as_mut().unwrap()[0].owned = vec![GpuProcess {
                 pid: WORKER,
                 name: None,
                 used_mib: Some(454),
+                gpu: None,
             }];
         }),
         Ok(())
@@ -212,13 +215,16 @@ fn a_linux_start_gate_passes_and_each_condition_fails_in_isolation() {
     // Utilization under 10%.
     let utilization = |percent| {
         gate(&move |sample: &mut LinuxSample| {
-            sample.gpu.as_mut().unwrap().utilization_percent = Some(percent);
+            sample.gpus.as_mut().unwrap()[0].utilization_percent = Some(percent);
         })
     };
     assert_eq!(utilization(9), Ok(()));
     assert_eq!(
         utilization(10),
-        Err(vec![GateFailure::Utilization { percent: 10 }])
+        Err(vec![GateFailure::Utilization {
+            percent: 10,
+            gpu: None
+        }])
     );
     // MemAvailable at least 16 GiB.
     let available = |kib| {
@@ -245,11 +251,11 @@ fn a_linux_start_gate_passes_and_each_condition_fails_in_isolation() {
     assert_eq!(gate(&|sample| sample.pressure = None), Ok(()));
     // Unreadable values fail the gate.
     assert_eq!(
-        gate(&|sample| sample.gpu = None),
+        gate(&|sample| sample.gpus = None),
         Err(vec![GateFailure::Unreadable(Reading::GpuProcesses)])
     );
     assert_eq!(
-        gate(&|sample| sample.gpu.as_mut().unwrap().utilization_percent = None),
+        gate(&|sample| sample.gpus.as_mut().unwrap()[0].utilization_percent = None),
         Err(vec![GateFailure::Unreadable(Reading::GpuUtilization)])
     );
     assert_eq!(
@@ -338,13 +344,147 @@ fn an_automatic_probe_needs_ninety_percent_residency_and_counts_unknown_as_cold(
     }
 }
 
+const FIRST_GPU: &str = "GPU 0 (GPU-e97ced9a…)";
+const SECOND_GPU: &str = "GPU 1 (GPU-f3a81c52…)";
+
+/// [`linux_sample`] on a host whose probe splits the model across two idle
+/// RTX 4090s, each sample labelling its GPUs.
+fn split_sample(at: f64) -> LinuxSample {
+    let mut sample = linux_sample(at);
+    let gpus = sample.gpus.as_mut().unwrap();
+    gpus[0].label = Some(FIRST_GPU.into());
+    let mut second = gpus[0].clone();
+    second.label = Some(SECOND_GPU.into());
+    second.free_mib = Some(24_210);
+    gpus.push(second);
+    sample
+}
+
+fn foreign_on(pid: u32, used_mib: u64, gpu: &str) -> GpuProcess {
+    GpuProcess {
+        pid,
+        name: Some("python3".into()),
+        used_mib: Some(used_mib),
+        gpu: Some(gpu.into()),
+    }
+}
+
+/// A split's start gate holds every condition on each of its GPUs, and a
+/// refusal names the GPU at fault: the first other compute process in CUDA
+/// order, and the busiest GPU with the highest utilization seen.
+#[test]
+fn a_split_probe_gate_checks_every_gpu_and_names_the_one_at_fault() {
+    let quiet = || -> Vec<LinuxSample> { [0.0, 5.0, 10.0].into_iter().map(split_sample).collect() };
+    let gate = |samples: &[LinuxSample]| linux_start_gate(samples, ProbeTrigger::Explicit, &warm());
+    assert_eq!(gate(&quiet()), Ok(()));
+
+    let mut samples = quiet();
+    samples[1].gpus.as_mut().unwrap()[1].foreign = vec![foreign_on(791_733, 386, SECOND_GPU)];
+    assert_eq!(
+        gate(&samples).unwrap_err().to_string(),
+        "process 791733 (python3) is using GPU 1 (GPU-f3a81c52…) (386 MiB)"
+    );
+
+    let mut samples = quiet();
+    samples[0].gpus.as_mut().unwrap()[0].utilization_percent = Some(37);
+    samples[1].gpus.as_mut().unwrap()[1].utilization_percent = Some(64);
+    samples[2].gpus.as_mut().unwrap()[0].utilization_percent = Some(64);
+    let refusal = gate(&samples).unwrap_err();
+    assert_eq!(
+        refusal.failures,
+        [GateFailure::Utilization {
+            percent: 64,
+            gpu: Some(SECOND_GPU.into())
+        }]
+    );
+    assert_eq!(
+        refusal.to_string(),
+        "GPU 1 (GPU-f3a81c52…) is 64% busy; the probe needs it under 10%"
+    );
+
+    // One GPU's unreadable utilization fails the gate.
+    let mut samples = quiet();
+    samples[2].gpus.as_mut().unwrap()[1].utilization_percent = None;
+    assert_eq!(
+        gate(&samples).map_err(|refusal| refusal.failures),
+        Err(vec![GateFailure::Unreadable(Reading::GpuUtilization)])
+    );
+}
+
+/// A split's step stops when any of its GPUs has another compute process
+/// or falls under the reserve, naming that GPU. One GPU's free memory left
+/// unreadable is unreadable, and the watch counts the free memory of both.
+#[test]
+fn a_split_probe_step_stops_on_any_gpu_and_names_it() {
+    let contract = LinuxContract::V1;
+    let mut sample = split_sample(1.0);
+    sample.gpus.as_mut().unwrap()[1].foreign = vec![foreign_on(794_421, 642, SECOND_GPU)];
+    let abort = linux_abort(&contract, &[sample]).unwrap();
+    assert_eq!(abort.action(), AbortAction::StopEngine);
+    assert_eq!(
+        abort.to_string(),
+        "process 794421 (python3) started using GPU 1 (GPU-f3a81c52…) (642 MiB)"
+    );
+
+    let low = |free_mib| {
+        let mut sample = split_sample(1.0);
+        sample.gpus.as_mut().unwrap()[1].free_mib = Some(free_mib);
+        sample
+    };
+    assert_eq!(linux_abort(&contract, &[low(1_024)]), None);
+    let abort = linux_abort(&contract, &[low(900)]).unwrap();
+    assert_eq!(
+        abort,
+        Abort::GpuReserve {
+            free_mib: 900,
+            reserve_mib: 1_024,
+            gpu: Some(SECOND_GPU.into())
+        }
+    );
+    assert_eq!(
+        abort.to_string(),
+        "GPU 1 (GPU-f3a81c52…) has 900 MiB free, under the 1,024 MiB reserve"
+    );
+
+    let mut missing = split_sample(1.0);
+    missing.gpus.as_mut().unwrap()[1].free_mib = None;
+    let mut again = missing.clone();
+    again.at = seconds(2.0);
+    assert_eq!(
+        linux_abort(&contract, &[split_sample(0.0), missing, again]),
+        Some(Abort::Unreadable(Reading::GpuMemory))
+    );
+
+    // After a cancel, the second GPU staying under the reserve stops the
+    // router's group once the escalation window is over.
+    let mut watch = LinuxWatch::new(contract, split_sample(0.0));
+    assert_eq!(
+        watch.observe(low(900)).map(|abort| abort.outcome()),
+        Some(ProbeStepOutcome::ReserveShort)
+    );
+    watch.cancelled(seconds(1.0));
+    for at in [2.0, 3.0] {
+        let mut sample = low(900);
+        sample.at = seconds(at);
+        watch.observe(sample);
+    }
+    assert!(watch.must_stop_engine());
+    assert_eq!(
+        watch
+            .summary()
+            .gpu_free_mib
+            .map(|free| (free.start, free.min)),
+        Some((48_276, 24_966))
+    );
+}
+
 #[test]
 fn a_refused_gate_lists_every_condition_once_with_its_worst_value() {
     let mut samples = quiet_linux();
-    samples[0].gpu.as_mut().unwrap().foreign = vec![foreign(FOREIGN, Some(9_216))];
-    samples[1].gpu.as_mut().unwrap().foreign = vec![foreign(FOREIGN + 1, None)];
-    samples[1].gpu.as_mut().unwrap().utilization_percent = Some(37);
-    samples[2].gpu.as_mut().unwrap().utilization_percent = Some(64);
+    samples[0].gpus.as_mut().unwrap()[0].foreign = vec![foreign(FOREIGN, Some(9_216))];
+    samples[1].gpus.as_mut().unwrap()[0].foreign = vec![foreign(FOREIGN + 1, None)];
+    samples[1].gpus.as_mut().unwrap()[0].utilization_percent = Some(37);
+    samples[2].gpus.as_mut().unwrap()[0].utilization_percent = Some(64);
     samples[1].memory.as_mut().unwrap().available_kib = Some(12 * KIB_PER_GIB);
     samples[2].memory.as_mut().unwrap().available_kib = Some(13 * KIB_PER_GIB);
     samples[2].pressure = Some(pressure(7.2, 0.0));
@@ -353,7 +493,10 @@ fn a_refused_gate_lists_every_condition_once_with_its_worst_value() {
         refused.failures,
         [
             GateFailure::ForeignCompute(foreign(FOREIGN, Some(9_216))),
-            GateFailure::Utilization { percent: 64 },
+            GateFailure::Utilization {
+                percent: 64,
+                gpu: None
+            },
             GateFailure::HostMemory {
                 available_kib: 12 * KIB_PER_GIB
             },
@@ -426,6 +569,7 @@ fn a_foreign_pid_appearing_mid_step_aborts_within_one_sample() {
             pid: FOREIGN,
             name: Some("python3".into()),
             used_mib: Some(9_216),
+            gpu: None,
         })
     );
     assert_eq!(abort.action(), AbortAction::StopEngine);
@@ -563,7 +707,7 @@ fn gpu_free_memory_under_the_reserve_and_available_memory_under_8_gib_abort() {
     assert_eq!(contract.reserve_mib, 1_024);
     let free = |mib| {
         let mut sample = linux_sample(1.0);
-        sample.gpu.as_mut().unwrap().free_mib = Some(mib);
+        sample.gpus.as_mut().unwrap()[0].free_mib = Some(mib);
         linux_abort(&contract, &[sample])
     };
     assert_eq!(free(1_024), None);
@@ -573,7 +717,8 @@ fn gpu_free_memory_under_the_reserve_and_available_memory_under_8_gib_abort() {
         abort,
         Abort::GpuReserve {
             free_mib: 1_014,
-            reserve_mib: 1_024
+            reserve_mib: 1_024,
+            gpu: None
         }
     );
     assert_eq!(abort.outcome(), ProbeStepOutcome::ReserveShort);
@@ -595,8 +740,8 @@ fn gpu_free_memory_under_the_reserve_and_available_memory_under_8_gib_abort() {
     );
     // A foreign process outranks every other reason.
     let mut sample = linux_sample(1.0);
-    sample.gpu.as_mut().unwrap().free_mib = Some(12);
-    sample.gpu.as_mut().unwrap().foreign = vec![foreign(FOREIGN, None)];
+    sample.gpus.as_mut().unwrap()[0].free_mib = Some(12);
+    sample.gpus.as_mut().unwrap()[0].foreign = vec![foreign(FOREIGN, None)];
     assert_eq!(
         linux_abort(&contract, &[sample]),
         Some(Abort::ForeignCompute(foreign(FOREIGN, None)))
@@ -812,9 +957,9 @@ fn a_value_unreadable_in_two_samples_in_a_row_aborts_and_one_miss_does_not() {
         assert_eq!(abort, Some(Abort::Unreadable(reading)));
         assert_eq!(abort.unwrap().outcome(), ProbeStepOutcome::Error);
     };
-    linux_missing(Reading::GpuProcesses, |sample| sample.gpu = None);
+    linux_missing(Reading::GpuProcesses, |sample| sample.gpus = None);
     linux_missing(Reading::GpuMemory, |sample| {
-        sample.gpu.as_mut().unwrap().free_mib = None
+        sample.gpus.as_mut().unwrap()[0].free_mib = None
     });
     linux_missing(Reading::SystemMemory, |sample| sample.memory = None);
     linux_missing(Reading::SwapCounters, |sample| sample.vmstat = None);
@@ -1058,7 +1203,8 @@ fn a_cancelled_linux_step_whose_vram_keeps_growing_stops_the_router_while_rss_ho
                 4,
                 Abort::GpuReserve {
                     free_mib: 866,
-                    reserve_mib: 1_024
+                    reserve_mib: 1_024,
+                    gpu: None
                 }
             ))
         );

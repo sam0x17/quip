@@ -15,8 +15,8 @@ use crate::capacity::{
         GIB, MIB, ProjectorPlacement, QWEN4_B13085_OVERHEAD, QWEN4_MAC_INSTANCE_ESTIMATE, VramModel,
     },
     probe::{
-        Clock, GuardRejection, LoadPrediction, MacSample, ManualClock, ProbeController, ProbeHost,
-        ProbeMode, ProbeOutcome, ProbeProgress, ProbeRequest, ProductionError,
+        Clock, GpuRefusal, GuardRejection, LoadPrediction, MacSample, ManualClock, ProbeController,
+        ProbeHost, ProbeMode, ProbeOutcome, ProbeProgress, ProbeRequest, ProductionError,
         decision::{MAX_DETAIL_BYTES, MAX_METHOD_BYTES, MAX_RUN_DETAIL_BYTES, receipt_method},
         mac_probe_budget,
         recovery::{recover, recovery_plan},
@@ -280,6 +280,8 @@ impl ProbeSession for MacSession {
             worker_pid: None,
             effective_context_tokens: None,
             placement: None,
+            device_memory: Vec::new(),
+            host_compute: None,
         })
     }
 
@@ -402,6 +404,77 @@ struct LinuxScript {
     /// Decode of a load partly on the CPU, near the start and at depth, as
     /// a share of the same on the GPU.
     spilled_decode_percent: u64,
+    /// One copy split by layers across two GPUs instead of one GPU.
+    split: Option<TwoGpus>,
+    /// The router's own admission refuses its start, by start.
+    start_refusals: Vec<(usize, GpuRefusal)>,
+}
+
+/// Two RTX 4090s that hold one copy of the Q3_K_M weights split by layers,
+/// 20 and 22 layer slots, as the probe's routers launch them.
+#[derive(Clone, Copy)]
+struct TwoGpus {
+    idle_free_mib: [u64; 2],
+    /// Each GPU's worker share as a share of its planned share, per mille.
+    truth_per_mille: [u64; 2],
+}
+
+const SPLIT_LABELS: [&str; 2] = ["GPU 0 (GPU-e97ced9a…)", "GPU 1 (GPU-f3a81c52…)"];
+
+fn two_gpu_split() -> ProbeSplit {
+    use crate::capacity::plan::split::{PIPELINE_MODE, SplitDevice, plan_split};
+    let layout = *quip_models::catalog::linux_model_files(&MODEL_CATALOG[0])
+        .weights_bytes
+        .layer_layout
+        .unwrap();
+    let devices: Vec<SplitDevice> = ["GPU-e97ced9a-61b4", "GPU-f3a81c52-07d9"]
+        .into_iter()
+        .map(|uuid| SplitDevice {
+            uuid: uuid.into(),
+            memory_total_mib: 24_564,
+        })
+        .collect();
+    let plan = plan_split(
+        &devices,
+        &layout,
+        q3().projector_bytes,
+        &QWEN4_B13085_OVERHEAD,
+        PIPELINE_MODE,
+        MODEL_LIMIT,
+    );
+    ProbeSplit {
+        layout,
+        counts: plan.counts,
+        pipeline: PIPELINE_MODE,
+        devices: plan
+            .devices
+            .into_iter()
+            .zip(SPLIT_LABELS)
+            .map(|(share, label)| SplitGpu {
+                uuid: share.uuid,
+                label: label.into(),
+                memory_total_mib: Some(24_564),
+                blocks: share.blocks,
+                load: share.load,
+            })
+            .collect(),
+    }
+}
+
+/// Each GPU's worker VRAM at `context`, and its weights.
+fn split_shares(two: TwoGpus, context: u64) -> Vec<(u64, u64)> {
+    let split = two_gpu_split();
+    split
+        .devices
+        .iter()
+        .zip(two.truth_per_mille)
+        .map(|(gpu, per_mille)| {
+            let share = |context| {
+                q3().predict_device(&split.layout, &gpu.load, context) / 1_000 * per_mille
+            };
+            (share(context), share(0))
+        })
+        .collect()
 }
 
 /// How a simulated router reports a load's placement.
@@ -413,6 +486,9 @@ enum Placed {
     Missing,
     /// The oracle unloads the model and fails the load as spilled.
     Refused,
+    /// The oracle unloads the model because llama.cpp turned pipeline
+    /// parallelism off for the split load.
+    FellBack,
 }
 
 fn placement(verdict: PlacementVerdict) -> PlacementFacts {
@@ -448,6 +524,8 @@ impl Default for LinuxScript {
             warmup_free_mib: None,
             short_spill: false,
             spilled_decode_percent: 60,
+            split: None,
+            start_refusals: Vec::new(),
         }
     }
 }
@@ -470,6 +548,8 @@ struct LinuxWorld {
     /// The running load is partly on the CPU.
     spilled: bool,
     worker_vram: Option<u64>,
+    /// Each GPU's worker VRAM of a split.
+    shares: Option<Vec<u64>>,
     foreign: bool,
     /// Every load's context and whether it fit.
     loads: Vec<(u64, bool)>,
@@ -489,14 +569,59 @@ impl Sampler for LinuxSampler {
     fn sample(&mut self) -> LinuxSample {
         let mut world = lock(&self.0);
         world.clock.advance(Duration::from_secs(1));
-        let idle = world.script.idle_free_mib * MIB;
-        let used = world.worker_vram.unwrap_or(0);
-        let warmup = world
-            .worker_vram
-            .and_then(|_| world.script.warmup_free_mib.take());
-        LinuxSample {
-            at: world.clock.now(),
-            gpu: Some(GpuSample {
+        let warmup = if world.worker_vram.is_some() || world.shares.is_some() {
+            world.script.warmup_free_mib.take()
+        } else {
+            None
+        };
+        let foreign = |gpu: Option<&str>| {
+            if world.foreign {
+                vec![GpuProcess {
+                    pid: 48_213,
+                    name: Some("python3".into()),
+                    used_mib: Some(9_216),
+                    gpu: gpu.map(Into::into),
+                }]
+            } else {
+                Vec::new()
+            }
+        };
+        let gpus = if let Some(two) = world.script.split {
+            // The worker on each GPU; another job shows up on GPU 1.
+            (0..2)
+                .map(|index| {
+                    let label = SPLIT_LABELS[index];
+                    let share = world.shares.as_ref().map(|shares| shares[index]);
+                    GpuSample {
+                        label: Some(label.into()),
+                        free_mib: warmup.filter(|_| index == 1).or(Some(
+                            (two.idle_free_mib[index] * MIB).saturating_sub(share.unwrap_or(0))
+                                / MIB,
+                        )),
+                        utilization_percent: Some(0),
+                        owned: share
+                            .map(|vram| {
+                                vec![GpuProcess {
+                                    pid: WORKER_PID,
+                                    name: None,
+                                    used_mib: Some(vram.div_ceil(MIB)),
+                                    gpu: Some(label.into()),
+                                }]
+                            })
+                            .unwrap_or_default(),
+                        foreign: if index == 1 {
+                            foreign(Some(label))
+                        } else {
+                            Vec::new()
+                        },
+                    }
+                })
+                .collect()
+        } else {
+            let idle = world.script.idle_free_mib * MIB;
+            let used = world.worker_vram.unwrap_or(0);
+            vec![GpuSample {
+                label: None,
                 free_mib: Some(warmup.unwrap_or(idle.saturating_sub(used) / MIB)),
                 utilization_percent: Some(0),
                 owned: world
@@ -506,19 +631,16 @@ impl Sampler for LinuxSampler {
                             pid: WORKER_PID,
                             name: None,
                             used_mib: Some(vram.div_ceil(MIB)),
+                            gpu: None,
                         }]
                     })
                     .unwrap_or_default(),
-                foreign: if world.foreign {
-                    vec![GpuProcess {
-                        pid: 48_213,
-                        name: Some("python3".into()),
-                        used_mib: Some(9_216),
-                    }]
-                } else {
-                    Vec::new()
-                },
-            }),
+                foreign: foreign(None),
+            }]
+        };
+        LinuxSample {
+            at: world.clock.now(),
+            gpus: Some(gpus),
             memory: Some(MemInfo {
                 total_kib: Some(64 * 1024 * 1024),
                 available_kib: Some(world.script.available_gib * 1024 * 1024),
@@ -547,10 +669,20 @@ impl ProbeEngines for Routers {
     async fn start(&mut self, spec: EngineSpec) -> Result<StartedEngine<Router>, OracleError> {
         let mut world = lock(&self.0);
         world.starts += 1;
+        let start = world.starts - 1;
+        if let Some((_, refusal)) = world
+            .script
+            .start_refusals
+            .iter()
+            .find(|(at, _)| *at == start)
+        {
+            return Err(OracleError::Gpu(refusal.clone()));
+        }
         world.running = Some(spec.context_tokens);
         world.partial = spec.partial_offload;
         world.spilled = false;
         world.worker_vram = None;
+        world.shares = None;
         Ok(StartedEngine {
             session: Router(Arc::clone(&self.0)),
             identity: Some(identity(ROUTER_PID)),
@@ -565,6 +697,7 @@ impl ProbeEngines for Routers {
         let mut world = lock(&self.0);
         world.running = None;
         world.worker_vram = None;
+        world.shares = None;
     }
 }
 
@@ -589,8 +722,6 @@ impl ProbeSession for Router {
             world.foreign = true;
         }
         world.clock.advance(Duration::from_secs(3));
-        let vram = q3().predict(context) / 100 * world.script.truth_percent;
-        let fits = vram <= world.script.idle_free_mib * MIB;
         let placed = world
             .script
             .placements
@@ -599,6 +730,11 @@ impl ProbeSession for Router {
             .map_or(Placed::Reported(PlacementVerdict::Full), |(_, placed)| {
                 *placed
             });
+        if let Some(two) = world.script.split {
+            return split_load(&mut world, two, context, placed, effective_context_tokens);
+        }
+        let vram = q3().predict(context) / 100 * world.script.truth_percent;
+        let fits = vram <= world.script.idle_free_mib * MIB;
         world.loads.push((context, fits));
         if !fits && world.partial {
             // llama.cpp's fit keeps 1 GiB free and puts the rest on the CPU.
@@ -613,6 +749,8 @@ impl ProbeSession for Router {
                 worker_pid: Some(WORKER_PID),
                 effective_context_tokens,
                 placement: Some(placement(PlacementVerdict::Spilled)),
+                device_memory: Vec::new(),
+                host_compute: None,
             });
         }
         if !fits {
@@ -627,6 +765,7 @@ impl ProbeSession for Router {
                     message: "llama.cpp loaded the model with part of it on the CPU".into(),
                 });
             }
+            Placed::FellBack => return Err(OracleError::PipelineFellBack),
         };
         world.worker_vram = Some(vram);
         let shallow = world.script.shallow_decode;
@@ -637,6 +776,8 @@ impl ProbeSession for Router {
             worker_pid: Some(WORKER_PID),
             effective_context_tokens,
             placement,
+            device_memory: Vec::new(),
+            host_compute: None,
         })
     }
 
@@ -671,6 +812,54 @@ impl ProbeSession for Router {
     }
 }
 
+/// A load of a split: it fails when a share does not fit its GPU, and the
+/// router's report has a row for each GPU.
+fn split_load(
+    world: &mut LinuxWorld,
+    two: TwoGpus,
+    context: u64,
+    placed: Placed,
+    effective_context_tokens: Option<u64>,
+) -> Result<Loaded, OracleError> {
+    let shares = split_shares(two, context);
+    let fits = shares
+        .iter()
+        .zip(two.idle_free_mib)
+        .all(|((vram, _), idle)| *vram <= idle * MIB);
+    world.loads.push((context, fits));
+    if !fits {
+        return Err(OracleError::LoadFailed { exit_code: 1 });
+    }
+    let placement = match placed {
+        Placed::Reported(verdict) => Some(placement(verdict)),
+        Placed::Missing => None,
+        Placed::Refused => unreachable!("not scripted for a split"),
+        Placed::FellBack => return Err(OracleError::PipelineFellBack),
+    };
+    world.shares = Some(shares.iter().map(|(vram, _)| *vram).collect());
+    Ok(Loaded {
+        load_time: Duration::from_secs(3),
+        warmup: answer(11_264, true, 7_000.0, world.script.shallow_decode),
+        guard_ceiling_bytes: None,
+        worker_pid: Some(WORKER_PID),
+        effective_context_tokens,
+        placement,
+        device_memory: shares
+            .iter()
+            .enumerate()
+            .map(|(index, (vram, model))| ProbeDeviceMemory {
+                cuda_index: index as u32,
+                model: Some(*model),
+                context: Some(vram - model),
+                compute: None,
+                worker_mib: None,
+                free_mib: None,
+            })
+            .collect(),
+        host_compute: Some(410 * MIB),
+    })
+}
+
 struct LinuxProbe {
     world: Shared<LinuxWorld>,
     measurement: LinuxMeasurement<Routers, LinuxSampler>,
@@ -692,6 +881,7 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
         partial: false,
         spilled: false,
         worker_vram: None,
+        shares: None,
         foreign: false,
         loads: Vec::new(),
         asks: Vec::new(),
@@ -710,6 +900,7 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
             last_swap_out_bytes: None,
             qualified_gpu,
             partial_offload: script.partial_offload,
+            split: script.split.map(|_| two_gpu_split()),
         },
     );
     LinuxProbe { world, measurement }
@@ -1487,6 +1678,18 @@ async fn a_linux_probe_on_the_qualification_coefficients_loads_once_at_184_320()
     let report = read_report(&state, "llama", "qwen4-abliterated")
         .unwrap()
         .unwrap();
+    // One GPU's report has none of a split's fields.
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(
+        ["devices", "tensor_split", "pipeline"]
+            .iter()
+            .all(|key| json.get(key).is_none())
+    );
+    assert!(json["steps"].as_array().unwrap().iter().all(|step| {
+        ["device_memory", "host_compute", "pipeline_fell_back"]
+            .iter()
+            .all(|key| step.get(key).is_none())
+    }));
     let decision = &report.decision;
     assert_eq!((decision.instances, decision.parallel), (1, 1));
     assert_eq!(decision.output_tokens, 23_040);
@@ -1516,6 +1719,82 @@ async fn a_linux_probe_on_the_qualification_coefficients_loads_once_at_184_320()
     let load = &report.steps[0];
     assert_eq!(load.load.as_ref().unwrap().cold, None);
     assert_eq!(load.decode_tokens_per_second, Some(120));
+}
+
+/// A probe on a host that lists two GPUs records the receipt it applies as
+/// an earlier measurement, and the receipt it replaced, measured before the
+/// second GPU arrived, so a later choice of GPUs can restore either.
+#[tokio::test]
+async fn a_probe_records_the_receipt_it_applies_and_the_one_it_replaces() {
+    use crate::capacity::{
+        host::{
+            GpuFacts, GpuSetFacts,
+            gpu::tests::{FIRST, SECOND},
+            inventory::set_token,
+        },
+        validations::{Stored, read_validations, tests::report},
+        write_report,
+    };
+    let listing = |uuids: &[&str]| {
+        let mut listed = facts("linux");
+        for (index, uuid) in uuids.iter().enumerate() {
+            listed.push(HostFact::new(
+                format!("gpu.{index}.model"),
+                "NVIDIA GeForce RTX 4090",
+            ));
+            listed.push(HostFact::new(format!("gpu.{index}.uuid"), *uuid));
+        }
+        listed.push(HostFact::new("driver", "595.91.07"));
+        listed
+    };
+    let (one, two) = (listing(&[FIRST]), listing(&[FIRST, SECOND]));
+    let (_root, state) = state();
+    let mut before = linux_target();
+    before.profile.host = fingerprint(&one);
+    let replaced = previous_receipt(&state, &before);
+    write_report(&state, &report(&replaced, &one)).unwrap();
+
+    let used = vec![FIRST.to_owned(), SECOND.to_owned()];
+    let mut target = linux_target();
+    target.profile.host = fingerprint(&two);
+    target.profile.backend_revision =
+        format!("{} {}", target.profile.backend_revision, set_token(&used));
+    target.gpus = GpuFacts::Known(GpuSetFacts {
+        listed: 2,
+        legacy: Some(FIRST.into()),
+        used: used.clone(),
+        memory_total_mib: vec![Some(24_564); 2],
+    });
+    let mut request = request("linux-gpus", target.clone());
+    request.host_facts = two.clone();
+    let mut probe = linux_probe(LinuxScript::default());
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let applied = applied_receipt(&state, &target, 1);
+    let Stored::Read(entries) = read_validations(&state, "llama", "qwen4-abliterated") else {
+        panic!("no validations");
+    };
+    let recorded: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.receipt(),
+                entry.host_facts.clone(),
+                entry.used_gpus.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [(applied, two, used), (replaced, one, Vec::new())]
+    );
 }
 
 #[tokio::test]
@@ -1774,6 +2053,15 @@ async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
             .unwrap();
         let first = &report.steps[0];
         assert_eq!(first.outcome, ProbeStepOutcome::Spilled, "{placed:?}");
+        if matches!(
+            placed,
+            Placed::Reported(PlacementVerdict::Unknown) | Placed::Missing
+        ) {
+            assert_eq!(
+                first.detail.as_deref(),
+                Some("Quip could not confirm that the model loaded entirely on the GPU")
+            );
+        }
         let facts = first.placement.as_ref().unwrap();
         assert_eq!(
             facts.verdict,
@@ -1781,6 +2069,7 @@ async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
                 Placed::Reported(verdict) => verdict,
                 Placed::Missing => PlacementVerdict::Unknown,
                 Placed::Refused => PlacementVerdict::Spilled,
+                Placed::FellBack => unreachable!("not scripted here"),
             }
         );
         assert_eq!(facts.expected_vram_bytes, Some(q3().predict(184_320)));
@@ -1801,6 +2090,84 @@ async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
         );
         assert_eq!(lock(&probe.world).running, None);
     }
+}
+
+/// A split load that no signal confirms entirely on the GPUs fails as on
+/// one GPU, and its step says the GPUs.
+#[tokio::test]
+async fn an_unconfirmed_split_load_fails_naming_the_gpus() {
+    let target = linux_target();
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        placements: vec![(0, Placed::Reported(PlacementVerdict::Unknown))],
+        ..two_gpus([1_000, 1_000])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-unconfirmed", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let loads = loads(&probe.world);
+    assert_eq!(loads[0], (933_888, true));
+    assert!(applied_receipt(&state, &target, 1).context_tokens < 933_888);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let first = &report.steps[0];
+    assert_eq!(first.outcome, ProbeStepOutcome::Spilled);
+    assert_eq!(
+        first.detail.as_deref(),
+        Some("Quip could not confirm that the model loaded entirely on the GPUs")
+    );
+}
+
+/// A split load that fit only after llama.cpp turned pipeline parallelism
+/// off failed like a load out of memory: the search goes on below it and
+/// never validates it.
+#[tokio::test]
+async fn a_linux_load_whose_pipeline_fell_back_fails() {
+    let target = linux_target();
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        placements: vec![(0, Placed::FellBack)],
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-fell-back", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let loads = loads(&probe.world);
+    assert_eq!(loads[0], (184_320, true));
+    assert!(loads.len() > 1, "{loads:?}");
+    assert!(
+        !lock(&probe.world)
+            .asks
+            .contains(&(184_320 - VALIDATION_MARGIN_TOKENS))
+    );
+    assert!(applied_receipt(&state, &target, 1).context_tokens < 184_320);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let first = &report.steps[0];
+    assert_eq!(first.outcome, ProbeStepOutcome::LoadFailed);
+    assert_eq!(first.placement, None);
+    assert_eq!(
+        first.detail.as_deref(),
+        Some(
+            "llama.cpp turned pipeline parallelism off for the load because its compute \
+             buffers did not fit with it on"
+        )
+    );
+    assert_eq!(lock(&probe.world).running, None);
 }
 
 /// `--allow-partial-offload` measures the ceiling entirely on the GPU,
@@ -1915,6 +2282,66 @@ async fn partial_offload_measures_a_spilled_context_beside_the_full_offload_ceil
     assert_eq!(lock(&probe.world).running, None);
 }
 
+/// A partial-offload load that llama.cpp's fit kept entirely on the GPU
+/// says so in its alternative, naming the GPU, or on a split the GPUs: on
+/// one GPU whose worker needs 60% of the prediction, the search's ceiling
+/// of 532,480 tokens leaves room at 720,896; on a split whose full-offload
+/// load at the model limit spilled, the ceiling stays at 933,888 and the
+/// fit's load at the limit does not spill.
+#[tokio::test]
+async fn a_partial_offload_load_that_still_fit_names_the_gpu_or_the_gpus() {
+    let target = linux_target();
+    let cases = [
+        (
+            LinuxScript {
+                partial_offload: true,
+                truth_percent: 60,
+                ..LinuxScript::default()
+            },
+            532_480,
+            720_896,
+            "with CPU spill: 720,896 passed, recall exact, decode 108 tokens/s at depth (+0%); \
+             the load still fit entirely on the GPU",
+        ),
+        (
+            LinuxScript {
+                partial_offload: true,
+                placements: vec![(1, Placed::Reported(PlacementVerdict::Spilled))],
+                ..two_gpus([900, 900])
+            },
+            933_888,
+            1_048_576,
+            "with CPU spill: 1,048,576 passed, recall exact, decode 108 tokens/s at depth \
+             (+0%); the load still fit entirely on the GPUs",
+        ),
+    ];
+    for (script, ceiling, context, reason) in cases {
+        let (_root, state) = state();
+        let mut probe = linux_probe(script);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-spill-fit", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        assert_eq!(loads(&probe.world).last(), Some(&(context, true)));
+        let report = read_report(&state, "llama", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        let spill = report
+            .alternatives
+            .iter()
+            .find(|alternative| alternative.is_partial_offload())
+            .unwrap();
+        assert_eq!(spill.context_tokens, Some(context));
+        assert_eq!(spill.reason.as_deref(), Some(reason));
+        assert_eq!(applied_receipt(&state, &target, 1).context_tokens, ceiling);
+    }
+}
+
 #[tokio::test]
 async fn another_gpu_job_stops_the_probe_engine_and_defers() {
     let (_root, state) = state();
@@ -1945,6 +2372,364 @@ async fn another_gpu_job_stops_the_probe_engine_and_defers() {
         run.production.events,
         ["drained", "stop", "launch", "reopen"]
     );
+}
+
+// A probe split across two GPUs.
+
+fn two_gpus(truth_per_mille: [u64; 2]) -> LinuxScript {
+    LinuxScript {
+        split: Some(TwoGpus {
+            idle_free_mib: [24_066, 24_210],
+            truth_per_mille,
+        }),
+        ..LinuxScript::default()
+    }
+}
+
+/// Two RTX 4090s with 24,066 and 24,210 MiB free hold 933,888 tokens on
+/// one load, limited by GPU 0, and the report keeps each GPU, the counts,
+/// the pipeline mode and each GPU's memory after the load.
+#[tokio::test]
+async fn a_linux_probe_split_across_two_gpus_loads_once_at_933_888() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(two_gpus([1_000, 1_000]));
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(loads(&probe.world), [(933_888, true)]);
+    assert_eq!(
+        lock(&probe.world).asks,
+        [933_888 - VALIDATION_MARGIN_TOKENS]
+    );
+    let receipt = applied_receipt(&state, &target, 1);
+    assert_eq!(receipt.context_tokens, 933_888);
+    assert!(
+        receipt.method.starts_with(
+            "quip-probe v1 llama Q3_K_M on 2 GPUs k=1: validated 933888 (recall 4/4, \
+             worker 22,964 and 21,962 MiB, 1,102 and 2,248 MiB free, decode 108 of 120 tokens/s)"
+        ),
+        "{}",
+        receipt.method
+    );
+
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.decision.limited_by,
+        "GPU memory: GPU 0 (GPU-e97ced9a…) has 1,102 MiB free at 933,888 tokens, and 4,096 \
+         more tokens need about 55 MiB on it beyond the 1,056 MiB reserve"
+    );
+    assert_eq!(
+        report.decision.reasons[0],
+        "One copy is split by layers across 2 GPUs; a copy per GPU is not supported yet."
+    );
+    assert_eq!(
+        report
+            .devices
+            .iter()
+            .map(|device| (
+                device.cuda_index,
+                device.label.as_str(),
+                device.free_idle_mib,
+                device.layers,
+                device.projector,
+                device.output,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (0, SPLIT_LABELS[0], 24_066, [0, 19], true, false),
+            (1, SPLIT_LABELS[1], 24_210, [20, 39], false, true),
+        ]
+    );
+    assert_eq!(report.tensor_split, [20, 22]);
+    assert_eq!(
+        report.pipeline,
+        Some(crate::capacity::plan::split::PipelineMode::Off)
+    );
+    // Each GPU's free memory is in its device, not the one-GPU condition.
+    assert_eq!(report.conditions.gpu_free_bytes, None);
+    let load = report
+        .steps
+        .iter()
+        .find(|step| step.kind == ProbeStepKind::Load)
+        .unwrap();
+    assert_eq!(
+        load.device_memory
+            .iter()
+            .map(|row| (row.cuda_index, row.worker_mib, row.free_mib))
+            .collect::<Vec<_>>(),
+        [
+            (0, Some(22_964), Some(1_102)),
+            (1, Some(21_962), Some(2_248)),
+        ]
+    );
+    assert!(load.device_memory.iter().all(|row| row.model.is_some()));
+    assert_eq!(load.host_compute, Some(410 * MIB));
+    assert!(!load.pipeline_fell_back);
+}
+
+/// A GPU whose share needs 6% more than planned leaves less than the
+/// reserve free on it: the search refits that GPU and steps down on it.
+#[tokio::test]
+async fn a_split_probe_steps_down_on_the_gpu_that_holds_less_than_planned() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(two_gpus([1_000, 1_060]));
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-optimistic", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    // The first load misses by more than 3%, so a second point refits it.
+    assert_eq!(
+        loads(&probe.world),
+        [(933_888, true), (65_536, true), (921_600, true)]
+    );
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 921_600);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert!(
+        report
+            .decision
+            .limited_by
+            .starts_with("GPU memory: GPU 1 (GPU-f3a81c52…) has 1,113 MiB free at 921,600 tokens"),
+        "{}",
+        report.decision.limited_by
+    );
+}
+
+/// A split load that fit only after llama.cpp turned pipeline parallelism
+/// off, which only a split with it on can do, failed, and its step says
+/// so.
+#[tokio::test]
+async fn a_split_load_whose_pipeline_fell_back_fails_and_says_so() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        placements: vec![(0, Placed::FellBack)],
+        ..two_gpus([1_000, 1_000])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-fell-back", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(
+        loads(&probe.world),
+        [(933_888, true), (888_832, true), (929_792, true)]
+    );
+    assert!(
+        !lock(&probe.world)
+            .asks
+            .contains(&(933_888 - VALIDATION_MARGIN_TOKENS))
+    );
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 929_792);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let first = &report.steps[0];
+    assert_eq!(
+        (
+            first.outcome,
+            first.context_tokens,
+            first.pipeline_fell_back
+        ),
+        (ProbeStepOutcome::LoadFailed, Some(933_888), true)
+    );
+    assert!(first.device_memory.is_empty());
+    assert!(!report.steps[1].pipeline_fell_back);
+}
+
+/// Another job on GPU 1 stops the probe, which names the GPU.
+#[tokio::test]
+async fn another_job_on_either_gpu_of_a_split_stops_the_probe() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        foreign_at_load: Some(0),
+        ..two_gpus([1_000, 1_000])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-foreign", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Deferred);
+    assert_eq!(run.outcome.deferred, Some(DeferReason::GpuBusy));
+    assert_eq!(
+        run.outcome.detail.as_deref(),
+        Some(
+            "Stopped the capacity probe: process 48213 (python3) started using GPU 1 \
+             (GPU-f3a81c52…) (9,216 MiB). Quip does not compete with other GPU jobs. The \
+             previous limits stay in place. Run `quip probe` again when the GPUs are idle."
+        )
+    );
+    assert_eq!(lock(&probe.world).running, None);
+}
+
+/// The router's admission refuses a split's start on the GPUs or the
+/// system memory the start gate did not check: 16 GiB plus the pinned
+/// graph inputs at the load's context, and each GPU's lower bound. Those
+/// refusals, at the first start or a later one, defer the probe as the
+/// start gate would and restore production with the previous receipt; a
+/// reading that cannot be read fails it.
+#[tokio::test]
+async fn a_split_router_start_refused_by_its_admission_defers_the_probe() {
+    let host = GpuRefusal::HostMemory {
+        available_mib: 17_920,
+        need_kib: 19 * 1024 * 1024,
+    };
+    let vram = GpuRefusal::InsufficientVram {
+        free_mib: 9_000,
+        need_mib: 9_777,
+        gpu: Some(SPLIT_LABELS[1].into()),
+    };
+    let foreign = GpuRefusal::ForeignCompute {
+        pid: 791_733,
+        used_mib: Some(386),
+        processes: 1,
+        gpu: Some(SPLIT_LABELS[1].into()),
+    };
+    let cases = [
+        (
+            0,
+            host.clone(),
+            ProbePhase::Deferred,
+            Some(DeferReason::MemoryPressure),
+            "the probe router did not start: 17,920 MiB of system memory is available; \
+             llama.cpp needs 19 GiB",
+        ),
+        (
+            0,
+            vram,
+            ProbePhase::Deferred,
+            Some(DeferReason::GpuBusy),
+            "the probe router did not start: GPU 1 (GPU-f3a81c52…) has 9,000 MiB free; its \
+             share of the model needs at least 9,777 MiB before its context",
+        ),
+        (
+            0,
+            foreign,
+            ProbePhase::Deferred,
+            Some(DeferReason::GpuBusy),
+            "Stopped the capacity probe: process 791733 is using GPU 1 (GPU-f3a81c52…) (386 \
+             MiB). Quip does not compete with other GPU jobs. The previous limits stay in \
+             place. Run `quip probe` again when the GPUs are idle.",
+        ),
+        // The refit's second router, after a load that measured.
+        (
+            1,
+            host,
+            ProbePhase::Deferred,
+            Some(DeferReason::MemoryPressure),
+            "the probe router did not start: 17,920 MiB of system memory is available; \
+             llama.cpp needs 19 GiB",
+        ),
+        (
+            0,
+            GpuRefusal::Unreadable,
+            ProbePhase::Failed,
+            None,
+            "the probe router did not start: Quip could not read the GPU's memory and compute \
+             processes",
+        ),
+    ];
+    for (start, refusal, phase, deferred, detail) in cases {
+        let (_root, state) = state();
+        let target = linux_target();
+        let previous = previous_receipt(&state, &target);
+        let mut probe = linux_probe(LinuxScript {
+            start_refusals: vec![(start, refusal.clone())],
+            ..two_gpus([1_000, 1_060])
+        });
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-split-refused", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(
+            (run.outcome.phase, run.outcome.deferred),
+            (phase, deferred),
+            "{refusal:?}: {:?}",
+            run.outcome
+        );
+        assert_eq!(run.outcome.detail.as_deref(), Some(detail), "{refusal:?}");
+        let world = lock(&probe.world);
+        assert_eq!((world.starts, world.loads.len()), (start + 1, start));
+        assert_eq!(world.running, None);
+        drop(world);
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+    }
+}
+
+/// A split's first load at 25 minutes would spend one GPU's hard budget,
+/// but a split has 40 minutes: it validates and applies. At 45 minutes
+/// nothing validated in time, so nothing applies.
+#[tokio::test]
+async fn a_split_probe_runs_under_its_longer_budgets() {
+    let slow = |minutes: u64| Twist {
+        cancel: false,
+        slow: Some(Duration::from_secs(minutes * 60)),
+    };
+    let target = linux_target();
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        load_twists: vec![(0, slow(25))],
+        ..two_gpus([1_000, 1_000])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-slow", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 933_888);
+
+    let (_root, state) = self::state();
+    let mut probe = linux_probe(LinuxScript {
+        load_twists: vec![(0, slow(45))],
+        ..two_gpus([1_000, 1_000])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-spent", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert_eq!(current_receipt(&state, &target.profile), None);
 }
 
 // Decisions.
@@ -2441,6 +3226,7 @@ fn result_with(detail: &str) -> ProbeResult {
         vram_model: None,
         method_label: "omlx resident".into(),
         method_summary: "validated 131072 (recall 4/4)".into(),
+        split: None,
     }
 }
 
@@ -3111,6 +3897,7 @@ fn crash_recovery_of_an_applying_run_keeps_a_launched_candidate_or_restores() {
         instances: 1,
         automatic: true,
         reason: "measured".into(),
+        gpus: Vec::new(),
         models: Vec::new(),
     };
 
@@ -3198,6 +3985,75 @@ async fn a_temporary_gpu_reserve_shortfall_during_warmup_stops_the_full_context_
     assert!(run.outcome.report.is_none());
 }
 
+#[test]
+fn full_context_budget_covers_pipeline_copies_for_a_split_fit() {
+    use crate::capacity::plan::split::PipelineMode;
+    let single = full_window_host_bytes(12, 34, false).unwrap();
+    let split = full_window_host_bytes(12, 34, true).unwrap();
+    assert!(split > single);
+    assert_eq!(
+        split - single,
+        PipelineMode::On.host_bytes(MODEL_LIMIT) - PipelineMode::Off.host_bytes(MODEL_LIMIT)
+    );
+    assert!(full_window_host_bytes(u64::MAX, 1, true).is_err());
+}
+
+#[tokio::test]
+async fn full_context_reports_the_weakest_gpu_and_rejects_one_short_reserve() {
+    for free in [1_023, 1_024] {
+        let (_root, state) = state();
+        let mut target = linux_target();
+        let devices: Vec<_> = two_gpu_split()
+            .devices
+            .into_iter()
+            .map(|gpu| gpu.uuid)
+            .collect();
+        let token = crate::capacity::host::inventory::set_token(&devices);
+        target
+            .profile
+            .backend_revision
+            .push_str(&format!(" {token}"));
+        let mut probe = linux_probe(LinuxScript {
+            available_gib: 64,
+            warmup_free_mib: Some(free),
+            ..two_gpus([850, 850])
+        });
+        let mut trial = request("split-full-context", target);
+        trial.mode = ProbeMode::FullContext;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        if free < 1_024 {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+            assert!(run.outcome.detail.unwrap().contains("1,024 MiB reserve"));
+            assert!(lock(&probe.world).asks.is_empty());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            let report =
+                crate::capacity::read_full_context_report(&state, "llama", "qwen4-abliterated")
+                    .unwrap()
+                    .unwrap();
+            assert!(report.full_context_passed());
+            assert!(report.devices.is_empty());
+            assert!(report.tensor_split.is_empty());
+            assert_eq!(report.pipeline, None);
+            assert_eq!(report.conditions.gpu_free_bytes, None);
+            let load = report
+                .steps
+                .iter()
+                .find(|step| step.kind == ProbeStepKind::Load)
+                .unwrap();
+            assert_eq!(load.min_gpu_free_bytes, Some(1_024 * MIB));
+            assert_eq!(load.device_memory.len(), 2);
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_full_context_trial_requires_the_running_workers_entire_window_before_recall() {
     // Even 1,020,000 tokens would fit this prompt and the short marker
@@ -3231,6 +4087,73 @@ async fn the_full_context_trial_requires_the_running_workers_entire_window_befor
 }
 
 #[tokio::test]
+async fn cancelling_a_full_context_decision_does_not_publish_the_report() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        available_gib: 60,
+        ..Default::default()
+    });
+    let mut trial = request("full-cancel", target.clone());
+    trial.mode = ProbeMode::FullContext;
+    let cancel = trial.cancel.clone();
+    let mut controller = ProbeController::new(&state, Production::default());
+    let mut updates = controller.progress();
+    let watcher = tokio::spawn(async move {
+        while updates.changed().await.is_ok() {
+            if updates.borrow_and_update().phase == Some(ProbePhase::Deciding) {
+                cancel.cancel();
+                break;
+            }
+        }
+    });
+    let outcome = controller.run(trial, &mut probe.measurement).await.unwrap();
+    watcher.abort();
+    assert_eq!(outcome.phase, ProbePhase::Cancelled, "{outcome:?}");
+    assert!(outcome.report.is_none());
+    assert!(target.full_window(&state).is_none());
+    assert_eq!(
+        controller.host().events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+}
+
+#[tokio::test]
+async fn full_context_keeps_recall_evidence_but_reports_a_failed_production_restart() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let previous = previous_receipt(&state, &target);
+    let mut probe = linux_probe(LinuxScript {
+        available_gib: 60,
+        ..Default::default()
+    });
+    let mut trial = request("full-relaunch-fails", target.clone());
+    trial.mode = ProbeMode::FullContext;
+    let run = probe_run(
+        &state,
+        Production {
+            failed_launches: 1,
+            ..Production::default()
+        },
+        trial,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    let record = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(record.phase, ProbePhase::Failed);
+    assert_eq!(record.detail, run.outcome.detail);
+    let detail = run.outcome.detail.unwrap();
+    assert!(detail.contains("1M recall trial passed"));
+    assert!(detail.contains("production did not relaunch"));
+    assert!(detail.contains("quip engine start"));
+    assert!(run.outcome.report.is_some());
+    assert_eq!(target.full_window(&state).unwrap().limit, MODEL_LIMIT);
+    assert_eq!(applied_receipt(&state, &target, 1), previous);
+}
+
+#[tokio::test]
 async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_separate() {
     for (available_gib, fits, short_spill) in
         [(48, false, false), (60, true, false), (60, true, true)]
@@ -3241,6 +4164,9 @@ async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_
         let mut probe = linux_probe(LinuxScript {
             available_gib,
             short_spill,
+            // A short, exact 1M reply can be slower than the ordinary
+            // benchmark. Keep the speed in the report for comparison.
+            deep_percent: 50,
             ..Default::default()
         });
         let mut trial = request("one-card-trial", target.clone());
@@ -3290,6 +4216,8 @@ async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_
                 assert_eq!(step.min_gpu_free_bytes, Some(GIB));
                 assert_eq!(step.min_host_available_bytes, Some(60 * GIB));
             }
+            assert_eq!(report.steps[0].decode_tokens_per_second, Some(72));
+            assert_eq!(report.steps[1].decode_tokens_per_second, Some(36));
             assert_eq!(report.steps[0].effective_context_tokens, Some(MODEL_LIMIT));
             report.steps[0].effective_context_tokens = None;
             assert!(!report.full_context_passed());

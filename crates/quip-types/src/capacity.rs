@@ -239,6 +239,12 @@ pub struct CapacitySummary {
     /// the daemon does not own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<MemoryMode>,
+    /// The GPUs managed llama.cpp runs the model on, by label in CUDA
+    /// order, such as `GPU 0 (GPU-e97ced9a…)`. Empty on a host whose
+    /// driver lists at most one GPU, for other engines, and from a daemon
+    /// that predates the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<String>,
 }
 
 impl CapacitySummary {
@@ -371,6 +377,11 @@ pub struct CapacityHealth {
     /// CPU, which is slower until the next load lands on the GPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded: Option<String>,
+    /// llama.cpp turned pipeline parallelism off for a load split across
+    /// several GPUs, because its compute buffers did not fit with it on, so
+    /// prompts prefill more slowly until a later load keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_off: Option<String>,
 }
 
 /// The daemon's capacity and its latest probe run.

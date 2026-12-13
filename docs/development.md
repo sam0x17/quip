@@ -802,13 +802,22 @@ embeddings keep 36.9 GiB per instance resident instead of 58.4 GiB and allow
 receipt's state, size, date and method, the pins, the fallback and whether it
 applies, the stale fields, the last run, and `health`, the limits the last
 engine launch recorded in `applied.json` and whether it used this receipt.
+On a host whose driver lists more than one GPU, `applied.json` also names
+the UUIDs of the GPUs the launch used, in CUDA order; a one-GPU host's
+record leaves the field out.
 GPU UUIDs in the check, in text and JSON, keep only their last four
 characters, such as `…6789`, because doctor output gets pasted into bug
 reports. `quip status` adds the same summary as `data.capacity`, such as
 `Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · memory:
 Resident · no probe running` or `Capacity: probe validating 589,824 tokens, step 5/5, ETA 1:42`,
 and prints it at a terminal; it asks the daemon and reads the files when the
-daemon does not answer. Measurements are receipts in the private state
+daemon does not answer. A model split across several GPUs adds their count
+after the instances, `Capacity: 765,952 tokens (measured 2026-12-12) · 1
+instance · 2 GPUs · no probe running`, and the daemon's capacity summary
+names the GPUs a launch uses, such as `GPU 0 (GPU-e97ced9a…)`, only on a
+host that lists more than one. A measurement across several GPUs reads
+`measured on 2026-12-12 across 2 GPUs` in `/model` and the doctor.
+Measurements are receipts in the private state
 directory under `capacity/`, one per backend and model. Each records the
 largest stable context, its date, and the profile it applies to:
 
@@ -819,9 +828,10 @@ largest stable context, its date, and the profile it applies to:
   the backend allocates, apart from the context and output sizes. For
   llama.cpp it also names the server binary and the CUDA runtime, and the
   digest covers the installed tier's files and the rules that judge a load
-  fully on the GPU. When the launch does not use the one GPU earlier
-  releases picked, the qualified model with the lowest UUID, it ends with
-  ` gpus:<count>-<8 hex>`, the first digits of SHA-256 over
+  fully on the GPU, which a split across several GPUs replaces with its own
+  rules, `quip-placement-multi-v1`. When the launch does not use the one GPU
+  earlier releases picked, the qualified model with the lowest UUID, it ends
+  with ` gpus:<count>-<8 hex>`, the first digits of SHA-256 over
   `quip-gpu-set-v1` and each used GPU's UUID in CUDA order, so measurements
   of different GPUs never mix while receipts of a host that uses that GPU
   stay current;
@@ -849,8 +859,8 @@ Naming the GPUs a launch uses takes `nvidia-smi`, which the terminal must not
 wait for. The daemon reads the inventory with it once for each engine launch,
 probe, automatic-probe check and capacity it shows while the engine is
 stopped, on a blocking thread, and keys the receipt from that one reading;
-the router, and every router of a probe, loads on the first GPU that reading
-uses, so a receipt always names the GPU it was measured on. When the
+the router, and every router of a probe, loads on every GPU that reading
+uses, so a receipt always names the GPUs it was measured on. When the
 inventory cannot be read, the launch fails as it did before the setting, and
 on a host that lists more than one GPU no receipt applies and no probe
 starts. `quip doctor`, `quip probe --plan` and `quip settings set
@@ -887,7 +897,51 @@ when the running daemon applied exactly those settings; after a deferred or
 overridden settings change it names the next daemon start instead.
 `quip probe --plan` does not ask the daemon, so it gives the ceiling of an
 engine start with the settings it plans. Until `quip probe` writes a receipt,
-the conservative fallback applies.
+the conservative fallback applies, unless an earlier measurement stands in.
+
+Earlier measurements keep a change of GPUs from costing a probe. On a host
+whose driver lists more than one GPU, or for a receipt with a set token, a
+probe that applies a receipt records it in
+`capacity/<backend>-<model>.validations.json`, and the receipt it replaces
+too when that is not there yet: owner-only, at most 32 KiB, schema 1, at
+most 8 entries, most recently recorded first and one per profile, each with
+the host facts its profile digests and the GPUs it used. A host that lists
+one GPU writes nothing new. When an engine launch finds no receipt for its
+profile, or a stale one, the first of these applies:
+
+- **Exact.** An entry for the profile is written back as its receipt, with
+  ` (restored from the measurement of 2026-12-09)` after the method, so
+  unchecking a GPU and checking it again needs no probe.
+- **Carry-over.** The stale receipt, or an entry, measured on the GPUs the
+  launch uses while the host listed fewer, with the same binaries, preset,
+  weights and every other host fact, is rewritten for the profile with
+  ` (carried over from the measurement of 2026-12-09; the host now lists
+  more GPUs)`. A card added and left unchecked keeps the measurement.
+- **Provisional floor.** One measured on some of the GPUs the launch uses,
+  with the preset this build writes for them, sets an automatic context to
+  its measurement, at most the split's static ceiling, while that is above
+  the fallback. No receipt is written; `/model`, the doctor and
+  `applied.json` say `measured on 2026-12-09 on 1 GPU; provisional across 2
+  GPUs until a probe measures them`, `quip status` says `provisional;
+  measured 2026-12-09 on 1 GPU`, and `quip update` names the provisional
+  context in place of the conservative one. Beside a stale receipt the
+  doctor ends `Using 184,320 tokens, provisional from a measurement on 1
+  GPU, until a probe measures the 2 GPUs.`, and its JSON has a `floor` with
+  the tokens, date, GPU count and the launch's GPU count, while
+  `fallback.applies` is false. The daemon's capacity summary has no floor,
+  so `quip status` reads the files too when the running engine's automatic
+  ceiling has no measurement. A context pin stands.
+
+The launch records the stale receipt it carries over or floors from, so a
+later choice can restore it. The doctor, `quip status`, `quip update` and
+`quip settings set capacity.gpus` resolve the same way from the files and
+write nothing; the next launch writes. A file from a later schema is neither
+used nor rewritten, whatever its size or lists: the reader takes
+`schema_version` from a file of up to 1 MiB before the 32 KiB and record
+bounds apply, and leaves alone a larger file and one over 32 KiB whose
+version it cannot read, since this build writes neither. Any other file
+this build cannot read is replaced by the next record, and older builds
+never open the file.
 
 Capacity values in the settings file are pins, and a missing value is
 automatic:
@@ -973,6 +1027,58 @@ cut to their first 8 hexadecimal digits, so a pasted plan carries no whole
 hardware ID. The receipt lookup uses the facts the plan shows. Without a saved managed backend, it plans the
 profile `quip setup` would install: managed oMLX on a Mac, managed llama.cpp on
 Linux. An external endpoint keeps its configured context and is not probed.
+The ceiling an engine start would use follows the earlier measurements a
+launch reads from the validations file above, and the receipt section says
+which one sets it in place of the missing or stale receipt: one of this very
+profile, `An earlier measurement of 741,376 tokens from 2026-12-12 matches
+this host and profile; the next engine start restores it.`; one carried over,
+`A measurement of 184,320 tokens from 2026-12-09 on the GPUs this profile
+uses is carried over; the host now lists more GPUs. The next engine start
+saves it for this profile.`; or one on fewer of the GPUs, `A measurement on
+1 GPU from 2026-12-09 sets a provisional ceiling of 184,320 tokens until a
+probe measures the GPUs this profile uses.`, which names the ceiling, at most
+the split's static ceiling, rather than the measurement. A missing receipt
+then reads `No saved receipt for this host and profile.` and a stale one
+drops `Run quip probe to measure this one.`, and the fallback line names what
+sets the ceiling, such as `Fallback without a matching receipt: 32,768
+tokens; a measurement on 1 GPU sets a provisional ceiling until a probe
+measures these GPUs.`, with `fallback.applies` false. Neither writes a file.
+
+On a host that lists more than one GPU, the eligibility section lists every
+GPU in the driver's order with its memory and what it does for the model,
+in place of the one-GPU `GPU:` line, and the prediction gives each GPU's
+memory, the tensor split and the GPU that binds the context:
+
+```
+Eligibility
+  Eligible.
+  GPU 0 (GPU-e97ced9a…): NVIDIA GeForce RTX 4090, 24,564 MiB total, 24,066 MiB free; CUDA0, layers 0–19 and the vision projector
+  GPU 1 (GPU-f3a81c52…): NVIDIA GeForce RTX 4090, 24,564 MiB total, 24,210 MiB free; CUDA1, layers 20–39 and the output layer
+  Notice: Quip splits the model across 2 GPUs: GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…).
+
+Predicted decision
+  Quantization: Q3_K_M
+  Context: 933,888 tokens, limited by GPU 0's memory
+  GPU memory per GPU, at 933,888 tokens:
+  - GPU 0: 24,066 MiB free, 23,010 MiB available to the worker, 22,964 MiB predicted
+  - GPU 1: 24,210 MiB free, 23,154 MiB available to the worker, 21,962 MiB predicted
+  Tensor split: 20, 22 of 42 llama.cpp layer slots; pipeline parallelism off
+```
+
+An unused GPU reads `not used, compute 6.1, needs 8.9` or `not used, it is
+not chosen in capacity.gpus`; a GPU the model uses alone holds `every layer,
+the vision projector and the output layer`. Quip's own worker counts as
+free on each GPU it is on. The JSON adds `eligibility.gpus` (index, label,
+name, memory, free memory, whether it is eligible and used, why not, its
+CUDA index, its first and last layer and whether it holds the projector or
+the output layer), `prediction.devices` (each GPU's CUDA index, label, free,
+available and predicted bytes), `prediction.tensor_split` and
+`prediction.pipeline`, all left out on a host that lists one GPU. The
+probe's duration is then the split's: about 7 minutes, 80 seconds more if
+the weights are read from disk, and at most 40. With `[capacity]
+allow_partial_offload = true` a note says that an engine start leaves each
+GPU's layers to llama.cpp's fit, and that the layers and tensor split shown
+are the full-offload split a probe measures.
 
 `quip probe` without `--plan` measures through the running daemon, which runs
 the probe as an engine transition (below). It shows the start, follows the
@@ -1054,14 +1160,23 @@ run until it ends and prints the context and instances before and after:
   the Mac and allows llama.cpp to place part of the model on the CPU on
   Linux. Linux checks that available RAM covers the model files, estimated
   cache and compute buffers, the host graph mask and an 8 GiB reserve.
-  The GPU must keep 1,024 MiB free. The usual memory, time and cancellation
-  limits apply. Budget time for a load, a warmup and a long prompt.
+  For a fitted 1M window Quip requests 1,280 MiB of headroom on each
+  GPU, pins the minimum fit context and checks the worker's actual slot.
+  Every GPU must keep at least 1,024 MiB free during load and recall.
+  The usual time and cancellation limits apply. Budget time for a load, a warmup and a long prompt.
 - The trial counts text, tools and framing with the backend tokenizer.
   It targets 1,015,808 input tokens and asks for a short reply with room
   for 32,768 tokens. Success requires four fresh markers in order, a
-  normal stop and matching usage. A smaller window, a truncated reply or
+  normal stop and matching usage. The report includes the short reply's
+  speed. Only the ordinary benchmark compares fixed-length decode rates.
+  A smaller window, a truncated reply or
   a missing report fails the check. The private `capacity/full-report-`
-  file records the counts separately. The trial leaves the normal report,
+  file records the counts for the latest trial. Quip keeps the successful
+  report for each hardware and model profile under `capacity/full-profile-`.
+  Switching between one and two GPUs preserves each result. The device order,
+  fitted memory settings, backend and weights must match on the next launch.
+  A manual context pin alone cannot qualify a 1M request.
+  The trial leaves the normal report,
   active receipt and pins alone and creates no candidate for `--apply`.
   Installed qualification also checks a cold chat, compaction and
   recovery of waiting requests.
@@ -1091,8 +1206,11 @@ run until it ends and prints the context and instances before and after:
   (−38%).`, with the commands that use it: `quip settings set
   capacity.allow_partial_offload true` and a `context_tokens` pin. Another
   GPU job or a failure during that step is said in the alternative and
-  leaves the ceiling's result in place. On a Mac the flag is refused before
-  the daemon is asked, and a daemon from before it measures without it.
+  leaves the ceiling's result in place. On a split across several GPUs the
+  line says the receipt was measured entirely on the GPUs, and an
+  alternative whose load the fit kept on them ends `the load still fit
+  entirely on the GPUs`. On a Mac the flag is refused before the daemon is
+  asked, and a daemon from before it measures without it.
 
 Capacity settings live in a `[capacity]` table, written only when a value
 differs from its default; builds before it refuse a file that has the table,
@@ -1125,11 +1243,14 @@ removes the table. `quip settings set` changes every key:
   the free GPU memory spills part of the model to the CPU and is kept, with
   a notice in status and the TUI that replies at that context may be
   slower, instead of being unloaded while the request waits for GPU memory.
-  The next load after an idle unload tries the GPU again. A
-  `context_tokens` pin may then exceed the measurement. Every probe measures
-  the ceiling entirely on the GPU whatever the setting says, so the preset
-  digest that names a receipt's backend build leaves it out, and changing it
-  keeps the receipt.
+  The next load after an idle unload tries the GPU again. On a split across
+  several GPUs the notice and its evidence name the GPUs: llama.cpp's fit
+  may keep every layer on them and move tensors to the host instead, which
+  shows only as the GPUs' weights short of full offload and the host's
+  above it. A `context_tokens` pin may then exceed the measurement. Every
+  probe measures the ceiling entirely on the GPU whatever the setting says,
+  so the preset digest that names a receipt's backend build leaves it out,
+  and changing it keeps the receipt.
 - `gpus`, managed llama.cpp on Linux: the GPUs the model may use. Left out,
   or `"all"`, it is every GPU that can run the model, including one added
   later; otherwise it is a list of 1 to 16 NVIDIA GPU UUIDs in lowercase,
@@ -1141,12 +1262,12 @@ removes the table. `quip settings set` changes every key:
   probe's relaunch, without a daemon restart. If the settings file cannot be
   read at a launch, the engine keeps the choice it read last and logs
   `capacity.gpus could not be read (…); the engine keeps the previous GPU
-  choice.` This release still runs the model on one GPU: the first chosen
-  GPU that can run it, in CUDA order (qualified models first, then each by
-  ascending UUID), which is the GPU earlier releases chose whenever that GPU
-  is chosen. The daemon's host check judges every GPU the host lists, so a
-  choice none of whose GPUs can run, after a GPU was removed or changed
-  mode, does not keep the daemon from starting: the engine stays stopped
+  choice.` The model is split by layers across every chosen GPU that can
+  run it, in CUDA order (qualified models first, then each by ascending
+  UUID); one such GPU runs the model alone, as earlier releases did. The
+  daemon's host check judges every GPU the host lists, so a choice none of
+  whose GPUs can run, after a GPU was removed or changed mode, does not
+  keep the daemon from starting: the engine stays stopped
   and the daemon logs `the engine did not start: none of the GPUs in
   capacity.gpus can run managed llama.cpp: …`, with the command that
   chooses every GPU; `quip engine start` reports the same error until the
@@ -1168,7 +1289,7 @@ removes the table. `quip settings set` changes every key:
   (GPU-e97ced9a…) or GPU 1 (GPU-f3a81c52…)`. A full UUID the driver does not
   list is kept beside one it does. When the GPUs cannot be listed, full UUIDs
   are saved unchecked and an index or prefix is refused. The receipt's
-  `notes` say which GPU the engine uses from its next start and the context
+  `notes` say which GPUs the engine uses from its next start and the context
   it runs at until a probe measures the choice, whether the choice names
   every listed GPU, so a GPU added later is left out, and which chosen GPUs
   the driver does not list.
@@ -1198,16 +1319,27 @@ never prompts or replies:
   "off"`. A load `allow_partial_offload` keeps at a context above the
   receipt's measurement, or with no measurement, spills by design: it is
   recorded once with its notice but never counts toward a suspect receipt.
+  When the last launch split the model across several GPUs, the suspect
+  notice says the loads did not land entirely on the GPUs and that the
+  capacity may no longer fit these GPUs.
+- A load split across several GPUs that llama.cpp ran without pipeline
+  parallelism, because its compute buffers did not fit with it on. The model
+  is still entirely on the GPUs, so the load is kept, and status and the TUI
+  carry its notice until a later load keeps parallelism. Quip splits with
+  pipeline parallelism off, so its own launches never read this way; a split
+  with it on reads it from the `Host` row's compute bytes
+  ([GPU placement](linux-feasibility.md#gpu-placement)). The notice lives in
+  memory, and the load never counts toward a suspect receipt.
 
 `quip status` adds `held to 387,000 tokens after capacity errors`, `partly on
-the CPU` and `re-probe suggested` to its capacity line, and doctor's
-`capacity` check names the cap the running daemon holds, read from its
-capacity status, and the suspect receipt whatever `auto_probe` says; with no
-daemon running there is no cap. Its JSON adds `capacity_errors_24h`,
-`cap_tokens` (the running daemon's), `recorded_cap_tokens` (what the
-recorded errors call for, which a relaunch may have cleared),
-`degraded_loads_24h` and `suspect` under `health`, and `auto_probe`. Older
-builds ignore the health and automatic-probe files.
+the CPU`, `pipeline parallelism off` and `re-probe suggested` to its capacity
+line, and doctor's `capacity` check names the cap the running daemon holds,
+read from its capacity status, and the suspect receipt whatever `auto_probe`
+says; with no daemon running there is no cap. Its JSON adds
+`capacity_errors_24h`, `cap_tokens` (the running daemon's),
+`recorded_cap_tokens` (what the recorded errors call for, which a relaunch may
+have cleared), `degraded_loads_24h` and `suspect` under `health`, and
+`auto_probe`. Older builds ignore the health and automatic-probe files.
 
 The prediction comes from planning estimates, not measurements, and changes no
 limit:
@@ -1304,8 +1436,9 @@ action (below), as `quip probe` and `quip setup` do:
   probe engine's footprint and lifetime peak from `proc_pid_rusage`, and the
   status of another local oMLX backend, such as the legacy Qwen harness's,
   through a reader
-  the probe supplies. A Linux sample, every second, has the selected GPU's
-  free memory, utilization and compute processes from `nvidia-smi`, split
+  the probe supplies. A Linux sample, every second, has each used GPU's
+  free memory, utilization and compute processes from one `nvidia-smi`
+  query of each kind, split
   into the probe router's process group and every other process,
   `MemAvailable`, memory pressure, the swap-in and swap-out counters, and
   the probe worker's resident memory and `/proc/<pid>/io` `read_bytes`. The
@@ -1317,7 +1450,8 @@ action (below), as `quip probe` and `quip setup` do:
 - Start gates over at least three samples spanning 10 seconds. A Mac probe
   needs at least 50% of memory free with the model unloaded, the other
   backend idle or absent, and swap grown by at most 64 MiB. A Linux probe
-  needs no other compute process on the GPU, utilization under 10%, at least
+  needs no other compute process and utilization under 10% on every GPU it
+  uses, at least
   16 GiB of `MemAvailable` and memory pressure `some avg10` under 5 in every
   sample; a kernel without pressure information skips that condition. An
   automatic probe also needs `fincore` to find at least 90% of the weights
@@ -1331,8 +1465,8 @@ action (below), as `quip probe` and `quip setup` do:
   processes used when the probe started. The peak is the kernel's lifetime
   maximum when it rose during the step, which also catches a spike between
   two samples, and otherwise the largest sampled footprint. A Linux step
-  stops when another compute process appears, free GPU memory falls under
-  the 1,024 MiB reserve, `MemAvailable` falls under 8 GiB, memory pressure
+  stops when another compute process appears on a GPU it uses, the free
+  memory of any of them falls under the 1,024 MiB reserve, `MemAvailable` falls under 8 GiB, memory pressure
   `full avg10` rises over 5, or swap-in stays above 2,048 pages a second
   for 10 seconds. Swap-out alone never stops a step, since cold loads in the
   qualification swapped out up to 5 GiB while over 37 GiB stayed available.
@@ -1358,7 +1492,7 @@ action (below), as `quip probe` and `quip setup` do:
   load that may be cold, it says how much the load may read and how much
   swap the last cold load caused. Its time budget runs on a clock that tests
   control: 20 minutes soft and 45 hard on a Mac, and 8 and 20 per
-  quantization tier on Linux.
+  quantization tier on Linux, 15 and 40 for a split across several GPUs.
 - The Mac search. After the start gate, the probe launches its engine,
   reads the engine's footprint before the load and takes the budget `B`
   from total memory, the lowest free level during the gate and that
@@ -1402,6 +1536,46 @@ action (below), as `quip probe` and `quip setup` do:
   load and needs the markers back, deep decode at least 75% of the load's short
   request, and the reserve kept throughout; a failure steps down 4,096
   tokens once.
+- A split across several GPUs. The probe's routers launch on every GPU the
+  engine uses, with the split production's preset carries, and the start
+  gate, the samples and the abort rules cover each GPU and name the one at
+  fault, such as `GPU 1 (GPU-f3a81c52…) has 900 MiB free, under the 1,024
+  MiB reserve`; a deferral asks to run `quip probe` again when the GPUs are
+  idle. A router starts and loads only when each GPU has its share's lower
+  bound free, its blocks with the projector on the first GPU and the output
+  layer on the last plus 512 MiB and the reserve, and system memory holds
+  16 GiB plus the pinned host copies of the split's inputs. A router start
+  refused for another compute process or a GPU short of its share defers
+  the probe as `gpu busy`, and one refused for system memory as `memory
+  pressure`, as the start gate does. The search keeps a track per GPU with its
+  own `A`: the first load is at the largest context every GPU's share fits,
+  933,888 tokens on two RTX 4090s with 24,066 and 24,210 MiB free, a load
+  passes only with 1,056 MiB free on every GPU, each load's worker VRAM on a
+  GPU corrects that GPU's line, a step up takes the fewest steps any GPU has
+  room for, and the limit names the GPU that binds, `GPU memory: GPU 0
+  (GPU-e97ced9a…) has 1,102 MiB free at 933,888 tokens, and 4,096 more tokens
+  need about 55 MiB on it beyond the 1,056 MiB reserve`. A load whose pipeline
+  parallelism fell back, which only a split with it on can have, fails like
+  one out of memory and adds no point. Each VRAM point keeps its GPU's
+  `cuda_index`, so a later run refits each GPU from its own. The method reads
+  `llama Q3_K_M on 2 GPUs` (`… with an unqualified GPU`) and lists each GPU's
+  worker and free memory in CUDA order, `worker 22,964 and 21,962 MiB, 1,102
+  and 2,248 MiB free`; the report adds `devices`, `tensor_split`, `pipeline`
+  and, for each load, `device_memory`, `host_compute` and
+  `pipeline_fell_back`. One GPU's report leaves them out, and its method and
+  texts are unchanged. The instance reasons start `One copy is split by layers
+  across 2 GPUs; a copy per GPU is not supported yet.`, and
+  `probe_duration_on` says `about 7 minutes, 80 seconds more if the weights
+  are read from disk, at most 40 minutes`. From its loads and prefills, the
+  two-GPU qualification of 2026-12-12 put a probe at about 420 seconds at the
+  ceiling without pipeline parallelism, the mode Quip splits with, and about
+  300 with it, at its lower ceiling; the budgets and the duration hold until a
+  probe on two GPUs is timed.
+  A build from before the split probe reads a split's report as
+  unreadable, and its run record, `probe-run.json`, until the next probe
+  rewrites it: rolled back, it loses that run's deferral backoff, and if
+  the daemon stopped during the probe, what recovery reads to stop the
+  probe router and restore the previous receipt.
 - The probe controller. It refuses a run while `probe-run.json` holds an
   unfinished one, and records each phase there before it changes and the
   probe engine's identity once it starts. Each request carries its own
@@ -1763,6 +1937,26 @@ hold the model: the idle unload still runs, so after the idle timeout the model
 is unloaded and loaded again once the GPU is free. Cancel the turn to stop
 waiting; the run pauses as for any cancel.
 
+With the model split across several GPUs, Quip checks each GPU: no other
+compute process may use it, and it must have the free memory its own share
+needs. That is the GPU's record of the last full load plus the reserve, or
+its part of the planner's estimate plus the reserve and the 32 MiB, or, for
+a build without an estimate, its layers, the projector on the first GPU and
+the output layer on the last, plus 512 MiB and the reserve. An estimate above
+any GPU's total memory blocks the run. The wait names each GPU that holds
+it, such as `GPU 1 (GPU-f3a81c52…)`, and while another GPU is left it says
+how to run without it: `quip settings set capacity.gpus` with the remaining
+GPUs, then `quip engine restart --force`, which ends the turn. Quip never
+drops a GPU by itself, since the capacity receipt belongs to the set. Loading
+a split also needs the pinned copies of its graph inputs in available system
+memory beside the 16 GiB: one copy, 21,105,984 bytes and 271 bytes per context
+token, 16.3 GiB in all at 933,888 tokens, or four with partial offload, whose
+preset cannot keep pipeline parallelism off. If the NVIDIA driver no longer
+lists a GPU of the split, the dispatch is refused with the advice to run `quip
+engine restart`, which continues on the remaining GPUs. A turn already waiting
+keeps waiting and names `quip engine restart --force` instead, which ends the
+turn, since an ordinary restart is refused while a turn waits.
+
 If a load puts part of the model on the CPU, or its worker exits, Quip unloads
 it. The turn waits when the same load fit before or another compute process was
 running. It loads again only after free GPU memory rose above its level after
@@ -1770,14 +1964,14 @@ the failure or the GPU's compute processes changed, and at most once every 5
 minutes, because each load may read the weights from disk. Later turns wait for
 the same change until a load succeeds. Otherwise the launched context does
 not fit, and the run is blocked with the reason, such as the worker's exit code
-and the GPU's free memory: free GPU memory or lower `context_tokens`, then
+and each GPU's free memory: free GPU memory or lower `context_tokens`, then
 retry the turn with `/run-resume`.
 If Quip cannot confirm where the model went, it unloads the model and blocks
 the run. Quip checks placement from the router's memory report, the worker's
 file-backed memory, and the worker's GPU memory against the last full load of
-the same weights, projector, launch settings and context. A worker below that
-load by more than 0.5% or 128 MiB, whichever is larger, counts as part of the
-model on the CPU. When the memory report and the file-backed memory both show
+the same weights, projector, launch settings and context, on each GPU of a
+split. A worker below that load by more than 0.5% or 128 MiB, whichever is
+larger, counts as part of the model on the CPU. When the memory report and the file-backed memory both show
 a full load, they outrank an older record, which the new load replaces. Less
 than 16 GiB of available system memory, or a GPU Quip cannot read, blocks the
 run when the dispatch first checks. A turn already waiting waits out a dip in
@@ -1787,7 +1981,8 @@ during a turn, the next request is refused and the run is blocked until you
 resume it, when Quip loads and checks the model again. Each engine start
 removes the previous generation directories under `managed-llama/` once the
 new router is healthy. The record of full loads, `managed-llama/vram-loads.json`,
-stays. A managed oMLX start keeps the three newest previous generation
+stays. A split load writes one record per GPU in the same format, which an
+older build reads and ignores. A managed oMLX start keeps the three newest previous generation
 directories under `managed-omlx/`, whose `omlx.log` files help after a crash,
 and removes older ones once the new server is healthy.
 
@@ -3399,19 +3594,29 @@ host, such as a GPU that drives a display, appear as notices in setup, in the
 doctor's `managed_backend_host` line and in the daemon's log.
 
 For managed llama.cpp on x86_64 Linux, the doctor's `gpus` check lists every
-GPU the driver lists, which one the model uses and why each other one is not
-used, so the `capacity.gpus` choice is always visible:
+GPU the driver lists, which ones the model is split across, the part of the
+model each holds and why each other one is not used, so the `capacity.gpus`
+choice is always visible:
 
 ```
-[ok] gpus  2 GPUs listed; the model uses GPU 0 (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, every layer, the vision projector and the output layer; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: not used, this build runs the model on one GPU.
+[ok] gpus  2 GPUs listed; the model is split across both (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, layers 0–19 and the vision projector; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA1, layers 20–39 and the output layer.
 ```
 
-A GPU the choice leaves out reads `not chosen in capacity.gpus`, and the
-header says `the model uses GPU 1 only (capacity.gpus lists 1)`. The check is
-a notice when a listed GPU cannot run the model (`not used, compute 6.1, needs
-8.9`), when a chosen GPU is not listed (`GPU-0b3c56a1… is chosen in
-capacity.gpus but the NVIDIA driver does not list it.`), when no GPU can be
-used, or when the GPUs cannot be listed.
+Each GPU's layers come from the split a launch plans for the installed
+weights' tier, or the tier setup installs before any are verified. When that
+tier pins no layer layout or `nvidia-smi` does not report a GPU's total
+memory, the check names only the projector and the output layer, as in
+`CUDA0 and the vision projector`. So it does with `[capacity]
+allow_partial_offload = true`, whose preset carries no split: llama.cpp's
+fit divides the layers among the GPUs at load.
+
+A GPU the choice leaves out reads `not chosen in capacity.gpus`. When the model
+uses one GPU, that GPU holds `CUDA0, every layer, the vision projector and the
+output layer`, and on a host with several the header says `the model uses GPU 1
+only (capacity.gpus lists 1)`. The check is a notice when a listed GPU cannot
+run the model (`not used, compute 6.1, needs 8.9`), when a chosen GPU is not
+listed (`GPU-0b3c56a1… is chosen in capacity.gpus but the NVIDIA driver does
+not list it.`), when no GPU can be used, or when the GPUs cannot be listed.
 
 On Linux the check also plans the quantization tier from the selected GPU's
 free memory, counting Quip's own loaded worker as free, and then checks the
@@ -3423,6 +3628,26 @@ Quip's managed inference cannot run on this machine:
   - NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver 570.124.06 or newer); found NVIDIA GeForce RTX 3080 (compute 8.6, 10,240 MiB, driver 560.35.03)
   - Disk: Q3_K_M weights need 30,615,031,392 bytes in /home/u/.quip/models/qwen4-abliterated; 12,884,901,888 free
 ```
+
+On a host that lists more than one GPU, setup first names the GPUs the
+model would use and what each would hold, plans the tier across them and
+says so in the plan line:
+
+```
+GPUs: 2 of 2 used for one copy of the model, split by layers
+  GPU 0 (GPU-e97ced9a…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,066 MiB free; layers 0–19 and the vision projector
+  GPU 1 (GPU-f3a81c52…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,210 MiB free; layers 20–39 and the output layer
+Plan: Q3_K_M, predicted ceiling 933,888 tokens across 2 GPUs; Q4_K_M would fit 757,760 tokens on 2 GPUs but is not available for download in this release
+```
+
+A GPU the model does not use reads `not used, compute 6.1, needs 8.9` or
+`not used, it is not chosen in capacity.gpus`, and the lines name no layers
+when no tier fits. A GPU too busy for its share is a notice, not a refusal:
+`GPU 1 (GPU-f3a81c52…) cannot hold its share of the model now: Q3_K_M needs
+10,393 MiB of free memory on it for a 32,768-token context. Setup continues,
+and the capacity probe waits until that memory is free.` Setup reads
+`capacity.gpus` from an existing settings file; a first setup uses every GPU
+and saves nothing.
 
 An eligible host gets the plan and the disk line before the downloads start,
 such as `Plan: Q3_K_M, predicted ceiling 184,320 tokens; Q4_K_M needs 24,880
@@ -3831,9 +4056,10 @@ model's routes. Errors on another model are not recorded and set no cap.
 A generation that serves other models writes
 `capacity/applied.json` with schema version 2, whose `models` records each
 other model's `model`, `receipt_digest`, `context_tokens`, `instances`,
-`automatic` and `reason`. A generation with one model writes schema 1
-without `models`, the record earlier builds write and read, and a record of
-schema 1 reads as one without other models. A build from before schema 2
+`automatic` and `reason`. On a host listing multiple GPUs, the Linux
+engine also writes schema 2 and lists the selected UUIDs in `gpus` in
+CUDA order. Without either field the writer keeps schema 1. The reader
+accepts both versions, including early schema 1 GPU records. A build from before schema 2
 reports a record of schema 2 as unreadable until a launch of its own
 rewrites it.
 The generation's SSD cache stays `managed-omlx/cache-VERSION-ID-REVISION` of
@@ -8783,6 +9009,19 @@ min; /probe now` in place of `/probe measures it`. The plan `/probe` opens
 gives the full duration, about 8 minutes, usually under 20, at most 45, before
 anything starts. Esc on an empty editor dismisses it for that daemon, also in
 terminals opened later.
+
+When managed llama.cpp runs the model split across several GPUs, the
+capacity summaries in the dialog add the GPU count after the instances, as
+in `765,952 tokens (measured) · 1 instance · 2 GPUs`, the plan says `On 2
+GPUs: GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…), one copy split by
+layers.` after the duration, and the duration is the split's, `about 5
+minutes, 80 seconds more if the weights are read from disk, at most 40
+minutes`. A ceiling that a measurement on fewer of the GPUs sets reads
+`184,320 tokens (provisional; measured 2026-12-09 on 1 GPU)`, and its
+banner says `This host's capacity is not measured on its 2 GPUs: chats use a
+provisional 184,320-token context measured on 1 GPU. /probe measures it
+(…).` The terminal reads the floor from the daemon's reason, the summary's
+only word for it.
 
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional

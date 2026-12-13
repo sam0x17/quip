@@ -1153,17 +1153,14 @@ async fn capacity_line(paths: &RuntimePaths, client: &mut Client) -> Option<Stri
         Ok(Ok(ServerResult::Capacity(status))) => Some(*status),
         _ => None,
     };
-    let view = if live.as_ref().is_some_and(|status| status.current.is_some()) {
-        None
-    } else {
+    capacity_view::status_from(live.as_ref(), || {
         quip_runtime::SettingsStore::open(&paths.config)
             .and_then(|store| store.load())
             .ok()
             .and_then(|snapshot| {
                 capacity_view::CapacityView::read(&snapshot.settings, &paths.state, &paths.config)
             })
-    };
-    capacity_view::status_line(live.as_ref(), view.as_ref())
+    })
 }
 
 /// This process's working directory. When it was removed, the error is

@@ -130,10 +130,7 @@ fn every_input_form_saves_full_uuids() {
     );
     assert_eq!(
         both.engine.as_ref().map(|choice| choice.label.as_str()),
-        Some(
-            "GPU 0 (GPU-e97ced9a…), the first of the 2 chosen GPUs, because this build runs \
-             the model on one GPU,"
-        )
+        Some("GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…)")
     );
     assert_eq!(
         both.notes,

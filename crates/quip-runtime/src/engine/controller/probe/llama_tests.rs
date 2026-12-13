@@ -326,14 +326,25 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
         Arc::new(move |config| {
             let launch = launches.fetch_add(1, Ordering::SeqCst);
             let runtime = private(runtimes.join(format!("launch {launch}")));
-            Box::pin(async move { launch_fixture_router(config, runtime).await })
+            Box::pin(async move {
+                // Inspect the initial preset before publishing the router.
+                // A slow client may first connect after probing has begun.
+                let generation = config.working_directory.clone();
+                let engine = launch_fixture_router(config, runtime).await?;
+                if launch == 0 {
+                    assert_eq!(
+                        staged(generation.parent().unwrap()),
+                        "ctx-size = 32768\npredict = 4096"
+                    );
+                }
+                Ok(engine)
+            })
         })
     };
     let script = ProbeScript::new(Some(ScriptedResult {
         context_tokens: 184_320,
         instances: 1,
     }));
-    script.release();
     let window = Duration::from_millis(1_500);
     let (shutdown, stopped) = oneshot::channel::<()>();
     let options = ServeOptions {
@@ -368,10 +379,18 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
         panic!("the daemon did not start: {:?}", daemon.await.unwrap());
     };
     let lease = state.join("managed-llama");
-    assert_eq!(staged(&lease), "ctx-size = 32768\npredict = 4096");
+    bounded(script.measuring()).await;
+    assert!(started.elapsed() >= window, "{:?}", started.elapsed());
     let status = capacity(&mut client, CapacityCommand::Status).await;
     assert_eq!(status.auto_probe, AutoProbe::Idle);
-    assert!(status.run.is_none(), "{status:?}");
+    assert!(
+        status
+            .run
+            .as_ref()
+            .is_some_and(|run| run.automatic && !run.phase.is_finished()),
+        "{status:?}"
+    );
+    script.release();
 
     let run = bounded(async {
         loop {
@@ -385,7 +404,6 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
         }
     })
     .await;
-    assert!(started.elapsed() >= window, "{:?}", started.elapsed());
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
     assert_eq!(run.before.unwrap().context_tokens, 32_768);
     assert_eq!(run.after.unwrap().context_tokens, 184_320);

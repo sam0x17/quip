@@ -38,6 +38,7 @@ fn set(legacy: Option<&str>, used: &[&str]) -> GpuSetFacts {
         listed: 2,
         legacy: legacy.map(Into::into),
         used: used.iter().map(|uuid| (*uuid).into()).collect(),
+        memory_total_mib: vec![Some(24_564); used.len()],
     }
 }
 

@@ -113,10 +113,10 @@ fn llama_device(counts: &[u32], slot: u32) -> usize {
 }
 
 #[test]
-fn two_rtx_4090s_split_20_and_22_slots_at_765_952_tokens() {
-    let split = plan("Q3_K_M", &[RTX_4090, RTX_4090], PipelineMode::On);
+fn two_rtx_4090s_split_20_and_22_slots_at_933_888_tokens() {
+    let split = plan("Q3_K_M", &[RTX_4090, RTX_4090], PipelineMode::Off);
     assert_eq!(split.counts, [20, 22]);
-    assert_eq!(split.static_ceiling, Some(765_952));
+    assert_eq!(split.static_ceiling, Some(933_888));
     let [first, second] = [&split.devices[0], &split.devices[1]];
     assert_eq!((first.slots.clone(), first.blocks.clone()), (0..20, 0..20));
     assert_eq!(
@@ -133,40 +133,110 @@ fn two_rtx_4090s_split_20_and_22_slots_at_765_952_tokens() {
     );
     assert!(first.load.projector && !first.load.output);
     assert!(!second.load.projector && second.load.output);
-    assert_eq!(first.load.split, Some(PipelineMode::On));
+    assert_eq!(first.load.split, Some(PipelineMode::Off));
+    // 24,564 MiB less the 512 MiB driver allowance, the reserve and the
+    // creep allowance.
     assert_eq!(first.usable_bytes, 22_996 * MIB);
     let predicted: Vec<u64> = split
         .devices
         .iter()
         .map(|share| whole_mib(share.predicted_bytes.unwrap()))
         .collect();
-    assert_eq!(predicted, [22_952, 22_214]);
+    assert_eq!(predicted, [22_964, 21_962]);
 
-    // The design's alternatives hold less: proportional 21/21, and 22/20.
+    // The alternatives hold less: proportional 21/21, 22/20 and 19/23.
     assert_eq!(
-        fixed("Q3_K_M", &[RTX_4090, RTX_4090], &[21, 21], PipelineMode::On),
-        (745_472, vec![22_976, 21_493])
+        fixed(
+            "Q3_K_M",
+            &[RTX_4090, RTX_4090],
+            &[21, 21],
+            PipelineMode::Off
+        ),
+        (909_312, vec![22_990, 21_243])
     );
     assert_eq!(
-        fixed("Q3_K_M", &[RTX_4090, RTX_4090], &[22, 20], PipelineMode::On),
-        (720_896, vec![22_931, 20_702])
+        fixed(
+            "Q3_K_M",
+            &[RTX_4090, RTX_4090],
+            &[22, 20],
+            PipelineMode::Off
+        ),
+        (880_640, vec![22_959, 20_467])
     );
     assert_eq!(
-        fixed("Q3_K_M", &[RTX_4090, RTX_4090], &[20, 22], PipelineMode::On).0,
-        765_952
+        fixed(
+            "Q3_K_M",
+            &[RTX_4090, RTX_4090],
+            &[19, 23],
+            PipelineMode::Off
+        ),
+        (835_584, vec![19_169, 22_988])
     );
 
-    // Without pipeline parallelism the same split holds about 929,792.
-    let off = plan("Q3_K_M", &[RTX_4090, RTX_4090], PipelineMode::Off);
-    assert_eq!(off.counts, [20, 22]);
-    assert_eq!(off.static_ceiling, Some(929_792));
-    assert_eq!(off.devices[0].load.split, Some(PipelineMode::Off));
+    // With pipeline parallelism on, the same split holds 880,640 tokens:
+    // the qualification validated 765,952 and loaded 831,488 with it.
+    let on = plan("Q3_K_M", &[RTX_4090, RTX_4090], PipelineMode::On);
+    assert_eq!(on.counts, [20, 22]);
+    assert_eq!(on.static_ceiling, Some(880_640));
+    assert_eq!(on.devices[0].load.split, Some(PipelineMode::On));
+    assert_eq!(
+        fixed("Q3_K_M", &[RTX_4090, RTX_4090], &[21, 21], PipelineMode::On).0,
+        856_064
+    );
 
     // Q4_K_M takes the same split.
+    let q4 = plan("Q4_K_M", &[RTX_4090, RTX_4090], PipelineMode::Off);
     assert_eq!(
-        plan("Q4_K_M", &[RTX_4090, RTX_4090], PipelineMode::On).counts,
-        [20, 22]
+        (q4.counts, q4.static_ceiling),
+        (vec![20, 22], Some(757_760))
     );
+}
+
+/// The two-GPU qualification of 2026-12-12 loaded the Q3_K_M split on two
+/// RTX 4090s seven times, with and without pipeline parallelism, and read
+/// each worker's peak memory on each GPU: every prediction lies at most 27
+/// MiB above it and never below. Each GPU's KV cache grew by exactly 2,560 bytes per
+/// token for each of its five attention blocks.
+#[test]
+fn the_split_predictions_hold_the_qualifications_loads() {
+    let overhead = QWEN4_B13085_OVERHEAD;
+    let model = VramModel::for_tier(tier("Q3_K_M"), ProjectorPlacement::Pinned, overhead).unwrap();
+    let layout = layout("Q3_K_M");
+    let loads: [(PipelineMode, [u32; 2], u64, [u64; 2]); 7] = [
+        (PipelineMode::Off, [20, 22], 262_144, [13_500, 12_498]),
+        (PipelineMode::Off, [20, 22], 524_288, [17_188, 16_186]),
+        (PipelineMode::On, [20, 22], 262_144, [13_768, 12_830]),
+        (PipelineMode::On, [20, 22], 524_288, [17_656, 16_718]),
+        (PipelineMode::On, [20, 22], 765_952, [21_240, 20_302]),
+        (PipelineMode::On, [20, 22], 831_488, [22_214, 21_260]),
+        (PipelineMode::On, [21, 21], 262_144, [14_144, 12_456]),
+    ];
+    let devices = gpus(&[RTX_4090, RTX_4090]);
+    for (mode, counts, context, measured) in loads {
+        let planner = Planner::new(&devices, layout, PROJECTOR, &overhead, mode);
+        for (device, run) in runs(&counts).into_iter().enumerate() {
+            let load = planner.load(device, run);
+            let predicted = model.predict_device(layout, &load, context) as f64 / MIB as f64;
+            assert!(
+                (0.0..=27.0).contains(&(predicted - measured[device] as f64)),
+                "{mode:?} {counts:?} at {context}, GPU {device}: {predicted:.1} MiB against {}",
+                measured[device]
+            );
+        }
+    }
+    // The memory reports' context rows: 2,560 bytes per token for each
+    // attention block, five on each GPU, above the recurrent state.
+    for (low, high) in [
+        ((262_144, 3_388_669_952_u64), (524_288, 6_744_113_152_u64)),
+        ((524_288, 6_744_113_152), (765_952, 9_837_412_352)),
+        ((765_952, 9_837_412_352), (831_488, 10_676_273_152)),
+        ((262_144, 3_388_375_040), (524_288, 6_743_818_240)),
+    ] {
+        assert_eq!(
+            high.1 - low.1,
+            5 * overhead.kv_bytes_per_attention_block * (high.0 - low.0)
+        );
+    }
 }
 
 #[test]
@@ -181,7 +251,7 @@ fn the_counts_are_planned_at_the_models_own_limit() {
             layout("Q3_K_M"),
             PROJECTOR,
             &QWEN4_B13085_OVERHEAD,
-            PipelineMode::On,
+            PipelineMode::Off,
             limit,
         )
         .counts
@@ -189,29 +259,33 @@ fn the_counts_are_planned_at_the_models_own_limit() {
     assert_eq!(counts(&[RTX_4090; 2], LIMIT), [20, 22]);
     assert_eq!(counts(&[RTX_4090; 3], LIMIT), [15, 13, 14]);
     assert_eq!(
-        plan("Q3_K_M", &[RTX_4090; 3], PipelineMode::Off).counts,
+        plan("Q3_K_M", &[RTX_4090; 3], PipelineMode::On).counts,
         [15, 13, 14]
     );
     // The counts leave the most headroom at the static ceiling, which the
     // limit caps, so a lower limit such as a context pin can move them:
     // callers pass the model's own limit, or one GPU set would get several
     // tensor splits and preset digests.
-    assert_eq!(counts(&[RTX_4090; 3], 524_288), [14, 14, 14]);
+    assert_eq!(counts(&[RTX_4090; 3], 524_288), [13, 15, 14]);
     assert_eq!(counts(&[RTX_4090; 3], 262_144), [12, 15, 15]);
     assert_eq!(counts(&[RTX_4090; 3], 184_320), [12, 15, 15]);
-    assert_eq!(counts(&[RTX_4090; 2], 184_320), [20, 22]);
-    assert_eq!(counts(&[RTX_4090; 2], 131_072), [19, 23]);
+    assert_eq!(counts(&[RTX_4090; 2], 262_144), [20, 22]);
+    assert_eq!(counts(&[RTX_4090; 2], 184_320), [19, 23]);
 }
 
 #[test]
 fn the_chosen_split_has_the_largest_smallest_headroom_and_the_smallest_counts() {
-    // Every two- and three-way split at the static ceiling, by brute force.
-    for sizes in [
+    // Every two- and three-way split at the static ceiling, by brute force,
+    // in either pipeline mode.
+    for (sizes, pipeline) in [
         &[RTX_4090, RTX_4090][..],
         &[RTX_4090, 49_140],
         &[RTX_4090, 16_384, RTX_4090],
-    ] {
-        let split = plan("Q3_K_M", sizes, PipelineMode::On);
+    ]
+    .into_iter()
+    .flat_map(|sizes| [(sizes, PipelineMode::On), (sizes, PipelineMode::Off)])
+    {
+        let split = plan("Q3_K_M", sizes, pipeline);
         let ceiling = split.static_ceiling.unwrap();
         let devices = gpus(sizes);
         let planner = Planner::new(
@@ -219,7 +293,7 @@ fn the_chosen_split_has_the_largest_smallest_headroom_and_the_smallest_counts() 
             layout("Q3_K_M"),
             PROJECTOR,
             &QWEN4_B13085_OVERHEAD,
-            PipelineMode::On,
+            pipeline,
         );
         let slots = 42_u32;
         let mut candidates: Vec<Vec<u32>> = Vec::new();
@@ -442,10 +516,11 @@ fn one_gpu_predicts_exactly_the_single_gpu_model() {
                 .filter(|context| *context >= MINIMUM_CONTEXT)
         );
     }
-    // The 22,996 MiB a 4090 may plan on hold the 184,320 tokens the
-    // qualification measured.
+    // The 22,996 MiB a split plans on each 4090 hold the 184,320 tokens of
+    // the whole model the one-GPU qualification measured. A launch on one
+    // GPU never plans a split.
     assert_eq!(
-        plan("Q3_K_M", &[RTX_4090], PipelineMode::On).static_ceiling,
+        plan("Q3_K_M", &[RTX_4090], PipelineMode::Off).static_ceiling,
         Some(184_320)
     );
 }
@@ -497,21 +572,103 @@ fn every_share_grows_with_the_context_from_the_first_measured_point() {
 
 #[test]
 fn the_pipeline_copies_grow_with_the_context() {
-    // Three more copies of the 1,024-byte mask per token and four of the
-    // 16 MiB residual on each GPU: about 2.2 GiB at 765,952 tokens.
+    // Three more copies of 267 bytes per token on each GPU, and a fixed
+    // part 64 MiB larger on every GPU after the first, as the two-GPU
+    // qualification measured the compute rows with and without pipeline
+    // parallelism at 262,144 and 524,288 tokens.
+    for (context, first, other) in [
+        (262_144, 281_081_984, 348_178_944),
+        (524_288, 491_063_424, 558_160_384),
+    ] {
+        // Within 16 bytes per thousand tokens of the measured difference.
+        let within = |predicted: u64, measured: u64| measured - predicted <= context / 64;
+        assert!(within(PipelineMode::On.device_bytes(true, context), first));
+        assert!(within(PipelineMode::On.device_bytes(false, context), other));
+    }
     assert_eq!(
-        PipelineMode::On.device_bytes(765_952),
-        3 * 1_024 * 765_952 + 64 * MIB
+        PipelineMode::On.device_bytes(true, 765_952),
+        3 * 267 * 765_952 + 71_100_544
     );
-    assert_eq!(mib(PipelineMode::On.device_bytes(765_952)), 2_308.0);
-    assert_eq!(PipelineMode::Off.device_bytes(765_952), 0);
-    // Pinned host copies of the mask: about 3.1 GB at 765,952 tokens with
-    // four, 0.78 GB with one.
-    assert_eq!(PipelineMode::On.host_bytes(765_952), 3_137_339_392);
-    assert_eq!(PipelineMode::Off.host_bytes(765_952), 784_334_848);
+    assert_eq!(mib(PipelineMode::On.device_bytes(true, 765_952)), 652.9);
+    assert_eq!(mib(PipelineMode::On.device_bytes(false, 765_952)), 716.9);
+    assert_eq!(
+        PipelineMode::On.device_bytes(false, 0) - PipelineMode::On.device_bytes(true, 0),
+        64 * MIB - 11_904
+    );
+    assert_eq!(PipelineMode::Off.device_bytes(true, 765_952), 0);
+    assert_eq!(PipelineMode::Off.device_bytes(false, 765_952), 0);
+    // Pinned host copies of the graph inputs: the Host compute rows the
+    // qualification read, four copies with pipeline parallelism and one
+    // without it, exactly at the contexts it measured.
+    for (context, bytes) in [
+        (262_144, 330_839_296),
+        (524_288, 615_003_392),
+        (765_952, 876_967_168),
+        (831_488, 948_008_192),
+    ] {
+        assert_eq!(PipelineMode::On.host_bytes(context), bytes, "{context}");
+    }
+    for (context, bytes) in [(262_144, 92_147_008), (524_288, 163_188_032)] {
+        assert_eq!(PipelineMode::Off.host_bytes(context), bytes, "{context}");
+    }
+    // Earlier one-GPU loads, which keep one copy, read the same.
+    assert_eq!(PipelineMode::Off.host_bytes(184_320), 71_056_704);
+    assert_eq!(PipelineMode::Off.host_bytes(765_952), 228_678_976);
+    assert_eq!(
+        [PipelineMode::On.copies(), PipelineMode::Off.copies()],
+        [4, 1]
+    );
     assert_eq!(
         [PipelineMode::On.as_str(), PipelineMode::Off.as_str()],
         ["on", "off"]
     );
-    assert_eq!(PIPELINE_MODE, PipelineMode::On);
+    // The qualification kept pipeline parallelism off: 1.018 times as fast
+    // at a 120K-token prefill, below the 1.15 it needs.
+    assert_eq!(PIPELINE_MODE, PipelineMode::Off);
+}
+
+/// Each GPU's part of a split as the plan, setup and the doctor name it.
+#[test]
+fn a_split_names_each_gpus_layers_projector_and_output() {
+    let two = plan("Q3_K_M", &[RTX_4090, RTX_4090], PipelineMode::On);
+    let texts: Vec<String> = two
+        .devices
+        .iter()
+        .map(|share| GpuHolding::of(share).text())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "layers 0–19 and the vision projector",
+            "layers 20–39 and the output layer"
+        ]
+    );
+    assert_eq!(GpuHolding::of(&two.devices[0]).layers(), Some([0, 19]));
+    assert_eq!(GpuHolding::of(&two.devices[1]).layers(), Some([20, 39]));
+
+    // A middle GPU holds layers alone.
+    let three = plan("Q3_K_M", &[RTX_4090, RTX_4090, RTX_4090], PipelineMode::On);
+    let middle = GpuHolding::of(&three.devices[1]);
+    assert!(!middle.projector && !middle.output);
+    let [first, last] = middle.layers().unwrap();
+    assert_eq!(middle.text(), format!("layers {first}–{last}"));
+
+    assert_eq!(
+        GpuHolding::whole().text(),
+        "every layer, the vision projector and the output layer"
+    );
+    assert_eq!(GpuHolding::whole().layers(), None);
+    let load = two.devices[0].load;
+    assert_eq!(
+        GpuHolding::split(7..8, &load).text(),
+        "layer 7 and the vision projector"
+    );
+    let both = DeviceLoad {
+        output: true,
+        ..load
+    };
+    assert_eq!(
+        GpuHolding::split(0..40, &both).text(),
+        "layers 0–39, the vision projector and the output layer"
+    );
 }

@@ -57,7 +57,9 @@ pub(crate) struct Prepared {
     pub(crate) value: Option<String>,
     /// Notes the receipt adds as they are.
     pub(crate) notes: Vec<String>,
-    /// The GPU the engine launches on and the label used in the receipt note.
+    /// The GPUs the engine launches on with the saved choice, such as
+    /// `GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…)`, for the note that
+    /// also gives the context the choice runs at.
     pub(crate) engine: Option<EngineChoice>,
 }
 
@@ -194,16 +196,9 @@ pub(crate) fn prepare(
             HostFact::short_gpu_uuid(uuid)
         ));
     }
-    let first = selection.launched()[0].label();
-    let engine = if selection.used.len() > 1 {
-        format!(
-            "{first}, the first of the {} chosen GPUs, because this build runs the model on one \
-             GPU,",
-            selection.used.len()
-        )
-    } else {
-        first
-    };
+    // The engine splits the model across every GPU it uses.
+    let labels: Vec<String> = selection.launched().iter().map(|gpu| gpu.label()).collect();
+    let engine = join(&labels, "and");
     Ok(Prepared {
         value: Some(toml_list(&choice)),
         notes,
@@ -228,9 +223,11 @@ pub(crate) fn engine_note(
     if let Some(target) =
         CapacityTarget::for_installation_on(settings, &paths.config, host, &choice.gpus)
     {
-        let lookup = target.lookup(&paths.state);
+        // An earlier measurement can restore a receipt for the choice, or
+        // give it a provisional floor.
+        let (lookup, capacity) = target.resolve_earlier(&paths.state, &host.fingerprint_facts());
         if !matches!(lookup, ReceiptLookup::Matched(_)) {
-            let limit = target.resolve_lookup(lookup).limit;
+            let limit = capacity.limit;
             note.push_str(&format!(
                 "; until a probe measures this choice the context is {} tokens",
                 grouped(limit)

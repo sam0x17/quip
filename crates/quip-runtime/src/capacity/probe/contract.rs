@@ -22,8 +22,8 @@
 
 use super::cost::LoadPrediction;
 use super::sample::{
-    GpuProcess, GpuSample, LinuxSample, MacSample, Neighbor, Peak, PeakSource, Recent, StepPeak,
-    Summary, Timed,
+    GpuProcess, LinuxSample, MacSample, Neighbor, Peak, PeakSource, Recent, StepPeak, Summary,
+    Timed, gpu_name,
 };
 use crate::capacity::{
     ProbeStep, ProbeStepOutcome, grouped,
@@ -141,10 +141,11 @@ pub enum GateFailure {
     NeighborBusy(Neighbor),
     /// Swap grew this much over the window.
     SwapGrowing { bytes: u64 },
-    /// The first other compute process seen on the GPU.
+    /// The first other compute process seen on a GPU of the probe.
     ForeignCompute(GpuProcess),
-    /// The highest GPU utilization seen, 10% or more.
-    Utilization { percent: u8 },
+    /// The highest GPU utilization seen, 10% or more, and the label of the
+    /// GPU that reached it when the probe measures on several.
+    Utilization { percent: u8, gpu: Option<String> },
     /// The lowest `MemAvailable` seen, under 16 GiB.
     HostMemory { available_kib: u64 },
     /// The highest memory pressure `some avg10` seen, 5 or more.
@@ -179,16 +180,17 @@ impl fmt::Display for GateFailure {
                 grouped(bytes.div_ceil(MIB))
             ),
             Self::ForeignCompute(process) => {
-                write!(formatter, "{process} is using the GPU")?;
+                write!(formatter, "{process} is using {}", process.gpu_name())?;
                 if let Some(used) = process.used_mib {
                     write!(formatter, " ({} MiB)", grouped(used))?;
                 }
                 Ok(())
             }
-            Self::Utilization { percent } => write!(
+            Self::Utilization { percent, gpu } => write!(
                 formatter,
-                "the GPU is {percent}% busy; the probe needs it under \
-                 {LINUX_START_UTILIZATION_PERCENT}%"
+                "{} is {percent}% busy; the probe needs it under \
+                 {LINUX_START_UTILIZATION_PERCENT}%",
+                gpu_name(gpu.as_deref())
             ),
             Self::HostMemory { available_kib } => write!(
                 formatter,
@@ -281,9 +283,17 @@ impl Failures {
                 *percent = (*percent).min(new);
             }
             (
-                Some(GateFailure::Utilization { percent }),
-                GateFailure::Utilization { percent: new },
-            ) => *percent = (*percent).max(new),
+                Some(GateFailure::Utilization { percent, gpu }),
+                GateFailure::Utilization {
+                    percent: new,
+                    gpu: new_gpu,
+                },
+            ) => {
+                if new > *percent {
+                    *percent = new;
+                    *gpu = new_gpu;
+                }
+            }
             (
                 Some(GateFailure::HostMemory { available_kib }),
                 GateFailure::HostMemory { available_kib: new },
@@ -352,7 +362,7 @@ pub fn mac_start_gate(samples: &[MacSample]) -> Result<(), GateRefusal> {
 
 /// Whether a Linux probe may start, from samples taken over at least
 /// [`GATE_WINDOW`] after the production router stopped: no other compute
-/// process on the selected GPU, utilization under 10%, `MemAvailable` at
+/// process on any GPU of the probe, each under 10% utilization, `MemAvailable` at
 /// least 16 GiB and memory pressure `some avg10` under 5 in every sample. A
 /// kernel without pressure stall information skips the pressure condition.
 /// An automatic probe also needs the weights at least 90% in the page
@@ -365,18 +375,23 @@ pub fn linux_start_gate(
 ) -> Result<(), GateRefusal> {
     let mut failures = Failures::default();
     for sample in samples {
-        match &sample.gpu {
+        match &sample.gpus {
             None => failures.add(GateFailure::Unreadable(Reading::GpuProcesses)),
-            Some(gpu) => {
-                if let Some(process) = gpu.foreign.first() {
+            Some(gpus) => {
+                if let Some(process) = sample.foreign() {
                     failures.add(GateFailure::ForeignCompute(process.clone()));
                 }
-                match gpu.utilization_percent {
-                    None => failures.add(GateFailure::Unreadable(Reading::GpuUtilization)),
-                    Some(percent) if percent >= LINUX_START_UTILIZATION_PERCENT => {
-                        failures.add(GateFailure::Utilization { percent });
+                for gpu in gpus {
+                    match gpu.utilization_percent {
+                        None => failures.add(GateFailure::Unreadable(Reading::GpuUtilization)),
+                        Some(percent) if percent >= LINUX_START_UTILIZATION_PERCENT => {
+                            failures.add(GateFailure::Utilization {
+                                percent,
+                                gpu: gpu.label.clone(),
+                            });
+                        }
+                        Some(_) => {}
                     }
-                    Some(_) => {}
                 }
             }
         }
@@ -411,12 +426,17 @@ pub fn linux_start_gate(
 /// Why a step stopped.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Abort {
-    /// Another compute process appeared on the probe's GPU.
+    /// Another compute process appeared on a GPU of the probe.
     ForeignCompute(GpuProcess),
     /// The neighbouring backend began loading a model or loaded another.
     NeighborLoading(Neighbor),
-    /// The GPU's `memory.free` fell under the reserve.
-    GpuReserve { free_mib: u64, reserve_mib: u64 },
+    /// A GPU's `memory.free` fell under the reserve; `gpu` is its label
+    /// when the probe measures on several.
+    GpuReserve {
+        free_mib: u64,
+        reserve_mib: u64,
+        gpu: Option<String>,
+    },
     /// `MemAvailable` fell under 8 GiB.
     HostMemory { available_kib: u64 },
     /// Memory pressure `full avg10` rose over 5.
@@ -476,7 +496,7 @@ impl fmt::Display for Abort {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ForeignCompute(process) => {
-                write!(formatter, "{process} started using the GPU")?;
+                write!(formatter, "{process} started using {}", process.gpu_name())?;
                 if let Some(used) = process.used_mib {
                     write!(formatter, " ({} MiB)", grouped(used))?;
                 }
@@ -486,9 +506,11 @@ impl fmt::Display for Abort {
             Self::GpuReserve {
                 free_mib,
                 reserve_mib,
+                gpu,
             } => write!(
                 formatter,
-                "the GPU has {} MiB free, under the {} MiB reserve",
+                "{} has {} MiB free, under the {} MiB reserve",
+                gpu_name(gpu.as_deref()),
                 grouped(*free_mib),
                 grouped(*reserve_mib)
             ),
@@ -709,7 +731,7 @@ impl LinuxContract {
 }
 
 /// Whether a Linux step must stop, judging the newest of `recent`: another
-/// compute process on the GPU, `memory.free` under the reserve,
+/// compute process on a GPU of the probe, a GPU's `memory.free` under the reserve,
 /// `MemAvailable` under 8 GiB, memory pressure `full avg10` over 5, swap-in
 /// above 2,048 pages a second in every interval of the last 10 seconds, or
 /// a value unreadable in [`UNREADABLE_SAMPLES`] samples in a row. Swap-out
@@ -717,15 +739,18 @@ impl LinuxContract {
 /// while plenty of memory stays available, and the load's cost reports it.
 pub fn linux_abort(contract: &LinuxContract, recent: &[LinuxSample]) -> Option<Abort> {
     let latest = recent.last()?;
-    if let Some(process) = latest.gpu.as_ref().and_then(|gpu| gpu.foreign.first()) {
+    if let Some(process) = latest.foreign() {
         return Some(Abort::ForeignCompute(process.clone()));
     }
-    if let Some(free_mib) = latest.gpu.as_ref().and_then(|gpu| gpu.free_mib)
-        && free_mib < contract.reserve_mib
-    {
+    if let Some((free_mib, gpu)) = latest.gpu_samples().iter().find_map(|gpu| {
+        gpu.free_mib
+            .filter(|free| *free < contract.reserve_mib)
+            .map(|free| (free, gpu.label.clone()))
+    }) {
         return Some(Abort::GpuReserve {
             free_mib,
             reserve_mib: contract.reserve_mib,
+            gpu,
         });
     }
     if let Some(available_kib) = latest.available_kib()
@@ -746,12 +771,11 @@ pub fn linux_abort(contract: &LinuxContract, recent: &[LinuxSample]) -> Option<A
     unreadable(
         recent.iter(),
         [
-            (Reading::GpuProcesses, |sample| sample.gpu.is_none()),
-            // A sample without the GPU lacks its free memory too, so queries
-            // that fail on alternate samples still leave it unknown.
-            (Reading::GpuMemory, |sample| {
-                sample.gpu.as_ref().is_none_or(|gpu| gpu.free_mib.is_none())
-            }),
+            (Reading::GpuProcesses, |sample| sample.gpus.is_none()),
+            // A sample without the GPUs lacks their free memory too, so
+            // queries that fail on alternate samples still leave it unknown.
+            // One GPU without it is enough.
+            (Reading::GpuMemory, |sample| sample.free_mib().is_none()),
             (Reading::SystemMemory, |sample| {
                 sample.available_kib().is_none()
             }),
@@ -935,6 +959,7 @@ pub struct LinuxWatch {
     contract: LinuxContract,
     recent: Recent<LinuxSample>,
     gpu_free_mib: Option<Summary>,
+    min_device_free_mib: Option<u64>,
     available_kib: Option<Summary>,
     some_avg10_max: Option<f64>,
     full_avg10_max: Option<f64>,
@@ -950,6 +975,7 @@ pub struct LinuxWatch {
 /// One Linux step, as the report keeps it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LinuxSummary {
+    /// The free memory of every GPU of the probe together.
     pub gpu_free_mib: Option<Summary>,
     pub available_kib: Option<Summary>,
     pub some_avg10_max: Option<f64>,
@@ -971,6 +997,7 @@ impl LinuxWatch {
             contract,
             recent: Recent::new(),
             gpu_free_mib: None,
+            min_device_free_mib: None,
             available_kib: None,
             some_avg10_max: None,
             full_avg10_max: None,
@@ -990,11 +1017,20 @@ impl LinuxWatch {
         linux_abort(&self.contract, self.recent.as_slice())
     }
 
+    /// Lowest observed free memory on any single GPU across the step.
+    /// Other devices cannot provide the reserve for that GPU.
+    pub(crate) fn min_device_free_mib(&self) -> Option<u64> {
+        self.min_device_free_mib
+    }
+
     fn record(&mut self, sample: LinuxSample) {
-        Summary::track(
-            &mut self.gpu_free_mib,
-            sample.gpu.as_ref().and_then(|gpu| gpu.free_mib),
-        );
+        self.min_device_free_mib = sample
+            .gpu_samples()
+            .iter()
+            .filter_map(|gpu| gpu.free_mib)
+            .chain(self.min_device_free_mib)
+            .min();
+        Summary::track(&mut self.gpu_free_mib, sample.free_mib());
         Summary::track(&mut self.available_kib, sample.available_kib());
         if let Some(pressure) = sample.pressure {
             let max = |known: Option<f64>, value: f64| Some(known.map_or(value, |k| k.max(value)));
@@ -1022,14 +1058,13 @@ impl LinuxWatch {
     /// GPU memory in use, counted down from the step's first free reading so
     /// a GPU that attributes no memory to processes still shows growth, and
     /// the worker's resident memory, which rises while a load reads its
-    /// weights.
+    /// weights. The GPU quantities add up every GPU of the probe.
     fn quantities(&self, sample: &LinuxSample) -> [Option<u64>; 3] {
-        let gpu = sample.gpu.as_ref();
         let first_free = self.gpu_free_mib.map(|free| free.start);
         [
-            gpu.and_then(GpuSample::owned_mib)
-                .map(|mib| mib.saturating_mul(MIB)),
-            gpu.and_then(|gpu| gpu.free_mib)
+            sample.owned_mib().map(|mib| mib.saturating_mul(MIB)),
+            sample
+                .free_mib()
                 .zip(first_free)
                 .map(|(free, first)| first.saturating_sub(free).saturating_mul(MIB)),
             sample.worker.and_then(|worker| worker.resident_bytes()),
@@ -1065,8 +1100,8 @@ impl LinuxWatch {
 
     /// After [`cancelled`](Self::cancelled), whether the probe router's
     /// process group must be stopped now. From [`ESCALATION_WINDOW`] after
-    /// the cancel on, it must when the latest sample has `memory.free` under
-    /// the reserve or `MemAvailable` under 8 GiB, when either value stayed
+    /// the cancel on, it must when the latest sample has a GPU's
+    /// `memory.free` under the reserve or `MemAvailable` under 8 GiB, when either value stayed
     /// unreadable for [`UNREADABLE_SAMPLES`] samples, or once the probe's
     /// GPU memory, the GPU memory in use or the worker's resident memory
     /// rose more than [`ESCALATION_GROWTH_BYTES`] past the most it reached
@@ -1083,10 +1118,10 @@ impl LinuxWatch {
         }
         cancelled.rose
             || latest
-                .gpu
-                .as_ref()
-                .and_then(|gpu| gpu.free_mib)
-                .is_some_and(|free| free < self.contract.reserve_mib)
+                .gpu_samples()
+                .iter()
+                .filter_map(|gpu| gpu.free_mib)
+                .any(|free| free < self.contract.reserve_mib)
             || latest
                 .available_kib()
                 .is_some_and(|available| available < LINUX_ABORT_AVAILABLE_KIB)
@@ -1094,7 +1129,7 @@ impl LinuxWatch {
                 self.recent.iter(),
                 [
                     (Reading::GpuMemory, |sample: &LinuxSample| {
-                        sample.gpu.as_ref().is_none_or(|gpu| gpu.free_mib.is_none())
+                        sample.free_mib().is_none()
                     }),
                     (Reading::SystemMemory, |sample: &LinuxSample| {
                         sample.available_kib().is_none()

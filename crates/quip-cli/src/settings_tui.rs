@@ -3020,6 +3020,9 @@ url = "https://example.invalid/mcp"
             },
             alternatives,
             quantizations: Vec::new(),
+            devices: Vec::new(),
+            tensor_split: Vec::new(),
+            pipeline: None,
         }
     }
 

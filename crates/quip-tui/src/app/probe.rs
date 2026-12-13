@@ -393,6 +393,7 @@ impl Probe {
         let notices = [
             health.cap_notice,
             health.degraded,
+            health.pipeline_off,
             health.suspect.filter(|_| notifies),
         ];
         if let Some(notice) = notices
@@ -442,11 +443,16 @@ impl Probe {
             "/probe measures it"
         };
         self.banner_key = Some(BannerKey::Offer(generation.clone()));
-        self.banner = Some(format!(
-            "Capacity not measured: conservative {}-token context. {measure} (about {} min).",
-            grouped(current.context_tokens),
-            ProbeTime::of(status.backend).typical_minutes
-        ));
+        let minutes = ProbeTime::of(status.backend, current.gpus.len()).typical_minutes;
+        let tokens = grouped(current.context_tokens);
+        self.banner = Some(match provisional(current) {
+            Some((_, measured_on)) => format!(
+                "Provisional {tokens}-token context from {measured_on}. {measure} (about {minutes} min)."
+            ),
+            None => format!(
+                "Capacity not measured: conservative {tokens}-token context. {measure} (about {minutes} min)."
+            ),
+        });
     }
 
     /// Hide the banner here, and an offer or an automatic outcome in later
@@ -648,17 +654,33 @@ impl Modal {
                         muted,
                     );
                 } else {
+                    let gpus = status
+                        .and_then(|status| status.current.as_ref())
+                        .map_or(&[][..], |current| current.gpus.as_slice());
                     push_text(
                         &mut rows,
                         &format!(
                             "Measures the largest context this host holds and, while the \
                              instance count is automatic, how many instances fit. {}.",
-                            capitalized(&duration(backend))
+                            capitalized(&duration(backend, gpus.len()))
                         ),
                         " ",
                         width,
                         muted,
                     );
+                    if gpus.len() > 1 {
+                        push_text(
+                            &mut rows,
+                            &format!(
+                                "On {} GPUs: {}, one copy split by layers.",
+                                gpus.len(),
+                                joined(gpus)
+                            ),
+                            " ",
+                            width,
+                            muted,
+                        );
+                    }
                     push_text(
                         &mut rows,
                         if self.request_boundary {
@@ -920,10 +942,15 @@ fn percent(run: &CapacityRun) -> u32 {
         })
 }
 
-/// `589,824 tokens (measured 2026-12-09) · 1 instance · Resident`.
+/// `589,824 tokens (measured) · 1 instance · Resident`, with ` · 2 GPUs`
+/// after the instances when the engine runs on several, and `provisional;
+/// measured 2026-12-09 on 1 GPU` for a ceiling a measurement on fewer of
+/// the GPUs sets.
 fn summary_line(summary: &CapacitySummary) -> String {
     let when = if summary.measured_at.is_some() {
         "measured".to_owned()
+    } else if let Some((date, measured_on)) = provisional(summary) {
+        format!("provisional; measured {date} on {measured_on}")
     } else if summary.automatic {
         "conservative default; not measured".to_owned()
     } else {
@@ -935,6 +962,9 @@ fn summary_line(summary: &CapacitySummary) -> String {
         summary.instances,
         if summary.instances == 1 { "" } else { "s" }
     );
+    if summary.gpus.len() > 1 {
+        line.push_str(&format!(" · {} GPUs", summary.gpus.len()));
+    }
     if let Some(memory) = summary.memory_mode() {
         line.push_str(&format!(" · {}", memory.label()));
     }
@@ -949,6 +979,30 @@ fn chat_name(name: &str) -> String {
     }
 }
 
+/// The date and GPU count of the measurement on fewer GPUs that sets a
+/// provisional ceiling, such as `("2026-12-09", "1 GPU")`, from the
+/// daemon's reason `measured on 2026-12-09 on 1 GPU; provisional across 2
+/// GPUs until a probe measures them`. The summary has no field for it, so
+/// the reason is the daemon's only word; `None` for any other ceiling.
+fn provisional(summary: &CapacitySummary) -> Option<(String, String)> {
+    if summary.measured_at.is_some() || !summary.automatic {
+        return None;
+    }
+    let (measured, _) = summary.reason.split_once("; provisional across ")?;
+    let (date, gpus) = measured.strip_prefix("measured on ")?.split_once(" on ")?;
+    Some((safe_text(date), safe_text(gpus)))
+}
+
+/// `GPU 0 (…) and GPU 1 (…)`, or `A, B and C`.
+fn joined(labels: &[String]) -> String {
+    let labels: Vec<String> = labels.iter().map(|label| safe_text(label)).collect();
+    match labels.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// How long a probe stops the model on a backend, as the daemon's plan
 /// says it: the banner gives the usual minutes, the `/probe` plan all of it.
 struct ProbeTime {
@@ -959,8 +1013,12 @@ struct ProbeTime {
 }
 
 impl ProbeTime {
-    fn of(backend: EngineBackend) -> Self {
+    fn of(backend: EngineBackend, gpus: usize) -> Self {
         match backend {
+            EngineBackend::LlamaCpp if gpus > 1 => Self {
+                typical_minutes: 7,
+                bounds: "80 seconds more if the weights are read from disk, at most 40 minutes",
+            },
             EngineBackend::LlamaCpp => Self {
                 typical_minutes: 2,
                 bounds: "80 seconds more if the weights are read from disk, at most 20 minutes",
@@ -975,8 +1033,8 @@ impl ProbeTime {
 
 /// How long a probe takes on `backend`: `about 8 minutes, usually under 20,
 /// at most 45` on a Mac.
-fn duration(backend: EngineBackend) -> String {
-    let time = ProbeTime::of(backend);
+fn duration(backend: EngineBackend, gpus: usize) -> String {
+    let time = ProbeTime::of(backend, gpus);
     format!("about {} minutes, {}", time.typical_minutes, time.bounds)
 }
 

@@ -21,16 +21,18 @@
 //! router's memory figures, and sends recall prompts with `ignore_eos`.
 
 use super::{
-    Control, GpuDevice, GpuRead, Launch, ListenerCheck, LlamaConfig, LlamaError, ModelState,
-    Prepared, Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
+    Control, GpuRead, GpuSet, Launch, ListenerCheck, LlamaConfig, LlamaError, ModelState, Prepared,
+    Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
     gpu::{GpuState, MINIMUM_AVAILABLE_RAM_KIB},
-    load::{FALLBACK_OVERHEAD_MIB, RESERVE_MIB},
-    placement::{self, Mark, MemoryReport, MemoryReports, PlacementCheck, SseTask, Verdict},
+    load::{SplitLoad, lower_bound_mib},
+    placement::{
+        self, Evidence, Mark, MemoryReport, MemoryReports, PlacementCheck, SseTask, Verdict,
+    },
     wait_for_router,
 };
 use crate::{
     capacity::{
-        PlacementFacts, PlacementSignal, PlacementVerdict,
+        PlacementFacts, PlacementSignal, PlacementVerdict, ProbeDeviceMemory,
         probe::{Answer, GpuRefusal, Oracle, OracleError, RecallPrompt, collect},
     },
     engine::{ProbeEngineClaim, ProbeGenerations},
@@ -124,10 +126,12 @@ pub struct ProbeRouter {
     owned: ListenerCheck,
     endpoint: EndpointConfig,
     model_id: String,
-    placement: WeightPlacement,
+    /// What each load must put where.
+    expected: placement::Expectation,
     preset_digest: String,
-    /// Reads the GPU before each load; `None` for the CPU fixture profile.
-    gpu: Option<GpuRead>,
+    /// Reads the GPU before each load, with what each load needs free;
+    /// `None` for the CPU fixture profile.
+    gpu: Option<(GpuRead, ProbeNeed)>,
     /// The preset lets llama.cpp fit the model, so a load may put part of it
     /// on the CPU (`--allow-partial-offload`).
     partial_offload: bool,
@@ -140,37 +144,61 @@ impl ProbeRouter {
     /// `config.working_directory` must be a new generation in `preset`'s
     /// probe directory.
     ///
-    /// The router's measure child creates a CUDA context as soon as it
-    /// starts, so the GPU is checked first: any compute process on it,
-    /// including a worker of an earlier router that is still exiting, less
-    /// than 16 GiB of available system memory, or less free GPU memory than
-    /// the model needs before any context refuses the start with
-    /// [`LlamaError::GpuRefused`] before anything is staged.
+    /// The router's measure child creates a CUDA context on each GPU of its
+    /// set as soon as it starts, so the GPUs are checked first: any compute
+    /// process on one, including a worker of an earlier router that is
+    /// still exiting, less than 16 GiB of available system memory (with a
+    /// split's pinned graph inputs at the preset's context on top), or less
+    /// free memory on a GPU than its share of the model needs before any
+    /// context refuses the start with [`LlamaError::GpuRefused`] before
+    /// anything is staged. Before that the
+    /// driver must still list every GPU of the set, which the probe read at
+    /// its start: CUDA hides every GPU after a `CUDA_VISIBLE_DEVICES` entry
+    /// it does not know, so a GPU that left the bus since fails the start
+    /// with [`LlamaError::GpuNotListed`] naming it, instead of each load
+    /// failing without a reason.
     pub async fn start(config: LlamaConfig, preset: ProbePreset) -> Result<Self, LlamaError> {
-        let device = GpuDevice::launched_on(config.gpu_reading.as_deref())?;
+        let device = GpuSet::launched_on(config.gpu_reading.as_deref())?;
         Self::launch(config, preset, Some(device)).await
     }
 
     pub(super) async fn launch(
         config: LlamaConfig,
         preset: ProbePreset,
-        device: Option<GpuDevice>,
+        device: Option<GpuSet>,
     ) -> Result<Self, LlamaError> {
-        let gpu = device.as_ref().map(|device| device.read.clone());
-        if let Some(read) = &gpu {
+        if let Some(device) = &device {
+            check_listed(device).await?;
+        }
+        let gpu = match &device {
+            Some(device) => {
+                let split = config
+                    .layout(Some(device))?
+                    .split_load(config.compute(true), config.context_tokens);
+                Some((
+                    device.read.clone(),
+                    ProbeNeed::new(config.placement, split.as_ref()),
+                ))
+            }
+            None => None,
+        };
+        if let Some((read, need)) = &gpu {
             // No process of this router exists yet, so whatever computes on
-            // the GPU is another's.
+            // the GPUs is another's.
             let mut state = read_gpu(read, std::process::id())
                 .await
                 .map_err(LlamaError::GpuRefused)?;
-            state.foreign.append(&mut state.owned);
-            admit(&state, load_need_mib(config.placement)).map_err(LlamaError::GpuRefused)?;
+            for gpu in &mut state.devices {
+                gpu.foreign.append(&mut gpu.owned);
+            }
+            admit(&state, need).map_err(LlamaError::GpuRefused)?;
         }
         let Prepared {
             command,
             api_key,
             preset_digest,
             probe_claim,
+            expected,
             ..
         } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
         let Spawned {
@@ -187,7 +215,7 @@ impl ProbeRouter {
             owned,
             endpoint,
             model_id: config.model_id.clone(),
-            placement: config.placement,
+            expected,
             preset_digest,
             gpu,
             partial_offload: config.allow_partial_offload,
@@ -235,19 +263,19 @@ impl ProbeRouter {
             model_id: self.model_id.clone(),
             owned: self.owned.clone(),
         };
-        let reports = MemoryReports::new();
+        let reports = MemoryReports::for_gpus(self.expected.gpus());
         let oracle = LlamaOracle::new(
             router(),
             router(),
             self.pid,
-            PlacementCheck::new(self.placement, reports.clone()),
+            PlacementCheck::expecting(self.expected.clone(), reports.clone()),
             reports,
             self.endpoint.clone(),
             PROBE_TIMING,
         )?
         .with_partial_offload(self.partial_offload);
         Ok(match &self.gpu {
-            Some(gpu) => oracle.with_gpu(gpu.clone()),
+            Some((gpu, need)) => oracle.with_gpu(gpu.clone(), need.clone()),
             None => oracle,
         })
     }
@@ -374,17 +402,49 @@ pub(super) fn process_state(stat: &str) -> Option<(char, u32)> {
     Some((state, fields.next()?.parse().ok()?))
 }
 
-/// The free GPU memory a probe load needs at least: the weights and
-/// projector `placement` puts on the GPU, the fixed overhead a production
-/// load without an estimate assumes, and the reserve. The context is left
-/// out: its size is what the probe measures, and a planning estimate never
-/// sets a limit.
-fn load_need_mib(placement: WeightPlacement) -> u64 {
-    placement.gpu_mib() + FALLBACK_OVERHEAD_MIB + RESERVE_MIB
+/// What a probe load needs before it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProbeNeed {
+    /// The free memory each GPU needs at least, in MiB and CUDA order: the
+    /// lower bound a production load without an estimate uses, which is
+    /// the weights, projector and output layer each GPU holds, a fixed
+    /// overhead and the reserve. The context is left out: its size is what
+    /// the probe measures, and a planning estimate never sets a limit.
+    pub gpu_mib: Vec<u64>,
+    /// The available system memory it needs: 16 GiB, and for a split also
+    /// its pinned graph inputs at the preset's context.
+    pub ram_kib: u64,
+}
+
+impl ProbeNeed {
+    /// What a load of `placement`'s weights needs on one GPU, or across
+    /// `split`'s GPUs.
+    pub(super) fn new(placement: WeightPlacement, split: Option<&SplitLoad>) -> Self {
+        Self {
+            gpu_mib: lower_bound_mib(placement, split),
+            ram_kib: MINIMUM_AVAILABLE_RAM_KIB
+                + split.map_or(0, |split| split.host_bytes.div_ceil(1024)),
+        }
+    }
 }
 
 /// One reading of the host and GPU for router `router`, read off the async
 /// runtime because it runs `nvidia-smi`.
+/// Whether the driver still lists every GPU of `device`: a listing that
+/// cannot be read refuses the start as an unreadable GPU does.
+async fn check_listed(device: &GpuSet) -> Result<(), LlamaError> {
+    let list = device.list.clone();
+    let listed = tokio::task::spawn_blocking(move || list())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(LlamaError::GpuRefused(GpuRefusal::Unreadable))?;
+    match device.unlisted(&listed) {
+        Some(gpu) => Err(LlamaError::GpuNotListed(gpu.label.clone())),
+        None => Ok(()),
+    }
+}
+
 async fn read_gpu(read: &GpuRead, router: u32) -> Result<GpuState, GpuRefusal> {
     let read = read.clone();
     tokio::task::spawn_blocking(move || read(router))
@@ -394,26 +454,55 @@ async fn read_gpu(read: &GpuRead, router: u32) -> Result<GpuState, GpuRefusal> {
         .ok_or(GpuRefusal::Unreadable)
 }
 
-/// Whether a probe may use the GPU as `state` shows it: no compute process
-/// outside the probe router's group, 16 GiB of available system memory, and
-/// `need_mib` free.
-fn admit(state: &GpuState, need_mib: u64) -> Result<(), GpuRefusal> {
-    if let Some(first) = state.foreign.first() {
+/// Whether a probe may use the GPUs as `state` shows them: no compute
+/// process outside the probe router's group on any of them, the available
+/// system memory `need` asks, and each GPU's share of `need` free. A GPU
+/// the driver no longer lists, or a reading of other GPUs than `need`
+/// counts, is unreadable. A split names the GPU that refuses.
+fn admit(state: &GpuState, need: &ProbeNeed) -> Result<(), GpuRefusal> {
+    if state.devices.is_empty()
+        || state.devices.len() != need.gpu_mib.len()
+        || state.devices.iter().any(|gpu| gpu.unlisted)
+    {
+        return Err(GpuRefusal::Unreadable);
+    }
+    let split = state.devices.len() > 1;
+    let label = |gpu: &super::gpu::DeviceState| split.then(|| gpu.label());
+    if let Some((gpu, first)) = state
+        .devices
+        .iter()
+        .find_map(|gpu| Some((gpu, gpu.foreign.first()?)))
+    {
+        let mut processes: Vec<u32> = state
+            .devices
+            .iter()
+            .flat_map(|gpu| gpu.foreign.iter().map(|app| app.pid))
+            .collect();
+        processes.sort_unstable();
+        processes.dedup();
         return Err(GpuRefusal::ForeignCompute {
             pid: first.pid,
             used_mib: first.used_mib,
-            processes: state.foreign.len(),
+            processes: processes.len(),
+            gpu: label(gpu),
         });
     }
-    if state.available_ram_kib < MINIMUM_AVAILABLE_RAM_KIB {
+    if state.available_ram_kib < need.ram_kib {
         return Err(GpuRefusal::HostMemory {
             available_mib: state.available_ram_kib / 1024,
+            need_kib: need.ram_kib,
         });
     }
-    if state.free_mib < need_mib {
+    if let Some((gpu, &need_mib)) = state
+        .devices
+        .iter()
+        .zip(&need.gpu_mib)
+        .find(|(gpu, need_mib)| gpu.free_mib < **need_mib)
+    {
         return Err(GpuRefusal::InsufficientVram {
-            free_mib: state.free_mib,
+            free_mib: gpu.free_mib,
             need_mib,
+            gpu: label(gpu),
         });
     }
     Ok(())
@@ -444,7 +533,7 @@ pub struct RouterMemory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceMemory {
     pub context_tokens: u64,
-    /// Model, context and compute bytes on `CUDA0`.
+    /// Model, context and compute bytes on every GPU together.
     pub gpu_bytes: u64,
     /// Model, context and compute bytes in host memory.
     pub host_bytes: u64,
@@ -461,6 +550,10 @@ pub struct LlamaLoad {
     /// host memory.
     pub reported_gpu_model_bytes: Option<u64>,
     pub reported_host_model_bytes: Option<u64>,
+    /// The memory report's row of each GPU, in CUDA order, and its host
+    /// compute bytes; empty and `None` without a report.
+    pub device_memory: Vec<ProbeDeviceMemory>,
+    pub host_compute: Option<u64>,
     pub memory: RouterMemory,
     /// The short request after the load.
     pub warmup: Answer,
@@ -472,8 +565,9 @@ pub struct LlamaOracle {
     router_pid: u32,
     placement: PlacementCheck,
     _reports: SseTask,
-    /// Reads the GPU before each load; `None` without GPU offload.
-    gpu: Option<GpuRead>,
+    /// Reads the GPU before each load, with what each load needs free;
+    /// `None` without GPU offload.
+    gpu: Option<(GpuRead, ProbeNeed)>,
     provider: OpenAiProvider,
     timing: ProbeTiming,
     /// A load off the GPU is the measurement, not a failure.
@@ -530,25 +624,25 @@ impl LlamaOracle {
         self
     }
 
-    /// Check each load against the GPU `gpu` reads first.
-    pub(super) fn with_gpu(mut self, gpu: GpuRead) -> Self {
-        self.gpu = Some(gpu);
+    /// Check each load against the GPUs `gpu` reads first, for `need`.
+    pub(super) fn with_gpu(mut self, gpu: GpuRead, need: ProbeNeed) -> Self {
+        self.gpu = Some((gpu, need));
         self
     }
 
-    /// Check the GPU before a load: no compute process outside the router's
-    /// group, 16 GiB of available system memory, and room for the model
-    /// before its context. The router's own processes may hold memory, such
-    /// as its measure child, and a worker that is still exiting leaves too
-    /// little free.
+    /// Check the GPUs before a load: no compute process outside the
+    /// router's group, the system memory the load needs, and room on each
+    /// GPU for its share of the model before its context. The router's own
+    /// processes may hold memory, such as its measure child, and a worker
+    /// that is still exiting leaves too little free.
     async fn admit(&self) -> Result<(), OracleError> {
-        let Some(read) = &self.gpu else {
+        let Some((read, need)) = &self.gpu else {
             return Ok(());
         };
         let state = read_gpu(read, self.router_pid)
             .await
             .map_err(OracleError::Gpu)?;
-        admit(&state, load_need_mib(self.placement.expected())).map_err(OracleError::Gpu)
+        admit(&state, need).map_err(OracleError::Gpu)
     }
 
     fn verify(&self) -> Result<(), OracleError> {
@@ -657,13 +751,13 @@ impl LlamaOracle {
 
     fn facts(
         &self,
-        verdict: Verdict,
-        report: Option<MemoryReport>,
+        verdict: &Verdict,
+        report: Option<&MemoryReport>,
         rss_file: Option<u64>,
     ) -> PlacementFacts {
-        let (reported, resident) = placement::votes(self.placement.expected(), report, rss_file);
+        let (reported, resident) = placement::votes(self.placement.expectation(), report, rss_file);
         let (verdict, agreeing) = match verdict {
-            Verdict::Full => (PlacementVerdict::Full, Some(true)),
+            Verdict::Full | Verdict::FellBack => (PlacementVerdict::Full, Some(true)),
             Verdict::Spilled(_) => (PlacementVerdict::Spilled, Some(false)),
             Verdict::Unknown(_) => (PlacementVerdict::Unknown, None),
         };
@@ -684,16 +778,22 @@ impl LlamaOracle {
         }
     }
 
-    fn placement_message(&self, verdict: Verdict) -> String {
+    fn placement_message(&self, verdict: &Verdict) -> String {
         let model = &self.router.model_id;
+        let gpu = self.placement.expectation().gpu_noun();
         match verdict {
+            Verdict::Spilled(
+                evidence @ (Evidence::DeviceShort { .. } | Evidence::DeviceVramShort { .. }),
+            ) => {
+                format!("llama.cpp put part of {model} on the CPU: {evidence}")
+            }
             Verdict::Spilled(evidence) => format!(
-                "llama.cpp loaded {model} with part of it on the CPU instead of the GPU ({evidence})"
+                "llama.cpp loaded {model} with part of it on the CPU instead of the {gpu} ({evidence})"
             ),
             Verdict::Unknown(evidence) => format!(
-                "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU ({evidence})"
+                "Quip could not confirm that llama.cpp loaded {model} entirely on the {gpu} ({evidence})"
             ),
-            Verdict::Full => String::new(),
+            Verdict::Full | Verdict::FellBack => String::new(),
         }
     }
 }
@@ -731,14 +831,19 @@ impl Oracle for LlamaOracle {
             Some(worker) => self.placement.rss_file(worker).await,
             None => None,
         };
-        let verdict = placement::classify(self.placement.expected(), report, rss_file, None);
-        let facts = self.facts(verdict, report, rss_file);
+        let verdict = self.placement.classify(report.as_ref(), rss_file, &[]);
+        let facts = self.facts(&verdict, report.as_ref(), rss_file);
         let memory = self.memory().await;
+        // A load that fit only without pipeline parallelism did not fit.
+        if verdict == Verdict::FellBack {
+            self.unload().await;
+            return Err(OracleError::PipelineFellBack);
+        }
         if verdict != Verdict::Full && !self.partial_offload {
             self.unload().await;
             return Err(OracleError::Placement {
                 facts,
-                message: self.placement_message(verdict),
+                message: self.placement_message(&verdict),
             });
         }
         let warmup = self.ask(warmup).await?;
@@ -746,8 +851,24 @@ impl Oracle for LlamaOracle {
             load_time,
             worker_pid: worker.map(|worker| worker.pid),
             placement: facts,
-            reported_gpu_model_bytes: report.map(|report| report.gpu_model),
-            reported_host_model_bytes: report.map(|report| report.host_model),
+            reported_gpu_model_bytes: report.as_ref().map(MemoryReport::gpu_model),
+            reported_host_model_bytes: report.as_ref().map(MemoryReport::host_model),
+            device_memory: report.as_ref().map_or_else(Vec::new, |report| {
+                report
+                    .devices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| ProbeDeviceMemory {
+                        cuda_index: index as u32,
+                        model: Some(row.model),
+                        context: row.context,
+                        compute: row.compute,
+                        worker_mib: None,
+                        free_mib: None,
+                    })
+                    .collect()
+            }),
+            host_compute: report.as_ref().and_then(|report| report.host.compute),
             memory,
             warmup,
         })
@@ -816,7 +937,9 @@ fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
                 .saturating_add(device.context)
                 .saturating_add(device.compute);
             match (device.kind.as_str(), device.name.as_str()) {
-                ("device", "CUDA0") => figures.gpu_bytes = figures.gpu_bytes.saturating_add(bytes),
+                ("device", name) if name.starts_with("CUDA") => {
+                    figures.gpu_bytes = figures.gpu_bytes.saturating_add(bytes);
+                }
                 ("host", _) => figures.host_bytes = figures.host_bytes.saturating_add(bytes),
                 _ => {}
             }

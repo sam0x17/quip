@@ -941,10 +941,15 @@ impl Supervisor {
             ClientAction::GetChatModels { session_id } => {
                 self.chat_models(session_id, None, control.ephemeral).await
             }
-            ClientAction::ListChatModels => Ok(ServerResult::ChatModelCatalog(
-                self.config
-                    .chat_model_catalog(self.turn_settings().default_model.as_deref()),
-            )),
+            ClientAction::ListChatModels => {
+                let turn = self.turn_settings();
+                Ok(ServerResult::ChatModelCatalog(
+                    self.config.chat_model_catalog(
+                        turn.default_model.as_deref(),
+                        &self.context_choices(&turn),
+                    ),
+                ))
+            }
             ClientAction::CheckProvider {
                 session_id,
                 provider,

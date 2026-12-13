@@ -8,8 +8,8 @@
 //!   through `proc_pid_rusage`, `kern.memorystatus_level`, `vm.swapusage`,
 //!   and the status of another local oMLX backend, such as the legacy Qwen
 //!   harness's.
-//! - [`LinuxSampler`]: the selected GPU's free memory, utilization and
-//!   compute processes through a [`GpuInventory`](crate::capacity::host::GpuInventory),
+//! - [`LinuxSampler`]: the free memory, utilization and compute processes
+//!   of each GPU a probe measures on through a [`GpuInventory`](crate::capacity::host::GpuInventory),
 //!   `/proc/meminfo`, memory pressure, `/proc/vmstat` swap counters, and the
 //!   probe worker's file-backed RSS and storage reads.
 //!
@@ -24,7 +24,8 @@ mod mac;
 pub(crate) mod tests;
 
 pub use linux::{
-    GpuProcess, GpuSample, LINUX_SAMPLE_INTERVAL, LinuxSample, LinuxSampler, WorkerSample,
+    GpuProcess, GpuSample, LINUX_SAMPLE_INTERVAL, LinuxSample, LinuxSampler, SampledGpu,
+    WorkerSample, gpu_name,
 };
 pub use mac::{
     MAC_SAMPLE_INTERVAL, MacSample, MacSampler, Neighbor, NeighborStatus, NoNeighbor, Peak,

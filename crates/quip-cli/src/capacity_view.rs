@@ -4,14 +4,17 @@
 //! Everything here reads files only, so it works without a daemon. The
 //! daemon resolves the same receipt each time it launches an engine
 //! generation, so a matching receipt here is the one the next launch uses.
+//! That includes the earlier measurements a change of GPUs restores,
+//! carries over or floors from, which the next launch writes or uses.
 
 use quip_runtime::{
     ExecutionSettings, Settings,
     capacity::{
         AppliedCapacity, CapacityProbeReport, CapacityTarget, ContextCapacity, HostFact,
-        InstancePolicy, ProbeRun, ReceiptLookup, StaleField, grouped,
+        InstancePolicy, ProbeRun, ReceiptLookup, StaleField, SubsetFloor, grouped,
         health::{HealthRecord, read_health},
         host_facts, read_applied, read_probe_run, read_report, staleness_with_facts, utc_date,
+        validations,
     },
 };
 use quip_types::{CapacityPhase, CapacityRun, CapacityStatus, MemoryMode};
@@ -106,7 +109,9 @@ impl CapacityView {
             config: config.to_owned(),
         };
         let target = CapacityTarget::for_installation(settings, &paths)?;
-        let lookup = target.lookup(state);
+        let current = host_facts();
+        let earlier = validations::resolve(state, &target, &current, target.lookup(state));
+        let lookup = earlier.lookup.clone();
         let mut unreadable = Vec::new();
         let mut note = |what: &str, error: std::io::Error| {
             unreadable.push(format!("{what}: {error}"));
@@ -131,7 +136,7 @@ impl CapacityView {
             });
         let changes = match &lookup {
             ReceiptLookup::Stale { receipt, .. } => {
-                stale_changes(receipt, report.as_ref(), &target, &host_facts())
+                stale_changes(receipt, report.as_ref(), &target, &current)
             }
             _ => Vec::new(),
         };
@@ -147,12 +152,13 @@ impl CapacityView {
                 health,
                 auto_probe: settings.capacity.auto_probe,
                 unreadable,
+                floor: earlier.floor,
             },
         ))
     }
 
     pub(crate) fn from_parts(target: CapacityTarget, lookup: ReceiptLookup, parts: Parts) -> Self {
-        let capacity = target.resolve_lookup(lookup.clone());
+        let capacity = target.resolve_with_floor(lookup.clone(), parts.floor);
         let profile = &target.profile;
         let run = parts
             .run
@@ -196,17 +202,22 @@ impl CapacityView {
     }
 
     /// What the engine's capacity health says now: repeated capacity
-    /// errors that call for a lower ceiling, and a suspect receipt.
+    /// errors that call for a lower ceiling, and a suspect receipt, which
+    /// names the GPUs when the last launch split the model across several.
     pub(crate) fn health_notices(&self, now: quip_types::TimestampMs) -> Vec<String> {
         let Some(health) = &self.health else {
             return Vec::new();
         };
+        let split = self
+            .applied
+            .as_ref()
+            .is_some_and(|applied| applied.gpus.len() > 1);
         // The daemon's cap itself lives in memory; `quip status` shows it.
         health
             .cap(now)
             .map(|cap| cap.notice())
             .into_iter()
-            .chain(health.suspect_notice())
+            .chain(health.suspect_notice(split))
             .collect()
     }
 
@@ -376,14 +387,24 @@ impl CapacityView {
             || "It has no capacity measurement for this host. ".into(),
             |p| format!("{p} "),
         );
+        // A measurement on fewer of the GPUs stands in for the fallback.
+        let size = match self.capacity.floor {
+            Some(floor) => format!(
+                "a provisional {fallback}-token context measured on {} until a probe measures \
+                 the {} GPUs it uses now",
+                gpus(floor.gpus),
+                self.capacity.gpus
+            ),
+            None => format!("a conservative {fallback}-token context until it is measured"),
+        };
         let idle = if self.auto_probe == quip_types::AutoProbe::Idle {
             format!(" {AUTO_PROBE_IDLE_NOTE}")
         } else {
             String::new()
         };
         Some(format!(
-            "Capacity: {why}The engine uses a conservative {fallback}-token context until it is \
-             measured. A chat longer than {fallback} tokens compacts at its next turn, which \
+            "Capacity: {why}The engine uses {size}. A chat longer than {fallback} tokens \
+             compacts at its next turn, which \
              replaces older messages with a summary. Run `quip probe` to measure the largest \
              context this host holds; it stops the model while it measures.{idle}"
         ))
@@ -423,8 +444,18 @@ impl CapacityView {
             "pins": self.pins.json(),
             "fallback": {
                 "context_tokens": self.capacity.fallback,
-                "applies": self.capacity.automatic && self.unmeasured(),
+                "applies": self.capacity.automatic
+                    && self.unmeasured()
+                    && self.capacity.floor.is_none(),
             },
+            // A measurement on fewer of the GPUs, which stands in for the
+            // fallback until a probe measures them all.
+            "floor": self.capacity.floor.map(|floor| json!({
+                "context_tokens": floor.tokens,
+                "measured_at": floor.measured_at_ms,
+                "gpus": floor.gpus,
+                "launch_gpus": self.capacity.gpus,
+            })),
             "stale_fields": self.changes.iter().map(|change| json!({
                 "field": change.label,
                 "before": change.before,
@@ -505,6 +536,17 @@ pub(crate) struct Parts {
     pub(crate) health: Option<HealthRecord>,
     pub(crate) auto_probe: quip_types::AutoProbe,
     pub(crate) unreadable: Vec<String>,
+    /// The provisional floor a measurement on fewer of the GPUs gives.
+    pub(crate) floor: Option<SubsetFloor>,
+}
+
+/// `1 GPU` or `2 GPUs`.
+pub(crate) fn gpus(count: u32) -> String {
+    if count == 1 {
+        "1 GPU".into()
+    } else {
+        format!("{count} GPUs")
+    }
 }
 
 /// The changes that make `receipt` stale, with each GPU UUID cut to its
@@ -587,6 +629,22 @@ pub(crate) fn redact_gpu_uuids(text: &str) -> String {
     out
 }
 
+/// `quip status`'s capacity line from the daemon's status, with the view
+/// `read_files` gives of the saved files when it is needed: when no daemon
+/// answers with a ceiling, and when the daemon's automatic ceiling has no
+/// measurement, since only the files say that a measurement on fewer of the
+/// GPUs set it.
+pub(crate) fn status_from(
+    live: Option<&CapacityStatus>,
+    read_files: impl FnOnce() -> Option<CapacityView>,
+) -> Option<String> {
+    let needed = live
+        .and_then(|status| status.current.as_ref())
+        .is_none_or(|current| current.automatic && current.measured_at.is_none());
+    let view = if needed { read_files() } else { None };
+    status_line(live, view.as_ref())
+}
+
 /// `quip status`'s capacity line from the daemon's status, or from the
 /// files when no daemon answers.
 pub(crate) fn status_line(
@@ -604,12 +662,22 @@ pub(crate) fn status_line(
         _ => "no probe running",
     };
     if let Some(current) = live.and_then(|status| status.current.as_ref()) {
-        let when = match current.measured_at {
-            Some(at) => format!("measured {}", utc_date(at)),
-            None if current.automatic => "conservative default; not measured".into(),
-            None => current.reason.clone(),
+        // The daemon's summary has no floor; the files resolve the same one.
+        let floor = view
+            .and_then(|view| view.capacity.floor)
+            .filter(|floor| floor.tokens == current.context_tokens);
+        let when = match (current.measured_at, floor) {
+            (Some(at), _) => format!("measured {}", utc_date(at)),
+            (None, Some(floor)) if current.automatic => format!(
+                "provisional; measured {} on {}",
+                utc_date(floor.measured_at_ms),
+                gpus(floor.gpus)
+            ),
+            (None, _) if current.automatic => "conservative default; not measured".into(),
+            (None, _) => current.reason.clone(),
         };
         let count = current.instances;
+        let split = split_marker(current.gpus.len());
         let memory = current
             .memory_mode()
             .or_else(|| view.and_then(CapacityView::memory))
@@ -617,26 +685,38 @@ pub(crate) fn status_line(
             .unwrap_or_default();
         let health = live.map(health_markers).unwrap_or_default();
         return Some(format!(
-            "Capacity: {} tokens ({when}) · {count} instance{}{memory}{health} · {probe}",
+            "Capacity: {} tokens ({when}) · {count} instance{}{split}{memory}{health} · {probe}",
             grouped(current.context_tokens),
             if count == 1 { "" } else { "s" }
         ));
     }
     let view = view?;
+    let split = split_marker(view.target.gpus.known().map_or(0, |set| set.used.len()));
     let memory = view
         .memory()
         .map(|memory| format!(" · memory: {}", memory.label()))
         .unwrap_or_default();
     Some(format!(
-        "Capacity: {} · {}{memory} · {probe}",
+        "Capacity: {} · {}{split}{memory} · {probe}",
         view.ceiling(),
         view.instances()
     ))
 }
 
+/// ` · 2 GPUs` after the instance count when the model is split across
+/// several GPUs; nothing for one.
+fn split_marker(gpus: usize) -> String {
+    if gpus > 1 {
+        format!(" · {gpus} GPUs")
+    } else {
+        String::new()
+    }
+}
+
 /// What the daemon's capacity health adds to the status line: a cap
 /// repeated capacity errors set, a degraded load `allow_partial_offload`
-/// kept, and, unless `auto_probe = "off"`, a suspect receipt's re-probe
+/// kept, a split load llama.cpp ran without pipeline parallelism, and,
+/// unless `auto_probe = "off"`, a suspect receipt's re-probe
 /// suggestion.
 fn health_markers(status: &CapacityStatus) -> String {
     let Some(health) = &status.health else {
@@ -651,6 +731,9 @@ fn health_markers(status: &CapacityStatus) -> String {
     }
     if health.degraded.is_some() {
         markers.push_str(" · partly on the CPU");
+    }
+    if health.pipeline_off.is_some() {
+        markers.push_str(" · pipeline parallelism off");
     }
     if health.suspect.is_some() && status.auto_probe.notifies() {
         markers.push_str(" · re-probe suggested");
@@ -754,6 +837,54 @@ pub(crate) mod tests {
         CapacityView::from_parts(target, lookup, parts)
     }
 
+    /// The suspect receipt's notice says the GPU, or the GPUs when the
+    /// last launch split the model across several.
+    #[test]
+    fn the_suspect_notice_names_the_gpus_of_a_split() {
+        let target = mac_target(true);
+        let mut health = HealthRecord::new(&target.profile.backend, &target.profile.model, None);
+        health.suspect_at_ms = Some(MEASURED_AT);
+        let mut applied = AppliedCapacity::new(
+            &target.profile,
+            &ReceiptLookup::Missing,
+            &target.resolve_lookup(ReceiptLookup::Missing),
+            1,
+            MEASURED_AT,
+        );
+        let notices = |applied: &AppliedCapacity| {
+            view(
+                target.clone(),
+                ReceiptLookup::Missing,
+                Parts {
+                    applied: Some(applied.clone()),
+                    health: Some(health.clone()),
+                    ..Parts::default()
+                },
+            )
+            .health_notices(MEASURED_AT)
+        };
+        assert_eq!(
+            notices(&applied),
+            [
+                "3 llama.cpp loads in 24 hours did not land entirely on the GPU while no other GPU \
+              job ran, so the measured capacity may no longer fit this GPU; a driver or desktop \
+              change may have taken GPU memory. Run /probe to measure it again."
+            ]
+        );
+        applied.gpus = vec![
+            "gpu-ce7fc115-a5a0-e854-7230-66f5e1a81583".into(),
+            "gpu-e97ced9a-8975-3c69-2ee4-b5506c58b591".into(),
+        ];
+        assert_eq!(
+            notices(&applied),
+            [
+                "3 llama.cpp loads in 24 hours did not land entirely on the GPUs while no other GPU \
+              job ran, so the measured capacity may no longer fit these GPUs; a driver or desktop \
+              change may have taken GPU memory. Run /probe to measure it again."
+            ]
+        );
+    }
+
     #[test]
     fn update_names_the_conservative_ceiling_and_the_compaction_it_causes() {
         let notice = view(mac_target(true), ReceiptLookup::Missing, Parts::default())
@@ -848,6 +979,7 @@ pub(crate) mod tests {
                 measured_at: Some(MEASURED_AT),
                 reason: "measured on 2026-12-09".into(),
                 memory: Vec::new(),
+                gpus: Vec::new(),
             }),
             run: None,
             work: None,
@@ -874,6 +1006,7 @@ pub(crate) mod tests {
             cap_notice: Some("Capacity errors at 430,000 tokens (2 in 24 h)".into()),
             suspect: Some("3 llama.cpp loads".into()),
             degraded: Some("kept".into()),
+            pipeline_off: None,
         });
         assert_eq!(
             status_line(Some(&unhealthy), None).unwrap(),
@@ -886,6 +1019,16 @@ pub(crate) mod tests {
             status_line(Some(&unhealthy), None).unwrap(),
             "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · held to 387,000 \
              tokens after capacity errors · partly on the CPU · no probe running"
+        );
+        let mut fell_back = measured.clone();
+        fell_back.health = Some(quip_types::CapacityHealth {
+            pipeline_off: Some("llama.cpp turned pipeline parallelism off".into()),
+            ..quip_types::CapacityHealth::default()
+        });
+        assert_eq!(
+            status_line(Some(&fell_back), None).unwrap(),
+            "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · pipeline parallelism \
+             off · no probe running"
         );
         let running = CapacityStatus {
             run: Some(CapacityRun {
@@ -923,6 +1066,138 @@ pub(crate) mod tests {
              (automatic) · memory: Resident · no probe running"
         );
         assert_eq!(status_line(None, None), None);
+    }
+
+    /// Managed llama.cpp on two RTX 4090s of a host that lists both, with
+    /// an automatic context.
+    pub(crate) fn split_target() -> CapacityTarget {
+        use quip_runtime::capacity::host::{GpuFacts, GpuSetFacts};
+        let mut target = mac_target(true);
+        target.profile.backend = "llama.cpp".into();
+        target.profile.backend_revision = "b9000 preset:01234567 gpus:2-01d2998b".into();
+        target.fallback = 32_768;
+        target.instances = InstancePolicy::Pinned(1);
+        target.gpus = GpuFacts::Known(GpuSetFacts {
+            listed: 2,
+            legacy: Some("GPU-e97ced9a-0000-0000-0000-000000000000".into()),
+            used: vec![
+                "GPU-e97ced9a-0000-0000-0000-000000000000".into(),
+                "GPU-f3a81c52-0000-0000-0000-000000000000".into(),
+            ],
+            memory_total_mib: vec![Some(24_564); 2],
+        });
+        target
+    }
+
+    /// A measurement on 1 of the 2 GPUs.
+    pub(crate) fn subset_floor() -> Parts {
+        Parts {
+            floor: Some(SubsetFloor {
+                tokens: 184_320,
+                measured_at_ms: MEASURED_AT,
+                gpus: 1,
+            }),
+            ..Parts::default()
+        }
+    }
+
+    /// A measurement on fewer of the GPUs stands in for the conservative
+    /// fallback, and the doctor and `quip update` say it is provisional.
+    #[test]
+    fn a_measurement_on_fewer_gpus_reads_as_a_provisional_ceiling() {
+        let floored = view(split_target(), ReceiptLookup::Missing, subset_floor());
+        assert_eq!(
+            floored.ceiling(),
+            "184,320 tokens (measured on 2026-12-09 on 1 GPU; provisional across 2 GPUs until a \
+             probe measures them)"
+        );
+        assert_eq!(
+            floored.update_notice().unwrap(),
+            "Capacity: It has no capacity measurement for this host. The engine uses a \
+             provisional 184,320-token context measured on 1 GPU until a probe measures the 2 \
+             GPUs it uses now. A chat longer than 184,320 tokens compacts at its next turn, \
+             which replaces older messages with a summary. Run `quip probe` to measure the \
+             largest context this host holds; it stops the model while it measures."
+        );
+        let fallback = view(split_target(), ReceiptLookup::Missing, Parts::default());
+        assert_eq!(
+            fallback.ceiling(),
+            "32,768 tokens (conservative default; not measured)"
+        );
+    }
+
+    /// A split launch names its GPU count after the instances, from the
+    /// daemon or the files; a measurement on fewer of the GPUs reads as
+    /// provisional, not as the conservative default.
+    #[test]
+    fn status_names_the_gpus_a_split_runs_on() {
+        use quip_types::{CapacitySummary, EngineBackend};
+        let split = CapacityStatus {
+            backend: EngineBackend::LlamaCpp,
+            current: Some(CapacitySummary {
+                context_tokens: 765_952,
+                instances: 1,
+                automatic: true,
+                // 2026-12-12
+                measured_at: Some(MEASURED_AT + 3 * 86_400_000),
+                reason: "measured on 2026-12-12 across 2 GPUs; configured 1,048,576".into(),
+                memory: Vec::new(),
+                gpus: vec![
+                    "GPU 0 (GPU-e97ced9a…)".into(),
+                    "GPU 1 (GPU-f3a81c52…)".into(),
+                ],
+            }),
+            run: None,
+            work: None,
+            health: None,
+            auto_probe: Default::default(),
+        };
+        assert_eq!(
+            status_line(Some(&split), None).unwrap(),
+            "Capacity: 765,952 tokens (measured 2026-12-12) · 1 instance · 2 GPUs · no probe \
+             running"
+        );
+        // One GPU named, of several listed, is no split.
+        let mut one = split.clone();
+        one.current.as_mut().unwrap().gpus.truncate(1);
+        assert_eq!(
+            status_line(Some(&one), None).unwrap(),
+            "Capacity: 765,952 tokens (measured 2026-12-12) · 1 instance · no probe running"
+        );
+
+        // Without a daemon the files give the line. A running daemon's
+        // floored ceiling has no measurement, so the status reads the files
+        // for the floor; a measured one reads none.
+        let floored_view = || Some(view(split_target(), ReceiptLookup::Missing, subset_floor()));
+        assert_eq!(
+            status_from(None, floored_view).unwrap(),
+            "Capacity: 184,320 tokens (measured on 2026-12-09 on 1 GPU; provisional across 2 \
+             GPUs until a probe measures them) · 1 instance · 2 GPUs · memory: SSD-backed \
+             embeddings · no probe running"
+        );
+        let mut live = split.clone();
+        let current = live.current.as_mut().unwrap();
+        (current.context_tokens, current.measured_at) = (184_320, None);
+        current.memory = vec![MemoryMode::SsdPle];
+        current.reason = "measured on 2026-12-09 on 1 GPU; provisional across 2 GPUs until a \
+                          probe measures them; configured 1,048,576"
+            .into();
+        assert_eq!(
+            status_from(Some(&live), floored_view).unwrap(),
+            "Capacity: 184,320 tokens (provisional; measured 2026-12-09 on 1 GPU) · 1 instance \
+             · 2 GPUs · memory: SSD-backed embeddings · no probe running"
+        );
+        assert_eq!(
+            status_from(Some(&split), || panic!("a measured ceiling reads no files")).unwrap(),
+            "Capacity: 765,952 tokens (measured 2026-12-12) · 1 instance · 2 GPUs · no probe \
+             running"
+        );
+        let fallback = view(split_target(), ReceiptLookup::Missing, Parts::default());
+        assert_eq!(
+            status_line(None, Some(&fallback)).unwrap(),
+            "Capacity: 32,768 tokens (conservative default; not measured) · 1 instance · 2 GPUs \
+             · memory: SSD-backed embeddings · no probe running"
+        );
     }
 
     #[test]

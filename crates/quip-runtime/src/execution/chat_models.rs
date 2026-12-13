@@ -248,14 +248,36 @@ impl ExecutionConfig {
         self.chat_models = models;
     }
 
+    #[cfg(test)]
+    fn test_catalog(&self) -> ChatModelCatalog {
+        let turn = ContextChoices::new(
+            self,
+            &NativeTools::new(),
+            &self.custom_system_prompt,
+            self.policy,
+        );
+        self.chat_model_catalog(None, &turn)
+    }
+
     /// The catalog `ListChatModels` returns. Its default, the model a chat
     /// without a saved model uses, is `default` when the daemon lists it,
     /// as a managed oMLX engine's saved default model, else the first. A
     /// managed engine's models carry the limits of its current generation.
-    pub(crate) fn chat_model_catalog(&self, default: Option<&str>) -> ChatModelCatalog {
+    pub(super) fn chat_model_catalog(
+        &self,
+        default: Option<&str>,
+        turn: &ContextChoices,
+    ) -> ChatModelCatalog {
         let models = self.engine_routes.as_ref().map_or_else(
             || self.chat_models.to_vec(),
-            |routes| routes.local_models().to_vec(),
+            |routes| {
+                let mut rows = routes.local_models().to_vec();
+                for row in &mut rows {
+                    let choices = turn.for_managed_model(routes, &row.id);
+                    choices.apply_trial_limits(row);
+                }
+                rows
+            },
         );
         let listed = default.filter(|id| models.iter().any(|model| model.id == *id));
         // A model installed outside the daemon since it last read them, as
@@ -752,6 +774,43 @@ impl ContextChoices {
         }
     }
 
+    /// Resolve a managed choice with the current prompt and tool costs.
+    /// The normal generation may have a manual 1M ceiling without a
+    /// measurement. Only offer an explicit 1M choice when it can be served.
+    fn for_managed_model(&self, routes: &EngineRoutes, model: &str) -> Self {
+        let mut choices = routes.choices_of(model).refit(self);
+        if routes.capacity().requires_full_window_swap(model) {
+            let mut offered = choices.choices.to_vec();
+            offered.retain(|tokens| *tokens != FULL_CONTEXT_TOKENS);
+            if routes.offers_full_window(model)
+                && self.policy.context_window >= FULL_CONTEXT_TOKENS
+                && self.policy.holds_fixed_costs(choices.fixed)
+            {
+                offered.push(FULL_CONTEXT_TOKENS);
+                choices.limit = FULL_CONTEXT_TOKENS;
+                choices.policy = self.policy;
+                choices.hint = "";
+                choices.reason = format!(
+                    "{} A 1M request reloads the engine and queues other chats.",
+                    choices.reason
+                )
+                .into();
+            }
+            choices.choices = offered.into();
+        }
+        choices
+    }
+
+    /// Both model listings expose the largest usable window and reply.
+    /// The ordinary generation still sets the automatic choice.
+    fn apply_trial_limits(&self, row: &mut ChatModel) {
+        if self.limit > self.normal {
+            row.context_tokens = self.limit;
+            row.output_tokens = u32::try_from(self.policy.output_tokens).unwrap_or(u32::MAX);
+        }
+        row.context = self.model_context();
+    }
+
     pub(crate) fn child_grants(
         &self,
         cap: Option<u64>,
@@ -875,6 +934,17 @@ impl GenerationCapacity {
                 .map(|(model, capacity)| (model.clone(), capacity.clone(), choices(capacity)))
                 .collect(),
         }
+    }
+
+    /// An explicit ceiling is not evidence that a resident or fully
+    /// GPU-backed worker can allocate it. A separate trial may need SSD
+    /// backing or CPU placement even at the same nominal ceiling.
+    pub(crate) fn requires_full_window_swap(&self, model: &str) -> bool {
+        let (capacity, _) = self.of(model);
+        capacity.limit < FULL_CONTEXT_TOKENS
+            || capacity
+                .measured
+                .is_none_or(|measured| measured.tokens < FULL_CONTEXT_TOKENS)
     }
 
     /// Whether the generation serves `model`.
@@ -1188,27 +1258,7 @@ impl ChatInference {
     fn context_of(&self, model: &str) -> ContextChoices {
         self.managed.as_ref().map_or_else(
             || self.context.clone(),
-            |routes| {
-                let mut choices = routes.choices_of(model).refit(&self.context);
-                if choices.limit < FULL_CONTEXT_TOKENS
-                    && self.context.policy.context_window >= FULL_CONTEXT_TOKENS
-                    && self.context.policy.holds_fixed_costs(choices.fixed)
-                    && routes.offers_full_window(model)
-                {
-                    let mut offered = choices.choices.to_vec();
-                    offered.push(FULL_CONTEXT_TOKENS);
-                    choices.choices = offered.into();
-                    choices.limit = FULL_CONTEXT_TOKENS;
-                    choices.policy = self.context.policy;
-                    choices.hint = "";
-                    choices.reason = format!(
-                        "{} A 1M request reloads the engine and queues other chats.",
-                        choices.reason
-                    )
-                    .into();
-                }
-                choices
-            },
+            |routes| self.context.for_managed_model(routes, model),
         )
     }
 
@@ -1254,24 +1304,18 @@ impl ChatInference {
         };
         let kept: Vec<ChatModel> = enabled
             .listed_local(&local_models)
-            .map(|model| ChatModel {
-                context: if self
-                    .managed
-                    .as_ref()
-                    .is_some_and(|routes| routes.offers_full_window(&model.id))
-                {
-                    self.context_of(&model.id).model_context()
-                } else {
-                    model
-                        .context
-                        .clone()
-                        .or_else(|| self.context_of(&model.id).model_context())
-                },
-                local: model.local.map(|local| LocalModelInfo {
-                    resident: resident.as_deref() == Some(model.id.as_str()),
-                    ..local
-                }),
-                ..model.clone()
+            .map(|model| {
+                let mut row = model.clone();
+                if let Some(local) = &mut row.local {
+                    local.resident = resident.as_deref() == Some(model.id.as_str());
+                }
+                if self.managed.is_some() {
+                    let choices = self.context_of(&model.id);
+                    choices.apply_trial_limits(&mut row);
+                } else if row.context.is_none() {
+                    row.context = self.context_of(&model.id).model_context();
+                }
+                row
             })
             .collect();
         let local: Vec<String> = kept.iter().map(|model| model.id.clone()).collect();
@@ -1915,7 +1959,7 @@ impl Supervisor {
         }
     }
 
-    fn context_choices(&self, turn: &TurnSettings) -> ContextChoices {
+    pub(super) fn context_choices(&self, turn: &TurnSettings) -> ContextChoices {
         let key = (turn.generation, self.config.system_tokens.revision());
         let mut cached = self
             .context_choices
@@ -2261,7 +2305,7 @@ mod tests {
         )
         .unwrap();
         llama.configure_chat_models("llama.cpp", ["qwen4-standard"]);
-        let catalog = omlx.chat_model_catalog(None);
+        let catalog = omlx.test_catalog();
         assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
         let [model] = &catalog.models[..] else {
             panic!("one model");
@@ -2275,7 +2319,7 @@ mod tests {
             ),
             ("Qwen4 35B A3B Uncensored (8-bit)", 1_048_576, 32_768, true)
         );
-        let [model] = &llama.chat_model_catalog(None).models[..] else {
+        let [model] = &llama.test_catalog().models[..] else {
             panic!("one model");
         };
         // The request output limit is an eighth of a small window, below
@@ -3403,7 +3447,8 @@ mod tests {
             assert_eq!(capacity.capacity.limit, 262_144);
             let (inference, capacity) = generation(Some(1_048_576));
             let routes = Arc::new(EngineRoutes::launched(inference, capacity));
-            let config = config();
+            let mut config = config();
+            config.engine_routes = Some(routes.clone());
             let chats = ChatInference {
                 journal: journal.clone(),
                 models: config.chat_models.clone(),
@@ -3452,6 +3497,53 @@ mod tests {
             }
             drop(long);
             assert!(matches!(next.await.unwrap(), Routing::Ready(_)));
+
+            // A pin can advertise the maximum without proving the worker
+            // can hold it. A separate trial chooses the measured profile.
+            for available in [false, true] {
+                let (inference, mut capacity) = generation(Some(FULL_CONTEXT_TOKENS));
+                let row = Arc::get_mut(&mut capacity).unwrap();
+                row.capacity.measured = None;
+                row.full_window = available;
+                assert!(row.requires_full_window_swap("qwen4-abliterated"));
+                routes.relaunch(inference, capacity);
+                let catalog = config.test_catalog();
+                let choices = catalog.models[0].context.as_ref().unwrap();
+                assert_eq!(choices.choices.contains(&FULL_CONTEXT_TOKENS), available);
+                assert_eq!(choices.reason.contains("reloads the engine"), available);
+            }
+
+            // A single-card-sized ordinary launch has a smaller output
+            // budget. RPC reads both limits from the selected model row.
+            for available in [false, true] {
+                let (inference, mut capacity) = generation(Some(180_224));
+                Arc::get_mut(&mut capacity).unwrap().full_window = available;
+                routes.relaunch(inference, capacity);
+                let state = chats.state(full, chats.preferences(full).await.unwrap());
+                let row = &state.models[0];
+                let limits = if available {
+                    (1_048_576, 32_768)
+                } else {
+                    (180_224, 22_528)
+                };
+                assert_eq!((row.context_tokens, row.output_tokens), limits);
+                let catalog = config.test_catalog();
+                let listed = &catalog.models[0];
+                assert_eq!((listed.context_tokens, listed.output_tokens), limits);
+                assert_eq!(state.display.context_tokens, limits.0);
+                assert_eq!(row.context.as_ref().unwrap().default, 180_224);
+                let ordinary = chats.state(automatic, chats.preferences(automatic).await.unwrap());
+                assert_eq!(ordinary.display.context_tokens, 180_224);
+            }
+
+            // A smaller saved output limit also applies to a 1M chat.
+            let original = config.policy;
+            config.policy.output_tokens = 8_192;
+            config.policy.provider_max_output_tokens = 8_192;
+            let catalog = config.test_catalog();
+            assert_eq!(catalog.models[0].context_tokens, FULL_CONTEXT_TOKENS);
+            assert_eq!(catalog.models[0].output_tokens, 8_192);
+            config.policy = original;
 
             // Separate trial evidence adds an explicit choice without
             // increasing automatic or stale intermediate requests.
@@ -3502,14 +3594,11 @@ mod tests {
             // and the stored choice survives.
             let (inference, capacity) = generation(Some(262_144));
             routes.relaunch(inference, capacity);
-            // An explicit 1M request remains identifiable to the
-            // executor after a smaller generation launches.
-            let Routing::Ready(route) = chats.route(full, None, false).await.unwrap() else {
-                panic!("expected the smaller generation");
-            };
-            assert!(route.full_context);
-            assert_eq!(route.context_limit, Some(262_144));
-            drop(route);
+            // Reject a stale 1M pin before taking the smaller route.
+            assert!(matches!(
+                chats.route(full, None, false).await.unwrap(),
+                Routing::Blocked(_)
+            ));
             let mut preferences = chats.preferences(full).await.unwrap();
             chats
                 .apply(&mut preferences, ChatModelChange::Context(None))
@@ -3827,6 +3916,7 @@ mod tests {
                     instances: 1,
                     automatic: true,
                     reason: "fixture".into(),
+                    gpus: Vec::new(),
                     models: Vec::new(),
                 },
                 None,

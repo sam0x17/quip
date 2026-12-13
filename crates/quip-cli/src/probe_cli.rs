@@ -15,7 +15,7 @@ use quip_runtime::{
     SettingsStore,
     capacity::{
         CapacityTarget, ProbeMeasurements, ReceiptLookup, grouped,
-        host::{HostFacts, NvidiaSmi},
+        host::{GpuInventory, HostFacts, NvidiaSmi},
         plan::{PlanContext, ProbePlan},
         read_probe_run,
     },
@@ -382,15 +382,21 @@ fn check_full_context(report: &quip_runtime::capacity::CapacityProbeReport) -> R
 }
 
 /// The line for the partial-offload alternative of `report`, if it has
-/// one.
+/// one. A report of a split, which lists its GPUs, says the receipt was
+/// measured on the GPUs.
 fn partial_offload_text(report: &quip_runtime::capacity::CapacityProbeReport) -> Option<String> {
     let alternative = report
         .alternatives
         .iter()
         .find(|alternative| alternative.is_partial_offload())?;
     let reason = alternative.reason.as_deref()?;
+    let gpu = if report.devices.is_empty() {
+        "GPU"
+    } else {
+        "GPUs"
+    };
     let mut line = format!(
-        "Partial offload: {reason}. The receipt keeps {} tokens, measured entirely on the GPU.",
+        "Partial offload: {reason}. The receipt keeps {} tokens, measured entirely on the {gpu}.",
         grouped(report.decision.context_tokens)
     );
     if reason.contains(" passed") {
@@ -480,14 +486,21 @@ fn load_settings(paths: &RuntimePaths) -> Result<Settings> {
 
 fn build_plan(paths: &RuntimePaths, settings: &Settings) -> ProbePlan {
     // The plan shows these facts and looks up receipts with them.
-    let facts = HostFacts::detect();
-    let gpus = NvidiaSmi::system();
+    build_plan_on(paths, settings, &HostFacts::detect(), &NvidiaSmi::system())
+}
+
+fn build_plan_on(
+    paths: &RuntimePaths,
+    settings: &Settings,
+    facts: &HostFacts,
+    gpus: &dyn GpuInventory,
+) -> ProbePlan {
     ProbePlan::build(&PlanContext {
         settings,
         state_dir: &paths.state,
         config_dir: &paths.config,
-        facts: &facts,
-        gpus: &gpus,
+        facts,
+        gpus,
         options: settings.execution.gpu_options(),
         quip_process: &|pid| runs_managed_llama(&paths.state, pid),
     })
@@ -521,6 +534,23 @@ pub(crate) struct InstancesDecision {
 /// nothing.
 pub(crate) fn instances_decision(paths: &RuntimePaths) -> Result<InstancesDecision> {
     let settings = load_settings(paths)?;
+    // Neither the memory budget nor the selected GPU set changes the
+    // Linux instance bound. Avoid querying the driver and refreshing the
+    // inventory cache just to report it.
+    if matches!(
+        &settings.execution,
+        quip_runtime::ExecutionSettings::ManagedLlamaCpp(_)
+    ) {
+        return Ok(InstancesDecision {
+            message: "Instances: 1. Managed llama.cpp runs one copy with one inference slot, \
+                      even when the model is split across several GPUs."
+                .into(),
+            probe: false,
+            current: 1,
+            recommended: 1,
+            pinned: None,
+        });
+    }
     let plan = build_plan(paths, &settings);
     let Some(view) = CapacityView::read(&settings, &paths.state, &paths.config) else {
         return Err("no managed backend is saved; run `quip setup` first".into());
@@ -530,12 +560,7 @@ pub(crate) fn instances_decision(paths: &RuntimePaths) -> Result<InstancesDecisi
     }
     let recommended = plan.prediction.instances;
     let current = view.capacity.instances;
-    let (message, probe) = if view.target.profile.backend != "omlx" {
-        let why = plan.prediction.reasons.first().cloned().unwrap_or_else(|| {
-            "managed llama.cpp runs one instance with one inference slot".into()
-        });
-        (format!("Instances: 1. {why}"), false)
-    } else if let Some(pin) = view.pins.instances {
+    let (message, probe) = if let Some(pin) = view.pins.instances {
         (
             format!(
                 "Recommended instances: {recommended}; your saved setting pins {pin}. Run \

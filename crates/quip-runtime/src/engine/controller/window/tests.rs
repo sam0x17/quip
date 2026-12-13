@@ -43,6 +43,10 @@ async fn bounded<T>(work: impl Future<Output = T>) -> T {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with_context(None).await
+    }
+
+    async fn start_with_context(context_tokens: Option<u32>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let state = private(root.path().join("state"));
         let config = private(root.path().join("config"));
@@ -51,6 +55,7 @@ impl Fixture {
             config.clone(),
             state.clone(),
             ManagedLlamaSettings {
+                context_tokens,
                 output_tokens: Some(2048),
                 ..Default::default()
             },
@@ -74,15 +79,27 @@ impl Fixture {
         let mut load = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
         load.context_tokens = Some(FULL_CONTEXT_TOKENS);
         load.effective_context_tokens = Some(FULL_CONTEXT_TOKENS);
+        load.min_gpu_free_bytes = Some(1 << 30);
+        load.min_host_available_bytes = Some(8 << 30);
+        load.placement = Some(capacity::PlacementFacts {
+            verdict: capacity::PlacementVerdict::Spilled,
+            signals: vec![capacity::PlacementSignal::MemoryReport],
+            worker_vram_bytes: None,
+            expected_vram_bytes: None,
+            rss_file_bytes: None,
+            gpu_free_bytes: load.min_gpu_free_bytes,
+        });
         let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
         step.context_tokens = Some(FULL_CONTEXT_TOKENS);
+        step.min_gpu_free_bytes = load.min_gpu_free_bytes;
+        step.min_host_available_bytes = load.min_host_available_bytes;
         step.prompt_tokens = Some(FULL_CONTEXT_MIN_INPUT);
         step.full_context = Some(FullContextUsage {
             backend_input: FULL_CONTEXT_MIN_INPUT,
             output_limit: FULL_CONTEXT_OUTPUT,
             generated: 17,
         });
-        let report = capacity::write_full_context_report(
+        let latest = capacity::write_full_context_report(
             &state,
             &CapacityProbeReport {
                 schema_version: capacity::CAPACITY_RECORD_SCHEMA_VERSION,
@@ -91,7 +108,7 @@ impl Fixture {
                 build: crate::build_identity().to_string(),
                 measured_at_ms: crate::now_ms(),
                 duration_ms: 1000,
-                profile: target.profile,
+                profile: target.full_context_profile(),
                 host_facts: gpus.host.fingerprint_facts(),
                 conditions: Default::default(),
                 steps: vec![load, step],
@@ -109,9 +126,19 @@ impl Fixture {
                 },
                 alternatives: Vec::new(),
                 quantizations: Vec::new(),
+                devices: Vec::new(),
+                tensor_split: Vec::new(),
+                pipeline: None,
             },
         )
         .unwrap();
+        // Admission uses the profile copy even when the CLI still has
+        // its latest report for this model.
+        let key = target.full_context_profile().digest();
+        let report = latest.with_file_name(format!(
+            "full-profile-{}.json",
+            key.trim_start_matches("sha256:")
+        ));
         let launches = Arc::new(AtomicUsize::new(0));
         let fail = Arc::new(AtomicUsize::new(usize::MAX));
         let full_dir = Arc::new(Mutex::new(PathBuf::new()));
@@ -124,14 +151,13 @@ impl Fixture {
                 let index = count.fetch_add(1, Ordering::SeqCst);
                 let runtime = private(runtimes.join(format!("router {index}")));
                 let fails = failure.load(Ordering::SeqCst) == index;
-                if u64::from(config.context_tokens) == FULL_CONTEXT_TOKENS {
+                if config.allow_partial_offload {
                     *full_dir.lock().unwrap() = config.working_directory.clone();
-                    assert!(config.allow_partial_offload);
+                    assert_eq!(u64::from(config.context_tokens), FULL_CONTEXT_TOKENS);
                     assert_eq!(config.output_tokens, FULL_CONTEXT_OUTPUT);
                 } else {
-                    assert_eq!(config.context_tokens, 32_768);
+                    assert_eq!(config.context_tokens, context_tokens.unwrap_or(32_768));
                     assert_eq!(config.output_tokens, 2048);
-                    assert!(!config.allow_partial_offload);
                 }
                 let gate = gate.clone();
                 Box::pin(async move {
@@ -259,6 +285,23 @@ async fn one_full_window_drains_then_restores_the_normal_profile_in_order() {
 }
 
 #[tokio::test]
+async fn a_manual_1m_ceiling_without_a_measurement_still_uses_the_tested_profile() {
+    let mut fixture = Fixture::start_with_context(Some(1_048_576)).await;
+    let current = fixture.routes.capacity();
+    assert_eq!(current.capacity.limit, FULL_CONTEXT_TOKENS);
+    assert!(current.capacity.measured.is_none());
+    let full = fixture.request(true);
+    fixture.swap().await.unwrap();
+    let long = ready(full, FULL_CONTEXT_TOKENS).await;
+    assert!(fixture.routes.temporary_window());
+    drop(long);
+    fixture.swap().await.unwrap();
+    assert!(!fixture.routes.temporary_window());
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn cancellation_or_an_expired_report_leaves_the_running_router_alone() {
     let mut fixture = Fixture::start().await;
     let cancelled = fixture.request(true);
@@ -270,6 +313,13 @@ async fn cancellation_or_an_expired_report_leaves_the_running_router_alone() {
     fs::remove_file(&fixture.report).unwrap();
     assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Unchanged));
     assert!(matches!(bounded(stale).await.unwrap(), Routing::Blocked(_)));
+    assert!(!fixture.routes.offers_full_window(&fixture.model));
+    assert!(matches!(
+        bounded(fixture.request(true)).await.unwrap(),
+        Routing::Blocked(detail) if detail.contains("quip probe --full-context")
+    ));
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::None);
+    assert_eq!(fixture.routes.local_activity(), (0, 0));
     drop(ready(fixture.request(false), 32_768).await);
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
     fixture.stop().await;

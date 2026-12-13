@@ -1,5 +1,9 @@
 //! Managed llama.cpp router with one model, loaded explicitly before dispatch
 //! with every layer on the GPU and checked for placement after each load.
+//!
+//! On several GPUs the router splits one copy of the model by layers: each
+//! GPU holds a contiguous run of llama.cpp's layer slots, in the counts the
+//! split planner gives for the GPUs' total memory (design section 2.5).
 
 #[cfg(test)]
 mod fake_router;
@@ -20,7 +24,11 @@ pub use probe::{
 
 use crate::capacity::{
     host::DetectedGpus,
-    plan::{OverheadEstimate, VramModel},
+    plan::{
+        OverheadEstimate, VramModel,
+        split::{LayerLayout, PIPELINE_MODE, PipelineMode, SplitDevice, plan_split},
+        vram::DeviceLoad,
+    },
 };
 use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
@@ -82,10 +90,11 @@ pub struct LlamaConfig {
     pub working_directory: PathBuf,
     /// The GPU inventory read for this launch, sorted with the profile's
     /// eligibility options for the `[capacity] gpus` choice saved then. The
-    /// router loads on its first used GPU without reading the inventory
-    /// again, so it runs on the GPU the launch's capacity was keyed by.
-    /// `None` when the inventory could not be read, which fails a GPU
-    /// launch with [`LlamaError::GpuUnavailable`].
+    /// router loads on every used GPU of it, in CUDA order, without reading
+    /// the inventory again, so it runs on the GPUs the launch's capacity
+    /// was keyed by, and the GPU reader reads every one of them. `None`
+    /// when the inventory could not be read, which fails a GPU launch with
+    /// [`LlamaError::GpuUnavailable`].
     pub gpu_reading: Option<Arc<DetectedGpus>>,
     /// `[capacity] allow_partial_offload`: llama.cpp fits the model to the
     /// free GPU memory, putting what does not fit on the CPU, and a load
@@ -94,6 +103,14 @@ pub struct LlamaConfig {
     /// Where production loads report placements that were not full. A
     /// probe router reports none.
     pub health: Option<Arc<crate::capacity::health::HealthMonitor>>,
+    /// How the installed weights divide among their blocks and the output
+    /// layer, which a split across several GPUs is planned from. `None`
+    /// for a tier that pins none, which cannot be split.
+    pub layer_layout: Option<&'static LayerLayout>,
+    /// The model's own context limit, the catalog's, at which a split's
+    /// counts are planned; never a context pin, so the counts and the
+    /// preset that carries them stay the same for a GPU set.
+    pub model_limit: u64,
 }
 
 /// Where the router's worker puts the model.
@@ -111,6 +128,10 @@ pub(crate) enum Compute {
     PartialOffload,
 }
 
+/// The separate fitted profile carries these exact placement options in
+/// its identity. Ordinary full-offload receipts keep their existing digest.
+pub(crate) const FULL_FIT: &str = "fit-target = 1280\nfit-ctx = 1048576\n";
+
 impl Compute {
     fn of(gpu: bool, allow_partial_offload: bool) -> Self {
         match (gpu, allow_partial_offload) {
@@ -120,11 +141,240 @@ impl Compute {
         }
     }
 
-    fn keys(self) -> &'static str {
+    /// The preset's placement keys on the GPUs of `layout` (design section
+    /// 2.4). Several GPUs list every GPU;
+    /// full offload adds the layer split and, with pipeline parallelism
+    /// off, a tensor override that matches nothing, which turns it off.
+    /// Partial offload leaves the split to llama.cpp's fit, which an
+    /// override would abort, so it never carries either.
+    fn keys(self, layout: &GpuLayout, context: u32) -> String {
+        let gpus = layout.gpus;
+        let devices = (0..gpus)
+            .map(|index| format!("CUDA{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
         match self {
-            Self::Cpu => "device = none\nngl = 0\n",
-            Self::FullOffload => "device = CUDA0\nn-gpu-layers = all\nfit = off\n",
-            Self::PartialOffload => "device = CUDA0\nfit-target = 1024\n",
+            Self::Cpu => "device = none\nngl = 0\n".into(),
+            Self::FullOffload if gpus <= 1 => {
+                "device = CUDA0\nn-gpu-layers = all\nfit = off\n".into()
+            }
+            Self::FullOffload => {
+                let counts = layout
+                    .counts
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let pipeline = match layout.pipeline {
+                    PipelineMode::On => "",
+                    PipelineMode::Off => "override-tensor = ^quip-no-match$=CUDA0\n",
+                };
+                format!(
+                    "device = {devices}\nsplit-mode = layer\ntensor-split = {counts}\n\
+                     n-gpu-layers = all\nfit = off\n{pipeline}"
+                )
+            }
+            // A fitted 1M load left as little as 946 MiB free despite a
+            // 1,024 MiB target. Budget extra room for runtime allocations
+            // on every GPU and forbid shrinking the slot to make it fit.
+            Self::PartialOffload if u64::from(context) == quip_types::FULL_CONTEXT_TOKENS => {
+                format!("device = {devices}\n{FULL_FIT}")
+            }
+            Self::PartialOffload => format!("device = {devices}\nfit-target = 1024\n"),
+        }
+    }
+}
+
+/// How a launch divides the model among its GPUs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GpuLayout {
+    gpus: usize,
+    /// The `tensor-split` counts in CUDA order; empty for one GPU.
+    counts: Vec<u32>,
+    /// The weight bytes each GPU holds with full offload: its blocks, and
+    /// the output layer on the last. Empty for one GPU.
+    shares: Vec<u64>,
+    /// Each GPU's part of the model with full offload, which sizes the free
+    /// memory a load needs on it. Empty for one GPU.
+    loads: Vec<DeviceLoad>,
+    /// The allocated blocks each GPU holds, such as `20..40`. Empty for one
+    /// GPU.
+    blocks: Vec<std::ops::Range<u32>>,
+    /// The weights' layer layout the split divides; `None` for one GPU.
+    layer_layout: Option<LayerLayout>,
+    pipeline: PipelineMode,
+    /// The largest context the split fits on every GPU's total memory,
+    /// from [`plan_split`]; `None` for one GPU, or when no context of at
+    /// least 32,768 tokens fits.
+    static_ceiling: Option<u64>,
+}
+
+impl GpuLayout {
+    /// The whole model on one GPU.
+    pub(crate) fn one() -> Self {
+        Self {
+            gpus: 1,
+            counts: Vec::new(),
+            shares: Vec::new(),
+            loads: Vec::new(),
+            blocks: Vec::new(),
+            layer_layout: None,
+            pipeline: PIPELINE_MODE,
+            static_ceiling: None,
+        }
+    }
+
+    /// The split of the weights whose blocks `layout` describes across
+    /// `devices`, in CUDA order, with [`PIPELINE_MODE`], planned at the
+    /// model's own context limit `model_limit` from each GPU's total
+    /// memory, so it never depends on free memory. One device needs no
+    /// split.
+    pub(crate) fn plan(
+        devices: &[SplitDevice],
+        layout: Option<&LayerLayout>,
+        projector_bytes: u64,
+        overhead: Option<&OverheadEstimate>,
+        model_limit: u64,
+    ) -> Result<Self, String> {
+        if devices.len() <= 1 {
+            return Ok(Self::one());
+        }
+        let layout = layout.ok_or("the installed weights pin no layer layout")?;
+        let overhead = overhead.ok_or("this llama.cpp build has no planning coefficients")?;
+        let plan = plan_split(
+            devices,
+            layout,
+            projector_bytes,
+            overhead,
+            PIPELINE_MODE,
+            model_limit,
+        );
+        let shares = plan
+            .devices
+            .iter()
+            .map(|device| {
+                device
+                    .slots
+                    .clone()
+                    .map(|slot| layout.slot_bytes(slot))
+                    .sum()
+            })
+            .collect();
+        Ok(Self {
+            gpus: devices.len(),
+            counts: plan.counts,
+            shares,
+            loads: plan.devices.iter().map(|device| device.load).collect(),
+            blocks: plan
+                .devices
+                .iter()
+                .map(|device| device.blocks.clone())
+                .collect(),
+            layer_layout: Some(*layout),
+            pipeline: PIPELINE_MODE,
+            static_ceiling: plan.static_ceiling,
+        })
+    }
+
+    /// The largest context a split fits on every GPU's total memory, which
+    /// bounds a provisional floor from a measurement on fewer of them;
+    /// `None` for one GPU, or when no context of at least 32,768 tokens
+    /// fits.
+    pub(crate) fn static_ceiling(&self) -> Option<u64> {
+        self.static_ceiling
+    }
+
+    /// What each GPU holds of the model, in CUDA order: the whole model on
+    /// one GPU, each GPU's blocks with the projector on the first and the
+    /// output layer on the last of a split.
+    pub(crate) fn holdings(&self) -> Vec<crate::capacity::plan::GpuHolding> {
+        if self.gpus <= 1 {
+            return vec![crate::capacity::plan::GpuHolding::whole()];
+        }
+        self.blocks
+            .iter()
+            .zip(&self.loads)
+            .map(|(blocks, load)| crate::capacity::plan::GpuHolding::split(blocks.clone(), load))
+            .collect()
+    }
+
+    /// [`Self::plan`] for the catalog model `entry` with the tier files
+    /// `files`, as its launch plans it.
+    pub(crate) fn for_tier(
+        entry: &quip_models::catalog::CatalogEntry,
+        files: quip_models::catalog::LinuxModelFiles,
+        devices: &[SplitDevice],
+    ) -> Result<Self, String> {
+        let candidate = entry.linux_candidate;
+        Self::plan(
+            devices,
+            files.weights_bytes.layer_layout,
+            files.projector_bytes.gpu_resident,
+            OverheadEstimate::find(
+                candidate.gguf_architecture,
+                candidate.backend_source_revision,
+            )
+            .as_ref(),
+            u64::from(entry.mac_profile.context_tokens),
+        )
+    }
+
+    /// What each GPU holds of a split loaded with `compute` at `context`
+    /// tokens, which sizes the free memory a load needs on it and the host
+    /// memory its pinned graph inputs take; `None` for one GPU. Full
+    /// offload keeps the split's pipeline mode, and so its copies of the
+    /// graph inputs. Partial offload counts four copies whatever the mode:
+    /// its preset cannot carry the override that turns pipeline
+    /// parallelism off, since llama.cpp's fit gives up when one is set, and
+    /// a fit that keeps every layer on the GPUs without moving a tensor
+    /// leaves it on.
+    fn split_load(&self, compute: Compute, context: u32) -> Option<load::SplitLoad> {
+        if self.gpus <= 1 {
+            return None;
+        }
+        let pipeline = match compute {
+            Compute::FullOffload => self.pipeline,
+            Compute::PartialOffload | Compute::Cpu => PipelineMode::On,
+        };
+        Some(load::SplitLoad {
+            layout: self.layer_layout?,
+            devices: self.loads.clone(),
+            host_bytes: pipeline.host_bytes(u64::from(context)),
+        })
+    }
+
+    /// What a load with `compute` on `gpus` at `context` tokens must put
+    /// where. A split's full offload checks each GPU's share and, with
+    /// pipeline parallelism on, whether llama.cpp kept it, counting copies
+    /// of [`placement::PIPELINE_COPY_BYTES_PER_TOKEN`]; under partial
+    /// offload llama.cpp's fit decides the shares.
+    fn expectation(
+        &self,
+        gpus: &GpuSet,
+        weights: WeightPlacement,
+        compute: Compute,
+        context: u32,
+    ) -> placement::Expectation {
+        if self.gpus <= 1 {
+            return placement::Expectation::one(weights);
+        }
+        let full = compute == Compute::FullOffload;
+        placement::Expectation {
+            weights,
+            split: Some(placement::SplitExpectation {
+                gpus: gpus
+                    .gpus
+                    .iter()
+                    .zip(&self.shares)
+                    .map(|(gpu, &share)| placement::GpuShare {
+                        label: gpu.label.clone(),
+                        model_bytes: full.then_some(share),
+                    })
+                    .collect(),
+                pipeline_context: (full && self.pipeline == PipelineMode::On)
+                    .then_some(u64::from(context)),
+                copy_bytes_per_token: placement::PIPELINE_COPY_BYTES_PER_TOKEN,
+            }),
         }
     }
 }
@@ -132,15 +382,31 @@ impl Compute {
 type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Reads the host and GPU for a router process ID.
 type GpuRead = Arc<dyn Fn(u32) -> Result<gpu::GpuState, String> + Send + Sync>;
+/// The UUIDs of the GPUs the driver lists now.
+type GpuList = Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>;
 
-/// The GPU that full offload uses.
-#[derive(Clone)]
-struct GpuDevice {
-    uuid: String,
-    driver: String,
+/// One GPU of a launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchedGpu {
+    pub(crate) uuid: String,
+    /// Such as `GPU 0 (GPU-e97ced9a…)`.
+    pub(crate) label: String,
+    /// `memory.total`, which a split is planned from.
+    pub(crate) memory_total_mib: Option<u64>,
     /// A qualified model, not one the settings accept as unqualified.
-    qualified: bool,
+    pub(crate) qualified: bool,
+}
+
+/// The GPUs that full offload uses, in CUDA order.
+#[derive(Clone)]
+struct GpuSet {
+    gpus: Vec<LaunchedGpu>,
+    driver: String,
+    /// Reads the host and every GPU of the set.
     read: GpuRead,
+    /// Lists the GPUs the driver lists now, which a probe router checks
+    /// the set against before it starts.
+    list: GpuList,
 }
 
 /// Which router a staged generation runs.
@@ -155,8 +421,8 @@ enum Launch {
     Probe(ProbePreset),
 }
 
-impl GpuDevice {
-    /// The GPU full offload uses: the first used GPU of `reading`, the
+impl GpuSet {
+    /// The GPUs full offload uses: every used GPU of `reading`, the
     /// inventory the launch read for its saved choice, for production and
     /// probe routers alike. Without a reading the inventory could not be
     /// read.
@@ -164,25 +430,135 @@ impl GpuDevice {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(LlamaError::UnsupportedPlatform);
         }
-        let gpu = Arc::new(gpu::NvidiaGpu::launched_on(
-            reading.ok_or(LlamaError::GpuUnavailable)?,
-        )?);
-        let reader = gpu.clone();
+        let reading = reading.ok_or(LlamaError::GpuUnavailable)?;
+        let gpu = Arc::new(gpu::NvidiaGpu::launched_on(reading)?);
+        let (reader, lister) = (gpu.clone(), gpu.clone());
+        Self::of(
+            reading,
+            gpu.driver().to_owned(),
+            Arc::new(move |pid| reader.state(pid)),
+            Arc::new(move || lister.listed()),
+        )
+    }
+
+    /// The used GPUs of `reading` with the driver `driver`, whose first GPU
+    /// `read` reads and whose driver `list` lists. The selection comes from
+    /// the GPUs that same reading lists, so a production launch, which
+    /// reads the inventory itself, launches only on listed GPUs; a probe
+    /// router, which launches on the reading the probe took at its start,
+    /// asks the driver again first.
+    fn of(
+        reading: &DetectedGpus,
+        driver: String,
+        read: GpuRead,
+        list: GpuList,
+    ) -> Result<Self, LlamaError> {
+        let used = reading.selection.launched();
+        if used.is_empty() {
+            return Err(reading.selection.unusable_choice(&reading.choice).map_or(
+                LlamaError::GpuUnavailable,
+                LlamaError::ChosenGpusUnavailable,
+            ));
+        }
+        let gpus = used
+            .iter()
+            .map(|gpu| LaunchedGpu {
+                uuid: gpu.device.uuid.clone(),
+                label: gpu.label(),
+                memory_total_mib: gpu.device.memory_total_mib,
+                qualified: !gpu.unqualified,
+            })
+            .collect();
         Ok(Self {
-            uuid: gpu.uuid().to_owned(),
-            driver: gpu.driver().to_owned(),
-            qualified: gpu.qualified(),
-            read: Arc::new(move |pid| reader.state(pid)),
+            gpus,
+            driver,
+            read,
+            list,
         })
+    }
+
+    /// The first GPU of the set that `listed`, the UUIDs the driver lists,
+    /// leaves out.
+    fn unlisted(&self, listed: &[String]) -> Option<&LaunchedGpu> {
+        self.gpus.iter().find(|gpu| {
+            !listed
+                .iter()
+                .any(|uuid| uuid.eq_ignore_ascii_case(&gpu.uuid))
+        })
+    }
+
+    /// `CUDA_VISIBLE_DEVICES`: the UUIDs in CUDA order.
+    fn visible_devices(&self) -> String {
+        self.gpus
+            .iter()
+            .map(|gpu| gpu.uuid.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The GPUs as the split planner reads them, each with its total
+    /// memory.
+    fn split_devices(&self) -> Result<Vec<SplitDevice>, String> {
+        split_devices(&self.gpus)
     }
 }
 
-/// The GPU a probe router loads on from `reading`, the inventory the probe
-/// read at its start: its UUID, which the probe's sampler watches, and
-/// whether it is a qualified model, which the receipt's method records.
-pub(crate) fn probe_gpu(reading: Option<&DetectedGpus>) -> Result<(String, bool), LlamaError> {
-    let device = GpuDevice::launched_on(reading)?;
-    Ok((device.uuid, device.qualified))
+/// `gpus` as a split plans them, each with its total memory.
+fn split_devices(gpus: &[LaunchedGpu]) -> Result<Vec<SplitDevice>, String> {
+    gpus.iter()
+        .map(|gpu| {
+            Ok(SplitDevice {
+                uuid: gpu.uuid.clone(),
+                memory_total_mib: gpu.memory_total_mib.ok_or_else(|| {
+                    format!(
+                        "nvidia-smi does not report the total memory of {}",
+                        gpu.label
+                    )
+                })?,
+            })
+        })
+        .collect()
+}
+
+/// The GPUs a probe router loads on from `reading`, the inventory the probe
+/// read at its start, in CUDA order: the probe's sampler watches each, and
+/// whether each is a qualified model goes into the receipt's method.
+pub(crate) fn probe_gpus(reading: Option<&DetectedGpus>) -> Result<Vec<LaunchedGpu>, LlamaError> {
+    Ok(GpuSet::launched_on(reading)?.gpus)
+}
+
+/// The split a probe on `gpus` measures for the catalog model `entry` with
+/// the tier files `files`: the plan its routers' presets carry, from each
+/// GPU's total memory. `None` on one GPU.
+pub(crate) fn probe_split(
+    entry: &quip_models::catalog::CatalogEntry,
+    files: quip_models::catalog::LinuxModelFiles,
+    gpus: &[LaunchedGpu],
+) -> Result<Option<crate::capacity::probe::ProbeSplit>, String> {
+    if gpus.len() <= 1 {
+        return Ok(None);
+    }
+    let layout = GpuLayout::for_tier(entry, files, &split_devices(gpus)?)?;
+    let layer_layout = layout
+        .layer_layout
+        .ok_or("the installed weights pin no layer layout")?;
+    Ok(Some(crate::capacity::probe::ProbeSplit {
+        layout: layer_layout,
+        counts: layout.counts.clone(),
+        pipeline: layout.pipeline,
+        devices: gpus
+            .iter()
+            .zip(&layout.blocks)
+            .zip(&layout.loads)
+            .map(|((gpu, blocks), load)| crate::capacity::probe::SplitGpu {
+                uuid: gpu.uuid.clone(),
+                label: gpu.label.clone(),
+                memory_total_mib: gpu.memory_total_mib,
+                blocks: blocks.clone(),
+                load: *load,
+            })
+            .collect(),
+    }))
 }
 
 /// A staged generation, ready to start.
@@ -196,6 +572,13 @@ struct Prepared {
     preset_digest: String,
     /// A probe router's engine claim on its probe.
     probe_claim: Option<crate::engine::ProbeEngineClaim>,
+    /// What each load must put where, as the preset divides the model
+    /// among the GPUs, which the router's placement check judges its loads
+    /// by; a launch without a GPU gets the one-GPU expectation.
+    expected: placement::Expectation,
+    /// What each GPU of a split holds, which sizes what a production load
+    /// needs on it; `None` on one GPU or none.
+    split: Option<load::SplitLoad>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -225,6 +608,12 @@ pub enum LlamaError {
     /// [`GpuSelection::unusable_choice`](crate::capacity::host::GpuSelection::unusable_choice).
     #[error("{0}")]
     ChosenGpusUnavailable(String),
+    /// A GPU of a probe router's set, read at the probe's start, is no
+    /// longer listed by the driver.
+    #[error("{0} is no longer listed by the NVIDIA driver")]
+    GpuNotListed(String),
+    #[error("managed llama.cpp cannot split the model across {gpus} GPUs: {reason}")]
+    Split { gpus: usize, reason: String },
     #[error("llama.cpp exited while starting")]
     StartupExit,
     #[error("timed out waiting for the managed llama.cpp router to start")]
@@ -358,11 +747,11 @@ impl Router {
 
 impl LlamaEngine {
     pub async fn start(config: LlamaConfig) -> Result<Self, LlamaError> {
-        let device = GpuDevice::launched_on(config.gpu_reading.as_deref())?;
+        let device = GpuSet::launched_on(config.gpu_reading.as_deref())?;
         Self::launch(config, Some(device)).await
     }
 
-    async fn launch(config: LlamaConfig, device: Option<GpuDevice>) -> Result<Self, LlamaError> {
+    async fn launch(config: LlamaConfig, device: Option<GpuSet>) -> Result<Self, LlamaError> {
         let host_floor = if device.is_some()
             && config.allow_partial_offload
             && u64::from(config.context_tokens) == quip_types::FULL_CONTEXT_TOKENS
@@ -378,6 +767,7 @@ impl LlamaEngine {
                 crate::capacity::probe::measure::full_window_host_bytes(
                     files,
                     overhead.bytes(quip_types::FULL_CONTEXT_TOKENS),
+                    device.as_ref().is_some_and(|set| set.gpus.len() > 1),
                 )
                 .map_err(LlamaError::Invalid)?,
             )
@@ -389,6 +779,8 @@ impl LlamaEngine {
             api_key,
             lease_directory,
             preset_digest,
+            expected,
+            split,
             ..
         } = config.prepare(device.as_ref()).await?;
         let Spawned {
@@ -404,17 +796,22 @@ impl LlamaEngine {
             owned: owned.clone(),
         };
         // Only GPU offload is checked for placement; the CPU profile holds
-        // everything in host memory by design.
-        let reports = device.as_ref().map(|_| placement::MemoryReports::new());
+        // everything in host memory by design. The report stream reads a
+        // row for each GPU the expectation names.
+        let gpus = expected.gpus();
+        let reports = device
+            .as_ref()
+            .map(|_| placement::MemoryReports::for_gpus(gpus));
         let offload = device
             .zip(reports.clone())
             .map(|(device, reports)| load::Offload {
-                placement: placement::PlacementCheck::new(config.placement, reports),
+                placement: placement::PlacementCheck::expecting(expected, reports),
                 gpu: device.read,
                 expected: vram::ExpectedVram::open(
                     &lease_directory,
                     preset_digest,
                     config.context_tokens,
+                    gpus,
                 ),
                 // The placement's GPU bytes are the weights the backend
                 // allocates, without the prediction block, and the
@@ -424,6 +821,7 @@ impl LlamaEngine {
                     projector_bytes: config.placement.projector_bytes,
                     overhead,
                 }),
+                split,
             });
         let loader = load::Loader::new(
             router(),
@@ -696,7 +1094,7 @@ impl LlamaConfig {
     /// Stage the production router's generation under the engine lease of
     /// its parent directory. Production may have stopped for a probe that
     /// just ended, so taking the lease waits for that holder to let it go.
-    async fn prepare(&self, device: Option<&GpuDevice>) -> Result<Prepared, LlamaError> {
+    async fn prepare(&self, device: Option<&GpuSet>) -> Result<Prepared, LlamaError> {
         let lease_directory = self.production_lease_directory()?;
         let lease = settled_engine_lease(&lease_directory).await?;
         self.prepare_as(
@@ -711,7 +1109,7 @@ impl LlamaConfig {
     /// [`Self::prepare`] for a synchronous test, blocking while it waits
     /// for the lease.
     #[cfg(test)]
-    fn prepare_blocking(&self, device: Option<&GpuDevice>) -> Result<Prepared, LlamaError> {
+    fn prepare_blocking(&self, device: Option<&GpuSet>) -> Result<Prepared, LlamaError> {
         let lease_directory = self.production_lease_directory()?;
         let lease = super::generations::settled_lease_blocking(
             || engine_lease(&lease_directory),
@@ -741,11 +1139,31 @@ impl LlamaConfig {
             ))
     }
 
-    fn prepare_as(
-        &self,
-        device: Option<&GpuDevice>,
-        launch: Launch,
-    ) -> Result<Prepared, LlamaError> {
+    /// Where the router's worker puts the model, with or without a GPU.
+    fn compute(&self, gpu: bool) -> Compute {
+        Compute::of(gpu, self.allow_partial_offload)
+    }
+
+    /// How a launch on `device` divides the model among its GPUs.
+    fn layout(&self, device: Option<&GpuSet>) -> Result<GpuLayout, LlamaError> {
+        let Some(set) = device.filter(|set| set.gpus.len() > 1) else {
+            return Ok(GpuLayout::one());
+        };
+        let split = |reason| LlamaError::Split {
+            gpus: set.gpus.len(),
+            reason,
+        };
+        GpuLayout::plan(
+            &set.split_devices().map_err(split)?,
+            self.layer_layout,
+            self.placement.projector_bytes,
+            self.overhead.as_ref(),
+            self.model_limit,
+        )
+        .map_err(split)
+    }
+
+    fn prepare_as(&self, device: Option<&GpuSet>, launch: Launch) -> Result<Prepared, LlamaError> {
         if self.model_id.is_empty()
             || self.model_id.len() > 96
             || !self
@@ -770,6 +1188,7 @@ impl LlamaConfig {
                 return Err(LlamaError::Invalid("llama.cpp paths must be absolute"));
             }
         }
+        let layout = self.layout(device)?;
         let root = self.working_directory.canonicalize()?;
         private_directory(&root)?;
         if fs::read_dir(&root)?.next().is_some() {
@@ -843,16 +1262,20 @@ impl LlamaConfig {
             weight_name,
             self.context_tokens,
             self.output_tokens,
-            Compute::of(device.is_some(), self.allow_partial_offload),
+            self.compute(device.is_some()),
+            &layout,
         );
         private_file(&root.join("models.ini"))?.write_all(preset.text().as_bytes())?;
         let projector_name = projector
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(LlamaError::Invalid("invalid llama.cpp projector filename"))?;
+        let visible = device.map(GpuSet::visible_devices);
         let preset_digest = PresetKey {
             backend: &self.backend,
-            device: device.map(|device| (device.uuid.as_str(), device.driver.as_str())),
+            device: device
+                .zip(visible.as_deref())
+                .map(|(device, uuids)| (uuids, device.driver.as_str())),
             model: &preset.model,
             runtime: &preset.runtime,
             // A probe router's extra arguments never reach its worker: the
@@ -886,22 +1309,30 @@ impl LlamaConfig {
             .env("LLAMA_CACHE", root.join("cache"))
             .env("LD_LIBRARY_PATH", libraries)
             .env("LLAMA_ARG_API_KEY_FILE", root.join("api-key"))
-            .env(
-                "CUDA_VISIBLE_DEVICES",
-                device.map_or("", |device| &device.uuid),
-            )
+            .env("CUDA_VISIBLE_DEVICES", visible.as_deref().unwrap_or(""))
             .stdin(Stdio::from(lease))
             // Worker errors can echo a chat payload. Ephemeral sessions share this router.
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
+        let expected = match device {
+            Some(device) => layout.expectation(
+                device,
+                self.placement,
+                self.compute(true),
+                self.context_tokens,
+            ),
+            None => placement::Expectation::one(self.placement),
+        };
         Ok(Prepared {
             command,
             api_key: key,
             lease_directory,
             preset_digest,
             probe_claim,
+            expected,
+            split: device.and_then(|_| layout.split_load(self.compute(true), self.context_tokens)),
         })
     }
 }
@@ -914,6 +1345,34 @@ impl LlamaConfig {
         drop(self.prepare_blocking(None).unwrap());
         fs::read_to_string(self.working_directory.join("models.ini")).unwrap()
     }
+
+    /// Stage this generation on the used GPUs of its reading without
+    /// starting it: its preset, its `CUDA_VISIBLE_DEVICES` and the capacity
+    /// digest of that preset.
+    pub(crate) fn staged_on_gpus(&self) -> Result<(String, String, String), LlamaError> {
+        let reading = self
+            .gpu_reading
+            .as_deref()
+            .ok_or(LlamaError::GpuUnavailable)?;
+        let set = GpuSet::of(
+            reading,
+            "595.91.07".into(),
+            Arc::new(|_| Err("no GPU in this test".into())),
+            Arc::new(|| Err("no GPU in this test".into())),
+        )?;
+        let Prepared {
+            command, expected, ..
+        } = self.prepare_blocking(Some(&set))?;
+        let visible = command
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == "CUDA_VISIBLE_DEVICES")
+            .and_then(|(_, value)| value?.to_str().map(str::to_owned))
+            .unwrap_or_default();
+        let preset = fs::read_to_string(self.working_directory.join("models.ini"))?;
+        let digest = capacity_digest(&preset, self.placement, expected.gpus());
+        Ok((preset, visible, digest))
+    }
 }
 
 /// The router preset's sections: the model and its files, the context and
@@ -925,8 +1384,15 @@ struct PresetText {
 }
 
 impl PresetText {
-    fn new(model_id: &str, weight_name: &str, context: u32, output: u32, compute: Compute) -> Self {
-        let compute = compute.keys();
+    fn new(
+        model_id: &str,
+        weight_name: &str,
+        context: u32,
+        output: u32,
+        compute: Compute,
+        layout: &GpuLayout,
+    ) -> Self {
+        let compute = compute.keys(layout, context);
         // Sleep keeps the child process and its CUDA context resident. Quip's
         // idle controller unloads the model through the router instead.
         Self {
@@ -950,23 +1416,36 @@ impl PresetText {
 /// `ctx-size` and `predict`, which the capacity receipt decides, the router's
 /// arguments, the per-image token limit, where full offload puts the
 /// installed tier's weights and projector, and the placement rules that judge
-/// a load full. `files` are that tier's files. The placement keys are
-/// always full offload's: every probe measures the ceiling with them,
-/// whatever `allow_partial_offload` says, so a receipt holds the same
-/// measurement under either setting and stays valid when it changes.
+/// a load full. `files` are that tier's files, and `layout` divides them
+/// among the launch's GPUs, so the device list, the split and the pipeline
+/// override are in the preset text. The placement keys are always full
+/// offload's: every probe measures the ceiling with them, whatever
+/// `allow_partial_offload` says, so a receipt holds the same measurement
+/// under either setting and stays valid when it changes.
 pub(crate) fn capacity_preset_digest(
     model_id: &str,
     files: quip_models::catalog::LinuxModelFiles,
+    layout: &GpuLayout,
 ) -> String {
     // The limits are placeholders; the digest leaves them out.
-    let preset = PresetText::new(model_id, files.weights, 32_768, 1_024, Compute::FullOffload);
+    let preset = PresetText::new(
+        model_id,
+        files.weights,
+        32_768,
+        1_024,
+        Compute::FullOffload,
+        layout,
+    );
     capacity_digest(
         &preset.text(),
         WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
+        layout.gpus,
     )
 }
 
-fn capacity_digest(preset: &str, placement: WeightPlacement) -> String {
+/// [`capacity_preset_digest`] of the preset text `preset` on `gpus` GPUs,
+/// whose loads are judged by the placement rules of one GPU or of a split.
+fn capacity_digest(preset: &str, placement: WeightPlacement, gpus: usize) -> String {
     let keys: Vec<&str> = preset
         .lines()
         .filter(|line| {
@@ -987,7 +1466,11 @@ fn capacity_digest(preset: &str, placement: WeightPlacement) -> String {
         &ROUTER_ARGUMENTS.join(" "),
         &images,
         &placement,
-        &placement::rules_identity(),
+        &if gpus > 1 {
+            placement::rules_identity_multi()
+        } else {
+            placement::rules_identity()
+        },
     ])
 }
 
@@ -995,7 +1478,8 @@ fn capacity_digest(preset: &str, placement: WeightPlacement) -> String {
 /// worker allocates, which keys the VRAM records.
 struct PresetKey<'a> {
     backend: &'a str,
-    /// The GPU's UUID and driver version, or `None` for the CPU profile.
+    /// The GPUs' UUIDs joined with `,` in CUDA order, which is one UUID on
+    /// one GPU, and the driver version; `None` for the CPU profile.
     device: Option<(&'a str, &'a str)>,
     /// The preset's model section, which names the weights file.
     model: &'a str,

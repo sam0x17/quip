@@ -20,6 +20,7 @@ pub(super) struct Windows {
     order: Arc<Semaphore>,
     waiters: AtomicU64,
     pub(super) switching: AtomicBool,
+    pub(super) stale: AtomicBool,
     pending: Mutex<Option<Request>>,
     retry: Mutex<Option<Instant>>,
     restore_by: Mutex<Option<Instant>>,
@@ -31,6 +32,7 @@ impl Default for Windows {
             order: Arc::new(Semaphore::new(1)),
             waiters: AtomicU64::new(0),
             switching: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
             pending: Mutex::default(),
             retry: Mutex::default(),
             restore_by: Mutex::default(),
@@ -114,9 +116,23 @@ impl EngineRoutes {
     pub(crate) fn offers_full_window(&self, model: &str) -> bool {
         let capacity = self.capacity();
         capacity.full_window
+            && !self.windows.stale.load(Ordering::Acquire)
             && (model.is_empty() || (capacity.serves(model) && capacity.is_configured(model)))
             && self.health.cap().is_none()
             && self.is_available()
+    }
+
+    // A manual ceiling alone does not prove the ordinary worker can
+    // serve this window without the trial's offload settings.
+    pub(super) fn serves_full_window(&self, model: &str) -> bool {
+        let current = self.capacity();
+        (model.is_empty() || current.serves(model))
+            && !current.requires_full_window_swap(model)
+            && (!current.is_configured(model)
+                || self
+                    .health
+                    .cap()
+                    .is_none_or(|cap| cap >= FULL_CONTEXT_TOKENS))
     }
 
     pub(super) fn temporary_window(&self) -> bool {
@@ -249,8 +265,10 @@ impl Managed {
         let request = match pending {
             Some(waiting) if waiting.reply.is_closed() => return Ok(SwapEnd::Unchanged),
             Some(waiting) => {
-                if !routes.offers_full_window(&waiting.model) || !self.plan.still_valid(paths).await
-                {
+                if !self.plan.still_valid(paths).await {
+                    routes.windows.stale.store(true, Ordering::Release);
+                }
+                if !routes.offers_full_window(&waiting.model) {
                     let _ = waiting.reply.send(Routing::Blocked(
                         "The 1M window is no longer available. Check engine health and run quip probe --full-context.".into()
                     ));

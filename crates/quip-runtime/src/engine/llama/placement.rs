@@ -32,12 +32,28 @@
 //! A load is full when every available signal says so and at least two are
 //! available, or when only the RSS signal is available and says so. Any spill
 //! signal makes it spilled; everything else is unknown.
+//!
+//! A launch split across several GPUs reads one `CUDA<k>` row per GPU. Its
+//! report is full when the GPUs together hold at least 99% of the weight
+//! bytes and each holds at least 99% of its own share: the blocks the split
+//! gives it, and the output layer on the last GPU. With pipeline
+//! parallelism expected, the `Host` row's compute bytes can also show
+//! whether llama.cpp kept it, since they hold the graph inputs once per
+//! pipeline copy, four with it and one without: when the bytes above one
+//! copy's fixed part are below [`PIPELINE_DETECT_RATIO`] copies of
+//! [`PIPELINE_COPY_BYTES_PER_TOKEN`], the load reads as
+//! [`Verdict::FellBack`]. Quip splits with pipeline parallelism off
+//! ([`PIPELINE_MODE`](crate::capacity::plan::split::PIPELINE_MODE)), so a
+//! launch expects none and never runs that check. The worker VRAM signal
+//! holds each GPU to the last full load's record for that GPU, and a spill
+//! names the GPU. These rules have their own identity,
+//! [`rules_identity_multi`], so a one-GPU receipt keeps its digest.
 
 #[cfg(test)]
 mod tests;
 
 use super::{CONTROL_TIMEOUT, Router};
-use crate::capacity::{grouped, host::linux::ProcessMemory};
+use crate::capacity::{grouped, host::linux::ProcessMemory, plan::split::HOST_INPUT_FIXED_BYTES};
 use quip_models::catalog::LinuxFileBytes;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -75,6 +91,32 @@ const FILE_RESIDENT_DIVISOR: u64 = 4;
 /// (0.5%) and the minimum below.
 const VRAM_TOLERANCE_DIVISOR: u64 = 200;
 const VRAM_TOLERANCE_MINIMUM_MIB: u64 = 128;
+/// The version of the rules for a launch split across several GPUs.
+const MULTI_RULES_VERSION: u32 = 1;
+/// When a split's `Host` compute bytes, less one copy's fixed part
+/// ([`HOST_INPUT_FIXED_BYTES`]), are below this many pipeline copies of the
+/// graph inputs, [`PIPELINE_COPY_BYTES_PER_TOKEN`] per context token each,
+/// llama.cpp dropped pipeline parallelism: the line lies midway between the
+/// one copy it keeps without it and the four with it. Counted this way,
+/// the loads of the two-GPU qualification of 2026-12-12 that kept one copy
+/// read 1.00 copies and those that kept four 4.11 to 4.36, from 831,488
+/// down to 262,144 tokens, above four by the further copies' fixed bytes.
+/// Taking the fixed part off keeps a load that fell back below the line at
+/// any context; counted with it, a small context's fixed bytes lifted one
+/// copy above it.
+pub(super) const PIPELINE_DETECT_RATIO: f64 = 2.5;
+/// The `Host` compute bytes per context token of one copy of a split's
+/// graph inputs, which the pipeline check counts copies in; with `None` no
+/// load reads as [`Verdict::FellBack`].
+///
+/// The design took one copy to be the F16 KQ mask, 1,024 bytes per context
+/// token, but one copy is 271 bytes: the one-GPU loads of the RTX 4090
+/// qualification and the two-GPU loads without pipeline parallelism of
+/// 2026-12-12 report 21,105,984 bytes plus 271 per context token, and the
+/// two-GPU loads with it 46,675,200 bytes plus 1,084, four copies. The
+/// copies do show in the row, so the check counts them in this size.
+pub(super) const PIPELINE_COPY_BYTES_PER_TOKEN: Option<u64> =
+    Some(crate::capacity::plan::split::HOST_COPY_BYTES_PER_TOKEN);
 
 /// The llama.cpp source revision (`b13085`) these placement rules were
 /// measured on. The MTP exclusion, the tolerances and the file-backed RSS
@@ -92,6 +134,40 @@ pub(super) fn rules_identity() -> String {
          host<={MAXIMUM_HOST_PERCENT}% rss_file:<gpu/{FILE_RESIDENT_DIVISOR} \
          worker_vram:max(expected/{VRAM_TOLERANCE_DIVISOR},{VRAM_TOLERANCE_MINIMUM_MIB}MiB) \
          full:all-agree-and-two-or-rss-only"
+    )
+}
+
+/// [`rules_identity`] for a launch split across several GPUs, which the
+/// capacity profile's preset digest of such a launch includes instead.
+pub(super) fn rules_identity_multi() -> String {
+    multi_rules_identity(
+        crate::capacity::plan::split::PIPELINE_MODE,
+        PIPELINE_COPY_BYTES_PER_TOKEN,
+    )
+}
+
+/// [`rules_identity_multi`] for a split with pipeline parallelism `mode`,
+/// whose check counts copies of `copy_bytes_per_token` when it is on. Off,
+/// llama.cpp has no parallelism to drop and nothing is checked, so the
+/// check's constants do not enter the digest.
+fn multi_rules_identity(
+    mode: crate::capacity::plan::split::PipelineMode,
+    copy_bytes_per_token: Option<u64>,
+) -> String {
+    use crate::capacity::plan::split::PipelineMode;
+    let pipeline = match (mode, copy_bytes_per_token) {
+        (PipelineMode::Off, _) => "off".to_owned(),
+        (PipelineMode::On, None) => "unchecked".to_owned(),
+        (PipelineMode::On, Some(copy)) => {
+            format!("host_compute-{HOST_INPUT_FIXED_BYTES}B>={PIPELINE_DETECT_RATIO}x{copy}B/token")
+        }
+    };
+    format!(
+        "quip-placement-multi-v{MULTI_RULES_VERSION} memory_report:sum>={MINIMUM_GPU_PERCENT}%,\
+         each>={MINIMUM_GPU_PERCENT}%-of-share,host<={MAXIMUM_HOST_PERCENT}% \
+         rss_file:<gpu/{FILE_RESIDENT_DIVISOR} \
+         worker_vram:max(expected/{VRAM_TOLERANCE_DIVISOR},{VRAM_TOLERANCE_MINIMUM_MIB}MiB) \
+         pipeline:{pipeline} full:all-agree-and-two-or-rss-only"
     )
 }
 
@@ -146,19 +222,54 @@ impl WeightPlacement {
     }
 }
 
-/// The `model` bytes of the router's memory report. Nothing else from the
-/// event is kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct MemoryReport {
-    pub gpu_model: u64,
-    pub host_model: u64,
+/// The bytes of one row of the router's memory report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReportedBytes {
+    pub model: u64,
+    /// `None` when the row carries no such field.
+    pub context: Option<u64>,
+    pub compute: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The router's memory report of one load: a row for each GPU of the
+/// launch, CUDA0 first, and the host's. Nothing else from the event is
+/// kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct MemoryReport {
+    pub devices: Vec<ReportedBytes>,
+    pub host: ReportedBytes,
+}
+
+impl MemoryReport {
+    /// The weight bytes on every GPU together.
+    pub fn gpu_model(&self) -> u64 {
+        self.devices
+            .iter()
+            .fold(0, |total, device| total.saturating_add(device.model))
+    }
+
+    pub fn host_model(&self) -> u64 {
+        self.host.model
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
     Full,
+    /// Every layer is on the GPUs of a split, but llama.cpp dropped the
+    /// pipeline parallelism the preset expects, because its compute buffers
+    /// did not fit with it: the `Host` row holds about one copy of the
+    /// graph inputs instead of four.
+    FellBack,
     Spilled(Evidence),
     Unknown(Evidence),
+}
+
+impl Verdict {
+    /// Every layer is on the GPUs, with or without pipeline parallelism.
+    pub fn is_full(&self) -> bool {
+        matches!(self, Self::Full | Self::FellBack)
+    }
 }
 
 /// The worker's VRAM after a load and the last full load's, in MiB.
@@ -186,11 +297,21 @@ impl WorkerVram {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Evidence {
     GpuShort {
         reported: u64,
         minimum: u64,
+        /// The weights are split across several GPUs, whose rows the
+        /// report sums.
+        split: bool,
+    },
+    /// One GPU of a split holds less than its share of the weights.
+    DeviceShort {
+        /// Such as `GPU 1 (GPU-f3a81c52…)`.
+        label: String,
+        reported: u64,
+        share: u64,
     },
     HostOver {
         reported: u64,
@@ -206,6 +327,15 @@ pub(super) enum Evidence {
         expected: u64,
         minimum: u64,
     },
+    /// The worker holds less of one GPU of a split than the last full load
+    /// did there, in MiB.
+    DeviceVramShort {
+        /// Such as `GPU 1 (GPU-f3a81c52…)`.
+        label: String,
+        used: u64,
+        expected: u64,
+        minimum: u64,
+    },
     NoSignals,
     WorkerUnreadable,
 }
@@ -214,10 +344,26 @@ impl fmt::Display for Evidence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mib = |bytes: u64| grouped(bytes / MIB);
         match *self {
-            Self::GpuShort { reported, minimum } => write!(
+            Self::DeviceShort {
+                ref label,
+                reported,
+                share,
+            } => write!(
                 f,
-                "the router reports {} MiB of weights on the GPU; full offload puts at least {} MiB there",
+                "{label} holds {} of its {} MiB share",
                 mib(reported),
+                grouped(share.div_ceil(MIB))
+            ),
+            Self::GpuShort {
+                reported,
+                minimum,
+                split,
+            } => write!(
+                f,
+                "the router reports {} MiB of weights on the {}; full offload puts at least {} MiB \
+                 there",
+                mib(reported),
+                if split { "GPUs" } else { "GPU" },
                 mib(minimum)
             ),
             Self::HostOver { reported, maximum } => write!(
@@ -244,6 +390,19 @@ impl fmt::Display for Evidence {
                 grouped(expected),
                 grouped(minimum)
             ),
+            Self::DeviceVramShort {
+                ref label,
+                used,
+                expected,
+                minimum,
+            } => write!(
+                f,
+                "the worker holds {} MiB of {label}; the last full load of this context held {} \
+                 MiB there, and a full load holds at least {} MiB",
+                grouped(used),
+                grouped(expected),
+                grouped(minimum)
+            ),
             Self::NoSignals => f.write_str(
                 "the router sent no memory report and the worker's memory could not be read",
             ),
@@ -252,80 +411,232 @@ impl fmt::Display for Evidence {
     }
 }
 
-/// Classify one load from the router's memory report, the worker's
-/// file-backed RSS in bytes and the worker's VRAM against the last full load.
+/// What a full load puts where, which a load is checked against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Expectation {
+    pub weights: WeightPlacement,
+    /// For a launch split across several GPUs, what each one holds.
+    pub split: Option<SplitExpectation>,
+}
+
+/// What each GPU of a split holds after a full load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SplitExpectation {
+    /// Each GPU of the launch, CUDA0 first.
+    pub gpus: Vec<GpuShare>,
+    /// The load's context, when llama.cpp should run it with pipeline
+    /// parallelism: a full-offload split under
+    /// [`PipelineMode::On`](crate::capacity::plan::split::PipelineMode::On).
+    pub pipeline_context: Option<u64>,
+    /// One pipeline copy's `Host` compute bytes per context token, which
+    /// the check counts copies in: [`PIPELINE_COPY_BYTES_PER_TOKEN`] for a
+    /// launch. Without it no load reads as [`Verdict::FellBack`].
+    pub copy_bytes_per_token: Option<u64>,
+}
+
+/// One GPU of a split.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GpuShare {
+    /// Such as `GPU 1 (GPU-f3a81c52…)`.
+    pub label: String,
+    /// The weight bytes a full load puts on it: its blocks, and the output
+    /// layer on the last GPU. `None` under partial offload, where
+    /// llama.cpp's fit decides each GPU's share.
+    pub model_bytes: Option<u64>,
+}
+
+impl Expectation {
+    /// A launch on one GPU.
+    pub fn one(weights: WeightPlacement) -> Self {
+        Self {
+            weights,
+            split: None,
+        }
+    }
+
+    /// The GPU, or for a split the GPUs, as a message names where the
+    /// weights belong.
+    pub fn gpu_noun(&self) -> &'static str {
+        if self.split.is_some() { "GPUs" } else { "GPU" }
+    }
+
+    /// The GPUs of the launch, whose rows its memory report carries.
+    pub fn gpus(&self) -> usize {
+        self.split
+            .as_ref()
+            .map_or(1, |split| split.gpus.len().max(1))
+    }
+
+    /// Whether `report` says full: every GPU holds its share, the GPUs
+    /// together hold the weights, and the host holds no more than the
+    /// host-side file bytes.
+    fn report(&self, report: &MemoryReport) -> Result<(), Evidence> {
+        for (share, device) in self
+            .split
+            .iter()
+            .flat_map(|split| &split.gpus)
+            .zip(&report.devices)
+        {
+            let Some(bytes) = share.model_bytes else {
+                continue;
+            };
+            if device.model < (u128::from(bytes) * MINIMUM_GPU_PERCENT / 100) as u64 {
+                return Err(Evidence::DeviceShort {
+                    label: share.label.clone(),
+                    reported: device.model,
+                    share: bytes,
+                });
+            }
+        }
+        let weights = self.weights;
+        if report.gpu_model() < weights.minimum_gpu() {
+            Err(Evidence::GpuShort {
+                reported: report.gpu_model(),
+                minimum: weights.minimum_gpu(),
+                split: self.split.is_some(),
+            })
+        } else if report.host_model() > weights.maximum_host() {
+            Err(Evidence::HostOver {
+                reported: report.host_model(),
+                maximum: weights.maximum_host(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Classify one load on one GPU from the router's memory report, the
+/// worker's file-backed RSS in bytes and the worker's VRAM against the last
+/// full load.
+#[cfg(test)]
 pub(super) fn classify(
     expected: WeightPlacement,
     report: Option<MemoryReport>,
     rss_file: Option<u64>,
     vram: Option<WorkerVram>,
 ) -> Verdict {
-    let reported = report.map(|report| {
-        if report.gpu_model < expected.minimum_gpu() {
-            Err(Evidence::GpuShort {
-                reported: report.gpu_model,
-                minimum: expected.minimum_gpu(),
-            })
-        } else if report.host_model > expected.maximum_host() {
-            Err(Evidence::HostOver {
-                reported: report.host_model,
-                maximum: expected.maximum_host(),
-            })
-        } else {
-            Ok(())
-        }
-    });
+    check(
+        &Expectation::one(expected),
+        report.as_ref(),
+        rss_file,
+        vram.as_slice(),
+    )
+}
+
+/// Classify one load against `expected` from the router's memory report,
+/// the worker's file-backed RSS in bytes and the worker's VRAM on each GPU
+/// against the last full load's there, in CUDA order and empty without one.
+/// A full load of a split that pipeline parallelism was expected for, and
+/// whose report shows llama.cpp dropped it, is [`Verdict::FellBack`].
+pub(super) fn check(
+    expected: &Expectation,
+    report: Option<&MemoryReport>,
+    rss_file: Option<u64>,
+    vram: &[WorkerVram],
+) -> Verdict {
+    let weights = expected.weights;
+    let reported = report.map(|report| expected.report(report));
     let resident = rss_file.map(|resident| {
-        if resident < expected.maximum_file_resident() {
+        if resident < weights.maximum_file_resident() {
             Ok(())
         } else {
             Err(Evidence::FileResident {
                 resident,
-                maximum: expected.maximum_file_resident(),
+                maximum: weights.maximum_file_resident(),
             })
         }
     });
     // Two direct signals that agree on a full load outrank the record.
-    let direct_full = matches!((reported, resident), (Some(Ok(())), Some(Ok(()))));
-    let held = vram.filter(|_| !direct_full).and_then(|vram| {
-        if vram.used_mib < vram.minimum_mib() {
-            Some(Err(Evidence::VramShort {
-                used: vram.used_mib,
-                expected: vram.expected_mib,
-                minimum: vram.minimum_mib(),
+    let direct_full = matches!((&reported, &resident), (Some(Ok(())), Some(Ok(()))));
+    // Each GPU is held to its own record's band: one below it is a spill,
+    // and one above it makes the signal abstain.
+    let short = vram
+        .iter()
+        .enumerate()
+        .find(|(_, vram)| vram.used_mib < vram.minimum_mib());
+    let held = match short {
+        _ if direct_full || vram.is_empty() => None,
+        Some((index, vram)) => {
+            let (used, minimum) = (vram.used_mib, vram.minimum_mib());
+            let split = expected.split.as_ref();
+            Some(Err(match split.and_then(|split| split.gpus.get(index)) {
+                Some(gpu) => Evidence::DeviceVramShort {
+                    label: gpu.label.clone(),
+                    used,
+                    expected: vram.expected_mib,
+                    minimum,
+                },
+                None => Evidence::VramShort {
+                    used,
+                    expected: vram.expected_mib,
+                    minimum,
+                },
             }))
-        } else {
-            (vram.used_mib <= vram.maximum_mib()).then_some(Ok(()))
         }
-    });
-    let signals = [reported, resident, held];
-    if let Some(evidence) = signals.iter().flatten().find_map(|signal| signal.err()) {
+        None => vram
+            .iter()
+            .all(|vram| vram.used_mib <= vram.maximum_mib())
+            .then_some(Ok(())),
+    };
+    let signals = [reported, resident.clone(), held];
+    if let Some(evidence) = signals
+        .iter()
+        .flatten()
+        .find_map(|signal| signal.clone().err())
+    {
         return Verdict::Spilled(evidence);
     }
-    match signals.iter().flatten().count() {
+    let verdict = match signals.iter().flatten().count() {
         2.. => Verdict::Full,
         // An older router without the memory report, and no earlier full load.
         1 if resident.is_some() => Verdict::Full,
-        _ if reported.is_some() && resident.is_none() => {
+        _ if signals[0].is_some() && resident.is_none() => {
             Verdict::Unknown(Evidence::WorkerUnreadable)
         }
         _ => Verdict::Unknown(Evidence::NoSignals),
+    };
+    let pipeline = expected
+        .split
+        .as_ref()
+        .and_then(|split| split.pipeline_context.zip(split.copy_bytes_per_token));
+    match (verdict, pipeline.zip(report)) {
+        (Verdict::Full, Some(((context, copy), report)))
+            if pipeline_fell_back(report, context, copy) == Some(true) =>
+        {
+            Verdict::FellBack
+        }
+        (verdict, _) => verdict,
     }
+}
+
+/// Whether llama.cpp dropped pipeline parallelism for a split load at
+/// `context` tokens, from the `Host` row's compute bytes, which hold one
+/// copy of the graph inputs, `copy_bytes_per_token` per context token, per
+/// pipeline copy, above one copy's fixed bytes. `None` when the row carries
+/// no compute bytes.
+pub(super) fn pipeline_fell_back(
+    report: &MemoryReport,
+    context: u64,
+    copy_bytes_per_token: u64,
+) -> Option<bool> {
+    let above_fixed = report.host.compute?.saturating_sub(HOST_INPUT_FIXED_BYTES);
+    Some(
+        (above_fixed as f64)
+            < PIPELINE_DETECT_RATIO * (copy_bytes_per_token as f64) * context as f64,
+    )
 }
 
 /// Whether the memory report and the file-backed RSS each say full, for the
 /// signals that are available.
 pub(super) fn votes(
-    expected: WeightPlacement,
-    report: Option<MemoryReport>,
+    expected: &Expectation,
+    report: Option<&MemoryReport>,
     rss_file: Option<u64>,
 ) -> (Option<bool>, Option<bool>) {
     (
-        report.map(|report| {
-            report.gpu_model >= expected.minimum_gpu()
-                && report.host_model <= expected.maximum_host()
-        }),
-        rss_file.map(|resident| resident < expected.maximum_file_resident()),
+        report.map(|report| expected.report(report).is_ok()),
+        rss_file.map(|resident| resident < expected.weights.maximum_file_resident()),
     )
 }
 
@@ -382,14 +693,23 @@ fn rss_file_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
 
 /// The memory report and worker readings for loads through one router.
 pub(super) struct PlacementCheck {
-    expected: WeightPlacement,
+    expected: Expectation,
     reports: Arc<MemoryReports>,
     proc_root: PathBuf,
     grace: Duration,
 }
 
 impl PlacementCheck {
+    /// Check loads on one GPU.
+    #[cfg(test)]
     pub fn new(expected: WeightPlacement, reports: Arc<MemoryReports>) -> Self {
+        Self::expecting(Expectation::one(expected), reports)
+    }
+
+    /// Check loads against `expected`. `reports` must read the rows of as
+    /// many GPUs, from [`MemoryReports::for_gpus`].
+    pub fn expecting(expected: Expectation, reports: Arc<MemoryReports>) -> Self {
+        debug_assert_eq!(reports.gpus, expected.gpus(), "a report row per GPU");
         Self {
             expected,
             reports,
@@ -406,7 +726,21 @@ impl PlacementCheck {
     }
 
     pub fn expected(&self) -> WeightPlacement {
-        self.expected
+        self.expected.weights
+    }
+
+    pub fn expectation(&self) -> &Expectation {
+        &self.expected
+    }
+
+    /// [`check`] against this check's expectation.
+    pub fn classify(
+        &self,
+        report: Option<&MemoryReport>,
+        rss_file: Option<u64>,
+        vram: &[WorkerVram],
+    ) -> Verdict {
+        check(&self.expected, report, rss_file, vram)
     }
 
     pub async fn worker(&self, router: u32) -> Option<Worker> {
@@ -463,7 +797,7 @@ fn find_start(proc_root: &Path, pid: u32) -> Option<u64> {
     parent_and_start(&stat).map(|(_, start)| start)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StreamState {
     /// Incremented for each connection, so a report is never matched across
     /// a reconnect that may have missed events.
@@ -497,15 +831,29 @@ pub(super) struct Mark {
 }
 
 /// The latest memory report for one model, fed by [`watch_memory_reports`].
-pub(super) struct MemoryReports(watch::Sender<StreamState>);
+pub(super) struct MemoryReports {
+    state: watch::Sender<StreamState>,
+    /// The GPUs of the launch, whose `CUDA<k>` rows a report carries.
+    gpus: usize,
+}
 
 impl MemoryReports {
+    /// The reports of a launch on one GPU.
+    #[cfg(test)]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self(watch::channel(StreamState::default()).0))
+        Self::for_gpus(1)
+    }
+
+    /// The reports of a launch on `gpus` GPUs.
+    pub fn for_gpus(gpus: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: watch::channel(StreamState::default()).0,
+            gpus: gpus.max(1),
+        })
     }
 
     fn mark(&self) -> Mark {
-        let state = *self.0.borrow();
+        let state = self.state.borrow();
         Mark {
             connection: state.connection,
             loads: state.loads,
@@ -513,40 +861,40 @@ impl MemoryReports {
     }
 
     async fn wait_connected(&self, grace: Duration) {
-        let mut state = self.0.subscribe();
+        let mut state = self.state.subscribe();
         let _ = timeout(grace, state.wait_for(|state| state.connected)).await;
     }
 
     async fn report_after(&self, mark: Mark, grace: Duration) -> Option<MemoryReport> {
-        let mut state = self.0.subscribe();
+        let mut state = self.state.subscribe();
         let _ = timeout(
             grace,
             state.wait_for(|state| state.connection != mark.connection || state.loads > mark.loads),
         )
         .await;
-        let state = *self.0.borrow();
+        let state = self.state.borrow();
         (state.connection == mark.connection && state.loads > mark.loads && state.loaded)
-            .then_some(state.report)
+            .then(|| state.report.clone())
             .flatten()
     }
 
     async fn current(&self, grace: Duration) -> Option<MemoryReport> {
-        let mut state = self.0.subscribe();
+        let mut state = self.state.subscribe();
         let _ = timeout(
             grace,
             state.wait_for(|state| state.loaded || !state.connected),
         )
         .await;
-        let state = *self.0.borrow();
-        state.loaded.then_some(state.report).flatten()
+        let state = self.state.borrow();
+        state.loaded.then(|| state.report.clone()).flatten()
     }
 
     pub fn advances(&self) -> u64 {
-        self.0.borrow().advances
+        self.state.borrow().advances
     }
 
     fn connected(&self) {
-        self.0.send_modify(|state| {
+        self.state.send_modify(|state| {
             *state = StreamState {
                 connection: state.connection + 1,
                 connected: true,
@@ -558,7 +906,7 @@ impl MemoryReports {
     }
 
     fn disconnected(&self) {
-        self.0.send_modify(|state| {
+        self.state.send_modify(|state| {
             *state = StreamState {
                 connection: state.connection,
                 progress: state.progress,
@@ -569,7 +917,7 @@ impl MemoryReports {
     }
 
     fn status(&self, status: Option<Status>) {
-        self.0.send_modify(|state| match status {
+        self.state.send_modify(|state| match status {
             Some(Status::Loaded(report)) => {
                 state.loads += 1;
                 state.loaded = true;
@@ -598,7 +946,7 @@ impl MemoryReports {
 
     #[cfg(test)]
     fn snapshot(&self) -> StreamState {
-        *self.0.borrow()
+        self.state.borrow().clone()
     }
 }
 
@@ -609,10 +957,10 @@ enum Status {
     Other,
 }
 
-/// What one `/models/sse` event means for `model_id`: `None` for events about
-/// other models or of other kinds, `Some(None)` for an unreadable status
-/// change of this model.
-fn status_event(payload: &[u8], model_id: &str) -> Option<Option<Status>> {
+/// What one `/models/sse` event means for `model_id` on a launch with
+/// `gpus` GPUs: `None` for events about other models or of other kinds,
+/// `Some(None)` for an unreadable status change of this model.
+fn status_event(payload: &[u8], model_id: &str, gpus: usize) -> Option<Option<Status>> {
     #[derive(Deserialize)]
     struct Envelope {
         #[serde(default)]
@@ -642,7 +990,12 @@ fn status_event(payload: &[u8], model_id: &str) -> Option<Option<Status>> {
         return Some(None);
     };
     Some(Some(match change.data.status.as_str() {
-        "loaded" => Status::Loaded(change.data.memory.and_then(memory_report)),
+        "loaded" => Status::Loaded(
+            change
+                .data
+                .memory
+                .and_then(|memory| memory_report(memory, gpus)),
+        ),
         "loading" => Status::Loading(change.data.progress.and_then(load_progress)),
         _ => Status::Other,
     }))
@@ -674,7 +1027,12 @@ fn load_progress(progress: serde_json::Value) -> Option<Progress> {
     })
 }
 
-fn memory_report(memory: serde_json::Value) -> Option<MemoryReport> {
+/// The report of a launch on `gpus` GPUs. One GPU reads the `CUDA0` row
+/// alone, which a report without it put nothing on. Several read one row
+/// per GPU, `CUDA0` to `CUDA<gpus − 1>`, and a report with a missing, a
+/// repeated or a further `CUDA<k>` row is unreadable. A repeated `Host`
+/// row, or a repeated row of a GPU read, makes it unreadable too.
+fn memory_report(memory: serde_json::Value, gpus: usize) -> Option<MemoryReport> {
     #[derive(Deserialize)]
     struct Memory {
         devices: Vec<Device>,
@@ -684,25 +1042,51 @@ fn memory_report(memory: serde_json::Value) -> Option<MemoryReport> {
         kind: String,
         name: String,
         model: u64,
+        // Read leniently: a one-GPU load never needed them.
+        #[serde(default)]
+        context: serde_json::Value,
+        #[serde(default)]
+        compute: serde_json::Value,
     }
 
     let memory: Memory = serde_json::from_value(memory).ok()?;
-    let (mut gpu, mut host) = (None, None);
+    let gpus = gpus.max(1);
+    let mut rows: Vec<Option<ReportedBytes>> = vec![None; gpus];
+    let mut host = None;
     for device in memory.devices {
+        let bytes = ReportedBytes {
+            model: device.model,
+            context: device.context.as_u64(),
+            compute: device.compute.as_u64(),
+        };
         let slot = match (device.kind.as_str(), device.name.as_str()) {
-            ("device", "CUDA0") => &mut gpu,
             ("host", "Host") => &mut host,
+            ("device", name) => match cuda_index(name) {
+                Some(index) if index < gpus => &mut rows[index],
+                // A one-GPU launch reads CUDA0 alone, as it always did.
+                Some(_) if gpus > 1 => return None,
+                _ => continue,
+            },
             _ => continue,
         };
-        if slot.replace(device.model).is_some() {
+        if slot.replace(bytes).is_some() {
             return None;
         }
     }
-    // A report without a CUDA0 row placed nothing on the GPU.
+    if gpus > 1 && rows.iter().any(Option::is_none) {
+        return None;
+    }
     Some(MemoryReport {
-        gpu_model: gpu.unwrap_or(0),
-        host_model: host.unwrap_or(0),
+        devices: rows.into_iter().map(Option::unwrap_or_default).collect(),
+        host: host.unwrap_or_default(),
     })
+}
+
+/// `k` of a `CUDA<k>` device name, written without leading zeros.
+fn cuda_index(name: &str) -> Option<usize> {
+    let digits = name.strip_prefix("CUDA")?;
+    let index: usize = digits.parse().ok()?;
+    (index.to_string() == digits).then_some(index)
 }
 
 /// Splits a server-sent event stream into `data` payloads, holding at most
@@ -842,7 +1226,7 @@ async fn read_stream(
         for frame in frames.drain(..) {
             match frame {
                 Frame::Data(payload) => {
-                    if let Some(status) = status_event(&payload, &router.model_id) {
+                    if let Some(status) = status_event(&payload, &router.model_id, reports.gpus) {
                         reports.status(status);
                     }
                 }

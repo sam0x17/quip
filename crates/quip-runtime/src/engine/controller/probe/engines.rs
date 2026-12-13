@@ -11,8 +11,8 @@ use super::process_identity;
 use crate::{
     RuntimePaths,
     capacity::{
-        CapacityTarget, HostFact, InstancePolicy, ProbeEngine,
-        host::{DetectedGpus, GpuInventory, NvidiaSmi, SelectedGpu, linux::Fincore},
+        CapacityTarget, InstancePolicy, ProbeEngine, QuantizationCandidate,
+        host::{DetectedGpus, GpuInventory, NvidiaSmi, linux::Fincore},
         plan::{
             DeviceFree, InstanceCost, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement,
             QWEN4_MAC_INSTANCE_ESTIMATE, QuantizationInputs, VramModel, plan_quantization,
@@ -20,18 +20,19 @@ use crate::{
         probe::{
             EngineSpec, LinuxMeasurement, LinuxProbeInputs, LinuxSampler, LoadPrediction,
             MacMeasurement, MacProbeInputs, MacSampler, MeasureContext, Measured, Measurement,
-            OracleError, ProbeEngines, ProbeImage, RecallSession, RecallSpec, StartedEngine,
-            SystemClock, Watched,
+            OracleError, ProbeEngines, ProbeImage, ProbeSplit, RecallSession, RecallSpec,
+            SampledGpu, StartedEngine, SystemClock, Watched,
         },
         read_report,
     },
     engine::{
-        EnginePlan, ProbeGenerations,
-        llama::{self, LlamaOracle, ProbeRouter},
+        EnginePlan, ProbeGenerations, ProbeStartError,
+        llama::{self, LaunchedGpu, LlamaOracle, ProbeRouter},
+        llama_weights::GgufTier,
         omlx::{OmlxEngine, OmlxOracle},
     },
 };
-use quip_models::vision::ImageTokenProfile;
+use quip_models::{catalog::CatalogEntry, vision::ImageTokenProfile};
 use quip_types::{CapacityProbeRequest, CapacityScope};
 use std::{num::NonZeroU32, path::Path, sync::Arc};
 
@@ -63,9 +64,10 @@ impl Measurement for DaemonMeasurement {
 
 impl DaemonMeasurement {
     /// The measurement of `target` for `request` with probe engines of
-    /// `plan`. Managed llama.cpp's probe routers load on the first used GPU
-    /// of `gpus`, the inventory read with `target`, which its sampler
-    /// watches. Errors name what this host lacks.
+    /// `plan`. Managed llama.cpp's probe routers load on every used GPU of
+    /// `gpus`, the inventory read with `target`: every used GPU, in CUDA
+    /// order, which the GPU reader and the probe's sampler read. Errors
+    /// name what this host lacks.
     pub(in crate::engine) async fn new(
         plan: Arc<EnginePlan>,
         paths: &RuntimePaths,
@@ -154,57 +156,35 @@ impl DaemonMeasurement {
                         VramModel::for_tier(quant, ProjectorPlacement::Pinned, overhead)
                     })
                     .ok_or("the installed quantization has no GPU memory model")?;
-                let (gpu, qualified_gpu) =
-                    llama::probe_gpu(gpus.as_deref()).map_err(|error| error.to_string())?;
+                let launched =
+                    llama::probe_gpus(gpus.as_deref()).map_err(|error| error.to_string())?;
                 let model_limit = target.model_limit.unwrap_or(target.configured);
                 if request.full_context && model_limit < quip_types::FULL_CONTEXT_TOKENS {
                     return Err("This model cannot serve a 1,048,576-token window.".into());
                 }
-                let free_bytes = tokio::task::spawn_blocking({
-                    let gpu = gpu.clone();
-                    move || {
-                        NvidiaSmi::system().free_memory().ok().and_then(|rows| {
-                            rows.into_iter()
-                                .find(|row| row.uuid == gpu)
+                let uuids: Vec<String> = launched.iter().map(|gpu| gpu.uuid.clone()).collect();
+                // Every GPU's free memory, or nothing when one is unknown.
+                let free_bytes: Option<Vec<u64>> = tokio::task::spawn_blocking(move || {
+                    let rows = NvidiaSmi::system().free_memory().ok()?;
+                    uuids
+                        .iter()
+                        .map(|uuid| {
+                            rows.iter()
+                                .find(|row| &row.uuid == uuid)
                                 .and_then(|row| row.free_mib)
+                                .map(|mib| mib.saturating_mul(1 << 20))
                         })
-                    }
+                        .collect()
                 })
                 .await
                 .ok()
-                .flatten()
-                .map(|mib| mib.saturating_mul(1 << 20));
-                let selected = gpus.as_deref().and_then(|reading| {
-                    reading
-                        .selection
-                        .used
-                        .iter()
-                        .find(|used| used.device.uuid == gpu)
-                });
-                let quantizations = free_bytes.map_or_else(Vec::new, |free_bytes| {
-                    plan_quantization(
-                        ladder,
-                        &QuantizationInputs {
-                            devices: vec![DeviceFree {
-                                uuid: gpu.clone(),
-                                label: selected.map_or_else(
-                                    || HostFact::gpu_label(None, &gpu),
-                                    SelectedGpu::label,
-                                ),
-                                memory_total_mib: selected
-                                    .and_then(|used| used.device.memory_total_mib),
-                                free_bytes,
-                            }],
-                            // The model's own limit, never a pin, which a
-                            // split's counts would follow.
-                            model_limit: u64::from(entry.mac_profile.context_tokens),
-                            projector: ProjectorPlacement::Pinned,
-                            overhead,
-                            pipeline: PIPELINE_MODE,
-                        },
-                    )
-                    .candidates
-                });
+                .flatten();
+                let ProbeGpus {
+                    split,
+                    sampled,
+                    qualified_gpu,
+                    quantizations,
+                } = gpu_inputs(entry, tier, overhead, &launched, free_bytes)?;
                 let files = llama.weight_files();
                 let prediction = tokio::task::spawn_blocking(move || {
                     files.map(|files| LoadPrediction::measure(&Fincore::system(), &files))
@@ -234,6 +214,7 @@ impl DaemonMeasurement {
                     last_swap_out_bytes,
                     qualified_gpu,
                     partial_offload: request.allow_partial_offload,
+                    split,
                 };
                 let engines = LlamaProbeEngines {
                     plan: plan.clone(),
@@ -246,13 +227,78 @@ impl DaemonMeasurement {
                 };
                 Ok(Self::Linux(Box::new(LinuxMeasurement::new(
                     engines,
-                    LinuxSampler::system(gpu, Arc::new(SystemClock::new())),
+                    LinuxSampler::system(sampled, Arc::new(SystemClock::new())),
                     Arc::new(SystemClock::new()),
                     inputs,
                 ))))
             }
         }
     }
+}
+
+/// What a Linux probe takes from the GPUs it runs on.
+#[derive(Debug)]
+struct ProbeGpus {
+    /// The split the probe's routers launch with, which its search measures
+    /// a track of per GPU; `None` on one GPU.
+    split: Option<ProbeSplit>,
+    /// The GPUs its sampler reads, in CUDA order. A split names each GPU by
+    /// its label; one GPU is `the GPU`.
+    sampled: Vec<SampledGpu>,
+    /// Every GPU is a qualified model.
+    qualified_gpu: bool,
+    /// The planner's table of every tier, from each GPU's free memory.
+    quantizations: Vec<QuantizationCandidate>,
+}
+
+/// [`ProbeGpus`] for the installed `tier` of `entry` on `launched`, the
+/// probe's GPUs in CUDA order, with `free_bytes` each one's free memory,
+/// or `None` when one is unknown, which leaves the tier table empty.
+fn gpu_inputs(
+    entry: &CatalogEntry,
+    tier: GgufTier,
+    overhead: OverheadEstimate,
+    launched: &[LaunchedGpu],
+    free_bytes: Option<Vec<u64>>,
+) -> Result<ProbeGpus, String> {
+    let split = llama::probe_split(entry, tier.files, launched)?;
+    let sampled = launched
+        .iter()
+        .map(|gpu| SampledGpu {
+            uuid: gpu.uuid.clone(),
+            label: (launched.len() > 1).then(|| gpu.label.clone()),
+        })
+        .collect();
+    let quantizations = free_bytes.map_or_else(Vec::new, |free_bytes| {
+        plan_quantization(
+            quip_models::catalog::linux_ladder(entry),
+            &QuantizationInputs {
+                devices: launched
+                    .iter()
+                    .zip(free_bytes)
+                    .map(|(gpu, free_bytes)| DeviceFree {
+                        uuid: gpu.uuid.clone(),
+                        label: gpu.label.clone(),
+                        memory_total_mib: gpu.memory_total_mib,
+                        free_bytes,
+                    })
+                    .collect(),
+                // The model's own limit, never a pin, which a split's counts
+                // would follow.
+                model_limit: u64::from(entry.mac_profile.context_tokens),
+                projector: ProjectorPlacement::Pinned,
+                overhead,
+                pipeline: PIPELINE_MODE,
+            },
+        )
+        .candidates
+    });
+    Ok(ProbeGpus {
+        split,
+        sampled,
+        qualified_gpu: launched.iter().all(|gpu| gpu.qualified),
+        quantizations,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -366,8 +412,9 @@ pub(in crate::engine) struct LlamaProbeEngines {
     paths: RuntimePaths,
     run_id: String,
     spec: RecallSpec,
-    /// The inventory the probe read at its start, whose first used GPU
-    /// every router loads on.
+    /// The inventory the probe read at its start, on every used GPU of
+    /// which, in CUDA order, every router loads, and which the GPU reader
+    /// and the probe's sampler read.
     gpus: Option<Arc<DetectedGpus>>,
     probe: Option<ProbeGenerations>,
     router: Option<ProbeRouter>,
@@ -399,7 +446,10 @@ impl ProbeEngines for LlamaProbeEngines {
                 self.gpus.clone(),
             )
             .await
-            .map_err(backend)?;
+            .map_err(|error| match error {
+                ProbeStartError::Refused(refusal) => OracleError::Gpu(refusal),
+                error => backend(error),
+            })?;
         let oracle = router.oracle().map_err(backend)?;
         let pid = router.pid();
         let identity = engine_identity(pid, probe.directory());
@@ -425,5 +475,96 @@ impl ProbeEngines for LlamaProbeEngines {
         {
             eprintln!("quip: could not remove the llama.cpp probe directory: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rtx_4090(index: u32, uuid: &str, qualified: bool) -> LaunchedGpu {
+        LaunchedGpu {
+            uuid: uuid.into(),
+            label: format!("GPU {index} ({}…)", &uuid[..12]),
+            memory_total_mib: Some(24_564),
+            qualified,
+        }
+    }
+
+    fn inputs(launched: &[LaunchedGpu], free_bytes: Option<Vec<u64>>) -> ProbeGpus {
+        let entry =
+            quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+        let candidate = entry.linux_candidate;
+        let overhead = OverheadEstimate::find(
+            candidate.gguf_architecture,
+            candidate.backend_source_revision,
+        )
+        .unwrap();
+        gpu_inputs(
+            entry,
+            GgufTier::setup(entry),
+            overhead,
+            launched,
+            free_bytes,
+        )
+        .unwrap()
+    }
+
+    /// A probe on two GPUs measures the split its routers launch, 20 and 22
+    /// layer slots on two RTX 4090s, samples both GPUs by label in CUDA
+    /// order, plans its tiers from both GPUs' free memory, and calls the
+    /// GPU qualified only when both are. One GPU has no split and no label.
+    #[test]
+    fn a_probe_on_two_gpus_measures_their_split_and_samples_both() {
+        const FIRST: &str = "GPU-e97ced9a-61b4";
+        const SECOND: &str = "GPU-f3a81c52-07d9";
+        let two = [rtx_4090(0, FIRST, true), rtx_4090(1, SECOND, true)];
+        let free = Some(vec![24_066 << 20, 24_210 << 20]);
+        let gpus = inputs(&two, free.clone());
+        let split = gpus.split.expect("a split across two GPUs");
+        assert_eq!(split.counts, [20, 22]);
+        assert_eq!(
+            split
+                .devices
+                .iter()
+                .map(|gpu| (gpu.uuid.as_str(), gpu.label.as_str(), gpu.blocks.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (FIRST, "GPU 0 (GPU-e97ced9a…)", 0..20),
+                (SECOND, "GPU 1 (GPU-f3a81c52…)", 20..40),
+            ]
+        );
+        assert_eq!(
+            gpus.sampled,
+            [
+                SampledGpu {
+                    uuid: FIRST.into(),
+                    label: Some("GPU 0 (GPU-e97ced9a…)".into()),
+                },
+                SampledGpu {
+                    uuid: SECOND.into(),
+                    label: Some("GPU 1 (GPU-f3a81c52…)".into()),
+                },
+            ]
+        );
+        assert!(gpus.qualified_gpu);
+        assert!(!gpus.quantizations.is_empty());
+        // Without every GPU's free memory there is no tier table.
+        assert!(inputs(&two, None).quantizations.is_empty());
+        // One unqualified GPU makes the measurement's GPU unqualified.
+        let mixed = [rtx_4090(0, FIRST, true), rtx_4090(1, SECOND, false)];
+        assert!(!inputs(&mixed, free).qualified_gpu);
+
+        let one = inputs(&two[..1], Some(vec![24_066 << 20]));
+        assert_eq!(one.split, None);
+        assert_eq!(
+            one.sampled,
+            [SampledGpu {
+                uuid: FIRST.into(),
+                label: None,
+            }]
+        );
+        assert!(one.qualified_gpu);
+        assert!(!one.quantizations.is_empty());
     }
 }

@@ -10,6 +10,13 @@
 //! the other placement signals are missing. The record is a measurement, not
 //! a prediction; with none, nothing is compared.
 //!
+//! A launch split across several GPUs records each GPU's worker VRAM and
+//! free memory as its own record of the same format, keyed
+//! `{preset}#cuda{k}` for the GPU at CUDA index `k` and written with one
+//! timestamp, so a build that reads only one GPU's records keeps them as
+//! presets it never matches. The split's last full load is used only when
+//! every GPU's record is there with the same timestamp.
+//!
 //! Only this engine's lease holder writes the file. A file from a newer
 //! format is left untouched, and an unreadable one is replaced.
 
@@ -64,59 +71,108 @@ enum Stored {
     Newer,
 }
 
-/// The last full load of one preset and context, read once when the engine
-/// starts and replaced after each full load.
+/// The last full load of one preset and context on each GPU of the launch,
+/// read once when the engine starts and replaced after each full load.
 pub(super) struct ExpectedVram {
     directory: PathBuf,
-    preset: String,
+    /// The record key of each GPU, in CUDA order.
+    keys: Vec<String>,
     context_tokens: u32,
-    last: Mutex<Option<FullLoad>>,
+    last: Mutex<Option<Vec<FullLoad>>>,
 }
 
 impl ExpectedVram {
-    /// `directory` is the private engine lease directory.
-    pub fn open(directory: &Path, preset: String, context_tokens: u32) -> Self {
+    /// `directory` is the private engine lease directory, and the launch
+    /// uses `gpus` GPUs.
+    pub fn open(directory: &Path, preset: String, context_tokens: u32, gpus: usize) -> Self {
+        let keys = keys(&preset, gpus);
         let last = match read(directory) {
-            Stored::Current(records) => records
-                .iter()
-                .find(|record| record.preset == preset && record.context_tokens == context_tokens)
-                .map(|record| FullLoad {
-                    worker_mib: record.worker_mib,
-                    free_after_mib: record.free_after_mib,
-                }),
+            Stored::Current(records) => group(&records, &keys, context_tokens),
             Stored::Missing | Stored::Newer => None,
         };
         Self {
             directory: directory.to_owned(),
-            preset,
+            keys,
             context_tokens,
             last: Mutex::new(last),
         }
     }
 
-    pub fn last(&self) -> Option<FullLoad> {
-        *self.last.lock().expect("expected VRAM mutex")
+    /// The last full load on each GPU, in CUDA order.
+    pub fn last(&self) -> Option<Vec<FullLoad>> {
+        self.last.lock().expect("expected VRAM mutex").clone()
     }
 
-    /// Replace the record after a full load. A failed write keeps the new
-    /// value for this engine and is reported in the service log.
-    pub async fn record(&self, load: FullLoad) {
-        if self.last.lock().expect("expected VRAM mutex").replace(load) == Some(load) {
+    /// Replace the records after a full load, given for each GPU in CUDA
+    /// order; a load that does not cover every GPU is not recorded. A
+    /// failed write keeps the new value for this engine and is reported in
+    /// the service log.
+    pub async fn record(&self, loads: Vec<FullLoad>) {
+        if loads.len() != self.keys.len() {
             return;
         }
-        let directory = self.directory.clone();
-        let record = Record {
-            preset: self.preset.clone(),
-            context_tokens: self.context_tokens,
-            worker_mib: load.worker_mib,
-            free_after_mib: load.free_after_mib,
-            recorded_at_ms: crate::now_ms(),
+        let records = {
+            let mut last = self.last.lock().expect("expected VRAM mutex");
+            if last.as_ref() == Some(&loads) {
+                return;
+            }
+            let recorded_at_ms = crate::now_ms();
+            let records = self
+                .keys
+                .iter()
+                .zip(&loads)
+                .map(|(preset, load)| Record {
+                    preset: preset.clone(),
+                    context_tokens: self.context_tokens,
+                    worker_mib: load.worker_mib,
+                    free_after_mib: load.free_after_mib,
+                    recorded_at_ms,
+                })
+                .collect();
+            *last = Some(loads);
+            records
         };
-        let written = tokio::task::spawn_blocking(move || write(&directory, record)).await;
+        let directory = self.directory.clone();
+        let written = tokio::task::spawn_blocking(move || write(&directory, records)).await;
         if let Ok(Err(error)) | Err(error) = written.map_err(|error| error.to_string()) {
             eprintln!("quip: could not record the llama.cpp worker's GPU memory: {error}");
         }
     }
+}
+
+/// The record key of each of `gpus` GPUs: the preset itself on one GPU, and
+/// `{preset}#cuda{k}` for each GPU of a split. A digest never holds `#`.
+fn keys(preset: &str, gpus: usize) -> Vec<String> {
+    if gpus <= 1 {
+        return vec![preset.to_owned()];
+    }
+    (0..gpus).map(|k| format!("{preset}#cuda{k}")).collect()
+}
+
+/// The full load `records` hold for every key at `context_tokens`, when
+/// each key has a record and all were written together.
+fn group(records: &[Record], keys: &[String], context_tokens: u32) -> Option<Vec<FullLoad>> {
+    let found: Vec<&Record> = keys
+        .iter()
+        .map(|key| {
+            records
+                .iter()
+                .find(|record| &record.preset == key && record.context_tokens == context_tokens)
+        })
+        .collect::<Option<_>>()?;
+    let first = found.first()?.recorded_at_ms;
+    found
+        .iter()
+        .all(|record| record.recorded_at_ms == first)
+        .then(|| {
+            found
+                .iter()
+                .map(|record| FullLoad {
+                    worker_mib: record.worker_mib,
+                    free_after_mib: record.free_after_mib,
+                })
+                .collect()
+        })
 }
 
 fn read(directory: &Path) -> Stored {
@@ -139,15 +195,21 @@ fn read(directory: &Path) -> Stored {
     }
 }
 
-fn write(directory: &Path, record: Record) -> Result<(), String> {
+/// Replace the records of the same presets and contexts as `records`,
+/// written together, keeping the most recent [`MAX_RECORDS`].
+fn write(directory: &Path, records: Vec<Record>) -> Result<(), String> {
     let mut loads = match read(directory) {
         Stored::Current(loads) => loads,
         Stored::Missing => Vec::new(),
         Stored::Newer => return Ok(()),
     };
-    loads
-        .retain(|old| (&old.preset, old.context_tokens) != (&record.preset, record.context_tokens));
-    loads.insert(0, record);
+    loads.retain(|old| {
+        !records
+            .iter()
+            .any(|new| (&old.preset, old.context_tokens) == (&new.preset, new.context_tokens))
+    });
+    loads.splice(0..0, records);
+    // A stable sort keeps the records written together side by side.
     loads.sort_by_key(|load| std::cmp::Reverse(load.recorded_at_ms));
     loads.truncate(MAX_RECORDS);
     let bytes = serde_json::to_vec(&RecordsFile {

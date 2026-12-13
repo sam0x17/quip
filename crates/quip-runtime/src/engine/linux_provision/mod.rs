@@ -203,7 +203,7 @@ pub fn installed(root: &Path) -> Result<Option<LinuxEnvironment>, ProvisionError
 /// Stand sparse files of the pinned sizes in for a provisioned generation
 /// under `root` and publish its receipt, as provisioning would after
 /// extraction. Nothing in it can run.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn sparse_installed_fixture(root: &Path) -> LinuxEnvironment {
     use std::os::unix::fs::OpenOptionsExt;
     let pins = Pins::load().unwrap();

@@ -182,11 +182,13 @@ pub fn plan_mac_instances(inputs: &MacInstanceInputs) -> InstancePlan {
 
 /// Linux runs one instance with one inference slot on every host. `model`
 /// and `free_bytes` name the second copy's shortfall when they are known;
-/// `context_tokens` is the one instance's predicted ceiling.
+/// `context_tokens` is the one instance's predicted ceiling, and `gpus` the
+/// GPUs its one copy is split across by layers.
 pub fn plan_linux_instances(
     model: Option<&VramModel>,
     free_bytes: Option<u64>,
     context_tokens: Option<u64>,
+    gpus: usize,
 ) -> InstancePlan {
     let second = match (model, free_bytes) {
         (Some(model), Some(free)) => format!(
@@ -200,9 +202,16 @@ pub fn plan_linux_instances(
         ),
         _ => "A second resident copy would need the GPU memory of a whole second model.".into(),
     };
-    let reasons = vec![
+    let shape = if gpus > 1 {
+        format!(
+            "One copy is split by layers across {gpus} GPUs; a copy per GPU is not supported yet."
+        )
+    } else {
         "One llama.cpp router drives one GPU; instances on several GPUs are not supported yet."
-            .to_owned(),
+            .to_owned()
+    };
+    let reasons = vec![
+        shape,
         second.clone(),
         "Each instance keeps one inference slot (--parallel 1): several slots would share one \
          KV cache, which breaks the one-request context window that compaction and capacity \

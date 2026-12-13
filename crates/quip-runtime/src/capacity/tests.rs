@@ -55,6 +55,29 @@ fn llama_target(context: Option<u32>) -> CapacityTarget {
     .unwrap()
 }
 
+#[test]
+fn full_context_binds_the_legacy_gpu_even_if_the_normal_profile_omits_it() {
+    let mut target = llama_target(None);
+    let mut trial_profiles = Vec::new();
+    for id in [
+        "GPU-00000000-0000-0000-0000-000000000001",
+        "GPU-00000000-0000-0000-0000-000000000002",
+    ] {
+        target.gpus = GpuFacts::Known(host::inventory::GpuSetFacts {
+            listed: 1,
+            legacy: Some(id.into()),
+            used: vec![id.into()],
+            memory_total_mib: vec![Some(24_564)],
+        });
+        assert!(target.gpus.token().is_none());
+        let profile = target.full_context_profile();
+        assert!(profile.backend_revision.contains(" fit:"));
+        assert!(profile.backend_revision.contains(" gpus:1-"));
+        trial_profiles.push(profile);
+    }
+    assert_ne!(trial_profiles[0], trial_profiles[1]);
+}
+
 /// The tier setup installs for the default Linux model.
 fn setup_tier() -> GgufTier {
     GgufTier::setup(
@@ -432,6 +455,84 @@ fn partial_offload_lets_a_pin_exceed_the_full_offload_measurement() {
     // Without the setting the pin is clamped to the measurement.
     let full = llama_target(Some(262_144));
     assert_eq!(full.resolve_lookup(matched(&full, 184_320)).limit, 184_320);
+}
+
+/// A measurement across several GPUs says how many; one on fewer of them
+/// than the launch uses is a provisional floor that says so, for an
+/// automatic context only and only above the fallback.
+#[test]
+fn a_measurement_names_the_gpus_it_spans_and_a_floor_says_it_is_provisional() {
+    use host::gpu::tests::{FIRST, SECOND};
+    let split = |context: Option<u32>| {
+        let managed = ManagedLlamaSettings {
+            context_tokens: context,
+            ..ManagedLlamaSettings::default()
+        };
+        let set = GpuSetFacts {
+            listed: 2,
+            legacy: Some(FIRST.into()),
+            used: vec![FIRST.into(), SECOND.into()],
+            memory_total_mib: vec![Some(24_564); 2],
+        };
+        CapacityTarget::llama(
+            &managed,
+            setup_tier(),
+            &HostFacts::detect(),
+            true,
+            &GpuFacts::Known(set),
+        )
+        .unwrap()
+    };
+    let automatic = split(None);
+    let measured = automatic.resolve_lookup(matched(&automatic, 765_952));
+    assert_eq!((measured.limit, measured.gpus), (765_952, 2));
+    assert_eq!(measured.cause(), "measured on 2026-12-09 across 2 GPUs");
+    let pinned = split(Some(1_000_000));
+    assert_eq!(
+        pinned.resolve_lookup(matched(&pinned, 765_952)).cause(),
+        "context pin with partial offload; measured 765,952 on 2026-12-09 across 2 GPUs with \
+         the model entirely on the GPUs"
+    );
+    // One GPU is not named.
+    let single = llama_target(None);
+    let measured = single.resolve_lookup(matched(&single, 184_320));
+    assert_eq!(
+        (measured.gpus, measured.cause().as_str()),
+        (1, "measured on 2026-12-09")
+    );
+
+    let floor = SubsetFloor {
+        tokens: 184_320,
+        measured_at_ms: MEASURED_AT,
+        gpus: 1,
+    };
+    let floored = automatic.resolve_with_floor(ReceiptLookup::Missing, Some(floor));
+    assert_eq!((floored.limit, floored.floor), (184_320, Some(floor)));
+    assert!(!floored.conservative());
+    assert_eq!(
+        floored.reason(),
+        "measured on 2026-12-09 on 1 GPU; provisional across 2 GPUs until a probe measures \
+         them; configured 1,048,576"
+    );
+    assert_eq!(
+        floored.raise_hint(),
+        "Raising it requires a capacity measurement or a context_tokens pin in the backend \
+         settings."
+    );
+    // Without a measurement a floor drops back to the fallback; it never
+    // lowers a ceiling, outlasts a measurement or moves a pin.
+    let without = floored.without_measurement();
+    assert_eq!((without.limit, without.floor), (32_768, None));
+    let low = SubsetFloor {
+        tokens: 32_768,
+        ..floor
+    };
+    let fallback = automatic.resolve_with_floor(ReceiptLookup::Missing, Some(low));
+    assert_eq!((fallback.limit, fallback.floor), (32_768, None));
+    let receipt = automatic.resolve_with_floor(matched(&automatic, 765_952), Some(floor));
+    assert_eq!((receipt.limit, receipt.floor), (765_952, None));
+    let pin = pinned.resolve_with_floor(ReceiptLookup::Missing, Some(floor));
+    assert_eq!((pin.limit, pin.floor), (1_000_000, None));
 }
 
 #[test]
@@ -914,8 +1015,47 @@ fn only_a_set_other_than_the_legacy_gpu_adds_the_set_token() {
         plain
     );
     let pair = [rtx_4090(SECOND), rtx_4090(FIRST)];
-    assert_eq!(revision(&pair, &GpuChoice::All), plain);
     assert_eq!(revision(&pair, &GpuChoice::listed([FIRST])), plain);
+    // Both GPUs: the set token, and the preset of the split across them.
+    let entry =
+        quip_models::catalog::catalog_entry(&ManagedLlamaSettings::default().model).unwrap();
+    let devices: Vec<_> = [FIRST, SECOND]
+        .into_iter()
+        .map(|uuid| plan::split::SplitDevice {
+            uuid: uuid.into(),
+            memory_total_mib: 24_564,
+        })
+        .collect();
+    let layout =
+        crate::engine::llama::GpuLayout::for_tier(entry, setup_tier().files, &devices).unwrap();
+    let split = crate::engine::llama::capacity_preset_digest(entry.id, setup_tier().files, &layout);
+    let (prefix, _) = plain.rsplit_once(" preset:").unwrap();
+    assert_eq!(
+        revision(&pair, &GpuChoice::All),
+        format!("{prefix} preset:{} gpus:2-01d2998b", short_digest(&split))
+    );
+    assert_ne!(
+        revision(&pair, &GpuChoice::All),
+        format!("{plain} gpus:2-01d2998b")
+    );
+    // A split cannot be planned without each GPU's total memory, and
+    // neither launches. (Eligibility never uses such a GPU.)
+    let unknown_total = GpuSetFacts {
+        listed: 2,
+        legacy: Some(FIRST.into()),
+        used: vec![FIRST.into(), SECOND.into()],
+        memory_total_mib: vec![Some(24_564), None],
+    };
+    assert!(
+        CapacityTarget::llama(
+            &ManagedLlamaSettings::default(),
+            setup_tier(),
+            &HostFacts::detect(),
+            false,
+            &GpuFacts::Known(unknown_total),
+        )
+        .is_none()
+    );
     assert_eq!(
         revision(&pair, &GpuChoice::listed([SECOND])),
         format!("{plain} gpus:1-152447ce")

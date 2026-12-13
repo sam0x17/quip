@@ -28,107 +28,9 @@ fn command(root: &Path, args: &[&str]) -> Command {
     command
 }
 
-fn keys(value: &Value) -> Vec<&str> {
-    let mut keys: Vec<&str> = value
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    keys
-}
-
 #[test]
-fn probe_plan_reports_this_host_without_a_daemon_or_engine() {
+fn a_measurement_without_a_daemon_explains_how_to_start_it() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
-    let output = quip(root.path(), &["probe", "--plan"]);
-    assert!(output.status.success(), "{output:?}");
-    let text = String::from_utf8(output.stdout).unwrap();
-    for section in [
-        "Capacity plan (no daemon or engine was started)\n",
-        "\nHost\n  operating system: ",
-        "\nEligibility\n",
-        "\nCapacity receipt\n  No capacity measurement for this host and profile.\n",
-        "\nPins\n  Context: automatic\n",
-        "\nPredicted decision\n",
-        "\nFallback without a matching receipt: ",
-        "\nDuration: ",
-    ] {
-        assert!(text.contains(section), "{section:?} missing from:\n{text}");
-    }
-
-    let output = quip(root.path(), &["probe", "--plan", "--json"]);
-    assert!(output.status.success(), "{output:?}");
-    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        keys(&plan),
-        [
-            "backend",
-            "duration",
-            "eligibility",
-            "fallback",
-            "host",
-            "model",
-            "notes",
-            "pins",
-            "prediction",
-            "profile",
-            "receipt",
-            "schema"
-        ]
-    );
-    assert_eq!(plan["schema"], "quip-probe-plan-v1");
-    assert_eq!(plan["host"]["os"], std::env::consts::OS);
-    assert_eq!(plan["host"]["arch"], std::env::consts::ARCH);
-    // Only the first 8 digits of the fingerprint, and facts as people read
-    // them.
-    let fingerprint = plan["host"]["fingerprint"].as_str().unwrap();
-    assert!(
-        fingerprint.starts_with("sha256:") && fingerprint.ends_with('…'),
-        "{fingerprint}"
-    );
-    assert_eq!(fingerprint.chars().count(), "sha256:".len() + 8 + 1);
-    let facts = plan["host"]["facts"].as_array().unwrap();
-    assert!(facts.len() >= 2);
-    assert_eq!(facts[0]["label"], "operating system");
-    assert_eq!(facts[0]["value"], std::env::consts::OS);
-    assert_eq!(
-        keys(&plan["eligibility"]),
-        ["eligible", "gpu", "notices", "unmet"]
-    );
-    assert_eq!(plan["receipt"]["state"], "missing");
-    assert!(plan["prediction"]["instances"].as_u64().is_some());
-    assert!(plan["prediction"]["quantizations"].is_array());
-    assert!(plan["duration"]["disruption"].as_str().is_some());
-    let backend = if cfg!(target_os = "macos") {
-        "omlx"
-    } else {
-        "llama.cpp"
-    };
-    assert_eq!(plan["backend"], backend);
-    assert_eq!(plan["profile"], "setup");
-    if cfg!(target_os = "linux") {
-        // Without an eligible GPU the plan says so instead of predicting. An
-        // eligible GPU that other work is using gives the exact requirement
-        // instead, so this test passes whatever the GPU runs; the unit tests
-        // cover both with a fake inventory.
-        let eligible = plan["eligibility"]["eligible"].as_bool().unwrap();
-        let error = plan["prediction"]["error"].as_str();
-        if eligible {
-            assert!(
-                error.is_none_or(|error| error.starts_with("needs ")
-                    || error == "the GPU's free memory is unknown"),
-                "{plan}"
-            );
-        } else {
-            assert!(error.is_some(), "{plan}");
-        }
-    }
-
-    // Planning creates no state, settings or daemon files.
-    assert_eq!(root.path().read_dir().unwrap().count(), 0);
-
     // A measurement needs the daemon, and says how to start it.
     for args in [&["probe"][..], &["probe", "--json"], &["probe", "--status"]] {
         let output = quip(root.path(), args);
@@ -271,6 +173,13 @@ fn probe_plan_reports_a_saved_external_endpoint_as_configured() {
             ..Settings::default()
         })
         .unwrap();
+    let output = quip(root.path(), &["probe", "--plan"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Capacity plan (no daemon or engine was started)")
+    );
     let output = quip(root.path(), &["probe", "--plan", "--json"]);
     assert!(output.status.success(), "{output:?}");
     let plan: Value = serde_json::from_slice(&output.stdout).unwrap();

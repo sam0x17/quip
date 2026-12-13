@@ -8,7 +8,7 @@
 
 use super::{
     Control, GpuRead, Router,
-    gpu::{ComputeApp, GpuState},
+    gpu::{ComputeApp, DeviceState, GpuState},
 };
 use serde_json::{Value, json};
 use std::{
@@ -175,6 +175,11 @@ pub(super) struct FakeProc {
 /// holds its VRAM from the start of a load until it exits.
 #[derive(Clone, Debug)]
 pub(super) struct FakeGpu {
+    pub uuid: String,
+    /// The index `nvidia-smi` shows.
+    pub index: Option<u32>,
+    /// The driver no longer lists the GPU.
+    pub unlisted: bool,
     /// Free GPU memory with no worker and no other user.
     pub idle_free_mib: u64,
     /// The VRAM of every worker, or `None` when the driver does not report
@@ -186,9 +191,59 @@ pub(super) struct FakeGpu {
     pub non_compute_mib: u64,
     /// `memory.total`, when the driver reports it.
     pub total_mib: Option<u64>,
+    /// The host's available memory; only the first GPU's counts.
     pub available_ram_kib: u64,
-    /// Fail every reading, as when `nvidia-smi` is missing.
+    /// Fail every reading, as when `nvidia-smi` is missing; only the first
+    /// GPU's counts.
     pub unreadable: bool,
+}
+
+impl FakeGpu {
+    /// The GPU `nvidia-smi` lists at `index`, whose UUID starts
+    /// `GPU-0000000<index>`, idle as [`FakeGpu::default`].
+    pub fn at(index: u32) -> Self {
+        Self {
+            uuid: format!("GPU-{index:08x}-2345-6789-abcd-ef0123456789"),
+            index: Some(index),
+            ..Self::default()
+        }
+    }
+
+    /// This GPU as one reading shows it, with the model's worker, when it
+    /// runs, as process `worker`.
+    fn device(&self, worker: Option<u32>) -> DeviceState {
+        if self.unlisted {
+            return DeviceState {
+                uuid: self.uuid.clone(),
+                index: self.index,
+                unlisted: true,
+                ..DeviceState::default()
+            };
+        }
+        let owned: Vec<_> = worker
+            .map(|pid| ComputeApp {
+                pid,
+                name: Some("llama-server".into()),
+                used_mib: self.worker_mib,
+            })
+            .into_iter()
+            .collect();
+        let held = owned
+            .iter()
+            .chain(&self.foreign)
+            .filter_map(|app| app.used_mib)
+            .sum::<u64>()
+            + self.non_compute_mib;
+        DeviceState {
+            uuid: self.uuid.clone(),
+            index: self.index,
+            unlisted: false,
+            free_mib: self.idle_free_mib.saturating_sub(held),
+            total_mib: self.total_mib,
+            owned,
+            foreign: self.foreign.clone(),
+        }
+    }
 }
 
 /// The 184,320-token full load on the RTX 4090: the worker held 22,944 MiB
@@ -199,6 +254,9 @@ pub(super) const FREE_AFTER_MIB: u64 = 1_122;
 impl Default for FakeGpu {
     fn default() -> Self {
         Self {
+            uuid: "GPU-00000000-2345-6789-abcd-ef0123456789".into(),
+            index: Some(0),
+            unlisted: false,
             idle_free_mib: WORKER_MIB + FREE_AFTER_MIB,
             worker_mib: Some(WORKER_MIB),
             foreign: Vec::new(),
@@ -246,7 +304,10 @@ pub(super) struct RouterState {
     pub workers: Vec<u32>,
     pub proc: Option<FakeProc>,
     pub sse_connections: usize,
+    /// The first GPU, `CUDA0`, and the host.
     pub gpu: FakeGpu,
+    /// The other GPUs of a split, in CUDA order.
+    pub more_gpus: Vec<FakeGpu>,
     /// GPU readings taken so far.
     pub gpu_reads: usize,
 }
@@ -257,29 +318,13 @@ impl RouterState {
         if gpu.unreadable {
             return Err("nvidia-smi is unavailable".into());
         }
-        let owned: Vec<_> = self
-            .model
-            .as_ref()
-            .and_then(Child::id)
-            .map(|pid| ComputeApp {
-                pid,
-                name: Some("llama-server".into()),
-                used_mib: gpu.worker_mib,
-            })
-            .into_iter()
-            .collect();
-        let held = owned
-            .iter()
-            .chain(&gpu.foreign)
-            .filter_map(|app| app.used_mib)
-            .sum::<u64>()
-            + gpu.non_compute_mib;
+        let worker = self.model.as_ref().and_then(Child::id);
         Ok(GpuState {
             available_ram_kib: gpu.available_ram_kib,
-            free_mib: gpu.idle_free_mib.saturating_sub(held),
-            total_mib: gpu.total_mib,
-            owned,
-            foreign: gpu.foreign.clone(),
+            devices: std::iter::once(gpu)
+                .chain(&self.more_gpus)
+                .map(|gpu| gpu.device(worker))
+                .collect(),
         })
     }
 }
@@ -314,6 +359,7 @@ impl Default for RouterState {
             proc: None,
             sse_connections: 0,
             gpu: FakeGpu::default(),
+            more_gpus: Vec::new(),
             gpu_reads: 0,
         }
     }
@@ -346,6 +392,104 @@ pub(super) fn memory(gpu_model: u64, host_model: u64) -> Value {
             {"kind": "host", "name": "Host", "model": host_model, "context": 0, "compute": 71_056_704},
         ],
     })
+}
+
+/// The pinned Q3_K_M weights' layer layout.
+pub(super) fn q3_layout() -> &'static quip_models::catalog::LayerLayout {
+    let entry =
+        quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+    quip_models::catalog::linux_model_files(entry)
+        .weights_bytes
+        .layer_layout
+        .unwrap()
+}
+
+/// The weight bytes each GPU of a Q3_K_M split into `counts` slots holds
+/// after a full load: its blocks, and the output layer on the last.
+pub(super) fn split_shares(counts: &[u32]) -> Vec<u64> {
+    let layout = q3_layout();
+    let mut start = 0;
+    counts
+        .iter()
+        .map(|&count| {
+            let bytes = (start..start + count)
+                .map(|slot| layout.slot_bytes(slot))
+                .sum();
+            start += count;
+            bytes
+        })
+        .collect()
+}
+
+/// Each GPU's part of a Q3_K_M split into `counts` slots with full
+/// offload in Quip's pipeline mode, as the split planner gives it.
+pub(super) fn split_loads(counts: &[u32]) -> Vec<crate::capacity::plan::vram::DeviceLoad> {
+    split_loads_in(counts, crate::capacity::plan::split::PIPELINE_MODE)
+}
+
+/// [`split_loads`] in pipeline mode `mode`.
+pub(super) fn split_loads_in(
+    counts: &[u32],
+    mode: crate::capacity::plan::split::PipelineMode,
+) -> Vec<crate::capacity::plan::vram::DeviceLoad> {
+    let layout = q3_layout();
+    let slots = layout.slots();
+    let mut start = 0;
+    counts
+        .iter()
+        .enumerate()
+        .map(|(index, &count)| {
+            let run = start..start + count;
+            start += count;
+            crate::capacity::plan::vram::DeviceLoad {
+                block_bytes: run
+                    .clone()
+                    .filter(|slot| slot + 1 < slots)
+                    .map(|slot| layout.slot_bytes(slot))
+                    .sum(),
+                attention_blocks: run.clone().filter(|slot| layout.holds_kv(*slot)).count() as u32,
+                projector: index == 0,
+                output: run.end == slots,
+                split: Some(mode),
+            }
+        })
+        .collect()
+}
+
+/// The `memory` object a full load of the Q3_K_M weights split into
+/// `counts` slots at `context` tokens reports: a row per GPU with its share
+/// of the weights, the KV cache of its attention blocks and a compute
+/// buffer, and the `Host` row with the host-side weights and the compute
+/// bytes the two-GPU qualification measured for `copies` copies of the
+/// graph inputs, four with pipeline parallelism and one without it.
+pub(super) fn split_memory(counts: &[u32], context: u64, copies: u64) -> Value {
+    use crate::capacity::plan::split::{
+        HOST_COPY_BYTES_PER_TOKEN, HOST_COPY_FIXED_BYTES, HOST_INPUT_FIXED_BYTES,
+    };
+    let layout = q3_layout();
+    let mut start = 0;
+    let mut devices: Vec<Value> = counts
+        .iter()
+        .zip(split_shares(counts))
+        .enumerate()
+        .map(|(index, (&count, model))| {
+            let attention = (start..start + count)
+                .filter(|slot| layout.holds_kv(*slot))
+                .count() as u64;
+            start += count;
+            json!({
+                "kind": "device", "name": format!("CUDA{index}"), "model": model,
+                "context": attention * 2_560 * context, "compute": 417_836_672,
+            })
+        })
+        .collect();
+    devices.push(json!({
+        "kind": "host", "name": "Host", "model": 12_060_602_368_u64, "context": 0,
+        "compute": copies * HOST_COPY_BYTES_PER_TOKEN * context
+            + HOST_INPUT_FIXED_BYTES
+            + (copies - 1) * HOST_COPY_FIXED_BYTES,
+    }));
+    json!({"n_ctx": context, "devices": devices})
 }
 
 impl FakeRouter {
