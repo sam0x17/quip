@@ -99,6 +99,12 @@ impl AgentTables {
         match limit {
             Some(limit) => {
                 let bound = limit.agents;
+                // When either side pins the root limit, take the lower
+                // bound even on a single slot. A partial read must never
+                // widen the last complete policy as the engine changes.
+                if agents.root_fan_out.is_some() || bound.root_fan_out.is_some() {
+                    agents.root_fan_out = Some(agents.root_children(1).min(bound.root_children(1)));
+                }
                 agents.max_fan_out = agents.max_fan_out.min(bound.max_fan_out);
                 agents.max_depth = agents.max_depth.min(bound.max_depth);
                 agents.permissions = agents.permissions.intersect(bound.permissions);
@@ -110,6 +116,7 @@ impl AgentTables {
             }
             None => {
                 agents.max_fan_out = NonZeroU16::MIN;
+                agents.root_fan_out = Some(NonZeroU16::MIN);
                 agents.max_depth = NonZeroU16::MIN;
                 let permissions = &mut agents.permissions;
                 permissions.files = AgentFileAccess::None;
@@ -967,6 +974,66 @@ mod tests {
         store.start_with(started);
         edit(&root, &typo);
         assert_eq!(permissions(&store.load_agents()), AgentPermissions::FULL);
+    }
+
+    #[test]
+    fn root_fan_out_preserves_legacy_limits_and_never_widens_on_an_incomplete_read() {
+        let default = AgentSettings::default();
+        assert!(
+            !toml_edit::ser::to_string(&default)
+                .unwrap()
+                .contains("root_fan_out")
+        );
+        for (sequences, children, descendants) in [
+            (1, 4, 20),
+            (2, 4, 20),
+            (4, 8, 20),
+            (8, 16, 20),
+            (16, 32, 32),
+            (64, 32, 64),
+        ] {
+            assert_eq!(default.root_children(sequences).get(), children);
+            assert_eq!(
+                AgentSettings::root_descendants(sequences).get(),
+                descendants
+            );
+        }
+        let lower = WIDE.replace("max_fan_out = 8", "max_fan_out = 2");
+        assert_eq!(tables(&agents(&lower)).agents.root_children(16).get(), 2);
+        let wide = tables(&agents(WIDE)).agents;
+        assert_eq!(wide.root_children(1).get(), 8);
+        assert_eq!(wide.root_children(8).get(), 16);
+        let pinned = format!("{WIDE}root_fan_out = 3\n");
+        let settings = tables(&agents(&pinned)).agents;
+        assert_eq!(settings.root_children(16).get(), 3);
+        let saved = toml_edit::ser::to_string(&settings).unwrap();
+        assert_eq!(
+            toml_edit::de::from_str::<AgentSettings>(&saved).unwrap(),
+            settings
+        );
+        let unknown = format!("{WIDE}root_fan_ou = 9\n");
+        assert_eq!(
+            tables(&after(&pinned, &unknown))
+                .agents
+                .root_children(16)
+                .get(),
+            3
+        );
+        let raised = format!("{WIDE}root_fan_out = 16\nunknown = true\n");
+        assert_eq!(
+            tables(&after(&lower, &raised))
+                .agents
+                .root_children(8)
+                .get(),
+            2
+        );
+        assert_eq!(tables(&agents(&raised)).agents.root_children(8).get(), 1);
+        for n in [0, 65] {
+            assert!(matches!(
+                agents(&format!("{WIDE}root_fan_out = {n}\n")),
+                AgentsRead::Held(_)
+            ));
+        }
     }
 
     #[test]

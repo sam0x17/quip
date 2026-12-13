@@ -82,6 +82,15 @@ On December 13, the Linux container ran the command replay and restart tests wit
 
 The daemon fixtures also exercise competing starts, state and configuration binding, interrupted settings replacement, isolated malformed frames and eight clients racing to rename the same session. A full journal, blob store, environment directory or settings directory reports the affected area without exposing paths. Tests inject write failures, limit SQLite pages and verify recovery after space returns. The remaining failure cases, including the real small-volume run, still need qualification.
 
+### Child limits
+
+The root chat can set a direct child limit separately from the limit
+for agents below it. The store tests fill a 32-place tree across two
+depths and check that a new assignment and a redirect both refuse the
+next place. The settings editor accepts an explicit limit and a blank
+field restores Automatic. Parallel model execution still needs validation
+with the chosen engine plan.
+
 ### Foundation checks
 
 Session RPC v1 has a [wire guide](rpc.md), [scripted exchanges](../fixtures/rpc/v1)

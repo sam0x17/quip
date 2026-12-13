@@ -992,6 +992,7 @@ untrusted_content = "prompt"
         for other in [
             "agents.max_depth",
             "agents.max_fan_out",
+            "agents.root_fan_out",
             "agents.default_workspace",
             "agents.permissionsx",
         ] {

@@ -323,6 +323,10 @@ pub struct AgentPolicy {
     /// an external provider. Never size it against the default.
     pub context_by_model: std::collections::BTreeMap<String, ContextGrantTable>,
     pub max_fan_out: NonZeroU16,
+    /// The runtime supplies the resolved bound. Callers without a plan
+    /// use the same fan-out at every depth.
+    pub root_fan_out: Option<NonZeroU16>,
+    pub root_descendants: NonZeroU16,
     pub max_depth: NonZeroU16,
     pub max_pending_mail: NonZeroU16,
     /// The settings ceiling, which the runtime applies to every agent live.
@@ -344,6 +348,8 @@ impl AgentPolicy {
             context_grants: None,
             context_by_model: Default::default(),
             max_fan_out: NonZeroU16::new(4).unwrap(),
+            root_fan_out: None,
+            root_descendants: quip_types::AgentSettings::root_descendants(1),
             max_depth: NonZeroU16::new(2).unwrap(),
             max_pending_mail: NonZeroU16::new(DEFAULT_PENDING_MAIL).unwrap(),
             root_permissions: AgentPermissions::FULL,
@@ -351,6 +357,38 @@ impl AgentPolicy {
             engine_available: true,
             paused_root: PausedRootMail::Hold,
         }
+    }
+
+    /// Check the same snapshot for a new child and a reopened assignment.
+    /// Paused and blocked children still own their places in the tree.
+    fn child_limit(
+        &self,
+        db: &Connection,
+        parent: SessionId,
+        root: SessionId,
+    ) -> Result<Option<String>> {
+        let limit = if parent == root {
+            self.root_fan_out.unwrap_or(self.max_fan_out)
+        } else {
+            self.max_fan_out
+        };
+        let (siblings, descendants): (i64, i64) = db.query_row(
+            "SELECT count(*) FILTER (WHERE parent_id = ?1), count(*)
+               FROM agents WHERE root_id = ?2
+                AND state NOT IN ('complete','failed','cancelled')",
+            params![parent.to_string(), root.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(if siblings >= i64::from(limit.get()) {
+            Some(active_agents(siblings, limit.get()))
+        } else if descendants >= i64::from(self.root_descendants.get()) {
+            Some(format!(
+                "this chat already has {descendants} active descendants (limit {})",
+                self.root_descendants
+            ))
+        } else {
+            None
+        })
     }
 }
 
@@ -965,19 +1003,8 @@ fn check_spawn(
         ));
     }
     let active_schema = schema_available(tx)?;
-    if active_schema {
-        let siblings: u16 = tx.query_row(
-            "SELECT count(*) FROM agents WHERE parent_id = ?1
-             AND state NOT IN ('complete','failed','cancelled')",
-            [parent.id.to_string()],
-            |row| row.get(0),
-        )?;
-        if siblings >= policy.max_fan_out.get() {
-            return Err(StoreError::Busy(format!(
-                "Not started: {}.",
-                active_agents(siblings, policy.max_fan_out.get())
-            )));
-        }
+    if active_schema && let Some(reason) = policy.child_limit(tx, parent.id, parent.root_id)? {
+        return Err(StoreError::Busy(format!("Not started: {reason}.")));
     }
     if session_exists(tx, spec.id)? {
         return Err(StoreError::Conflict(
@@ -1624,7 +1651,7 @@ fn clock_minutes(at: TimestampMs) -> String {
     format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
 }
 
-fn active_agents(active: u16, limit: u16) -> String {
+fn active_agents(active: i64, limit: u16) -> String {
     let plural = if active == 1 { "" } else { "s" };
     format!("you already have {active} active agent{plural} (limit {limit})")
 }

@@ -1385,6 +1385,10 @@ pub enum AgentWorkspaceChoice {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentSettings {
     pub max_fan_out: NonZeroU16,
+    /// A separate limit on the direct children of a root chat. Without
+    /// a pin the active inference plan determines the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_fan_out: Option<NonZeroU16>,
     pub max_depth: NonZeroU16,
     pub permissions: AgentPermissions,
     pub default_workspace: AgentWorkspaceChoice,
@@ -1396,6 +1400,7 @@ impl Default for AgentSettings {
     fn default() -> Self {
         Self {
             max_fan_out: NonZeroU16::new(4).unwrap(),
+            root_fan_out: None,
             max_depth: NonZeroU16::new(2).unwrap(),
             permissions: AgentPermissions::FULL,
             default_workspace: AgentWorkspaceChoice::Worktree,
@@ -1436,8 +1441,31 @@ impl AgentSettings {
         *self == Self::default()
     }
 
+    /// Allow a second set of children to work on tools while the first
+    /// uses the model. Respect an explicitly reduced child limit.
+    pub fn root_children(self, sequences: u32) -> NonZeroU16 {
+        self.root_fan_out.unwrap_or_else(|| {
+            if self.max_fan_out.get() < 4 {
+                return self.max_fan_out;
+            }
+            let limit = u32::from(self.max_fan_out.get())
+                .max(sequences.saturating_mul(2))
+                .min(32);
+            NonZeroU16::new(limit as u16).expect("at least four children")
+        })
+    }
+
+    /// Bound the whole tree independently of its depth.
+    pub fn root_descendants(sequences: u32) -> NonZeroU16 {
+        let limit = sequences.saturating_mul(2).clamp(20, 64);
+        NonZeroU16::new(limit as u16).expect("at least twenty descendants")
+    }
+
     pub fn valid(self) -> bool {
         self.max_fan_out.get() <= Self::MAX_FAN_OUT
+            && self
+                .root_fan_out
+                .is_none_or(|n| n.get() <= Self::MAX_FAN_OUT)
             && self.max_depth.get() <= Self::MAX_DEPTH
             && (!self.permissions.shell || self.permissions.files == AgentFileAccess::ReadWrite)
     }

@@ -27,6 +27,17 @@ pub(super) struct Fixture {
     pub(super) directory: tempfile::TempDir,
 }
 
+#[tokio::test]
+async fn automatic_root_limits_use_all_external_inference_slots() {
+    for (slots, children, descendants) in [(1, 4, 20), (8, 16, 20), (16, 32, 32)] {
+        let fixture = Fixture::with(|_, config| config.inference_slots = slots).await;
+        let coordination = &fixture.supervisor.coordination;
+        let policy = coordination.policy(coordination.settings());
+        assert_eq!(policy.root_fan_out.unwrap().get(), children);
+        assert_eq!(policy.root_descendants.get(), descendants);
+    }
+}
+
 impl Fixture {
     pub(super) async fn new() -> Self {
         Self::with(|_, _| {}).await
@@ -86,8 +97,14 @@ impl Fixture {
         )
         .unwrap();
         configure(&paths, &mut config);
+        let slots = config.inference_slots as u32;
         let supervisor = Supervisor::new(config, &paths, journal.clone(), None).unwrap();
-        let model_admission = supervisor.admission.clone().acquire_owned().await.unwrap();
+        let model_admission = supervisor
+            .admission
+            .clone()
+            .acquire_many_owned(slots)
+            .await
+            .unwrap();
         Self {
             supervisor,
             journal,

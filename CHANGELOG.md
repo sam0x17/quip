@@ -10,6 +10,11 @@ journal format or the library APIs.
 
 ### Added
 
+- Set **Children per root chat** in `/settings` or use
+  `agents.root_fan_out` to limit direct children separately from nested
+  agents. One limit across the whole tree also applies when an agent
+  reopens for another assignment.
+
 - [Session RPC](docs/rpc.md) lets a host run a chat over JSONL with
   `quip rpc` or `quip --mode rpc`. Follow live messages, queue input,
   cancel work and reconnect to saved chats. Use `quip rpc --raw-ipc`

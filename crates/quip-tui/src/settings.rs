@@ -17,6 +17,8 @@ pub struct Draft {
     pub lightpanda: Option<bool>,
     pub auto_update: bool,
     pub agents: AgentSettings,
+    /// Configured slots on the external backend, for the automatic child limits.
+    pub external_inference_slots: Option<NonZeroU32>,
     pub managed_omlx: Option<ManagedOmlxDraft>,
     pub system_prompt: String,
     /// `[appearance]`. Its `hide_thinking` saves at once, outside the

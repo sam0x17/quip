@@ -435,17 +435,10 @@ fn follow_up(
             session_label(c, child_id)?
         )));
     }
-    let active: u16 = c.query_row(
-        "SELECT count(*) FROM agents WHERE parent_id = ?1
-         AND state NOT IN ('complete','failed','cancelled')",
-        [child.parent_id.to_string()],
-        |row| row.get(0),
-    )?;
-    if active >= policy.max_fan_out.get() {
+    if let Some(reason) = policy.child_limit(c, child.parent_id, child.root_id)? {
         return Err(StoreError::Busy(format!(
-            "Not sent: reopening {} needs a free agent slot, and {}.",
-            session_label(c, child_id)?,
-            active_agents(active, policy.max_fan_out.get())
+            "Not sent: reopening {} needs a free agent slot, and {reason}.",
+            session_label(c, child_id)?
         )));
     }
     child.state = AgentState::Pending;

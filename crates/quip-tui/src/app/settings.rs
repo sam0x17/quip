@@ -1724,7 +1724,16 @@ impl Modal {
                 note: None,
             },
             Mode::Agents(agent_page) => {
-                page(agent_page.title(), agent_page.options(self.draft.agents))
+                let sequences = self
+                    .draft
+                    .managed_omlx
+                    .map(|plan| plan.instances)
+                    .or(self.draft.external_inference_slots)
+                    .map_or(1, std::num::NonZeroU32::get);
+                page(
+                    agent_page.title(),
+                    agent_page.options(self.draft.agents, sequences),
+                )
             }
             Mode::Appearance => {
                 let appearance = &self.draft.appearance;
@@ -2906,10 +2915,21 @@ mod tests {
     }
 
     #[test]
+    fn automatic_root_limits_show_the_external_inference_slots() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.external_inference_slots = std::num::NonZeroU32::new(8);
+        select_row(&mut modal, MainRow::Agents);
+        assert_eq!(
+            modal.list_page().unwrap().options[8],
+            "Children per root chat: Automatic (16) (20 total descendants)"
+        );
+    }
+
+    #[test]
     fn agent_limits_validate_before_returning_to_the_focused_row() {
         let (_, mut modal) = fixture(false);
         select_row(&mut modal, MainRow::Agents);
-        for (row, invalid, valid) in [(4, "65", "64"), (5, "0", "16")] {
+        for (row, invalid, valid) in [(4, "65", "64"), (5, "0", "16"), (8, "65", "12")] {
             select(&mut modal, row);
             let original = modal.draft.agents;
             modal.paste(invalid);
@@ -2924,6 +2944,10 @@ mod tests {
             assert_eq!(modal.selected, row);
             assert!(!matches!(modal.mode, Mode::Edit(_)));
         }
+        assert_eq!(modal.draft.agents.root_fan_out.unwrap().get(), 12);
+        select(&mut modal, 8);
+        modal.key(key(KeyCode::Enter));
+        assert_eq!(modal.draft.agents.root_fan_out, None);
         assert_eq!(modal.draft.agents.max_fan_out.get(), 64);
         assert_eq!(modal.draft.agents.max_depth.get(), 16);
     }

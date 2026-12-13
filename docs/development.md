@@ -613,11 +613,26 @@ not in the settings file, and nothing applies them yet.
 | Keybindings | `keybindings.toml` or `keybindings.json` in the config directory, not the settings file | **Keybindings** (read-only), on the Appearance page, which reads `defaults` | open: read at start and at `/reload`, but key handling does not use it yet |
 | UI preferences | `ui.tui_mode`, `editor_padding_x`, `autocomplete_max_visible`, `quiet_startup`, `double_escape_action`, `tree_filter_mode` | **Terminal interface** | `client` |
 | Permissions | `[agents.permissions]` | **Agent permissions and coordination** | `immediate` |
-| Fan-out, depth, workspace | `agents.max_fan_out`, `agents.max_depth`, `agents.default_workspace` | **Agent permissions and coordination** | `next_use` |
+| Fan-out, depth, workspace | `agents.max_fan_out`, `agents.root_fan_out`, `agents.max_depth`, `agents.default_workspace` | **Agent permissions and coordination** | `next_use` |
 | MCP servers | `[mcp]` | **MCP servers** (read-only) | `next_use` |
 | Extensions | `[extensions]` | **Extensions** (read-only) | `next_use` |
 | Update checks | `auto_update` | **Automatic Quip updates** | `client` |
 | Model retry | `retry.enabled` | **Automatic model retry** | `next_use` |
+
+In **Agent permissions and coordination**, **Children per root chat** sets
+how many direct children a chat can keep active. Enter 1–64 or leave the
+field blank for Automatic. At one or two inference slots the default is
+four. Automatic keeps a `max_fan_out` below four. Otherwise it takes the
+larger of `max_fan_out` and twice the available slots, up to 32. Agents
+below the root still use `max_fan_out` for their own children.
+
+The whole tree shares a second limit of 20 active descendants or twice
+the slot count, whichever is larger, up to 64. This limit still applies
+when a higher direct limit is pinned. Pausing an agent keeps its place.
+A completed or failed assignment releases its place and needs a free
+one to reopen. A lower limit applies to new assignments and leaves work
+already in progress alone. Before rolling back to a build without
+`agents.root_fan_out`, clear that field or remove the key from the file.
 
 Keybindings stay open until the themes-keybindings batches land: TK9 and TK10
 make key handling read the keymap, and TK11 makes the row name the file in use
