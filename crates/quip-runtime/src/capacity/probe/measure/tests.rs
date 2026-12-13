@@ -2244,6 +2244,66 @@ async fn partial_offload_measures_a_spilled_context_beside_the_full_offload_ceil
     assert_eq!(lock(&probe.world).running, None);
 }
 
+/// A partial-offload load that llama.cpp's fit kept entirely on the GPU
+/// says so in its alternative, naming the GPU, or on a split the GPUs: on
+/// one GPU whose worker needs 60% of the prediction, the search's ceiling
+/// of 532,480 tokens leaves room at 720,896; on a split whose full-offload
+/// load at the model limit spilled, the ceiling stays at 933,888 and the
+/// fit's load at the limit does not spill.
+#[tokio::test]
+async fn a_partial_offload_load_that_still_fit_names_the_gpu_or_the_gpus() {
+    let target = linux_target();
+    let cases = [
+        (
+            LinuxScript {
+                partial_offload: true,
+                truth_percent: 60,
+                ..LinuxScript::default()
+            },
+            532_480,
+            720_896,
+            "with CPU spill: 720,896 passed, recall exact, decode 108 tokens/s at depth (+0%); \
+             the load still fit entirely on the GPU",
+        ),
+        (
+            LinuxScript {
+                partial_offload: true,
+                placements: vec![(1, Placed::Reported(PlacementVerdict::Spilled))],
+                ..two_gpus([900, 900])
+            },
+            933_888,
+            1_048_576,
+            "with CPU spill: 1,048,576 passed, recall exact, decode 108 tokens/s at depth \
+             (+0%); the load still fit entirely on the GPUs",
+        ),
+    ];
+    for (script, ceiling, context, reason) in cases {
+        let (_root, state) = state();
+        let mut probe = linux_probe(script);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-spill-fit", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        assert_eq!(loads(&probe.world).last(), Some(&(context, true)));
+        let report = read_report(&state, "llama", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        let spill = report
+            .alternatives
+            .iter()
+            .find(|alternative| alternative.is_partial_offload())
+            .unwrap();
+        assert_eq!(spill.context_tokens, Some(context));
+        assert_eq!(spill.reason.as_deref(), Some(reason));
+        assert_eq!(applied_receipt(&state, &target, 1).context_tokens, ceiling);
+    }
+}
+
 #[tokio::test]
 async fn another_gpu_job_stops_the_probe_engine_and_defers() {
     let (_root, state) = state();

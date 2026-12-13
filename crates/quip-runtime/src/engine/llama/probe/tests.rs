@@ -1060,6 +1060,54 @@ async fn a_spilled_probe_load_is_unloaded_and_fails_with_its_placement() {
     assert!(harness.fake.with(|state| state.chats.is_empty()));
 }
 
+/// A probe load no signal confirms, or one the worker's mapped weights
+/// show partly on the CPU, is unloaded and fails with a message that names
+/// the GPU, or on a split the GPUs. The probe step's detail is this text.
+#[tokio::test]
+async fn a_probe_load_off_the_gpus_names_the_gpu_or_the_gpus() {
+    /// The message of a load with no memory report and no readable worker,
+    /// or with `spilled` a worker that holds most of the weights file.
+    async fn placement_message(mut harness: Harness, spilled: bool) -> String {
+        harness.fake.with(|state| {
+            state.memory = None;
+            match &mut state.proc {
+                Some(proc) if spilled => proc.rss_file_kib = SPILLED_RSS_KIB,
+                proc => *proc = None,
+            }
+        });
+        harness.oracle.ready_to_count().await.unwrap();
+        let warmup = harness.prompt(4_096).await;
+        let OracleError::Placement { message, .. } =
+            harness.oracle.load(&warmup).await.unwrap_err()
+        else {
+            panic!("the load fails its placement");
+        };
+        assert_eq!(harness.fake.load_requests(), 1);
+        assert_eq!(harness.fake.unload_requests(), 1);
+        message
+    }
+    assert_eq!(
+        placement_message(Harness::new(FULL_RSS_KIB).await, false).await,
+        "Quip could not confirm that llama.cpp loaded local-qwen4 entirely on the GPU (the router \
+         sent no memory report and the worker's memory could not be read)"
+    );
+    assert_eq!(
+        placement_message(Harness::split_with(262_144, |_| {}).await, false).await,
+        "Quip could not confirm that llama.cpp loaded local-qwen4 entirely on the GPUs (the \
+         router sent no memory report and the worker's memory could not be read)"
+    );
+    assert_eq!(
+        placement_message(Harness::new(FULL_RSS_KIB).await, true).await,
+        "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the worker \
+         holds 16,076 MiB of the model file in memory; full offload stays under 4,090 MiB)"
+    );
+    assert_eq!(
+        placement_message(Harness::split_with(262_144, |_| {}).await, true).await,
+        "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPUs (the worker \
+         holds 16,076 MiB of the model file in memory; full offload stays under 4,090 MiB)"
+    );
+}
+
 /// Each load of a split probe is checked on both GPUs first: another job
 /// on either, or either GPU short of its share, refuses it without a load
 /// request, naming the GPU.
