@@ -1190,6 +1190,74 @@ async fn goal_at(
     .await
 }
 
+/// The goal yields its only slot to a finished child. When the child
+/// spends its request allowance without answering, a reminder gives it
+/// another turn. Only the child's reply should wake the goal.
+#[tokio::test]
+async fn a_goal_waiting_for_an_answer_reminds_the_child_and_reads_one_reply() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = s6_config(&endpoint, (1, 1));
+    config.mail_limits.spacing_ms = 0;
+    config.mail_limits.reminder_ms = 100;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let goal = create_goal(&mut client, root.id).await;
+    let (mut call, _) = request(&listener).await;
+    let question = json!({"recipient":child.id, "kind":"question", "body":QUESTION});
+    reply(&mut call, &send_call("ask", question)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let question = newest_mail(&mut client, child.id).await.item.mail.id;
+    wait_for_answer(&mut call, question).await;
+
+    // A prose response would answer the question. Spend the entire
+    // allowance on read-only tools and leave the question unanswered.
+    let (mut call, mut body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let first = active_run(&mut client, child.id).await;
+    let waiting = goal_at(&mut client, root.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 0);
+    for index in 0..AnswerRun::REQUEST_LIMIT {
+        reply(
+            &mut call,
+            &tool(&format!("list-{index}"), "agent_list", json!({})),
+        )
+        .await;
+        (call, body) = request(&listener).await;
+        assert!(from_child(&body));
+    }
+    assert_ne!(active_run(&mut client, child.id).await.id, first.id);
+    let reminder = newest_mail(&mut client, child.id).await;
+    assert!(matches!(
+        reminder.context.unwrap().event,
+        Some(MailEvent::Reminder { question: id, notice: 1, .. }) if id == question
+    ));
+    let id = question.to_string();
+    let short = &id[id.len() - 8..];
+    assert!(
+        reminder
+            .item
+            .mail
+            .body
+            .contains(&format!("question {short}."))
+    );
+    assert!(text(&body).contains(&format!("question {short}.")));
+    assert!(text(&body).contains(&id));
+    say(&mut call, ANSWER).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert_captured(&mut client, (root.id, child.id), question).await;
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    say(&mut call, &goals::completion(RESULT, &[])).await;
+    goal_at(&mut client, root.id, goal, GoalStatusKind::Complete).await;
+    assert_eq!(agent(&mut client, child.id).await.result, child.result);
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
 /// R15: mail to a root whose goal the user paused waits for the user.
 #[tokio::test]
 async fn user_paused_goal_holds_mail() {

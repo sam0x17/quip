@@ -103,6 +103,43 @@ On December 13, the Linux container ran the command replay and restart tests wit
 
 The daemon fixtures also exercise competing starts, state and configuration binding, interrupted settings replacement, isolated malformed frames and eight clients racing to rename the same session. A full journal, blob store, environment directory or settings directory reports the affected area without exposing paths. Tests inject write failures, limit SQLite pages and verify recovery after space returns. The remaining failure cases, including the real small-volume run, still need qualification.
 
+Five more tests kill a private daemon during tool use or compaction.
+A shell command that never started stays blocked for reconciliation.
+A settled shell result appears once when the turn resumes, with no
+second write. A stalled MCP server exits and the replacement accepts
+a different call after reconciliation. A crash between summary chunks
+preserves the raw history. A crash just after a checkpoint leaves one
+summary when the turn resumes. Each test checks journal consistency.
+A sixth test stops the daemon between saving a final answer and
+advancing the input queue. On resume it checks the saved response ID,
+the full branch and the number of requests to the provider.
+
+Two more crashes test mail between a child and its parent on one
+inference slot. After the sender loses confirmation, the saved send
+settles and the parent receives one question. If the parent loses its
+model request, the replacement request uses the same journal node. The
+mail cursor advances when the parent answers. At the service limit of
+256 unread messages, both a tool and a user receive a refusal. After
+the child consumes mail, resending the same user command twice adds
+one message. The test reads back all 257 IDs and bodies in order.
+
+The reverse exchange uses one slot too. A goal asks a finished child
+a question. The child spends its first turn on read-only calls and a
+reminder brings it back to answer. The test checks the short question
+ID, the captured reply and the child's original result. Store tests
+track mail held by a later pause through partial and full consumption.
+The transcript places the return label before a reply or new mail turn
+that follows an exhausted answer run.
+
+`/agents list` counts unread mail and open questions between this
+chat and each direct child. It includes questions the model read but
+still owes an answer. Tests cover more than 100 messages, a short
+page, a repeated cursor and mail from other senders. If 20 pages
+leave the count uncertain, the list says the inbox is too large to
+count. A store test checks that a pending external reply cannot move
+the cursor past unread child mail when a page fills its byte limit.
+A live mail run still needs verification.
+
 ### Process handling
 
 The daemon uses a common lock

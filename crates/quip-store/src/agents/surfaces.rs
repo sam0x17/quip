@@ -74,6 +74,20 @@ impl Store {
             (0, false)
         };
         let before = query.before.unwrap_or(i64::MAX as u64).min(i64::MAX as u64);
+        // A one-turn answer run may have read external mail whose reply is
+        // still owed. Merge its sequences before the item and byte limits.
+        // Appending an older message to a short page would skip the messages
+        // between that page and the appended one on the next cursor.
+        let external = if query.unread_only && read > query.after {
+            let sequences: Vec<_> = external::owed_replies(&snapshot, id)?
+                .into_iter()
+                .map(|reply| reply.sequence)
+                .filter(|&sequence| sequence <= read && sequence > query.after && sequence < before)
+                .collect();
+            Some(serde_json::to_string(&sequences)?)
+        } else {
+            None
+        };
         let mut items: Vec<AgentInboxItem> = page_records(
             &snapshot,
             if query.newest_first {
@@ -87,35 +101,10 @@ impl Store {
                 sql_integer(before)?,
                 query.limit,
                 sql_integer(read)?,
-                owed
+                owed,
+                external
             ],
         )?;
-        if query.unread_only {
-            // External mail whose reply is owed at the next full turn is
-            // still unread, though a one-turn answer run read it.
-            let mut added = false;
-            for owed in external::owed_replies(&snapshot, id)? {
-                if items.iter().any(|item| item.item.mail.id == owed.mail) {
-                    continue;
-                }
-                let item: AgentInboxItem = serde_json::from_str(&snapshot.query_row(
-                    INBOX_ITEM,
-                    [owed.mail.to_string()],
-                    |row| row.get::<_, String>(0),
-                )?)?;
-                if item.item.sequence > query.after && item.item.sequence < before {
-                    items.push(item);
-                    added = true;
-                }
-            }
-            if added {
-                items.sort_by_key(|item| item.item.sequence);
-                if query.newest_first {
-                    items.reverse();
-                }
-                items.truncate(query.limit as usize);
-            }
-        }
         let unread = Unread::new(&snapshot, id, view, &self.limits, now)?;
         for item in &mut items {
             item.state = Some(unread.state(&snapshot, &cursor, item)?);
@@ -264,7 +253,7 @@ impl Store {
 
 /// Mail to `?1` after `?2` and before `?3`, at most `?4` messages: those
 /// after `?5`, and with `?6` also the questions it owes answers to whose
-/// asker can still read one.
+/// asker can still read one. `?7` adds external mail still owed a reply.
 macro_rules! inbox_page {
     ($order:literal) => {
         concat!(
@@ -273,6 +262,7 @@ macro_rules! inbox_page {
              FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
              WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sequence < ?3
                AND (m.sequence > ?5
+                    OR m.sequence IN (SELECT value FROM json_each(?7) AS owed_external)
                     OR (?6 AND a.id IS NOT NULL AND EXISTS(
                         SELECT 1 FROM mail q WHERE q.id = m.id
                           AND json_extract(q.record, '$.mail.kind') = 'question' AND ",
@@ -288,12 +278,6 @@ macro_rules! inbox_page {
 }
 
 const INBOX_OLDEST: &str = inbox_page!("ASC");
-
-/// One message of an inbox page, by its ID `?1`.
-const INBOX_ITEM: &str = "SELECT json_object('item', json(m.record), 'context', json(a.record),
-                            'accepted_at', a.accepted_at)
-     FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
-     WHERE m.id = ?1";
 
 pub(super) const INBOX_NEWEST: &str = inbox_page!("DESC");
 

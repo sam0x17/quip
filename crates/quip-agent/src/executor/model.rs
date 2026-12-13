@@ -194,6 +194,7 @@ impl Executor {
         }
         self.append(lease, &loaded.branch, prepared.into_payload())
             .await?;
+        quip_types::fault_point!("compaction.after_checkpoint");
         span.finish();
         Ok(Compacted::Committed)
     }
