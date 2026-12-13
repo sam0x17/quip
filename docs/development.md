@@ -579,8 +579,9 @@ The table maps each setting the implementation plan names to its key and its
 edit`, `settings update --stdin` and a direct edit of the file change any. A
 read-only row shows its setting, which `quip setup` or an edit of the file
 changes. Not every key has a row: the skill keys the table lists without one,
-and for now keys the plan does not name, such as `steering_mode` and
-`follow_up_mode`, change only through the file and the CLI. Keybindings are
+and for now keys the plan does not name, such as `steering_mode`,
+`follow_up_mode`, `ui.skill_commands`, `ui.copy_on_select` and
+`[ui.terminal]`, change only through the file and the CLI. Keybindings are
 not in the settings file, and nothing applies them yet.
 
 | Setting | Key | `/settings` row | Class |
