@@ -776,6 +776,35 @@ untrusted_content = "prompt"
         assert!(restart_pending(&before, &after).unwrap().is_empty());
     }
 
+    #[test]
+    fn a_prompt_change_applies_at_the_next_turn_and_execution_at_the_next_start() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.system_prompt = "new".into();
+        after.thinking.models.insert("qwen3.5".into(), "low".into());
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("system_prompt", ApplyClass::NextTurn),
+                ("thinking.models.\"qwen3.5\"", ApplyClass::NextTurn),
+            ]
+        );
+        assert_eq!(activation(&found), "next_turn");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+
+        after.lightpanda_idle_timeout_seconds = 5;
+        after.revision = 9;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(activation(&found), "next_daemon_start");
+        assert_eq!(
+            restart_pending(&before, &after).unwrap(),
+            ["lightpanda_idle_timeout_seconds"]
+        );
+        assert!(changes(&after, &after).unwrap().is_empty());
+        assert_eq!(activation(&[]), "none");
+    }
+
     /// A managed oMLX engine serves every installed model, so its default
     /// model applies at the next turn. Managed llama.cpp and an external
     /// endpoint still read it at startup, as does a change of mode, and the
@@ -861,35 +890,6 @@ untrusted_content = "prompt"
                 .all(|change| change.class == ApplyClass::DaemonStart)
         );
         assert!(moved.iter().any(|change| change.path == "execution.model"));
-    }
-
-    #[test]
-    fn a_prompt_change_applies_at_the_next_turn_and_execution_at_the_next_start() {
-        let before = Settings::default();
-        let mut after = before.clone();
-        after.system_prompt = "new".into();
-        after.thinking.models.insert("qwen3.5".into(), "low".into());
-        let found = changes(&before, &after).unwrap();
-        assert_eq!(
-            paths(&found),
-            [
-                ("system_prompt", ApplyClass::NextTurn),
-                ("thinking.models.\"qwen3.5\"", ApplyClass::NextTurn),
-            ]
-        );
-        assert_eq!(activation(&found), "next_turn");
-        assert!(restart_pending(&before, &after).unwrap().is_empty());
-
-        after.lightpanda_idle_timeout_seconds = 5;
-        after.revision = 9;
-        let found = changes(&before, &after).unwrap();
-        assert_eq!(activation(&found), "next_daemon_start");
-        assert_eq!(
-            restart_pending(&before, &after).unwrap(),
-            ["lightpanda_idle_timeout_seconds"]
-        );
-        assert!(changes(&after, &after).unwrap().is_empty());
-        assert_eq!(activation(&[]), "none");
     }
 
     #[test]
