@@ -25,16 +25,18 @@
 //! turns as it may, is sent again for up to [`RpcTuning::request`], with a
 //! `notice` that says what it waits for.
 //!
-//! `abort` cancels the prompts, queued messages and resumes that have not
-//! sent their command, which answer `cancelled`, stops this process's
+//! `abort` cancels the prompts, queued messages and resumes read before it
+//! that have not sent their command, which answer `cancelled`, as does one
+//! of them whose command the daemon then refuses. It stops this process's
 //! compactions of the chat, waits for the starts and resumes already sent,
-//! then asks the working turn to pause. It then waits, holding no daemon connection, until the turn
-//! has stopped working and the event stream has written that change, and
-//! answers with the turn's state. `cancel` stops only that wait: the pause
-//! stays requested, and `abort` answers `cancelled` with `applied: true`.
-//! SIGINT stops the same without the wait. The queue is kept: its messages
-//! go to the turn that resumes or replaces the paused one, and
-//! `clear_queue` takes them back.
+//! then asks the working turn to pause. It then waits, holding no daemon
+//! connection, until the turn has stopped working and the event stream has
+//! written that change, and answers with the turn's state. `cancel` stops
+//! only that wait: the pause stays requested, and `abort` answers
+//! `cancelled` with `applied: true`. SIGINT stops the same, for what was
+//! read before it, without the wait. The queue is kept: its messages go to
+//! the turn that resumes or replaces the paused one, and `clear_queue`
+//! takes them back.
 //!
 //! [`RpcTuning::request`]: crate::rpc::RpcTuning::request
 
@@ -99,22 +101,12 @@ const RESUME_UNCONFIRMED: &str =
     "the quip daemon may have resumed the turn; read the chat before resuming again";
 
 /// The turns this process starts or resumes, which `abort` waits for.
+#[derive(Default)]
 pub(crate) struct Turns {
     /// Held shared by each start and resume while it sends its command, and
     /// alone by `abort` while it finds the turn to pause, so it pauses a
     /// turn being started too.
     gate: RwLock<()>,
-    /// Counts `abort`s, which stop the starts the daemon holds back.
-    aborts: watch::Sender<u64>,
-}
-
-impl Default for Turns {
-    fn default() -> Self {
-        Self {
-            gate: RwLock::new(()),
-            aborts: watch::channel(0).0,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -334,7 +326,12 @@ async fn turn(
         };
         match attempt {
             Ok(answer) => return Ok(answer),
-            Err(Attempt::Refused(_)) if again => again = false,
+            // Nothing was applied, so `cancel` and `abort` stop the message
+            // until it sends its next command.
+            Err(Attempt::Refused(_)) if again => {
+                ticket.reopen();
+                again = false;
+            }
             Err(Attempt::Refused(error)) => {
                 return Err(match plan {
                     Plan::Start(Some(_)) if error.code == RpcErrorCode::Conflict => {
@@ -492,7 +489,7 @@ impl Sending<'_> {
             let _gate = self.shared.turns.gate.read().await;
             self.ticket.submit()?;
             let waiting = "Waiting for the paused turn to stop; the new turn starts next.";
-            send(self.shared, self.pool, &action, waiting, START_UNCONFIRMED).await?
+            send(self.shared, self.ticket, self.pool, &action, waiting).await?
         };
         Ok(Answer {
             data: Data::Value(json!({"disposition": "started", "runId": run_id.to_string()})),
@@ -576,18 +573,21 @@ impl Sending<'_> {
 /// reached, a few times, and while it answers that the same command passes
 /// later, for up to [`RpcTuning::request`](crate::rpc::RpcTuning::request),
 /// with a `notice` for each reason it gives: `waiting` while the turn the
-/// command replaces or resumes stops. An `abort` stops that wait, since the
-/// daemon accepted nothing. A refusal because the chat changed is
-/// [`Attempt::Refused`].
+/// command replaces or resumes stops. An `abort` read after the `ticket`'s
+/// request stops that wait, since the daemon accepted nothing. A refusal
+/// because the chat changed is [`Attempt::Refused`].
 async fn send(
     shared: &Shared,
+    ticket: &Ticket,
     pool: &Arc<Pool>,
     action: &ClientAction,
     waiting: &str,
-    unconfirmed: &str,
 ) -> Result<CommandOutcome, Attempt> {
+    let unconfirmed = match action {
+        ClientAction::ResumeTurn(_) => RESUME_UNCONFIRMED,
+        _ => START_UNCONFIRMED,
+    };
     let deadline = Instant::now() + shared.tuning.request;
-    let mut aborts = shared.turns.aborts.subscribe();
     let mut wait = FIRST_RETRY;
     let mut unreachable = 0;
     let mut maybe_sent = false;
@@ -641,7 +641,7 @@ async fn send(
         }
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            _ = aborts.changed(), if held => return Err(requests::cancelled().into()),
+            () = ticket.aborted(), if held => return Err(requests::cancelled().into()),
         }
         wait = (wait * 2).min(LAST_RETRY);
     }
@@ -714,7 +714,7 @@ pub(super) async fn resume_run(shared: &Arc<Shared>, ticket: &Ticket) -> Result<
         let _gate = shared.turns.gate.read().await;
         ticket.submit()?;
         let waiting = "Waiting for the paused turn to stop; it resumes next.";
-        match send(shared, &pool, &action, waiting, RESUME_UNCONFIRMED).await {
+        match send(shared, ticket, &pool, &action, waiting).await {
             Ok(outcome) => outcome,
             Err(Attempt::Refused(error) | Attempt::Failed(error)) => return Err(error),
         }
@@ -795,11 +795,14 @@ async fn active_run(pool: &Arc<Pool>) -> Result<Option<Run>, RpcError> {
 /// prompts, queued messages and resumes that have not sent their command,
 /// stops this process's compactions of the chat, waits for the starts and
 /// resumes being sent, and asks the working turn to pause.
-pub(crate) async fn stop(shared: &Arc<Shared>) -> Result<Stopped, RpcError> {
-    let cancelled = shared.requests.abort_turns();
+///
+/// It stops the turn input read before the request numbered `before`, as
+/// [`Requests::abort_turns`](crate::rpc::requests::Requests::abort_turns)
+/// does.
+pub(crate) async fn stop(shared: &Arc<Shared>, before: u64) -> Result<Stopped, RpcError> {
+    let cancelled = shared.requests.abort_turns(before);
     let pool = shared.pool();
     let compactions = shared.jobs.abort_compactions(pool.binding.session_id);
-    shared.turns.aborts.send_modify(|aborts| *aborts += 1);
     pool.binding.check()?;
     let gate = shared.turns.gate.write().await;
     let floor = session_head(&pool).await?;
@@ -835,7 +838,7 @@ pub(super) async fn abort(shared: &Arc<Shared>, ticket: &Ticket) -> Result<Answe
     // wait, and abort answers that it did.
     ticket.submit()?;
     let mut runs = shared.events.runs();
-    let stopped = stop(shared).await?;
+    let stopped = stop(shared, ticket.seq()).await?;
     let Some(pausing) = stopped.turn else {
         return Ok(Data::Value(json!({})).into());
     };

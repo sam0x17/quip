@@ -564,10 +564,12 @@ impl Interrupts {
             return Some((RpcExit::Interrupted, false));
         }
         self.last = Some(std::time::Instant::now());
+        // It stops the turn input read so far.
+        let before = shared.requests.next_seq();
         let shared = shared.clone();
         self.tasks.spawn(async move {
             // A stop that fails, as with the daemon gone, stops nothing.
-            commands::stop(&shared)
+            commands::stop(&shared, before)
                 .await
                 .is_ok_and(|stopped| stopped.any)
         });

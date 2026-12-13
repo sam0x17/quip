@@ -24,8 +24,11 @@
 //! wait, and it answers that the pause stays requested.
 //!
 //! `prompt`, `steer`, `follow_up` and `resume_run` are admitted as turn
-//! input, which `abort` cancels as long as it has not sent its durable
-//! command.
+//! input. An `abort` stops the turn input read before it: what has not sent
+//! its durable command is cancelled, and what the daemon refused because the
+//! chat changed, which sends a new command once it has read the chat again,
+//! fails `cancelled` before sending it. Turn input read after the `abort`
+//! is left alone.
 
 use quip_types::rpc::{MAX_RPC_IN_FLIGHT, RpcError, RpcErrorCode};
 use std::{
@@ -97,6 +100,8 @@ enum Key {
 }
 
 struct Entry {
+    /// When the request was read: requests are numbered from 1 in order.
+    seq: u64,
     lane: Lane,
     cancel: watch::Sender<bool>,
     done: bool,
@@ -111,19 +116,32 @@ struct Table {
     live: HashMap<Key, Entry>,
     counted: usize,
     anonymous: u64,
+    /// The number of the last request read.
+    read: u64,
     finished: VecDeque<String>,
     finished_ids: HashSet<String>,
 }
 
-#[derive(Default)]
 pub(crate) struct Requests {
     table: Mutex<Table>,
+    /// Turn input numbered below this was aborted. It only grows.
+    aborted_before: watch::Sender<u64>,
+}
+
+impl Default for Requests {
+    fn default() -> Self {
+        Self {
+            table: Mutex::default(),
+            aborted_before: watch::channel(0).0,
+        }
+    }
 }
 
 /// A request's place in flight, released when dropped.
 pub(crate) struct Ticket {
     requests: Arc<Requests>,
     key: Key,
+    seq: u64,
     lane: Lane,
     counted: bool,
     cancelled: watch::Receiver<bool>,
@@ -176,10 +194,13 @@ impl Requests {
         if counted {
             table.counted += 1;
         }
+        table.read += 1;
+        let seq = table.read;
         let (cancel, cancelled) = watch::channel(false);
         table.live.insert(
             key.clone(),
             Entry {
+                seq,
                 lane,
                 cancel,
                 done: false,
@@ -190,6 +211,7 @@ impl Requests {
         Ok(Ticket {
             requests: self.clone(),
             key,
+            seq,
             lane,
             counted,
             cancelled,
@@ -211,14 +233,33 @@ impl Requests {
         }
     }
 
-    /// Cancels every turn input that has not sent its durable command, as
-    /// `abort` does, and returns how many it cancelled. Each answers
-    /// `cancelled`; one that sends its command first is left to finish.
-    pub fn abort_turns(&self) -> usize {
+    /// The number the next request read takes: an `abort` from a signal
+    /// stops the turn input numbered below it.
+    pub fn next_seq(&self) -> u64 {
+        self.table.lock().expect("request table lock").read + 1
+    }
+
+    /// Stops the turn input numbered below `before`, as `abort` does, and
+    /// returns how many requests it cancelled: each that has not sent its
+    /// durable command answers `cancelled`, and one that has is left to
+    /// finish but cannot send another, as after the daemon refused it.
+    pub fn abort_turns(&self, before: u64) -> usize {
         let table = self.table.lock().expect("request table lock");
+        self.aborted_before.send_if_modified(|aborted| {
+            let later = before > *aborted;
+            if later {
+                *aborted = before;
+            }
+            later
+        });
         let mut cancelled = 0;
         for entry in table.live.values() {
-            if entry.turn && !entry.submitted && !entry.done && !*entry.cancel.borrow() {
+            if entry.turn
+                && entry.seq < before
+                && !entry.submitted
+                && !entry.done
+                && !*entry.cancel.borrow()
+            {
                 entry.cancel.send_replace(true);
                 cancelled += 1;
             }
@@ -234,6 +275,20 @@ impl Requests {
 }
 
 impl Ticket {
+    /// When the request was read; see [`Requests::abort_turns`].
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Resolves when an `abort` read after this turn input stops it. Never
+    /// resolves otherwise.
+    pub async fn aborted(&self) {
+        let mut aborted = self.requests.aborted_before.subscribe();
+        if aborted.wait_for(|before| *before > self.seq).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Resolves when `cancel` names this request. Never resolves for a
     /// request that was not cancelled.
     pub async fn cancelled(&self) {
@@ -283,18 +338,29 @@ impl Ticket {
     /// its start the same way, after which `cancel` asks the job to stop,
     /// and so does a control command that takes effect, after which `cancel`
     /// stops only its wait. Fails with `cancelled` when a `cancel` or an
-    /// `abort` came first, so the command is never sent.
+    /// `abort` came first, so the command is never sent: for turn input, an
+    /// `abort` read after it at any time before.
     pub fn submit(&self) -> Result<(), RpcError> {
         let mut table = self.requests.table.lock().expect("request table lock");
         let entry = table
             .live
             .get_mut(&self.key)
             .expect("a ticket's entry lives until it is dropped");
-        if *entry.cancel.borrow() {
+        let aborted = entry.turn && entry.seq < *self.requests.aborted_before.borrow();
+        if *entry.cancel.borrow() || aborted {
             return Err(cancelled());
         }
         entry.submitted = true;
         Ok(())
+    }
+
+    /// Marks a change whose command the daemon refused, applying nothing,
+    /// as not sent: `cancel` stops it again until it sends the next.
+    pub fn reopen(&self) {
+        let mut table = self.requests.table.lock().expect("request table lock");
+        if let Some(entry) = table.live.get_mut(&self.key) {
+            entry.submitted = false;
+        }
     }
 
     /// Marks the request answered with its result, so a later `cancel`
@@ -606,7 +672,7 @@ mod tests {
             .unwrap();
         assert!(answered.finish());
 
-        assert_eq!(requests.abort_turns(), 1);
+        assert_eq!(requests.abort_turns(requests.next_seq()), 1);
         tokio::time::timeout(Duration::from_secs(1), preparing.stopped())
             .await
             .expect("the prompt being prepared stops");
@@ -621,7 +687,54 @@ mod tests {
             assert!(stopped.await.is_err());
         }
         assert!(sent.finish() && command.finish() && rename.finish());
-        assert_eq!(requests.abort_turns(), 0, "each is cancelled once");
+        assert_eq!(
+            requests.abort_turns(requests.next_seq()),
+            0,
+            "each is cancelled once"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_stops_only_turn_input_read_before_it_and_any_retry_of_it() {
+        let requests = Arc::new(Requests::default());
+        let refused = requests
+            .admit_turn(Some("refused"), Lane::Mutation)
+            .unwrap();
+        refused.submit().unwrap();
+        let resent = requests.admit_turn(Some("resent"), Lane::Mutation).unwrap();
+        resent.submit().unwrap();
+        let abort = requests.admit(Some("abort"), Lane::Control).unwrap();
+        let after = requests.admit_turn(Some("after"), Lane::Mutation).unwrap();
+        assert!(abort.seq() > refused.seq() && after.seq() > abort.seq());
+        assert_eq!(requests.next_seq(), after.seq() + 1);
+
+        // A change the daemon refused counts as not sent: `cancel` stops it.
+        refused.reopen();
+        assert_eq!(requests.cancel("refused"), CancelState::Cancelled);
+        assert_eq!(refused.submit().unwrap_err().code, RpcErrorCode::Cancelled);
+        // An abort cancels nothing being sent, but none of it is sent again.
+        assert_eq!(requests.abort_turns(abort.seq()), 0);
+        tokio::time::timeout(Duration::from_secs(1), resent.aborted())
+            .await
+            .expect("a turn being sent sees the abort");
+        resent.reopen();
+        assert_eq!(resent.submit().unwrap_err().code, RpcErrorCode::Cancelled);
+        drop((refused, resent));
+
+        // Turn input read after the abort runs.
+        let quiet = tokio::time::timeout(Duration::from_millis(30), after.aborted());
+        assert!(quiet.await.is_err());
+        after.submit().unwrap();
+        after.reopen();
+        after.submit().unwrap();
+        // So does a change that is not turn input.
+        let rename = requests.admit(Some("rename"), Lane::Mutation).unwrap();
+        assert_eq!(requests.abort_turns(requests.next_seq()), 0);
+        rename.submit().unwrap();
+        // The newest abort counts, and an older one changes nothing.
+        assert_eq!(requests.abort_turns(abort.seq()), 0);
+        after.reopen();
+        assert_eq!(after.submit().unwrap_err().code, RpcErrorCode::Cancelled);
     }
 
     #[tokio::test]

@@ -414,6 +414,58 @@ async fn abort_waits_for_a_turn_being_started_then_pauses_it() {
     rpc.serving.abort();
 }
 
+/// A start the daemon refuses because the chat changed is decided again,
+/// but not after an abort read while it was being sent.
+#[tokio::test]
+async fn a_start_refused_during_an_abort_is_not_sent_again() {
+    let mut rpc = Loop::start().await;
+    rpc.daemon.hold_starts.store(true, Ordering::SeqCst);
+    rpc.daemon
+        .turn_refusals
+        .lock()
+        .unwrap()
+        .push_back((ErrorCode::Conflict, "the branch changed"));
+    rpc.send(&[json!({"id": "prompt", "type": "prompt", "message": "hello"})])
+        .await;
+    rpc.turn_actions(1).await;
+    rpc.send(&[json!({"id": "abort", "type": "abort"})]).await;
+    assert!(rpc.quiet().await, "abort waits for the start being sent");
+    rpc.daemon.turn_release.notify_one();
+    let answered = rpc.answers(2).await;
+    assert_eq!(
+        answered["prompt"]["code"], "cancelled",
+        "{}",
+        answered["prompt"]
+    );
+    assert_eq!(
+        answered["abort"]["data"],
+        json!({}),
+        "{}",
+        answered["abort"]
+    );
+    assert_eq!(*rpc.daemon.turn_actions.lock().unwrap(), ["start"]);
+    assert_eq!(rpc.daemon.run_state(), None);
+
+    // Without an abort, the refused start reads the chat and starts.
+    rpc.daemon.hold_starts.store(false, Ordering::SeqCst);
+    rpc.daemon
+        .turn_refusals
+        .lock()
+        .unwrap()
+        .push_back((ErrorCode::Conflict, "the branch changed"));
+    rpc.send(&[json!({"id": "again", "type": "prompt", "message": "hello"})])
+        .await;
+    let answered = rpc.answers(1).await;
+    let again = &answered["again"];
+    assert_eq!(again["data"]["disposition"], "started", "{again}");
+    assert_eq!(
+        *rpc.daemon.turn_actions.lock().unwrap(),
+        ["start", "start", "start"]
+    );
+    assert_eq!(rpc.daemon.run_state(), Some(RunState::Running));
+    rpc.serving.abort();
+}
+
 #[tokio::test]
 async fn cancelling_abort_stops_only_its_wait() {
     let mut rpc = Loop::start().await;
