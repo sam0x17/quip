@@ -3857,8 +3857,8 @@ timeout has passed since that model's last request: managed oMLX's
 `idle_timeout_seconds`, or on Linux managed llama.cpp's, whose idle release
 unloads the one model it serves. The field is additive
 and left out for other models and by older daemons, which a client reads as
-before; a later receipt source reads as `unknown`. `PROTOCOL_VERSION` stays
-at 11.
+before; a later receipt source reads as `unknown`. It needs no
+`PROTOCOL_VERSION` bump of its own.
 
 A model installed while the engine runs joins it without a daemon or chat
 restart (design sections 7.3 and 7.5). The daemon reads the installed models
