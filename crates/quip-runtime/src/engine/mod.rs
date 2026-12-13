@@ -8,6 +8,7 @@ pub mod llama;
 pub mod llama_weights;
 pub mod omlx;
 mod residency;
+pub(crate) mod transitions;
 mod verified_model;
 
 use crate::{Result, RuntimeError, execution::protocol};
@@ -15,7 +16,7 @@ use crate::{Result, RuntimeError, execution::protocol};
 pub(crate) use controller::ProbeScript;
 pub(crate) use controller::{
     EngineControl, EngineController, EnginePlan, EngineRequest, EngineRoutes, PROBE_CANCEL_BOUND,
-    ProbeEnd, ProbeHandle, ProbeStop,
+    ProbeEnd, ProbeHandle, ProbeStop, SwapCheck, SwapEnd,
 };
 pub use controller::{EngineIntent, INVALID_ENGINE_INTENT, read_engine_intent};
 pub use generations::{ProbeEngineClaim, ProbeGenerations};

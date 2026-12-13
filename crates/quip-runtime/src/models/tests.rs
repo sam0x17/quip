@@ -355,7 +355,7 @@ async fn a_model_installs_from_hugging_face_and_installing_it_again_downloads_no
             .is_some_and(|step| step.contains("/settings on the Model row")),
         "{installed:#?}"
     );
-    // A Mac's managed engine also offers it in /model from its next start.
+    // A Mac's managed engine also offers it in /model while it runs.
     assert_eq!(
         installed
             .next_step

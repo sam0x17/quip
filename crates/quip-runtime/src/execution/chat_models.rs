@@ -255,9 +255,15 @@ impl ExecutionConfig {
     pub(crate) fn chat_model_catalog(&self, default: Option<&str>) -> ChatModelCatalog {
         let models = self.engine_routes.as_ref().map_or_else(
             || self.chat_models.to_vec(),
-            |routes| routes.capacity().models.to_vec(),
+            |routes| routes.local_models().to_vec(),
         );
         let listed = default.filter(|id| models.iter().any(|model| model.id == *id));
+        // One installed since the engine last read its models is read.
+        if listed.is_none()
+            && let (Some(default), Some(routes)) = (default, &self.engine_routes)
+        {
+            routes.note_default(default);
+        }
         let default_model = listed
             .or_else(|| models.first().map(|model| model.id.as_str()))
             .map(str::to_owned);
@@ -613,8 +619,7 @@ impl DaemonDisplay {
         let saved = default_model.and_then(|id| {
             let routes = self.next_turn.routes.as_ref()?;
             routes
-                .capacity()
-                .models
+                .local_models()
                 .iter()
                 .find(|model| model.id == id)
                 .cloned()
@@ -785,6 +790,11 @@ impl GenerationCapacity {
                 .map(|(model, capacity)| (model.clone(), capacity.clone(), choices(capacity)))
                 .collect(),
         }
+    }
+
+    /// Whether the generation serves `model`.
+    pub(crate) fn serves(&self, model: &str) -> bool {
+        self.models.iter().any(|row| row.id == model)
     }
 
     /// Whether `model` is the generation's configured model, or one it does
@@ -1093,7 +1103,7 @@ impl ChatInference {
     fn context_of(&self, model: &str) -> ContextChoices {
         self.managed.as_ref().map_or_else(
             || self.context.clone(),
-            |routes| routes.capacity().of(model).1.refit(&self.context),
+            |routes| routes.choices_of(model).refit(&self.context),
         )
     }
 
@@ -1125,10 +1135,10 @@ impl ChatInference {
         // while another model is current shows them.
         // A managed engine's models carry its current generation's limits,
         // and the one it has loaded says so.
-        let local_models = self.managed.as_ref().map_or_else(
-            || self.models.clone(),
-            |routes| routes.capacity().models.clone(),
-        );
+        let local_models = self
+            .managed
+            .as_ref()
+            .map_or_else(|| self.models.clone(), |routes| routes.local_models());
         let resident = self.managed.as_ref().and_then(|routes| routes.resident());
         // A reserved prefix never hides every local model, and a kept local
         // row hides a provider row with its id; the CLI's model flags apply
@@ -1183,9 +1193,17 @@ impl ChatInference {
         // The saved default model, when it is one of the daemon's own, comes
         // before the first of them.
         let local = |id: &str| {
-            view.models
+            let found = view
+                .models
                 .iter()
-                .find(|model| model.id == id && view.is_local(&model.id))
+                .find(|model| model.id == id && view.is_local(&model.id));
+            // One installed since the engine last read its models is read.
+            if found.is_none()
+                && let Some(routes) = &self.managed
+            {
+                routes.note_default(id);
+            }
+            found
         };
         let model = preferences
             .model

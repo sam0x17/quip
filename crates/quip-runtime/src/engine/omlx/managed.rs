@@ -640,13 +640,18 @@ impl ManagedOmlxPlan {
     /// Install `model` beside the configured one, as sparse files recorded
     /// as verified in its directory, trusting its stand-in code.
     pub(crate) fn with_installed(self, model: &str) -> Self {
+        self.install(model);
+        self
+    }
+
+    /// [`Self::with_installed`] for a plan an engine already runs.
+    pub(crate) fn install(&self, model: &str) {
         let weights = self
             .settings
             .model_storage
             .destination(&self.config_dir, model)
             .unwrap();
         super::verified_model::sparse_verified_fixture(&self.config_dir, model, &weights);
-        self
     }
 
     /// Read the host facts with `host` instead of detecting them.

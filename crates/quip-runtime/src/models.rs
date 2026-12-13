@@ -78,14 +78,14 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// Finished jobs kept for `quip model jobs`; older ones are removed.
 const KEPT_FINISHED_JOBS: usize = 32;
 
-/// The next step of an installed model. A Mac's managed engine also serves
-/// every installed model from its next start, which a chat picks in
-/// `/model`.
+/// The next step of an installed model. A Mac's managed engine adds every
+/// installed model while it runs, which a chat then picks in `/model`, and
+/// takes a new default model at the next turn.
 fn installed_next_step() -> &'static str {
     if cfg!(target_os = "macos") {
-        "To use it for all agents, choose it in /settings on the Model row; the Quip service \
-         restarts to load it. With the engine Quip manages, chats can also pick it in /model \
-         once the engine starts again, as after quip engine restart."
+        "To use it for all agents, choose it in /settings on the Model row. With the engine Quip \
+         manages, chats can pick it in /model now, and the default changes at the next turn \
+         without a restart; otherwise the Quip service restarts to load it."
     } else {
         "To use it for all agents, choose it in /settings on the Model row; the Quip service \
          restarts to load it."
@@ -133,6 +133,8 @@ struct Inner {
     wake: Notify,
     /// The revision, for clients that wait for a change.
     changed: watch::Sender<u64>,
+    /// Counts the models installed, so the engine serves them.
+    installed: watch::Sender<u64>,
     /// Cancelled when the daemon stops.
     stopping: DownloadCancellation,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -327,6 +329,11 @@ fn stopped_unexpectedly() -> Outcome {
 }
 
 impl ModelService {
+    /// Changes each time a model is installed.
+    pub(crate) fn installs(&self) -> watch::Receiver<u64> {
+        self.0.installed.subscribe()
+    }
+
     /// Load the jobs under `paths.state`, put those a stopped daemon left
     /// unfinished back in the queue, and start the worker.
     pub(crate) async fn start(paths: &RuntimePaths, environment: ModelEnvironment) -> Self {
@@ -392,6 +399,7 @@ impl ModelService {
             saving: Mutex::new(()),
             wake: Notify::new(),
             changed: watch::Sender::new(salt),
+            installed: watch::Sender::new(0),
             stopping: DownloadCancellation::new(),
             worker: Mutex::new(None),
         }));
@@ -1226,6 +1234,7 @@ impl ModelService {
                     progress.bytes_per_second = 0;
                     progress.eta_seconds = Some(0);
                 });
+                self.0.installed.send_modify(|count| *count += 1);
             }
             Outcome::Busy => {
                 let seconds = lock_retry.as_secs().max(1);

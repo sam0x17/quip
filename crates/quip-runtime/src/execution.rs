@@ -14,7 +14,9 @@ mod supersede;
 mod user_shell;
 pub(crate) use agents::{MailViews, deliver_external_without_engine};
 pub(crate) use branch_summary::SummaryHistory;
-pub(crate) use chat_models::{BackendModels, DaemonDisplay, GenerationCapacity, ImportDestination};
+pub(crate) use chat_models::{
+    BackendModels, ContextChoices, DaemonDisplay, GenerationCapacity, ImportDestination,
+};
 pub use jobs::JobConfig;
 
 use crate::{

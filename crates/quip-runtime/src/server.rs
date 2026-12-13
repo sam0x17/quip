@@ -3,7 +3,9 @@ use crate::{
     context_page::read_context,
     engine::{
         EngineControl, EngineController, EnginePlan, EngineRequest, ManagedLlamaPlan,
-        PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, omlx::ManagedOmlxPlan,
+        PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, SwapCheck, SwapEnd,
+        omlx::ManagedOmlxPlan,
+        transitions::{self, InventoryWatch, Transition},
     },
     environment_purge,
     ephemeral::{EphemeralChat, EphemeralChats},
@@ -49,6 +51,8 @@ enum ChangeEnd {
     /// Production started again after a probe left it stopped for a daemon
     /// stop that did not happen.
     Relaunch(std::result::Result<EngineStatus, ProtocolError>),
+    /// A swap to a generation that serves the models installed since.
+    Inventory(Result<SwapEnd>),
 }
 
 /// Run `command` as the engine's transition, answering `control` when it
@@ -72,6 +76,16 @@ fn relaunch(mut controller: EngineController, paths: &RuntimePaths) -> EngineCha
     Box::pin(async move {
         let result = controller.relaunch_after_probe(&paths).await;
         (controller, ChangeEnd::Relaunch(result))
+    })
+}
+
+/// Swap to a generation that serves the models installed since the current
+/// one launched, as the engine's transition.
+fn swap_inventory(mut controller: EngineController, paths: &RuntimePaths) -> EngineChange {
+    let paths = paths.clone();
+    Box::pin(async move {
+        let result = controller.swap_inventory(&paths).await;
+        (controller, ChangeEnd::Inventory(result))
     })
 }
 
@@ -106,6 +120,21 @@ fn settle_change(
                     "quip: could not start the engine again after a capacity probe: {error}. \
                      Run `quip engine start` to retry."
                 );
+            }
+            None
+        }
+        ChangeEnd::Inventory(result) => {
+            match result {
+                Ok(SwapEnd::Swapped) => eprintln!(
+                    "quip: the engine started a generation that serves the models installed \
+                     since it launched"
+                ),
+                // The controller's log says why a swap waits.
+                Ok(SwapEnd::Unchanged | SwapEnd::Deferred) => {}
+                Err(error) => eprintln!(
+                    "quip: could not start the engine again with the models installed since: \
+                     {error}. Run `quip engine start` to retry."
+                ),
             }
             None
         }
@@ -448,6 +477,8 @@ async fn serve_inner(
         #[cfg(not(test))]
         let model_environment = ModelEnvironment::system();
         let models = ModelService::start(&paths, model_environment).await;
+        // Models installed while the engine runs join it (design section 7.3).
+        let mut inventory = InventoryWatch::new(models.installs(), engine_routes.clone());
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
         let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
@@ -477,19 +508,39 @@ async fn serve_inner(
             if let Some(routes) = &engine_routes {
                 routes.set_owners(supervisor.as_ref().map_or(0, Supervisor::engine_owners));
             }
-            if engine_change.is_none() && let Some((control, command)) = held_stops.pop_front() {
-                if admission.is_open() {
-                    engine_change = Some(engine_command(engine.take().expect("engine controller"), &paths, control, command));
-                } else {
-                    let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
-                }
-                continue;
-            }
+            // A probe holds the controller; the models stay to be read
+            // when it hands the controller back.
             if engine_change.is_none()
-                && admission.is_open()
-                && engine.as_ref().is_some_and(EngineController::needs_relaunch)
+                && let Some(controller) = &engine
+                && inventory.take_stale()
             {
-                engine_change = Some(relaunch(engine.take().expect("engine controller"), &paths));
+                controller.refresh_inventory(&paths).await;
+            }
+            let swap = inventory.swap_check();
+            let waiting = transitions::Waiting {
+                held_stop: !held_stops.is_empty(),
+                relaunch: admission.is_open() && engine.as_ref().is_some_and(EngineController::needs_relaunch),
+                swap_pending: swap != SwapCheck::None,
+                swap_due: admission.is_open() && swap == SwapCheck::Due,
+                automatic_probe: false,
+            };
+            match transitions::next(waiting).filter(|_| engine_change.is_none()) {
+                Some(Transition::EngineStop) => {
+                    let (control, command) = held_stops.pop_front().expect("held engine stop");
+                    if admission.is_open() {
+                        engine_change = Some(engine_command(engine.take().expect("engine controller"), &paths, control, command));
+                    } else {
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
+                    }
+                    continue;
+                }
+                Some(Transition::EngineStart) => {
+                    engine_change = Some(relaunch(engine.take().expect("engine controller"), &paths));
+                }
+                Some(Transition::Inventory) => {
+                    engine_change = Some(swap_inventory(engine.take().expect("engine controller"), &paths));
+                }
+                _ => {}
             }
             let goal_deadline = if admission.is_open() {
                 supervisor.as_ref().and_then(Supervisor::goal_deadline)
@@ -505,6 +556,7 @@ async fn serve_inner(
             if let Some(timer) = &mut auto_probe
                 && (engine_change.is_some()
                     || probe.is_some()
+                    || waiting.swap_pending
                     || engine_routes.as_ref().is_some_and(|routes| !routes.is_idle()))
             {
                 timer.busy();
@@ -689,6 +741,8 @@ async fn serve_inner(
                     if auto_probe.is_some() && engine_change.is_none() && admission.is_open() => {
                     let timer = auto_probe.as_mut().expect("automatic probe timer");
                     if !timer.elapsed() { continue; }
+                    let automatic = transitions::Waiting { automatic_probe: true, ..waiting };
+                    if transitions::next(automatic) != Some(Transition::AutomaticProbe) { continue; }
                     let Some(controller) = engine.take() else { continue };
                     if controller.auto_probe_due(&paths).await.is_err() {
                         engine = Some(controller);
@@ -711,6 +765,7 @@ async fn serve_inner(
                     }
                 },
                 () = admission.changed() => {},
+                () = inventory.changed() => {},
                 () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },
                     if agent_signal.is_some() && admission.is_open() => {
                     if !admission.is_open() { continue; }
