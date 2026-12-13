@@ -2374,3 +2374,23 @@ fn html_tree_names_a_saved_skill_message_only_when_its_entry_shows_the_card() {
         assert!(page.contains(&row), "missing {row}");
     }
 }
+
+#[test]
+fn consistency_requires_a_nonempty_local_range_for_native_imports() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let bytes = export(&source, chat.id);
+    let mut target = journal();
+    import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+    target.store.check_consistency().unwrap();
+    let db = Connection::open(target.temp.path().join("journal.sqlite3")).unwrap();
+    db.execute_batch("DROP TRIGGER session_imports_no_update")
+        .unwrap();
+    for (first, last) in [(0, 1), (2, 1), (1, 10000)] {
+        assert_eq!(db.execute("UPDATE session_imports SET record=json_set(record, '$.first_event', ?1, '$.last_event', ?2)", [first, last]).unwrap(), 1);
+        assert!(matches!(
+            target.store.check_consistency(),
+            Err(StoreError::Corrupt(reason)) if reason.contains("import event range")
+        ));
+    }
+}

@@ -188,6 +188,7 @@ fn import_preserves_tree_serialization_order_and_receipts_after_reopen() {
     };
     let first_request = request(None);
     let first = store.import_legacy(&first_request, make(), 70).unwrap();
+    store.check_consistency().unwrap();
     let imported = first.revision;
     assert!(first.applied);
     assert_eq!(imported.first_event, 1);
@@ -960,4 +961,44 @@ fn reconversion_counts_each_original_record_once_as_the_source_grows() {
         )
         .unwrap();
     assert_eq!(totals(&store), (3, 15));
+}
+
+#[test]
+fn inspection_detects_a_missing_reopened_head_in_the_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("journal");
+    let mut store = Store::open(&path).unwrap();
+    let node = NodeId::new();
+    let input = prepared(
+        "aa",
+        vec![entry(node, "imported root", 2, None)],
+        Some(node),
+        vec![node],
+    );
+    store.import_legacy(&request(None), input, 70).unwrap();
+    store.check_consistency().unwrap();
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    // Resolve the original table name through the existing update trigger.
+    let (trigger, table): (String, String) = db
+        .query_row(
+            "SELECT name, tbl_name FROM sqlite_schema WHERE type='trigger'
+         AND name GLOB '*_import_revisions_no_update' AND name NOT GLOB 'foreign_*'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    db.execute_batch(&format!("DROP TRIGGER {trigger}"))
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            &format!("UPDATE {table} SET record=json_set(record, '$.reopened_head', ?1)"),
+            [NodeId::new().to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    assert!(matches!(Store::check_journal(&path),
+        Err(StoreError::Corrupt(reason)) if reason.contains("import revision")));
 }

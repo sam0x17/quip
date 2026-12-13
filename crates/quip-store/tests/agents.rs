@@ -3895,3 +3895,77 @@ fn replies_to_an_open_question_name_it() {
     let answer = parent_sends(&mut fixture, MailKind::Answer, Some(question.context.id));
     assert_eq!(answer, [None]);
 }
+
+#[test]
+fn consistency_validates_agent_receipt_identity_and_inclusive_bounds() {
+    let mut fixture = Fixture::new();
+    fixture.spawn(fixture.root);
+    fixture.store.check_consistency().unwrap();
+    let db = rusqlite::Connection::open(&fixture.path).unwrap();
+    let original: String = db
+        .query_row("SELECT outcome FROM agent_commands", [], |row| row.get(0))
+        .unwrap();
+    for (field, value) in [
+        ("command_id", serde_json::json!(CommandId::new())),
+        ("first_event", serde_json::json!(0)),
+        ("first_event", serde_json::json!(10000)),
+        ("last_event", serde_json::json!(10000)),
+    ] {
+        let mut changed: serde_json::Value = serde_json::from_str(&original).unwrap();
+        changed[field] = value;
+        assert_eq!(
+            db.execute(
+                "UPDATE agent_commands SET outcome=?1",
+                [changed.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matches!(
+            fixture.store.check_consistency(),
+            Err(StoreError::Corrupt(reason)) if reason.contains("agent receipt")
+        ));
+    }
+}
+
+#[test]
+fn consistency_checks_historical_agent_and_mail_targets() {
+    for (kind, path, replacement) in [
+        (
+            "agent",
+            "$.result.data.id",
+            serde_json::json!(SessionId::new()),
+        ),
+        (
+            "mail",
+            "$.result.data.context.id",
+            serde_json::json!(MailId::new()),
+        ),
+        (
+            "mail",
+            "$.result.data.context.sent_from",
+            serde_json::json!({"answer_run": RunId::new(), "chain": 1}),
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        let root = fixture.root;
+        let child = fixture.spawn(root);
+        let request = send(root, child.id, MailKind::Update, None, "private fixture");
+        fixture.operation(AgentActor::User, &request).unwrap();
+        fixture.store.check_consistency().unwrap();
+        let db = rusqlite::Connection::open(&fixture.path).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE agent_commands SET outcome=json_set(outcome, ?1, json(?2))
+             WHERE json_extract(outcome, '$.result.kind')=?3",
+                rusqlite::params![path, replacement.to_string(), kind],
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matches!(
+            fixture.store.check_consistency(),
+            Err(StoreError::Corrupt(reason)) if reason == "agent receipt references a missing record"
+        ));
+    }
+}

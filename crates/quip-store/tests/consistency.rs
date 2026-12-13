@@ -161,7 +161,14 @@ fn rejects_malformed_receipts_and_missing_historical_objects() {
             "event range",
         );
     }
-    for (kind, field) in [("tool", "id"), ("run", "id"), ("node", "node.id")] {
+    for (kind, field) in [
+        ("tool", "id"),
+        ("run", "id"),
+        ("run", "final_response"),
+        ("node", "node.id"),
+        ("node", "node.parent"),
+        ("node", "branch.head"),
+    ] {
         rejects(
             &format!(
                 "UPDATE commands SET outcome=json_set(outcome,'$.result.data.{field}','{}')
@@ -218,4 +225,59 @@ fn rejects_invalid_mailbox_cursors_and_executing_archived_chats() {
         "mailbox read cursor exceeds consumption",
     );
     rejects("UPDATE sessions SET archived=1", "archived chat");
+}
+
+#[test]
+fn receipts_check_durable_references_inside_node_payloads() {
+    let missing = NodeId::new();
+    for payload in [
+        NodePayload::ContextEdit {
+            target: missing,
+            replacement: None,
+        },
+        NodePayload::BranchSummary {
+            from: missing,
+            summary: "summary".into(),
+        },
+        NodePayload::ImportedMetadata(ImportedMetadata::Label {
+            target: missing,
+            label: None,
+        }),
+        NodePayload::Compaction {
+            first_kept: Some(missing),
+            summary: "summary".into(),
+            source_revision: 0,
+            system_checkpoint: Default::default(),
+            controller_notes: None,
+        },
+        NodePayload::Compaction {
+            first_kept: None,
+            summary: "summary".into(),
+            source_revision: 0,
+            system_checkpoint: Default::default(),
+            controller_notes: Some(CheckpointNotes {
+                excerpted_mail: Some(missing),
+                ..Default::default()
+            }),
+        },
+        NodePayload::InterruptedAssistant {
+            run_id: RunId::new(),
+            content: vec![],
+            model: None,
+            usage: None,
+            reason: "interruption".into(),
+            partial_response: serde_json::Value::Null,
+            failure: None,
+        },
+    ] {
+        rejects(
+            &format!(
+                "UPDATE commands SET outcome=json_set(outcome,
+                '$.result.data.node.payload',json('{}'))
+                WHERE json_extract(outcome,'$.result.type')='node'",
+                serde_json::to_string(&payload).unwrap()
+            ),
+            "missing record",
+        );
+    }
 }

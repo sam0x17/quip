@@ -1918,6 +1918,60 @@ async fn a_cold_page_cache_shows_in_the_plan_and_an_automatic_probe_refuses_it()
     assert_eq!(current_receipt(&state, &target.profile), Some(previous));
 }
 
+#[test]
+fn validation_failure_names_recall_and_memory_without_copying_raw_errors() {
+    let mut load = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::ReserveShort);
+    load.context_tokens = Some(933_888);
+    let mut error = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Error);
+    error.context_tokens = Some(929_792);
+    error.detail = Some("private backend response".into());
+    let detail = linux::validation_failure("validation failed".into(), &[load, error]);
+    assert!(detail.contains("933,888 tokens during load"));
+    assert!(detail.contains("reserve"));
+    assert!(detail.contains("worker"));
+    assert!(!detail.contains("private"));
+
+    let good = answer(928_768, true, 7_000.0, 70.0);
+    assert_eq!(good.recall_failure(), None);
+    for (failed, reason) in [
+        (
+            Answer {
+                recalled: false,
+                ..good.clone()
+            },
+            "all four markers",
+        ),
+        (
+            Answer {
+                complete: false,
+                ..good.clone()
+            },
+            "incomplete",
+        ),
+        (
+            Answer {
+                prompt_tokens: None,
+                ..good.clone()
+            },
+            "prompt token count",
+        ),
+        (
+            Answer {
+                prompt_tokens: Some(3),
+                ..good
+            },
+            "prompt token count",
+        ),
+    ] {
+        let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::RecallFailed);
+        step.context_tokens = Some(929_792);
+        step.detail = failed.recall_failure().map(str::to_owned);
+        let detail = linux::validation_failure("validation failed".into(), &[step]);
+        assert!(detail.contains(reason), "{detail}");
+        assert_eq!(detail.contains("markers"), !failed.recalled);
+    }
+}
+
 #[tokio::test]
 async fn deep_decode_must_keep_three_quarters_of_shallow_decode() {
     let (_root, state) = state();
@@ -1942,6 +1996,14 @@ async fn deep_decode_must_keep_three_quarters_of_shallow_decode() {
             .unwrap()
             .starts_with("validation failed at 184,320")
     );
+    let detail = run.outcome.detail.as_deref().unwrap();
+    for tokens in ["184,320", "180,224"] {
+        assert!(
+            detail.contains(&format!("At {tokens} tokens, decode at depth")),
+            "{detail}"
+        );
+    }
+    assert!(detail.contains("under 75%"), "{detail}");
     // The second validation reloaded 4,096 tokens lower.
     assert_eq!(loads(&probe.world), [(184_320, true), (180_224, true)]);
     assert_eq!(current_receipt(&state, &target.profile), None);

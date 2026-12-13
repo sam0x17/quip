@@ -105,6 +105,40 @@ pub struct SplitGpu {
     pub load: DeviceLoad,
 }
 
+/// Failed probes leave no capacity report. Carry the reason for each
+/// rejected validation into the run status without copying model output
+/// or arbitrary backend errors into the journal.
+pub(super) fn validation_failure(mut message: String, steps: &[ProbeStep]) -> String {
+    use ProbeStepOutcome as Outcome;
+
+    for step in steps {
+        if step.kind == ProbeStepKind::Calibrate || step.outcome == Outcome::Passed {
+            continue;
+        }
+        let Some(tokens) = step.context_tokens else {
+            continue;
+        };
+        let reason = match step.outcome {
+            Outcome::DecodeSlow => step.detail.as_deref().unwrap_or("decode slowed at depth"),
+            // Only recall_failure() and the fixed rate formatter above
+            // supply details for these two outcomes. Worker errors stay private.
+            Outcome::RecallFailed => step.detail.as_deref().unwrap_or("recall failed"),
+            Outcome::Spilled => "full GPU placement could not be verified",
+            Outcome::LoadFailed => "the worker could not load the model",
+            Outcome::ReserveShort => "free memory fell below the reserve",
+            Outcome::Error => "the worker could not finish the validation request",
+            _ => "validation stopped",
+        };
+        let phase = if step.kind == ProbeStepKind::Load {
+            " during load"
+        } else {
+            ""
+        };
+        message.push_str(&format!(". At {} tokens{phase}, {reason}", grouped(tokens)));
+    }
+    message
+}
+
 /// Measures a GPU's ceiling with probe llama.cpp routers, one load each.
 pub struct LinuxMeasurement<E: ProbeEngines, S> {
     engines: E,
@@ -523,8 +557,9 @@ where
                     step.prefill_tokens_per_second = rate(prefill_rate(&answer));
                     let deep = answer.decode_tokens_per_second();
                     step.decode_tokens_per_second = rate(deep);
-                    if !answer.passed() {
+                    if let Some(reason) = answer.recall_failure() {
                         step.outcome = ProbeStepOutcome::RecallFailed;
+                        step.detail = Some(reason.into());
                         self.state.steps.push(step);
                         if !retried {
                             retried = true;
@@ -809,7 +844,7 @@ where
             return Err(if out_of_time {
                 End::OutOfTime
             } else {
-                End::Failed(search.failure())
+                End::Failed(validation_failure(search.failure(), &self.state.steps))
             });
         };
         if out_of_time {

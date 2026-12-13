@@ -144,7 +144,20 @@ impl Answer {
     /// prompt. The decode floor and the resource contract are the caller's
     /// to check.
     pub fn passed(&self) -> bool {
-        self.complete && self.recalled && self.prompt_confirmed()
+        self.recall_failure().is_none()
+    }
+
+    /// A bounded description of the failed check, without any reply text.
+    fn recall_failure(&self) -> Option<&'static str> {
+        if !self.complete {
+            Some("the reply was incomplete")
+        } else if !self.prompt_confirmed() {
+            Some("the backend did not confirm the prompt token count")
+        } else if !self.recalled {
+            Some("the reply did not match all four markers")
+        } else {
+            None
+        }
     }
 }
 
