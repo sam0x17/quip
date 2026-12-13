@@ -285,7 +285,8 @@ pub enum ResponseType {
 }
 
 /// The single answer to a command. Upstream keys come first, in upstream order;
-/// `code`, `retryable`, `commandId`, `events` and `eventsPending` are Quip's.
+/// `code`, `retryable`, `applied`, `commandId`, `events` and `eventsPending`
+/// are Quip's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcResponse {
@@ -314,6 +315,10 @@ pub struct RpcResponse {
     /// every Quip failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
+    /// A failed command took effect before it stopped, as an `abort`
+    /// cancelled after it asked the turn to pause: the pause stays requested.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub applied: bool,
     /// The durable command the daemon received, when one was submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_id: Option<CommandId>,
@@ -338,6 +343,7 @@ impl RpcResponse {
             error: None,
             code: None,
             retryable: None,
+            applied: false,
             command_id: None,
             events: None,
             events_pending: false,
@@ -354,6 +360,7 @@ impl RpcResponse {
             error: Some(error.message),
             code: Some(error.code),
             retryable: Some(error.code.retryable()),
+            applied: error.applied,
             command_id: None,
             events: None,
             events_pending: false,
@@ -410,6 +417,9 @@ impl RpcEventRange {
 pub struct RpcError {
     pub code: RpcErrorCode,
     pub message: String,
+    /// The command took effect before it failed: the response says
+    /// `applied`.
+    pub applied: bool,
 }
 
 impl RpcError {
@@ -417,7 +427,14 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            applied: false,
         }
+    }
+
+    /// The same failure of a command that took effect before it stopped.
+    pub fn applied(mut self) -> Self {
+        self.applied = true;
+        self
     }
 
     pub fn invalid_request(message: impl Into<String>) -> Self {

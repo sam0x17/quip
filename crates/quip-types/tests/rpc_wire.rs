@@ -77,6 +77,18 @@ fn responses_keep_the_upstream_keys_in_the_upstream_order_and_add_quips_after_th
             r#"{{"id":"r3","type":"response","command":"set_session_name","success":true,"commandId":"{COMMAND}","events":{{"first":7,"last":7}},"eventsPending":true}}"#
         ),
     );
+
+    // An abort cancelled after it asked the turn to pause says the pause
+    // stays requested.
+    let applied = RpcResponse::failure(
+        Some("r4".into()),
+        Some("abort".into()),
+        RpcError::new(RpcErrorCode::Cancelled, "Request cancelled").applied(),
+    );
+    assert_golden(
+        &applied,
+        r#"{"id":"r4","type":"response","command":"abort","success":false,"error":"Request cancelled","code":"cancelled","retryable":false,"applied":true}"#,
+    );
 }
 
 #[test]
