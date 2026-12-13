@@ -1,12 +1,14 @@
 //! The upstream automatic-retry screens: the dock's countdown while a failed model
 //! request waits to be retried, and the error shown when retrying ends
 //! without an accepted response. The daemon owns the retry; this only reads
-//! the run's `model_retry` record.
+//! the run's `model_retry` record. A run that blocks with no saved attempt to
+//! show why, such as one stopped before its first request, gets the same
+//! kind of error line with the run's reason.
 
 use super::App;
 use quip_types::{
-    ConversationNode, ModelRetry, ModelRetryStatus, NodeId, NodePayload, Run, RunId, RunState,
-    TimestampMs, TransientCause, TurnPhase, memory_wait_label,
+    ConversationNode, ENGINE_DISABLED_RUN_REASON, ModelRetry, ModelRetryStatus, NodeId,
+    NodePayload, Run, RunId, RunState, TimestampMs, TransientCause, TurnPhase, memory_wait_label,
 };
 
 /// What upstream prints for its default `app.interrupt` binding. themes-keybindings
@@ -16,14 +18,17 @@ pub(super) const INTERRUPT_KEY_LABEL: &str = "escape";
 /// The upstream reason for a retry ended by the user (`_finishCancelledRetry`).
 const RETRY_CANCELLED: &str = "Retry cancelled";
 
-/// The upstream retry-end error until the next live History. The client reads the
-/// branch before the run, so the run's end can arrive before the History
-/// holding the attempt the run saved last.
+/// The upstream retry-end error, or a blocked run's reason, until the next
+/// live History. The client reads the branch before the run, so the run's end
+/// can arrive before the History holding the attempt the run saved last.
 pub(super) struct RetryEnd {
     run: RunId,
     /// The newest entry when the error was added.
     after: Option<NodeId>,
     message: String,
+    /// The run's reason for a block with no retry: a saved attempt that
+    /// arrives later shows its own error, so this one goes.
+    blocked: bool,
 }
 
 /// The backoff a waiting run sleeps through, with its delay and start.
@@ -84,6 +89,33 @@ fn retry_end(previous: Option<&Run>, next: &Run) -> Option<String> {
     ))
 }
 
+/// The error for a watched run that `next` blocked without a retry: its
+/// reason, as the upstream `showError` prints a prompt that fails before its
+/// request. The engine's own stop is the user's doing and adds no line.
+fn block_end(previous: Option<&Run>, next: &Run) -> Option<String> {
+    let previous = previous?;
+    if previous.id != next.id
+        || !matches!(previous.state, RunState::Running | RunState::Waiting)
+        || next.state != RunState::Blocked
+    {
+        return None;
+    }
+    let reason = next.reason.as_deref()?.trim();
+    (!reason.is_empty() && reason != ENGINE_DISABLED_RUN_REASON).then(|| format!("Error: {reason}"))
+}
+
+/// Whether `node` is the attempt `run` saved last before it blocked, which
+/// shows its own error: a failed reply that scheduled no retry, or a reply
+/// kept as interrupted output with its reason.
+fn shows_its_block(node: &ConversationNode, run: RunId) -> bool {
+    matches!(
+        &node.payload,
+        NodePayload::InterruptedAssistant { run_id, failure, .. }
+            if *run_id == run
+                && failure.as_ref().is_none_or(|failure| failure.retry_attempt.is_none())
+    )
+}
+
 impl App {
     /// The upstream `RetryStatusIndicator` text while the attached run backs
     /// off, until its delay has passed and the dock shows `Working`.
@@ -104,9 +136,10 @@ impl App {
     }
 
     /// Show the upstream error when the attached run's retries end without an
-    /// accepted response. Only a change this client watches counts: attaching
-    /// to a run that already failed shows nothing, as upstream does, whose notice is
-    /// never saved.
+    /// accepted response, and the run's reason when it blocks with no retry
+    /// and no saved attempt that says why. Only a change this client watches
+    /// counts: attaching to a run that already failed shows nothing, as
+    /// upstream does, whose notice is never saved.
     pub(super) fn observe_retry_end(&mut self, next: Option<&Run>) {
         // Every History the client reads before a run update reaches the
         // transcript first, so a later run update ends the wait.
@@ -114,14 +147,28 @@ impl App {
         let Some(next) = next else {
             return;
         };
-        if let Some(message) = retry_end(self.run.as_ref(), next) {
-            self.transcript.add_error(message.clone());
-            self.retry_end = Some(RetryEnd {
-                run: next.id,
-                after: self.transcript.latest_id(),
-                message,
-            });
-        }
+        let (message, blocked) = match retry_end(self.run.as_ref(), next) {
+            Some(message) => (message, false),
+            None => match block_end(self.run.as_ref(), next) {
+                Some(_)
+                    if self
+                        .nodes
+                        .last()
+                        .is_some_and(|node| shows_its_block(node, next.id)) =>
+                {
+                    return;
+                }
+                Some(message) => (message, true),
+                None => return,
+            },
+        };
+        self.transcript.add_error(message.clone());
+        self.retry_end = Some(RetryEnd {
+            run: next.id,
+            after: self.transcript.latest_id(),
+            message,
+            blocked,
+        });
     }
 
     /// Follow a live History of the attached chat before it replaces
@@ -184,7 +231,8 @@ impl App {
 
     /// Upstream prints the retry-end error after the failed reply. The first live
     /// History after the error holds every node the run saved, so the error
-    /// moves below the run's newest attempt when that arrived after it.
+    /// moves below the run's newest attempt when that arrived after it. A
+    /// blocked run's reason goes when that attempt shows its own error.
     fn place_retry_end(&mut self, nodes: &[ConversationNode]) {
         let Some(end) = self.retry_end.take() else {
             return;
@@ -202,8 +250,14 @@ impl App {
                 NodePayload::InterruptedAssistant { run_id, .. } if run_id == end.run
             )
         });
-        if let Some(last) = last {
-            self.transcript.move_error(&end.message, last.id);
+        match last {
+            Some(last) if end.blocked => {
+                if shows_its_block(last, end.run) {
+                    self.transcript.remove_error(&end.message);
+                }
+            }
+            Some(last) => self.transcript.move_error(&end.message, last.id),
+            None => {}
         }
     }
 }
@@ -931,6 +985,154 @@ mod tests {
             model_retry: retry(1, ModelRetryStatus::Interrupted),
             ..run
         })));
+        assert!(errors(&mut app).is_empty());
+    }
+
+    /// The run blocked with `reason`.
+    fn blocked(run: &Run, reason: &str) -> Run {
+        Run {
+            state: RunState::Blocked,
+            reason: Some(reason.into()),
+            ..run.clone()
+        }
+    }
+
+    #[test]
+    fn a_run_blocked_before_its_first_request_shows_its_reason_once() {
+        const REASON: &str = "the 32768-token context cannot hold the system prompt and tools";
+        let notice = format!("Error: {REASON}");
+        let mut app = attached();
+        let run = running(&app);
+        let prompt = user_prompt(&app, "Answer it");
+        history(&mut app, std::slice::from_ref(&prompt));
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Run(Some(blocked(&run, REASON))));
+        assert_eq!(errors(&mut app), [notice.as_str()]);
+        // Below the prompt that started the run.
+        let rows = rows(&mut app);
+        let question = rows.iter().position(|row| row == "Answer it");
+        assert!(
+            question < rows.iter().position(|row| *row == notice),
+            "{rows:#?}"
+        );
+        // The same blocked run again, and a History without a new attempt,
+        // add and remove nothing.
+        app.update(Update::Run(Some(blocked(&run, REASON))));
+        history(&mut app, std::slice::from_ref(&prompt));
+        assert_eq!(errors(&mut app), [notice.as_str()]);
+
+        // `/run-resume` blocks it again: the reason shows again.
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Run(Some(blocked(&run, REASON))));
+        assert_eq!(errors(&mut app), [notice.as_str(), notice.as_str()]);
+
+        // A block from a backoff, as when the retried request's compaction
+        // fails, follows the attempt that scheduled the retry.
+        let mut app = attached();
+        let run = running(&app);
+        let first = attempt(&app, &run, "first failure", Some(1));
+        history(&mut app, &[prompt.clone(), first]);
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        app.update(Update::Run(Some(Run {
+            model_retry: retry(1, ModelRetryStatus::Requesting { started_at: 1 }),
+            ..blocked(&run, "summary was empty")
+        })));
+        assert_eq!(
+            errors(&mut app),
+            ["Error: first failure", "Error: summary was empty"]
+        );
+    }
+
+    #[test]
+    fn a_block_shows_nothing_its_saved_attempt_says_or_the_user_did() {
+        // A failure with retries off saves its attempt first: that error
+        // line says it, and the run's reason adds nothing.
+        let mut app = attached();
+        let run = running(&app);
+        let prompt = user_prompt(&app, "Answer it");
+        let last = attempt(&app, &run, "connection refused", None);
+        history(&mut app, &[prompt.clone(), last.clone()]);
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Run(Some(blocked(
+            &run,
+            "Backend: connection refused",
+        ))));
+        assert_eq!(errors(&mut app), ["Error: connection refused"]);
+
+        // The run's end arrives before the History holding that attempt:
+        // the reason shows until the attempt does.
+        let mut app = attached();
+        let run = running(&app);
+        history(&mut app, std::slice::from_ref(&prompt));
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Run(Some(blocked(
+            &run,
+            "Backend: connection refused",
+        ))));
+        assert_eq!(errors(&mut app), ["Error: Backend: connection refused"]);
+        let last = attempt(&app, &run, "connection refused", None);
+        history(&mut app, &[prompt.clone(), last]);
+        assert_eq!(errors(&mut app), ["Error: connection refused"]);
+
+        // A rejected reply is kept as interrupted output with the reason.
+        let mut app = attached();
+        let run = running(&app);
+        let rejected = saved(
+            &app,
+            NodePayload::InterruptedAssistant {
+                run_id: run.id,
+                content: vec![quip_types::ContentBlock::text("Too long")],
+                model: None,
+                usage: None,
+                reason: "assistant message exceeds the record limit".into(),
+                partial_response: serde_json::json!({"tool_calls": []}),
+                failure: None,
+            },
+        );
+        history(&mut app, &[prompt.clone(), rejected]);
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Run(Some(blocked(
+            &run,
+            "assistant message exceeds the record limit",
+        ))));
+        assert!(errors(&mut app).is_empty());
+
+        // Stopping the engine, a pause, a block with no reason, and a block
+        // this client did not watch add no line.
+        for (previous, next) in [
+            (RunState::Running, blocked(&run, ENGINE_DISABLED_RUN_REASON)),
+            (RunState::Running, blocked(&run, "  ")),
+            (
+                RunState::Running,
+                Run {
+                    state: RunState::Paused,
+                    ..blocked(&run, "requested pause")
+                },
+            ),
+            (RunState::Paused, blocked(&run, "summary was empty")),
+        ] {
+            let mut app = attached();
+            history(&mut app, std::slice::from_ref(&prompt));
+            app.update(Update::Run(Some(Run {
+                state: previous,
+                ..run.clone()
+            })));
+            app.update(Update::Run(Some(next.clone())));
+            assert!(errors(&mut app).is_empty(), "{next:?}");
+        }
+        let existing = attached();
+        let run = running(&existing);
+        let mut app = App::default();
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(existing.session.clone().unwrap()),
+            branch: existing.branch.clone().unwrap(),
+            nodes: vec![prompt],
+            run: Some(blocked(&run, "summary was empty")),
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        app.update(Update::Run(Some(blocked(&run, "summary was empty"))));
         assert!(errors(&mut app).is_empty());
     }
 

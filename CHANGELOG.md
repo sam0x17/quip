@@ -935,6 +935,12 @@ journal format or the library APIs.
 - An `edit` with a long patch writes the patch's spill file through a buffer.
   A patch of a few thousand lines made tens of thousands of system calls, and
   on a busy machine the edit took several seconds.
+- A turn that blocks with no saved reply to say why, such as one whose
+  system prompt and tools the context cannot hold, shows the run's reason as
+  an `Error:` line below the message instead of nothing; only `quip run
+  list` gave it. A failed reply keeps its own `Error:` line alone, and a run
+  that ends because the engine stopped adds none.
+  [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 
 ## [0.1.0] - 2026-12-10
 

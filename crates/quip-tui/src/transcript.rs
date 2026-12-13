@@ -1244,6 +1244,18 @@ impl Transcript {
         }
     }
 
+    /// Remove the newest error line reading `message`, for an error that an
+    /// entry which arrived after it already shows.
+    pub(crate) fn remove_error(&mut self, message: &str) {
+        let message = safe_text(message);
+        let index = self.notices.iter().rposition(
+            |notice| matches!(&notice.content, NoticeContent::Error(text) if *text == message),
+        );
+        if index.and_then(|index| self.notices.remove(index)).is_some() {
+            self.cached_width = None;
+        }
+    }
+
     /// The upstream `showWarning`: a `Warning: ` line in the warning color.
     pub(crate) fn add_warning(&mut self, message: String) {
         self.push_notice(NoticeContent::Warning(safe_text(&message)));

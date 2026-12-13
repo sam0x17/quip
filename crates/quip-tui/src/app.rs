@@ -623,7 +623,7 @@ struct App {
     started: Instant,
     /// The clock drawing and the retry countdown read.
     clock: render::Clock,
-    /// The retry-end error, until the History that may hold the run's last attempt.
+    /// The retry-end or blocked-run error, until the History that may hold the run's last attempt.
     retry_end: Option<retry::RetryEnd>,
     /// When the call the run is executing was first seen executing, as
     /// `clock.since(started)`.

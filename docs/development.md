@@ -8329,7 +8329,12 @@ during the wait pauses the turn with `Retry cancelled` and sends no further
 request; `/run-resume` then sends the request again with a new count. In a
 chat whose goal is active, Esc also pauses the goal until `/goal resume`, as
 during any turn. With `retry.enabled = false`, a failed request blocks the turn
-at once, with only its `Error:` line.
+at once, with only its `Error:` line. A turn that blocks with no saved reply to
+say why, such as one the ceiling check stops before its first request, one
+whose summary fails, or one whose provider is off, gets an `Error:` line with
+the run's reason, as `quip run list` gives it. That line is not saved either,
+and a run that ends because the engine stopped, as with `quip engine stop
+--force`, gets none.
 
 Use `--tui-mode=regular`, or `[ui] tui_mode = "regular"` in settings, to keep
 the chat on the main terminal screen. The flag wins over the setting.
