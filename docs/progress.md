@@ -99,6 +99,17 @@ The [parity contract](implementation-plan.md#3-parity-contract) has fourteen are
 
 ### Daemon crashes and storage errors
 
+The journal checker follows final responses, node parents, nested run
+and node references in saved responses and compactions, saved branch
+heads, agent and mail references, and the event bounds of agent commands
+and imports. It checks imported heads and checkpoints against their owning
+sessions and copied history against the source chat. Replay records must
+match their source and revision. Checks use one snapshot and skip tables
+unavailable at that schema version. On December 13 the Linux container
+passed 220 tests across the agent, consistency, session tree and three
+import suites. Fixtures corrupt isolated journals and confirm that
+diagnostics omit message content.
+
 On December 13, the Linux container ran the command replay and restart tests with 50 seeds. The tests kill a private daemon on either side of a journal commit and during startup recovery. After reopening the journal, they compare each acknowledged command with its durable receipt. The read-only consistency check examines a single SQLite snapshot, including mailbox cursor order, foreign keys and event sequences.
 
 The daemon fixtures also exercise competing starts, state and configuration binding, interrupted settings replacement, isolated malformed frames and eight clients racing to rename the same session. A full journal, blob store, environment directory or settings directory reports the affected area without exposing paths. Tests inject write failures, limit SQLite pages and verify recovery after space returns. The remaining failure cases, including the real small-volume run, still need qualification.
