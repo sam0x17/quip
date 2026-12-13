@@ -3,6 +3,7 @@ use clap::{Args, Subcommand};
 use quip_runtime::{
     AppliedState, ApplyClass, Client, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
+    capacity::host::HostFacts,
     lifecycle_status,
     settings::{
         PromptTooLarge,
@@ -249,7 +250,7 @@ pub struct Update {
 }
 
 pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
-    run_with(paths, action, gpus::HostGpus::system).await
+    run_with(paths, action, HostFacts::detect, gpus::HostGpus::system).await
 }
 
 /// [`run`], with `host_gpus` reading this host's GPUs for `quip settings
@@ -257,7 +258,8 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
 async fn run_with(
     paths: RuntimePaths,
     action: SettingsAction,
-    host_gpus: fn(&RuntimePaths, &Settings) -> gpus::HostGpus,
+    read_host: fn() -> HostFacts,
+    host_gpus: fn(&RuntimePaths, &Settings, &HostFacts) -> gpus::HostGpus,
 ) -> Result<()> {
     let store = SettingsStore::open(&paths.config)?;
     match action {
@@ -320,9 +322,10 @@ async fn run_with(
             let value = (!options.unset)
                 .then_some(options.value.as_deref())
                 .flatten();
+            let host = std::cell::LazyCell::new(read_host);
             let prepared = if options.path == "capacity.gpus" {
                 gpus::prepare(&current.settings, value, || {
-                    host_gpus(&paths, &current.settings)
+                    host_gpus(&paths, &current.settings, &host)
                 })?
             } else {
                 check_set(&current.settings, &options.path, value)?;
@@ -346,7 +349,7 @@ async fn run_with(
             let mut notes: Vec<String> = prepared
                 .engine
                 .iter()
-                .map(|engine| gpus::engine_note(&paths, &updated.settings, engine))
+                .map(|engine| gpus::engine_note(&paths, &updated.settings, engine, &host))
                 .collect();
             notes.extend(prepared.notes);
             if !notes.is_empty() {

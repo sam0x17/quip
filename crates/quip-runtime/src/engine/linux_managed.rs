@@ -770,8 +770,14 @@ mod tests {
     #[test]
     fn the_engine_plan_and_the_installation_name_the_verified_tier() {
         let root = tempfile::tempdir().unwrap();
-        let managed = ManagedLlamaSettings::default();
-        let (plan, settings) = fixture_plan(root.path(), managed.clone());
+        let (plan, _) = two_gpu_plan(root.path(), two_rtx_4090s());
+        let settings = &plan.settings;
+        // The launch reads the inventory and populates the cache that
+        // the installation uses to identify the same GPU set.
+        let reading = plan.read_gpus_now();
+        let host = &reading.host;
+        // The single-device engine uses its first eligible device.
+        assert_eq!(reading.facts().known().unwrap().used.len(), 1);
         let config_dir = plan.config_dir.clone();
         let catalog = plan.catalog;
         let weights = settings
@@ -785,21 +791,21 @@ mod tests {
             state: plan.state_dir.clone(),
             config: config_dir,
         };
-        let installed = CapacityTarget::for_installation(&settings, &paths).unwrap();
+        let installed = CapacityTarget::for_installation_on(
+            settings,
+            &paths.config,
+            host,
+            &GpuFacts::cached_for(settings, &paths.state, host),
+        )
+        .unwrap();
         assert_eq!(
             plan.capacity_target(verified.tier).as_ref(),
             Some(&installed)
         );
         assert_eq!(
             installed,
-            CapacityTarget::llama(
-                &managed,
-                verified.tier,
-                &HostFacts::detect(),
-                false,
-                &GpuFacts::default(),
-            )
-            .unwrap()
+            CapacityTarget::llama(&plan.managed, verified.tier, host, false, &reading.facts())
+                .unwrap()
         );
 
         // Changed weights fail verification, and the plan refuses them.
@@ -1499,6 +1505,7 @@ mod tests {
             ..ManagedLlamaSettings::default()
         };
         let (plan, settings) = fixture_plan(&private(root.path().join("plan")), managed);
+        let plan = plan.with_host(Arc::new(|| rtx_4090_host("595.91.07")));
         let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1").unwrap();
         for receipt in [None, Some(24_576)] {
             if let Some(tokens) = receipt {
@@ -1508,7 +1515,9 @@ mod tests {
             execution.capacity = plan.resolve(&plan.state_dir);
             let generation = GenerationCapacity::new(&execution);
             let paths = crate::RuntimePaths::new(&plan.state_dir, root.path()).unwrap();
-            let listed = settings.chat_model_catalog(&paths).unwrap();
+            let listed = settings
+                .chat_model_catalog_on(&paths, &(plan.host)())
+                .unwrap();
             assert_eq!(listed.models, generation.models.to_vec());
             let [model] = &listed.models[..] else {
                 panic!("one managed model");

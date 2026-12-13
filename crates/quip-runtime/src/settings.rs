@@ -1203,25 +1203,33 @@ impl Settings {
         &self,
         paths: &crate::RuntimePaths,
     ) -> SettingsResult<quip_types::ChatModelCatalog> {
+        self.chat_model_catalog_on(paths, &crate::capacity::host::HostFacts::detect())
+    }
+
+    /// Read the catalog and its cached GPU selection from one host snapshot.
+    pub(crate) fn chat_model_catalog_on(
+        &self,
+        paths: &crate::RuntimePaths,
+        host: &crate::capacity::host::HostFacts,
+    ) -> SettingsResult<quip_types::ChatModelCatalog> {
         self.validate()?;
         let state_dir = paths.state.as_path();
+        let target = || {
+            let gpus = crate::capacity::host::GpuFacts::cached_for(self, state_dir, host);
+            crate::capacity::CapacityTarget::for_settings_on(self, host, &gpus)
+        };
         let backend = match &self.execution {
             ExecutionSettings::JournalOnly => return Ok(Default::default()),
-            ExecutionSettings::ExternalQwen(external) => {
-                BackendModels::external(external, &crate::capacity::host::HostFacts::detect())
-            }
+            ExecutionSettings::ExternalQwen(external) => BackendModels::external(external, host),
             ExecutionSettings::ManagedOmlx(managed) => {
                 let entry = catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?;
-                let host = crate::capacity::host::HostFacts::detect();
                 let others = crate::engine::omlx::installed_models(self, &paths.config, entry.id);
                 BackendModels::omlx(entry)
-                    .launching(crate::capacity::CapacityTarget::for_settings(
-                        self, state_dir,
-                    ))
+                    .launching(target())
                     .serving(others.into_iter().map(|model| {
                         let target =
-                            crate::capacity::CapacityTarget::omlx_other(managed, model, &host);
+                            crate::capacity::CapacityTarget::omlx_other(managed, model, host);
                         (model.to_owned(), target)
                     }))
             }
@@ -1230,9 +1238,7 @@ impl Settings {
                 catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown Linux model"))?,
             )
-            .launching(crate::capacity::CapacityTarget::for_settings(
-                self, state_dir,
-            )),
+            .launching(target()),
         };
         backend
             .catalog(state_dir)

@@ -253,7 +253,11 @@ impl CapacityTarget {
         Self::for_settings_on(settings, &host, &gpus)
     }
 
-    fn for_settings_on(settings: &Settings, host: &HostFacts, gpus: &GpuFacts) -> Option<Self> {
+    pub(crate) fn for_settings_on(
+        settings: &Settings,
+        host: &HostFacts,
+        gpus: &GpuFacts,
+    ) -> Option<Self> {
         match &settings.execution {
             ExecutionSettings::JournalOnly => None,
             ExecutionSettings::ExternalQwen(external) => Some(Self::external(external, host)),
@@ -286,7 +290,7 @@ impl CapacityTarget {
 
     /// [`Self::for_installation`] on a host with the facts `host`, whose
     /// launch uses the GPUs `gpus`.
-    pub(crate) fn for_installation_on(
+    pub fn for_installation_on(
         settings: &Settings,
         config_dir: &Path,
         host: &HostFacts,
