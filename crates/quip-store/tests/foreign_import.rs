@@ -1018,6 +1018,15 @@ fn consistency_checks_foreign_replay_identity_and_revision_events() {
             Err(StoreError::Corrupt(reason)) if reason.contains("foreign import receipt")
         ));
     }
+    // The first value matches the ledger. Replay still rejects the second.
+    let duplicate =
+        original.strip_suffix('}').unwrap().to_owned() + r#","revision":"private detail"}"#;
+    db.execute("UPDATE foreign_import_receipts SET result=?1", [duplicate])
+        .unwrap();
+    assert!(matches!(
+        journal.store.check_consistency(),
+        Err(StoreError::Corrupt(reason)) if reason == "invalid foreign import receipt identity"
+    ));
     db.execute("UPDATE foreign_import_receipts SET result=?1", [original])
         .unwrap();
     journal.store.check_consistency().unwrap();

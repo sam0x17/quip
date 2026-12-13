@@ -368,11 +368,11 @@ async fn a_lost_prompt_blob_is_written_again_by_a_run_with_the_same_prompt() {
 }
 
 #[tokio::test]
-async fn a_corrupt_prompt_blob_blocks_each_chat_that_sends_it_until_it_is_removed() {
+async fn a_turn_with_the_full_prompt_repairs_its_corrupt_blob_for_other_chats() {
     let server = FakeServer::start(vec![
         answer("Ready."),
-        answer("The new chat is ready."),
         answer("The first chat is ready."),
+        answer("The new chat is ready."),
     ])
     .await;
     let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
@@ -389,31 +389,20 @@ async fn a_corrupt_prompt_blob_blocks_each_chat_that_sends_it_until_it_is_remove
     let mut damaged = std::fs::read(&file).unwrap();
     damaged[1_000] ^= 1;
     std::fs::write(&file, &damaged).unwrap();
-    let blocked = TurnOutcome::Blocked {
-        reason: format!("system section custom_prompt is unavailable (blob {sha256} corrupt)"),
-    };
-
     skill_execution::begin_followup(&mut fixture, "Continue.");
-    assert_eq!(execute(&fixture).await, blocked);
-    let first = fixture.run.clone();
-    // A new chat with the same prompt stores the same blob, which the
-    // store verifies and never overwrites: it blocks by name too, rather
-    // than end the run with the store's error.
-    begin_new_chat(&mut fixture);
-    assert_eq!(execute(&fixture).await, blocked);
-    assert!(custom_sections(&fixture.history()).is_empty());
-    assert_eq!(std::fs::read(&file).unwrap(), damaged);
-
-    // Once the damaged file is removed, the next run writes it again, and
-    // the first chat reads it with no new record.
-    std::fs::remove_file(&file).unwrap();
-    resume(&mut fixture);
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
     assert_eq!(std::fs::read(&file).unwrap(), prompt.as_bytes());
-    fixture.run = first;
-    resume(&mut fixture);
+    let history = fixture.history();
+    let sections = custom_sections(&history);
+    assert_eq!(sections.len(), 2);
+    assert_eq!(sections[0], sections[1]);
+
+    // A different chat can reconstruct the same content from scratch.
+    std::fs::write(&file, b"truncated").unwrap();
+    begin_new_chat(&mut fixture);
     assert_eq!(execute(&fixture).await, TurnOutcome::Completed);
     assert_eq!(custom_sections(&fixture.history()).len(), 1);
+    assert_eq!(std::fs::read(&file).unwrap(), prompt.as_bytes());
     let requests = server.finish().await;
     assert_eq!(requests.len(), 3);
     for request in &requests {

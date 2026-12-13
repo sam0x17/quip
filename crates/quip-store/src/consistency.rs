@@ -394,18 +394,7 @@ fn check_other_receipts(db: &Connection, version: u32, end: u64) -> Result<()> {
             end,
             ImportKind::Foreign,
         )?;
-        // Replay follows the serialized result. The relational foreign key
-        // alone cannot detect a result redirected to another valid import.
-        reject_rows(
-            db,
-            "SELECT 1 FROM foreign_import_receipts r
-               JOIN foreign_import_sources s ON s.id = r.source_id
-              WHERE json_extract(r.result, '$.source_id') IS NOT r.source_id
-                 OR json_type(r.result, '$.revision') IS NOT 'integer'
-                 OR json_extract(r.result, '$.revision') IS NOT r.revision
-                 OR json_extract(r.result, '$.session_id') IS NOT s.session_id",
-            "invalid foreign import receipt identity",
-        )?;
+        crate::foreign_import::check_receipts(db)?;
     }
     Ok(())
 }

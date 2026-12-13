@@ -2,7 +2,7 @@ mod memory;
 
 use crate::{Result, StoreError};
 use memory::MemoryBlobs;
-use quip_types::BlobRef;
+use quip_types::{BlobRef, MAX_SECTION_BLOB_BYTES, SECTION_MEDIA_TYPE};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, RenameFlags};
 use sha2::{Digest, Sha256};
 use std::{
@@ -141,7 +141,31 @@ impl BlobStore {
         reader: impl Read,
         media_type: &str,
         max_bytes: u64,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<BlobRef> {
+        self.publish(reader, media_type, max_bytes, cancelled, false)
+    }
+
+    /// Store a system section from its complete text. Only this path can
+    /// repair a damaged file. Its name comes from hashing the supplied
+    /// bytes, never from a journal reference or a client-supplied digest.
+    pub fn put_section(&self, text: &str) -> Result<BlobRef> {
+        self.publish(
+            text.as_bytes(),
+            SECTION_MEDIA_TYPE,
+            MAX_SECTION_BLOB_BYTES as u64,
+            || false,
+            true,
+        )
+    }
+
+    fn publish(
+        &self,
+        reader: impl Read,
+        media_type: &str,
+        max_bytes: u64,
         mut cancelled: impl FnMut() -> bool,
+        repair_section: bool,
     ) -> Result<BlobRef> {
         validate_media_type(media_type)?;
         check_cancelled(&mut cancelled)?;
@@ -174,11 +198,15 @@ impl BlobStore {
         ) {
             Ok(()) => temporary.name = None,
             Err(rustix::io::Errno::EXIST) => {
-                // A competing writer may have installed this hash. Never trust
-                // its filename or length alone, and never overwrite corruption.
-                Self::verified_file(directory, &reference, &mut cancelled)?.sync_all()?;
-                check_cancelled(&mut cancelled)?;
-                temporary.remove()?;
+                // A second writer may already have published identical
+                // bytes. Only a section writer may replace a damaged copy.
+                if repair_section {
+                    temporary.reuse_or_repair(&reference)?;
+                } else {
+                    Self::verified_file(directory, &reference, &mut cancelled)?.sync_all()?;
+                    check_cancelled(&mut cancelled)?;
+                    temporary.remove()?;
+                }
             }
             Err(error) => return Err(io::Error::from(error).into()),
         }
@@ -413,6 +441,53 @@ impl<'a> Temporary<'a> {
             name: Some(name),
             file,
         })
+    }
+
+    fn reuse_or_repair(&mut self, reference: &BlobRef) -> Result<()> {
+        // Serialize competing repairs, including threads sharing the same
+        // BlobStore. Each lock needs an independent open file description.
+        let lock = File::from(
+            rustix::fs::openat(self.directory, ".", directory_flags(), Mode::empty())
+                .map_err(io::Error::from)?,
+        );
+        lock.lock()?;
+        let digest = reference.sha256.as_str();
+        let prior = BlobStore::open_data_file(&lock, digest)?;
+        let before = prior.metadata()?;
+        check_private(&before, false)?;
+        match BlobStore::verified_file(&lock, reference, &mut || false) {
+            Ok(file) => {
+                file.sync_all()?;
+                return self.remove();
+            }
+            Err(StoreError::Corrupt(_)) => {}
+            Err(error) => return Err(error),
+        }
+        // A metadata race is also reported as corruption. Refuse to
+        // replace a changed entry, a link or a non-private file.
+        let current = BlobStore::open_data_file(&lock, digest)?.metadata()?;
+        check_private(&current, false)?;
+        if before.dev() != current.dev()
+            || before.ino() != current.ino()
+            || before.len() != current.len()
+            || before.ctime() != current.ctime()
+            || before.ctime_nsec() != current.ctime_nsec()
+            || before.mtime() != current.mtime()
+            || before.mtime_nsec() != current.mtime_nsec()
+        {
+            return Err(StoreError::Corrupt("blob changed during repair".into()));
+        }
+        // Never truncate a published inode. Existing readers keep their
+        // descriptor and a new reader sees the entire synced replacement.
+        rustix::fs::renameat(
+            &lock,
+            self.name.as_ref().expect("unpublished temporary"),
+            &lock,
+            digest,
+        )
+        .map_err(io::Error::from)?;
+        self.name = None;
+        Ok(())
     }
 
     fn remove(&mut self) -> Result<()> {
