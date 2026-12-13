@@ -133,7 +133,9 @@ fn settle_change(
                      since it launched"
                 ),
                 // The controller's log says why a swap waits.
-                Ok(SwapEnd::Unchanged | SwapEnd::Deferred | SwapEnd::Stopped) => {}
+                Ok(
+                    SwapEnd::Unchanged | SwapEnd::Deferred | SwapEnd::Stopped | SwapEnd::Reverted,
+                ) => {}
                 Err(error) => eprintln!(
                     "quip: could not start the engine again with the models installed since: \
                      {error}. Run `quip engine start` to retry."

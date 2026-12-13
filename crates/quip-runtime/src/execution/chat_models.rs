@@ -1634,13 +1634,13 @@ impl InferenceRouter for ChatInference {
             // takes it from the generation it routes to.
             let mut route = match &self.managed {
                 Some(managed) => {
-                    let Some(route) = managed
-                        .route_model(session, run, private, &model.id, preferences.context_tokens)
+                    match managed
+                        .routing(session, run, private, &model.id, preferences.context_tokens)
                         .await
-                    else {
-                        return Ok(None.into());
-                    };
-                    route
+                    {
+                        Routing::Ready(route) => *route,
+                        blocked @ Routing::Blocked(_) => return Ok(blocked),
+                    }
                 }
                 None => {
                     let provider = self.provider.clone().for_model(&model.id);
