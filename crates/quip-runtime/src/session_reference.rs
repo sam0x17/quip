@@ -11,8 +11,7 @@
 use crate::{
     Client, EnvironmentStore, Result, RuntimeError, RuntimePaths,
     interchange_client::{
-        EnvView, ForeignImportError, ForeignImportOptions, ForeignSource,
-        capture_import_environment, commit_foreign_import, discard_import_environment,
+        EnvView, ForeignImportError, ForeignImportOptions, ForeignImportSnapshot, ForeignSource,
         prepare_foreign_import, sniff_transcript, stage_foreign_import,
     },
     transfer_client::{import_session, normalize_path},
@@ -102,24 +101,23 @@ pub async fn import(
         .map_err(foreign)?;
     // The snapshot is captured first so that its values are redacted from
     // the converted history.
-    let environment = capture_import_environment(paths)?;
-    let result = async {
-        let preview = stage_foreign_import(client, &upload, Some(environment)).await?;
-        commit_foreign_import(client, &preview, Some(environment)).await
-    }
-    .await;
-    if !matches!(&result, Ok(receipt) if receipt.applied) {
-        let _ = discard_import_environment(paths, environment);
-    }
-    Ok(result.map_err(foreign)?.session)
+    let snapshot = ForeignImportSnapshot::capture(paths)?;
+    let preview = stage_foreign_import(client, &upload, Some(snapshot.id()))
+        .await
+        .map_err(foreign)?;
+    Ok(snapshot
+        .commit(client, &preview)
+        .await
+        .map_err(foreign)?
+        .session)
 }
 
 /// Copies the active path of `source` into a new chat in `cwd`, bound to a
 /// new snapshot of this process's environment, and returns the copy. It
 /// keeps the source's name, model choices and tool selection. A deleted
 /// source is copied too. A source changed meanwhile is read again once. A
-/// source with nothing to copy gives a new empty chat with its name and tool
-/// selection, as the reference CLI forks an empty session. The daemon's
+/// source with nothing to copy gives a new empty chat with the same choices.
+/// Older daemons only preserve the name and tool selection. The daemon's
 /// refusal, such as for a source that is still answering, comes back as
 /// [`RuntimeError::Remote`], and the snapshot is removed unless the copy may
 /// exist after all; a daemon that drains to stop made none.
@@ -206,8 +204,8 @@ async fn copy(
     }
 }
 
-/// A new empty chat with the name and tool selection of `source`, which
-/// has nothing to copy.
+/// Compatibility with daemons that refused to fork an empty chat. A new
+/// daemon copies its model and tool choices in the fork transaction.
 async fn empty_copy(
     client: &mut Client,
     source: &Session,

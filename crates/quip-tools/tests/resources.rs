@@ -44,6 +44,48 @@ fn put(path: PathBuf, contents: &str) -> PathBuf {
 }
 
 #[test]
+fn session_labels_affect_locations_only_and_keep_template_identity() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let f = Fixture::new();
+    // APFS requires valid UTF-8 names. Also exercise a raw byte on Linux.
+    let agent = f.agent.join(if cfg!(target_os = "linux") {
+        OsStr::from_bytes(b"private-\xff")
+    } else {
+        OsStr::new("private-root")
+    });
+    let prompts = agent.join("prompts");
+    fs::create_dir_all(&prompts).unwrap();
+    let body = format!("Leave {} in the document.", f.agent.display());
+    fs::write(agent.join("AGENTS.md"), &body).unwrap();
+    fs::write(prompts.join("review.md"), &body).unwrap();
+    let extra = f.config.join("other");
+    fs::create_dir_all(&extra).unwrap();
+    fs::write(extra.join("review.md"), &body).unwrap();
+    let resources = ProjectResources::load_labeled(
+        &f.project,
+        &f.config,
+        Some(&agent),
+        &[extra],
+        quip_tools::ResourceLabels::new(Some(&f.agent), None, None, Some(&agent)),
+    )
+    .unwrap();
+    for prompt in [
+        resources.instruction_prompt(),
+        resources.escaped_instruction_prompt(),
+    ] {
+        assert!(prompt.contains("path=\"quip-resource://agent/AGENTS.md\""));
+        assert!(prompt.contains(&body));
+    }
+    let inventory = resources.manifest();
+    assert!(inventory.diagnostics.is_empty(), "{inventory:?}");
+    assert_eq!(
+        inventory.templates[0].path,
+        "quip-resource://agent/prompts/review.md"
+    );
+    assert_eq!(resources.expand("/review").unwrap(), Some(body));
+}
+
+#[test]
 fn global_and_ancestor_instructions_are_ordered_and_do_not_include_templates() {
     let f = Fixture::new();
     let agent = put(f.agent.join("CLAUDE.md"), "agent instructions");

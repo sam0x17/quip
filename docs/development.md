@@ -8181,12 +8181,14 @@ status. Enter while the pause is still being requested keeps the draft, with
 for the turns Enter does not replace: a goal's, a blocked one, such as a turn
 whose model request failed, one on another branch, one answering agent mail,
 and one with a tool call that has not settled. A command stopped while it ran
-is such a call, and its outcome stays unknown until `/reconcile`. Enter in
-those turns keeps the draft with
-`Use /run-resume to continue the unfinished turn. Your draft is preserved.`,
-as it does when the daemon refuses the new turn because the chat changed
-since the client read it, for example because another client resumed the
-turn. In a sub-agent's chat, Enter sends the prompt to the agent as guidance
+is such a call. Enter in a persistent root chat keeps the draft and points
+to `/reconcile` when a tool in the unfinished turn has an unknown outcome.
+Check what happened, record it with `/reconcile [tool-id] succeeded|failed`,
+then use `/run-resume` to continue. The other unfinished turns keep the draft
+with `Use /run-resume to continue the unfinished turn. Your draft is preserved.`
+When another branch holds the unfinished turn, a prompt refused for that
+reason returns to the editor with a reminder to select that branch.
+In a sub-agent's chat, Enter sends the prompt to the agent as guidance
 mail, whatever its turn's state. `BeginTurn.supersede` names the lease of the
 turn to replace; any other client can send it, and a retry with the same
 command ID returns the first receipt.
@@ -8625,8 +8627,8 @@ file's history, plus any turns `--session FILE` added. The first `--fork FILE`
 in a directory thus leaves the import there beside the copy, and no new chat in
 the directory the file records; `-c` continues the copy, which is newer. A
 chat with nothing to copy gives a new empty chat in the current directory
-with its name and saved tool selection. A chat that changes while it is
-copied is read again once. When the journal refuses the copy, the process
+with its name, model choices and saved tool selection. If the chat changes
+while it is copied, Quip reads it again once. When the journal refuses the copy, the process
 prints `Error: ` with the reason in red and exits 1 before any turn, as for a
 chat that is still answering: `Error: wait for the current response to finish
 before changing the session tree`. The file is imported, or the copy made,
@@ -8674,8 +8676,8 @@ copied from it stops before anything runs. `-e` or `--extension`, `-ne` or
 `--system-prompt`, `--append-system-prompt`, `--session-id` and `--offline`
 print `Error: --FLAG is not supported yet`, naming the long flag. `--verbose`
 is not refused: it is print mode's own option, which reports waits on stderr.
-`--session-dir` prints `Error: --session-dir is not supported; use
---state-dir`, and `--api-key` prints `Error: --api-key is not supported;
+`--agent-dir` directs the user to `--config-dir` and `--session-dir` to
+`--state-dir`. The option `--api-key` prints `Error: --api-key is not supported;
 configure the endpoint's auth in settings`. A flag that takes a value takes
 the next argument, whatever it is, so the value never becomes the prompt. At
 the end without one, it is an unknown option as typed, as in `Error: Unknown
@@ -9885,8 +9887,10 @@ find only `SKILL.md` files and also skip `target`, `venv` and `__pycache__`.
 They report a symbolic link whose target is gone, to a skill directory or in
 place of a `SKILL.md`, as `broken link: <target> does not exist; remove the
 link or restore its target`, following a chain of links to the path that is
-missing and resolving a relative target from the link's folder, and a
-directory or file they cannot read with what they could not do, such as
+missing and resolving a relative target from the link's folder.
+If a broken link under a captured root points outside it, the warning
+omits the target to keep private paths out of diagnostics. For an
+unreadable file or directory the warning names what failed, such as
 `could not list this folder: permission denied`.
 Project roots may use at most a quarter of each discovery limit, 128 skills,
 4,096 directory entries, 256 directories and 2 MiB of paths, so a large
@@ -10222,8 +10226,10 @@ comes only when a client switches to or imports a chat.
 - Fork captures this terminal's environment and copies the chat's active path
   into a new chat in CWD bound to it, so it also works for an imported chat
   that was never bound. A chat with nothing to copy becomes a new empty chat
-  with its name and, as a fork, its own saved tool selection; if that
-  selection cannot be read, no chat is made. In a chat the status is
+  with its name, model choices, context limit and saved tool selection.
+  The journal copies those choices in the same transaction. The fallback
+  for an older daemon that refuses an empty fork keeps the name and tool
+  selection only. In a chat the status is
   `Forked into new session ID in CWD`. Quip copies the active path, as
   `/clone` does, and the other branches stay in the original chat.
 - Cancel exits 0 at launch and leaves nothing on the screen. In a chat it
@@ -10447,34 +10453,38 @@ it is resumed by hand.
 #### Environment privacy
 
 Snapshot values stay in `<state>/environments`. The daemon loads a snapshot
-to start a chat's processes and to check a refresh, and never returns, logs
-or stores a value or a variable's name; the journal holds snapshot IDs. The
-exception is the paths of the files Quip finds through the snapshot's
-`HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and the variable that names the
-compatible agent directory, and
-through the `~/` entries of the skill and prompt path settings: skills,
-global instructions and prompt templates. The chat's context names each
-skill and instruction file by its path, as the reference agent's system
-prompt does, so the model can read the file, and a client lists the
-instruction and template files of a chat. Those paths, with the directory
-each variable names at their start, are in the model's requests and wherever
-the chat's context goes: the journal, `quip session history`, `quip events`
-and exports, so do not name those directories with anything the model should
-not see. Only the client compares names: `/env` shows counts, and
-`quip session refresh-env --dry-run` names variables but never a value. A
-client command may use its own terminal's environment: `quip session export
---to claude` writes under that terminal's `CLAUDE_CONFIG_DIR` and prints the
-path. Tools see the values in their own processes, and the model sees what
-the tools print.
+to start processes and check a refresh. The journal holds snapshot IDs.
+For paths discovered through the captured environment, Quip uses display
+labels in model requests, resource listings and diagnostics, the journal,
+events and exports. The label `~` means the captured home directory,
+including in configured skill and prompt paths. When a configuration
+override points elsewhere, Quip uses `quip-resource://claude` or
+`quip-resource://codex`. The compatible agent directory uses
+`quip-resource://agent`. Discovery and loading still use the actual
+paths, including when validating a symbolic link.
+
+Use `load_skill` or `/skill:name` to read a skill by name. The native
+`read`, `ls`, `find` and `grep` tools accept a `quip-resource://` location
+directly, including a relative reference joined to a skill's directory.
+These locations are read-only and specific to the chat's environment.
+For example, `quip-resource://codex/skills/review/notes.txt` refers to
+the overridden root, while `~/.codex/skills/review/notes.txt` still
+refers to the ordinary path under the captured home directory.
+
+Only the client compares names. `/env` shows counts and
+`quip session refresh-env --dry-run` names variables without their values.
+An export to Claude Code or Codex may print the file it wrote in the
+current terminal's directories. Quip leaves user text and file contents
+intact. Tools see the values in their own processes, and the model sees
+what the tools print.
 
 `crates/quip-cli/tests/environment_privacy.rs` checks this end to end with
-the `quip` binary. Three terminals set random markers: two variables with the
-same value, a value with a quote, a line break and a brace, a variable whose
-name holds a marker, and markers in the paths that `SHELL`, `PATH`,
-`TMPDIR`, `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` name, which the daemon
-and its tools use; the directories of the last two hold a skill each, and
-`HOME` holds global instructions, which the variable that names the
-compatible agent directory names as `~/agent`. A daemon started without them runs a chat
+the `quip` binary. Three terminals set random markers in two variables with
+the same value, a value with a quote, a line break and a brace, a variable
+name and the paths named by `SHELL`, `PATH`, `TMPDIR`, `HOME`,
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and the compatible agent directory
+override. The fixtures include global instructions, skills, a skill
+command and colliding templates. A daemon started without them runs a chat
 through a turn, a refresh, a turn after it, a goal and its continuation, and
 an agent that pauses because its snapshot is gone, which wakes its parent;
 the bash tool, run by the marked shell, an MCP server and an extension each
@@ -10490,12 +10500,9 @@ after each stage, since stopping it empties the write-ahead log, and every
 file under the test's temporary root except the snapshot store are searched
 for the markers: raw, base64 encoded at each offset, and as the JSON array of
 numbers the snapshot store writes, and in the journal and its backups also
-value by value. The markers of `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`
-may appear only within the paths of the skill and instruction files, in the
-model's requests, the socket, the journal, history, events and exports, and
-within the paths of the files an export to Claude Code or Codex wrote, in
-that command's output; anywhere else they fail the search too. The dry run's
-output may hold the marked name but no value. In the terminal client,
+value by value. Only the destination paths printed by the client exporting
+to Claude Code or Codex may carry the two configuration root markers.
+The dry run's output may hold the marked name but no value. In the terminal client,
 `env_shows_no_name_or_value_of_the_snapshot_or_this_terminal` checks the
 `/env` screen the same way. The suite uses a temporary root under `/tmp`, for
 a short socket path, and a loopback fake model, and takes about ten seconds.
@@ -12516,7 +12523,9 @@ lists chats, and reads only each chat's stored directory until one matches,
 comparing directories by their components as the terminal did, so a
 trailing `/` does not matter and symbolic links are not resolved. It
 decodes only the chat it returns. A connection bound to an ephemeral chat
-cannot ask, as for `ResolveSession`. A daemon that cannot read the request
+cannot ask for `LatestSessionAt`. It can use `ResolveSession` to look up a
+persistent chat by reference in the durable journal while keeping the
+ephemeral chat bound. A daemon that cannot read the launch request
 (`invalid_request`), and a directory whose path is not UTF-8, have the
 terminal read the chat list as before; any other refusal is the launch's
 error, as a failed read of the list was. Store tests compare the answer with

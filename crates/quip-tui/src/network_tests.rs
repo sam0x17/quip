@@ -8692,6 +8692,51 @@ async fn fork_copies_the_active_path_into_the_fallback_with_this_clients_environ
 }
 
 #[tokio::test]
+async fn a_fork_during_shutdown_shows_the_wait_and_reuses_the_same_command() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(ProtocolError::new(
+                ErrorCode::Busy,
+                SHUTDOWN_ADMISSION_CLOSED,
+            ));
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        assert!(updates.iter().any(|update| matches!(update,
+            Update::Connection(Some(connection)) if connection.draining)));
+        assert!(shown(&updates).is_none());
+        assert!(case.worker.pending.is_some());
+        while case.worker.pending.is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            case.worker.finish_pending().await.unwrap();
+        }
+        let commands: Vec<_> = drain_seen(&mut case.seen)
+            .into_iter()
+            .filter_map(|action| {
+                if let ClientAction::Execute(command) = action {
+                    Some(command)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0], commands[1]);
+        let Command::ForkSession { id, .. } = commands[0].command else {
+            panic!("expected a fork")
+        };
+        let updates = drain(&mut case.updates);
+        assert_eq!(shown(&updates).unwrap().id, id);
+        assert_eq!(case.snapshots(), 1);
+        assert_eq!(case.daemon.lock().unwrap().chats.len(), 3);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_refused_fork_discards_its_snapshot_and_reports_the_store_text() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for (startup, refusal, expected) in [

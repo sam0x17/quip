@@ -281,7 +281,7 @@ impl Unsupported {
 /// The reference CLI's resource, prompt, session and network flags, which
 /// Quip refuses until it implements them. `--verbose` is not among them: it
 /// is the command's own print-mode option.
-const UNSUPPORTED: [Unsupported; 13] = [
+const UNSUPPORTED: [Unsupported; 14] = [
     Unsupported::new("extension", true).short('e'),
     Unsupported::new("no-extensions", false),
     Unsupported::new("skill", true),
@@ -292,6 +292,7 @@ const UNSUPPORTED: [Unsupported; 13] = [
     Unsupported::new("system-prompt", true),
     Unsupported::new("append-system-prompt", true),
     Unsupported::new("session-id", true),
+    Unsupported::new("agent-dir", true).because("--agent-dir is not supported; use --config-dir"),
     Unsupported::new("session-dir", true)
         .because("--session-dir is not supported; use --state-dir"),
     Unsupported::new("offline", false),

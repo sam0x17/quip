@@ -1,7 +1,5 @@
-//! `ResolveSession` names persistent chats only: the daemon answers it from
-//! the persistent journal, never finds an ephemeral chat, and refuses it on
-//! a connection bound to an ephemeral chat, as it refuses other operations
-//! that need a persistent chat there.
+//! Session references always search the persistent journal, including on
+//! a connection that is currently bound to an ephemeral chat.
 use super::*;
 
 fn resolve(fixture: &Fixture, reference: impl ToString) -> ClientAction {
@@ -24,14 +22,16 @@ async fn a_chat_reference_names_persistent_chats_only() {
         panic!("expected an ephemeral chat");
     };
 
-    let Err(RuntimeError::Remote(error)) =
-        bounded(bound.request(resolve(&fixture, persistent.id))).await
-    else {
-        panic!("a connection bound to an ephemeral chat cannot resolve a reference");
-    };
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
-    assert_eq!(error.message, "this operation requires a persistent chat");
-    // The refusal leaves the binding as it was.
+    for connection in [&mut bound, &mut client] {
+        for (id, expected) in [(persistent.id, Some(persistent.id)), (ephemeral.id, None)] {
+            let ServerResult::SessionMatch(found) = ask(connection, resolve(&fixture, id)).await
+            else {
+                panic!("expected a session match");
+            };
+            assert_eq!(found.map(|session| session.id), expected);
+        }
+    }
+    // The lookup leaves the binding as it was.
     let ServerResult::Session(still) = ask(
         &mut bound,
         ClientAction::GetSession {
@@ -44,17 +44,6 @@ async fn a_chat_reference_names_persistent_chats_only() {
     };
     assert_eq!(still.id, ephemeral.id);
 
-    let ServerResult::SessionMatch(found) =
-        ask(&mut client, resolve(&fixture, persistent.id)).await
-    else {
-        panic!("expected a session match");
-    };
-    assert_eq!(found.map(|session| session.id), Some(persistent.id));
-    let ServerResult::SessionMatch(found) = ask(&mut client, resolve(&fixture, ephemeral.id)).await
-    else {
-        panic!("expected a session match");
-    };
-    assert_eq!(found, None);
     drop((client, bound));
     daemon.stop().await;
 }

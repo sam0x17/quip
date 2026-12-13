@@ -1006,7 +1006,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         if let Some(traced) = &mut traced {
             traced.decoded();
         }
-        let journal = bound.as_ref().map_or(&durable, |chat| &chat.journal);
+        // Session references always name persistent chats. Looking one up
+        // must not change which chat subsequent requests use.
+        let journal = match request.action {
+            ClientAction::ResolveSession { .. } => &durable,
+            _ => bound.as_ref().map_or(&durable, |chat| &chat.journal),
+        };
         let blobs = bound.as_ref().map_or(&durable_blobs, |chat| &chat.blobs);
         let previews = bound
             .as_ref()
@@ -1701,10 +1706,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. }
         | ClientAction::SessionEnvironment(_) => true,
-        // It names persistent chats only, so a connection bound to an
-        // ephemeral chat, whose journal holds just that chat, cannot ask.
-        ClientAction::ResolveSession { .. } => true,
-        // performance: the same holds for the chat `quip continue` opens.
+        // The launch lookup for `quip continue` requires an unbound connection.
         ClientAction::LatestSessionAt { .. } => true,
         ClientAction::Execute(request) => matches!(
             request.command,

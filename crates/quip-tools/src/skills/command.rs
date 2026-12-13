@@ -82,9 +82,14 @@ pub fn invocation_text(
     if !expressible(name) || !expressible(location) {
         return Err(SkillError::Invalid(INEXPRESSIBLE));
     }
+    let hint = if location.starts_with("quip-resource://") {
+        super::RESOURCE_HINT
+    } else {
+        ""
+    };
     let location = location.replace('"', "&quot;");
     let mut text = format!(
-        "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {base_dir}.\n\n{body}\n</skill>"
+        "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {base_dir}.{hint}\n\n{body}\n</skill>"
     );
     let args = args.trim_matches(js_whitespace);
     if !args.is_empty() {

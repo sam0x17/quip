@@ -9,10 +9,9 @@ use clap::{Args, ValueEnum};
 use quip_runtime::{
     Client, RuntimePaths,
     interchange_client::{
-        EnvView, ExternalAgent, ForeignImportError, ForeignImportOptions, ForeignSource,
-        ForeignUpload, capture_import_environment, close_foreign_import, commit_foreign_import,
-        discard_import_environment, import_report, prepare_foreign_import, sniff_transcript,
-        stage_foreign_import,
+        EnvView, ExternalAgent, ForeignImportError, ForeignImportOptions, ForeignImportSnapshot,
+        ForeignSource, ForeignUpload, close_foreign_import, import_report, prepare_foreign_import,
+        sniff_transcript, stage_foreign_import,
     },
 };
 use quip_types::*;
@@ -208,12 +207,8 @@ pub async fn run(paths: &RuntimePaths, args: ImportArgs) -> Result<(), Box<dyn E
     }
     // The new chat's snapshot is captured first so its credential values are
     // redacted from the converted history.
-    let environment = capture_import_environment(paths)?;
-    let result = import(&mut client, &args, &upload, environment, interactive).await;
-    let keep = matches!(&result, Ok(Some(receipt)) if receipt.applied);
-    if !keep {
-        let _ = discard_import_environment(paths, environment);
-    }
+    let snapshot = ForeignImportSnapshot::capture(paths)?;
+    let result = import(&mut client, &args, &upload, snapshot, interactive).await;
     match result {
         Ok(Some(_)) => Ok(()),
         Ok(None) => {
@@ -228,10 +223,10 @@ async fn import(
     client: &mut Client,
     args: &ImportArgs,
     upload: &ForeignUpload,
-    environment: EnvironmentId,
+    snapshot: ForeignImportSnapshot<'_>,
     interactive: bool,
 ) -> Result<Option<ForeignImportReceipt>, Box<dyn Error>> {
-    let preview = stage_foreign_import(client, upload, Some(environment))
+    let preview = stage_foreign_import(client, upload, Some(snapshot.id()))
         .await
         .map_err(foreign_error)?;
     if !args.yes {
@@ -241,7 +236,8 @@ async fn import(
             return Ok(None);
         }
     }
-    let receipt = commit_foreign_import(client, &preview, Some(environment))
+    let receipt = snapshot
+        .commit(client, &preview)
         .await
         .map_err(foreign_error)?;
     report(args, upload, &preview, Some(&receipt))?;

@@ -408,8 +408,14 @@ skill reached through a symlinked directory gives the reference agent's bytes.
 `prompt_index` renders the model-visible metadata as escaped JSON with selection
 instructions. With `native` enabled, `load_skill_definition` and `load_tool`
 provide the agent-facing tool. Successful loads store exact UTF-8 Markdown as a
-verified blob and return a typed `ContentBlock::Skill` with the canonical source
-path and checksum provenance. The execution limit is 2 MiB, including
+verified blob and return a typed `ContentBlock::Skill` with a source location
+and checksum. Captured home paths use `~/`, and overrides have read-only
+`quip-resource://` locations. A directory link keeps its discovered label.
+When only the skill file is linked, model reads resolve siblings beside the
+canonical file. For a target outside the captured roots, the location contains
+the escaped discovery label and a digest of the target path. Retargeting
+that link invalidates the location. A path that cannot be advertised as UTF-8
+produces a diagnostic without excluding later skills. The execution limit is 2 MiB, including
 frontmatter; oversized sources fail explicitly. Skill instructions are never
 truncated into an ordinary output excerpt.
 

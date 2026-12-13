@@ -526,9 +526,7 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
         let response: ServerResponse = serde_json::from_slice(&frame).unwrap();
         assert_eq!(response.request_id, request.request_id);
         assert_eq!(mutation_session(&request.action), None);
-        // A connection bound to an ephemeral chat reads that chat's journal,
-        // so it is refused there.
-        assert!(unsupported_ephemeral(&request.action));
+        assert!(!unsupported_ephemeral(&request.action));
         match response.result {
             Ok(ServerResult::SessionMatch(found)) => found.map(|session| session.id),
             result => panic!("expected a session match, got {result:?}"),

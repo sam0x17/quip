@@ -280,10 +280,13 @@ pub(super) fn fork(c: &Connection, fork: Fork<'_>, now: TimestampMs) -> Result<C
         }
         SessionForkTarget::ActiveLeaf => {
             legacy_import::require_editable(c, active)?;
-            let head = active
-                .head
-                .ok_or_else(|| StoreError::Invalid("nothing to clone yet".into()))?;
-            (Some(head), source.name.clone())
+            // A client forking into a chosen directory with a new snapshot
+            // can relocate an empty chat. Copy its settings in this same
+            // transaction. A plain clone still needs something to clone.
+            if active.head.is_none() && (cwd.is_none() || environment.is_none()) {
+                return Err(StoreError::Invalid("nothing to clone yet".into()));
+            }
+            (active.head, source.name.clone())
         }
     };
     let result = commands::create_session(

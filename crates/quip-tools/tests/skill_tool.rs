@@ -82,6 +82,45 @@ fn catalog(home: &Path) -> SkillCatalog {
 }
 
 #[test]
+fn a_link_under_a_captured_root_keeps_its_label_while_loading_the_verified_file() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let file = skill(outside.path(), "actual", "Keep this body.");
+    let parent = home.path().join(".codex/skills");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::os::unix::fs::symlink(file.parent().unwrap(), parent.join("editing")).unwrap();
+    let catalog = quip_tools::skills::discover_with_labels(
+        &SkillPaths::from_home(home.path()),
+        &SkillSettings::default(),
+        &DiscoveryLimits::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+        quip_tools::ResourceLabels::new(Some(home.path()), None, None, None),
+    )
+    .unwrap();
+    let label = "~/.codex/skills/editing/SKILL.md";
+    assert_eq!(
+        catalog.skills[0].path,
+        std::fs::canonicalize(&file).unwrap()
+    );
+    assert!(catalog.prompt_index().unwrap().contains(label));
+    let result = catalog
+        .load_tool(
+            serde_json::json!({"name":"editing"}),
+            Invocation::Model,
+            &[],
+            &Artifacts::default(),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    assert!(
+        matches!(&result.content[..], [ContentBlock::Skill { source_path, .. }] if source_path == label)
+    );
+    assert_eq!(result.structured_content["skill"]["source_path"], label);
+    std::fs::remove_file(parent.join("editing")).unwrap();
+    assert!(catalog.load("editing", Invocation::Model).is_err());
+}
+
+#[test]
 fn loads_complete_large_body_as_verified_typed_blob() {
     let home = tempfile::tempdir().unwrap();
     let text = "Complete instruction paragraph.\n".repeat(3000);
@@ -280,4 +319,252 @@ fn execution_limit_rejects_oversized_body_even_when_discovery_allows_it() {
         .unwrap_err();
     assert!(error.to_string().contains("execution limit"));
     assert_eq!(artifacts.writes.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn skill_link_diagnostics_hide_the_canonical_parent_even_when_its_path_exhausts_the_budget() {
+    use quip_tools::{ResourceLabels, skills::discover_with_labels};
+    use std::{fs, os::unix::fs::symlink, sync::atomic::AtomicBool};
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let file = skill(outside.path(), "private-directory", "Body");
+    let parent = home.path().join(".codex/skills");
+    fs::create_dir_all(&parent).unwrap();
+    let link = parent.join("alias");
+    symlink(file.parent().unwrap(), &link).unwrap();
+    let discover = |limits: &DiscoveryLimits| {
+        discover_with_labels(
+            &SkillPaths::from_home(home.path()),
+            &SkillSettings::default(),
+            limits,
+            &AtomicBool::new(false),
+            ResourceLabels::new(Some(home.path()), None, None, None),
+        )
+        .unwrap()
+    };
+    // Count the root and the link once on listing and once on entry.
+    // The canonical skill file is the next name charged.
+    let limits = DiscoveryLimits {
+        max_path_bytes: parent.as_os_str().len()
+            + 2 * link.as_os_str().len()
+            + fs::canonicalize(&file).unwrap().as_os_str().len()
+            - 1,
+        ..DiscoveryLimits::default()
+    };
+    let limited = discover(&limits);
+    assert!(limited.skills.is_empty());
+    assert!(limited.diagnostics[0].message.contains("path-byte"));
+    assert_eq!(
+        limited.diagnostics[0].path,
+        Path::new("~/.codex/skills/alias/SKILL.md")
+    );
+    fs::remove_file(&file).unwrap();
+    symlink("missing", &file).unwrap();
+    let broken = discover(&DiscoveryLimits::default());
+    assert!(broken.diagnostics[0].message.contains("broken link"));
+    for catalog in [limited, broken] {
+        let json = serde_json::to_string(&catalog).unwrap();
+        assert!(!json.contains("private-directory"), "{json}");
+        assert!(!json.contains(home.path().to_str().unwrap()), "{json}");
+    }
+}
+
+mod common;
+
+#[tokio::test]
+async fn override_locations_read_skill_siblings_and_never_redirect_home_paths() {
+    use quip_tools::{ResourceLabels, skills::discover_with_labels};
+    use quip_types::compat;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::symlink, sync::atomic::AtomicBool};
+
+    for (variable, default, label) in [
+        ("CODEX_HOME", ".codex", "quip-resource://codex"),
+        ("CLAUDE_CONFIG_DIR", ".claude", "quip-resource://claude"),
+        (compat::AGENT_DIR_VAR, "agent", "quip-resource://agent"),
+    ] {
+        let mut fixture = common::Fixture::new();
+        let home = fixture.root.path();
+        let root = home.join("private-root");
+        fs::create_dir_all(root.join("skills")).unwrap();
+        let source = skill(home, "private-source", "Read notes.txt");
+        fs::write(source.with_file_name("notes.txt"), "from skill").unwrap();
+        symlink(source.parent().unwrap(), root.join("skills/linked")).unwrap();
+        let decoy = home.join(default).join("skills/linked/notes.txt");
+        fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+        fs::write(&decoy, "from home").unwrap();
+        let value = if variable == compat::AGENT_DIR_VAR {
+            "~/private-root".into()
+        } else {
+            root.into_os_string()
+        };
+        fixture.context.environment.push((variable.into(), value));
+        let context = &fixture.context;
+        let labels = ResourceLabels::from_snapshot(&context.environment, &context.cwd);
+        let paths = SkillPaths::from_environment_snapshot(&context.environment)
+            .unwrap()
+            .unwrap()
+            .with_session(
+                &context.cwd,
+                home.join("config"),
+                labels.agent().map(Path::to_owned),
+            );
+        let catalog = discover_with_labels(
+            &paths,
+            &SkillSettings::default(),
+            &DiscoveryLimits::default(),
+            &AtomicBool::new(false),
+            labels,
+        )
+        .unwrap();
+        let index = catalog.prompt_index().unwrap();
+        assert!(!index.contains("private-"), "{index}");
+        let location = format!("{label}/skills/linked/SKILL.md");
+        assert!(index.contains(&location), "{index}");
+        let loaded = catalog
+            .load_tool(
+                json!({"name": "editing"}),
+                Invocation::Model,
+                &[],
+                &Artifacts::default(),
+                &Cancellation::new(),
+            )
+            .unwrap();
+        let actual = loaded.structured_content["skill"]["source_path"]
+            .as_str()
+            .unwrap();
+        assert_eq!(actual, location);
+        let dir = Path::new(actual).parent().unwrap();
+        let notes = dir.join("notes.txt");
+        for (name, args, expected) in [
+            ("read", json!({"path":notes}), "from skill"),
+            ("ls", json!({"path":dir}), "notes.txt"),
+            ("find", json!({"path":dir,"pattern":"*.txt"}), "notes.txt"),
+            (
+                "grep",
+                json!({"path":dir,"pattern":"from skill"}),
+                "notes.txt:1: from skill",
+            ),
+            (
+                "read",
+                json!({"path":format!("~/{default}/skills/linked/notes.txt")}),
+                "from home",
+            ),
+        ] {
+            let output = fixture.call(name, args).await.unwrap();
+            let text = common::text(&output);
+            assert!(text.contains(expected), "{name} returned {text}");
+            assert!(!text.contains("private-"), "{text}");
+        }
+        assert!(
+            fixture
+                .call("write", json!({"path": notes, "content":"changed"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .call("read", json!({"path": format!("{label}//bad")}))
+                .await
+                .is_err()
+        );
+        fixture
+            .context
+            .environment
+            .retain(|(key, _)| key != variable);
+        assert!(fixture.call("read", json!({"path":notes})).await.is_err());
+        assert_eq!(fs::read_to_string(decoy).unwrap(), "from home");
+        assert_eq!(
+            fs::read_to_string(source.with_file_name("notes.txt")).unwrap(),
+            "from skill"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_link_to_just_the_skill_file_keeps_the_targets_siblings() {
+    use quip_tools::{ResourceLabels, skills::discover_with_labels};
+    use std::{fs, os::unix::fs::symlink, sync::atomic::AtomicBool};
+
+    for outside in [false, true] {
+        let mut fixture = common::Fixture::new();
+        let external = tempfile::tempdir().unwrap();
+        let home = fixture.root.path();
+        let root = home.join("private-location");
+        let origin = root.join("skills/percent%2Fname/SKILL.md");
+        fs::create_dir_all(origin.parent().unwrap()).unwrap();
+        let target = skill(
+            if outside { external.path() } else { home },
+            "shared",
+            "Read notes.txt",
+        );
+        let renamed = target.with_file_name("instructions.md");
+        fs::rename(target, &renamed).unwrap();
+        let target = renamed;
+        fs::write(target.with_file_name("notes.txt"), "from canonical skill").unwrap();
+        fs::write(origin.with_file_name("notes.txt"), "decoy").unwrap();
+        symlink(&target, &origin).unwrap();
+        fixture
+            .context
+            .environment
+            .push(("CODEX_HOME".into(), root.into_os_string()));
+        let ctx = &fixture.context;
+        let labels = ResourceLabels::from_snapshot(&ctx.environment, &ctx.cwd);
+        let paths = SkillPaths::from_environment_snapshot(&ctx.environment)
+            .unwrap()
+            .unwrap();
+        let catalog = discover_with_labels(
+            &paths,
+            &SkillSettings::default(),
+            &DiscoveryLimits::default(),
+            &AtomicBool::new(false),
+            labels,
+        )
+        .unwrap();
+        let descriptor = &catalog.skills[0];
+        assert_eq!(
+            catalog.origin_label(descriptor),
+            Path::new("quip-resource://codex/skills/percent%2Fname/SKILL.md")
+        );
+        let loaded = catalog
+            .load_tool(
+                serde_json::json!({"name":"editing"}),
+                Invocation::Model,
+                &[],
+                &Artifacts::default(),
+                &Cancellation::new(),
+            )
+            .unwrap();
+        let location = loaded.structured_content["skill"]["source_path"]
+            .as_str()
+            .unwrap();
+        assert!(!location.contains("private-location"));
+        assert!(!location.contains(external.path().to_str().unwrap()));
+        let source = fixture
+            .call("read", serde_json::json!({"path":location}))
+            .await
+            .unwrap();
+        assert!(common::text(&source).contains("Read notes.txt"));
+        let notes = Path::new(location).with_file_name("notes.txt");
+        let output = fixture
+            .call("read", serde_json::json!({"path":notes}))
+            .await
+            .unwrap();
+        assert!(common::text(&output).contains("from canonical skill"));
+        if outside {
+            fs::remove_file(&origin).unwrap();
+            symlink(
+                skill(external.path(), "replacement", "Read different notes"),
+                &origin,
+            )
+            .unwrap();
+            fs::write(external.path().join("replacement/notes.txt"), "other").unwrap();
+            assert!(
+                fixture
+                    .call("read", serde_json::json!({"path":notes}))
+                    .await
+                    .is_err()
+            );
+        }
+    }
 }

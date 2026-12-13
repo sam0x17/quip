@@ -60,6 +60,9 @@ pub struct Line {
     /// The indices in `args` of the arguments to refuse as unknown options,
     /// in order.
     unknown: Vec<usize>,
+    /// Where the resume or continue subcommand starts. Neither takes a
+    /// free-form prompt after an unknown flag.
+    resume_or_continue: Option<usize>,
 }
 
 impl Line {
@@ -94,6 +97,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
     let mut typed = Vec::new();
     let mut unknown = Vec::new();
     let mut scope = &command;
+    let mut resume_or_continue = None;
     while let Some(arg) = args.next() {
         let Some(text) = arg.to_str() else {
             normalized.push(arg);
@@ -172,6 +176,9 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
                 normalized.extend(args);
                 break;
             }
+            if matches!(subcommand.get_name(), "resume" | "continue") {
+                resume_or_continue = Some(normalized.len() - 1);
+            }
             scope = subcommand;
         }
     }
@@ -179,6 +186,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
         args: normalized,
         typed,
         unknown,
+        resume_or_continue,
     }
 }
 
@@ -296,7 +304,21 @@ pub fn read_leniently(line: &Line, mut command: Command) -> Option<(ArgMatches, 
             return None;
         }
         let at = stopped_at(&mut command, &args, &failure);
-        let (problem, range) = classify(&error, &args, at, line.typed(positions[at]))?;
+        let (problem, mut range) = classify(&error, &args, at, line.typed(positions[at]))?;
+        // Only the diagnostic pass discards a detached value. Otherwise
+        // clap mistakes it for the chat ID or an extra positional and
+        // masks the unknown option with a second parse error.
+        if failure.kind == ErrorKind::UnknownArgument
+            && line
+                .resume_or_continue
+                .is_some_and(|start| positions[at] > start)
+            && !args[at].as_encoded_bytes().contains(&b'=')
+            && args
+                .get(range.end)
+                .is_some_and(|next| !next.as_encoded_bytes().starts_with(b"-"))
+        {
+            range.end += 1;
+        }
         refused.push((positions[range.start], problem));
         args.drain(range.clone());
         positions.drain(range);
