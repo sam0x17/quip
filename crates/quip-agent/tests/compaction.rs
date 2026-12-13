@@ -915,10 +915,12 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
 #[test]
 fn fixed_prompt_estimates_use_the_qwen_calibration() {
     use quip_agent::context::SystemState;
-    let system = |content: &str, sections: Vec<(String, String)>| SystemState {
-        content: content.into(),
-        sections,
-        tools: Vec::new(),
+    let system = |content: &str, sections: Vec<(String, String)>| {
+        let sections = sections
+            .into_iter()
+            .map(|(name, text)| (name, text.into()))
+            .collect();
+        SystemState::new(content, sections, Vec::new())
     };
     // Other bytes cost 2/5 of a token, plus 32 for the system message.
     let prose = FixedContextCosts::from_system(&system(&"a".repeat(1_000), Vec::new()), 0, 0);
@@ -939,10 +941,7 @@ fn fixed_prompt_estimates_use_the_qwen_calibration() {
     };
     assert_eq!(tool_schema_tokens([&tool]), 1 + 38);
     let with_tool = FixedContextCosts::from_system(
-        &SystemState {
-            tools: vec![tool.clone(), tool],
-            ..SystemState::default()
-        },
+        &SystemState::new("", Vec::new(), vec![tool.clone(), tool]),
         0,
         0,
     );
@@ -1027,27 +1026,27 @@ fn ceiling_shortfalls_judge_each_ceiling_with_the_configured_reserve() {
 
 #[test]
 fn fixed_costs_charge_a_system_override_in_place_of_the_base_text() {
-    let mut system = quip_agent::context::SystemState {
-        content: "product policy ".repeat(400),
-        sections: vec![("custom_prompt".into(), "custom rule".into())],
-        tools: Vec::new(),
-    };
+    let mut system = quip_agent::context::SystemState::new(
+        "product policy ".repeat(400),
+        vec![("custom_prompt".into(), "custom rule".into())],
+        Vec::new(),
+    );
     // Two tokens per five bytes of this digit-free prompt, as the model
     // reads it, and 32 for the system message.
     let estimate = |prompt: &str| (prompt.len() as u64 * 2).div_ceil(5) + 32;
     let base = FixedContextCosts::from_system(&system, 0, 0);
-    assert_eq!(base.system_prompt, estimate(&system.render_prompt()));
+    assert_eq!(base.system_prompt, estimate(&system.prompt_text().unwrap()));
     let user_system = "user system ".repeat(100);
     system.sections.insert(
         0,
         (
             quip_agent::context::SYSTEM_OVERRIDE_SECTION.into(),
-            user_system.clone(),
+            user_system.clone().into(),
         ),
     );
     let overridden = FixedContextCosts::from_system(&system, 0, 0);
     // The prompt holds the override once and the replaced base text not at all.
-    let rendered = system.render_prompt();
+    let rendered = system.prompt_text().unwrap();
     assert_eq!(rendered, format!("{user_system}\n\ncustom rule"));
     assert_eq!(overridden.system_prompt, estimate(&rendered));
     assert!(overridden.system_prompt < base.system_prompt);

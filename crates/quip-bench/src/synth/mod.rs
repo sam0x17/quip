@@ -119,8 +119,11 @@ fn patch_tokens(patch: &SystemPatch) -> u64 {
     let sections: u64 = patch
         .sections
         .iter()
-        .filter_map(|(_, text)| text.as_deref())
-        .map(nominal_tokens)
+        .filter_map(|(_, text)| text.as_ref())
+        .map(|text| match text.as_inline() {
+            Some(text) => nominal_tokens(text),
+            None => text.byte_length().div_ceil(4),
+        })
         .sum();
     let tools: u64 = patch
         .tools_added

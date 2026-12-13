@@ -344,3 +344,33 @@ fn settings_revisions_round_trip() {
     assert_eq!(value, json!({"revision": 7, "digest": "a".repeat(64)}));
     assert_eq!(decode::<SettingsRevision>(value).unwrap(), revision);
 }
+
+/// A custom prompt over the limit is refused by its exact size, in bytes,
+/// never truncated or quoted; a reader that stopped counting says so.
+#[test]
+fn an_oversized_custom_prompt_is_named_by_its_size() {
+    let limit = MAX_SYSTEM_PROMPT_BYTES;
+    assert_eq!(limit, 1_048_576);
+    assert_eq!(PromptTooLarge::check(&"é".repeat(limit / 2)), Ok(()));
+    let over = format!("{}x", "é".repeat(limit / 2));
+    let error = PromptTooLarge::check(&over).unwrap_err();
+    assert_eq!(
+        error,
+        PromptTooLarge {
+            bytes: limit + 1,
+            more: false
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "The custom prompt is 1,048,577 bytes; the limit is 1,048,576 bytes (1 MiB)."
+    );
+    let counted = PromptTooLarge {
+        bytes: 8 * 1024 * 1024,
+        more: true,
+    };
+    assert_eq!(
+        counted.to_string(),
+        "The custom prompt is more than 8,388,608 bytes; the limit is 1,048,576 bytes (1 MiB)."
+    );
+}

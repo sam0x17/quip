@@ -19,6 +19,66 @@ pub const MAX_THINKING_MODEL_ID_BYTES: usize = 256;
 /// A `[thinking.models]` value is a level or provider effort of at most this
 /// many bytes.
 pub const MAX_THINKING_LEVEL_BYTES: usize = 32;
+/// The custom system prompt (`system_prompt`) holds at most this many bytes.
+/// A longer prompt is refused with its size, never truncated. This is the
+/// earlier install's 1 MiB. A system section over
+/// [`MAX_INLINE_SECTION_BYTES`](crate::MAX_INLINE_SECTION_BYTES) is stored
+/// as a blob, so a prompt this long keeps compaction and replay working;
+/// whether it fits a backend is decided by its measured cost.
+pub const MAX_SYSTEM_PROMPT_BYTES: usize = 1024 * 1024;
+
+/// A custom system prompt longer than [`MAX_SYSTEM_PROMPT_BYTES`]. It names
+/// the prompt's size, never its text: `The custom prompt is 1,048,577
+/// bytes; the limit is 1,048,576 bytes (1 MiB).` With `more`, the reader
+/// stopped counting at `bytes`, and the prompt is longer still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptTooLarge {
+    pub bytes: usize,
+    pub more: bool,
+}
+
+impl PromptTooLarge {
+    /// Refuses `prompt` when it is longer than the limit.
+    pub fn check(prompt: &str) -> Result<(), Self> {
+        match prompt.len() {
+            bytes if bytes > MAX_SYSTEM_PROMPT_BYTES => Err(Self { bytes, more: false }),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for PromptTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let more = if self.more { "more than " } else { "" };
+        let limit = MAX_SYSTEM_PROMPT_BYTES;
+        let unit = if limit.is_multiple_of(1 << 20) {
+            format!("{} MiB", limit >> 20)
+        } else {
+            format!("{} KiB", limit >> 10)
+        };
+        write!(
+            f,
+            "The custom prompt is {more}{} bytes; the limit is {} bytes ({unit}).",
+            grouped(self.bytes),
+            grouped(limit)
+        )
+    }
+}
+
+impl std::error::Error for PromptTooLarge {}
+
+/// `1048576` as `1,048,576`.
+fn grouped(value: usize) -> String {
+    let digits = value.to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
@@ -596,6 +656,33 @@ impl ImagePreferences {
     pub fn is_default(&self) -> bool {
         is_default(self)
     }
+}
+
+/// How queued messages of one kind reach a running turn. Upstream
+/// `steeringMode` and `followUpMode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueMode {
+    /// One message at each delivery point; the turn answers it before the
+    /// next one is delivered.
+    #[default]
+    OneAtATime,
+    /// Every queued message of the kind at once, each its own user message.
+    All,
+}
+
+impl QueueMode {
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+}
+
+/// The top-level `steering_mode` and `follow_up_mode` settings: how queued
+/// steering messages and queued follow-ups reach a running turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct QueueModes {
+    pub steering: QueueMode,
+    pub follow_up: QueueMode,
 }
 
 /// A saved settings revision and the SHA-256 digest of its exact document, as

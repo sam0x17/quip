@@ -463,6 +463,7 @@ impl Supervisor {
                     provider: &provider,
                     model: &model,
                     options: &count_options,
+                    blobs: &blobs,
                 },
             };
             let summary = summarize_source(
@@ -629,7 +630,10 @@ async fn summarize_source(
             }
             Ok(PreparedSummary::Branch(result))
         }
-        SummarySource::Compaction(loaded, notes) => {
+        SummarySource::Compaction(mut loaded, notes) => {
+            // The fixed costs, the count and the checkpoint read the text of
+            // sections stored as blobs, as a turn does.
+            loaded.projection.system.resolve(blobs, None)?;
             // Blocked images cost the placeholder text that replaces them.
             let mut costs = if charges.block_images {
                 blocked_image_costs(&loaded.projection, estimator)

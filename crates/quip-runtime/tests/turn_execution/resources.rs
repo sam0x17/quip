@@ -698,7 +698,7 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
                 .sections
                 .into_iter()
                 .find(|(name, _)| name == "skills")
-                .and_then(|(_, text)| text),
+                .and_then(|(_, text)| Some(text?.as_inline()?.to_owned())),
             _ => None,
         })
         .next_back()

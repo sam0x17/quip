@@ -39,6 +39,13 @@ countdown from its `eligible_at` timestamp. Unknown causes and statuses from a
 newer Quip decode as `Unknown`, and older records without these fields load
 unchanged.
 
+A `SystemPatch` section is `SectionText`: text, which serializes as a plain
+string as before, or `{"blob": ...}`, a reference to a blob that holds a
+section longer than `MAX_INLINE_SECTION_BYTES` (64 KiB) as
+`SECTION_MEDIA_TYPE` text of at most `MAX_SECTION_BLOB_BYTES` (4 MiB). Records
+without such a section keep their bytes. Session pages carry the new form, so
+it is part of local protocol 12.
+
 The public `image` module's `read_image_dimensions` reads an image's stored
 width and height from its PNG, JPEG, GIF or WebP header without decoding it,
 as `ImageDimensions`. Vision token estimates in `quip-models` and the terminal

@@ -57,7 +57,16 @@ impl SystemKey {
             digest.update(bytes);
         };
         field(settings.as_bytes());
-        field(system.render_prompt().as_bytes());
+        match system.prompt_text() {
+            Some(prompt) => field(prompt.as_bytes()),
+            // A blob section whose text is unread is keyed by the
+            // sections' references after an empty field, so the key never
+            // matches a count of a read prompt, which has one field here.
+            None => {
+                field(&[]);
+                field(&serde_json::to_vec(&system.sections).unwrap_or_default());
+            }
+        }
         // Tool definitions always serialize.
         field(&serde_json::to_vec(&system.tools).unwrap_or_default());
         Self {
@@ -89,13 +98,18 @@ impl ConfiguredPrompt {
     /// the text its first patch wrote, and its custom prompt section. A
     /// child's base text carries its instructions, and an override replaces
     /// the daemon's, so neither matches the daemon's own.
+    ///
+    /// A base text or custom prompt stored as a blob whose text is unread
+    /// gives a digest of zeros, which no configured prompt has.
     pub fn of(system: &SystemState) -> Self {
-        let custom = system
-            .sections
-            .iter()
-            .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
-            .map_or("", |(_, text)| text.as_str());
-        Self::new(system.base_text(), custom)
+        let custom = match system.section(CUSTOM_PROMPT_SECTION) {
+            Some(value) => system.text_of(value),
+            None => Some(""),
+        };
+        match (system.base_text(), custom) {
+            (Some(base), Some(custom)) => Self::new(base, custom),
+            _ => Self([0; 32]),
+        }
     }
 }
 
@@ -212,15 +226,15 @@ mod tests {
     }
 
     fn system(prompt: &str) -> SystemState {
-        SystemState {
-            content: "Base instructions.".into(),
-            sections: vec![(CUSTOM_PROMPT_SECTION.into(), prompt.into())],
-            tools: vec![ToolDefinition {
+        SystemState::new(
+            "Base instructions.",
+            vec![(CUSTOM_PROMPT_SECTION.into(), prompt.into())],
+            vec![ToolDefinition {
                 name: "read".into(),
                 description: "Read a file.".into(),
                 parameters: json!({"type": "object"}),
             }],
-        }
+        )
     }
 
     #[test]
@@ -370,7 +384,10 @@ mod tests {
         overridden
             .sections
             .insert(0, (SYSTEM_OVERRIDE_SECTION.into(), "tiny".into()));
-        assert_eq!(overridden.render_prompt(), "tiny\n\nKeep the tests green.");
+        assert_eq!(
+            overridden.prompt_text().as_deref(),
+            Some("tiny\n\nKeep the tests green.")
+        );
         assert_ne!(
             ConfiguredPrompt::of(&overridden),
             ConfiguredPrompt::new("Base instructions.", "Keep the tests green.")
@@ -385,5 +402,40 @@ mod tests {
             5,
         );
         assert_eq!(cache.configured("qwen", configured), Some(40_000));
+    }
+
+    #[test]
+    fn a_blob_custom_prompt_keys_by_its_text_once_read() {
+        use crate::context::store_large_sections;
+        use quip_store::BlobStore;
+        use quip_types::{MAX_INLINE_SECTION_BYTES, SystemPatch};
+        let blobs = BlobStore::in_memory();
+        let prompt = "Keep the tests green. ".repeat(MAX_INLINE_SECTION_BYTES / 20);
+        let inline = system(&prompt);
+        let mut patch = SystemPatch {
+            sections: vec![(CUSTOM_PROMPT_SECTION.into(), Some(prompt.as_str().into()))],
+            ..SystemPatch::default()
+        };
+        store_large_sections(&mut patch, &blobs).unwrap();
+        let mut stored = system("");
+        stored.apply(&patch);
+        assert!(stored.sections[0].1.blob().is_some());
+        // Unread, the prompt has no key of a read prompt and no configured
+        // prompt.
+        assert_ne!(
+            SystemKey::new("qwen", &stored),
+            SystemKey::new("qwen", &inline)
+        );
+        assert_ne!(ConfiguredPrompt::of(&stored), ConfiguredPrompt::of(&inline));
+        // Read, it shares the count of the same text held inline.
+        stored.resolve(&blobs, None).unwrap();
+        assert_eq!(
+            SystemKey::new("qwen", &stored),
+            SystemKey::new("qwen", &inline)
+        );
+        assert_eq!(
+            ConfiguredPrompt::of(&stored),
+            ConfiguredPrompt::new("Base instructions.", &prompt)
+        );
     }
 }

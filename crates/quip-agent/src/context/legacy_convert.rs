@@ -401,7 +401,8 @@ fn validate_branches(
                         {
                             *issues.entry(issue.kind).or_default() += 1;
                         }
-                        expected.context.current_system_prompt == projection.system.render_prompt()
+                        projection.system.prompt_text().as_ref()
+                            == Some(&expected.context.current_system_prompt)
                             && local_tools_match(
                                 expected.context.current_tools,
                                 &projection.system.tools,

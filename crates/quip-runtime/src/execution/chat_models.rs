@@ -348,11 +348,11 @@ fn fixed_context_costs(
 ) -> (FixedContextCosts, bool) {
     let mut definitions = tools.definitions();
     definitions.extend(coordinated_tool_definitions());
-    let system = SystemState {
-        content: base_system_prompt.to_owned(),
-        sections: vec![("custom".into(), custom_system_prompt.to_owned())],
-        tools: definitions,
-    };
+    let system = SystemState::new(
+        base_system_prompt,
+        vec![("custom".into(), custom_system_prompt.into())],
+        definitions,
+    );
     let estimate = FixedContextCosts::from_system(&system, 0, 0);
     let counted = counts.and_then(|(cache, model)| {
         cache.configured(
@@ -375,7 +375,7 @@ struct NextTurnContext {
     policy: CompactionPolicy,
     base_system_prompt: String,
     /// The prompt the daemon started with, used without saved settings.
-    custom_system_prompt: String,
+    custom_system_prompt: Arc<str>,
     /// The levels the daemon started with, used without saved settings.
     thinking: ThinkingPreferences,
     /// Whether the daemon started blocking images, used without saved
@@ -416,13 +416,13 @@ impl NextTurnContext {
         let (policy, custom, thinking, block_images) = match &hot {
             Some(hot) => (
                 policy.with_overrides(hot.context.into()),
-                hot.custom_system_prompt.as_str(),
+                &*hot.custom_system_prompt,
                 &hot.thinking,
                 hot.images.block_images,
             ),
             None => (
                 policy,
-                self.custom_system_prompt.as_str(),
+                &*self.custom_system_prompt,
                 &self.thinking,
                 self.block_images,
             ),
@@ -2383,13 +2383,15 @@ mod tests {
             (Some(estimate.prompt_and_tools()), false)
         );
 
-        let state = |custom: &str| SystemState {
-            content: config.base_system_prompt.clone(),
-            sections: vec![(
-                quip_agent::context::CUSTOM_PROMPT_SECTION.into(),
-                custom.to_owned(),
-            )],
-            tools: tools.definitions(),
+        let state = |custom: &str| {
+            SystemState::new(
+                config.base_system_prompt.clone(),
+                vec![(
+                    quip_agent::context::CUSTOM_PROMPT_SECTION.into(),
+                    custom.into(),
+                )],
+                tools.definitions(),
+            )
         };
         let keep = |model: &str, custom: &str, tokens| {
             config.system_tokens.insert(
@@ -2454,16 +2456,8 @@ mod tests {
         assert!(!counted);
         let fixed = fixed.total();
         let schemas = |tools| {
-            FixedContextCosts::from_system(
-                &SystemState {
-                    content: String::new(),
-                    sections: Vec::new(),
-                    tools,
-                },
-                0,
-                0,
-            )
-            .tool_schemas
+            FixedContextCosts::from_system(&SystemState::new("", Vec::new(), tools), 0, 0)
+                .tool_schemas
         };
         let native = schemas(NativeTools::new().definitions());
         let coordinated = schemas(coordinated_tool_definitions());

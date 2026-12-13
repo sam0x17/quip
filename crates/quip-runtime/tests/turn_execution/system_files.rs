@@ -166,11 +166,11 @@ async fn system_files_shape_the_request_and_edits_apply_at_the_next_execution() 
     // text is charged.
     let projection = project_native(&nodes).unwrap();
     assert_eq!(projection.system.content, "product-policy");
-    assert_eq!(projection.system.render_prompt(), system_text(&body));
-    let sent = SystemState {
-        content: system_text(&body).to_owned(),
-        ..SystemState::default()
-    };
+    assert_eq!(
+        projection.system.prompt_text().as_deref(),
+        Some(system_text(&body))
+    );
+    let sent = SystemState::new(system_text(&body), Vec::new(), Vec::new());
     assert_eq!(
         FixedContextCosts::from_system(&projection.system, 0, 0).system_prompt,
         FixedContextCosts::from_system(&sent, 0, 0).system_prompt
@@ -341,6 +341,148 @@ async fn the_system_file_survives_compaction() {
         .position(|node| matches!(node.payload, NodePayload::Compaction { .. }))
         .unwrap();
     assert!(system_patches(&nodes[compaction..]).is_empty());
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A temporary chat's run stores a custom prompt longer than a record holds
+/// inline in the chat's own in-memory stores: the daemon's blob directory
+/// stays empty and its journal takes no step, as a saved chat's turn with
+/// the same prompt then does.
+#[tokio::test]
+async fn a_temporary_chat_keeps_a_long_custom_prompt_off_the_disk() {
+    let (listener, endpoint) = listener().await;
+    let f = Fixture::new();
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture",
+        std::env::current_exe().unwrap(),
+        262_144,
+        4096,
+    )
+    .unwrap();
+    let long = "Keep each rule short and exact.\n".repeat(3_000);
+    assert!(long.len() > MAX_INLINE_SECTION_BYTES);
+    config.base_system_prompt = "product-policy".into();
+    config.custom_system_prompt = long.as_str().into();
+    config.skill_settings.enabled = false;
+    config.max_active_runs = 1;
+    let (daemon, mut client) = f.start_config(Some(config)).await;
+    let blobs = f.paths.state.join("blobs");
+    let listing = |directory: &Path| {
+        let mut names = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let backups = || {
+        listing(&f.paths.state)
+            .into_iter()
+            .filter(|name| name.contains(".pre-v"))
+            .count()
+    };
+    let expected = with_untrusted_section(&format!("product-policy\n\n{long}"));
+
+    let CommandResult::Session(chat) = command(ask(&mut client, f.ephemeral_create()).await).result
+    else {
+        panic!("expected the temporary chat");
+    };
+    let (backups_before, blobs_before) = (backups(), listing(&blobs));
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&chat, 0))),
+        )
+        .await,
+    ));
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(system_text(&body), expected);
+    reply(
+        &mut stream,
+        &(delta(json!({"content":"done"}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(listing(&blobs), blobs_before);
+    assert_eq!(backups(), backups_before);
+
+    // A saved chat with the same prompt writes its blob and takes the
+    // journal's step for it, after a backup.
+    drop(client);
+    let mut client = Client::connect(&f.paths).await.unwrap();
+    let session = f.session(&mut client).await;
+    let backups_before = backups();
+    let (body, nodes) = turn(&mut client, &listener, &session).await;
+    assert_eq!(system_text(&body), expected);
+    let blob = system_patches(&nodes)
+        .into_iter()
+        .flat_map(|patch| &patch.sections)
+        .find_map(|(name, text)| (name == "custom_prompt").then(|| text.as_ref()?.blob())?)
+        .expect("the saved chat's prompt must be stored as a blob")
+        .clone();
+    assert_eq!(listing(&blobs), [blob.sha256]);
+    assert!(backups() > backups_before);
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A custom prompt, a global `SYSTEM.md` and a global `APPEND_SYSTEM.md`,
+/// each at the 1 MiB limit, reach the request whole. The custom prompt's
+/// section holds the prompt with the addendum after it, more than 2 MiB,
+/// and is stored as one blob, as `SYSTEM.md` is.
+#[tokio::test]
+async fn system_files_and_a_custom_prompt_at_their_limits_are_sent_whole() {
+    let (listener, endpoint) = listener().await;
+    let f = Fixture::new();
+    let fill = |rule: &str| {
+        let mut text = rule.repeat(MAX_SYSTEM_PROMPT_BYTES / rule.len());
+        text.push_str(&".".repeat(MAX_SYSTEM_PROMPT_BYTES - text.len()));
+        text
+    };
+    let system = fill("Follow this replaced policy. ");
+    let append = fill("Apply this global addendum. ");
+    let custom = fill("Keep each change small. ");
+    write(&f.paths.config.join("SYSTEM.md"), &system);
+    write(&f.paths.config.join("APPEND_SYSTEM.md"), &append);
+    // A window that holds the estimate of three such prompts.
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture",
+        std::env::current_exe().unwrap(),
+        8_388_608,
+        4096,
+    )
+    .unwrap();
+    config.base_system_prompt = "product-policy".into();
+    config.custom_system_prompt = custom.as_str().into();
+    config.skill_settings.enabled = false;
+    config.max_active_runs = 1;
+    let (daemon, mut client) = f.start_config(Some(config)).await;
+    let session = f.session(&mut client).await;
+
+    let (body, nodes) = turn(&mut client, &listener, &session).await;
+    let expected = with_untrusted_section(&format!("{system}\n\n{custom}\n\n{append}"));
+    assert!(system_text(&body) == expected, "the system prompt differs");
+    let stored = |name: &str| {
+        system_patches(&nodes)
+            .into_iter()
+            .flat_map(|patch| &patch.sections)
+            .find_map(|(section, text)| (section == name).then(|| text.as_ref()?.blob())?)
+            .unwrap_or_else(|| panic!("{name} must be stored as a blob"))
+            .byte_length
+    };
+    let section = stored("custom_prompt");
+    assert_eq!(section, 2 * MAX_SYSTEM_PROMPT_BYTES as u64 + 2);
+    assert!(section > 2 * 1024 * 1024 && section <= MAX_SECTION_BLOB_BYTES as u64);
+    assert_eq!(
+        stored(SYSTEM_OVERRIDE_SECTION),
+        MAX_SYSTEM_PROMPT_BYTES as u64
+    );
     drop(client);
     daemon.stop().await;
 }

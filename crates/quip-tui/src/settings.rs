@@ -41,6 +41,9 @@ pub struct Draft {
     pub thinking_default: Option<quip_types::ThinkingLevel>,
     /// `[goals]`: whether goals resume after a daemon restart.
     pub goals: quip_types::GoalPreferences,
+    /// `[retry] enabled`: whether a run retries a model request that failed
+    /// transiently. The retry counts and delays stay in the settings file.
+    pub auto_retry: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -12,8 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Each file is limited like the custom system prompt in settings.
-pub const MAX_SYSTEM_FILE_BYTES: usize = 64 * 1024;
+/// Each file is limited like the custom system prompt in settings, to 1 MiB.
+pub const MAX_SYSTEM_FILE_BYTES: usize = quip_types::MAX_SYSTEM_PROMPT_BYTES;
 
 const PROJECT_SYSTEM: &str =
     "a project SYSTEM.md is not used; put project guidance in AGENTS.md or APPEND_SYSTEM.md";

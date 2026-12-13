@@ -1,7 +1,7 @@
 use crate::context::stored::{admit_image, text_or_blob};
 use quip_store::{BlobStore, StoreError};
 use quip_types::{
-    ContentBlock, Message, Role, SystemPatch, TextBlobKind, TokenUsage, ToolDefinition,
+    ContentBlock, Message, Role, SectionText, SystemPatch, TextBlobKind, TokenUsage, ToolDefinition,
 };
 use serde_json::Value;
 
@@ -135,7 +135,7 @@ pub(super) fn system_patch(raw: &Value) -> Result<SystemPatch, ContentError> {
             .iter()
             .map(|(name, value)| {
                 let text = optional_string(value, "system section needs a string or null")?;
-                Ok((name.clone(), text))
+                Ok((name.clone(), text.map(SectionText::from)))
             })
             .collect::<Result<Vec<_>, ContentError>>()?,
         _ => return Err(ContentError::Invalid("system sections need an object")),

@@ -23,7 +23,10 @@ pub use native::{
     MailBody, NativeProjection, NodeContribution, ProjectionBuilder, UnreadMail, project_native,
 };
 pub use notices::ImportNotice;
-pub use system::{CUSTOM_PROMPT_SECTION, SYSTEM_OVERRIDE_SECTION, SystemState};
+pub use system::{
+    CUSTOM_PROMPT_SECTION, SYSTEM_OVERRIDE_SECTION, SectionCache, SectionUnavailable, SystemState,
+    store_large_sections,
+};
 
 use quip_types::{Message, Role, UserShellResult};
 use serde::{Deserialize, Serialize};

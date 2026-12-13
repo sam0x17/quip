@@ -694,6 +694,45 @@ fn external_mail_entries_name_their_sender() {
 }
 
 #[test]
+fn a_blob_section_is_its_text_inline_or_its_reference() {
+    let rules = blob("bb", 5, quip_types::SECTION_MEDIA_TYPE);
+    let patch = SystemPatch {
+        sections: vec![(
+            "custom_prompt".into(),
+            Some(SectionText::Blob {
+                blob: rules.clone(),
+            }),
+        )],
+        ..SystemPatch::default()
+    };
+    let checkpoint = NodePayload::Compaction {
+        summary: "s".into(),
+        first_kept: None,
+        source_revision: 1,
+        system_checkpoint: patch.clone(),
+        controller_notes: None,
+    };
+    for payload in [NodePayload::SystemPatch(patch.clone()), checkpoint] {
+        assert_eq!(section_blobs(&payload).collect::<Vec<_>>(), [&rules]);
+    }
+    let models = models();
+    let references = Bodies::references();
+    let mut shaper = Shaper::new(&models, &references);
+    assert_eq!(
+        shaper.entry(&node(NodePayload::SystemPatch(patch.clone())))["message"]["sections"],
+        json!({"custom_prompt": {"blob": {
+            "sha256": "bb", "bytes": 5, "mimeType": "text/plain; charset=utf-8"
+        }}})
+    );
+    let inline = Bodies::inline([("bb".to_owned(), b"rules".to_vec())].into());
+    let mut shaper = Shaper::new(&models, &inline);
+    assert_eq!(
+        shaper.entry(&node(NodePayload::SystemPatch(patch)))["message"]["sections"],
+        json!({"custom_prompt": "rules"})
+    );
+}
+
+#[test]
 fn node_blocks_cover_every_payload_with_content() {
     let text = vec![ContentBlock::text("x")];
     assert_eq!(

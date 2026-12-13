@@ -351,7 +351,7 @@ fn native_context_replays_ordered_system_state_edits_and_hidden_messages() {
     let projected = project_native(&path.nodes).unwrap();
     assert!(projected.issues.is_empty());
     assert_eq!(
-        projected.system.render_prompt(),
+        projected.system.prompt_text().unwrap(),
         "base\n\nlater\n\nB2\n\nC\n\nA2"
     );
     assert_eq!(
@@ -405,13 +405,17 @@ fn system_override_section_replaces_the_base_text_through_compaction_until_remov
     let projected = project_native(&path.nodes).unwrap();
     assert_eq!(SYSTEM_OVERRIDE_SECTION, "quip:system");
     assert_eq!(projected.system.content, "product policy");
-    assert_eq!(projected.system.base_text(), "user system");
+    assert_eq!(projected.system.base_text(), Some("user system"));
     assert_eq!(
-        projected.system.prompt_sections().collect::<Vec<_>>(),
+        projected
+            .system
+            .prompt_sections()
+            .map(|(_, value)| value.as_inline().unwrap())
+            .collect::<Vec<_>>(),
         ["custom", "index"]
     );
     assert_eq!(
-        projected.system.render_prompt(),
+        projected.system.prompt_text().unwrap(),
         "user system\n\ncustom\n\nindex"
     );
 
@@ -432,7 +436,7 @@ fn system_override_section_replaces_the_base_text_through_compaction_until_remov
     assert!(compacted.issues.is_empty());
     assert_eq!(compacted.system, projected.system);
     assert_eq!(
-        compacted.system.render_prompt(),
+        compacted.system.prompt_text().unwrap(),
         "user system\n\ncustom\n\nindex"
     );
 
@@ -442,9 +446,9 @@ fn system_override_section_replaces_the_base_text_through_compaction_until_remov
         ..SystemPatch::default()
     }));
     let removed = project_native(&path.nodes).unwrap();
-    assert_eq!(removed.system.base_text(), "product policy");
+    assert_eq!(removed.system.base_text(), Some("product policy"));
     assert_eq!(
-        removed.system.render_prompt(),
+        removed.system.prompt_text().unwrap(),
         "product policy\n\ncustom\n\nindex"
     );
 }
@@ -496,7 +500,10 @@ fn native_compaction_replaces_system_state_preserves_groups_and_can_retain_nothi
         projected.checkpoint_summary.as_deref(),
         Some("latest summary")
     );
-    assert_eq!(projected.system.render_prompt(), "checkpoint instructions");
+    assert_eq!(
+        projected.system.prompt_text().unwrap(),
+        "checkpoint instructions"
+    );
     assert_eq!(projected.system.checkpoint(), checkpoint);
     assert_eq!(
         projected.messages[0],

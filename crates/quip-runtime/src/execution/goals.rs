@@ -655,7 +655,7 @@ pub(crate) fn get_goal(
                             ..
                         },
                 } => Some(next_action),
-                GoalStatus::Blocked { block } => Some(format!("{block:?}")),
+                GoalStatus::Blocked { block } => Some(blocked_reason(&goal, &block)),
                 _ => None,
             };
             Ok(GoalView {
@@ -679,11 +679,28 @@ pub(crate) fn get_goal(
                         label: item.label.clone(),
                         consecutive_unchanged: item.retry.consecutive_unchanged(),
                         eligible_at: item.retry.eligible_at(),
+                        last_failure: item.retry.last_failure().map(str::to_owned),
                     })
                     .collect(),
             })
         })
         .transpose()
+}
+
+/// The reason a blocked goal gives, which names the model failure that
+/// ended the last attempt of work that made no progress.
+fn blocked_reason(goal: &Goal, block: &quip_agent::goals::GoalBlock) -> String {
+    let mut reason = format!("{block:?}");
+    if let quip_agent::goals::GoalBlock::NoProgress { item } = block
+        && let Some(failure) = goal
+            .work()
+            .get(item)
+            .and_then(|item| item.retry.last_failure())
+    {
+        reason.push_str("; last model failure: ");
+        reason.push_str(failure);
+    }
+    reason
 }
 
 /// What `goal`'s work needs, for its row, while it is blocked on a

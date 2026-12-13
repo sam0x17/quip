@@ -168,6 +168,9 @@ pub(crate) fn details(view: &GoalView) -> String {
             "\nWork item {} · {} · {} unchanged attempts",
             item.id, item.label, item.consecutive_unchanged
         );
+        if let Some(failure) = &item.last_failure {
+            let _ = write!(message, " · last model failure: {failure}");
+        }
     }
     message
 }
@@ -189,6 +192,68 @@ mod tests {
         card.blocked_on = None;
         card.status = GoalStatusKind::Blocked;
         assert_eq!(card_status(&card), "blocked");
+    }
+
+    /// Each work item's line ends with the model failure that ended its
+    /// latest attempt without progress, when there was one.
+    #[test]
+    fn details_name_the_last_model_failure_of_each_work_item() {
+        use quip_types::{BlobRef, GoalCheckpoint, GoalWorkView, SessionId};
+        let view = GoalView {
+            record: GoalRecord {
+                id: GoalId::new(),
+                session_id: SessionId::new(),
+                revision: 7,
+                slot: GoalSlot::Active,
+                queue_order: None,
+                checkpoint: GoalCheckpoint {
+                    controller_revision: 9,
+                    status: GoalStatusKind::Blocked,
+                    wake_at: None,
+                    attempt: None,
+                    state: BlobRef {
+                        sha256: "0".repeat(64),
+                        byte_length: 1,
+                        media_type: "application/json".into(),
+                    },
+                },
+            },
+            spec: GoalSpec {
+                objective: "Fix the parser".into(),
+                criteria: Vec::new(),
+            },
+            reason: Some(
+                "NoProgress { item: WorkItemId(1) }; last model failure: Service Unavailable \
+                 (after 2 retries)"
+                    .into(),
+            ),
+            work_items: vec![
+                GoalWorkView {
+                    id: 1,
+                    label: "Fix the parser".into(),
+                    consecutive_unchanged: 3,
+                    eligible_at: None,
+                    last_failure: Some("Service Unavailable (after 2 retries)".into()),
+                },
+                GoalWorkView {
+                    id: 2,
+                    label: "Update the docs".into(),
+                    consecutive_unchanged: 0,
+                    eligible_at: None,
+                    last_failure: None,
+                },
+            ],
+        };
+        let details = details(&view);
+        let lines: Vec<_> = details.lines().collect();
+        assert_eq!(
+            lines[lines.len() - 2..],
+            [
+                "Work item 1 · Fix the parser · 3 unchanged attempts · last model failure: \
+                 Service Unavailable (after 2 retries)",
+                "Work item 2 · Update the docs · 0 unchanged attempts",
+            ]
+        );
     }
 
     #[test]

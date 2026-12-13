@@ -1,4 +1,287 @@
 use super::*;
+use quip_runtime::{RetryPolicy, ServeOptions, Settings, SettingsBaseline, SettingsStore};
+
+/// Backoffs of 10 and 20 ms, so a test waits for no retry.
+pub(super) const QUICK: RetryPolicy = RetryPolicy {
+    base_delay_ms: 10,
+    max_delay_ms: 40,
+    ..RetryPolicy::BASELINE
+};
+
+/// The daemon of [`Fixture::start`], retrying a transiently failed model
+/// request under `retry`.
+pub(super) async fn start_retrying(
+    fixture: &Fixture,
+    endpoint: &str,
+    retry: RetryPolicy,
+) -> (Daemon, Client) {
+    let mut config = ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.max_active_runs = 1;
+    config.retry = retry;
+    fixture.start_config(Some(config)).await
+}
+
+/// The failures of the failed attempts on `branch`, oldest first.
+async fn attempt_failures(client: &mut Client, branch: BranchId) -> Vec<AttemptFailure> {
+    history(client, branch)
+        .await
+        .into_iter()
+        .filter_map(|node| match node.payload {
+            NodePayload::InterruptedAssistant { failure, .. } => failure,
+            _ => None,
+        })
+        .collect()
+}
+
+/// A daemon started from saved settings retries as `[retry]` says, even
+/// though its configuration retries nothing, and a save that turns retries
+/// off applies at the next failure without a restart.
+#[tokio::test]
+async fn a_daemon_started_from_settings_retries_until_a_save_turns_retries_off() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.retry.base_delay_ms = 100;
+    saved.retry.max_delay_ms = 200;
+    let startup = store.initialize(saved).unwrap();
+    let config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(config.retry, RetryPolicy::DISABLED);
+    let (daemon, mut client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    let session = fixture.session(&mut client).await;
+
+    let first = settings::turn(&mut client, &session, "first").await;
+    let (mut call, _) = request(&listener).await;
+    goals::unavailable(&mut call).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(
+        !body.to_string().contains("try again shortly"),
+        "a failed attempt never enters the retried request"
+    );
+    reply(&mut call, &settings::stop()).await;
+    let completed = finished_run(&mut client, first.id).await;
+    assert_eq!(
+        completed.state,
+        RunState::Completed,
+        "{:?}",
+        completed.reason
+    );
+    assert_eq!(completed.model_retry, None, "the answer clears the record");
+    let failures = attempt_failures(&mut client, session.active_branch).await;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        (failures[0].cause, failures[0].retry_attempt),
+        (Some(TransientCause::ServerError), Some(1))
+    );
+
+    let mut settings = startup.settings.clone();
+    settings.retry.enabled = false;
+    store.update(&startup.stamp, settings).unwrap();
+    let second = settings::turn(&mut client, &session, "second").await;
+    let (mut call, _) = request(&listener).await;
+    goals::unavailable(&mut call).await;
+    let blocked = finished_run(&mut client, second.id).await;
+    assert_eq!(blocked.state, RunState::Blocked, "{:?}", blocked.reason);
+    let retry = blocked.model_retry.unwrap();
+    assert_eq!(
+        (retry.attempt, retry.max_attempts, retry.status),
+        (
+            0,
+            0,
+            ModelRetryStatus::Failed {
+                final_transient: true
+            }
+        )
+    );
+    assert!(
+        timeout(Duration::from_millis(400), listener.accept())
+            .await
+            .is_err(),
+        "with retries off the failure is final"
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A response cut off before its end is retried as a whole. Each attempt
+/// stays in history as a failed attempt, its partial tool call never runs or
+/// reaches the next request, and the run blocks once the retries run out.
+#[tokio::test]
+async fn a_truncated_response_is_retried_and_its_partial_tool_call_never_runs() {
+    let (listener, endpoint) = listener().await;
+    let partial = "Visible interrupted progress.";
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, request) = request(&listener).await;
+            let body = delta(
+                json!({"content": partial,"tool_calls":[{"index":0,"id":"incomplete-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"output.txt\","}}]}),
+                Value::Null,
+            );
+            reply(&mut stream, &body).await;
+            requests.push(request);
+        }
+        requests
+    })));
+    let fixture = Fixture::new();
+    let (daemon, mut client) = start_retrying(&fixture, &endpoint, QUICK).await;
+    let session = fixture.session(&mut client).await;
+    let accepted = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    );
+    let run = receipt_run(&accepted);
+    let stopped = finished_run(&mut client, run.id).await;
+    assert_eq!(stopped.state, RunState::Blocked, "{:?}", stopped.reason);
+    let retry = stopped.model_retry.unwrap();
+    assert_eq!(
+        (retry.attempt, retry.max_attempts, retry.cause, retry.status),
+        (
+            2,
+            2,
+            Some(TransientCause::StreamTruncated),
+            ModelRetryStatus::Failed {
+                final_transient: true
+            }
+        )
+    );
+
+    let nodes = history(&mut client, session.active_branch).await;
+    let attempts: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::InterruptedAssistant {
+                content, failure, ..
+            } => Some((content, failure.as_ref().unwrap().retry_attempt)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        attempts.iter().map(|(_, retry)| *retry).collect::<Vec<_>>(),
+        [Some(1), Some(2), None]
+    );
+    for (content, _) in &attempts {
+        assert!(
+            content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == partial))
+        );
+        assert!(
+            !content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+        );
+    }
+    assert!(invocations(&mut client, run.id).await.is_empty());
+    assert!(!fixture.cwd.join("output.txt").exists());
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    for retried in &requests[1..] {
+        assert!(!retried.to_string().contains(partial));
+        assert_eq!(retried["messages"], requests[0]["messages"]);
+    }
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A run waiting to retry keeps its active-work slot, as a run between tool
+/// rounds does: with one slot, a turn in another chat is refused during the
+/// backoff with the message clients retry, and the same command is accepted
+/// once the first run completes.
+#[tokio::test]
+async fn a_backoff_keeps_its_active_run_slot() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let slow = RetryPolicy {
+        base_delay_ms: 1_000,
+        ..RetryPolicy::BASELINE
+    };
+    let (daemon, mut client) = start_retrying(&fixture, &endpoint, slow).await;
+    let first_chat = fixture.session(&mut client).await;
+    let other_chat = fixture.session(&mut client).await;
+    let first = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&first_chat, 0))),
+        )
+        .await,
+    ));
+    let (mut call, _) = request(&listener).await;
+    goals::unavailable(&mut call).await;
+    let scheduled = bounded(async {
+        loop {
+            let run = get_run(&mut client, first.id).await;
+            if run.state == RunState::Waiting {
+                break run;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(matches!(
+        scheduled.model_retry.as_ref().unwrap().status,
+        ModelRetryStatus::Scheduled { .. }
+    ));
+
+    let other = prompt(&other_chat, 0);
+    let refused = bounded(client.request(ClientAction::StartTurn(Box::new(other.clone())))).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. }))
+                if message == "active-run limit reached; retry the same command ID"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        get_run(&mut client, first.id).await.model_retry,
+        scheduled.model_retry,
+        "the turn was refused during the backoff"
+    );
+
+    let (mut call, _) = request(&listener).await;
+    reply(&mut call, &settings::stop()).await;
+    let completed = finished_run(&mut client, first.id).await;
+    assert_eq!(completed.state, RunState::Completed);
+    let accepted = receipt_run(&command(
+        ask(&mut client, ClientAction::StartTurn(Box::new(other))).await,
+    ));
+    let (mut call, _) = request(&listener).await;
+    reply(&mut call, &settings::stop()).await;
+    assert_eq!(
+        finished_run(&mut client, accepted.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
 
 #[tokio::test]
 async fn restart_interrupts_a_scheduled_retry_without_a_request_and_resume_clears_it() {

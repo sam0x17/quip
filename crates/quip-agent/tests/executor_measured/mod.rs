@@ -27,7 +27,7 @@ fn seed_prompt(fixture: &Fixture, bytes: usize) {
         fixture.append(NodePayload::SystemPatch(SystemPatch {
             sections: vec![(
                 format!("project_rules_{index}"),
-                Some(String::from_utf8(part.to_vec()).unwrap()),
+                Some(String::from_utf8(part.to_vec()).unwrap().into()),
             )],
             ..SystemPatch::default()
         }));

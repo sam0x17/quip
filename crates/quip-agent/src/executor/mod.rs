@@ -59,7 +59,8 @@ use crate::{
     },
     context::{
         CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
-        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION,
+        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION, SectionCache, SectionUnavailable,
+        store_large_sections,
     },
     perf,
 };
@@ -77,6 +78,7 @@ use quip_tools::{
 use quip_types::*;
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     pin::Pin,
@@ -96,11 +98,25 @@ pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = quip_store::Result<T
 
 /// Implemented by the daemon's journal worker; no SQLite guard crosses an await.
 pub trait Journal: Send + Sync {
+    /// Take one queued input at `boundary`, or end the run there, as
+    /// [`quip_store::Store::advance_input_at`] does.
     fn advance_input(
         &self,
         lease: RunLease,
         boundary: InputBoundary,
     ) -> JournalFuture<'_, InputAdvance>;
+    /// Take queued input at `boundary` as `delivery` says, or end the run
+    /// there, as [`quip_store::Store::advance_input_with`] does. The executor
+    /// calls this at every boundary. The default ignores the modes and takes
+    /// one input, through [`Journal::advance_input`].
+    fn advance_input_with(
+        &self,
+        lease: RunLease,
+        boundary: InputBoundary,
+        _delivery: QueueDelivery,
+    ) -> JournalFuture<'_, InputAdvance> {
+        self.advance_input(lease, boundary)
+    }
     fn execute_with_disposition(
         &self,
         request: CommandRequest,
@@ -293,6 +309,10 @@ pub enum ExecutorError {
     EngineDisabled,
     #[error("tool worker failed: {0}")]
     Worker(String),
+    /// A system section the run sends cannot be read from, or stored in,
+    /// the blob store. The run blocks with this message.
+    #[error(transparent)]
+    Section(#[from] SectionUnavailable),
 }
 
 /// Assets are shared by all sessions. `tool_context.environment` is a captured
@@ -315,7 +335,8 @@ pub struct Executor {
     pub base_system_prompt: String,
     /// Reconciled as a named section at the start of each accepted execution.
     /// An empty value removes the prior section without changing the base text.
-    pub custom_system_prompt: String,
+    /// Shared, so that a run starting with a long prompt does not copy it.
+    pub custom_system_prompt: Arc<str>,
     /// The user's global `SYSTEM.md`, which replaces the chat's base text
     /// through the [`SYSTEM_OVERRIDE_SECTION`] section. Reconciled with the
     /// custom prompt; `None` removes the section and restores the base text.
@@ -363,6 +384,10 @@ pub struct Executor {
     /// Sampled at each model failure, so a changed setting applies to the next
     /// one. `None` uses [`RetryPolicy::DISABLED`].
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
+    /// How queued steering and follow-ups are delivered, sampled at each
+    /// input boundary, so a changed setting applies at the next one, also in
+    /// a running turn. `None` delivers one input at a time.
+    pub queue_modes: Option<Arc<dyn Fn() -> QueueModes + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
     /// `[security]`, sampled before each model request and each tool
@@ -375,6 +400,10 @@ pub struct Executor {
     /// a daemon shares between its runs so each prompt is counted once per
     /// model and request settings. See [`measure_system_costs`].
     pub system_tokens: SystemTokenCache,
+    /// The text of the system sections stored as blobs that this run has
+    /// read, so each load of the context reads and verifies them only when
+    /// they change. Give each run its own.
+    pub section_texts: SectionCache,
     /// Removes the chat's credential values from tool results before they
     /// are journaled (EP §10.3). `None` removes nothing.
     pub secrets: Option<Arc<crate::redact::SecretRedactor>>,
@@ -455,7 +484,17 @@ impl Executor {
         options: RunOptions<'_>,
     ) -> Result<TurnOutcome, ExecutorError> {
         let mut progress = Progress::new(lease, self.observer.clone());
-        let execution = || self.execute_inner(lease, cancellation, options, &mut progress);
+        let execution = || async {
+            match self
+                .execute_inner(lease, cancellation, options, &mut progress)
+                .await
+            {
+                // Whichever step met it, a system section that cannot be
+                // read or stored blocks the run by its name and digest.
+                Err(ExecutorError::Section(error)) => self.block(lease, error.to_string()).await,
+                result => result,
+            }
+        };
         let result = perf::run(perf::Kind::Run, execution).await;
         progress.finish(&result);
         result
@@ -522,6 +561,11 @@ impl Executor {
         };
         let mut skills_refreshed = false;
         let mut steering_checked = false;
+        // The policy of the last request this execution sent, which bounds
+        // the queued input a boundary delivers in one batch. Until it sends
+        // one, the chat's ceiling is not known, so a resumed run's boundary
+        // takes one input.
+        let mut boundary_policy = None;
         let mut notice = Notice::default();
         // Set when unread mail continued the run at a final boundary, until
         // the response to that mail is appended.
@@ -613,7 +657,9 @@ impl Executor {
                 self.system_override_patch(&loaded.projection, &mut patch);
                 self.custom_prompt_patch(&loaded.projection, &mut patch, &security);
                 untrusted_section_patch(&loaded.projection, &mut patch, &security, self.delegated);
-                if serialized_size(&patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
+                // A long custom prompt or SYSTEM.md is stored as a blob, so
+                // the record holds its reference.
+                if !store_within_record_limit(&mut patch, &self.blobs)? {
                     return self
                         .block(
                             lease,
@@ -621,18 +667,16 @@ impl Executor {
                         )
                         .await;
                 }
-                let previous_goal = loaded
-                    .projection
-                    .system
-                    .sections
-                    .iter()
-                    .find(|(name, _)| name == "active_goal")
-                    .map(|(_, value)| value.as_str());
                 // An answer run leaves the goal section as its work left it.
-                if answer.is_none() && previous_goal != goal_prompt {
+                if answer.is_none()
+                    && !loaded
+                        .projection
+                        .system
+                        .section_matches("active_goal", goal_prompt)
+                {
                     patch
                         .sections
-                        .push(("active_goal".into(), goal_prompt.map(str::to_owned)));
+                        .push(("active_goal".into(), goal_prompt.map(SectionText::from)));
                 }
                 if let Err(error) =
                     self.skill_index_patch(&loaded.projection, &mut patch, permissions, &filter)
@@ -705,7 +749,10 @@ impl Executor {
             let at_final_response = run.final_response.is_some()
                 && loaded.projection.message_source_ids().last() == run.final_response;
             if (prior_tools.waiting || at_final_response) && !continuing {
-                match self.final_boundary(lease).await? {
+                match self
+                    .final_boundary(lease, self.queue_delivery(boundary_policy))
+                    .await?
+                {
                     FinalBoundary::Steered => steering_checked = true,
                     FinalBoundary::Mail => continuing = true,
                     FinalBoundary::Finished(outcome) => return Ok(outcome),
@@ -747,7 +794,11 @@ impl Executor {
                     .is_some_and(|message| message.role != Role::User)
                     && matches!(
                         perf::timed(perf::Kind::Commit, || {
-                            self.journal.advance_input(lease, InputBoundary::Request)
+                            self.journal.advance_input_with(
+                                lease,
+                                InputBoundary::Request,
+                                self.queue_delivery(boundary_policy),
+                            )
                         })
                         .await?,
                         InputAdvance::Appended
@@ -1062,7 +1113,7 @@ impl Executor {
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
                 self.mark_options(&mut options, &security, provider);
                 neutralised = options.control_tokens;
-                let fixed = FixedPrompt::new(
+                let fixed = match FixedPrompt::new(
                     provider,
                     route
                         .as_ref()
@@ -1070,7 +1121,14 @@ impl Executor {
                         .unwrap_or(provider.model()),
                     &loaded.projection.system,
                     &options,
-                );
+                    &self.blobs,
+                ) {
+                    Ok(fixed) => fixed,
+                    Err(error) => {
+                        drop(permit);
+                        return self.block(lease, error.to_string()).await;
+                    }
+                };
                 // A route with its own policy suggests among its model's
                 // choices; a local ceiling among powers of two up to the
                 // generation's ceiling.
@@ -1385,6 +1443,7 @@ impl Executor {
                     .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
                 notice.sent();
                 requests = requests.saturating_add(1);
+                boundary_policy = Some(policy);
                 let generation = self
                     .generate(provider, request, &stop, revoked, progress)
                     .await;
@@ -1490,7 +1549,10 @@ impl Executor {
                     continuing = false;
                     continuation_staged = false;
                     if !has_tools {
-                        match self.final_boundary(lease).await? {
+                        match self
+                            .final_boundary(lease, self.queue_delivery(boundary_policy))
+                            .await?
+                        {
                             FinalBoundary::Steered => steering_checked = true,
                             FinalBoundary::Mail => continuing = true,
                             FinalBoundary::Finished(outcome) => return Ok(outcome),
@@ -1598,11 +1660,33 @@ impl Executor {
         }
     }
 
+    /// How a boundary delivers queued input after a request under `policy`:
+    /// the queue modes saved now, and batches no larger than the recent tail
+    /// that compaction keeps under that policy, so compaction can still bring
+    /// the next request under the window. Before this execution's first
+    /// request, `policy` is `None`: its route, and with it the chat's
+    /// ceiling, is not known yet, so the bound is zero and the boundary takes
+    /// one input.
+    fn queue_delivery(&self, policy: Option<CompactionPolicy>) -> QueueDelivery {
+        let modes = self
+            .queue_modes
+            .as_ref()
+            .map_or_else(QueueModes::default, |sample| sample());
+        QueueDelivery::new(modes, policy.map_or(0, CompactionPolicy::recent_tail_bytes))
+    }
+
     /// Take queued input or unread mail where the run would end, or end it.
     /// The store checks both and completes the run in one transaction, and
     /// counts the step that ended toward update-only exchanges.
-    async fn final_boundary(&self, lease: RunLease) -> Result<FinalBoundary, ExecutorError> {
-        let advance = || self.journal.advance_input(lease, InputBoundary::Final);
+    async fn final_boundary(
+        &self,
+        lease: RunLease,
+        delivery: QueueDelivery,
+    ) -> Result<FinalBoundary, ExecutorError> {
+        let advance = || {
+            self.journal
+                .advance_input_with(lease, InputBoundary::Final, delivery)
+        };
         match perf::timed(perf::Kind::Commit, advance).await? {
             InputAdvance::Appended => Ok(FinalBoundary::Steered),
             InputAdvance::Mail => Ok(FinalBoundary::Mail),
@@ -1737,20 +1821,18 @@ impl Executor {
     }
 
     fn system_override_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
-        let previous = projection
-            .system
-            .sections
-            .iter()
-            .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
-            .map(|(_, value)| value);
         let desired = self
             .system_override
-            .as_ref()
+            .as_deref()
             .filter(|text| !text.is_empty());
-        if previous != desired {
-            patch
-                .sections
-                .push((SYSTEM_OVERRIDE_SECTION.into(), desired.cloned()));
+        if !projection
+            .system
+            .section_matches(SYSTEM_OVERRIDE_SECTION, desired)
+        {
+            patch.sections.push((
+                SYSTEM_OVERRIDE_SECTION.into(),
+                desired.map(SectionText::from),
+            ));
         }
     }
 
@@ -1760,21 +1842,23 @@ impl Executor {
         patch: &mut SystemPatch,
         security: &SecurityPreferences,
     ) {
-        let previous = projection
-            .system
-            .sections
-            .iter()
-            .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
-            .map(|(_, value)| value.as_str());
         let instructions = self.project_instructions.form(security.marks());
-        let desired = [self.custom_system_prompt.as_str(), instructions]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let desired = (!desired.is_empty()).then_some(desired);
-        if previous != desired.as_deref() {
-            patch.sections.push((CUSTOM_PROMPT_SECTION.into(), desired));
+        // A prompt without instructions after it is compared where it is,
+        // so an unchanged long prompt is not copied at each execution.
+        let desired: Option<Cow<'_, str>> = match (&*self.custom_system_prompt, instructions) {
+            ("", "") => None,
+            (prompt, "") => Some(prompt.into()),
+            ("", instructions) => Some(instructions.into()),
+            (prompt, instructions) => Some(format!("{prompt}\n\n{instructions}").into()),
+        };
+        if !projection
+            .system
+            .section_matches(CUSTOM_PROMPT_SECTION, desired.as_deref())
+        {
+            patch.sections.push((
+                CUSTOM_PROMPT_SECTION.into(),
+                desired.map(|text| SectionText::from(text.into_owned())),
+            ));
         }
     }
 }
@@ -1789,12 +1873,6 @@ fn untrusted_section_patch(
     delegated: bool,
 ) {
     let name = crate::untrusted::SECTION_NAME;
-    let previous = projection
-        .system
-        .sections
-        .iter()
-        .find(|(section, _)| section == name)
-        .map(|(_, value)| value.as_str());
     let desired = security.section().then(|| {
         let mut text = crate::untrusted::section_text(security.marks());
         if delegated {
@@ -1803,8 +1881,10 @@ fn untrusted_section_patch(
         }
         text
     });
-    if previous != desired.as_deref() {
-        patch.sections.push((name.into(), desired));
+    if !projection.system.section_matches(name, desired.as_deref()) {
+        patch
+            .sections
+            .push((name.into(), desired.map(SectionText::from)));
     }
 }
 
@@ -1854,6 +1934,25 @@ async fn wait_for_engine_revoke(revoked: Option<&Cancellation>) {
         Some(signal) => signal.cancelled().await,
         None => std::future::pending().await,
     }
+}
+
+/// Stores each long section of `patch` as a blob and says whether the
+/// patch then fits half a journal record. A section too long for a blob
+/// leaves the patch as it is, not fitting.
+fn store_within_record_limit(
+    patch: &mut SystemPatch,
+    blobs: &BlobStore,
+) -> Result<bool, ExecutorError> {
+    if patch
+        .sections
+        .iter()
+        .filter_map(|(_, text)| text.as_ref())
+        .any(|text| text.byte_length() > quip_types::MAX_SECTION_BLOB_BYTES as u64)
+    {
+        return Ok(false);
+    }
+    store_large_sections(patch, blobs)?;
+    Ok(serialized_size(patch, quip_store::MAX_RECORD_BYTES / 2).is_some())
 }
 
 fn serialized_size(value: &impl Serialize, limit: usize) -> Option<usize> {

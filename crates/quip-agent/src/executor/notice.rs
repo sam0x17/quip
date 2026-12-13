@@ -385,10 +385,9 @@ impl Executor {
     /// context without one, the tools it offers.
     fn told_by(&self, system: &SystemState) -> View {
         system
-            .sections
-            .iter()
-            .find(|(name, _)| name == SECTION)
-            .and_then(|(_, text)| self.read_section(text))
+            .section(SECTION)
+            .and_then(|value| system.text_of(value))
+            .and_then(|text| self.read_section(text))
             // A context without a section, or with one this build did not
             // write, says what is allowed by the tools it offers.
             .unwrap_or_else(|| self.offered(&system.tools))
@@ -604,12 +603,6 @@ impl Executor {
         patch: &mut SystemPatch,
         permissions: Option<AgentPermissions>,
     ) {
-        let previous = projection
-            .system
-            .sections
-            .iter()
-            .find(|(name, _)| name == SECTION)
-            .map(|(_, text)| text);
         let goal = patch
             .sections
             .iter()
@@ -626,8 +619,13 @@ impl Executor {
                 |(_, text)| text.is_some(),
             );
         let desired = self.section(permissions, goal);
-        if previous != desired.as_ref() {
-            patch.sections.push((SECTION.into(), desired));
+        if !projection
+            .system
+            .section_matches(SECTION, desired.as_deref())
+        {
+            patch
+                .sections
+                .push((SECTION.into(), desired.map(SectionText::from)));
         }
     }
 }

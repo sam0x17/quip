@@ -82,6 +82,9 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("ui", "client"),
         ("images", "next_use"),
         ("images.auto_resize", "unused"),
+        ("retry", "next_use"),
+        ("steering_mode", "next_use"),
+        ("follow_up_mode", "next_use"),
     ] {
         assert!(
             classes.contains(&serde_json::json!({"path": path, "class": class})),
@@ -257,6 +260,145 @@ fn stdin_documents_carry_preference_tables_up_to_eight_mebibytes() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("8388608-byte limit"));
     assert_eq!(store.load().unwrap().toml, stored.toml);
+}
+
+/// Exactly `bytes` bytes of prompt mixing what TOML must escape: quotes,
+/// backslashes, a control character, CRLF line ends and multi-byte UTF-8.
+fn mixed_prompt(bytes: usize) -> String {
+    let unit = "Quote \"names\" and C:\\paths\\ exactly.\u{7}\r\nCafé λ 🙂 stays.\n";
+    let mut prompt = unit.repeat(bytes / unit.len());
+    prompt.push_str(&"x".repeat(bytes - prompt.len()));
+    assert_eq!(prompt.len(), bytes);
+    prompt
+}
+
+/// The message for a prompt of `bytes` bytes, as the CLI prints it.
+fn refused_prompt(bytes: &str) -> String {
+    format!("quip: The custom prompt is {bytes} bytes; the limit is {LIMIT_TEXT}.\n")
+}
+
+const LIMIT_TEXT: &str = "1,048,576 bytes (1 MiB)";
+
+/// A custom prompt of exactly the limit, mixing what TOML escapes, saves
+/// through stdin and reads back byte for byte. One byte more is refused by
+/// its size and changes neither the file nor its revision, and so is a
+/// prompt longer than a settings document can hold, by the size counted.
+#[test]
+fn system_prompt_stdin_takes_the_limit_exactly_and_refuses_one_byte_more() {
+    use quip_runtime::{MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES};
+    let root = tempfile::tempdir().unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let path = root.path().join("config/settings.toml");
+
+    let prompt = mixed_prompt(MAX_SYSTEM_PROMPT_BYTES);
+    let saved = cli(
+        root.path(),
+        &["update", "--system-prompt-stdin"],
+        Some(&prompt),
+    );
+    success(&saved);
+    let receipt = receipt(&saved);
+    assert_eq!(receipt["activation"], "next_turn");
+    assert_eq!(
+        receipt["changes"],
+        serde_json::json!([{"path": "system_prompt", "class": "next_turn"}])
+    );
+    let snapshot = store.load().unwrap();
+    assert!(snapshot.settings.system_prompt == prompt);
+    assert!(snapshot.toml.len() < MAX_SETTINGS_BYTES);
+    let shown = cli(root.path(), &["show"], None);
+    success(&shown);
+    assert!(shown.stdout == snapshot.toml.as_bytes());
+    let before = std::fs::read(&path).unwrap();
+
+    let refused = cli(
+        root.path(),
+        &["update", "--system-prompt-stdin"],
+        Some(&format!("{prompt}x")),
+    );
+    assert!(!refused.status.success());
+    let size = quip_runtime::capacity::grouped(MAX_SYSTEM_PROMPT_BYTES as u64 + 1);
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        refused_prompt(&size)
+    );
+    assert!(std::fs::read(&path).unwrap() == before);
+    assert_eq!(store.load().unwrap().stamp, snapshot.stamp);
+
+    let endless = "x".repeat(MAX_SETTINGS_BYTES + 1);
+    let refused = cli(
+        root.path(),
+        &["update", "--system-prompt-stdin"],
+        Some(&endless),
+    );
+    assert!(!refused.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        refused_prompt("more than 8,388,608")
+    );
+    assert!(std::fs::read(&path).unwrap() == before);
+}
+
+/// Whole documents carry a custom prompt of exactly the limit through
+/// `init --stdin` and `update --stdin`. A document whose prompt is one byte
+/// longer is refused by the prompt's size and changes nothing.
+#[test]
+fn stdin_documents_carry_a_custom_prompt_of_exactly_the_limit() {
+    use quip_runtime::MAX_SYSTEM_PROMPT_BYTES;
+    let root = tempfile::tempdir().unwrap();
+    let document = |prompt: &str| {
+        Settings {
+            system_prompt: prompt.to_owned(),
+            ..Settings::default()
+        }
+        .to_toml()
+        .unwrap()
+    };
+    let first = mixed_prompt(MAX_SYSTEM_PROMPT_BYTES);
+    success(&cli(
+        root.path(),
+        &["init", "--stdin"],
+        Some(&document(&first)),
+    ));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    assert!(store.load().unwrap().settings.system_prompt == first);
+
+    let second: String = first.chars().rev().collect();
+    assert_eq!(second.len(), MAX_SYSTEM_PROMPT_BYTES);
+    let updated = cli(
+        root.path(),
+        &["update", "--stdin"],
+        Some(&document(&second)),
+    );
+    success(&updated);
+    assert_eq!(receipt(&updated)["activation"], "next_turn");
+    let saved = store.load().unwrap();
+    assert!(saved.settings.system_prompt == second);
+    assert_eq!(saved.stamp.revision, 1);
+
+    let oversized = format!(
+        "schema_version = 1\nrevision = 1\nsystem_prompt = \"{}\"\n\n[execution]\nmode = \"journal_only\"\n",
+        "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1)
+    );
+    for arguments in [&["update", "--stdin"][..], &["init", "--stdin"][..]] {
+        let refused = cli(root.path(), arguments, Some(&oversized));
+        assert!(!refused.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&refused.stderr),
+            refused_prompt("1,048,577")
+        );
+        let unchanged = store.load().unwrap();
+        assert_eq!(unchanged.stamp, saved.stamp);
+        assert!(unchanged.toml == saved.toml);
+    }
+    let fresh = tempfile::tempdir().unwrap();
+    let refused = cli(fresh.path(), &["init", "--stdin"], Some(&oversized));
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        refused_prompt("1,048,577")
+    );
+    assert!(!fresh.path().join("config/settings.toml").exists());
 }
 
 #[test]
@@ -444,6 +586,21 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
         &["set", "pirate_face_fallback", "false"],
         None,
     ));
+    // The next failed model request reads the retry policy, with no
+    // restart; only the key that differs from its default is written.
+    let retry = receipt(&cli(root.path(), &["set", "retry.enabled", "false"], None));
+    assert_eq!(retry["activation"], "next_use");
+    assert_eq!(
+        retry["changes"],
+        serde_json::json!([{"path": "retry.enabled", "class": "next_use"}])
+    );
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .toml
+            .contains("[retry]\nenabled = false\n")
+    );
 
     let saved = store.load().unwrap();
     assert!(saved.toml.starts_with("# keep this note\n"));
@@ -454,6 +611,7 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
     assert!(!saved.settings.context.auto_compaction);
     assert_eq!(saved.settings.lightpanda_idle_timeout_seconds, 90);
     assert!(!saved.settings.lightpanda);
+    assert!(!saved.settings.retry.enabled);
 
     // The daemon starts a browser only from an executable, so turning the
     // switch on without one says what it needs, as /settings does. Other

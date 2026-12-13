@@ -132,6 +132,8 @@ pub use execution::{ExecutionConfig, JobConfig};
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
 pub use lifecycle::{goals_paused_notice, read_shutdown_receipt};
 pub use paths::RuntimePaths;
+#[cfg(feature = "server")]
+pub use quip_agent::executor::RetryPolicy;
 pub use quip_types::AgentSettings;
 #[cfg(feature = "server")]
 pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_with_options};
@@ -139,7 +141,7 @@ pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_
 pub use settings::{
     APPLIED_RECORD_VERSION, AppliedSettings, AppliedState, ApplyClass, AuthReference,
     CapacitySettings, CredentialMode, ExecutionSettings, ExternalProtocol, ExternalQwenSettings,
-    LiveSettings, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings,
+    LiveSettings, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, RetrySettings,
     SETTINGS_SCHEMA_VERSION, Settings, SettingsBaseline, SettingsChange, SettingsError,
     SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
     applied_state,

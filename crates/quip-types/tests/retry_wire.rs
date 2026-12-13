@@ -243,3 +243,32 @@ fn attempt_failures_carry_the_status_and_provider_code_only_when_known() {
         claude
     );
 }
+
+/// A goal's work item carries the last model failure only when it has one,
+/// and a view from an older daemon, without the field, still decodes.
+#[test]
+fn goal_work_items_carry_the_last_model_failure_only_when_known() {
+    let older = json!({
+        "id": 1,
+        "label": "Fix the parser",
+        "consecutive_unchanged": 2,
+        "eligible_at": 6_000,
+    });
+    let item: GoalWorkView = serde_json::from_value(older.clone()).unwrap();
+    assert_eq!(item.last_failure, None);
+    assert_eq!(serde_json::to_value(&item).unwrap(), older);
+
+    let failed = GoalWorkView {
+        last_failure: Some("Service Unavailable (after 2 retries)".into()),
+        ..item
+    };
+    let value = serde_json::to_value(&failed).unwrap();
+    assert_eq!(
+        value["last_failure"],
+        "Service Unavailable (after 2 retries)"
+    );
+    assert_eq!(
+        serde_json::from_value::<GoalWorkView>(value).unwrap(),
+        failed
+    );
+}

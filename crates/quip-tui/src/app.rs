@@ -657,7 +657,7 @@ struct App {
     started: Instant,
     /// The clock drawing and the retry countdown read.
     clock: render::Clock,
-    /// The retry-end error, until the History that may hold the run's last attempt.
+    /// The retry-end or blocked-run error, until the History that may hold the run's last attempt.
     retry_end: Option<retry::RetryEnd>,
     /// When the call the run is executing was first seen executing, as
     /// `clock.since(started)`.
@@ -1125,7 +1125,10 @@ impl App {
         source.agent_permissions(paths)
     }
 
-    fn prepare_external_editor(&self) -> Result<external_editor::Edit, String> {
+    fn prepare_external_editor(&mut self) -> Result<external_editor::Edit, String> {
+        if let Some(edit) = self.take_prompt_edit() {
+            return Ok(edit);
+        }
         if self.session.is_none() || self.switching {
             return Err("Wait for the chat to open before launching an external editor.".into());
         }
@@ -1146,6 +1149,9 @@ impl App {
     }
 
     fn external_editor_limit(&self) -> usize {
+        if self.edits_prompt() {
+            return settings::PROMPT_READ_LIMIT;
+        }
         if self
             .tree
             .as_ref()
@@ -1159,6 +1165,9 @@ impl App {
     }
 
     fn finish_external_edit(&mut self, result: Result<String, external_editor::Error>) {
+        if self.edits_prompt() {
+            return self.finish_prompt_edit(result);
+        }
         let result = result.map_err(|error| error.to_string()).and_then(|text| {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             let text = text
@@ -1530,7 +1539,7 @@ impl App {
                 self.branch = Some(branch);
                 self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
-                self.place_retry_end(&nodes, older);
+                self.observe_history(&nodes, older);
                 self.replace_tool_summaries(summaries);
                 self.nodes = nodes;
                 self.older = older;

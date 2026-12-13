@@ -99,6 +99,12 @@ mod context_execution;
 #[path = "executor_measured/mod.rs"]
 mod measured_execution;
 
+#[path = "executor_queue/mod.rs"]
+mod queue_execution;
+
+#[path = "executor_blob_sections/mod.rs"]
+mod blob_section_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -135,6 +141,15 @@ impl Journal for MemoryJournal {
         lease: RunLease,
         boundary: InputBoundary,
     ) -> JournalFuture<'_, quip_store::InputAdvance> {
+        self.advance_input_with(lease, boundary, QueueDelivery::default())
+    }
+
+    fn advance_input_with(
+        &self,
+        lease: RunLease,
+        boundary: InputBoundary,
+        delivery: QueueDelivery,
+    ) -> JournalFuture<'_, quip_store::InputAdvance> {
         Box::pin(async move {
             let mut store = self.store.lock().unwrap();
             if matches!(boundary, InputBoundary::Final)
@@ -145,7 +160,7 @@ impl Journal for MemoryJournal {
                     1_000,
                 )?;
             }
-            store.advance_input_at(lease, boundary, 1_000)
+            store.advance_input_with(lease, boundary, delivery, 1_000)
         })
     }
 
@@ -174,8 +189,8 @@ impl Journal for MemoryJournal {
                         .sections
                         .iter()
                         .find(|(name, _)| name == "custom_prompt")
-                        .map(|(_, text)| text),
-                    Some(expected),
+                        .and_then(|(_, text)| text.as_inline()),
+                    Some(expected.as_str()),
                     "the current custom prompt must be durable before preparing a tool"
                 );
             }
@@ -603,7 +618,7 @@ impl Fixture {
             policy: CompactionPolicy::mac_qwen(),
             request_options: RequestOptions::default(),
             base_system_prompt: "Use the supplied tools to complete the request.".into(),
-            custom_system_prompt: String::new(),
+            custom_system_prompt: Default::default(),
             system_override: None,
             delegated: false,
             project_instructions: Default::default(),
@@ -621,10 +636,12 @@ impl Fixture {
             image_policy: None,
             retry_policy: None,
             retry_clock: None,
+            queue_modes: None,
             security: None,
             marker_key: None,
             secrets: None,
             system_tokens: SystemTokenCache::default(),
+            section_texts: Default::default(),
         };
         Self {
             root,
@@ -2145,7 +2162,7 @@ async fn the_route_estimator_decides_when_a_chat_compacts() {
 async fn blocked_by_ceiling(rules: usize, ceiling: u64, limit: Option<u64>) -> String {
     let server = FakeServer::start(Vec::new()).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(rules);
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(rules).into();
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(ceiling),
@@ -2269,7 +2286,7 @@ async fn an_external_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger
     let mut fixture = Fixture::new(server.endpoint.clone());
     // About 18K estimated tokens of instructions: more than the 16,384 a
     // 49,384-token Claude ceiling leaves below its trigger.
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_900);
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_900).into();
     let claude = |window| {
         CompactionPolicy::for_external(window, 32_768, window - 33_000, ContextOverrides::default())
             .unwrap()

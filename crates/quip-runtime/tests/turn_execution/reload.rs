@@ -469,7 +469,7 @@ async fn live_daemon(
         4096,
     )
     .unwrap();
-    config.custom_system_prompt = startup.settings.system_prompt.clone();
+    config.custom_system_prompt = startup.settings.system_prompt.as_str().into();
     config.skill_settings = startup.settings.skills.skill_settings();
     let (daemon, client) = fixture
         .start_options(ServeOptions {

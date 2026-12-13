@@ -1789,6 +1789,95 @@ fn input_typed_during_a_paused_roots_answer_run_waits_for_the_resume() {
     );
 }
 
+/// An answer run takes no queued input even when the queue modes deliver
+/// every input together: neither boundary appends steering or follow-ups,
+/// and all of them wait for the user's resume.
+#[test]
+fn an_answer_run_takes_no_queued_input_in_all_mode() {
+    use quip_store::InputBoundary;
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, _, actor) = running(&mut fixture);
+    let root_lease = fixture.run(root, branch);
+    let question = accepted(
+        fixture
+            .operation(
+                actor,
+                &send(child.id, root, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap(),
+    );
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause { lease: root_lease }),
+            8,
+        )
+        .unwrap();
+    run_state(&mut fixture, root_lease, RunState::Paused);
+    let AgentClaim::Started(answer) = fixture
+        .store
+        .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, 10)
+        .unwrap()
+    else {
+        panic!("expected an answer run");
+    };
+    let lease = answer.run.lease();
+    for (kind, text) in [
+        (QueuedInputKind::Steering, "Also check the tests."),
+        (QueuedInputKind::FollowUp, "Then the docs."),
+        (QueuedInputKind::Steering, "And the changelog."),
+    ] {
+        fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::QueueInput {
+                    session_id: root,
+                    branch_id: branch,
+                    lease,
+                    input: QueuedInput {
+                        id: NodeId::new(),
+                        kind,
+                        text: text.into(),
+                        expanded: None,
+                        attachments: Vec::new(),
+                    },
+                }),
+                11,
+            )
+            .unwrap();
+    }
+    let all = QueueDelivery::new(
+        QueueModes {
+            steering: QueueMode::All,
+            follow_up: QueueMode::All,
+        },
+        u64::MAX,
+    );
+    let nodes = |fixture: &Fixture| fixture.store.read_branch(branch, None, 100).unwrap().len();
+    let before = nodes(&fixture);
+    assert!(matches!(
+        fixture
+            .store
+            .advance_input_with(lease, InputBoundary::Request, all, 12)
+            .unwrap(),
+        InputAdvance::Empty
+    ));
+    consume(&mut fixture, root, branch, lease, question.item.sequence);
+    let after_mail = nodes(&fixture);
+    let InputAdvance::Finished(ended) = fixture
+        .store
+        .advance_input_with(lease, InputBoundary::Final, all, 13)
+        .unwrap()
+    else {
+        panic!("expected the answer run to end");
+    };
+    assert_eq!(ended.state, RunState::Paused);
+    assert!(after_mail > before, "the mail was consumed");
+    assert_eq!(nodes(&fixture), after_mail, "no queued input was appended");
+    assert_eq!(fixture.store.queued_inputs(root, branch).unwrap().len(), 3);
+}
+
 /// Answer runs started by each other's mail stop at three: the third's mail
 /// is held with the chain limit and starts nothing.
 #[test]

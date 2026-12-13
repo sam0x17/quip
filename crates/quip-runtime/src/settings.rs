@@ -27,8 +27,9 @@ pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, Agen
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, SecurityPreferences,
-    ThinkingPreferences, ToolSettings, UiPreferences, UntrustedContent,
+    ContextPreferences, GoalPreferences, ImagePreferences, MAX_SYSTEM_PROMPT_BYTES, PromptTooLarge,
+    QueueMode, QueueModes, SecurityPreferences, ThinkingPreferences, ToolSettings, UiPreferences,
+    UntrustedContent,
 };
 use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -49,11 +50,6 @@ pub const APPLIED_RECORD_VERSION: u32 = 1;
 /// The earlier install's configuration limit: eight times its 1 MiB prompt limit, which
 /// leaves room for TOML escaping of a long prompt.
 pub const MAX_SETTINGS_BYTES: usize = 8 * 1024 * 1024;
-/// Interim preview ceiling; larger custom prompts are rejected before saving.
-// Interim preview limit. TODO: restore the earlier install's 1 MiB prompt capacity with
-// blob-backed system sections that preserve compaction and replay before
-// settings migration is complete. Oversized imports must fail, never truncate.
-pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
 const DEFAULT_LIGHTPANDA_IDLE_SECONDS: u64 = 60;
 
 pub type SettingsResult<T> = Result<T, SettingsError>;
@@ -78,6 +74,9 @@ pub enum SettingsError {
     /// A required key's name, such as an MCP stdio server's `cwd`.
     #[error("invalid settings: `{0}` is required but missing")]
     MissingSetting(String),
+    /// A custom prompt over [`MAX_SYSTEM_PROMPT_BYTES`], named by its size.
+    #[error(transparent)]
+    PromptTooLarge(#[from] PromptTooLarge),
     #[error("model credential: {0}")]
     Credential(&'static str),
     #[error("managed llama.cpp: {0}")]
@@ -137,6 +136,20 @@ pub struct Settings {
     pub ui: UiPreferences,
     #[serde(default, skip_serializing_if = "ImagePreferences::is_default")]
     pub images: ImagePreferences,
+    /// `[retry]`: the automatic retry of a model request that failed
+    /// transiently. A run reads it again at each failed request.
+    #[serde(default, skip_serializing_if = "RetrySettings::is_default")]
+    pub retry: RetrySettings,
+    /// How queued steering messages reach a running turn: `one-at-a-time`
+    /// (the default, never written) or `all`. A run reads it at each point
+    /// where it takes queued input: after each tool group and where the turn
+    /// would end.
+    #[serde(default, skip_serializing_if = "QueueMode::is_default")]
+    pub steering_mode: QueueMode,
+    /// How queued follow-ups reach a turn where it would end, as
+    /// `steering_mode` says for steering.
+    #[serde(default, skip_serializing_if = "QueueMode::is_default")]
+    pub follow_up_mode: QueueMode,
     /// `[providers]`: external providers whose models chats can use.
     #[serde(default, skip_serializing_if = "ProvidersSettings::is_default")]
     pub providers: ProvidersSettings,
@@ -191,6 +204,9 @@ impl Default for Settings {
             goals: GoalPreferences::default(),
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
+            retry: RetrySettings::default(),
+            steering_mode: QueueMode::default(),
+            follow_up_mode: QueueMode::default(),
             providers: ProvidersSettings::default(),
             security: SecurityPreferences::default(),
             lightpanda: enabled_by_default(),
@@ -242,6 +258,103 @@ impl CapacitySettings {
             ));
         }
         self.gpus.validate().map_err(SettingsError::Invalid)?;
+        Ok(())
+    }
+}
+
+/// `[retry]`: whether and how a run retries a model request that failed
+/// transiently, such as a dropped connection or a 503 while the engine
+/// reloads. Each failed request may be retried `max_retries` times, after
+/// `base_delay_ms`, then twice as long each time up to `max_delay_ms`. A
+/// server's `Retry-After` raises a delay up to that cap, and one above the
+/// cap ends the retries. The defaults, which are never written, are two
+/// retries after 2 and 4 seconds. A run reads the table again at each
+/// failure, so a save applies at the next failure without a restart.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetrySettings {
+    #[serde(skip_serializing_if = "RetrySettings::is_default_enabled")]
+    pub enabled: bool,
+    /// Retries per failed request, at most [`quip_types::MAX_MODEL_RETRIES`].
+    #[serde(skip_serializing_if = "RetrySettings::is_default_max_retries")]
+    pub max_retries: u32,
+    /// The first backoff, from 100 ms to one minute.
+    #[serde(skip_serializing_if = "RetrySettings::is_default_base_delay")]
+    pub base_delay_ms: u64,
+    /// The longest backoff, from `base_delay_ms` to ten minutes.
+    #[serde(skip_serializing_if = "RetrySettings::is_default_max_delay")]
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetrySettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl RetrySettings {
+    const DEFAULT: Self = Self {
+        enabled: quip_agent::executor::RetryPolicy::BASELINE.enabled,
+        max_retries: quip_agent::executor::RetryPolicy::BASELINE.max_retries,
+        base_delay_ms: quip_agent::executor::RetryPolicy::BASELINE.base_delay_ms,
+        max_delay_ms: quip_agent::executor::RetryPolicy::BASELINE.max_delay_ms,
+    };
+    /// The shortest first backoff the table accepts.
+    pub const MIN_BASE_DELAY_MS: u64 = 100;
+    /// The longest first backoff the table accepts.
+    pub const MAX_BASE_DELAY_MS: u64 = 60_000;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::DEFAULT
+    }
+
+    fn is_default_enabled(value: &bool) -> bool {
+        *value == Self::DEFAULT.enabled
+    }
+
+    fn is_default_max_retries(value: &u32) -> bool {
+        *value == Self::DEFAULT.max_retries
+    }
+
+    fn is_default_base_delay(value: &u64) -> bool {
+        *value == Self::DEFAULT.base_delay_ms
+    }
+
+    fn is_default_max_delay(value: &u64) -> bool {
+        *value == Self::DEFAULT.max_delay_ms
+    }
+
+    /// The policy a run applies at its next failure.
+    pub fn policy(&self) -> quip_agent::executor::RetryPolicy {
+        quip_agent::executor::RetryPolicy {
+            enabled: self.enabled,
+            max_retries: self.max_retries,
+            base_delay_ms: self.base_delay_ms,
+            max_delay_ms: self.max_delay_ms,
+        }
+    }
+
+    /// The messages name keys and bounds, never the saved value.
+    pub(crate) fn validate(&self) -> SettingsResult<()> {
+        const _: () = assert!(
+            quip_types::MAX_MODEL_RETRIES == 10 && quip_types::MAX_RETRY_DELAY_MS == 600_000,
+            "the retry messages below state these bounds"
+        );
+        if self.max_retries > quip_types::MAX_MODEL_RETRIES {
+            return Err(SettingsError::Invalid(
+                "retry.max_retries must be at most 10",
+            ));
+        }
+        if !(Self::MIN_BASE_DELAY_MS..=Self::MAX_BASE_DELAY_MS).contains(&self.base_delay_ms) {
+            return Err(SettingsError::Invalid(
+                "retry.base_delay_ms must be between 100 and 60000",
+            ));
+        }
+        if !(self.base_delay_ms..=quip_types::MAX_RETRY_DELAY_MS).contains(&self.max_delay_ms) {
+            return Err(SettingsError::Invalid(
+                "retry.max_delay_ms must be at least retry.base_delay_ms and at most 600000",
+            ));
+        }
         Ok(())
     }
 }
@@ -834,6 +947,14 @@ impl AppliedSettings {
 }
 
 impl Settings {
+    /// `steering_mode` and `follow_up_mode`.
+    pub fn queue_modes(&self) -> QueueModes {
+        QueueModes {
+            steering: self.steering_mode,
+            follow_up: self.follow_up_mode,
+        }
+    }
+
     pub fn from_toml(document: &str) -> SettingsResult<Self> {
         if document.len() > MAX_SETTINGS_BYTES {
             return Err(SettingsError::Invalid("document exceeds the byte limit"));
@@ -879,10 +1000,9 @@ impl Settings {
                 "revision exceeds the supported range",
             ));
         }
-        if self.system_prompt.len() > MAX_SYSTEM_PROMPT_BYTES || self.system_prompt.contains('\0') {
-            return Err(SettingsError::Invalid(
-                "custom prompt exceeds its limit or contains NUL",
-            ));
+        PromptTooLarge::check(&self.system_prompt)?;
+        if self.system_prompt.contains('\0') {
+            return Err(SettingsError::Invalid("custom prompt contains NUL"));
         }
         if self
             .external_editor
@@ -920,6 +1040,7 @@ impl Settings {
         self.context.validate().map_err(SettingsError::Invalid)?;
         self.thinking.validate().map_err(SettingsError::Invalid)?;
         self.ui.validate().map_err(SettingsError::Invalid)?;
+        self.retry.validate()?;
         self.providers.validate()?;
         if !self.agents.valid() {
             return Err(SettingsError::Invalid(
@@ -1112,7 +1233,7 @@ impl Settings {
         config: &mut ExecutionConfig,
         replay_thinking: bool,
     ) {
-        config.custom_system_prompt = self.system_prompt.clone();
+        config.custom_system_prompt = self.system_prompt.as_str().into();
         config.security = self.security;
         config.agents = self.agents;
         config.tools = self.tools.clone();
@@ -1124,6 +1245,7 @@ impl Settings {
         config.policy = config.policy.with_overrides(self.context.into());
         config.thinking = self.thinking.clone();
         config.request_options.block_images = self.images.block_images;
+        config.retry = self.retry.policy();
         config.skill_settings = self.skills.skill_settings();
         config.providers = self.providers.clone();
         config.lightpanda =

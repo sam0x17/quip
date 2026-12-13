@@ -18,7 +18,7 @@
 
 use super::{browser::is_browser_tool, *};
 use crate::compaction::{ConfiguredPrompt, SYSTEM_COUNT_USER_MESSAGE, SystemKey};
-use crate::context::SystemState;
+use crate::context::{SectionUnavailable, SystemState};
 use quip_models::{RequestMessage, UserContent};
 use std::time::Instant;
 
@@ -34,15 +34,17 @@ pub(super) struct FixedPrompt {
 impl FixedPrompt {
     /// `model` is the chat model the request serves. It keys the count with
     /// the prompt, the tools, the provider's protocol and the request's
-    /// reasoning level and output limit.
+    /// reasoning level and output limit. A blob section whose text `system`
+    /// has not read is read from `blobs`.
     pub(super) fn new(
         provider: &ModelProvider,
         model: &str,
         system: &SystemState,
         options: &RequestOptions,
-    ) -> Self {
+        blobs: &BlobStore,
+    ) -> Result<Self, SectionUnavailable> {
         // As `bridge::prepare_request` renders the system message.
-        let prompt = system.render_prompt();
+        let prompt = system.render_prompt(blobs)?;
         let protocol = match provider {
             ModelProvider::OpenAiChat(provider) => format!("{:?}", provider.profile().protocol),
             // Never counted (see `count_fixed`); the key only has to differ
@@ -67,7 +69,7 @@ impl FixedPrompt {
         messages.push(RequestMessage::User {
             content: vec![UserContent::Text(SYSTEM_COUNT_USER_MESSAGE.into())],
         });
-        Self {
+        Ok(Self {
             request: CompletionRequest {
                 messages,
                 tools: system.tools.clone(),
@@ -78,7 +80,7 @@ impl FixedPrompt {
             },
             key,
             configured: ConfiguredPrompt::of(system),
-        }
+        })
     }
 
     /// The count `cache` keeps for this prompt.
@@ -126,6 +128,8 @@ pub struct SystemCount<'a> {
     /// The request's options, so the count uses its reasoning level and
     /// output limit.
     pub options: &'a RequestOptions,
+    /// Where the prompt's blob sections are stored.
+    pub blobs: &'a BlobStore,
 }
 
 /// Replace the estimated system prompt and tool schemas in `costs` with the
@@ -138,7 +142,17 @@ pub async fn measure_system_costs(
     system: &SystemState,
     count: SystemCount<'_>,
 ) {
-    let prompt = FixedPrompt::new(count.provider, count.model, system, count.options);
+    // A prompt whose blob sections cannot be read is not counted; the
+    // caller reads them first and reports that.
+    let Ok(prompt) = FixedPrompt::new(
+        count.provider,
+        count.model,
+        system,
+        count.options,
+        count.blobs,
+    ) else {
+        return;
+    };
     let counted = match prompt.cached(count.cache) {
         Some(tokens) => Some(tokens),
         None if prompt.countable(count.cache, count.provider) => {

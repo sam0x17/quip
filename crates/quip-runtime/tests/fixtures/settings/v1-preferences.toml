@@ -42,3 +42,7 @@ true_color = false
 [images]
 auto_resize = false
 block_images = true
+
+[retry]
+max_retries = 3 # One more than the default.
+max_delay_ms = 20000

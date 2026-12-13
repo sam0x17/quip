@@ -566,8 +566,28 @@ journal format or the library APIs.
   recovery, MCP servers and extensions.
 - `quip setup --import-legacy` imports the legacy harness's thinking,
   compaction, terminal and image preferences.
+- `quip setup --import-legacy` imports the legacy harness's retry
+  preferences into `[retry]`. Values the file leaves out keep the counts and
+  delays saved in Quip, or Quip's 2 retries and 10-second cap, never the
+  legacy harness's own defaults. A table Quip cannot take, such as one with
+  50 retries, keeps Quip's own, and the review lists its values as out of
+  range. The provider's `maxRetries` maps only when it is `0`.
+- `/settings` has an **Automatic model retry** checkbox after **Automatic
+  Quip updates**. It turns `[retry] enabled` on or off without a restart and
+  keeps the retry counts and delays saved in the file; a save of only the
+  checkbox reports `Retry setting saved.`
 - A failed model request shows as a failed reply, with a red `Error:`
   line, and a scheduled retry counts down in the dock.
+- The top-level settings `steering_mode` and `follow_up_mode` take
+  `one-at-a-time`, the default and the behavior so far, or `all`, which
+  delivers every queued steering message, or every queued follow-up, to the
+  turn at once, each as its own user message. Steering still goes first,
+  and one delivery takes no more text, attached text files included, than
+  the recent tail compaction keeps, leaving the rest queued for the next
+  point; a message with an image goes alone. A turn reads both at each
+  point where it takes queued input, so a change applies there without a
+  restart. Neither is written at its default; a build from before them
+  refuses a file that sets one.
 - With automatic compaction off, a run that outgrows the model's context
   blocks instead of compacting, and `/compact` still works.
 - The terminal chat takes color themes in the reference agent's theme
@@ -648,6 +668,26 @@ journal format or the library APIs.
   command downloads the file again, also when the change left the file's
   recorded inode, length and times as they were, so the receipt still
   matches.
+- The daemon retries a model request that failed transiently, such as a
+  dropped connection, a stream cut short or a 503 while the engine reloads,
+  twice by default, after 2 and then 4 seconds, as the dock's countdown
+  shows; before, the first such failure blocked the turn. The new `[retry]`
+  settings table (`enabled`, `max_retries` up to 10, `base_delay_ms` and
+  `max_delay_ms`) changes that, and a run reads it at each failure, so
+  `quip settings set retry.enabled false` applies without a restart. The
+  wait holds no inference slot or engine route, Esc ends it, and a goal
+  counts an attempt only once its retries have run out. An
+  `ExecutionConfig` built without settings still retries nothing unless its
+  new `retry` field says so. A build from before the table refuses a file
+  that has it, so remove `[retry]` before rolling back.
+- A goal whose model request fails transiently, such as a dropped connection
+  or a 503 while the engine reloads, no longer blocks at once: the attempt
+  counts as one without progress, so the goal waits 1 second, then 5, and
+  blocks after the third such attempt in a row. An attempt that left a
+  command running in the background waits for its exit first, uncharged.
+  Its reason and `/goal status` then name the last model failure, and
+  `quip goal SESSION_ID status` gives it as each work item's `last_failure`.
+  A refused credential or an invalid request still blocks the goal at once.
 - Settings that lack a required field, such as a stdio MCP server without
   `cwd`, now name it: ``invalid settings: `cwd` is required but missing``.
 - A saved GPU choice none of whose GPUs can run the model, after a GPU was
@@ -749,18 +789,48 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 11, for turns that wait while `settings.toml`
+- The local protocol is now 12, for turns that wait while `settings.toml`
   cannot be read, for environment bindings, for the per-chat MCP view,
   `/reload`, project trust, skill commands and the resource listing, for the
   Claude and Codex effort choice and `/login`'s Recheck, for the Claude and
   Codex transports' one-time notices in turn previews, for each chat's saved
-  tool selection, for the pause of an agent whose chat cannot run and for a
-  turn that replaces a paused one. Run
+  tool selection, for the pause of an agent whose chat cannot run, for a
+  turn that replaces a paused one and for system prompt sections stored as
+  blobs. Run
   `quip restart` after updating; until then the client reports a version
   mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
   schema 17 and saves a backup of the previous schema. Earlier builds refuse
   the journal after that; roll back by restoring the backup.
+- A system prompt section longer than 64 KiB, such as the custom prompt with
+  long instruction files after it, is kept in the blob store and the chat's
+  record holds its reference, so such a prompt no longer stops the turn with
+  "the system prompt exceeds the journal record limit". An unchanged section
+  is not written again. A turn whose prompt holds the text of a lost blob
+  writes it again, for every chat that shares it. A blob that cannot be read
+  or stored, such as a corrupt file, which is never overwritten, or a
+  restored copy without mode 0600, blocks a turn that sends the section with
+  `system section NAME is unavailable (blob SHA256 REASON)` until the file is
+  removed or repaired, or the prompt changes. The first such section moves
+  the journal to schema 19 and saves a backup of the previous schema.
+  Earlier builds refuse the journal after that; roll back by restoring the
+  backup. A JSONL export of a chat with such a section holds its reference,
+  which builds with protocol 11 or earlier cannot read, so they refuse the
+  file.
+- The custom prompt may be up to 1 MiB instead of 64 KiB, and a global
+  `SYSTEM.md` or `APPEND_SYSTEM.md` up to 1 MiB as well. A longer prompt is
+  refused with its exact size, such as "The custom prompt is 1,048,577 bytes;
+  the limit is 1,048,576 bytes (1 MiB).", by `quip settings`, `/settings`
+  and the legacy settings import, which then writes nothing. In `/settings`,
+  Enter on a prompt over 64 KiB opens it in the editor `external_editor`,
+  `VISUAL` or `EDITOR` names, or shows it read-only with how to edit it when
+  none is configured. A system prompt section stored as a blob may now be up
+  to 4 MiB. Builds from before refuse a settings file with a prompt over
+  64 KiB, so shorten it before rolling back. They also skip a `SYSTEM.md` or
+  `APPEND_SYSTEM.md` over 64 KiB with a diagnostic and use the next
+  candidate, or Quip's built-in instructions in place of a global
+  `SYSTEM.md`, so shorten those files too.
+  [Saved settings and user services](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
 - A turn, `!` command or goal step whose directory or environment snapshot is
   gone, or whose snapshot cannot be read, is refused before anything is
   committed, never run with the daemon's own environment. The message names
@@ -970,6 +1040,12 @@ journal format or the library APIs.
   read the goal again and send the pause or cancel to the same goal at its
   new revision, up to four more times. Other goal commands still refuse a
   goal that changed.
+- A turn that blocks with no saved reply to say why, such as one whose
+  system prompt and tools the context cannot hold, shows the run's reason as
+  an `Error:` line below the message instead of nothing; only `quip run
+  list` gave it. A failed reply keeps its own `Error:` line alone, and a run
+  that ends because the engine stopped adds none.
+  [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 
 ## [0.1.0] - 2026-12-10
 

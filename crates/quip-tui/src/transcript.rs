@@ -1460,6 +1460,18 @@ impl Transcript {
         }
     }
 
+    /// Remove the newest error line reading `message`, for an error that an
+    /// entry which arrived after it already shows.
+    pub(crate) fn remove_error(&mut self, message: &str) {
+        let message = safe_text(message);
+        let index = self.notices.iter().rposition(
+            |notice| matches!(&notice.content, NoticeContent::Error(text) if *text == message),
+        );
+        if index.and_then(|index| self.notices.remove(index)).is_some() {
+            self.cached_width = None;
+        }
+    }
+
     /// The upstream `showWarning`: a `Warning: ` line in the warning color.
     pub(crate) fn add_warning(&mut self, message: String) {
         self.push_notice(NoticeContent::Warning(safe_text(&message)));
@@ -3157,6 +3169,14 @@ pub(crate) fn safe_text(text: &str) -> String {
         output.push_str(TRUNCATED);
     }
     output
+}
+
+/// [`safe_text`] for all of `text`, without its bounds, for a caller that
+/// limits the size itself, such as `/settings` showing a custom prompt of up
+/// to 1 MiB read-only.
+pub(crate) fn safe_text_whole(text: &str) -> String {
+    let mut scan = usize::MAX;
+    sanitize(text, usize::MAX, &mut scan).0
 }
 
 /// Rows for a `Text` component with one column of padding: terminal-safe

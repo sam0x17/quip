@@ -11,8 +11,8 @@
 
 use quip_types::{
     AttemptFailure, BlobRef, ChatModel, CheckpointNotes, ContentBlock, ConversationNode,
-    ImportedMetadata, Message, NodePayload, ReasoningLevel, Role, SystemPatch, TextBlobKind,
-    ThinkingLevel, TimestampMs, TokenUsage, UserShellResult, rpc::RpcBlobRef,
+    ImportedMetadata, Message, NodePayload, ReasoningLevel, Role, SectionText, SystemPatch,
+    TextBlobKind, ThinkingLevel, TimestampMs, TokenUsage, UserShellResult, rpc::RpcBlobRef,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -137,6 +137,22 @@ pub(crate) fn inline_blobs(block: &ContentBlock) -> Option<&BlobRef> {
     }
 }
 
+/// The system sections stored as blobs that a node shows: a system patch's
+/// and a compaction checkpoint's. They are shown inline when bodies are.
+pub(crate) fn section_blobs(payload: &NodePayload) -> impl Iterator<Item = &BlobRef> {
+    let patch = match payload {
+        NodePayload::SystemPatch(patch) => Some(patch),
+        NodePayload::Compaction {
+            system_checkpoint, ..
+        } => Some(system_checkpoint),
+        _ => None,
+    };
+    patch
+        .into_iter()
+        .flat_map(|patch| &patch.sections)
+        .filter_map(|(_, text)| text.as_ref()?.blob())
+}
+
 /// The content blocks a node shows.
 pub(crate) fn node_blocks(payload: &NodePayload) -> &[ContentBlock] {
     match payload {
@@ -241,6 +257,21 @@ impl<'a> Shaper<'a> {
         let error = failure.map_or(reason, |failure| &failure.message);
         message.insert("errorMessage".into(), error.into());
         message.into()
+    }
+
+    /// A system section: its text, also when a blob holds it and bodies
+    /// are inline, or else `{"blob": ...}` with the reference.
+    fn section(&self, text: &SectionText) -> Value {
+        match text {
+            SectionText::Inline(text) => text.as_str().into(),
+            SectionText::Blob { blob } => match self.bodies.get(blob) {
+                Some(body) => String::from_utf8_lossy(body).into(),
+                None => json!({
+                    "blob": serde_json::to_value(RpcBlobRef::from(blob.clone()))
+                        .expect("blob references serialize"),
+                }),
+            },
+        }
     }
 
     fn block(&self, block: &ContentBlock) -> Value {
@@ -419,7 +450,12 @@ impl<'a> Shaper<'a> {
         let sections: Map<String, Value> = patch
             .sections
             .iter()
-            .map(|(name, text)| (name.clone(), text.clone().map_or(Value::Null, Value::from)))
+            .map(|(name, text)| {
+                (
+                    name.clone(),
+                    text.as_ref().map_or(Value::Null, |text| self.section(text)),
+                )
+            })
             .collect();
         let mut shape = Map::new();
         shape.insert("role".into(), "system".into());

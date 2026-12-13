@@ -157,7 +157,7 @@ pub(super) fn permissions_section(patch: &SystemPatch) -> Option<Option<&str>> {
         .sections
         .iter()
         .find(|(name, _)| name == "agent_permissions")
-        .map(|(_, text)| text.as_deref())
+        .map(|(_, text)| text.as_ref().map(|text| text.as_inline().unwrap()))
 }
 
 /// The first patch described research settings, and the last widened the

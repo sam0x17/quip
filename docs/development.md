@@ -194,8 +194,19 @@ and the checkpoint. Every check uses one rule: the system prompt and tools must
 leave room below the trigger for an empty checkpoint message and one initial
 summary response, 4,252 tokens when the output limit allows a 4,096-token
 summary, so a compaction can always bring the context back below the trigger.
-A turn that fails it stops before calling the model with the message above.
-Before a turn or `/compact` compacts, the same check stops it with "The system
+The ceiling check applies it first: a turn that fails it stops before calling
+the model, and `/compact` before it summarizes, with the ceiling's reason, for
+example "the 32768-token context cannot hold the system prompt and tool schemas
+(about 54128 tokens) and a summary below its 24576-token compaction trigger;
+raise the context to 131072 tokens or more with a capacity measurement or a
+context_tokens setting, or shorten the system prompt or project instructions
+such as AGENTS.md", or the smallest chat ceiling to choose in `/model` when the
+backend's holds them (see [Terminal controls](#terminal-controls)). A turn's
+reason adds how a tokenizer endpoint would count costs that are estimates. The
+terminal shows a turn's reason as an `Error:` line below its message, and
+`/compact`'s after `Compaction failed.`. Only when a turn's compaction finds less room than
+its start did, because the compaction carries controller notes or counts a
+prompt the start only estimated, does the same rule stop it with "The system
 prompt and tools take about N tokens (estimated), leaving no room for a summary
 below this chat's compaction trigger of M tokens. Shorten the custom prompt in
 /settings, raise the context ceiling in /model, or use a backend that counts
@@ -332,7 +343,27 @@ against the backend: `capacity.auto_probe` takes `prompt`, `idle` or `off`,
 `capacity.allow_partial_offload` can be `true` only on managed llama.cpp, and
 `execution.qwen4_ple_ssd_offload` (`true` or `false`) applies to managed oMLX
 only. Every edit keeps comments and rejects concurrent changes to the
-underlying file. The custom prompt is limited to 64 KiB.
+underlying file.
+
+The custom prompt may be up to 1 MiB (1,048,576 bytes of UTF-8) and cannot
+contain NUL. A longer one is refused by its exact size, and nothing is saved:
+"The custom prompt is 1,048,577 bytes; the limit is 1,048,576 bytes (1 MiB)."
+`settings update --system-prompt-stdin` counts its input up to the 8 MiB
+limit of a settings file and says "more than 8,388,608 bytes" past it.
+`settings set system_prompt`, `settings update --stdin`,
+`settings init --stdin`, `/settings` and the import of the legacy harness's
+settings by `quip setup --import-legacy` refuse a longer prompt the same way;
+the import stops before it writes anything. A daemon holds one shared copy of the saved
+prompt for its turns, and the journal keeps a custom prompt section longer
+than 64 KiB as a blob (see [Project instructions and prompt
+templates](#project-instructions-and-prompt-templates)). Builds from before
+this limit allowed 64 KiB. They refuse a settings file whose prompt is longer
+with "custom prompt exceeds its limit or contains NUL" and leave the file as
+it is, so shorten the prompt before rolling back to one. They also skip a
+`SYSTEM.md` or `APPEND_SYSTEM.md` over 64 KiB with a diagnostic and use the
+next candidate: another directory's file, or none, which leaves Quip's
+built-in instructions in place of a global `SYSTEM.md`. Shorten those files
+as well before rolling back.
 
 A running daemon reads some settings again after it starts. Each one belongs
 to an apply class:
@@ -341,7 +372,7 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui]` except `ui.tui_mode` and `ui.quiet_startup` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
@@ -370,8 +401,8 @@ the newest valid saved revision whose other settings are in effect.
 restart: only `next_daemon_start` paths, so a permission or other live change
 saved since the daemon started never makes it look out of date. If the saved
 file becomes invalid or is removed, the daemon keeps its last valid
-`system_prompt`, `[skills]` and `[security]` and reports the error, which names
-keys but never values.
+`system_prompt`, `[skills]`, `[security]`, `[retry]`, `steering_mode` and
+`follow_up_mode` and reports the error, which names keys but never values.
 `[agents]`, the `lightpanda` switch, `[mcp]`, `[extensions]` and `[tools]` are
 read on their own. A removed file means their defaults: full access, the
 switch on, no MCP servers or extensions, and every tool. An invalid one follows
@@ -396,13 +427,27 @@ including the Codex, Claude, User and Project skill sources described under
 Skills. Use the arrow keys to move and Space or Enter to toggle a checkbox.
 Fullscreen mode also accepts clicks. Choose **Save and apply changes** to save
 the draft.
+The **System prompt additions** row shows the prompt's length in characters.
+Enter edits a prompt of up to 64 KiB in the panel. Pasting there can take it
+past 64 KiB: saving the edit refuses a prompt over 1 MiB by its size, and a
+paste the panel's editor cannot hold, past 4 MiB, is refused as "more than
+4,194,304 bytes". Enter opens a longer prompt in the editor that
+`external_editor` in the settings, `VISUAL` or `EDITOR` names, as Ctrl+G
+picks it but without its `nano` fallback, and the saved file replaces the
+draft's prompt when the editor exits; a file over 1 MiB is refused by its
+size and leaves the draft as it was. Without a configured editor, Enter shows
+the prompt read-only, under "Edit prompts over 64 KiB with an external editor
+(Ctrl+G settings) or quip settings update --system-prompt-stdin." The arrow
+keys, Page Up, Page Down, Home and End scroll it by wrapped row, so a prompt
+written as one long paragraph can be read to its end, and Esc goes back.
 A draft that changes only the prompt, skills, context policy, default thinking
-level, goal recovery, agents, Lightpanda, appearance or update checks is saved
-without restarting the daemon; new turns use a saved prompt, skills, context
-policy and default level. A daemon from before live settings still restarts to
-apply a prompt or skill change. When a daemon is listening but cannot be
-inspected, for example because it does not answer within two seconds, a prompt
-or skill change is saved and the panel reports that its application is pending.
+level, goal recovery, agents, Lightpanda, appearance, update checks or
+automatic model retry is saved without restarting the daemon; new turns use a
+saved prompt, skills, context policy and default level. A daemon from before
+live settings still restarts to apply a prompt or skill change. When a daemon
+is listening but cannot be inspected, for example because it does not answer
+within two seconds, a prompt or skill change is saved and the panel reports
+that its application is pending.
 A save of agent permissions says that they apply at the next tool call,
 including in running chats, or after a narrowing, that commands already running
 are not stopped. It keeps changes saved elsewhere since the panel opened, such
@@ -412,9 +457,9 @@ touch a setting the save changes; all of `[agents]` counts as one setting.
 A draft that also changes a `next_daemon_start` setting, such as the model,
 saves in two steps. Every `immediate`, `next_use` and `client` setting it
 changes comes first, in its own save: the agent permissions and the rest of
-`[agents]`, the Lightpanda switch, goal recovery, appearance and update checks,
-and the prompt, skills, context policy and default thinking level when the
-daemon reads them at each turn. They apply at once. The
+`[agents]`, the Lightpanda switch, goal recovery, appearance, update checks and
+automatic model retry, and the prompt, skills, context policy and default
+thinking level when the daemon reads them at each turn. They apply at once. The
 restart or service activation for the rest runs after them, so only what the
 daemon reads at startup waits for it. When a busy managed service, a running
 setup or a model download keeps the rest from applying, the panel stays open
@@ -527,6 +572,53 @@ enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
 `[ui]` rows that "Terminal preferences" below describes and, between Quiet
 startup and Double Escape, **Default project trust**, the fallback that
 [Project trust](#project-trust) describes.
+
+The table maps each setting the implementation plan names to its key and its
+`/settings` row. `quip settings set` changes any key of the settings file but
+`schema_version` and `revision`, the file's own bookkeeping, and `settings
+edit`, `settings update --stdin` and a direct edit of the file change any. A
+read-only row shows its setting, which `quip setup` or an edit of the file
+changes. Not every key has a row: the skill keys the table lists without one,
+and for now keys the plan does not name, such as `steering_mode` and
+`follow_up_mode`, change only through the file and the CLI. Keybindings are
+not in the settings file, and nothing applies them yet.
+
+| Setting | Key | `/settings` row | Class |
+|---|---|---|---|
+| Model | `execution.model` | **Model**, or **External model** | `next_daemon_start` |
+| Instances | `execution.instances` | **Separate model instances** | `next_daemon_start` |
+| Idle unload | `execution.idle_timeout_seconds` | **Unload after idle** | `next_daemon_start` |
+| Backend and profile | `[execution]` | **Inference backend** (read-only) | `next_daemon_start` |
+| Browser | `lightpanda` | **Lightpanda browsing** | `immediate` |
+| Custom prompt | `system_prompt` | **System prompt additions** | `next_turn` |
+| Skills | `skills.enabled`, `codex`, `claude`, `user`, `project`, `additional_dirs` | **Skill discovery** and the four sources below it, **Additional skill directories** | `next_turn` |
+| Plugin, built-in and disabled skills | `skills.claude_plugins`, `builtin`, `disabled_skills` | none: the file or `quip settings set` | `next_turn` |
+| Context policy | `[context]` | **Context policy** | `next_turn` |
+| Default thinking level | `thinking.default` | **Default thinking** | `next_turn` |
+| Thinking level per model | `[thinking.models]` | **Thinking per model** | `next_turn` |
+| Goal behavior | `goals.resume_after_restart` | **Resume goals after restart** | `next_use` |
+| Images | `images.block_images` | **Block images**, on the Context policy page | `next_use` |
+| Appearance | `[appearance]` | **Appearance** | `client` |
+| Keybindings | `keybindings.toml` or `keybindings.json` in the config directory, not the settings file | **Keybindings** (read-only), on the Appearance page, which reads `defaults` | open: read at start and at `/reload`, but key handling does not use it yet |
+| UI preferences | `ui.tui_mode`, `editor_padding_x`, `autocomplete_max_visible`, `quiet_startup`, `double_escape_action`, `tree_filter_mode` | **Terminal interface** | `client` |
+| Permissions | `[agents.permissions]` | **Agent permissions and coordination** | `immediate` |
+| Fan-out, depth, workspace | `agents.max_fan_out`, `agents.max_depth`, `agents.default_workspace` | **Agent permissions and coordination** | `next_use` |
+| MCP servers | `[mcp]` | **MCP servers** (read-only) | `next_use` |
+| Extensions | `[extensions]` | **Extensions** (read-only) | `next_use` |
+| Update checks | `auto_update` | **Automatic Quip updates** | `client` |
+| Model retry | `retry.enabled` | **Automatic model retry** | `next_use` |
+
+Keybindings stay open until the themes-keybindings batches land: TK9 and TK10
+make key handling read the keymap, and TK11 makes the row name the file in use
+and its issues (see the keybinding file under [Fixtures and live
+qualification](#fixtures-and-live-qualification)).
+
+The requested and applied revisions the plan asks to show are not a row. In
+`quip settings show --json`, `desired_stamp` is the saved revision, the one
+requested; `live.settings.structural` is the revision the running daemon
+started from and `live.settings.hot` the newest one in effect for turns and
+uses. `live` is null when no daemon answers. `quip doctor` prints the saved
+revision and the one the daemon loaded.
 
 With managed oMLX, `/settings` also selects the model, sets the RAM-limited
 instance count, and sets the idle unload interval in seconds. Without a capacity measurement
@@ -1457,7 +1549,9 @@ and project skill roots, remove `user = false` and `project = false` from
 `[skills]`; Quip writes them only while a source is off. Before rolling back to
 a build without [saved tool selections](#saved-tool-selections), remove
 `[tools]`, even an empty one; unsetting its last key with `quip settings set`
-removes the table unless a comment sits on its header. A settings document
+removes the table unless a comment sits on its header. Before rolling back to
+a build without queue delivery modes, remove `steering_mode` and
+`follow_up_mode`; Quip writes each only while it is `all`. A settings document
 may be up to 8 MiB. Builds before the preference tables refuse a document over
 256 KiB, and their daemon will not start, so shrink the file below that before
 rolling back to one.
@@ -1507,6 +1601,50 @@ context to the model. After rolling back to one, continue only chats whose
 images may reach the model, and attach no images that must not.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
 daemon still reads it.
+
+`[retry]` sets how a run retries a model request that failed transiently: a
+refused or dropped connection, a timeout, a response cut off before its end, a
+408, a 429 without quota or billing wording, most 5xx errors, such as a 503
+while the engine reloads, a model the engine is still loading, or a model that
+does not fit in the memory free now. An invalid request, a refused credential,
+a quota or billing error and a context overflow, which compaction answers, are
+never retried. These are the keys and their defaults, which Quip never writes:
+
+```toml
+[retry]
+enabled = true         # false: the first failure blocks the turn
+max_retries = 2        # retries per failed request, at most 10
+base_delay_ms = 2000   # the first wait, from 100 ms to one minute
+max_delay_ms = 10000   # the longest wait, from base_delay_ms to ten minutes
+```
+
+Each wait is twice the one before, up to `max_delay_ms`, so the defaults wait 2
+seconds and then 4. A server's `Retry-After` lengthens a wait up to that cap,
+and one longer than the cap ends the retries at once. The retried request is
+the same request: the failed attempt stays in the chat's history, outside the
+model's context, and a tool call it had started never runs. An accepted
+response resets the count, and so do `/run-resume` and a new turn. When the
+retries run out, the turn blocks with the last error, and a goal counts the
+attempt as one without progress (see [Persistent goals](#persistent-goals)).
+While a run waits it holds no inference slot and no engine route, so other
+turns go first and an idle engine may unload. It keeps its active-run slot, as
+a run between tool rounds does: with `max_active_runs` runs active, a turn in
+another chat is refused with `active-run limit reached; retry the same command
+ID` until one of them ends. A run reads `[retry]` again at each failed request,
+so `quip settings set retry.enabled false` applies at the next failure, also
+in a running chat, with no restart. In `/settings`, the **Automatic model
+retry** checkbox after **Automatic Quip updates** is `retry.enabled`; set the
+counts and delays in the file or with `quip settings set`, and a save from the
+panel keeps them. A save that changes only the checkbox reports `Retry setting
+saved.` and restarts nothing. A daemon started from saved settings, or
+by `quip daemon run` without them, retries by default. An `ExecutionConfig`
+that an embedder builds without settings retries nothing unless its `retry`
+field says so. A build from before `[retry]` refuses a file that contains the
+table, even an empty one, so remove it before rolling back to one; a save that
+returns every key to its default, such as `quip settings set retry.enabled
+true`, removes a table that has no comment on it. A daemon of such a build
+that is still running reports the saved file as invalid and keeps the settings
+it read last.
 
 `theme` under `[appearance]` holds the theme setting: a theme name such as
 `"dark"` or `"light"`, or two names as `"light/dark"`, the first for a light
@@ -3524,7 +3662,7 @@ cheap polling), `job`, `install` and `cancel`, answered by
 `ServerResult::Models(ModelReply)` with `jobs`, `unchanged` or `job`. The
 revision starts from a random number at each service start, so one from an
 earlier service is never answered `unchanged`. The family does not change
-`PROTOCOL_VERSION`, which stays at 11. A service from before it answers
+`PROTOCOL_VERSION`. A service from before it answers
 `invalid_request` ("the daemon cannot read this request"), which clients show
 as the state "This Quip service is older than model installs; it updates at
 its next restart." with `quip restart` and `quip model download ID` as next
@@ -3887,6 +4025,8 @@ agent directory and maps these keys:
 | `quietStartup`, `doubleEscapeAction`, `treeFilterMode`, `editorPaddingX`, `autocompleteMaxVisible`, `tuiMode` | `[ui] quiet_startup`, `double_escape_action`, `tree_filter_mode`, `editor_padding_x`, `autocomplete_max_visible`, `tui_mode` |
 | `images.autoResize`, `images.blockImages` | `[images] auto_resize`, `block_images` |
 | `defaultTools` | `[tools] default` (see [Saved tool selections](#saved-tool-selections)), when the list leaves out a built-in tool |
+| `retry.enabled`, `retry.maxRetries`, `retry.baseDelayMs`, `retry.maxAgentDelayMs` | `[retry] enabled`, `max_retries`, `base_delay_ms`, `max_delay_ms` (see [Saved settings and user services](#saved-settings-and-user-services)), as one table |
+| `retry.provider.maxRetries` | nothing, when it is `0` |
 
 A mapped value replaces Quip's. A `modelThinkingLevels` entry replaces only
 the level of its own model, and the provider before the slash does not
@@ -3926,6 +4066,27 @@ review lists them as unmapped, as in `agent.defaultTools.NAME`. As the agent
 reads it, a value that is not a list, `null` included, counts as an empty
 list, which leaves no built-in tool, and entries that are not text are
 skipped.
+
+The review checks the four `retry` values as one table, laid over Quip's
+defaults rather than the agent's: for a file that leaves out `maxRetries` or
+`maxAgentDelayMs`, it checks Quip's 2 retries and 10-second cap, not the
+agent's 3 and 60 seconds. When Quip cannot take the table, for example with
+more than 10 retries, a first delay outside 100 ms to one minute, a cap
+above ten minutes, or a first delay above the cap, which Quip's default cap
+makes of any first delay over 10 seconds when the file gives no cap, the
+review lists each of the four values the file gives as out of range, such
+as `agent.retry.maxRetries (out of range)`, and Quip keeps its own
+`[retry]`. Otherwise setup lays the values the file gives over the `[retry]`
+saved in Quip, and a value the file leaves out keeps the saved one, which on
+a new installation is Quip's default. The exception is a saved delay that
+cannot hold with a given one, such as a saved 1-second cap under a given
+2-second first delay: it takes Quip's default instead, as the review checked
+it, so every mapped value applies. `retry.provider.maxRetries` is mapped when it is `0`, the
+agent's recommended value, since Quip retries only whole model requests and
+has no retries inside the provider. Any other value of it is listed as
+`(out of range)`, and the provider's other keys as unmapped. The legacy
+harness's bundled values equal Quip's defaults, so they all map and write
+nothing.
 
 ### Hand over the legacy service
 
@@ -4111,6 +4272,14 @@ The JSONL export is version 1 of Quip's native envelope. One record per line:
   base64 chunks, checked against its SHA-256.
 - `end`: the SHA-256 of every preceding byte.
 
+A system prompt section longer than 64 KiB is exported as the reference to
+its blob, without the blob, since every import replaces the system records
+(see [Project instructions and prompt
+templates](#project-instructions-and-prompt-templates)). Builds from before
+such sections, with local protocol 11 or earlier, cannot read that record:
+they refuse the whole file with `export record N does not match the export
+format`, so import it with this release or a later one.
+
 The export leaves out runs, tool invocations, the full output of `!` commands,
 goals, agents, mail cursors, queued input, model preferences and the captured
 environment. It never includes environment variable values, credentials or auth
@@ -4195,10 +4364,11 @@ Current limits:
   use protocol 6, those from before the per-chat MCP and reload requests
   use protocol 7, those from before the Claude and Codex effort choice and
   `/login`'s Recheck use protocol 8, those from before the transports'
-  one-time notices in turn previews use protocol 9, and those from before
-  saved tool selections use protocol 10; this build uses protocol 11. Older
-  daemons still accept lifecycle requests such as `quip restart`. A protocol 3
-  to 10 daemon answers every other request from this client, new actions
+  one-time notices in turn previews use protocol 9, those from before saved
+  tool selections use protocol 10, and those from before system prompt
+  sections stored as blobs use protocol 11; this build uses protocol 12.
+  Older daemons still accept lifecycle requests such as `quip restart`. A
+  protocol 3 to 11 daemon answers every other request from this client, new actions
   included, with a version mismatch, which the client reports with a hint to
   run `quip restart`. So a daemon from before the providers answers a
   Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
@@ -4439,8 +4609,9 @@ The first foreign import migrates the journal to version 12 (after a backup,
 as other migrations do), through any earlier versions it has not reached;
 journals that never import one keep their current schema, at most 11, unless
 their first agent or background job took them to schema 16, their first
-environment refresh or directory override to schema 17, or their first saved
-tool selection to schema 18, each of which includes this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
+environment refresh or directory override to schema 17, their first saved
+tool selection to schema 18, or their first system prompt section stored as a
+blob to schema 19, each of which includes this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
 statement. The transaction holds the journal, so an import is capped at
@@ -5159,9 +5330,9 @@ max_concurrent_requests = 4
   `quip provider check claude`." With more than one provider listed, the
   footer shows the provider before the model: `(Claude) claude-opus-5-5 •
   medium`. While a daemon retry waits, the working row reads
-  "Retrying (1/3) in 5s... (escape to cancel)", and a retry that fails adds
-  "Error: Retry failed after 3 attempts: <error>" to the transcript.
-  The daemon does not retry yet, so neither appears until retries are on.
+  "Retrying (1/2) in 5s... (escape to cancel)", since an overloaded
+  provider is waited for at least 5 seconds, and a retry that fails adds
+  "Error: Retry failed after 2 attempts: <error>" to the transcript.
 
 The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
 these paths against `FakeAnthropic` with sentinel credentials.
@@ -6234,6 +6405,30 @@ commands` for a goal that waits for an agent permission; it resumes by itself
 once you turn that permission on (see
 [Goals that need a permission](#goals-that-need-a-permission)).
 `quip resume` can find a chat by its goal objective.
+
+A goal attempt whose model request keeps failing transiently, such as a
+dropped connection, a 503 while the engine reloads or a stream cut short, does
+not block the goal at once. Once the request's automatic retries, if any, have
+run out, the attempt counts as one without progress, like a turn that changed
+nothing: the goal waits 1 second, then 5 seconds, and blocks after the third
+such attempt in a row, each attempt a fresh request with a fresh retry budget.
+The retries inside an attempt are not attempts, and an attempt that made
+progress, such as writing a file, before its request failed starts the count
+again. An attempt that left a command running in the background, or that waits
+for a child agent or an answer, is not charged either: the goal waits for that
+first, as after any other attempt. The attempt counts even while the settings
+keep a permission from the goal, because the backend stopped it, not the
+permission, so the third one blocks on the failure rather than on the
+permission. A blocked goal's reason then ends with
+`; last model failure: <diagnostic>`, followed by ` (after 1 retry)` or
+` (after N retries)` when the request was retried, and each work item carries
+the failure that ended its latest attempt without progress as `last_failure`
+in `quip goal SESSION_ID status`, which `/goal status` prints after the item's
+unchanged attempts. `/goal resume` retries the work. With the default
+`[retry]`, a backend that stays down costs a goal nine requests, three per
+attempt, before it blocks; with retries off, three. A lasting failure, such
+as a refused credential or an invalid request, still blocks the goal at once,
+and an engine you stop is never charged: the goal waits for the engine.
 
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling
@@ -7662,6 +7857,29 @@ An ephemeral chat keeps it in memory for the lifetime of the chat.
 Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
 
+By default a turn takes one queued message at a time: one steering message
+after each response and tool group, and one follow-up where the turn would
+otherwise finish, and the model answers each before the next is taken. The
+top-level settings `steering_mode = "all"` and `follow_up_mode = "all"` take
+every queued message of that kind at once instead, oldest first, each as its
+own user message. When both kinds are queued, the steering goes first, and the
+follow-ups wait for a later point where the turn would finish. One delivery
+takes at most as much text, counting attached text files, as compaction keeps
+as the recent tail (`[context] keep_recent_tokens`, or its automatic value, at
+a token per byte plus one per eight bytes), and always at least one message,
+so compaction can still make room for the next request; the rest stay queued
+for the next point. A message with an image goes alone, because what an image
+costs depends on the model. A turn that resumes, after a pause or a daemon
+restart, takes one message at a point it reaches before its first model
+request, because the chat's context ceiling, and so its recent tail, is known
+only once the request is routed. A turn reads both settings at each of these
+points, so `quip settings set steering_mode all` applies at the next one, also
+in a running turn, with no restart. Neither is written while it is
+`one-at-a-time`, the default. The session RPC does not read or change them
+yet: its `get_state` reports `one-at-a-time` for both whatever is saved, and
+its `set_steering_mode` and `set_follow_up_mode` accept only that value and
+change nothing.
+
 Escape during a turn, or `/pause`, pauses it first, so it takes no more
 queued input. Once the daemon accepts the pause, the client takes the
 branch's queue, all of it or none, and puts it in the editor above the draft:
@@ -8274,14 +8492,25 @@ output (not executed)" header. While the daemon waits to retry a failed
 request, the row above the editor reads
 `Retrying (1/2) in 2s... (escape to cancel)`, with the spinner in
 the theme's warning color, and counts down from the delay the daemon scheduled.
-A client that attaches during the wait shows the seconds that remain. Esc
-cancels the wait as it interrupts any turn. When the retries end without an
-answer, an `Error: Retry failed after 2 attempts: …` line follows, or
+When the delay ends the row reads Working, never `in 0s`, as the retried
+request starts. A client that attaches during the wait shows the seconds that
+remain. Esc cancels the wait as it interrupts any turn. When the retries end
+without an answer, an `Error: Retry failed after 2 attempts: …` line follows, or
 `… Retry cancelled` after Esc, below the attempt the run saved last. That
 line is not saved, so only a client that watched the retry shows it. The
-resume picker marks a chat that waits to retry `retrying`. The daemon does not
-retry failed requests yet, so today only the `Error:` lines appear, and a
-failed request blocks the turn as before.
+resume picker marks a chat that waits to retry `retrying`. The daemon retries
+as `[retry]` says, by default twice, after 2 and then 4 seconds (see
+[Saved settings and user services](#saved-settings-and-user-services)). Esc
+during the wait pauses the turn with `Retry cancelled` and sends no further
+request; `/run-resume` then sends the request again with a new count. In a
+chat whose goal is active, Esc also pauses the goal until `/goal resume`, as
+during any turn. With `retry.enabled = false`, a failed request blocks the turn
+at once, with only its `Error:` line. A turn that blocks with no saved reply to
+say why, such as one the ceiling check stops before its first request, one
+whose summary fails, or one whose provider is off, gets an `Error:` line with
+the run's reason, as `quip run list` gives it. That line is not saved either,
+and a run that ends because the engine stopped, as with `quip engine stop
+--force`, gets none.
 
 Use `--tui-mode=regular`, or `[ui] tui_mode = "regular"` in settings, to keep
 the chat on the main terminal screen. The flag wins over the setting.
@@ -10011,8 +10240,14 @@ instructions. In the directory where you launch the chat,
 project folder when there is no Quip file, is read like an instruction file and comes before the other
 instruction files. A project `SYSTEM.md` is not used, because it would
 replace Quip's own instructions; the startup header reports it as a
-diagnostic. Each file may be up to 64 KiB. Quip skips a larger, unreadable,
-or non-UTF-8 file with a diagnostic and uses the next candidate.
+diagnostic. Each file may be up to 1 MiB, as long as the custom prompt;
+builds from before allowed 64 KiB (see the rollback note under [Saved
+settings and user services](#saved-settings-and-user-services)). Quip skips
+a larger, unreadable, or non-UTF-8 file with a diagnostic and uses the next
+candidate. The project `APPEND_SYSTEM.md` also shares the 128 KiB
+that the instruction files may take together, JSON escaping included, and is
+skipped with "project instructions exceed the combined byte limit" when it
+does not fit.
 
 Instructions therefore take precedence in this order: Quip's built-in
 instructions or the global `SYSTEM.md`, the custom system prompt, the
@@ -10022,6 +10257,61 @@ It ignores a whitespace-only `SYSTEM.md` or `APPEND_SYSTEM.md`, although
 `[Context]` still lists them. Edits to these files take effect when the chat
 next executes. Ctrl+O lists the selected system prompt files first under
 `[Context]`.
+
+The chat's journal records the system prompt as the built-in base text and
+named sections: `SYSTEM.md`, the custom prompt with the appended files and
+instruction files after it, the skill index, an active goal, and the sections
+for the tools the permissions allow, the MCP servers' instructions and
+untrusted data. A section
+longer than 64 KiB (`MAX_INLINE_SECTION_BYTES`) is kept in the blob store as
+`text/plain; charset=utf-8`, at most 4 MiB, and the record holds its SHA-256
+and length (`SectionText::Blob`, `{"blob": {...}}` in JSON) in place of the
+text; shorter sections stay in the record as plain strings, byte for byte as
+before. A turn reads and verifies each such section once, and a section whose
+text is unchanged, compared by length and then by the text read, writes no
+new record and no new blob. 4 MiB holds the custom prompt's section with
+each part at its limit: a 1 MiB custom prompt, a 1 MiB global
+`APPEND_SYSTEM.md` and 128 KiB of instructions. A section longer than 4 MiB
+still blocks the turn as one over the journal record limit. A compaction
+checkpoint keeps the reference.
+
+Chats with the same prompt share one blob. A section whose blob cannot be
+read matches no text, so a turn whose prompt holds that text stores it
+again: a missing blob is written again under the same reference, which
+restores the section for every chat that refers to it, and a changed prompt
+replaces the section without reading it. The store never overwrites a file it
+already holds. If the blob cannot be read or stored, a turn that sends the
+section is blocked with `system section NAME is unavailable (blob SHA256
+REASON)`. REASON is `missing`; `corrupt`, when the file's bytes no longer
+match the SHA-256; `unusable:` with the store's reason, such as `blob storage
+requires private files and directories owned by the current user`; or
+`unreadable:` or `not stored:` with the filesystem error. The blob is the file
+named by that SHA-256 in `blobs/` under the state directory. Remove a corrupt
+one, or restore a good copy, then retry the turn with `/run-resume`. A
+restored copy must be a regular file owned by you with mode 0600 and a single
+link, so copy it with `cp -p` or run `chmod 600` on it, and do not hard-link
+it.
+
+A JSONL export keeps the reference too, as provenance, without the blob: an
+import replaces the chat's system records, and its first turn applies the
+destination's prompt. Builds with local protocol 11 or earlier refuse such a
+file, as [Export and import chats](#export-and-import-chats) says. The HTML
+export shows the text from the local blob store, or `[system section NAME
+unavailable]`. The session RPC shows the section's text like other stored
+text, or `{"blob": {...}}` with the reference when a read asks for
+`blobs: "ref"`. A temporary chat keeps such sections in its in-memory blob
+store, so they never reach the disk.
+
+The first record that holds a section stored as a blob, a system patch or a
+compaction checkpoint, advances the journal to schema 19, the system-blobs
+step, taking any earlier step it lacks on the way, and saves a verified backup
+of the previous schema; a journal whose sections all fit stays where it is.
+The step changes no table: a build from before it would fail to read such a
+record partway through a chat, so it refuses the journal by its schema
+version instead. Roll back past it only by restoring that backup; the
+earlier build cannot import this release's exports of chats with such a
+section either. Session pages carry the new form in local protocol 12, so a
+client or daemon from before it gets a version mismatch.
 
 Save a template as `.quip/prompts/review.md` in the directory where you
 launch the chat. This example defines a `/review` command.
@@ -10817,6 +11107,93 @@ the stopped turn is cancelled with the reason
 The evidence goes to `esc-queue-restore.json` and the screens, terminal bytes,
 requests and daemon log to `esc-queue-restore/`, both beside the script.
 
+`.local/verification/quip-model-retry-pty.py` checks the screens of failed
+model requests and their retries in a 100x32 terminal, against a disposable
+daemon whose fake endpoint answers each request from a script. It reads the
+screen with `pyte`:
+
+```sh
+cargo build -p quip-cli --locked
+uv run --offline --no-project --with pyte python3 -I \
+    .local/verification/quip-model-retry-pty.py target/debug/quip
+```
+
+`[retry]` keeps its defaults. A 503 and then an answer must show the failed
+attempt's red `Error:` line and the countdown row going from `in 2s` to
+`in 1s` and never to `in 0s`, its spinner in the warning color and its text
+muted, then the answer after two requests. A stream cut after one delta must
+show its partial text once, above its `Error:` line, in every frame. A 503 on
+every request must
+count down `Retrying (2/2) in 4s` and end with
+`Error: Retry failed after 2 attempts: …` after three requests, the run
+blocked. Escape during the countdown must add `… Retry cancelled` and pause
+the run, and `/run-resume` must then make exactly one more request. After a
+detach with two Ctrl-C presses during a 6-second wait, `quip resume` must
+show the seconds left. With **Automatic model retry** turned off in `/settings`,
+`quip settings show` must hold `enabled = false` under `[retry]`, and a 503
+must show its `Error:` line and no retry row. The first case runs again in
+regular mode and in a terminal that reports a dark palette.
+`--reference DIR`, with the reference agent's installed package directory,
+runs that agent with a temporary home and agent directory, offline, through
+the first, third and fourth cases the same three ways. It compares the rows
+from the prompt to the editor, with the provider's error texts masked, and
+records for each property whether the two agree: the row's text, the spinner
+and text colors, where the row sits, the `Error:` lines with their color and
+spacing, the countdown (exactly, and without a `0` the reference agent can
+show for a frame when its timer fires before its retried request starts) and
+the request count. Both programs run under `sandbox-exec` with loopback-only
+networking. `--repeat-b N` runs only the cut
+stream, N times, and counts the runs with a frame that shows its text twice or
+loses it. The evidence goes to `quip-model-retry-pty/report.json` beside the
+script.
+
+`.local/verification/quip-settings-panel-pty.py` checks `/settings` and the
+`[ui]` preferences on the same kind of harness, each scenario with its own
+disposable daemon, a fake endpoint and temporary home, state and config
+directories, under `sandbox-exec` with loopback-only networking:
+
+```sh
+cargo build -p quip-cli --locked
+uv run --offline --no-project --with pyte python3 -I \
+    .local/verification/quip-settings-panel-pty.py target/debug/quip --source .
+```
+
+`rows`, at 104x40 in fullscreen and 80x24 in regular mode, walks every row of
+the main page in order and opens the backend, MCP and extension pages and the
+context page, whose numbers it checks before and after a save. It refuses a
+reserve of 0 with the budget error, saves a reserve, a recent tail and a
+default thinking level with `Settings saved. New turns use them.`, keeps a
+comment at the top of the file, and sees the footer follow the saved level and
+the reopened page show both budgets clamped for the 32,768-token backend; a
+save of goal recovery alone gives its own message. `checkboxes`, against a
+journal-only daemon at 104x38 and 40x18 in fullscreen and 80x32 in regular
+mode, toggles checkboxes with Space and, in fullscreen, a click, writes
+`auto_update = false` and removes it when the box is checked again, keeps two
+comments, and sees **Show thinking** saved before **Save and apply changes**.
+`immediate` checks the rows that save at once: the footer's ` (auto)` going
+and coming back, each **Terminal interface** row written to `[ui]`, the
+editor two columns in and three completion rows once the panel closes, TUI
+mode switching to regular and back with its status, and a level for the
+chat's model saved under `[thinking.models]`, shown in the footer and
+cleared. `thinking` checks `/thinking`'s hint and ` · default` marker, Ctrl+S
+opening the default level list on its level, the save, and a new chat and its
+request at the saved level. `escape` checks two Escapes with each
+`double_escape_action`, a draft, the saved tree filter and a running turn.
+`startup` checks each `quiet_startup` value with Ctrl+O, `tui_mode` from the
+file and the flag over it, and padding and completion rows read at start.
+`long_prompt` saves a 70,000-byte custom prompt, reads it in the read-only view
+from its first word to its last, edits it in an external editor, where a
+second edit that leaves 1 MiB + 1 byte is refused by its size, saves the first
+edit, sends the prompt whole in a turn on a 262,144-token backend, and on the
+32,768-token one sees the blocked run's reason once as an `Error:` line in the
+chat and records the `/compact` refusal. Each scenario's result names the
+build that ran it, as `quip --version` prints it, and the date; `--only NAME`
+runs some scenarios and keeps the other results as they were, and `--source`
+refuses a binary built from another commit than that checkout's. The report,
+with the screens it names, goes to `quip-settings-panel-pty/report.json`
+beside the script; its `notes` list what the scenarios record without failing
+on it.
+
 ## Fixtures and live qualification
 
 Use synthetic sessions and fake providers for automated tests. Keep temporary
@@ -11125,9 +11502,9 @@ a change that alters them on purpose bumps `SYNTH_VERSION`. Histories go to
 memory (`MemorySink`), to OpenAI stream scripts for a fake backend
 (`SseScriptSink`), or into a journal through `Store::execute` (`StoreSink`),
 which uses only the session, append, fork, mail, archive and run commands, plus
-one agent spawn and one cleared directory override that together take a
-fixture's journal through every schema step, and checks that every node and
-blob lands as generated.
+one agent spawn, one cleared directory override and one system prompt section
+stored as a blob that together take a fixture's journal through every schema
+step, and checks that every node and blob lands as generated.
 
 `fixtures::FixtureCache` builds a profile into a journal with its blobs,
 environment snapshots and a Git project template, keyed by

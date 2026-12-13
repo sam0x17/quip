@@ -3,8 +3,11 @@ mod context;
 pub(super) mod immediate;
 mod info;
 mod levels;
+mod prompt;
 mod theme;
 mod thinking;
+
+pub(super) use prompt::PROMPT_READ_LIMIT;
 
 use super::dialog::joined_lines;
 use super::models::grouped;
@@ -71,6 +74,9 @@ pub(super) enum Effect {
         level: Option<String>,
         previous: Option<String>,
     },
+    /// The custom prompt is too long for the inline editor: open it in the
+    /// external editor, or read-only without one.
+    EditPrompt,
 }
 
 /// The rows of the main page, in order. Code finds a row by what it is,
@@ -103,11 +109,13 @@ enum MainRow {
     McpServers,
     Extensions,
     AutoUpdate,
+    /// `[retry] enabled`, a checkbox.
+    AutoRetry,
     Save,
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 26] = [
+const MAIN_ROWS: [MainRow; 27] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::Memory,
@@ -132,6 +140,7 @@ const MAIN_ROWS: [MainRow; 26] = [
     MainRow::McpServers,
     MainRow::Extensions,
     MainRow::AutoUpdate,
+    MainRow::AutoRetry,
     MainRow::Save,
     MainRow::Close,
 ];
@@ -283,6 +292,8 @@ pub(super) struct Modal {
     /// saves at once. A draft save waits until none is left, so the
     /// session has moved past each of them before it compares the file.
     writes: Option<watch::Receiver<bool>>,
+    /// The custom prompt's edit in an external editor.
+    external: prompt::External,
 }
 
 struct PendingSave {
@@ -322,6 +333,9 @@ enum Mode {
     ModelLevel(usize),
     Info(info::Page),
     Edit(Box<Edit>),
+    /// The custom prompt, read-only, when it is too long to edit inline
+    /// and no external editor is configured.
+    Prompt(Box<prompt::View>),
 }
 
 #[derive(Clone, Copy)]
@@ -412,6 +426,7 @@ impl Modal {
             themes: Themes::default(),
             theme_chosen: false,
             writes: None,
+            external: prompt::External::default(),
         })
     }
 
@@ -766,6 +781,10 @@ impl Modal {
             }
             return Effect::Stay;
         }
+        if matches!(self.mode, Mode::Prompt(_)) {
+            self.prompt_key(key);
+            return Effect::Stay;
+        }
         if matches!(self.mode, Mode::Models) && self.models_key(key) {
             return Effect::Stay;
         }
@@ -794,7 +813,7 @@ impl Modal {
             Mode::ModelLevel(model) => self.level_rows(model),
             Mode::Info(page) => self.info_entries(page).len() + 1,
             Mode::Unavailable(..) | Mode::Note(..) => 1,
-            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
+            Mode::Theme(_) | Mode::Edit(_) | Mode::Prompt(_) => unreachable!(),
         };
         self.selected = self
             .selected
@@ -820,6 +839,7 @@ impl Modal {
                     MainRow::ProjectSkills => Some(&mut self.draft.project_skills),
                     MainRow::ResumeGoals => Some(&mut self.draft.goals.resume_after_restart),
                     MainRow::AutoUpdate => Some(&mut self.draft.auto_update),
+                    MainRow::AutoRetry => Some(&mut self.draft.auto_retry),
                     _ => None,
                 },
                 (Mode::Appearance, row) => {
@@ -880,6 +900,7 @@ impl Modal {
                     "Enable Lightpanda web search and browsing",
                     "Configure the Lightpanda executable in settings.toml.",
                 )),
+                MainRow::Prompt if self.long_prompt() => return Effect::EditPrompt,
                 MainRow::Prompt => self.edit(Field::Prompt),
                 MainRow::SkillDirectories => self.edit(Field::Directories),
                 MainRow::Context => self.show(Mode::Context),
@@ -899,7 +920,8 @@ impl Modal {
                 | MainRow::UserSkills
                 | MainRow::ProjectSkills
                 | MainRow::ResumeGoals
-                | MainRow::AutoUpdate => unreachable!(),
+                | MainRow::AutoUpdate
+                | MainRow::AutoRetry => unreachable!(),
             },
             Mode::Model if self.draft.managed_omlx.is_some() => {
                 let mut candidate = self.draft.clone();
@@ -967,7 +989,7 @@ impl Modal {
             Mode::Models => self.select_model(),
             Mode::ModelLevel(model) => return self.select_level(model),
             Mode::Info(_) | Mode::Unavailable(..) | Mode::Note(..) => self.show(Mode::Main),
-            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
+            Mode::Theme(_) | Mode::Edit(_) | Mode::Prompt(_) => unreachable!(),
         }
         Effect::Stay
     }
@@ -1002,7 +1024,10 @@ impl Modal {
                     _ => "Enter a single model alias.".into(),
                 });
             } else if let Err(error) = edit.editor.insert(text) {
-                self.error = Some(error.to_string());
+                self.error = Some(match edit.field {
+                    Field::Prompt => prompt::past_the_editor(),
+                    _ => error.to_string(),
+                });
             } else {
                 self.error = None;
             }
@@ -1588,6 +1613,7 @@ impl Modal {
             MainRow::McpServers => info::Page::McpServers.row(&self.overview),
             MainRow::Extensions => info::Page::Extensions.row(&self.overview),
             MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
+            MainRow::AutoRetry => checkbox("Automatic model retry", self.draft.auto_retry),
             MainRow::Save if dirty => "Save and apply changes".into(),
             MainRow::Save => "Apply saved settings / reload resources".into(),
             MainRow::Close if dirty => "Discard changes and close".into(),
@@ -1753,7 +1779,11 @@ impl Modal {
             Mode::Models => self.models_page(),
             Mode::ModelLevel(model) => self.level_page(*model),
             Mode::Info(info_page) => self.info_page(*info_page),
-            Mode::Theme(_) | Mode::Unavailable(..) | Mode::Note(..) | Mode::Edit(_) => return None,
+            Mode::Theme(_)
+            | Mode::Unavailable(..)
+            | Mode::Note(..)
+            | Mode::Edit(_)
+            | Mode::Prompt(_) => return None,
         })
     }
 
@@ -1949,6 +1979,7 @@ impl Modal {
                     rows.push(Line::raw(""));
                     rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
                 }
+                Mode::Prompt(_) => self.prompt_rows(&mut rows, (width, height), accent, muted),
                 Mode::Edit(edit) => {
                     push_text(&mut rows, &edit.field.title(), " ", width, accent);
                     rows.push(Line::raw(""));
@@ -2349,6 +2380,7 @@ impl super::App {
                 level,
                 previous,
             } => self.change_model_level(model, level, previous, actions),
+            Effect::EditPrompt => self.edit_long_prompt(),
         }
     }
 
@@ -2855,6 +2887,64 @@ mod tests {
         assert_eq!(modal.selected, auto_update);
         assert!(!modal.draft.auto_update);
         assert!(modal.original.auto_update);
+    }
+
+    /// "Automatic model retry" comes right after "Automatic Quip updates",
+    /// with the save and close rows after it. Space and a click change the
+    /// draft and keep focus on the row, and a save sends the draft with it.
+    #[tokio::test]
+    async fn automatic_model_retry_follows_automatic_updates_and_toggles_in_place() {
+        let (host, mut modal) = fixture(false);
+        modal.draft.auto_retry = true;
+        modal.original.auto_retry = true;
+        let rows = modal.main_rows();
+        let retry = modal.main_index(MainRow::AutoRetry);
+        assert_eq!(rows[retry - 1], MainRow::AutoUpdate);
+        assert_eq!(rows[retry + 1..], [MainRow::Save, MainRow::Close]);
+        assert_eq!(
+            option(&modal, MainRow::AutoRetry),
+            "[✔]  Automatic model retry"
+        );
+
+        for _ in 0..retry {
+            modal.key(key(KeyCode::Down));
+        }
+        assert_eq!(modal.selected, retry);
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.selected, retry);
+        assert!(!modal.draft.auto_retry && modal.original.auto_retry);
+        assert_eq!(
+            option(&modal, MainRow::AutoRetry),
+            "[ ]  Automatic model retry"
+        );
+        assert_eq!(option(&modal, MainRow::Save), "Save and apply changes");
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.selected, retry);
+        assert!(modal.draft.auto_retry);
+        assert_eq!(option(&modal, MainRow::Close), "Close");
+
+        modal.rows(40, 40, Style::default(), Style::default());
+        let &(row, _) = modal
+            .hit_rows
+            .iter()
+            .find(|(_, index)| *index == retry)
+            .unwrap();
+        assert_eq!(modal.click(row as u16), Effect::Stay);
+        assert_eq!(modal.selected, retry);
+        assert!(!modal.draft.auto_retry);
+        // The neighbouring checkbox is untouched.
+        assert_eq!(modal.draft.auto_update, modal.original.auto_update);
+
+        select_row(&mut modal, MainRow::Save);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while modal.take_outcome().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = host.session.saved.lock().unwrap();
+        assert!(matches!(saved.as_slice(), [Some(draft)] if !draft.auto_retry));
     }
 
     #[test]
@@ -3947,6 +4037,7 @@ mod tests {
                 "MCP servers: 1 of 2 enabled",
                 "Extensions: 0 of 0 enabled",
                 "[ ]  Automatic Quip updates",
+                "[ ]  Automatic model retry",
                 "Apply saved settings / reload resources",
                 "Close",
             ]

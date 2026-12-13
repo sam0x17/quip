@@ -4,7 +4,10 @@ use quip_runtime::{
     AppliedState, ApplyClass, Client, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
     lifecycle_status,
-    settings::apply::{APPLY_CLASSES, activation, changes},
+    settings::{
+        PromptTooLarge,
+        apply::{APPLY_CLASSES, activation, changes},
+    },
 };
 use quip_tui::settings::PermissionsProblem;
 use quip_types::{AgentPermissions, LifecycleStatus};
@@ -232,8 +235,7 @@ async fn run_with(
             let expected = options.expected.check(&current.stamp)?;
             let updated = if options.system_prompt_stdin {
                 let mut settings = current.settings.clone();
-                settings.system_prompt =
-                    read_text(tokio::io::stdin(), MAX_SYSTEM_PROMPT_BYTES, "system prompt").await?;
+                settings.system_prompt = read_prompt(tokio::io::stdin()).await?;
                 store.update(&expected, settings)?
             } else {
                 let document = read_document(options.file).await?;
@@ -537,6 +539,26 @@ async fn read_document(path: Option<PathBuf>) -> Result<String> {
         }
         _ => read_text(tokio::io::stdin(), MAX_SETTINGS_BYTES, "settings document").await,
     }
+}
+
+/// Reads a custom prompt. One over [`MAX_SYSTEM_PROMPT_BYTES`] is refused
+/// by its size, counted up to the settings document's own limit, beyond
+/// which no prompt could be saved anyway.
+async fn read_prompt(reader: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_SETTINGS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_SYSTEM_PROMPT_BYTES {
+        return Err(PromptTooLarge {
+            bytes: bytes.len().min(MAX_SETTINGS_BYTES),
+            more: bytes.len() > MAX_SETTINGS_BYTES,
+        }
+        .into());
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| "system prompt must be UTF-8; settings were not changed".into())
 }
 
 async fn read_text(
@@ -980,5 +1002,40 @@ mod tests {
             "#!/bin/sh\nprintf '# partial\\n' > \"$2\"\nexit 7\n",
         );
         assert!(edit_document("# original\n", Some(command)).await.is_err());
+    }
+
+    /// `quip settings set system_prompt` saves a prompt of exactly the limit
+    /// and refuses one byte more by its size, leaving the file as it was. No
+    /// operating system passes an argument this long to a new process, so
+    /// the command runs in this one.
+    #[tokio::test]
+    async fn settings_set_takes_a_prompt_of_the_limit_and_refuses_one_byte_more() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let set = |value: &str| {
+            SettingsAction::Set(SetSetting {
+                path: "system_prompt".into(),
+                value: Some(value.into()),
+                unset: false,
+                expected: Expected::default(),
+            })
+        };
+        let rule = "Keep each change small. ";
+        let mut prompt = rule.repeat(MAX_SYSTEM_PROMPT_BYTES / rule.len());
+        prompt.push_str(&"x".repeat(MAX_SYSTEM_PROMPT_BYTES - prompt.len()));
+        run(paths.clone(), set(&prompt)).await.unwrap();
+        let saved = store.load().unwrap();
+        assert!(saved.settings.system_prompt == prompt);
+
+        prompt.push('x');
+        let refused = run(paths.clone(), set(&prompt)).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "The custom prompt is 1,048,577 bytes; the limit is 1,048,576 bytes (1 MiB)."
+        );
+        let unchanged = store.load().unwrap();
+        assert_eq!(unchanged.stamp, saved.stamp);
+        assert!(unchanged.toml == saved.toml);
     }
 }

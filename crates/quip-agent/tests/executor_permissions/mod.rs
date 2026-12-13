@@ -172,7 +172,7 @@ fn section(patch: &SystemPatch) -> Option<Option<&str>> {
         .sections
         .iter()
         .find(|(name, _)| name == SECTION)
-        .map(|(_, text)| text.as_deref())
+        .map(|(_, text)| text.as_ref().map(|text| text.as_inline().unwrap()))
 }
 
 fn added(patch: &SystemPatch) -> BTreeSet<String> {

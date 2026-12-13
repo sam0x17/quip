@@ -74,7 +74,7 @@ async fn saved_prompt_and_skills_apply_at_the_next_turn_without_a_restart() {
         4096,
     )
     .unwrap();
-    config.custom_system_prompt = saved.system_prompt.clone();
+    config.custom_system_prompt = saved.system_prompt.as_str().into();
     config.skill_settings = saved.skills.skill_settings();
     let (daemon, mut client) = fixture
         .start_options(ServeOptions {
@@ -250,11 +250,11 @@ async fn context_choices_follow_a_saved_reserve() {
     let fixed = |prompt: &str| {
         let mut tools = quip_tools::native::NativeTools::new().definitions();
         tools.extend(coordinated_tool_definitions());
-        let system = SystemState {
-            content: config.base_system_prompt.clone(),
-            sections: vec![("custom".into(), prompt.into())],
+        let system = SystemState::new(
+            config.base_system_prompt.clone(),
+            vec![("custom".into(), prompt.into())],
             tools,
-        };
+        );
         FixedContextCosts::from_system(&system, 0, 0).total()
     };
     // About 22,500 tokens, two for every five bytes of the prompt. A

@@ -1445,7 +1445,7 @@ async fn a_claude_chat_compacts_with_a_prompt_the_local_context_cannot_hold() {
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
     // About 29,000 estimated tokens: more than the 32K window's 24,576-token
     // trigger holds with room for a summary.
-    config.custom_system_prompt = "Follow this house rule. ".repeat(3_000);
+    config.custom_system_prompt = "Follow this house rule. ".repeat(3_000).into();
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let base = claude.base_url();
     let session = fixture
