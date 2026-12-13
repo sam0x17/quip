@@ -9001,10 +9001,14 @@ With no turn working, `steer` and `follow_up` fail `not_running` with `No turn
 is running; send prompt instead.`. After an abort, a prompt starts a new turn
 in place of the paused one, as the terminal's Enter does, when the chat can
 start it over: a root chat's turn on the active branch that no unfinished
-goal holds. Any other unfinished turn, a blocked one included, makes a prompt
-fail `conflict` with `An unfinished turn is paused; send resume_run to
-continue it.`, and one still pausing with `The turn is still pausing; send
-the message again once abort has answered.`. A start the daemon holds back,
+goal holds. Any other paused or interrupted turn makes a prompt fail
+`conflict` with `An unfinished turn is paused; send resume_run to continue
+it.`, a blocked turn with `The unfinished turn is blocked: <reason>; send
+resume_run to continue it.`, and one still pausing with `The turn is still
+pausing; send the message again once abort has answered.`. When the daemon
+refuses the new turn in place of the paused one, the prompt fails `conflict`
+with `An unfinished turn cannot be replaced: <the daemon's reason>; send
+resume_run to continue it.`. A start the daemon holds back,
 while the turn it replaces stops or while it runs as many turns as it may, is
 sent again for up to 30 s with a `notice {level: "info"}` that says what it
 waits for; one that lost a race with another client, which started a turn or
@@ -9020,9 +9024,8 @@ starts and resumes already sent and asks a working turn to pause, as Escape
 does. Holding no daemon connection, it then waits until the
 turn has stopped working and its `agent_end` and `agent_settled {aborted:
 true}` are written, and answers `{runId, state}`, with `goal` for a chat that
-has one, or `{}` at once when no turn was working. A tool the pause cuts
-short leaves the turn `blocked` until its effect is settled. `cancel` stops
-only that wait: the pause stays requested and `abort` fails `cancelled` with
+has one, or `{}` at once when no turn was working. `cancel` stops only that
+wait: the pause stays requested and `abort` fails `cancelled` with
 `applied: true`. SIGINT does what `abort` does without the wait and keeps
 the process serving; with nothing to stop, or a second SIGINT within 2 s, the
 process exits as interrupted, code 130. The queue survives an abort, for the
@@ -9030,7 +9033,15 @@ turn that resumes or replaces the paused one. `clear_queue` takes every
 message queued on the active branch and answers their texts, `{steering,
 followUp}`, a template's as it was frozen. `resume_run` continues the chat's
 paused, blocked or interrupted turn and answers `{runId}`; it fails
-`conflict` while the turn works and `not_running` without one.
+`conflict` while the turn works and `not_running` without one. A tool the
+pause cuts short, such as a model's `bash` command, leaves the turn `blocked` on a call
+whose effect is unknown, and neither a prompt nor `resume_run` goes on until
+that effect is recorded, which the session RPC cannot do in this version.
+Both then fail `conflict` naming the call and saying to check what it did,
+record it with `quip run reconcile-effect <run> <tool> succeeded|failed`
+(the terminal's `/reconcile` records it too) and send `resume_run`, which
+then continues the turn. Nothing outside an ephemeral chat can record its
+calls, so there the answer says to go on in a new chat with `new_session`.
 
 The daemon already serves that RPC's long-poll as the local action
 `WaitEvents`: one chat's journal events after a cursor, with the newest preview

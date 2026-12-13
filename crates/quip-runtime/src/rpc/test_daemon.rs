@@ -5,9 +5,9 @@
 //! releases them, a shell command's records from a script, and reads of the
 //! blobs it holds, the chat's extension commands from a list, turns: their
 //! start, held while the test asks, pause and resume of the chat's one run,
-//! queued messages and uploads, refuses anything else as not found, and
-//! counts connections and requests. Shell actions can be refused or have
-//! their connection closed unanswered.
+//! its tool calls, queued messages and uploads, refuses anything else as not
+//! found, and counts connections and requests. Shell actions can be refused
+//! or have their connection closed unanswered.
 
 use crate::{RuntimePaths, framing};
 use quip_types::{
@@ -16,7 +16,7 @@ use quip_types::{
     ErrorCode, EventWait, ExtensionCommandInfo, ExtensionCommandList, JournalEvent,
     PROTOCOL_VERSION, ProtocolError, QueuedInput, ResourceInventory, Run, RunState,
     SESSION_TRANSFER_CHUNK_BYTES, ServerResponse, ServerResult, Session, SessionId,
-    SessionTransferAction, SessionTransferResult, UserShellAction, UserShellRecord,
+    SessionTransferAction, SessionTransferResult, ToolInvocation, UserShellAction, UserShellRecord,
     UserShellRequest, UserShellStatus,
 };
 use sha2::{Digest, Sha256};
@@ -122,6 +122,8 @@ pub(crate) struct FakeDaemon {
     pub slow_pause: Arc<AtomicBool>,
     /// The chat's active branch while it has no nodes.
     pub active_branch: Arc<Mutex<Option<BranchId>>>,
+    /// The tool calls of the chat's runs, in the order they are listed.
+    pub tools: Arc<Mutex<Vec<ToolInvocation>>>,
 }
 
 fn shell_action(action: &UserShellAction) -> &'static str {
@@ -607,6 +609,20 @@ impl FakeDaemon {
             }
             ClientAction::GetActiveRun { .. } => {
                 Ok(ServerResult::ActiveRun(self.run.lock().unwrap().clone()))
+            }
+            ClientAction::ListRunTools {
+                run_id,
+                after,
+                limit,
+            } => {
+                let tools = self.tools.lock().unwrap();
+                let of_run = tools.iter().filter(|tool| tool.run_id == run_id);
+                let later = of_run
+                    .skip_while(|tool| after.is_some_and(|after| tool.id != after))
+                    .skip(usize::from(after.is_some()));
+                Ok(ServerResult::Tools(
+                    later.take(limit as usize).cloned().collect(),
+                ))
             }
             ClientAction::GetRun { run_id } => self
                 .run

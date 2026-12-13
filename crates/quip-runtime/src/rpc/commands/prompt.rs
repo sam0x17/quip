@@ -8,7 +8,10 @@
 //! place of the paused one when the chat can start it over, as the terminal
 //! interface's Enter does: a root chat's turn on the active branch that no
 //! unfinished goal holds. Any other unfinished turn goes on only with
-//! `resume_run`.
+//! `resume_run`. A turn blocked on a tool call whose effect is unknown, as
+//! one a pause cut short is, goes on only once that effect is recorded,
+//! which this RPC cannot do: the answer names the command that can, or says
+//! that only a new chat goes on when the chat is ephemeral.
 //!
 //! A slash command that names a prompt template or a skill is expanded by
 //! the daemon first, and the turn or the queued message carries the
@@ -63,7 +66,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_types::{
     Branch, BranchId, ClientAction, Command, CommandOutcome, CommandRequest, CommandResult,
     EXECUTOR_FINISHING, EventSequence, GoalCard, MAX_STORED_TEXT_BYTES, NodeId, QueuedInput,
-    QueuedInputKind, Run, RunId, RunLease, RunState, ServerResult, Session,
+    QueuedInputKind, Run, RunId, RunLease, RunState, ServerResult, Session, ToolInvocationId,
+    ToolState,
     rpc::{NoticeLevel, RpcError, RpcErrorCode, RpcEvent},
     skill_block,
 };
@@ -87,6 +91,8 @@ const STREAMING: &str = "Agent is already processing. Specify streamingBehavior 
 /// The answer to a prompt in a chat whose unfinished turn cannot be started
 /// over.
 const UNFINISHED: &str = "An unfinished turn is paused; send resume_run to continue it.";
+/// Tool calls listed per request when looking for unknown outcomes.
+const TOOL_PAGE: u32 = 100;
 /// The answer while the turn `abort` paused is still stopping.
 const PAUSING: &str = "The turn is still pausing; send the message again once abort has answered.";
 const NOT_RUNNING: &str = "No turn is running; send prompt instead.";
@@ -187,6 +193,115 @@ fn not_running(message: &str) -> RpcError {
     RpcError::new(RpcErrorCode::NotRunning, message)
 }
 
+/// The answer to a prompt in a chat whose blocked turn goes on with
+/// `resume_run`, with the reason it is blocked.
+fn blocked(run: &Run) -> RpcError {
+    let reason = run
+        .reason
+        .as_deref()
+        .map(|reason| format!(": {reason}"))
+        .unwrap_or_default();
+    conflict(&format!(
+        "The unfinished turn is blocked{reason}; send resume_run to continue it."
+    ))
+}
+
+/// The answer when the daemon refused a new turn in place of the unfinished
+/// one, with the daemon's reason.
+fn not_replaced(error: &RpcError) -> RpcError {
+    let reason = error
+        .message
+        .strip_prefix("conflict: ")
+        .unwrap_or(&error.message);
+    conflict(&format!(
+        "An unfinished turn cannot be replaced: {reason}; send resume_run to continue it."
+    ))
+}
+
+/// The answer for the turn `run`, which goes on only once the effects of
+/// `unknown`, its tool calls whose outcome is unknown, are recorded: how to
+/// record them in a saved chat, or that an ephemeral chat cannot be helped.
+fn unsettled(run: RunId, unknown: &[(ToolInvocationId, String)], ephemeral: bool) -> RpcError {
+    let calls = unknown
+        .iter()
+        .map(|(tool, name)| format!("{name} {tool}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (blocked, what, how) = match unknown {
+        [(tool, _)] => (
+            "a tool call whose effect is unknown".to_owned(),
+            "it",
+            format!("record it with `quip run reconcile-effect {run} {tool} succeeded|failed`"),
+        ),
+        _ => (
+            format!("{} tool calls whose effects are unknown", unknown.len()),
+            "each",
+            format!(
+                "record each with `quip run reconcile-effect {run} <tool-id> succeeded|failed`"
+            ),
+        ),
+    };
+    let text = if ephemeral {
+        format!(
+            "The turn is blocked on {blocked} ({calls}). An ephemeral chat's tool calls cannot be recorded from outside the chat; check what {what} did, then send new_session to go on in a new chat."
+        )
+    } else {
+        format!(
+            "The turn is blocked on {blocked} ({calls}). Check what {what} did, {how}, then send resume_run."
+        )
+    };
+    conflict(&text)
+}
+
+/// The tool calls of `run` whose outcome is unknown, with their names.
+async fn unknown_tools(
+    pool: &Arc<Pool>,
+    run: RunId,
+) -> Result<Vec<(ToolInvocationId, String)>, RpcError> {
+    let mut lease = pool.general().await?;
+    let mut unknown = Vec::new();
+    let mut after = None;
+    loop {
+        let list = ClientAction::ListRunTools {
+            run_id: run,
+            after,
+            limit: TOOL_PAGE,
+        };
+        let ServerResult::Tools(tools) = lease.request(list).await? else {
+            return Err(unexpected("tool calls"));
+        };
+        unknown.extend(
+            tools
+                .iter()
+                .filter(|tool| tool.state == ToolState::OutcomeUnknown)
+                .map(|tool| (tool.id, tool.name.clone())),
+        );
+        if tools.len() < TOOL_PAGE as usize {
+            return Ok(unknown);
+        }
+        after = tools.last().map(|tool| tool.id);
+    }
+}
+
+/// `error`, the daemon's or this process's refusal to start or resume a
+/// turn while the chat's `run` is unfinished, unless the run waits for the
+/// effect of a tool call to be recorded: then the answer says how.
+async fn unless_unsettled(pool: &Arc<Pool>, run: Option<&Run>, error: RpcError) -> RpcError {
+    let Some(run) = run.filter(|run| !working(run.state) && !run.state.is_terminal()) else {
+        return error;
+    };
+    if error.code != RpcErrorCode::Conflict {
+        return error;
+    }
+    match unknown_tools(pool, run.id).await {
+        Ok(unknown) if !unknown.is_empty() => {
+            unsettled(run.id, &unknown, pool.binding.ephemeral_chat())
+        }
+        // A failed look leaves the refusal as it was.
+        _ => error,
+    }
+}
+
 /// Decides what a message does.
 fn plan(ask: Ask, chat: &Chat) -> Result<Plan, RpcError> {
     let Some(run) = chat.run.as_ref().filter(|run| !run.state.is_terminal()) else {
@@ -214,6 +329,7 @@ fn plan(ask: Ask, chat: &Chat) -> Result<Plan, RpcError> {
         (RunState::Paused | RunState::Interrupted, Ask::Prompt(_)) if starts_over => {
             Ok(Plan::Start(Some(run.lease())))
         }
+        (RunState::Blocked, Ask::Prompt(_)) => Err(blocked(run)),
         (_, Ask::Prompt(_)) => Err(conflict(UNFINISHED)),
         (_, Ask::Queue(_)) => Err(not_running(NOT_RUNNING)),
     }
@@ -303,7 +419,10 @@ async fn turn(
     let mut again = true;
     loop {
         let chat = read(&pool).await?;
-        let plan = plan(ask, &chat)?;
+        let plan = match plan(ask, &chat) {
+            Ok(plan) => plan,
+            Err(error) => return Err(unless_unsettled(&pool, chat.run.as_ref(), error).await),
+        };
         let expanded = match &expansion {
             Some(expanded) => expanded,
             None => expansion.insert(expand(shared, &pool, &prompt).await?),
@@ -333,12 +452,13 @@ async fn turn(
                 again = false;
             }
             Err(Attempt::Refused(error)) => {
-                return Err(match plan {
+                let error = match plan {
                     Plan::Start(Some(_)) if error.code == RpcErrorCode::Conflict => {
-                        conflict(UNFINISHED)
+                        not_replaced(&error)
                     }
                     _ => error,
-                });
+                };
+                return Err(unless_unsettled(&pool, chat.run.as_ref(), error).await);
             }
             Err(Attempt::Failed(error)) => return Err(error),
         }
@@ -710,14 +830,18 @@ pub(super) async fn resume_run(shared: &Arc<Shared>, ticket: &Ticket) -> Result<
         expected_epoch: run.epoch,
     };
     let action = ClientAction::ResumeTurn(Box::new(CommandRequest::new(resume)));
-    let outcome = {
+    let sent = {
         let _gate = shared.turns.gate.read().await;
         ticket.submit()?;
         let waiting = "Waiting for the paused turn to stop; it resumes next.";
-        match send(shared, ticket, &pool, &action, waiting).await {
-            Ok(outcome) => outcome,
-            Err(Attempt::Refused(error) | Attempt::Failed(error)) => return Err(error),
+        send(shared, ticket, &pool, &action, waiting).await
+    };
+    let outcome = match sent {
+        Ok(outcome) => outcome,
+        Err(Attempt::Refused(error)) => {
+            return Err(unless_unsettled(&pool, Some(&run), error).await);
         }
+        Err(Attempt::Failed(error)) => return Err(error),
     };
     Ok(Answer {
         data: Data::Value(json!({"runId": run.id.to_string()})),

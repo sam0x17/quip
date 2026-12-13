@@ -10,7 +10,7 @@ use crate::rpc::{
     test_daemon::{FakeDaemon, fixture, session},
     tests::{LIMIT, answers, send, shared, spawn_serve},
 };
-use quip_types::{ErrorCode, GoalStatusKind, SessionId};
+use quip_types::{ErrorCode, GoalStatusKind, SessionId, ToolInvocation};
 use std::{collections::HashMap, sync::atomic::Ordering};
 use tokio::{
     io::{AsyncBufReadExt, BufReader, DuplexStream, Lines},
@@ -146,14 +146,66 @@ fn each_run_state_decides_what_a_message_does() {
             refused(RpcErrorCode::NotRunning, NOT_RUNNING)
         );
     }
-    let blocked = run(branch.id, RunState::Blocked, false);
+    // A blocked turn goes on with resume_run, which the answer says with
+    // the reason it is blocked.
+    let mut blocked = run(branch.id, RunState::Blocked, false);
     assert_eq!(
         decide(Ask::Prompt(None), &root, Some(&blocked), None),
-        refused(RpcErrorCode::Conflict, UNFINISHED)
+        refused(
+            RpcErrorCode::Conflict,
+            "The unfinished turn is blocked; send resume_run to continue it."
+        )
+    );
+    blocked.reason = Some("model request failed".into());
+    assert_eq!(
+        decide(Ask::Prompt(None), &root, Some(&blocked), None),
+        refused(
+            RpcErrorCode::Conflict,
+            "The unfinished turn is blocked: model request failed; send resume_run to continue it."
+        )
     );
     assert_eq!(
         decide(Ask::Queue(FollowUp), &root, Some(&blocked), None),
         refused(RpcErrorCode::NotRunning, NOT_RUNNING)
+    );
+}
+
+#[test]
+fn a_turn_waiting_for_a_recorded_effect_says_how_to_record_it() {
+    let run = RunId::new();
+    let (bash, edit) = (ToolInvocationId::new(), ToolInvocationId::new());
+    let one = [(bash, "bash".to_owned())];
+    let answer = unsettled(run, &one, false);
+    assert_eq!(answer.code, RpcErrorCode::Conflict);
+    assert_eq!(
+        answer.message,
+        format!(
+            "The turn is blocked on a tool call whose effect is unknown (bash {bash}). Check what it did, record it with `quip run reconcile-effect {run} {bash} succeeded|failed`, then send resume_run."
+        )
+    );
+    let two = [(bash, "bash".to_owned()), (edit, "edit".to_owned())];
+    assert_eq!(
+        unsettled(run, &two, false).message,
+        format!(
+            "The turn is blocked on 2 tool calls whose effects are unknown (bash {bash}, edit {edit}). Check what each did, record each with `quip run reconcile-effect {run} <tool-id> succeeded|failed`, then send resume_run."
+        )
+    );
+    // Nothing outside an ephemeral chat can record its effects.
+    assert_eq!(
+        unsettled(run, &one, true).message,
+        format!(
+            "The turn is blocked on a tool call whose effect is unknown (bash {bash}). An ephemeral chat's tool calls cannot be recorded from outside the chat; check what it did, then send new_session to go on in a new chat."
+        )
+    );
+
+    // A refused replacement keeps the daemon's reason.
+    let refusal = RpcError::new(
+        RpcErrorCode::Conflict,
+        "conflict: a goal's turn cannot be replaced",
+    );
+    assert_eq!(
+        not_replaced(&refusal).message,
+        "An unfinished turn cannot be replaced: a goal's turn cannot be replaced; send resume_run to continue it."
     );
 }
 
@@ -628,6 +680,81 @@ async fn resume_run_continues_only_an_unfinished_turn_that_is_not_working() {
     rpc.send(&[json!({"id": "again", "type": "resume_run"})])
         .await;
     assert_eq!(rpc.answers(1).await["again"]["code"], "conflict");
+    rpc.serving.abort();
+}
+
+fn tool(run: &Run, name: &str, state: ToolState) -> ToolInvocation {
+    ToolInvocation {
+        id: ToolInvocationId::new(),
+        run_id: run.id,
+        session_id: run.session_id,
+        call_id: format!("call-{name}"),
+        name: name.into(),
+        arguments: json!({}),
+        effect: quip_types::EffectKind::Mutating,
+        state,
+        process: None,
+        outcome: None,
+        result_node_id: None,
+    }
+}
+
+#[tokio::test]
+async fn a_turn_blocked_on_an_unknown_effect_says_how_to_record_it() {
+    let mut rpc = Loop::start().await;
+    let blocked = rpc.daemon.set_run(RunState::Blocked, true);
+    let unknown = tool(&blocked, "bash", ToolState::OutcomeUnknown);
+    let earlier = tool(&blocked, "read", ToolState::Settled);
+    let other = tool(
+        &run(blocked.branch_id, RunState::Blocked, false),
+        "edit",
+        ToolState::OutcomeUnknown,
+    );
+    rpc.daemon
+        .tools
+        .lock()
+        .unwrap()
+        .extend([earlier, other, unknown.clone()]);
+    rpc.daemon.turn_refusals.lock().unwrap().push_back((
+        ErrorCode::Conflict,
+        "conflict: unknown tool outcomes require reconciliation before resume",
+    ));
+    rpc.send(&[
+        json!({"id": "prompt", "type": "prompt", "message": "go on"}),
+        json!({"id": "resume", "type": "resume_run"}),
+    ])
+    .await;
+    let answered = rpc.answers(2).await;
+    let expected = format!(
+        "The turn is blocked on a tool call whose effect is unknown (bash {}). Check what it did, record it with `quip run reconcile-effect {} {} succeeded|failed`, then send resume_run.",
+        unknown.id, blocked.id, unknown.id
+    );
+    for id in ["prompt", "resume"] {
+        assert_eq!(answered[id]["code"], "conflict", "{}", answered[id]);
+        assert_eq!(answered[id]["error"], expected, "{}", answered[id]);
+    }
+    assert_eq!(*rpc.daemon.turn_actions.lock().unwrap(), ["resume"]);
+
+    // A start refused in place of a paused turn keeps the daemon's reason.
+    rpc.daemon.tools.lock().unwrap().clear();
+    rpc.daemon.set_run(RunState::Paused, true);
+    rpc.daemon.turn_refusals.lock().unwrap().extend(
+        [(
+            ErrorCode::Conflict,
+            "conflict: the unfinished turn is answering an agent's mail",
+        ); 2],
+    );
+    rpc.send(&[json!({"id": "over", "type": "prompt", "message": "start over"})])
+        .await;
+    let answered = rpc.answers(1).await;
+    assert_eq!(
+        answered["over"]["error"],
+        "An unfinished turn cannot be replaced: the unfinished turn is answering an agent's mail; send resume_run to continue it."
+    );
+    assert_eq!(
+        *rpc.daemon.turn_actions.lock().unwrap(),
+        ["resume", "start", "start"]
+    );
     rpc.serving.abort();
 }
 
