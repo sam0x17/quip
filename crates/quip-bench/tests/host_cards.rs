@@ -90,18 +90,23 @@ fn host_heavy_cards_and_continued_chat_match_the_reads_they_replace() {
             };
             one_by_one.push(SessionCardEntry { session_id, card });
         }
+        // As the picker asks: the chats a reply leaves for later, as one
+        // that reached its time bound on a cold page cache does, come
+        // first in the next request.
         let mut together = Vec::new();
-        for ids in chats.chunks(MAX_SESSION_CARDS) {
-            let ServerResult::SessionCards { cards, more } = ask(
-                &mut client,
-                ClientAction::ListSessionCards { ids: ids.to_vec() },
-            )
-            .await
+        let mut listed = chats.clone();
+        while !listed.is_empty() {
+            let ids: Vec<_> = listed
+                .drain(..listed.len().min(MAX_SESSION_CARDS))
+                .collect();
+            let ServerResult::SessionCards { cards, more } =
+                ask(&mut client, ClientAction::ListSessionCards { ids }).await
             else {
                 panic!("a request for cards answers with cards");
             };
-            assert!(more.is_empty(), "a hundred host-heavy cards fit one reply");
+            assert!(!cards.is_empty(), "a reply holds at least one card");
             together.extend(cards);
+            listed.splice(0..0, more);
         }
         assert_eq!(together.len(), one_by_one.len());
         for (together, alone) in together.iter().zip(&one_by_one) {
