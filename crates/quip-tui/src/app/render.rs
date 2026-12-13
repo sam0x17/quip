@@ -1056,6 +1056,9 @@ impl App {
         {
             cwd.push_str(&format!(" • waiting for GPU: {wait}"));
         }
+        if let Some(model) = self.loading_model() {
+            cwd.push_str(&format!(" • loading {model}"));
+        }
         if let Some(probe) = self.probe.footer() {
             cwd.push_str(&format!(" • {probe}"));
         }

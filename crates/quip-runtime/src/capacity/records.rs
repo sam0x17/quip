@@ -29,6 +29,13 @@ use std::{
 };
 
 pub const CAPACITY_RECORD_SCHEMA_VERSION: u32 = 1;
+/// `applied.json`'s schema when the generation served other models: 2 adds
+/// [`AppliedCapacity::models`]. A record without them keeps schema 1, which
+/// earlier builds read, and a record of schema 1 reads as one without
+/// other models.
+pub const APPLIED_CAPACITY_SCHEMA_VERSION: u32 = 2;
+/// The other models one `applied.json` records at most.
+pub const MAX_APPLIED_MODELS: usize = 32;
 pub const MAX_CAPACITY_REPORT_BYTES: usize = 64 * 1024;
 pub const MAX_PROBE_RUN_BYTES: usize = 64 * 1024;
 pub const MAX_CANDIDATE_BYTES: usize = 2 * MAX_CAPACITY_RECEIPT_BYTES;
@@ -740,6 +747,50 @@ pub struct AppliedCapacity {
     pub automatic: bool,
     /// The effective ceiling's reason, as [`ContextCapacity::reason`] says.
     pub reason: String,
+    /// The other installed models the generation served beside `model`,
+    /// each with the limits its own receipt or fallback gave it. Schema 1
+    /// records have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<AppliedModel>,
+}
+
+/// What a generation applied to one more model it served.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedModel {
+    pub model: String,
+    /// As [`AppliedCapacity::receipt_digest`], for this model's receipt.
+    pub receipt_digest: Option<String>,
+    pub context_tokens: u64,
+    pub instances: u32,
+    pub automatic: bool,
+    pub reason: String,
+}
+
+/// The digest of the receipt `lookup` matched, when `capacity` used its
+/// measurement, so a stale, ignored or unused receipt never reads as
+/// applied.
+fn applied_receipt(lookup: &ReceiptLookup, capacity: &ContextCapacity) -> Option<String> {
+    match lookup {
+        ReceiptLookup::Matched(receipt)
+            if capacity.measured
+                == Some(MeasuredCapacity {
+                    tokens: receipt.context_tokens,
+                    at_ms: receipt.measured_at_ms,
+                }) =>
+        {
+            Some(receipt.digest())
+        }
+        _ => None,
+    }
+}
+
+fn valid_receipt_digest(digest: Option<&str>) -> bool {
+    digest.is_none_or(|digest| {
+        digest
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
 }
 
 impl AppliedCapacity {
@@ -755,48 +806,80 @@ impl AppliedCapacity {
         instances: u32,
         applied_at_ms: TimestampMs,
     ) -> Self {
-        let receipt_digest = match lookup {
-            ReceiptLookup::Matched(receipt)
-                if capacity.measured
-                    == Some(MeasuredCapacity {
-                        tokens: receipt.context_tokens,
-                        at_ms: receipt.measured_at_ms,
-                    }) =>
-            {
-                Some(receipt.digest())
-            }
-            _ => None,
-        };
         Self {
             schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
             applied_at_ms,
             backend: profile.backend.clone(),
             model: profile.model.clone(),
-            receipt_digest,
+            receipt_digest: applied_receipt(lookup, capacity),
             context_tokens: capacity.limit,
             instances,
             automatic: capacity.automatic,
             reason: capacity.reason(),
+            models: Vec::new(),
+        }
+    }
+
+    /// This record with `models`, the other models the generation served.
+    /// Only a record that names some takes schema 2, so a generation with
+    /// one model stays readable by builds from before the field.
+    pub fn serving(self, models: Vec<AppliedModel>) -> Self {
+        let schema_version = if models.is_empty() {
+            CAPACITY_RECORD_SCHEMA_VERSION
+        } else {
+            APPLIED_CAPACITY_SCHEMA_VERSION
+        };
+        Self {
+            schema_version,
+            models,
+            ..self
         }
     }
 
     fn validate(&self) -> Result<(), &'static str> {
-        if self.schema_version != CAPACITY_RECORD_SCHEMA_VERSION {
-            return Err("unsupported applied capacity schema");
+        match self.schema_version {
+            CAPACITY_RECORD_SCHEMA_VERSION if self.models.is_empty() => {}
+            APPLIED_CAPACITY_SCHEMA_VERSION => {}
+            _ => return Err("unsupported applied capacity schema"),
         }
         if self.backend.is_empty()
             || self.model.is_empty()
             || self.instances == 0
             || self.context_tokens < 2
-            || self.receipt_digest.as_deref().is_some_and(|digest| {
-                digest.strip_prefix("sha256:").is_none_or(|hex| {
-                    hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-                })
+            || !valid_receipt_digest(self.receipt_digest.as_deref())
+            || self.models.len() > MAX_APPLIED_MODELS
+            || self.models.iter().any(|model| {
+                model.model.is_empty()
+                    || model.model == self.model
+                    || model.instances == 0
+                    || model.context_tokens < 2
+                    || !valid_receipt_digest(model.receipt_digest.as_deref())
             })
         {
             return Err("applied capacity record is malformed");
         }
         Ok(())
+    }
+}
+
+impl AppliedModel {
+    /// The record of one more model a generation served with `instances`
+    /// instances and the limits in `capacity`, resolved from `lookup` for
+    /// `profile`, as [`AppliedCapacity::new`] records the configured one.
+    pub fn new(
+        profile: &CapacityProfile,
+        lookup: &ReceiptLookup,
+        capacity: &ContextCapacity,
+        instances: u32,
+    ) -> Self {
+        Self {
+            model: profile.model.clone(),
+            receipt_digest: applied_receipt(lookup, capacity),
+            context_tokens: capacity.limit,
+            instances,
+            automatic: capacity.automatic,
+            reason: capacity.reason(),
+        }
     }
 }
 
@@ -1452,7 +1535,7 @@ mod tests {
         assert!(error.to_string().contains("future_signal"), "{error}");
 
         let mut applied = serde_json::to_value(applied()).unwrap();
-        applied["schema_version"] = 2.into();
+        applied["schema_version"] = (APPLIED_CAPACITY_SCHEMA_VERSION + 1).into();
         directory
             .write(
                 "applied.json",
@@ -1589,6 +1672,110 @@ mod tests {
         malformed.receipt_digest = None;
         malformed.instances = 0;
         assert!(write_applied(&state, &malformed).is_err());
+    }
+
+    #[test]
+    fn applied_capacity_records_each_other_model_and_still_reads_schema_one() {
+        let (_root, state) = super::super::tests::state();
+        // A single model's record keeps the schema earlier builds read.
+        let single = applied();
+        assert_eq!(single.schema_version, CAPACITY_RECORD_SCHEMA_VERSION);
+        let target = super::super::tests::omlx_target(None, None, 1);
+        let mut profile = target.profile.clone();
+        profile.model = "qwen4-standard".into();
+        let receipt = CapacityReceipt::new(profile.clone(), 262_144, AT, "probe");
+        let lookup = ReceiptLookup::Matched(receipt);
+        let capacity = target.resolve_lookup(lookup.clone());
+        let other = AppliedModel::new(&profile, &lookup, &capacity, 1);
+        assert_eq!(other.model, "qwen4-standard");
+        assert_eq!(other.context_tokens, 262_144);
+        assert!(other.receipt_digest.is_some());
+        let unmeasured = AppliedModel::new(
+            &profile,
+            &ReceiptLookup::Missing,
+            &target.resolve_lookup(ReceiptLookup::Missing),
+            1,
+        );
+        assert_eq!(unmeasured.receipt_digest, None);
+        let record = applied().serving(vec![other.clone()]);
+        assert_eq!(record.schema_version, APPLIED_CAPACITY_SCHEMA_VERSION);
+        write_applied(&state, &record).unwrap();
+        let path = state.join("capacity/applied.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"schema_version\": 2"), "{text}");
+        assert_eq!(read_applied(&state).unwrap(), Some(record.clone()));
+
+        // A single model's record names no other models, and its bytes are
+        // those an earlier build wrote and reads.
+        assert_eq!(single.clone().serving(Vec::new()), single);
+        write_applied(&state, &single).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"models\""), "{text}");
+        assert!(text.contains("\"schema_version\": 1"), "{text}");
+        assert_eq!(read_applied(&state).unwrap(), Some(single.clone()));
+        // A build from before schema 2 rejects unknown fields and any schema
+        // but 1.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BeforeModels {
+            schema_version: u32,
+            applied_at_ms: TimestampMs,
+            backend: String,
+            model: String,
+            receipt_digest: Option<String>,
+            context_tokens: u64,
+            instances: u32,
+            automatic: bool,
+            reason: String,
+        }
+        let earlier: BeforeModels = serde_json::from_str(&text).unwrap();
+        assert_eq!(earlier.schema_version, CAPACITY_RECORD_SCHEMA_VERSION);
+        assert_eq!(
+            (
+                earlier.applied_at_ms,
+                earlier.backend,
+                earlier.model,
+                earlier.receipt_digest,
+                earlier.context_tokens,
+                earlier.instances,
+                earlier.automatic,
+                earlier.reason,
+            ),
+            (
+                single.applied_at_ms,
+                single.backend.clone(),
+                single.model.clone(),
+                single.receipt_digest.clone(),
+                single.context_tokens,
+                single.instances,
+                single.automatic,
+                single.reason.clone(),
+            )
+        );
+        // A schema 2 record without other models, as an earlier build of
+        // this branch wrote, still reads.
+        let mut unnamed = single.clone();
+        unnamed.schema_version = APPLIED_CAPACITY_SCHEMA_VERSION;
+        write_applied(&state, &unnamed).unwrap();
+        assert_eq!(read_applied(&state).unwrap(), Some(unnamed));
+        let earlier = single;
+
+        // Other models need schema 2, and each is a distinct, valid record.
+        let mut refused = earlier;
+        refused.models = vec![other.clone()];
+        assert!(write_applied(&state, &refused).is_err());
+        let mut refused = record.clone();
+        refused.schema_version = 3;
+        assert!(write_applied(&state, &refused).is_err());
+        let mut refused = record.clone();
+        refused.models[0].model = refused.model.clone();
+        assert!(write_applied(&state, &refused).is_err());
+        let mut refused = record.clone();
+        refused.models[0].instances = 0;
+        assert!(write_applied(&state, &refused).is_err());
+        let mut refused = record;
+        refused.models[0].receipt_digest = Some("sha256:short".into());
+        assert!(write_applied(&state, &refused).is_err());
     }
 
     #[test]

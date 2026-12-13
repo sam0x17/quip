@@ -27,6 +27,7 @@ fn models(model: &str, thinking: &str) -> ChatModelState {
                 context: None,
                 display_id: None,
                 external: None,
+                local: None,
             })
             .collect(),
         display: DisplayProfile {

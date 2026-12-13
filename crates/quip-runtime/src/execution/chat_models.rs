@@ -42,6 +42,22 @@ pub(super) fn chat_model(id: &str, provider: &str, reasoning: bool) -> ChatModel
     }
 }
 
+/// What a managed engine's row says about a model with `capacity`: whether
+/// a measurement sets its ceiling, and whether the engine has it loaded.
+pub(crate) fn local_model_info(
+    capacity: Option<&crate::capacity::ContextCapacity>,
+    resident: bool,
+) -> LocalModelInfo {
+    LocalModelInfo {
+        receipt: if capacity.is_some_and(|capacity| capacity.measured.is_some()) {
+            LocalReceipt::Measured
+        } else {
+            LocalReceipt::Fallback
+        },
+        resident,
+    }
+}
+
 /// `model` with the effective ceiling, the request output limit and the image
 /// admission that a daemon's compaction policy and provider profile imply.
 fn with_limits(
@@ -74,6 +90,14 @@ pub(crate) struct BackendModels {
     /// configuration stays at the model's limit, so only the catalog of a
     /// client that finds no daemon reads this.
     pub(super) launch_target: Option<CapacityTarget>,
+    /// As `launch_target`, the profile of each model after the first that
+    /// the managed engine serves, by id, or none for a model without one.
+    /// The other models share the first model's target, as the models of
+    /// one endpoint do.
+    pub(super) other_targets: Vec<(String, Option<CapacityTarget>)>,
+    /// A managed engine serves these models, so each row says where its
+    /// ceiling comes from and whether it is loaded.
+    pub(super) local: bool,
 }
 
 impl BackendModels {
@@ -88,6 +112,8 @@ impl BackendModels {
             output_tokens: external.output_tokens,
             capacity_target: Some(CapacityTarget::external(external, host)),
             launch_target: None,
+            other_targets: Vec::new(),
+            local: false,
         }
     }
 
@@ -104,6 +130,8 @@ impl BackendModels {
             output_tokens: profile.max_output_tokens,
             capacity_target: None,
             launch_target: None,
+            other_targets: Vec::new(),
+            local: true,
         }
     }
 
@@ -121,6 +149,8 @@ impl BackendModels {
                 .unwrap_or(ManagedLlamaSettings::MAX_DERIVED_OUTPUT_TOKENS),
             capacity_target: None,
             launch_target: None,
+            other_targets: Vec::new(),
+            local: true,
         }
     }
 
@@ -131,26 +161,58 @@ impl BackendModels {
         self
     }
 
+    /// These models and, after them, the other installed models the same
+    /// engine serves, each listed as the launch with its target, when it
+    /// has one, would serve it.
+    pub(crate) fn serving(
+        mut self,
+        others: impl IntoIterator<Item = (String, Option<CapacityTarget>)>,
+    ) -> Self {
+        for (model, target) in others {
+            self.other_targets.push((model.clone(), target));
+            self.models.push(model);
+        }
+        self
+    }
+
     /// The catalog a daemon serving these models lists, after it applies a
     /// capacity receipt in `state_dir` as it does at startup or, for a
     /// managed engine, at its next launch.
     pub(crate) fn catalog(&self, state_dir: &Path) -> Result<ChatModelCatalog> {
-        let mut policy =
+        let base =
             CompactionPolicy::for_capacity(self.context_tokens, u64::from(self.output_tokens))
                 .map_err(|error| RuntimeError::State(error.to_string()))?;
-        if let Some(target) = self
+        let first = self
             .capacity_target
             .as_ref()
-            .or(self.launch_target.as_ref())
-        {
-            policy = receipt_policy(policy, target, state_dir).0;
-        }
+            .or(self.launch_target.as_ref());
         let models: Vec<ChatModel> = self
             .models
             .iter()
-            .map(|id| {
+            .enumerate()
+            .map(|(index, id)| {
+                let own = self
+                    .other_targets
+                    .iter()
+                    .find(|(model, _)| index > 0 && model == id);
+                let target = match own {
+                    Some((_, target)) => target.as_ref(),
+                    None => first,
+                };
+                let (policy, capacity) = match target {
+                    Some(target) => {
+                        let (policy, capacity) = receipt_policy(base, target, state_dir);
+                        (policy, Some(capacity))
+                    }
+                    None => (base, None),
+                };
                 let model = chat_model(id, self.provider, self.profile.qwen_reasoning);
-                with_limits(model, &policy, &self.profile)
+                ChatModel {
+                    local: self
+                        .local
+                        .then(|| local_model_info(capacity.as_ref(), false)),
+                    ..with_limits(model, &policy, &self.profile)
+                }
             })
             .collect();
         Ok(ChatModelCatalog {
@@ -186,32 +248,60 @@ impl ExecutionConfig {
         self.chat_models = models;
     }
 
-    /// The catalog `ListChatModels` returns. The first model is the one a
-    /// chat without a saved model uses. A managed engine's models carry the
-    /// limits of its current generation.
-    pub(crate) fn chat_model_catalog(&self) -> ChatModelCatalog {
+    /// The catalog `ListChatModels` returns. Its default, the model a chat
+    /// without a saved model uses, is `default` when the daemon lists it,
+    /// as a managed oMLX engine's saved default model, else the first. A
+    /// managed engine's models carry the limits of its current generation.
+    pub(crate) fn chat_model_catalog(&self, default: Option<&str>) -> ChatModelCatalog {
         let models = self.engine_routes.as_ref().map_or_else(
-            || self.chat_models.clone(),
-            |routes| routes.capacity().models.clone(),
+            || self.chat_models.to_vec(),
+            |routes| routes.local_models().to_vec(),
         );
+        let listed = default.filter(|id| models.iter().any(|model| model.id == *id));
+        // One installed since the engine last read its models is read.
+        if listed.is_none()
+            && let (Some(default), Some(routes)) = (default, &self.engine_routes)
+        {
+            routes.note_default(default);
+        }
+        let default_model = listed
+            .or_else(|| models.first().map(|model| model.id.as_str()))
+            .map(str::to_owned);
         ChatModelCatalog {
-            default_model: models.first().map(|model| model.id.clone()),
-            models: models.to_vec(),
+            default_model,
+            models,
         }
     }
 
     /// The models with the limits of this configuration's capacity. A
-    /// managed engine's policy is the backend's maximum, so its models are
-    /// lowered to the ceiling its launch resolved.
+    /// managed engine's policy is the backend's maximum, so each of its
+    /// models is lowered to the ceiling its launch resolved for that model,
+    /// and its row says where that ceiling comes from.
     fn models_at_capacity(&self) -> Arc<[ChatModel]> {
-        let policy = self
-            .policy
-            .with_ceiling(Some(self.capacity.limit))
-            .unwrap_or(self.policy);
         self.chat_models
             .iter()
-            .map(|model| with_limits(model.clone(), &policy, self.provider.profile()))
+            .map(|model| {
+                let capacity = self.capacity_of(&model.id);
+                let policy = self
+                    .policy
+                    .with_ceiling(Some(capacity.limit))
+                    .unwrap_or(self.policy);
+                ChatModel {
+                    local: Some(local_model_info(Some(capacity), false)),
+                    ..with_limits(model.clone(), &policy, self.provider.profile())
+                }
+            })
             .collect()
+    }
+
+    /// The capacity a managed launch resolved for `model`: its own when the
+    /// generation serves it beside the configured model, else the
+    /// configured model's.
+    pub(crate) fn capacity_of(&self, model: &str) -> &crate::capacity::ContextCapacity {
+        self.other_capacity
+            .iter()
+            .find(|(id, _)| id == model)
+            .map_or(&self.capacity, |(_, capacity)| capacity)
     }
 
     /// The production request shape a capacity probe's prompts take: the
@@ -401,6 +491,8 @@ struct TurnStart {
     thinking: ThinkingPreferences,
     /// Requests send each image as its placeholder text.
     block_images: bool,
+    /// The saved default model, when the daemon reads it at each turn.
+    default_model: Option<String>,
 }
 
 impl NextTurnContext {
@@ -427,9 +519,11 @@ impl NextTurnContext {
                 self.block_images,
             ),
         };
-        let counts = self
-            .default_model
+        // The counts of the model a new chat's turn uses now.
+        let default_model = hot.as_ref().and_then(|hot| hot.default_model.clone());
+        let counts = default_model
             .as_deref()
+            .or(self.default_model.as_deref())
             .map(|model| (&self.system_tokens, model));
         let (fixed, counted) = fixed_context_costs(
             &self.base_system_prompt,
@@ -443,6 +537,7 @@ impl NextTurnContext {
             counted,
             thinking: thinking.clone(),
             block_images,
+            default_model,
         }
     }
 }
@@ -517,11 +612,21 @@ impl DaemonDisplay {
             fixed,
             counted,
             thinking,
+            default_model,
             ..
         } = self.next_turn.current();
-        let level = self
-            .default_model
+        // The saved default model's row, once the engine serves it.
+        let saved = default_model.and_then(|id| {
+            let routes = self.next_turn.routes.as_ref()?;
+            routes
+                .local_models()
+                .iter()
+                .find(|model| model.id == id)
+                .cloned()
+        });
+        let level = saved
             .as_ref()
+            .or(self.default_model.as_ref())
             .map_or(self.backend_thinking, |model| {
                 default_level(model, &thinking, self.backend_thinking)
             });
@@ -569,17 +674,43 @@ impl ContextChoices {
         custom_system_prompt: &str,
         policy: CompactionPolicy,
     ) -> Self {
+        Self::for_capacity(
+            config,
+            &config.capacity,
+            tools,
+            custom_system_prompt,
+            policy,
+        )
+    }
+
+    /// [`Self::new`] for a model whose launch resolved `capacity`.
+    fn for_capacity(
+        config: &ExecutionConfig,
+        capacity: &crate::capacity::ContextCapacity,
+        tools: &NativeTools,
+        custom_system_prompt: &str,
+        policy: CompactionPolicy,
+    ) -> Self {
         let (fixed, counted) = config.fixed_context_costs(tools, custom_system_prompt);
         Self {
             limit: policy.context_window,
             choices: context_choices(policy, fixed).into(),
-            reason: config.capacity.reason().into(),
-            hint: config.capacity.raise_hint(),
-            conservative: config.capacity.conservative(),
+            reason: capacity.reason().into(),
+            hint: capacity.raise_hint(),
+            conservative: capacity.conservative(),
             policy,
             fixed,
             counted,
         }
+    }
+
+    /// The choices as a model row carries them, when there are any.
+    fn model_context(&self) -> Option<ModelContext> {
+        (!self.choices.is_empty()).then(|| ModelContext {
+            choices: self.choices.to_vec(),
+            default: self.limit,
+            reason: self.reason.to_string(),
+        })
     }
 
     /// A generation's ceilings, `self`, for the turn policy and fixed costs
@@ -626,25 +757,62 @@ pub(crate) struct GenerationCapacity {
     pub(crate) display: DisplayProfile,
     /// The chat models with this generation's limits.
     pub(crate) models: Arc<[ChatModel]>,
+    /// The capacity and ceilings of each other model the generation serves
+    /// beside the configured one, by id.
+    others: Vec<(String, crate::capacity::ContextCapacity, ContextChoices)>,
 }
 
 impl GenerationCapacity {
-    /// The capacity of `config`, whose `capacity` the launch resolved.
+    /// The capacity of `config`, whose `capacity` and `other_capacity` the
+    /// launch resolved.
     pub(crate) fn new(config: &ExecutionConfig) -> Self {
-        Self {
-            capacity: config.capacity.clone(),
-            choices: ContextChoices::new(
+        let tools = NativeTools::new();
+        let choices = |capacity: &crate::capacity::ContextCapacity| {
+            ContextChoices::for_capacity(
                 config,
-                &NativeTools::new(),
+                capacity,
+                &tools,
                 &config.custom_system_prompt,
                 config
                     .policy
-                    .with_ceiling(Some(config.capacity.limit))
+                    .with_ceiling(Some(capacity.limit))
                     .unwrap_or(config.policy),
-            ),
+            )
+        };
+        Self {
+            capacity: config.capacity.clone(),
+            choices: choices(&config.capacity),
             display: config.display_profile(),
             models: config.models_at_capacity(),
+            others: config
+                .other_capacity
+                .iter()
+                .map(|(model, capacity)| (model.clone(), capacity.clone(), choices(capacity)))
+                .collect(),
         }
+    }
+
+    /// Whether the generation serves `model`.
+    pub(crate) fn serves(&self, model: &str) -> bool {
+        self.models.iter().any(|row| row.id == model)
+    }
+
+    /// Whether `model` is the generation's configured model, or one it does
+    /// not serve, rather than another model it serves beside that one.
+    pub(crate) fn is_configured(&self, model: &str) -> bool {
+        !self.others.iter().any(|(id, _, _)| id == model)
+    }
+
+    /// The capacity and per-chat ceilings of `model`: its own when the
+    /// generation serves it beside the configured model, else the
+    /// configured model's.
+    pub(crate) fn of(&self, model: &str) -> (&crate::capacity::ContextCapacity, &ContextChoices) {
+        self.others
+            .iter()
+            .find(|(id, _, _)| id == model)
+            .map_or((&self.capacity, &self.choices), |(_, capacity, choices)| {
+                (capacity, choices)
+            })
     }
 }
 
@@ -717,6 +885,10 @@ pub(super) struct ChatInference {
     admission: Arc<Semaphore>,
     managed: Option<Arc<EngineRoutes>>,
     external: Option<ExternalChat>,
+    /// The saved default model of the turn this serves, when the daemon
+    /// reads it at each turn; a chat without a model of its own uses it
+    /// once the engine serves it.
+    default_model: Option<String>,
 }
 
 /// Where a chat reads `[providers]`: the daemon's live settings, read again
@@ -924,12 +1096,14 @@ impl ChatView {
 }
 
 impl ChatInference {
-    /// The ceilings of the current engine generation, which stay those of
-    /// the last generation while the engine is stopped.
-    fn context(&self) -> ContextChoices {
+    /// The ceilings of `model` in the current engine generation, which stay
+    /// those of the last generation while the engine is stopped. A model the
+    /// generation does not serve beside the configured one, and every model
+    /// of an endpoint Quip does not manage, gets the configured model's.
+    fn context_of(&self, model: &str) -> ContextChoices {
         self.managed.as_ref().map_or_else(
             || self.context.clone(),
-            |routes| routes.capacity().choices.refit(&self.context),
+            |routes| routes.choices_of(model).refit(&self.context),
         )
     }
 
@@ -956,20 +1130,16 @@ impl ChatInference {
             .is_some_and(|claude| !claude.is_disabled());
         let codex_enabled = codex.as_deref().is_some_and(|codex| !codex.is_disabled());
         // `claude/` and `codex/` are reserved while their provider is
-        // enabled (EP §6.1). Local rows carry the daemon's choices as their
-        // own context, so a panel that highlights one while an external
-        // model is current shows them.
-        let context = self.context();
-        let local = (!context.choices.is_empty()).then(|| ModelContext {
-            choices: context.choices.to_vec(),
-            default: context.limit,
-            reason: context.reason.to_string(),
-        });
-        // A managed engine's models carry its current generation's limits.
-        let local_models = self.managed.as_ref().map_or_else(
-            || self.models.clone(),
-            |routes| routes.capacity().models.clone(),
-        );
+        // enabled (EP §6.1). Local rows carry the daemon's choices for
+        // their model as their own context, so a panel that highlights one
+        // while another model is current shows them.
+        // A managed engine's models carry its current generation's limits,
+        // and the one it has loaded says so.
+        let local_models = self
+            .managed
+            .as_ref()
+            .map_or_else(|| self.models.clone(), |routes| routes.local_models());
+        let resident = self.managed.as_ref().and_then(|routes| routes.resident());
         // A reserved prefix never hides every local model, and a kept local
         // row hides a provider row with its id; the CLI's model flags apply
         // the same rules (`rows`).
@@ -980,7 +1150,14 @@ impl ChatInference {
         let kept: Vec<ChatModel> = enabled
             .listed_local(&local_models)
             .map(|model| ChatModel {
-                context: model.context.clone().or_else(|| local.clone()),
+                context: model
+                    .context
+                    .clone()
+                    .or_else(|| self.context_of(&model.id).model_context()),
+                local: model.local.map(|local| LocalModelInfo {
+                    resident: resident.as_deref() == Some(model.id.as_str()),
+                    ..local
+                }),
                 ..model.clone()
             })
             .collect();
@@ -1013,10 +1190,26 @@ impl ChatInference {
         // Without a saved choice the chat gets a local model: a Claude or
         // Codex model is only ever one the user picked, even when every
         // local row is hidden behind a reserved prefix.
+        // The saved default model, when it is one of the daemon's own, comes
+        // before the first of them.
+        let local = |id: &str| {
+            let found = view
+                .models
+                .iter()
+                .find(|model| model.id == id && view.is_local(&model.id));
+            // One installed since the engine last read its models is read.
+            if found.is_none()
+                && let Some(routes) = &self.managed
+            {
+                routes.note_default(id);
+            }
+            found
+        };
         let model = preferences
             .model
             .as_ref()
             .and_then(|id| view.models.iter().find(|model| model.id == *id))
+            .or_else(|| self.default_model.as_deref().and_then(local))
             .or_else(|| view.models.iter().find(|model| view.is_local(&model.id)))
             .unwrap_or(&view.models[0]);
         (model, self.level_on(model, preferences.thinking))
@@ -1112,7 +1305,7 @@ impl ChatInference {
                 Some((other.id.clone(), self.level_on(other, own)?))
             })
             .collect();
-        let context = self.context();
+        let context = self.context_of(&model.id);
         let context_tokens = context.effective(preferences.context_tokens);
         let mut display = DisplayProfile {
             model: model.id.clone(),
@@ -1184,7 +1377,7 @@ impl ChatInference {
     /// instead.
     pub(super) async fn context_ceilings(&self, id: SessionId) -> quip_store::Result<(u64, u64)> {
         let preferences = self.preferences(id).await?;
-        let context = self.context();
+        let context = self.context_of(preferences.model.as_deref().unwrap_or_default());
         Ok((context.limit, context.effective(preferences.context_tokens)))
     }
 
@@ -1322,7 +1515,7 @@ impl ChatInference {
                 match tokens {
                     None => preferences.context_tokens = None,
                     Some(tokens) => {
-                        let context = self.context();
+                        let context = self.context_of(&selected.id);
                         if !context.choices.contains(&tokens) {
                             return Err(context_error(tokens, &context.choices));
                         }
@@ -1502,6 +1695,7 @@ impl Supervisor {
             admission: self.admission.clone(),
             managed: self.config.engine_routes.clone(),
             external: None,
+            default_model: turn.default_model.clone(),
         }
     }
 
@@ -1881,6 +2075,7 @@ mod tests {
             admission: Arc::new(Semaphore::new(1)),
             managed: None,
             external: None,
+            default_model: None,
         }
     }
 
@@ -1906,7 +2101,7 @@ mod tests {
         )
         .unwrap();
         llama.configure_chat_models("llama.cpp", ["qwen4-standard"]);
-        let catalog = omlx.chat_model_catalog();
+        let catalog = omlx.chat_model_catalog(None);
         assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
         let [model] = &catalog.models[..] else {
             panic!("one model");
@@ -1920,7 +2115,7 @@ mod tests {
             ),
             ("Qwen4 35B A3B Uncensored (8-bit)", 1_048_576, 32_768, true)
         );
-        let [model] = &llama.chat_model_catalog().models[..] else {
+        let [model] = &llama.chat_model_catalog(None).models[..] else {
             panic!("one model");
         };
         // The request output limit is an eighth of a small window, below
@@ -1929,6 +2124,33 @@ mod tests {
             (model.context_tokens, model.output_tokens, model.images),
             (32_768, 4_096, true)
         );
+    }
+
+    /// A chat without a model of its own uses the saved default model at
+    /// its next turn once the daemon lists it, with no restart; a chat that
+    /// chose a model keeps it.
+    #[test]
+    fn a_chat_without_its_own_model_follows_the_saved_default() {
+        let mut inference = inference(vec![
+            chat_model("qwen4-abliterated", "oMLX", true),
+            chat_model("qwen4-standard", "oMLX", true),
+        ]);
+        let view = inference.view();
+        let unset = ChatModelPreferences::default();
+        let chosen = ChatModelPreferences {
+            model: Some("qwen4-abliterated".into()),
+            ..ChatModelPreferences::default()
+        };
+        assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-abliterated");
+        inference.default_model = Some("qwen4-standard".into());
+        assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-standard");
+        assert_eq!(
+            inference.selection(&view, &chosen).0.id,
+            "qwen4-abliterated"
+        );
+        // A default the daemon does not list leaves the first model.
+        inference.default_model = Some("qwen4-other".into());
+        assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-abliterated");
     }
 
     #[test]
@@ -2893,10 +3115,8 @@ mod tests {
             config
         }
 
-        /// A generation launched with the measurement `measured`, or with
-        /// none.
-        fn generation(measured: Option<u64>) -> (ManagedInference, Arc<GenerationCapacity>) {
-            let host = HostFacts {
+        fn mac_host() -> HostFacts {
+            HostFacts {
                 os: "macos".into(),
                 arch: "aarch64".into(),
                 platform: PlatformFacts::Mac(MacFacts {
@@ -2907,11 +3127,16 @@ mod tests {
                     wired_limit_mb: Some(229_376),
                     translated: false,
                 }),
-            };
+            }
+        }
+
+        /// A generation launched with the measurement `measured`, or with
+        /// none.
+        fn generation(measured: Option<u64>) -> (ManagedInference, Arc<GenerationCapacity>) {
             let target = CapacityTarget::omlx_with_maximum(
                 &ManagedOmlxSettings::new("/fixture/python".into()),
                 3,
-                &host,
+                &mac_host(),
             )
             .unwrap();
             let lookup = measured.map_or(ReceiptLookup::Missing, |tokens| {
@@ -2924,7 +3149,8 @@ mod tests {
             });
             let mut config = config();
             config.capacity = target.resolve_lookup(lookup);
-            let inference = ManagedInference::single(config.provider.clone(), Arc::new(OpenGate));
+            let inference =
+                ManagedInference::single(config.provider.clone(), Arc::new(OpenGate), None);
             (inference, Arc::new(GenerationCapacity::new(&config)))
         }
 
@@ -2988,6 +3214,7 @@ mod tests {
                 admission: Arc::new(Semaphore::new(1)),
                 managed: Some(routes.clone()),
                 external: None,
+                default_model: None,
             };
 
             // A measurement at the model's limit launches first. One chat
@@ -3061,6 +3288,323 @@ mod tests {
                 "{}",
                 state.context_reason
             );
+            worker.abort();
+        }
+
+        /// A client that finds no daemon lists each model a managed engine
+        /// serves as its next launch would: the configured model with the
+        /// conservative fallback of its own target, and another installed
+        /// model at the ceiling its own receipt measured.
+        #[test]
+        fn the_catalog_without_a_daemon_reads_each_served_model_s_own_receipt() {
+            use quip_types::LocalReceipt;
+            let root = tempfile::tempdir().unwrap();
+            let host = mac_host();
+            let managed = ManagedOmlxSettings::new("/fixture/python".into());
+            let first = CapacityTarget::omlx_with_maximum(&managed, 3, &host).unwrap();
+            let other = CapacityTarget::omlx_other(&managed, "qwen4-standard", &host).unwrap();
+            crate::capacity::write_receipt(
+                root.path(),
+                &CapacityReceipt::new(other.profile.clone(), 131_072, MEASURED_AT, "fixture probe"),
+            )
+            .unwrap();
+            let fallback = first.resolve(root.path()).limit;
+            assert_ne!(fallback, 131_072);
+            let entry = quip_models::catalog::catalog_entry("qwen4-abliterated").unwrap();
+            let catalog = BackendModels::omlx(entry)
+                .launching(Some(first))
+                .serving([("qwen4-standard".to_owned(), Some(other))])
+                .catalog(root.path())
+                .unwrap();
+            let rows: Vec<_> = catalog
+                .models
+                .iter()
+                .map(|model| {
+                    let local = model.local.unwrap();
+                    (
+                        model.id.as_str(),
+                        model.context_tokens,
+                        local.receipt,
+                        local.resident,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("qwen4-abliterated", fallback, LocalReceipt::Fallback, false),
+                    ("qwen4-standard", 131_072, LocalReceipt::Measured, false),
+                ]
+            );
+            assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
+        }
+
+        /// Each model of a generation that serves two has its own limit,
+        /// ceilings and receipt: a chat's rows, its state, the ceilings it
+        /// may choose and its routes follow the model it uses, and the row
+        /// of the model the engine has loaded says so.
+        #[tokio::test]
+        async fn each_model_of_a_generation_has_its_own_ceilings_and_says_whether_it_is_loaded() {
+            use quip_types::LocalReceipt;
+            let (sender, mut receiver) = mpsc::channel::<Job>(16);
+            let mut store = Store::in_memory().unwrap();
+            let worker = tokio::spawn(async move {
+                while let Some(job) = receiver.recv().await {
+                    job(&mut store);
+                }
+            });
+            let journal = JournalHandle::new(sender);
+            let (default, standard) = (session(&journal).await, session(&journal).await);
+            let mut config = config();
+            config.configure_chat_models("oMLX", ["qwen4-abliterated", "qwen4-standard"]);
+            // The configured model has no measurement; the other one does.
+            let (_, fallback) = generation(None);
+            config.capacity = fallback.capacity.clone();
+            let measured = generation(Some(131_072)).1.capacity.clone();
+            config.other_capacity = vec![("qwen4-standard".into(), measured)];
+            let capacity = Arc::new(GenerationCapacity::new(&config));
+            assert_eq!(capacity.of("qwen4-standard").0.limit, 131_072);
+            assert_eq!(capacity.of("qwen4-abliterated").0.limit, 262_144);
+            assert_eq!(capacity.of("claude/unknown").0.limit, 262_144);
+            let inference = ManagedInference::serving(vec![
+                (
+                    "qwen4-abliterated",
+                    config.provider.clone(),
+                    Arc::new(OpenGate) as Arc<dyn InferenceGate>,
+                ),
+                (
+                    "qwen4-standard",
+                    config.provider.clone().for_model("local-qwen4-standard"),
+                    Arc::new(OpenGate),
+                ),
+            ]);
+            let routes = Arc::new(EngineRoutes::launched(inference, capacity));
+            let chats = ChatInference {
+                journal: journal.clone(),
+                models: config.chat_models.clone(),
+                default_reasoning: config.request_options.reasoning,
+                thinking: Arc::default(),
+                context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
+                provider: config.provider.clone(),
+                admission: Arc::new(Semaphore::new(1)),
+                managed: Some(routes.clone()),
+                external: None,
+                default_model: None,
+            };
+
+            let mut preferences = chats.preferences(standard).await.unwrap();
+            chats
+                .apply(
+                    &mut preferences,
+                    ChatModelChange::Model("qwen4-standard".into()),
+                )
+                .unwrap();
+            // The other model's ceilings stop at its own limit.
+            assert!(
+                chats
+                    .apply(&mut preferences, ChatModelChange::Context(Some(262_144)))
+                    .is_err()
+            );
+            journal
+                .call(move |store| store.set_chat_model_preferences(standard, preferences, 1))
+                .await
+                .unwrap();
+            let state = chats.state(standard, chats.preferences(standard).await.unwrap());
+            assert_eq!(state.display.model, "qwen4-standard");
+            assert_eq!(state.context_limit, 131_072);
+            assert_eq!(state.display.context_tokens, 131_072);
+            assert_eq!(
+                state.context_reason,
+                "measured on 2026-12-09; configured 1,048,576"
+            );
+            let rows: Vec<_> = state
+                .models
+                .iter()
+                .map(|model| {
+                    let context = model.context.as_ref().unwrap();
+                    let local = model.local.unwrap();
+                    (
+                        model.id.as_str(),
+                        model.context_tokens,
+                        context.default,
+                        local.receipt,
+                        local.resident,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (
+                        "qwen4-abliterated",
+                        262_144,
+                        262_144,
+                        LocalReceipt::Fallback,
+                        false
+                    ),
+                    (
+                        "qwen4-standard",
+                        131_072,
+                        131_072,
+                        LocalReceipt::Measured,
+                        false
+                    ),
+                ]
+            );
+            assert_eq!(routed(&chats, standard).await, Some((131_072, 131_072)));
+            assert_eq!(routed(&chats, default).await, Some((262_144, 262_144)));
+            assert_eq!(
+                chats.context_ceilings(standard).await.unwrap(),
+                (131_072, 131_072)
+            );
+
+            // A request on the other model that the residency admitted makes
+            // its row the loaded one.
+            let Routing::Ready(route) = chats.route(standard, None, false).await.unwrap() else {
+                panic!("the chat routes");
+            };
+            let gate = route.gate.clone().unwrap();
+            let lease = gate.acquire().unwrap();
+            gate.check_dispatch().await.unwrap();
+            assert_eq!(routes.resident().as_deref(), Some("qwen4-standard"));
+            let state = chats.state(default, chats.preferences(default).await.unwrap());
+            let resident: Vec<_> = state
+                .models
+                .iter()
+                .map(|model| model.local.unwrap().resident)
+                .collect();
+            assert_eq!(resident, [false, true]);
+            drop((lease, route));
+            worker.abort();
+        }
+
+        /// An engine that serves one model and unloads it once idle, as
+        /// managed llama.cpp's idle release does, reads as not loaded once
+        /// that long has passed since its last request ended.
+        #[tokio::test]
+        async fn a_single_model_engine_reads_as_unloaded_after_its_idle_timeout() {
+            let config = config();
+            let idle = std::time::Duration::from_millis(100);
+            let inference =
+                ManagedInference::single(config.provider.clone(), Arc::new(OpenGate), Some(idle));
+            assert_eq!(inference.idle(), Some(idle));
+            let model = config.provider.profile().model.clone();
+            let route = inference.route_model(SessionId::new(), &model).unwrap();
+            let lease = route.gate.acquire().unwrap();
+            route.gate.check_dispatch().await.unwrap();
+            tokio::time::sleep(idle * 2).await;
+            assert_eq!(inference.resident(), Some(model.clone()));
+            drop((lease, route));
+            assert_eq!(inference.resident(), Some(model));
+            tokio::time::sleep(idle + idle / 2).await;
+            assert_eq!(inference.resident(), None);
+        }
+
+        /// The health record measures the configured model against its own
+        /// ceiling, so capacity errors on another model of the generation
+        /// neither add to it nor lower any route, while errors on the
+        /// configured model cap its routes and leave the other model's alone.
+        #[tokio::test]
+        async fn capacity_errors_on_another_model_leave_the_configured_model_s_health_alone() {
+            use crate::capacity::{AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION};
+            use quip_models::{ErrorKind, ModelError};
+            let (sender, mut receiver) = mpsc::channel::<Job>(16);
+            let mut store = Store::in_memory().unwrap();
+            let worker = tokio::spawn(async move {
+                while let Some(job) = receiver.recv().await {
+                    job(&mut store);
+                }
+            });
+            let journal = JournalHandle::new(sender);
+            let (default, standard) = (session(&journal).await, session(&journal).await);
+            let mut config = config();
+            config.configure_chat_models("oMLX", ["qwen4-abliterated", "qwen4-standard"]);
+            let fallback = generation(None).1.capacity.clone();
+            config.capacity = fallback.clone();
+            config.other_capacity = vec![("qwen4-standard".into(), fallback)];
+            let capacity = Arc::new(GenerationCapacity::new(&config));
+            assert!(capacity.is_configured("qwen4-abliterated"));
+            assert!(!capacity.is_configured("qwen4-standard"));
+            let inference = ManagedInference::serving(vec![
+                (
+                    "qwen4-abliterated",
+                    config.provider.clone(),
+                    Arc::new(OpenGate) as Arc<dyn InferenceGate>,
+                ),
+                (
+                    "qwen4-standard",
+                    config.provider.clone().for_model("local-qwen4-standard"),
+                    Arc::new(OpenGate),
+                ),
+            ]);
+            let routes = Arc::new(EngineRoutes::launched(inference, capacity));
+            routes.health().launched(
+                &AppliedCapacity {
+                    schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+                    applied_at_ms: MEASURED_AT,
+                    backend: "omlx".into(),
+                    model: "qwen4-abliterated".into(),
+                    receipt_digest: None,
+                    context_tokens: 262_144,
+                    instances: 1,
+                    automatic: true,
+                    reason: "fixture".into(),
+                    models: Vec::new(),
+                },
+                None,
+            );
+            let chats = ChatInference {
+                journal: journal.clone(),
+                models: config.chat_models.clone(),
+                default_reasoning: config.request_options.reasoning,
+                thinking: Arc::default(),
+                context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
+                provider: config.provider.clone(),
+                admission: Arc::new(Semaphore::new(1)),
+                managed: Some(routes.clone()),
+                external: None,
+                default_model: None,
+            };
+            let mut preferences = chats.preferences(standard).await.unwrap();
+            chats
+                .apply(
+                    &mut preferences,
+                    ChatModelChange::Model("qwen4-standard".into()),
+                )
+                .unwrap();
+            journal
+                .call(move |store| store.set_chat_model_preferences(standard, preferences, 1))
+                .await
+                .unwrap();
+            // Each error comes from a run of its own, so each would count.
+            let fail = |session: SessionId| {
+                let chats = &chats;
+                async move {
+                    let Routing::Ready(route) = chats
+                        .route(session, Some(RunId::new()), false)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("the chat routes");
+                    };
+                    let error = ModelError::new(ErrorKind::MemoryAdmission, "guard");
+                    route.gate.unwrap().capacity_error(100_000, &error);
+                }
+            };
+
+            fail(standard).await;
+            fail(standard).await;
+            assert_eq!(routes.health().cap(), None);
+            assert!(routes.health().record().unwrap().errors.is_empty());
+            assert_eq!(routed(&chats, default).await, Some((262_144, 262_144)));
+            assert_eq!(routed(&chats, standard).await, Some((262_144, 262_144)));
+
+            fail(default).await;
+            fail(default).await;
+            assert_eq!(routes.health().cap(), Some(90_000));
+            assert_eq!(routes.health().record().unwrap().errors.len(), 2);
+            assert_eq!(routed(&chats, default).await, Some((90_000, 90_000)));
+            assert_eq!(routed(&chats, standard).await, Some((262_144, 262_144)));
             worker.abort();
         }
     }

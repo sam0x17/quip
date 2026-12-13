@@ -1,5 +1,5 @@
 use quip_types::{
-    models::{older_build_state, older_service_state},
+    models::{older_build_state, older_pause_state, older_service_state},
     *,
 };
 use serde_json::json;
@@ -40,6 +40,17 @@ fn model_commands_have_stable_wire_forms() {
     round_trip(
         &ModelCommand::Cancel { job: job_id() },
         json!({"type": "cancel", "data": {"job": JOB}}),
+    );
+    // Pausing came later inside the same family: a daemon from before it
+    // cannot read these and refuses them unread, which clients show as
+    // `older_pause_state`.
+    round_trip(
+        &ModelCommand::Pause { job: job_id() },
+        json!({"type": "pause", "data": {"job": JOB}}),
+    );
+    round_trip(
+        &ModelCommand::Resume { job: job_id() },
+        json!({"type": "resume", "data": {"job": JOB}}),
     );
     round_trip(
         &ModelCommand::Install(ModelInstallRequest {
@@ -187,6 +198,7 @@ fn every_phase_has_its_wire_name_and_the_finished_ones_are_marked() {
         (ModelJobPhase::Failed, true),
         (ModelJobPhase::Cancelled, true),
         (ModelJobPhase::NeedsTerminal, true),
+        (ModelJobPhase::Paused, false),
     ] {
         assert_eq!(serde_json::to_value(phase).unwrap(), json!(phase.as_str()));
         assert_eq!(phase.is_finished(), finished, "{phase:?}");
@@ -213,6 +225,29 @@ fn progress_reads_as_one_line() {
         ..job
     };
     assert_eq!(queued.progress_line(), "12.3 GB of 62.1 GB");
+    // A paused job has no rate or ETA, and lists name it with how far it
+    // is.
+    let paused = ModelJob {
+        phase: ModelJobPhase::Paused,
+        ..queued.clone()
+    };
+    assert_eq!(paused.progress_line(), "12.3 GB of 62.1 GB");
+    assert_eq!(paused.short_state(), "paused 19%");
+    assert_eq!(queued.short_state(), "queued");
+    assert_eq!(downloading().short_state(), "downloading 19%");
+    assert_eq!(verifying.short_state(), "verifying 16%");
+    let empty = ModelJob {
+        progress: ModelJobProgress::default(),
+        ..paused
+    };
+    assert_eq!(empty.percent(), 0);
+    let state = older_pause_state();
+    assert!(
+        state.contains("older than pausing model installs"),
+        "{state}"
+    );
+    assert!(state.contains("quip restart"), "{state}");
+    assert!(state.contains("quip model cancel JOB"), "{state}");
     let state = older_service_state(Some("qwen4-standard"));
     assert!(state.contains("older than model installs"), "{state}");
     assert!(state.contains("quip restart"), "{state}");

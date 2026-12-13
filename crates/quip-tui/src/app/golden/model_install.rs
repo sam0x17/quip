@@ -4,7 +4,8 @@
 //! the footer and `/model` while the job runs in the background, and the
 //! notice a service from before model installs leaves. The confirmation on
 //! Linux names the quantization, and a disk too full for the download in
-//! the warning color.
+//! the warning color. A paused job's screen offers Resume, and the footer
+//! says the job is paused.
 
 use super::{Goldens, models::attached};
 use crate::{
@@ -159,6 +160,17 @@ fn model_install_screens_match_their_goldens() {
         );
         app.command("/model install qwen4-standard", &actions);
         goldens.check("model-install-12-linux-short-disk", &mut app, width, height);
+
+        // A job paused with `quip model pause`: Resume and Done, and once
+        // the screen is kept in the background, the footer.
+        let (mut app, _) = installing(ModelJobPhase::Paused, &actions);
+        goldens.check("model-install-13-paused", &mut app, width, height);
+        press(&mut app, KeyCode::Esc, &actions);
+        press(&mut app, KeyCode::Down, &actions);
+        press(&mut app, KeyCode::Down, &actions);
+        press(&mut app, KeyCode::Enter, &actions);
+        app.status.clear();
+        goldens.check("model-install-14-paused-footer", &mut app, width, height);
     }
     goldens.finish("model-install");
 }

@@ -519,8 +519,9 @@ impl Modal {
 
     /// Opens the Model row's list on `model`, for Use for all agents after
     /// `/model` installed it. Enter there chooses it for the draft, and the
-    /// save switches every agent to it, restarting the service. Without a
-    /// list, as without a managed engine, the main page shows the row.
+    /// save makes it every agent's default from the next turn, without a
+    /// restart. Without a list, as without a managed engine, the main page
+    /// shows the row.
     pub(super) fn open_model(&mut self, model: &str) {
         self.selected = self.main_index(MainRow::Model);
         if self.draft.managed_omlx.is_none() || self.model_choice_count() == 0 {
@@ -923,6 +924,20 @@ impl Modal {
                 | MainRow::AutoUpdate
                 | MainRow::AutoRetry => unreachable!(),
             },
+            // A model that is not installed is not served: `/model`
+            // installs it. The saved model stays choosable whatever its
+            // files say, so a draft can go back to it.
+            Mode::Model
+                if self.draft.managed_omlx.is_some()
+                    && !self.models[self.selected].installed
+                    && self.original.model_alias.as_deref()
+                        != Some(self.models[self.selected].id) =>
+            {
+                self.error = Some(format!(
+                    "{} is not installed. Install it from /model, then choose it here.",
+                    self.models[self.selected].name
+                ));
+            }
             Mode::Model if self.draft.managed_omlx.is_some() => {
                 let mut candidate = self.draft.clone();
                 candidate.model_alias = Some(self.models[self.selected].id.into());
@@ -1482,6 +1497,8 @@ impl Modal {
                     " (saved)"
                 } else if self.draft.model_alias.as_deref() == Some(entry.id) {
                     " (selected)"
+                } else if !entry.installed {
+                    " · Install it from /model"
                 } else {
                     ""
                 };
@@ -2398,8 +2415,8 @@ impl super::App {
     }
 
     /// Use for all agents after `/model` installed `model`: opens
-    /// `/settings` on the Model row with it selected, whose save switches
-    /// every agent to it and restarts the service, and says whether it
+    /// `/settings` on the Model row with it selected, whose save makes it
+    /// every agent's default from the next turn, and says whether it
     /// opened. When it did not, the status says why.
     pub(super) fn open_settings_model(&mut self, model: &str) -> bool {
         self.open_settings();
@@ -2500,6 +2517,8 @@ mod tests {
         hardware_probe: Option<String>,
         overview: Overview,
         session: Arc<HostSession>,
+        /// `/model` installed the second model.
+        standard_installed: bool,
     }
 
     struct HostSession {
@@ -2517,10 +2536,12 @@ mod tests {
                     ModelSummary {
                         id: "qwen4-abliterated",
                         name: "Qwen4 35B A3B Uncensored (8-bit)",
+                        installed: true,
                     },
                     ModelSummary {
                         id: "qwen4-standard",
                         name: "Qwen4 35B A3B Standard (8-bit)",
+                        installed: self.standard_installed,
                     },
                 ],
                 max_instances: self.max_instances,
@@ -2596,6 +2617,7 @@ mod tests {
                 probed: Mutex::new(Vec::new()),
                 fail,
             }),
+            standard_installed: true,
         };
         let modal = Modal::open(&host, &paths, None).unwrap();
         (host, modal)
@@ -2733,6 +2755,52 @@ mod tests {
         assert_eq!(
             option(&modal, MainRow::IdleUnload),
             "Unload after idle: never"
+        );
+        assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    /// The Model row offers the installed models (design section 7.5): one
+    /// `/model` has not installed is marked and refused, and the draft
+    /// keeps its model.
+    #[test]
+    fn the_model_row_marks_and_refuses_a_model_that_is_not_installed() {
+        let (mut host, _) = fixture(false);
+        host.initial.model_alias = Some("qwen4-abliterated".into());
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::MIN,
+            automatic: true,
+            idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
+        });
+        host.standard_installed = false;
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        select_row(&mut modal, MainRow::Model);
+        assert_eq!(
+            modal.model_options(),
+            [
+                "Qwen4 35B A3B Uncensored (8-bit) (saved)",
+                "Qwen4 35B A3B Standard (8-bit) · Install it from /model",
+            ]
+        );
+        select(&mut modal, 1);
+        assert!(matches!(modal.mode, Mode::Model));
+        assert_eq!(
+            modal.draft.model_alias.as_deref(),
+            Some("qwen4-abliterated")
+        );
+        assert_eq!(
+            modal.error.as_deref(),
+            Some(
+                "Qwen4 35B A3B Standard (8-bit) is not installed. Install it from /model, then \
+                 choose it here."
+            )
+        );
+        // The saved model stays choosable.
+        select(&mut modal, 0);
+        assert_eq!(
+            modal.draft.model_alias.as_deref(),
+            Some("qwen4-abliterated")
         );
         assert!(host.session.saved.lock().unwrap().is_empty());
     }

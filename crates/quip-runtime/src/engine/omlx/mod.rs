@@ -16,7 +16,7 @@ pub(crate) mod tests;
 pub(crate) use config::validate_preferences;
 pub use config::{OmlxConfig, PreparedOmlx, maximum_instances_for_memory};
 pub(crate) use config::{capacity_preset_digest, output_tokens};
-pub(crate) use managed::ManagedInference;
+pub(crate) use managed::{ManagedInference, installed_models};
 pub use managed::{ManagedOmlxPlan, maximum_instances};
 pub use probe::{OmlxLoad, OmlxOracle};
 #[cfg(any(
@@ -29,8 +29,9 @@ pub use verified_model::{
     ready_model_path, record_verified_model, verified_model_path, verify_model_for_setup,
 };
 
+use super::residency::UnloadError;
 pub(crate) use http::Control as LocalOmlxControl;
-use http::Control;
+use http::{Control, UnloadAnswer};
 use quip_models::EndpointConfig;
 use rustix::{
     fs::{Mode, OFlags},
@@ -105,6 +106,10 @@ pub enum OmlxError {
     AdmissionClosed,
     #[error("oMLX has admitted, active, queued, or loading inference")]
     Busy,
+    /// oMLX answered an unload with a status that is neither success nor a
+    /// wait, such as a key its admin routes reject.
+    #[error("oMLX refused to unload the model (HTTP {0})")]
+    UnloadRefused(u16),
     #[error("timed out stopping the managed oMLX child")]
     ShutdownTimeout,
 }
@@ -133,6 +138,11 @@ struct AdmissionState {
     address: SocketAddrV4,
     api_key: String,
     aliases: Vec<String>,
+    /// The catalog model each alias serves, in the same order.
+    models: Vec<String>,
+    /// The instance directory of each alias, which oMLX's admin routes name
+    /// the model by, in the same order.
+    directories: Vec<String>,
 }
 
 /// Use one lease for the entire model operation, including any queued work,
@@ -149,6 +159,21 @@ pub struct OmlxLease {
 impl OmlxAdmission {
     pub fn aliases(&self) -> &[String] {
         &self.0.aliases
+    }
+
+    /// The catalog model each alias serves, in the order of
+    /// [`Self::aliases`].
+    pub fn models(&self) -> &[String] {
+        &self.0.models
+    }
+
+    /// What unloads a model of this generation: oMLX's admin route for each
+    /// of its instance directories, with the generation's key.
+    pub(crate) fn unloader(&self) -> Result<OmlxUnloader, OmlxError> {
+        Ok(OmlxUnloader {
+            control: Control::new(self.0.address, &self.0.api_key)?,
+            admission: self.clone(),
+        })
     }
 
     pub fn try_acquire(&self, slot: usize) -> Result<OmlxLease, OmlxError> {
@@ -200,6 +225,41 @@ pub struct OmlxEngine {
 }
 
 pub(crate) struct OmlxShutdownPermit(OwnedRwLockWriteGuard<()>);
+
+/// Unloads one model of a generation explicitly, so the next model loads
+/// into the memory it held instead of beside it.
+pub(crate) struct OmlxUnloader {
+    control: Control,
+    admission: OmlxAdmission,
+}
+
+impl OmlxUnloader {
+    /// Unload every instance of `model`, and answer once oMLX has freed all
+    /// of them. An instance oMLX does not have loaded is already unloaded,
+    /// and a stopping or stopped engine holds no model.
+    pub(crate) async fn unload(&self, model: &str) -> Result<(), UnloadError> {
+        let state = &self.admission.0;
+        // A stopping engine unloads everything; the lease keeps it from
+        // stopping while the request is sent.
+        let Ok(_lease) = state.transition.clone().try_read_owned() else {
+            return Ok(());
+        };
+        if !state.open.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut pending = None;
+        for (served, directory) in state.models.iter().zip(&state.directories) {
+            if served == model {
+                match self.control.unload(directory).await {
+                    Ok(UnloadAnswer::Freed) => {}
+                    Ok(UnloadAnswer::Pending(reason)) => pending = Some(reason),
+                    Err(error) => return Err(UnloadError::Failed(error.to_string())),
+                }
+            }
+        }
+        pending.map_or(Ok(()), |reason| Err(UnloadError::Pending(reason.into())))
+    }
+}
 
 impl PreparedOmlx {
     /// Start a dedicated patched oMLX from an explicitly provisioned virtualenv.
@@ -285,6 +345,8 @@ impl OmlxEngine {
                 address,
                 api_key: prepared.api_key.clone(),
                 aliases: prepared.aliases.clone(),
+                models: prepared.models.clone(),
+                directories: prepared.directories.clone(),
             })),
             probe: None,
         };

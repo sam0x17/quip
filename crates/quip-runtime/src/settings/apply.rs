@@ -104,6 +104,17 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("images.auto_resize", ApplyClass::Unused),
 ];
 
+/// Rows that apply only while the execution settings before and after a
+/// change use one mode, named as `[execution] mode` names it. Each replaces
+/// the class `APPLY_CLASSES` gives its path and the keys below it.
+pub const MODE_CLASSES: &[(&str, &str, ApplyClass)] = &[
+    // A managed oMLX engine serves every installed model, so chats without a
+    // model of their own take a new default at their next turn. Managed
+    // llama.cpp serves one model and an external endpoint lists its models
+    // when the daemon starts, so both keep `execution`'s class.
+    ("managed_omlx", "execution.model", ApplyClass::NextTurn),
+];
+
 /// The table entry for `path`, if one covers it.
 fn explicit_class(path: &[String]) -> Option<ApplyClass> {
     APPLY_CLASSES
@@ -116,9 +127,34 @@ fn explicit_class(path: &[String]) -> Option<ApplyClass> {
         .map(|(_, class)| *class)
 }
 
-/// The class of a settings path given as keys.
+/// The class of a settings path given as keys, whatever the execution mode.
 pub fn class_of(path: &[String]) -> ApplyClass {
     explicit_class(path).unwrap_or(ApplyClass::DaemonStart)
+}
+
+/// The class of a settings path given as keys, when the execution settings
+/// on both sides of the change use `mode`: a row of [`MODE_CLASSES`] for
+/// that mode that covers the path, else [`class_of`]'s.
+pub fn class_in(path: &[String], mode: Option<&str>) -> ApplyClass {
+    let covers = |prefix: &str| {
+        let prefix: Vec<&str> = prefix.split('.').collect();
+        prefix.len() <= path.len() && prefix.iter().zip(path).all(|(key, part)| key == part)
+    };
+    mode.and_then(|mode| {
+        MODE_CLASSES
+            .iter()
+            .filter(|(row, prefix, _)| *row == mode && covers(prefix))
+            .max_by_key(|(_, prefix, _)| prefix.split('.').count())
+            .map(|(_, _, class)| *class)
+    })
+    .unwrap_or_else(|| class_of(path))
+}
+
+/// The execution mode both settings use, as `[execution] mode` names it,
+/// or `None` when a change moves to another mode.
+fn shared_mode(before: &Settings, after: &Settings) -> Option<&'static str> {
+    let (before, after) = (before.execution.mode(), after.execution.mode());
+    (before == after).then_some(before)
 }
 
 /// One changed leaf. `path` is a dotted TOML key, quoted where needed.
@@ -173,6 +209,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         pirate_face_fallback: _,
         default_project_trust: _,
     } = after;
+    let mode = shared_mode(before, after);
     let before = settings_for_merge(before)?;
     let after = settings_for_merge(after)?;
     let mut changes = Vec::new();
@@ -180,7 +217,12 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         &mut Vec::new(),
         Some(before.as_item()),
         Some(after.as_item()),
-        &mut changes,
+        &mut |path| {
+            changes.push(SettingsChange {
+                path: render(path),
+                class: class_in(path, mode),
+            });
+        },
     );
     Ok(changes)
 }
@@ -217,7 +259,7 @@ fn diff(
     path: &mut Vec<String>,
     before: Option<&Item>,
     after: Option<&Item>,
-    changes: &mut Vec<SettingsChange>,
+    record: &mut impl FnMut(&[String]),
 ) {
     let tables = (
         before.map(Item::as_table_like),
@@ -226,7 +268,7 @@ fn diff(
     let (before_table, after_table) = match tables {
         (Some(None), _) | (_, Some(None)) => {
             if before.map(rendered) != after.map(rendered) {
-                record(path, changes);
+                record(path);
             }
             return;
         }
@@ -248,17 +290,10 @@ fn diff(
             path,
             before_table.and_then(|table| table.get(key)),
             after_table.and_then(|table| table.get(key)),
-            changes,
+            record,
         );
         path.pop();
     }
-}
-
-fn record(path: &[String], changes: &mut Vec<SettingsChange>) {
-    changes.push(SettingsChange {
-        path: render(path),
-        class: class_of(path),
-    });
 }
 
 /// Whether two dotted keys name the same setting, however each quotes its
@@ -811,6 +846,93 @@ untrusted_content = "prompt"
         );
         assert_eq!(activation(&found), "client");
         assert!(restart_pending(&before, &after).unwrap().is_empty());
+    }
+
+    /// A managed oMLX engine serves every installed model, so its default
+    /// model applies at the next turn. Managed llama.cpp and an external
+    /// endpoint still read it at startup, as does a change of mode, and the
+    /// rest of a managed oMLX `[execution]` keeps its class.
+    #[test]
+    fn the_default_model_applies_at_the_next_turn_only_on_managed_omlx() {
+        use crate::settings::{
+            ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
+        };
+        let path = |text: &str| -> Vec<String> { text.split('.').map(str::to_owned).collect() };
+        assert_eq!(
+            class_in(&path("execution.model"), Some("managed_omlx")),
+            ApplyClass::NextTurn
+        );
+        for mode in [None, Some("managed_llama_cpp"), Some("external_qwen")] {
+            assert_eq!(
+                class_in(&path("execution.model"), mode),
+                ApplyClass::DaemonStart,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            class_in(&path("execution.instances"), Some("managed_omlx")),
+            ApplyClass::DaemonStart
+        );
+        assert_eq!(
+            class_in(&path("system_prompt"), Some("managed_omlx")),
+            ApplyClass::NextTurn
+        );
+        assert_eq!(class_of(&path("execution.model")), ApplyClass::DaemonStart);
+
+        let omlx = |model: &str, instances: Option<u32>| {
+            let mut managed = ManagedOmlxSettings::new("/venv/bin/python".into());
+            managed.model = model.into();
+            managed.instances = instances.and_then(std::num::NonZeroU32::new);
+            Settings {
+                execution: ExecutionSettings::ManagedOmlx(managed),
+                ..Settings::default()
+            }
+        };
+        let before = omlx("qwen4-abliterated", None);
+        let after = omlx("qwen4-standard", None);
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(paths(&found), [("execution.model", ApplyClass::NextTurn)]);
+        assert_eq!(activation(&found), "next_turn");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+        assert!(applies_live(&found[0], true));
+        assert!(!applies_live(&found[0], false));
+        // The instance count still waits for the daemon to start.
+        let both = omlx("qwen4-standard", Some(2));
+        assert_eq!(
+            restart_pending(&before, &both).unwrap(),
+            ["execution.instances"]
+        );
+
+        let llama = |model: &str| Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+                model: model.into(),
+                ..ManagedLlamaSettings::default()
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(
+            restart_pending(&llama("qwen4-abliterated"), &llama("qwen4-standard")).unwrap(),
+            ["execution.model"]
+        );
+        let external = |model: &str| Settings {
+            execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                model: model.into(),
+                ..ExternalQwenSettings::default()
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(
+            restart_pending(&external("local-qwen4"), &external("other")).unwrap(),
+            ["execution.model"]
+        );
+        // Moving to managed oMLX restarts, the model with the rest.
+        let moved = changes(&external("local-qwen4"), &after).unwrap();
+        assert!(
+            moved
+                .iter()
+                .all(|change| change.class == ApplyClass::DaemonStart)
+        );
+        assert!(moved.iter().any(|change| change.path == "execution.model"));
     }
 
     #[test]

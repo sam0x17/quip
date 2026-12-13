@@ -22,6 +22,7 @@ fn applied(receipt: Option<String>, context_tokens: u64) -> AppliedCapacity {
         instances: 1,
         automatic: true,
         reason: "measured on 2026-12-09".into(),
+        models: Vec::new(),
     }
 }
 

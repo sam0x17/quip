@@ -28,6 +28,16 @@ journal format or the library APIs.
   a running service, `quip model install` downloads in the terminal, or with
   `--detach` says so and exits 8. An installed model is used by choosing it
   in `/settings` on the Model row.
+- `quip model pause JOB` pauses a model install job: it keeps the files
+  downloaded so far, lets the next queued model download, and stays paused
+  when the Quip service restarts until `quip model resume JOB` continues it.
+  `quip model install` resumes its model's paused job.
+- `quip status` adds `data.models`, and at a terminal a Models block, while a
+  model install job has not ended, with each job's state and progress.
+- `quip model list` and `quip model available` show each model's unfinished
+  install job, with a running download's progress, from the Quip service when
+  it answers and from its records otherwise. `--json` adds `service` and each
+  model's `job`, in the same shape either way.
 - `/model` installs curated models through the Quip service. Enter on an
   Available row, or `/model install ID`, opens **Install model** with the
   model's ID, repository and commit, its license (`Apache-2.0` for both
@@ -57,6 +67,40 @@ journal format or the library APIs.
   while a chat is open. An older service keeps the earlier Enter, which
   copies the command, and says the service is older. The protocol is
   unchanged.
+- On a Mac, the managed oMLX engine serves every installed curated model, so
+  a chat can switch to `qwen4-standard` in `/model` while another stays on
+  `qwen4-abliterated`. Each start of the engine stages the configured model
+  as before and each other installed model with one instance, the alias
+  `local-ID` and the context ceiling of its own capacity receipt, or the
+  conservative fallback without one. The engine keeps one model loaded at a
+  time: a request for another model waits, shown as `Loading the model…` and
+  `• loading MODEL` on the path line, until the loaded model has no request
+  in flight, and Quip then unloads it before the other model loads. If oMLX
+  does not free the loaded model, it stays loaded and the waiting turn is
+  blocked with a state that says so, instead of loading both. The loaded
+  model is preferred for up to two minutes, and a chat between two of its
+  requests keeps it for ten seconds, so two chats on two models take turns
+  in bursts. Each local model row says whether a measurement sets its
+  ceiling and whether the engine has it loaded (`local`, additive; the
+  protocol stays at 11), and `capacity/applied.json` records each other
+  model's limits, in schema version 2 only while the engine serves more than
+  one model.
+- On a Mac, a model installed while the managed oMLX engine runs joins it
+  without a restart. `/model` lists it as soon as the install finishes, and
+  the engine starts a generation that serves it at a drain point: when
+  nothing runs on it and no model is loaded, or when a chat asks for the new
+  model, whose turn shows `Waiting for the engine…` meanwhile. Busy chats
+  delay the swap by two minutes at most; then new requests wait while the
+  requests in flight finish. Other chats keep their turns, and their next
+  request reloads their model. The model `/settings` saves as the default
+  applies to new chats and to chats without a model of their own from their
+  next turn, with no restart: `execution.model` is `next_turn` while the
+  settings stay on managed oMLX, and `quip settings show --json` lists that
+  row with its `mode`. The `/settings` Model row offers the installed
+  models and marks the others `Install it from /model`; it no longer
+  downloads one itself, and `quip setup --model ID` reuses an earlier
+  install's copy. Managed llama.cpp on Linux still restarts to change the
+  model.
 - Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
   or `"all"`, every GPU that can run the model, including one added later;
   otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set

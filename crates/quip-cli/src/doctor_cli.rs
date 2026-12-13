@@ -608,7 +608,7 @@ fn record_checks(report: &mut Report, checks: Vec<provider_cli::ProviderCheck>, 
 fn reserved_ids(report: &mut Report, paths: &RuntimePaths, enabled: EnabledProviders) {
     let Ok(catalog) = SettingsStore::open(&paths.config)
         .and_then(|store| store.load())
-        .and_then(|snapshot| snapshot.settings.chat_model_catalog(&paths.state))
+        .and_then(|snapshot| snapshot.settings.chat_model_catalog(paths))
     else {
         return;
     };

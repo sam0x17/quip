@@ -46,7 +46,7 @@ const MODEL: &str = "qwen4-standard";
 const OTHER: &str = "qwen4-abliterated";
 const PLENTY: u64 = 50 << 30;
 const TOTAL: u64 = 300 + WEIGHTS_BYTES as u64;
-/// Weights bytes a paused transfer sends before it pauses.
+/// Weights bytes a stalled transfer sends before it stalls.
 const SENT: usize = 100_000;
 /// The bound for one fixture operation.
 const DEFAULT: Duration = Duration::from_secs(10);
@@ -249,6 +249,22 @@ async fn cancel(service: &ModelService, id: ModelJobId) -> ModelJob {
     ))
 }
 
+async fn pause(service: &ModelService, id: ModelJobId) -> ModelJob {
+    job(reply(
+        bounded(service.handle(ModelCommand::Pause { job: id }))
+            .await
+            .unwrap(),
+    ))
+}
+
+async fn resume(service: &ModelService, id: ModelJobId) -> ModelJob {
+    job(reply(
+        bounded(service.handle(ModelCommand::Resume { job: id }))
+            .await
+            .unwrap(),
+    ))
+}
+
 async fn list(service: &ModelService, since_revision: Option<u64>) -> ModelReply {
     reply(
         service
@@ -293,9 +309,9 @@ async fn settled(service: &ModelService, id: ModelJobId) -> ModelJob {
     .await
 }
 
-/// Waits until the weights transfer has sent [`SENT`] bytes and paused.
-async fn paused(service: &ModelService, id: ModelJobId) -> ModelJob {
-    until(service, id, "the transfer pauses", |job| {
+/// Waits until the weights transfer has sent [`SENT`] bytes and stalled.
+async fn stalled(service: &ModelService, id: ModelJobId) -> ModelJob {
+    until(service, id, "the transfer stalls", |job| {
         job.phase == ModelJobPhase::Downloading && job.progress.present_bytes >= 300 + SENT as u64
     })
     .await
@@ -337,6 +353,15 @@ async fn a_model_installs_from_hugging_face_and_installing_it_again_downloads_no
             .next_step
             .as_deref()
             .is_some_and(|step| step.contains("/settings on the Model row")),
+        "{installed:#?}"
+    );
+    // A Mac's managed engine also offers it in /model while it runs.
+    assert_eq!(
+        installed
+            .next_step
+            .as_deref()
+            .is_some_and(|step| step.contains("pick it in /model")),
+        cfg!(target_os = "macos"),
         "{installed:#?}"
     );
     assert_eq!(installed.progress.present_bytes, TOTAL);
@@ -492,7 +517,7 @@ async fn a_cancel_keeps_the_partial_files_and_the_next_install_continues_from_th
     fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
     let service = fixture.start(FakeDisk::free(PLENTY)).await;
     let id = install(&service, request(MODEL)).await.id;
-    paused(&service, id).await;
+    stalled(&service, id).await;
 
     let cancelled = cancel(&service, id).await;
     assert_eq!(cancelled.phase, ModelJobPhase::Cancelled, "{cancelled:#?}");
@@ -535,6 +560,347 @@ async fn a_cancel_keeps_the_partial_files_and_the_next_install_continues_from_th
     service.shutdown().await;
 }
 
+/// A paused job keeps its verified and partial files and gives the one
+/// download slot to the next job. It stays paused when the service
+/// restarts, an install of its model gets it back as it is, and it
+/// continues from its files only when resumed.
+#[tokio::test]
+async fn a_paused_job_lets_the_next_one_run_and_continues_only_when_resumed() {
+    let fixture = fixture().await;
+    let weights = Hub::path(MODEL, WEIGHTS);
+    fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let id = install(&service, request(MODEL)).await.id;
+    stalled(&service, id).await;
+    let other = install(&service, request(OTHER)).await;
+    assert_eq!(
+        other.message,
+        "Waiting for Fixture qwen4-standard to finish; one model downloads at a time."
+    );
+
+    let held = pause(&service, id).await;
+    assert_eq!(held.phase, ModelJobPhase::Paused, "{held:#?}");
+    let kept = 300 + SENT as u64;
+    assert_eq!(held.progress.present_bytes, kept);
+    assert_eq!(held.progress.bytes_per_second, 0);
+    assert_eq!(held.progress.eta_seconds, None);
+    assert_eq!(fixture.present(MODEL), kept);
+    assert_eq!(
+        held.message,
+        format!(
+            "Paused. {} of Fixture qwen4-standard is kept in {}.",
+            models::human_bytes(kept),
+            fixture.destination(MODEL).display()
+        )
+    );
+    assert_eq!(
+        held.next_step.as_deref(),
+        Some(
+            "quip model resume qwen4-standard continues it from the files already downloaded; \
+             quip model cancel qwen4-standard ends it."
+        )
+    );
+    assert_eq!(record(&fixture.paths, &held)["job"]["phase"], "paused");
+    assert_eq!(
+        pause(&service, id).await,
+        held,
+        "a second pause changes nothing"
+    );
+
+    // The slot is free: the next model installs while the first waits.
+    let other = settled(&service, other.id).await;
+    assert_eq!(other.phase, ModelJobPhase::Installed, "{other:#?}");
+    fixture.assert_files(OTHER);
+    assert_eq!(service.job(id).unwrap(), held);
+    // An install of the model gets the paused job back, still paused.
+    let again = install(&service, request(MODEL)).await;
+    assert_eq!((again.id, again.phase), (id, ModelJobPhase::Paused));
+    service.shutdown().await;
+
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    // The worker has had its chance to pick the job up: it stays paused.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let ModelReply::Jobs(listed) = list(&service, None).await else {
+        panic!("expected the jobs");
+    };
+    assert_eq!(listed.jobs[1], held, "paused across the restart");
+    assert_eq!(fixture.hub.requests_for(&weights).len(), 1);
+
+    let resumed = resume(&service, id).await;
+    assert_eq!(resumed.id, id);
+    assert!(
+        matches!(
+            resumed.phase,
+            ModelJobPhase::Queued
+                | ModelJobPhase::Checking
+                | ModelJobPhase::Downloading
+                | ModelJobPhase::Verifying
+                | ModelJobPhase::Installed
+        ),
+        "{resumed:#?}"
+    );
+    let job = settled(&service, id).await;
+    assert_eq!(job.phase, ModelJobPhase::Installed, "{job:#?}");
+    let requests = fixture.hub.requests_for(&weights);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(resumed_from(&requests[1]), SENT as u64);
+    fixture.assert_files(MODEL);
+    // Resuming a job that is not paused changes nothing.
+    assert_eq!(resume(&service, id).await, job);
+    service.shutdown().await;
+}
+
+/// A queued job pauses at once and is not started while paused; a resumed
+/// one says what it waits for; a paused job can be cancelled.
+#[tokio::test]
+async fn a_queued_job_pauses_at_once_and_a_paused_one_can_be_cancelled() {
+    let fixture = fixture().await;
+    let weights = Hub::path(MODEL, WEIGHTS);
+    fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let first = install(&service, request(MODEL)).await.id;
+    stalled(&service, first).await;
+    let second = install(&service, request(OTHER)).await.id;
+
+    let held = pause(&service, second).await;
+    assert_eq!(held.phase, ModelJobPhase::Paused, "{held:#?}");
+    assert_eq!(held.message, "Paused.");
+    assert_eq!(
+        held.next_step.as_deref(),
+        Some(
+            "quip model resume qwen4-abliterated continues it; quip model cancel \
+             qwen4-abliterated ends it."
+        )
+    );
+    // A new install waits for the running job, not the paused one.
+    let resumed = resume(&service, second).await;
+    assert_eq!(resumed.phase, ModelJobPhase::Queued);
+    assert_eq!(
+        resumed.message,
+        "Waiting for Fixture qwen4-standard to finish; one model downloads at a time."
+    );
+    assert_eq!(pause(&service, second).await.phase, ModelJobPhase::Paused);
+
+    // The running job ends; the paused one does not start.
+    assert_eq!(
+        cancel(&service, first).await.phase,
+        ModelJobPhase::Cancelled
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(service.job(second).unwrap().phase, ModelJobPhase::Paused);
+    assert!(
+        fixture
+            .hub
+            .http
+            .requests()
+            .iter()
+            .all(|request| request.path().starts_with("/qwen4-standard/")),
+        "the paused model downloads nothing"
+    );
+
+    let cancelled = cancel(&service, second).await;
+    assert_eq!(cancelled.phase, ModelJobPhase::Cancelled, "{cancelled:#?}");
+    assert_eq!(cancelled.message, "Cancelled.");
+    // A finished job is answered as it is.
+    assert_eq!(pause(&service, second).await, cancelled);
+    assert_eq!(resume(&service, second).await, cancelled);
+    service.shutdown().await;
+}
+
+/// Waits until a plan of a held model waits for the hold to end.
+async fn plan_waits(fixture: &Fixture) {
+    bounded_for(DEFAULT, "a plan to wait for the hold", async {
+        while fixture.source.held_plans() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// A resume that comes while the pause of a queued job is still being
+/// settled stands: the pause leaves the job queued, and it installs once
+/// the running job ends.
+#[tokio::test]
+async fn a_resume_while_a_queued_job_pauses_stands() {
+    let fixture = fixture().await;
+    fixture
+        .hub
+        .fault(&Hub::path(MODEL, WEIGHTS), Fault::Pause(SENT, STALL));
+    fixture
+        .hub
+        .fault(&Hub::path(OTHER, WEIGHTS), Fault::Pause(SENT, STALL));
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    // A job with files kept, queued behind a running one.
+    let id = install(&service, request(MODEL)).await.id;
+    stalled(&service, id).await;
+    assert_eq!(pause(&service, id).await.phase, ModelJobPhase::Paused);
+    let other = install(&service, request(OTHER)).await.id;
+    stalled(&service, other).await;
+    assert_eq!(resume(&service, id).await.phase, ModelJobPhase::Queued);
+
+    // The pause counts the kept files on a blocking thread, which waits
+    // here until the resume has come.
+    let held = fixture.source.hold_plans(MODEL);
+    let pausing = tokio::spawn({
+        let service = service.clone();
+        async move { pause(&service, id).await }
+    });
+    plan_waits(&fixture).await;
+    assert_eq!(service.job(id).unwrap().phase, ModelJobPhase::Paused);
+    let resumed = resume(&service, id).await;
+    assert_eq!(resumed.phase, ModelJobPhase::Queued, "{resumed:#?}");
+    drop(held);
+    let paused = bounded(pausing).await.unwrap();
+    assert_eq!(paused.phase, ModelJobPhase::Queued, "{paused:#?}");
+    let job = service.job(id).unwrap();
+    assert_eq!(
+        (job.phase, &job.message),
+        (ModelJobPhase::Queued, &resumed.message),
+        "the resume stands"
+    );
+    assert_eq!(record(&fixture.paths, &job)["job"]["phase"], "queued");
+
+    // It runs once the running job ends, from the files already downloaded.
+    assert_eq!(
+        cancel(&service, other).await.phase,
+        ModelJobPhase::Cancelled
+    );
+    let job = settled(&service, id).await;
+    assert_eq!(job.phase, ModelJobPhase::Installed, "{job:#?}");
+    fixture.assert_files(MODEL);
+    service.shutdown().await;
+}
+
+/// A resume that comes while the pause of a running job is still being
+/// settled stands: the pause answers without stopping the run the resume
+/// started, nor pausing the job when that run waits for its lock again.
+#[tokio::test]
+async fn a_resume_while_a_running_job_pauses_stands() {
+    let fixture = fixture().await;
+    let weights = Hub::path(MODEL, WEIGHTS);
+    fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let id = install(&service, request(MODEL)).await.id;
+    stalled(&service, id).await;
+
+    // The stopped run counts the kept files, settles the job paused, writes
+    // it and only then lets it go. The count waits here until the job's
+    // writes are held, and those until the resume has come.
+    let held = fixture.source.hold_plans(MODEL);
+    let pausing = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(ModelCommand::Pause { job: id }).await }
+    });
+    plan_waits(&fixture).await;
+    // The run has let the model's lock go: `quip model download` takes it,
+    // so the run the resume starts waits for it.
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let lock = store.lock_model_download(MODEL).unwrap();
+    let (locked, writes_held) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let writes = std::thread::spawn({
+        let service = service.clone();
+        move || {
+            let _saving = service.0.saving.lock().unwrap();
+            let _ = locked.send(());
+            let _ = released.recv();
+        }
+    });
+    bounded(writes_held).await.unwrap();
+    drop(held);
+    until(&service, id, "the run settles the job paused", |job| {
+        job.phase == ModelJobPhase::Paused
+    })
+    .await;
+    let resuming = tokio::spawn({
+        let service = service.clone();
+        async move { resume(&service, id).await }
+    });
+    until(&service, id, "the resume queues the job", |job| {
+        job.phase == ModelJobPhase::Queued
+    })
+    .await;
+    drop(release);
+    writes.join().unwrap();
+
+    let paused = job(reply(
+        bounded_for(Duration::from_secs(3), "the pause to answer", pausing)
+            .await
+            .unwrap()
+            .unwrap(),
+    ));
+    assert_ne!(paused.phase, ModelJobPhase::Paused, "{paused:#?}");
+    // Queued, or claimed by the worker already.
+    let resumed = bounded(resuming).await.unwrap();
+    assert!(
+        matches!(
+            resumed.phase,
+            ModelJobPhase::Queued | ModelJobPhase::Checking
+        ),
+        "{resumed:#?}"
+    );
+    let waiting = until(&service, id, "the job waits for the lock", |job| {
+        job.message.starts_with("Another Quip process")
+    })
+    .await;
+    assert_eq!(waiting.phase, ModelJobPhase::Queued, "{waiting:#?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        service.job(id).unwrap().phase,
+        ModelJobPhase::Queued,
+        "the resume stands"
+    );
+
+    drop(lock);
+    let job = settled(&service, id).await;
+    assert_eq!(job.phase, ModelJobPhase::Installed, "{job:#?}");
+    let requests = fixture.hub.requests_for(&weights);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(resumed_from(&requests[1]), SENT as u64);
+    service.shutdown().await;
+}
+
+/// A pause whose record cannot be written says that the job continues if
+/// the service restarts; pausing again writes it.
+#[tokio::test]
+async fn a_pause_whose_record_cannot_be_written_says_it_may_not_last() {
+    let fixture = fixture().await;
+    fixture
+        .hub
+        .fault(&Hub::path(MODEL, WEIGHTS), Fault::Pause(SENT, STALL));
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let id = install(&service, request(MODEL)).await.id;
+    let running = stalled(&service, id).await;
+    let store = service.0.store.as_ref().unwrap();
+    store.fail_writes.store(true, Ordering::SeqCst);
+    let held = pause(&service, id).await;
+    assert_eq!(held.phase, ModelJobPhase::Paused, "{held:#?}");
+    assert!(
+        held.next_step.as_deref().unwrap().starts_with(&format!(
+            "The pause could not be written to the job's record (injected write failure), so \
+             the job continues if the Quip service restarts; quip model pause {id} pauses it \
+             then. quip model resume qwen4-standard"
+        )),
+        "{held:#?}"
+    );
+    assert_eq!(
+        record(&fixture.paths, &running)["job"]["phase"],
+        "downloading"
+    );
+    store.fail_writes.store(false, Ordering::SeqCst);
+    let again = pause(&service, id).await;
+    assert!(
+        again
+            .next_step
+            .as_deref()
+            .unwrap()
+            .starts_with("quip model resume qwen4-standard"),
+        "{again:#?}"
+    );
+    assert_eq!(record(&fixture.paths, &running)["job"]["phase"], "paused");
+    service.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_service_stopped_mid_download_resumes_the_job_when_it_starts_again() {
     let fixture = fixture().await;
@@ -542,7 +908,7 @@ async fn a_service_stopped_mid_download_resumes_the_job_when_it_starts_again() {
     fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
     let service = fixture.start(FakeDisk::free(PLENTY)).await;
     let id = install(&service, request(MODEL)).await.id;
-    paused(&service, id).await;
+    stalled(&service, id).await;
     service.shutdown().await;
 
     let recorded = read_jobs(&fixture.paths.state).unwrap();
@@ -657,7 +1023,7 @@ async fn one_model_downloads_at_a_time_and_repeated_requests_get_the_same_job() 
     let service = fixture.start(FakeDisk::free(PLENTY)).await;
     let first_request = request(MODEL);
     let first = install(&service, first_request.clone()).await;
-    paused(&service, first.id).await;
+    stalled(&service, first.id).await;
 
     let second_request = request(OTHER);
     let second = install(&service, second_request.clone()).await;
@@ -725,7 +1091,7 @@ async fn the_model_lock_is_shared_with_the_download_in_a_terminal() {
     let weights = Hub::path(OTHER, WEIGHTS);
     fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
     let id = install(&service, request(OTHER)).await.id;
-    paused(&service, id).await;
+    stalled(&service, id).await;
     match store.lock_model_download(OTHER) {
         Err(SettingsError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
         Err(error) => panic!("expected a held lock, got {error}"),
@@ -806,6 +1172,8 @@ async fn requests_the_service_cannot_take_are_refused_with_the_reason() {
     for command in [
         ModelCommand::Job { job: missing },
         ModelCommand::Cancel { job: missing },
+        ModelCommand::Pause { job: missing },
+        ModelCommand::Resume { job: missing },
     ] {
         let error = refused(&service, command).await;
         assert_eq!(error.code, ErrorCode::NotFound);
@@ -903,7 +1271,7 @@ async fn a_daemon_restarted_mid_download_resumes_its_job() {
     fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
     let (daemon, mut client) = fixture.daemon(FakeDisk::free(PLENTY)).await;
     let started = job(ask(&mut client, ModelCommand::Install(request(MODEL))).await);
-    poll(&mut client, started.id, "the transfer pauses", |job| {
+    poll(&mut client, started.id, "the transfer stalls", |job| {
         job.progress.present_bytes >= 300 + SENT as u64
     })
     .await;
@@ -951,7 +1319,8 @@ async fn a_daemon_restarted_mid_download_resumes_its_job() {
 
     // A model request this daemon cannot read, as one from a later build,
     // is refused unread: the refusal a daemon from before model jobs gives
-    // `models`, which clients show as the state that it is older.
+    // `models`, and one from before pausing gives `pause`, which clients
+    // show as the state that it is older.
     for action in [
         serde_json::json!({"type": "models", "data": {"type": "remove", "data": {}}}),
         serde_json::json!({"type": "models_later", "data": {}}),
@@ -959,6 +1328,47 @@ async fn a_daemon_restarted_mid_download_resumes_its_job() {
         let error = raw(&fixture, action).await;
         assert!(refused_unread(&error), "{error:?}");
     }
+    drop(client);
+    daemon.stop().await;
+}
+
+/// Through a real daemon: a job paused mid-download stays paused when the
+/// daemon restarts and continues from its partial file once resumed.
+#[tokio::test]
+async fn a_job_paused_through_the_daemon_stays_paused_across_a_restart() {
+    let fixture = fixture().await;
+    let weights = Hub::path(MODEL, WEIGHTS);
+    fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
+    let (daemon, mut client) = fixture.daemon(FakeDisk::free(PLENTY)).await;
+    let started = job(ask(&mut client, ModelCommand::Install(request(MODEL))).await);
+    poll(&mut client, started.id, "the transfer stalls", |job| {
+        job.progress.present_bytes >= 300 + SENT as u64
+    })
+    .await;
+    let held = job(ask(&mut client, ModelCommand::Pause { job: started.id }).await);
+    assert_eq!(held.phase, ModelJobPhase::Paused, "{held:#?}");
+    drop(client);
+    daemon.stop().await;
+    assert_eq!(
+        read_jobs(&fixture.paths.state).unwrap()[0].phase,
+        ModelJobPhase::Paused
+    );
+
+    let (daemon, mut client) = fixture.daemon(FakeDisk::free(PLENTY)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let still = job(ask(&mut client, ModelCommand::Job { job: started.id }).await);
+    assert_eq!(still, held, "the restarted daemon leaves it paused");
+    assert_eq!(fixture.hub.requests_for(&weights).len(), 1);
+    ask(&mut client, ModelCommand::Resume { job: started.id }).await;
+    let installed = poll(&mut client, started.id, "the job finishes", |job| {
+        job.phase.is_finished()
+    })
+    .await;
+    assert_eq!(installed.phase, ModelJobPhase::Installed, "{installed:#?}");
+    let requests = fixture.hub.requests_for(&weights);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(resumed_from(&requests[1]), SENT as u64);
+    fixture.assert_files(MODEL);
     drop(client);
     daemon.stop().await;
 }
@@ -986,7 +1396,7 @@ async fn a_waiting_job_installs_where_the_model_is_saved_when_it_runs_and_writes
         .fault(&Hub::path(MODEL, WEIGHTS), Fault::Pause(SENT, STALL));
     let service = fixture.start(FakeDisk::free(PLENTY)).await;
     let first = install(&service, request(MODEL)).await;
-    paused(&service, first.id).await;
+    stalled(&service, first.id).await;
     let waiting = install(&service, request(OTHER)).await;
     assert_eq!(waiting.phase, ModelJobPhase::Queued);
 
@@ -1050,11 +1460,10 @@ async fn a_cancel_as_the_job_is_claimed_stops_it_before_anything_downloads() {
     // A job the worker was not told about, which this test claims the way
     // the worker does.
     let queued = recorded_job(MODEL, ModelJobPhase::Queued, crate::now_ms());
-    service.state().jobs.push(Entry {
-        record: JobRecord::new(queued.clone(), CommandId::new()),
-        retry_at: None,
-        unsaved: None,
-    });
+    service
+        .state()
+        .jobs
+        .push(Entry::new(JobRecord::new(queued.clone(), CommandId::new())));
     let Next::Run(id, token) = service.next() else {
         panic!("the queued job is claimed");
     };
@@ -1082,8 +1491,8 @@ async fn a_cancel_as_the_job_is_claimed_stops_it_before_anything_downloads() {
 }
 
 /// Pruning keeps the newest finished jobs and never removes a record whose
-/// phase this build does not know, such as a later build's paused job left
-/// by a rollback.
+/// phase this build does not know, such as a later build's job left by a
+/// rollback.
 #[tokio::test]
 async fn pruning_keeps_the_newest_finished_jobs_and_every_phase_it_does_not_know() {
     let fixture = fixture().await;
@@ -1091,7 +1500,7 @@ async fn pruning_keeps_the_newest_finished_jobs_and_every_phase_it_does_not_know
     let later = recorded_job(MODEL, ModelJobPhase::Queued, now - 1000);
     let later_text = serde_json::to_string(&JobRecord::new(later.clone(), CommandId::new()))
         .unwrap()
-        .replace(r#""phase":"queued""#, r#""phase":"paused""#);
+        .replace(r#""phase":"queued""#, r#""phase":"unpacking""#);
     JobStore::open(&fixture.paths.state).unwrap();
     let later_path = jobs_directory(&fixture.paths.state).join(format!("{}.json", later.id));
     write_private(&later_path, later_text.as_bytes());
@@ -1170,7 +1579,7 @@ async fn a_cancel_whose_record_cannot_be_written_says_it_may_not_last() {
         .fault(&Hub::path(MODEL, WEIGHTS), Fault::Pause(SENT, STALL));
     let service = fixture.start(FakeDisk::free(PLENTY)).await;
     let id = install(&service, request(MODEL)).await.id;
-    let running = paused(&service, id).await;
+    let running = stalled(&service, id).await;
     let store = service.0.store.as_ref().unwrap();
     store.fail_writes.store(true, Ordering::SeqCst);
     let cancelled = cancel(&service, id).await;
@@ -1346,7 +1755,7 @@ async fn a_chat_answers_while_a_model_installs() {
         .daemon_with(FakeDisk::free(PLENTY), Some(execution))
         .await;
     let started = job(ask(&mut client, ModelCommand::Install(request(MODEL))).await);
-    poll(&mut client, started.id, "the transfer pauses", |job| {
+    poll(&mut client, started.id, "the transfer stalls", |job| {
         job.progress.present_bytes >= 300 + SENT as u64
     })
     .await;

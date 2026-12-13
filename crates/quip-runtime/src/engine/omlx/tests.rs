@@ -19,6 +19,11 @@ fn prepared(base: &Path, port: NonZeroU16) -> PreparedOmlx {
         base: base.to_owned(),
         model_directory: base.join("models"),
         aliases: vec!["local-qwen4".to_owned(), "local-qwen4-2".to_owned()],
+        models: vec!["qwen4-abliterated".to_owned(); 2],
+        directories: vec![
+            "qwen4-abliterated-instance-1".to_owned(),
+            "qwen4-abliterated-instance-2".to_owned(),
+        ],
         port,
         api_key: FIXTURE_KEY.to_owned(),
     }
@@ -146,17 +151,54 @@ fn mock_server() {
         || FIXTURE_KEY.to_owned(),
         |settings| settings["auth"]["api_key"].as_str().unwrap().to_owned(),
     );
-    let aliases: Vec<serde_json::Value> = staged("model_settings.json").map_or_else(
-        || ["local-qwen4", "local-qwen4-2"].map(Into::into).into(),
+    // Each alias and the instance directory that serves it.
+    let instances: Vec<(String, String)> = staged("model_settings.json").map_or_else(
+        || {
+            let fixture = prepared(Path::new("."), NonZeroU16::MIN);
+            fixture
+                .aliases
+                .into_iter()
+                .zip(fixture.directories)
+                .collect()
+        },
         |models| {
             models["models"]
                 .as_object()
                 .unwrap()
-                .values()
-                .map(|model| model["model_alias"].clone())
+                .iter()
+                .map(|(directory, model)| {
+                    let alias = model["model_alias"].as_str().unwrap().to_owned();
+                    (alias, directory.clone())
+                })
                 .collect()
         },
     );
+    let aliases: Vec<serde_json::Value> = instances
+        .iter()
+        .map(|(alias, _)| alias.as_str().into())
+        .collect();
+    // The model an instance directory serves, as `<id>-instance-<n>` names it.
+    let model_of = |directory: &str| {
+        directory
+            .rsplit_once("-instance-")
+            .map_or(directory, |(model, _)| model)
+            .to_owned()
+    };
+    // Which instances a request loaded and none unloaded since. A test
+    // reads what happened from `events` in the Python directory: each load
+    // and unload, and `overlap` when a request loaded a model while
+    // another was loaded.
+    let mut loaded: Vec<String> = Vec::new();
+    let event = |line: &str| {
+        if let Ok(dir) = std::env::var("QUIP_OMLX_TEST_DIR") {
+            let mut events = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(Path::new(&dir).join("events"))
+                .unwrap();
+            writeln!(events, "{line}").unwrap();
+        }
+    };
     // A connection that fails or closes before its request line, such as a
     // status check that timed out or another test's probe of a port it once
     // held, is skipped: exiting would read as a crashed engine.
@@ -167,6 +209,24 @@ fn mock_server() {
         let Some((route, authenticated, body)) = read_request(&stream, &api_key) else {
             continue;
         };
+        // A chat request loads its alias's instance, as oMLX loads a model
+        // at its first request.
+        if authenticated && route == "/v1/chat/completions" {
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let alias = request["model"].as_str().unwrap_or_default();
+            if let Some((_, directory)) = instances.iter().find(|(served, _)| served == alias)
+                && !loaded.contains(directory)
+            {
+                if loaded
+                    .iter()
+                    .any(|other| model_of(other) != model_of(directory))
+                {
+                    event("overlap");
+                }
+                event(&format!("load {directory}"));
+                loaded.push(directory.clone());
+            }
+        }
         // Inference goes to the test's model server named in the Python
         // directory's `upstream` file.
         if authenticated && matches!(route.as_str(), "/v1/chat/completions" | "/v1/tokenize") {
@@ -200,17 +260,53 @@ fn mock_server() {
                 let active = u8::from(mode == "active");
                 let waiting = u8::from(mode == "waiting");
                 let loading = u8::from(mode == "loading");
-                let loaded = u8::from(mode == "resident");
+                let loaded = if mode == "resident" { 1 } else { loaded.len() };
                 (
                     200,
                     serde_json::json!({
                         "status": "ok", "version": version, "models_discovered": aliases.len(),
                         "models_loaded": loaded, "models_loading": loading,
                     "active_requests": active, "waiting_requests": waiting,
-                    "model_memory_used": u64::from(loaded) * 4096,
+                    "model_memory_used": loaded as u64 * 4096,
                     })
                     .to_string(),
                 )
+            }
+            unload if authenticated && unload.starts_with("/admin/api/models/") => {
+                let directory = unload
+                    .strip_prefix("/admin/api/models/")
+                    .and_then(|rest| rest.strip_suffix("/unload"))
+                    .unwrap_or_default();
+                // `unload-mode` scripts the next unloads of a loaded model:
+                // `loading N` answers 409 and `aborting N` 202 N times, as
+                // oMLX does while it loads the model or ends its requests,
+                // and `refused CODE` answers CODE, such as 401 for a key its
+                // admin routes reject.
+                let script = fs::read_to_string("unload-mode").unwrap_or_default();
+                let mut words = script.split_whitespace();
+                let (answer, count) = (words.next(), words.next().and_then(|n| n.parse().ok()));
+                let held = loaded.iter().any(|served| served == directory);
+                if let (Some("refused"), Some(code)) = (answer, count) {
+                    (code as u16, r#"{"detail":"not authorized"}"#.into())
+                } else if let (true, Some(code @ ("loading" | "aborting")), Some(count)) =
+                    (held, answer, count.filter(|count: &u32| *count > 0))
+                {
+                    fs::write("unload-mode", format!("{code} {}", count - 1)).unwrap();
+                    event(&format!("pending unload {directory}"));
+                    if code == "loading" {
+                        (409, r#"{"detail":"model is loading"}"#.into())
+                    } else {
+                        (202, r#"{"status":"aborting"}"#.into())
+                    }
+                } else if held {
+                    loaded.retain(|served| served != directory);
+                    event(&format!("unload {directory}"));
+                    (200, r#"{"status":"ok"}"#.into())
+                } else if instances.iter().any(|(_, served)| served == directory) {
+                    (400, r#"{"detail":"model is not loaded"}"#.into())
+                } else {
+                    (404, r#"{"detail":"model not found"}"#.into())
+                }
             }
             "/v1/models" if authenticated => (
                 200,
@@ -279,6 +375,104 @@ async fn stops_only_when_inference_has_drained_and_closes_admission_afterward() 
         admission.try_acquire(0),
         Err(OmlxError::AdmissionClosed)
     ));
+}
+
+/// An unload names each loaded instance of the model by its directory,
+/// with the generation's key; a model oMLX has not loaded is already
+/// unloaded, and a stopping engine is never asked.
+#[tokio::test]
+async fn an_unload_frees_each_instance_of_the_model_and_skips_what_is_not_loaded() {
+    let root = tempfile::tempdir().unwrap();
+    let mut engine = start_mock(root.path()).await.unwrap();
+    let admission = engine.admission();
+    assert_eq!(admission.models(), ["qwen4-abliterated"; 2]);
+    let unloader = admission.unloader().unwrap();
+    unloader.unload("qwen4-abliterated").await.unwrap();
+
+    let endpoint = format!("http://{}/v1/chat/completions", admission.0.address);
+    let client = reqwest::Client::new();
+    for alias in ["local-qwen4", "local-qwen4-2"] {
+        let _ = client
+            .post(&endpoint)
+            .bearer_auth(FIXTURE_KEY)
+            .body(serde_json::json!({"model": alias, "messages": []}).to_string())
+            .send()
+            .await
+            .unwrap();
+    }
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 2);
+    // A model the generation does not serve has nothing to unload.
+    unloader.unload("qwen4-standard").await.unwrap();
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 2);
+    unloader.unload("qwen4-abliterated").await.unwrap();
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 0);
+
+    engine.stop(false).await.unwrap();
+    unloader.unload("qwen4-abliterated").await.unwrap();
+}
+
+/// While oMLX is still loading a model (409) or ending its requests (202),
+/// an unload is pending and the model stays loaded, so the residency asks
+/// again; a status that is neither, such as a rejected key, fails it. A
+/// server that no longer listens holds no model.
+#[tokio::test]
+async fn an_unload_is_pending_while_omlx_loads_or_aborts_and_fails_when_refused() {
+    use crate::engine::residency::UnloadError;
+    let root = tempfile::tempdir().unwrap();
+    let mut engine = start_mock(root.path()).await.unwrap();
+    let admission = engine.admission();
+    let unloader = admission.unloader().unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", admission.0.address);
+    let _ = reqwest::Client::new()
+        .post(&endpoint)
+        .bearer_auth(FIXTURE_KEY)
+        .body(serde_json::json!({"model": "local-qwen4", "messages": []}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
+
+    let mode = root.path().join("unload-mode");
+    fs::write(&mode, "loading 1").unwrap();
+    assert_eq!(
+        unloader.unload("qwen4-abliterated").await,
+        Err(UnloadError::Pending(
+            "oMLX is still loading the model".into()
+        ))
+    );
+    fs::write(&mode, "aborting 1").unwrap();
+    assert_eq!(
+        unloader.unload("qwen4-abliterated").await,
+        Err(UnloadError::Pending(
+            "oMLX is still ending the model's requests".into()
+        ))
+    );
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
+    for code in [401, 403, 500] {
+        fs::write(&mode, format!("refused {code}")).unwrap();
+        assert_eq!(
+            unloader.unload("qwen4-abliterated").await,
+            Err(UnloadError::Failed(format!(
+                "oMLX refused to unload the model (HTTP {code})"
+            )))
+        );
+    }
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
+    fs::remove_file(&mode).unwrap();
+    unloader.unload("qwen4-abliterated").await.unwrap();
+    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 0);
+    engine.stop(false).await.unwrap();
+
+    // Nothing listens on a port that was freed.
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, spare_port().get());
+    let control = Control::new(address, FIXTURE_KEY).unwrap();
+    assert_eq!(
+        control
+            .unload("qwen4-abliterated-instance-1")
+            .await
+            .unwrap(),
+        UnloadAnswer::Freed
+    );
 }
 
 #[tokio::test]

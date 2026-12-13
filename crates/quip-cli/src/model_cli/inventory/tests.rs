@@ -3,6 +3,7 @@ use quip_models::catalog::catalog_entry;
 use quip_runtime::settings::{
     ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings, ModelStorage,
 };
+use quip_types::ModelJobProgress;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 const PLATFORMS: [Platform; 2] = [Platform::MacMlx, Platform::LinuxGguf];
@@ -120,7 +121,7 @@ fn a_fresh_home_lists_both_curated_models_as_available() {
         );
         assert_eq!(
             json(|output| inventory.write_list(true, output)),
-            json!({ "platform": platform.label(), "models": [] })
+            json!({ "platform": platform.label(), "service": "not_running", "models": [] })
         );
         let shown = text(|output| inventory.write_available(false, output));
         let lines: Vec<&str> = shown.lines().collect();
@@ -165,6 +166,7 @@ fn a_fresh_home_lists_both_curated_models_as_available() {
                 "location": config.join("models/qwen4-standard"),
                 "in_use": false,
                 "command": "quip model download qwen4-standard",
+                "job": null,
             })
         );
         let catalog = managed_catalog(&inventory);
@@ -393,9 +395,9 @@ fn the_saved_engine_marks_the_model_in_use_and_says_how_to_switch() {
         let shown = text(|output| inventory.write_available(false, output));
         let (switch, footer) = match platform {
             Platform::MacMlx => (
-                ModelSwitch::SettingsDownloads,
-                "/settings downloads a model too: choose it there on the Model row to download \
-                 it and switch every chat to it.\n",
+                ModelSwitch::SettingsNextTurn,
+                "To switch every chat to a downloaded model, choose it in /settings on the Model \
+                 row; new turns use it with no restart.\n",
             ),
             Platform::LinuxGguf => (
                 ModelSwitch::Settings,
@@ -512,6 +514,7 @@ fn unreadable_settings_are_a_state_with_a_reason_in_both_commands() {
                 "verification": "unknown",
                 "reason": reason,
                 "in_use": false,
+                "job": null,
             })
         );
 
@@ -659,13 +662,14 @@ fn a_model_in_the_earlier_install_is_reused_rather_than_downloaded() {
         "earlier_install"
     );
 
-    // With the managed engine, /settings does the reusing.
+    // With the managed engine too, setup does the reusing: /settings
+    // offers only installed models.
     save(&config, managed(Platform::MacMlx));
     let shown = text(|output| super::inventory(&config, &mac).write_available(false, output));
     assert!(
         shown.ends_with(
-            "A model in the earlier install needs no download: choosing the model in /settings \
-             on the Model row verifies and reuses its files.\n"
+            "A model in the earlier install needs no download: `quip setup --model ID` verifies \
+             and reuses its files.\n"
         ),
         "{shown}"
     );
@@ -762,9 +766,158 @@ fn an_unsupported_platform_lists_nothing() {
     );
     assert_eq!(
         json(|output| inventory.write_list(true, output)),
-        json!({ "platform": null, "models": [] })
+        json!({ "platform": null, "service": "not_running", "models": [] })
     );
     assert!(download_notice(None).unwrap().starts_with("Notice: "));
     assert_eq!(download_notice(Some(Platform::MacMlx)), None);
     assert_eq!(download_notice(Some(Platform::LinuxGguf)), None);
+}
+
+/// An unfinished install job of `model` in `phase`, with `present` of
+/// 62.1 GB downloaded.
+fn job(model: &str, phase: ModelJobPhase, present: u64) -> ModelJob {
+    ModelJob {
+        id: "01938a3e-9a4b-7cc0-8000-0000000000aa".parse().unwrap(),
+        model: model.into(),
+        name: "Fixture".into(),
+        phase,
+        message: "Fixture.".into(),
+        next_step: None,
+        failure: None,
+        progress: ModelJobProgress {
+            total_bytes: 62_100_000_000,
+            present_bytes: present,
+            bytes_per_second: 85_200_000,
+            eta_seconds: Some(590),
+            ..ModelJobProgress::default()
+        },
+        destination: None,
+        created_at: 1,
+        updated_at: 1,
+    }
+}
+
+/// `list` and `available` show each model's unfinished install job, in the
+/// same shape whether the running service or its records gave it: a
+/// download's progress, or the phase before the files' state while the job
+/// waits or is paused. A job whose files go elsewhere is another config
+/// directory's and is left out.
+#[test]
+fn install_jobs_show_beside_their_models_in_both_commands() {
+    let platform = Platform::MacMlx;
+    let (_root, config) = home();
+    install(platform, &config, "qwen4-abliterated");
+    let present = start_download(platform, &config, "qwen4-standard");
+    let downloading = job("qwen4-standard", ModelJobPhase::Downloading, 12_300_000_000);
+    let running = inventory(&config, &host(platform, &config)).with_jobs(ServiceJobs {
+        source: JobSource::Running,
+        jobs: vec![downloading.clone()],
+    });
+    let shown = text(|output| running.write_available(false, output));
+    assert!(
+        shown.contains(
+            "  downloading 19%, 12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s  quip model \
+             download qwen4-standard\n"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("\n\n`quip model jobs` shows each install job with its next step.\n\n"),
+        "{shown}"
+    );
+    assert!(!shown.contains("not running"), "{shown}");
+    let available = json(|output| running.write_available(true, output));
+    assert_eq!(available["service"], "running");
+    assert_eq!(available["models"][0]["state"], "partial");
+    assert_eq!(available["models"][0]["present_bytes"], present);
+    assert_eq!(
+        available["models"][0]["job"],
+        serde_json::to_value(&downloading).unwrap()
+    );
+    // No job is a null, and `list` shows none for an installed model.
+    let listed = json(|output| running.write_list(true, output));
+    assert_eq!(listed["service"], "running");
+    assert_eq!(listed["models"][0]["job"], Value::Null);
+    let shown = text(|output| running.write_list(false, output));
+    assert!(!shown.contains("install job"), "{shown}");
+
+    // From the records of a service that is not running: the same shape,
+    // and the table says where the jobs come from.
+    let paused = job("qwen4-standard", ModelJobPhase::Paused, present);
+    let recorded = inventory(&config, &host(platform, &config)).with_jobs(ServiceJobs {
+        source: JobSource::NotRunning,
+        jobs: vec![paused.clone()],
+    });
+    let shown = text(|output| recorded.write_available(false, output));
+    assert!(
+        shown.contains(&format!(
+            "  paused, partial, {} present  quip model download qwen4-standard\n",
+            human_bytes(present)
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "\n\nThe Quip service is not running: these install jobs are from its records, and \
+             continue when it starts, a paused one once it is resumed.\n`quip model jobs` shows \
+             each install job with its next step.\n"
+        ),
+        "{shown}"
+    );
+    let available = json(|output| recorded.write_available(true, output));
+    assert_eq!(available["service"], "not_running");
+    assert_eq!(available["models"][0]["job"]["phase"], "paused");
+    let keys = |value: &Value| {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let running = json(|output| running.write_available(true, output));
+    assert_eq!(keys(&available), keys(&running));
+    assert_eq!(keys(&available["models"][0]), keys(&running["models"][0]));
+
+    // A job for an installed model shows in `list`, and one that did not
+    // answer says why its jobs are the recorded ones.
+    let queued = job("qwen4-abliterated", ModelJobPhase::Queued, 0);
+    let unanswered = inventory(&config, &host(platform, &config)).with_jobs(ServiceJobs {
+        source: JobSource::Unanswered("permission denied".into()),
+        jobs: vec![queued],
+    });
+    let shown = text(|output| unanswered.write_list(false, output));
+    assert!(
+        shown.contains("  verified, install job queued  "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "\n\nThe Quip service did not answer (permission denied): these install jobs are \
+             from its records.\n"
+        ),
+        "{shown}"
+    );
+    assert_eq!(
+        json(|output| unanswered.write_list(true, output))["service"],
+        "unanswered"
+    );
+
+    // Files that go to another directory belong to another config.
+    let elsewhere = inventory(&config, &host(platform, &config)).with_jobs(ServiceJobs {
+        source: JobSource::Running,
+        jobs: vec![ModelJob {
+            destination: Some(config.with_file_name("other").join("qwen4-standard")),
+            ..downloading.clone()
+        }],
+    });
+    let shown = text(|output| elsewhere.write_available(false, output));
+    assert!(!shown.contains("downloading 19%"), "{shown}");
+    assert!(!shown.contains("install job"), "{shown}");
+    let here = inventory(&config, &host(platform, &config)).with_jobs(ServiceJobs {
+        source: JobSource::Running,
+        jobs: vec![ModelJob {
+            destination: Some(config.join("models/qwen4-standard")),
+            ..downloading
+        }],
+    });
+    let shown = text(|output| here.write_available(false, output));
+    assert!(shown.contains("downloading 19%"), "{shown}");
 }

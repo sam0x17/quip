@@ -1,5 +1,5 @@
 use super::*;
-use crate::network::{older_build_note, older_service_note};
+use crate::network::{older_build_note, older_pause_note, older_service_note};
 
 /// A little over the second between reads of a running job.
 const AFTER_SLOW: Duration = Duration::from_millis(1_050);
@@ -743,6 +743,76 @@ async fn a_refused_read_after_a_reconnect_waits_for_its_turn() {
         worker.poll_model_jobs().await;
         assert_eq!(worker.model_jobs.interval(), Some(Duration::from_secs(30)));
         assert_eq!(model_updates(&mut rx), [ModelJobsUpdate::Jobs(Vec::new())]);
+    })
+    .await
+    .unwrap();
+}
+
+/// A paused job changes only when someone resumes it, so it is read at the
+/// idle pace. A resume answers on the worker's connection with the job
+/// queued again, which is followed; a service from before pausing refuses
+/// it unread, which is a note on the screen, not an error.
+#[tokio::test]
+async fn a_paused_job_is_read_slowly_and_a_resume_queues_it() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let paused = job("qwen4-standard", ModelJobPhase::Paused, 1_000);
+        let queued = ModelJob {
+            phase: ModelJobPhase::Queued,
+            ..paused.clone()
+        };
+        let id = paused.id;
+        let resume = move |reply: Result<ServerResult, ProtocolError>| {
+            answer(move |action| {
+                assert!(
+                    matches!(
+                        action,
+                        ClientAction::Models(command)
+                            if **command == ModelCommand::Resume { job: id }
+                    ),
+                    "{action:?}"
+                );
+                reply
+            })
+        };
+        let mut seen = serve_models(
+            listener,
+            vec![
+                expect_jobs(None, jobs_reply(1, vec![paused.clone()])),
+                resume(Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "the daemon cannot read this request: unknown variant `resume`",
+                ))),
+                resume(job_reply(queued.clone())),
+            ],
+        );
+        let (mut worker, mut rx) = model_worker(paths);
+        worker.model_jobs(ModelJobs::Check).await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::Jobs(vec![paused])]
+        );
+        assert_eq!(worker.model_jobs.interval(), Some(Duration::from_secs(30)));
+
+        worker.model_jobs(ModelJobs::Resume(id)).await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::ResumeFailed {
+                reason: older_pause_note(),
+                away: false,
+            }]
+        );
+        worker.model_jobs(ModelJobs::Resume(id)).await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::Job(Box::new(queued))]
+        );
+        assert_eq!(worker.model_jobs.interval(), Some(Duration::from_secs(1)));
+        let requests = drain_requests(&mut seen);
+        assert!(
+            requests.iter().all(|(connection, _)| *connection == 0),
+            "{requests:?}"
+        );
     })
     .await
     .unwrap();

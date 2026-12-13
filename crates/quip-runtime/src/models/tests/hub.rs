@@ -1,7 +1,8 @@
 //! A loopback Hugging Face for model job tests: each model's files at
 //! `/<model>/<path>`, with strong ETags and range resumes, and scripted
 //! refusals, cut transfers, stalls and redirects. The source that points
-//! the service at it verifies by hashing the small files it serves.
+//! the service at it verifies by hashing the small files it serves, and
+//! can hold a model's plans so a test can act while the service waits.
 //!
 //! The server is this file's own rather than the workspace's test harness:
 //! these are unit tests of a published crate, whose package Cargo builds
@@ -22,8 +23,8 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -368,6 +369,21 @@ async fn serve(stream: TcpStream, answer: Arc<Answer>, requests: Arc<Mutex<Vec<R
 pub(super) struct HubSource {
     base: String,
     receipts: Mutex<BTreeMap<String, PathBuf>>,
+    /// The model whose plans wait while a test holds them.
+    held: Mutex<Option<String>>,
+    released: Condvar,
+    /// Plans waiting for the hold to end.
+    waiting: AtomicUsize,
+}
+
+/// Plans of a model wait while this lives, even when a test fails.
+pub(super) struct HeldPlans<'a>(&'a HubSource);
+
+impl Drop for HeldPlans<'_> {
+    fn drop(&mut self) {
+        *self.0.held.lock().unwrap() = None;
+        self.0.released.notify_all();
+    }
 }
 
 impl HubSource {
@@ -375,7 +391,22 @@ impl HubSource {
         Self {
             base: hub.http.url(""),
             receipts: Mutex::new(BTreeMap::new()),
+            held: Mutex::new(None),
+            released: Condvar::new(),
+            waiting: AtomicUsize::new(0),
         }
+    }
+
+    /// Make every plan of `model`, which the service makes on a blocking
+    /// thread, wait until the hold is dropped.
+    pub(super) fn hold_plans(&self, model: &str) -> HeldPlans<'_> {
+        *self.held.lock().unwrap() = Some(model.to_owned());
+        HeldPlans(self)
+    }
+
+    /// How many plans wait for a hold to end.
+    pub(super) fn held_plans(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
 
     pub(super) fn manifest(&self, model: &str) -> ArtifactManifest {
@@ -398,6 +429,15 @@ impl HubSource {
 
 impl ModelSource for HubSource {
     fn plan(&self, model: &str) -> Result<ModelPlan, PlanError> {
+        let mut held = self.held.lock().unwrap();
+        if held.as_deref() == Some(model) {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            while held.as_deref() == Some(model) {
+                held = self.released.wait(held).unwrap();
+            }
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        drop(held);
         let entry = catalog_entry(model).ok_or(PlanError::UnknownModel)?;
         Ok(ModelPlan {
             entry,

@@ -31,9 +31,9 @@ pub use fingerprint::{
     HOST_FINGERPRINT_SCHEMA, HostFact, fingerprint, host_facts, host_fingerprint,
 };
 pub use records::{
-    AppliedCapacity, CANDIDATE_LIFETIME_MS, CAPACITY_HISTORY_ENTRIES,
-    CAPACITY_RECORD_SCHEMA_VERSION, CalibrationPoint, CapacityCandidate, CapacityEvent,
-    CapacityEventKind, CapacityHistory, CapacityLimits, CapacityProbeReport,
+    APPLIED_CAPACITY_SCHEMA_VERSION, AppliedCapacity, AppliedModel, CANDIDATE_LIFETIME_MS,
+    CAPACITY_HISTORY_ENTRIES, CAPACITY_RECORD_SCHEMA_VERSION, CalibrationPoint, CapacityCandidate,
+    CapacityEvent, CapacityEventKind, CapacityHistory, CapacityLimits, CapacityProbeReport,
     MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
     MAX_CAPACITY_REPORT_BYTES, MAX_PROBE_RUN_BYTES, MemoryModel, OverheadPoint,
     PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementSignal, PlacementVerdict, PredictedLoad,
@@ -396,6 +396,28 @@ impl CapacityTarget {
             allow_partial_offload: false,
             gpus: GpuFacts::default(),
         })
+    }
+
+    /// The target of `model`, another installed catalog model a managed
+    /// oMLX generation with `managed` serves beside the configured one: one
+    /// instance, the settings' context pin, and PLE offload when the
+    /// settings read it from the SSD and the model is a Qwen4. Its receipt
+    /// is `<state>/capacity/omlx-<model>.json`, as a measurement of the
+    /// model as the configured one with one instance writes it.
+    pub(crate) fn omlx_other(
+        managed: &ManagedOmlxSettings,
+        model: &str,
+        host: &HostFacts,
+    ) -> Option<Self> {
+        let entry = quip_models::catalog::catalog_entry(model)?;
+        let other = ManagedOmlxSettings {
+            model: entry.id.into(),
+            instances: Some(std::num::NonZeroU32::MIN),
+            qwen4_ple_ssd_offload: managed.qwen4_ple_ssd_offload
+                && entry.family == quip_models::catalog::QWEN4_FAMILY,
+            ..managed.clone()
+        };
+        Self::omlx_with_maximum(&other, 1, host)
     }
 
     /// The managed llama.cpp target on a host with the facts `host`. `tier`

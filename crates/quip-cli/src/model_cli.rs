@@ -20,7 +20,7 @@ mod inventory;
 pub(crate) mod jobs;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod settings_transfer;
-pub(crate) use inventory::{Host, Platform, inventory};
+pub(crate) use inventory::{Host, ModelState, Platform, inventory};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use settings_transfer::{Stage, stage_settings_model};
 
@@ -44,11 +44,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(crate) enum ModelAction {
     /// Download a pinned model for this platform into its private storage directory.
     Download(ModelDownload),
-    /// List the curated models installed on this host, where they are, and whether their files
-    /// match their verification receipt.
+    /// List the curated models installed on this host, where they are, whether their files match
+    /// their verification receipt, and any unfinished install job.
     List(ModelListing),
-    /// List the curated models for this platform that are not installed, with their size and the
-    /// command that downloads each.
+    /// List the curated models for this platform that are not installed, with their size, any
+    /// unfinished install job and its progress, and the command that downloads each.
     Available(ModelListing),
     /// Install a curated model through the Quip service, which keeps downloading when this command
     /// stops. Without a running service the model downloads in this terminal.
@@ -56,14 +56,22 @@ pub(crate) enum ModelAction {
     /// List the Quip service's model install jobs, newest first, with their state and next step.
     Jobs(ModelListing),
     /// Stop a model install job. Its downloaded files are kept for the next install.
-    Cancel(ModelCancel),
+    Cancel(ModelJobTarget),
+    /// Pause a model install job: it keeps its downloaded files, lets the next job download, and
+    /// stays paused, also when the Quip service restarts, until quip model resume.
+    Pause(ModelJobTarget),
+    /// Continue a paused model install job from its downloaded files.
+    Resume(ModelJobTarget),
 }
 
 impl ModelAction {
     /// Whether the command works with the Quip service's model jobs, and so
     /// needs the state directory as well as the config directory.
     pub(crate) fn uses_service(&self) -> bool {
-        matches!(self, Self::Install(_) | Self::Jobs(_) | Self::Cancel(_))
+        matches!(
+            self,
+            Self::Install(_) | Self::Jobs(_) | Self::Cancel(_) | Self::Pause(_) | Self::Resume(_)
+        )
     }
 }
 
@@ -80,7 +88,7 @@ pub(crate) struct ModelInstall {
 }
 
 #[derive(Args)]
-pub(crate) struct ModelCancel {
+pub(crate) struct ModelJobTarget {
     /// The job: its ID, a unique start or end of its ID, or a model with an unfinished job.
     job: String,
 }
@@ -108,7 +116,8 @@ pub(crate) struct ModelDownload {
 
 /// Run a model command that works without the service. `service` names the
 /// directories of the Quip service, which `download` asks which job holds
-/// the model's lock when it cannot take it.
+/// the model's lock when it cannot take it, and `list` and `available` ask
+/// for its install jobs.
 pub(crate) async fn run(
     config: &Path,
     service: Option<&RuntimePaths>,
@@ -116,11 +125,18 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let args = match action {
         ModelAction::Download(args) => args,
-        ModelAction::Install(_) | ModelAction::Jobs(_) | ModelAction::Cancel(_) => {
-            unreachable!("model jobs need the state directory")
-        }
+        ModelAction::Install(_)
+        | ModelAction::Jobs(_)
+        | ModelAction::Cancel(_)
+        | ModelAction::Pause(_)
+        | ModelAction::Resume(_) => unreachable!("model jobs need the state directory"),
         ModelAction::List(listing) | ModelAction::Available(listing) => {
-            let inventory = inventory(config, &Host::current());
+            // The service's jobs when it answers, its records otherwise.
+            let jobs = match service {
+                Some(paths) => jobs::listing_jobs(paths).await,
+                None => inventory::ServiceJobs::default(),
+            };
+            let inventory = inventory(config, &Host::current()).with_jobs(jobs);
             let output = io::stdout().lock();
             let written = if matches!(action, ModelAction::List(_)) {
                 inventory.write_list(listing.json, output)

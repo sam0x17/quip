@@ -41,6 +41,18 @@ pub enum ModelCommand {
     /// later install continues from them. Answered with the job once it has
     /// stopped, or as it is after a few seconds.
     Cancel { job: ModelJobId },
+    /// Pause a job that has not finished (model-install MIA2b). It stops
+    /// downloading or verifying and keeps its verified and partial files,
+    /// and the next job in the queue starts. A paused job stays paused when
+    /// the service restarts and continues only on [`ModelCommand::Resume`];
+    /// an install of its model gets it back as it is, and a cancel ends it.
+    /// Answered as `Cancel` is. A daemon from before pausing cannot read it
+    /// and answers `invalid_request`, which a client shows as the state
+    /// [`older_pause_state`].
+    Pause { job: ModelJobId },
+    /// Put a paused job back in the queue, to continue from its files. A job
+    /// in another phase is answered as it is.
+    Resume { job: ModelJobId },
 }
 
 /// One install request.
@@ -137,6 +149,33 @@ impl ModelJob {
         }
         line
     }
+
+    /// How far the job is, in percent: the bytes verified while verifying,
+    /// else the bytes present.
+    pub fn percent(&self) -> u64 {
+        let progress = &self.progress;
+        let done = if self.phase == ModelJobPhase::Verifying {
+            progress.verified_bytes
+        } else {
+            progress.present_bytes
+        };
+        match progress.total_bytes {
+            0 => 0,
+            total => (u128::from(done.min(total)) * 100 / u128::from(total)) as u64,
+        }
+    }
+
+    /// The job's phase in a few words, as lists show it: `downloading 23%`,
+    /// `verifying 50%`, `paused 19%`, `checking` or `queued`, and the
+    /// phase's name otherwise.
+    pub fn short_state(&self) -> String {
+        match self.phase {
+            ModelJobPhase::Downloading | ModelJobPhase::Verifying | ModelJobPhase::Paused => {
+                format!("{} {}%", self.phase.as_str(), self.percent())
+            }
+            phase => phase.as_str().to_owned(),
+        }
+    }
 }
 
 /// Byte counts of a job, from its last progress sample.
@@ -186,13 +225,19 @@ pub enum ModelJobPhase {
     /// the Pirate Face mirror after its privacy notice. The service never
     /// uses the mirror itself.
     NeedsTerminal,
+    /// Paused by a user ([`ModelCommand::Pause`]). Its verified and partial
+    /// files are kept, it holds no download slot, and it continues only
+    /// when resumed, also after the service restarts. It has not finished:
+    /// an install of its model gets it back.
+    Paused,
     /// A phase from a later daemon.
     #[serde(other)]
     Unknown,
 }
 
 impl ModelJobPhase {
-    /// Whether the job has stopped and will not continue on its own.
+    /// Whether the job has ended: it will not continue, even when resumed.
+    /// A paused job has not ended.
     pub fn is_finished(self) -> bool {
         matches!(
             self,
@@ -211,6 +256,7 @@ impl ModelJobPhase {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::NeedsTerminal => "needs_terminal",
+            Self::Paused => "paused",
             Self::Unknown => "unknown",
         }
     }
@@ -275,6 +321,15 @@ pub fn older_build_state(model: Option<&str>) -> String {
          restart, or {} to download in this terminal.",
         download_command(model)
     )
+}
+
+/// What a client shows instead of an error when a daemon that runs model
+/// jobs cannot read a pause or resume because it is older than pausing.
+pub fn older_pause_state() -> String {
+    "This Quip service is older than pausing model installs; it updates at its next restart. \
+     Run quip restart, then pause or resume the job again; quip model cancel JOB stops a job \
+     now and keeps its files."
+        .into()
 }
 
 fn download_command(model: Option<&str>) -> String {

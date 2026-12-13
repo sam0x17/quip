@@ -108,6 +108,16 @@ impl EditSession {
             if let Some(message) = message {
                 control.begin_apply()?;
                 self.save_live(&baseline, &candidate).await?;
+                // A daemon from before the default model applied at the next
+                // turn lists it as waiting for a restart, which the rest
+                // applies as before.
+                if changed
+                    .iter()
+                    .any(|change| change.path == "execution.model")
+                    && self.daemon_restarts_for("execution.model").await
+                {
+                    return whole(rest(self, None, control).await);
+                }
                 let profile = if refresh {
                     current_profile(&self.paths).await
                 } else {

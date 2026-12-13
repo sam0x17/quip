@@ -769,6 +769,7 @@ pub(crate) fn codex_model(
             via: labels.via.clone(),
             untested: model.untested,
         }),
+        local: None,
     };
     CodexModel { row, window, knobs }
 }

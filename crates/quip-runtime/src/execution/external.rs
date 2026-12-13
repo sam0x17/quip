@@ -1603,6 +1603,7 @@ fn claude_model(
             via: None,
             untested: false,
         }),
+        local: None,
     };
     ClaudeModel {
         row,

@@ -74,6 +74,20 @@ impl App {
         };
     }
 
+    /// The chat's model while the attached run waits for the engine to
+    /// load it, which can mean unloading another chat's model first. A wait
+    /// for the GPU says so instead.
+    pub(super) fn loading_model(&self) -> Option<&str> {
+        let waiting = self.preview.as_ref()?.wait == Some(TurnWait::Model);
+        (waiting && self.gpu_wait.is_none() && self.is_working())
+            .then(|| {
+                self.effective_profile()
+                    .map(|profile| profile.model.as_str())
+                    .or(self.model.as_deref())
+            })
+            .flatten()
+    }
+
     /// The progress row for what the attached run waits for before its
     /// model request, if the daemon names a wait this build knows.
     pub(super) fn wait_progress(&self) -> Option<String> {
@@ -304,11 +318,17 @@ mod tests {
             app.wait_progress().unwrap(),
             "Loading the model… (0s · escape to interrupt)"
         );
+        // The path line names the model the chat waits for.
+        app.model = Some("qwen4-standard".into());
+        let dock = document(&mut app);
+        assert!(dock.contains(" • loading qwen4-standard"), "{dock}");
         app.update(Update::GpuWait(Some("GPU 0 is in use by pid 4242".into())));
         assert_eq!(
             app.wait_progress().unwrap(),
             "Waiting for the GPU… (0s · escape to interrupt)"
         );
+        let dock = document(&mut app);
+        assert!(!dock.contains(" • loading "), "{dock}");
         app.update(Update::Preview(preview_with(&app, Some(TurnWait::Engine))));
         assert_eq!(
             app.wait_progress().unwrap(),

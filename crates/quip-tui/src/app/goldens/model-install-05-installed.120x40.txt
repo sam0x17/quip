@@ -26,8 +26,8 @@
  Model installed
 
  Qwen4 35B A3B Standard (8-bit) is installed in /Users/fixture/.quip/models/qwen4-standard.
- Use for all agents opens /settings on the Model row with it selected. Saving there switches every agent to it and
- restarts the Quip service to load it.
+ Use for all agents opens /settings on the Model row with it selected. Saving there makes it every agent's default from
+ its next turn, with no restart; a chat can also pick it in /model now.
 
  ▸ Use for all agents
 

@@ -1,5 +1,6 @@
-//! `quip model install`, `quip model jobs` and `quip model cancel`: the Quip
-//! service's model install jobs (model-install MIA2).
+//! `quip model install`, `quip model jobs`, `quip model cancel`, `quip model
+//! pause` and `quip model resume`: the Quip service's model install jobs
+//! (model-install MIA2 and MIA2b).
 //!
 //! `install` asks the service to download and verify a curated model, then
 //! follows the job by polling it, with the download progress display on a
@@ -10,9 +11,17 @@
 //! for the background. A service from before model jobs answers with a
 //! refusal it could not read the request, shown as the state that it is
 //! older. The service never writes the settings, so `--destination` is
-//! saved here first, as `quip model download --destination` saves it.
+//! saved here first, as `quip model download --destination` saves it. An
+//! install that gets back a paused job resumes it, since the command asks
+//! for the model; a job paused while it is followed ends the following with
+//! how to resume it. A service with model jobs but from before pausing
+//! refuses `pause` and `resume` unread, shown as the state that it is older.
 
-use super::{ModelAction, ModelCancel, ModelDownload, ModelInstall, ModelListing, model_name};
+use super::{
+    ModelAction, ModelDownload, ModelInstall, ModelJobTarget, ModelListing,
+    inventory::{JobSource, ServiceJobs},
+    model_name,
+};
 use crate::{
     asset_download::ProgressDisplay,
     exit::{CliExit, ExitCode, connect_error, is_no_daemon},
@@ -30,8 +39,8 @@ use quip_runtime::{
 };
 use quip_types::{
     ClientAction, CommandId, ErrorCode, ModelCommand, ModelFailureKind, ModelInstallRequest,
-    ModelJob, ModelJobPhase, ModelReply, ProtocolError, ServerResult,
-    models::{older_build_state, older_service_state},
+    ModelJob, ModelJobList, ModelJobPhase, ModelReply, ProtocolError, ServerResult,
+    models::{older_build_state, older_pause_state, older_service_state},
 };
 use std::{
     error::Error,
@@ -54,6 +63,11 @@ const GONE_WAIT: Duration = Duration::from_secs(10);
 /// How long the command asks a running service which job holds a model's
 /// lock before it says only that another process does.
 const HOLDER_WAIT: Duration = Duration::from_secs(5);
+/// How long `quip status` waits for the jobs, as for its other reads.
+const STATUS_WAIT: Duration = Duration::from_secs(2);
+/// How long `quip model list` and `available` wait for the jobs before
+/// they read the recorded ones.
+const LISTING_WAIT: Duration = Duration::from_secs(5);
 /// How long one request may wait for its answer. A cancel takes the
 /// service up to ten seconds; a service that answers nothing for longer is
 /// treated as one that is restarting.
@@ -70,6 +84,8 @@ pub(crate) async fn run(paths: &RuntimePaths, action: &ModelAction) -> Result<()
         ModelAction::Install(args) => install(paths, args).await,
         ModelAction::Jobs(listing) => jobs(paths, listing).await,
         ModelAction::Cancel(args) => cancel(paths, args).await,
+        ModelAction::Pause(args) => pause(paths, args).await,
+        ModelAction::Resume(args) => resume(paths, args).await,
         ModelAction::Download(_) | ModelAction::List(_) | ModelAction::Available(_) => {
             unreachable!("handled without the service")
         }
@@ -242,6 +258,20 @@ fn refusal(error: ProtocolError, model: Option<&str>) -> Box<dyn Error> {
     Box::new(CliExit::new(code, error.message))
 }
 
+/// A refusal of a pause or resume as the command reports it. The service
+/// answered for its jobs already, so one that cannot read the command runs
+/// model jobs but is older than pausing.
+fn pause_refusal(error: ProtocolError, model: &str) -> Box<dyn Error> {
+    if refused_unread(&error) && !refused_as_older(&error) {
+        let state = match error.code {
+            ErrorCode::VersionMismatch => older_build_state(Some(model)),
+            _ => older_pause_state(),
+        };
+        return Box::new(CliExit::new(ExitCode::Blocked, state));
+    }
+    refusal(error, Some(model))
+}
+
 /// What the screen shows of a followed job: each new message as a line, and
 /// the download or verification progress as the download display shows it.
 pub(crate) struct Screen {
@@ -365,7 +395,8 @@ pub(crate) async fn follow(
     screen.show(&job);
     let mut gone_since: Option<Duration> = None;
     loop {
-        if ends(job.phase) {
+        // A job another client paused waits for a resume, not for this.
+        if ends(job.phase) || job.phase == ModelJobPhase::Paused {
             screen.close(job.phase == ModelJobPhase::Installed);
             return Ok(Followed::Ended(job));
         }
@@ -438,6 +469,8 @@ pub(crate) fn exit_for(job: &ModelJob) -> ExitCode {
         ModelJobPhase::Installed => ExitCode::Ok,
         // No source this command may use could serve the files.
         ModelJobPhase::NeedsTerminal => ExitCode::Unreachable,
+        // It continues only when resumed.
+        ModelJobPhase::Paused => ExitCode::Blocked,
         ModelJobPhase::Failed => match job.failure.as_ref().map(|failure| failure.kind) {
             Some(
                 ModelFailureKind::DiskSpace
@@ -590,7 +623,7 @@ async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
     };
     let mut service = Service::new(paths);
     let mut screen = Screen::terminal();
-    let job = match start(&mut service, &request, &mut screen, SystemClock).await? {
+    let mut job = match start(&mut service, &request, &mut screen, SystemClock).await? {
         Started::Job(job) => *job,
         Started::NoService { waited } => {
             eprintln!("{}", without_service(waited, args.detach, entry)?);
@@ -602,6 +635,11 @@ async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
             return super::run(&paths.config, Some(paths), &download).await;
         }
     };
+    if job.phase == ModelJobPhase::Paused {
+        // The command asks for the model, so its paused job continues.
+        eprintln!("Model job {} was paused; resuming it.", job.id);
+        job = resume_for_install(&mut service, &job).await?;
+    }
     if args.detach {
         println!(
             "Model job {id} is installing {name} in the Quip service.\nquip model jobs shows \
@@ -649,7 +687,7 @@ impl Source {
             Self::Running => None,
             Self::NotRunning => Some(
                 "The Quip service is not running; these are the jobs it recorded, and the \
-                 unfinished ones continue when it starts."
+                 unfinished ones continue when it starts, a paused one once it is resumed."
                     .into(),
             ),
             Self::Older(state) => Some(state.clone()),
@@ -681,6 +719,48 @@ pub(crate) async fn listed(
             None => Err(refusal(error, None)),
         },
         Err(Unanswered::Failed(error)) => Err(error),
+    }
+}
+
+/// The jobs `quip model list` and `available` show beside the models (design
+/// section R.4): those that have not ended, newest first, from the service
+/// at `paths` when it answers, which has a running job's progress, and from
+/// its records otherwise. Nothing here is an error: the listing stands
+/// without them.
+pub(crate) async fn listing_jobs(paths: &RuntimePaths) -> ServiceJobs {
+    let mut service = Service::new(paths);
+    service.wait = LISTING_WAIT;
+    listing_jobs_from(&mut service, paths).await
+}
+
+async fn listing_jobs_from(service: &mut impl JobService, paths: &RuntimePaths) -> ServiceJobs {
+    let recorded = || {
+        // Unreadable records are no jobs; `quip model jobs` says why.
+        let mut jobs = read_jobs(&paths.state).unwrap_or_default();
+        jobs.reverse();
+        jobs
+    };
+    let (source, jobs) = match service
+        .request(ModelCommand::Jobs {
+            since_revision: None,
+        })
+        .await
+    {
+        Ok(ModelReply::Jobs(list)) => (JobSource::Running, list.jobs),
+        Ok(_) => (
+            JobSource::Unanswered("it answered with something other than its jobs".into()),
+            recorded(),
+        ),
+        Err(Unanswered::Gone { .. }) => (JobSource::NotRunning, recorded()),
+        Err(Unanswered::Refused(error)) => match older_state(&error, None) {
+            Some(_) => (JobSource::Older, Vec::new()),
+            None => (JobSource::Unanswered(error.message), recorded()),
+        },
+        Err(Unanswered::Failed(error)) => (JobSource::Unanswered(error.to_string()), recorded()),
+    };
+    ServiceJobs {
+        source,
+        jobs: jobs.into_iter().filter(|job| !ends(job.phase)).collect(),
     }
 }
 
@@ -783,26 +863,40 @@ pub(crate) fn resolve<'a>(jobs: &'a [ModelJob], text: &str) -> Result<&'a ModelJ
     }
 }
 
+/// The job `text` names among the running service's jobs. Without a
+/// running service the command stops with `not_running`, which says what
+/// that means for it.
+async fn target_job(
+    service: &mut impl JobService,
+    paths: &RuntimePaths,
+    text: &str,
+    not_running: &str,
+) -> Result<ModelJob> {
+    let (source, jobs) = listed(service, paths).await?;
+    match source {
+        Source::Running => {}
+        Source::NotRunning => {
+            return Err(CliExit::new(ExitCode::Unreachable, not_running).into());
+        }
+        Source::Older(state) => return Err(CliExit::new(ExitCode::Blocked, state).into()),
+    }
+    Ok(resolve(&jobs, text)?.clone())
+}
+
 /// Cancel the job `text` names, and say how it ended.
 pub(crate) async fn cancel_job(
     service: &mut impl JobService,
     paths: &RuntimePaths,
     text: &str,
 ) -> Result<String> {
-    let (source, jobs) = listed(service, paths).await?;
-    match source {
-        Source::Running => {}
-        Source::NotRunning => {
-            return Err(CliExit::new(
-                ExitCode::Unreachable,
-                "The Quip service is not running, so no model job runs; a queued job continues \
-                 when it starts. quip model jobs lists them.",
-            )
-            .into());
-        }
-        Source::Older(state) => return Err(CliExit::new(ExitCode::Blocked, state).into()),
-    }
-    let target = resolve(&jobs, text)?;
+    let target = target_job(
+        service,
+        paths,
+        text,
+        "The Quip service is not running, so no model job runs; a queued job continues when it \
+         starts. quip model jobs lists them.",
+    )
+    .await?;
     if ends(target.phase) {
         return Ok(format!(
             "Model job {} had already ended: {}",
@@ -847,10 +941,188 @@ pub(crate) async fn cancel_job(
     })
 }
 
-async fn cancel(paths: &RuntimePaths, args: &ModelCancel) -> Result<()> {
+async fn cancel(paths: &RuntimePaths, args: &ModelJobTarget) -> Result<()> {
     let text = cancel_job(&mut Service::new(paths), paths, &args.job).await?;
     println!("{text}");
     Ok(())
+}
+
+/// Pause the job `text` names, and say where it stopped.
+pub(crate) async fn pause_job(
+    service: &mut impl JobService,
+    paths: &RuntimePaths,
+    text: &str,
+) -> Result<String> {
+    let target = target_job(
+        service,
+        paths,
+        text,
+        "The Quip service is not running, so no model job runs; a queued job continues when it \
+         starts, and quip model pause pauses it then. quip model jobs lists them.",
+    )
+    .await?;
+    if ends(target.phase) {
+        return Ok(format!(
+            "Model job {} had already ended: {}",
+            target.id, target.message
+        ));
+    }
+    if target.phase == ModelJobPhase::Paused {
+        return Ok(format!(
+            "Model job {} is paused already: {}",
+            target.id,
+            summary(&target)
+        ));
+    }
+    let job = match service
+        .request(ModelCommand::Pause { job: target.id })
+        .await
+    {
+        Ok(ModelReply::Job(job)) => *job,
+        Ok(_) => {
+            return Err("the Quip service answered a pause with something other than a job".into());
+        }
+        Err(Unanswered::Gone { .. }) => {
+            return Err(CliExit::new(
+                ExitCode::Unreachable,
+                format!(
+                    "The Quip service stopped before it answered; quip model jobs shows whether \
+                     job {} was paused.",
+                    target.id
+                ),
+            )
+            .into());
+        }
+        Err(Unanswered::Refused(error)) => return Err(pause_refusal(error, &target.model)),
+        Err(Unanswered::Failed(error)) => return Err(error),
+    };
+    Ok(match job.phase {
+        ModelJobPhase::Paused => summary(&job),
+        phase if ends(phase) => format!(
+            "Model job {} ended before the pause: {}",
+            job.id,
+            summary(&job)
+        ),
+        _ => format!(
+            "Model job {} is still pausing; quip model jobs shows when it has.",
+            job.id
+        ),
+    })
+}
+
+async fn pause(paths: &RuntimePaths, args: &ModelJobTarget) -> Result<()> {
+    let text = pause_job(&mut Service::new(paths), paths, &args.job).await?;
+    println!("{text}");
+    Ok(())
+}
+
+/// Resume the paused job `text` names, and say what it does now.
+pub(crate) async fn resume_job(
+    service: &mut impl JobService,
+    paths: &RuntimePaths,
+    text: &str,
+) -> Result<String> {
+    let target = target_job(
+        service,
+        paths,
+        text,
+        "The Quip service is not running, so no model job can continue; start it with quip \
+         start, then run quip model resume again. quip model jobs lists the jobs.",
+    )
+    .await?;
+    match target.phase {
+        ModelJobPhase::Paused => {}
+        ModelJobPhase::Installed => {
+            return Ok(format!(
+                "Model job {} had already ended: {}",
+                target.id, target.message
+            ));
+        }
+        phase if ends(phase) => {
+            return Err(CliExit::new(
+                ExitCode::Blocked,
+                format!(
+                    "Model job {id} had already ended, so it cannot continue: {message} quip \
+                     model install {model} starts a new job, which continues from the files \
+                     already downloaded.",
+                    id = target.id,
+                    message = target.message.trim_end(),
+                    model = target.model,
+                ),
+            )
+            .into());
+        }
+        phase => {
+            return Ok(format!(
+                "Model job {} is not paused; it is {}: {}",
+                target.id,
+                phase.as_str(),
+                target.message
+            ));
+        }
+    }
+    let job = match service
+        .request(ModelCommand::Resume { job: target.id })
+        .await
+    {
+        Ok(ModelReply::Job(job)) => *job,
+        Ok(_) => {
+            return Err(
+                "the Quip service answered a resume with something other than a job".into(),
+            );
+        }
+        Err(Unanswered::Gone { .. }) => {
+            return Err(CliExit::new(
+                ExitCode::Unreachable,
+                format!(
+                    "The Quip service stopped before it answered; quip model jobs shows whether \
+                     job {} continues.",
+                    target.id
+                ),
+            )
+            .into());
+        }
+        Err(Unanswered::Refused(error)) => return Err(pause_refusal(error, &target.model)),
+        Err(Unanswered::Failed(error)) => return Err(error),
+    };
+    Ok(match job.phase {
+        ModelJobPhase::Paused => format!("Model job {} is still paused: {}", job.id, summary(&job)),
+        _ => format!(
+            "Model job {id} continues: {message}\nquip model install {model} follows it, and \
+             quip model pause {model} pauses it again.",
+            id = job.id,
+            message = job.message,
+            model = job.model,
+        ),
+    })
+}
+
+async fn resume(paths: &RuntimePaths, args: &ModelJobTarget) -> Result<()> {
+    let text = resume_job(&mut Service::new(paths), paths, &args.job).await?;
+    println!("{text}");
+    Ok(())
+}
+
+/// Resume `job`, which an install got back paused.
+pub(crate) async fn resume_for_install(
+    service: &mut impl JobService,
+    job: &ModelJob,
+) -> Result<ModelJob> {
+    match service.request(ModelCommand::Resume { job: job.id }).await {
+        Ok(ModelReply::Job(job)) => Ok(*job),
+        Ok(_) => Err("the Quip service answered a resume with something other than a job".into()),
+        Err(Unanswered::Gone { .. }) => Err(CliExit::new(
+            ExitCode::Unreachable,
+            format!(
+                "The Quip service stopped before it resumed model job {}; the job stays paused, \
+                 and quip model resume {} continues it once the service is back.",
+                job.id, job.model
+            ),
+        )
+        .into()),
+        Err(Unanswered::Refused(error)) => Err(pause_refusal(error, &job.model)),
+        Err(Unanswered::Failed(error)) => Err(error),
+    }
 }
 
 /// The service's job that holds `model`'s lock: one of the model's that is
@@ -910,4 +1182,64 @@ pub(crate) async fn lock_holder(paths: Option<&RuntimePaths>, entry: &CatalogEnt
         None => None,
     };
     lock_held(job.as_ref(), entry)
+}
+
+/// `quip status`'s Models block (design section 6.4): the jobs that have not
+/// ended, paused ones included, newest first. Finished jobs stay in `quip
+/// model jobs`, so a status with none of these is as it was before.
+#[derive(Debug, PartialEq)]
+pub(crate) struct StatusModels {
+    /// `data.models`: the revision and the jobs as the protocol sends them.
+    pub(crate) value: serde_json::Value,
+    /// What a terminal shows: `Models:`, then each job's model, state and
+    /// progress, with why a queued or paused job waits and its next step.
+    pub(crate) lines: Vec<String>,
+}
+
+/// The Models block for the jobs in `list`, or `None` when every job has
+/// ended.
+pub(crate) fn status_block(list: ModelJobList) -> Option<StatusModels> {
+    let jobs: Vec<ModelJob> = list
+        .jobs
+        .into_iter()
+        .filter(|job| !ends(job.phase))
+        .collect();
+    if jobs.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["Models:".to_owned()];
+    for job in &jobs {
+        lines.push(crate::terminal_safe(&format!(
+            "  {}  {}  {}",
+            job.model,
+            job.short_state(),
+            job.progress_line()
+        )));
+        if matches!(job.phase, ModelJobPhase::Queued | ModelJobPhase::Paused) {
+            lines.push(crate::terminal_safe(&format!("    {}", job.message)));
+        }
+        if let Some(step) = &job.next_step {
+            lines.push(crate::terminal_safe(&format!("    Next: {step}")));
+        }
+    }
+    Some(StatusModels {
+        value: serde_json::json!({ "revision": list.revision, "jobs": jobs }),
+        lines,
+    })
+}
+
+/// [`status_block`] for the service `client` reaches. A service that does
+/// not answer in time, or from before model jobs, has no block.
+pub(crate) async fn status_models(client: &mut Client) -> Option<StatusModels> {
+    let request = client.request(ClientAction::Models(Box::new(ModelCommand::Jobs {
+        since_revision: None,
+    })));
+    let Ok(Ok(ServerResult::Models(reply))) = tokio::time::timeout(STATUS_WAIT, request).await
+    else {
+        return None;
+    };
+    match *reply {
+        ModelReply::Jobs(list) => status_block(list),
+        _ => None,
+    }
 }

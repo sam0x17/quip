@@ -18,7 +18,10 @@ use crate::{
         omlx::{ManagedOmlxPlan, tests::mock_python},
     },
     server::{ServeOptions, serve_with_options},
-    settings::{CapacitySettings, ManagedOmlxSettings, filesystem::Directory},
+    settings::{
+        CapacitySettings, ExecutionSettings, ManagedOmlxSettings, Settings, SettingsBaseline,
+        SettingsStore, filesystem::Directory,
+    },
 };
 use quip_types::*;
 use serde_json::{Value, json};
@@ -85,6 +88,8 @@ struct Harness {
     /// `[capacity] auto_probe`, and the idle window the daemon waits.
     auto_probe: AutoProbe,
     auto_probe_idle: Option<Duration>,
+    /// The daemon reads the saved settings, as a service does.
+    live_settings: bool,
     daemon: Option<Daemon>,
 }
 
@@ -139,6 +144,7 @@ impl Harness {
             host: m5_max,
             auto_probe: AutoProbe::Prompt,
             auto_probe_idle: None,
+            live_settings: false,
             daemon: None,
         }
     }
@@ -209,6 +215,15 @@ impl Harness {
                     ),
                     probe_script: Some(self.script.clone()),
                     auto_probe_idle: self.auto_probe_idle,
+                    settings: self.live_settings.then(|| {
+                        let store = SettingsStore::open(&self.paths.config).unwrap();
+                        let captured = store.load().ok();
+                        let effective = captured
+                            .as_ref()
+                            .map(|snapshot| snapshot.settings.clone())
+                            .unwrap_or_default();
+                        SettingsBaseline::new(store, captured, effective)
+                    }),
                     ..ServeOptions::default()
                 };
                 let paths = self.paths.clone();
@@ -2190,5 +2205,91 @@ async fn a_changed_host_count_or_backend_falls_back_until_an_idle_daemon_measure
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
     assert_eq!(chat_limit(&mut client, &session).await, 458_752);
     assert_eq!(harness.receipt().unwrap().context_tokens, 458_752);
+    harness.stop().await;
+}
+
+async fn chat_model_catalog(client: &mut Client) -> ChatModelCatalog {
+    let Ok(ServerResult::ChatModelCatalog(catalog)) =
+        ask(client, ClientAction::ListChatModels).await
+    else {
+        panic!("expected the chat model catalog");
+    };
+    catalog
+}
+
+/// A default model saved while the engine runs, installed after it
+/// launched, becomes the default without a daemon or engine restart
+/// command (design sections 7.3 and 7.5): the daemon reads the saved
+/// default at once, reads the installed models again since it does not list
+/// it, and with no model loaded swaps to a generation that serves both.
+#[tokio::test]
+async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_restart() {
+    let mut harness = Harness::new(None);
+    harness.initialize().await;
+    let store = SettingsStore::open(&harness.paths.config).unwrap();
+    let python = harness.python.join("python");
+    let omlx = |model: &str| Settings {
+        execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings {
+            model: model.into(),
+            ..ManagedOmlxSettings::new(python.clone())
+        }),
+        ..Settings::default()
+    };
+    let first = store.initialize(omlx("qwen4-abliterated")).unwrap();
+    harness.live_settings = true;
+    let mut client = harness.start().await;
+    let catalog = chat_model_catalog(&mut client).await;
+    let ids = |catalog: &ChatModelCatalog| {
+        catalog
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&catalog), ["qwen4-abliterated"]);
+    assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
+    let launched = harness.newest_generation();
+    assert_eq!(staged(&launched).0, 1);
+
+    // `quip model download` in a terminal installs a second model, and the
+    // default changes to it.
+    Harness::plan_in(&harness.paths, &harness.python, None, false).install("qwen4-standard");
+    store.update(&first.stamp, omlx("qwen4-standard")).unwrap();
+    let catalog = bounded(async {
+        loop {
+            let catalog = chat_model_catalog(&mut client).await;
+            if catalog.default_model.as_deref() == Some("qwen4-standard") {
+                return catalog;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(ids(&catalog), ["qwen4-abliterated", "qwen4-standard"]);
+    let status = bounded(async {
+        loop {
+            // The status is busy while the swap runs.
+            if harness.newest_generation() != launched
+                && let Ok(status) = engine(&mut client, EngineCommand::Status).await
+                && status.process_id.is_some()
+            {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(!status.inhibited);
+    assert_eq!(staged(&harness.newest_generation()).0, 2);
+    // The daemon applied the change without a restart.
+    let Ok(ServerResult::Lifecycle(lifecycle)) = ask(
+        &mut client,
+        ClientAction::Lifecycle(LifecycleCommand::Inspect),
+    )
+    .await
+    else {
+        panic!("expected the lifecycle status");
+    };
+    assert!(lifecycle.settings.unwrap().restart_pending.is_empty());
     harness.stop().await;
 }

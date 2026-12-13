@@ -1,16 +1,25 @@
-//! `quip model install`, `jobs` and `cancel` through a journal-only daemon
-//! in a throwaway home, and offline. No job downloads anything: the one
+//! `quip model install`, `jobs`, `pause`, `resume` and `cancel` through a
+//! journal-only daemon in a throwaway home, and offline. No job downloads anything: the one
 //! that starts waits for a model lock this test holds until the daemon is
 //! gone, which it takes before the daemon starts, so that even a panic
 //! kills the daemon before the lock is let go. An install without a daemon,
 //! which would download in the terminal, runs here only with `--detach`,
-//! which stops instead.
+//! which stops instead. `quip status` with jobs also runs against a
+//! scripted daemon whose engine does not answer in time.
 
 use quip_runtime::settings::SettingsStore;
+use quip_types::{
+    ClientAction, ClientRequest, ErrorCode, ModelJob, ModelJobId, ModelJobList, ModelJobPhase,
+    ModelJobProgress, ModelReply, ProtocolError, ServerResponse, ServerResult,
+};
 use serde_json::Value;
 use std::{
     fs,
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    io::{BufRead, BufReader, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
     thread,
@@ -107,6 +116,30 @@ impl Fixture {
         assert!(output.status.success(), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
     }
+
+    /// `quip model available --json`: where its jobs come from, and
+    /// qwen4-standard's record.
+    fn available(&self) -> (Value, Value) {
+        let output = self.quip(&["model", "available", "--json"]);
+        assert!(output.status.success(), "{output:?}");
+        let available: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let standard = available["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == "qwen4-standard")
+            .unwrap()
+            .clone();
+        (available["service"].clone(), standard)
+    }
+
+    /// `quip status`'s `data`.
+    fn status(&self) -> Value {
+        let output = self.quip(&["status"]);
+        assert!(output.status.success(), "{output:?}");
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        status["data"].clone()
+    }
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -121,12 +154,14 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     // daemon goes first however the test ends.
     let store = SettingsStore::open(fixture.path("config")).unwrap();
     let held = store.lock_model_download("qwen4-standard").unwrap();
-    let daemon = fixture.daemon();
+    let mut daemon = fixture.daemon();
     let listed = fixture.jobs();
     assert_eq!(listed["service"], "running");
     assert_eq!(listed["jobs"], serde_json::json!([]));
     let shown = fixture.quip(&["model", "jobs"]);
     assert_eq!(text(&shown.stdout), "No model jobs.\n");
+    // Without a job, `quip status` has no Models block.
+    assert_eq!(fixture.status().get("models"), None);
 
     let unknown = fixture.quip(&["model", "install", "qwen9-huge"]);
     assert_eq!(unknown.status.code(), Some(7), "{unknown:?}");
@@ -166,9 +201,92 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     assert_eq!(waiting["phase"], "queued");
     assert_eq!(waiting["model"], "qwen4-standard");
     let id = waiting["id"].as_str().unwrap().to_owned();
+    let models = fixture.status()["models"].clone();
+    assert_eq!(models["jobs"][0]["id"], id.as_str(), "{models}");
+    assert_eq!(models["jobs"][0]["phase"], "queued");
+    // `quip model available` shows the running service's job by its model.
+    let (service, standard) = fixture.available();
+    assert_eq!(service, "running");
+    assert_eq!(standard["state"], "not_downloaded");
+    assert_eq!(standard["job"]["id"], id.as_str(), "{standard}");
+    assert_eq!(standard["job"]["phase"], "queued");
+    let shown = fixture.quip(&["model", "available"]);
+    let row = text(&shown.stdout)
+        .lines()
+        .find(|line| line.starts_with("qwen4-standard "))
+        .unwrap()
+        .to_owned();
+    assert!(row.contains("  queued, not downloaded  "), "{shown:?}");
+    assert!(
+        text(&shown.stdout)
+            .contains("\n`quip model jobs` shows each install job with its next step.\n"),
+        "{shown:?}"
+    );
     // A second install gets the same job.
     let again = fixture.quip(&["model", "install", "qwen4-standard", "--detach"]);
     assert!(text(&again.stdout).contains(&id), "{again:?}");
+
+    // A paused job stays paused when the daemon restarts, and resuming it
+    // puts it back behind the same lock.
+    let paused = fixture.quip(&["model", "pause", "qwen4-standard"]);
+    assert!(paused.status.success(), "{paused:?}");
+    assert_eq!(
+        text(&paused.stdout),
+        "Paused.\nquip model resume qwen4-standard continues it; quip model cancel \
+         qwen4-standard ends it.\n"
+    );
+    let again = fixture.quip(&["model", "pause", &id]);
+    assert!(
+        text(&again.stdout).starts_with(&format!("Model job {id} is paused already: ")),
+        "{again:?}"
+    );
+    assert_eq!(
+        fixture.status()["models"]["jobs"][0]["phase"],
+        "paused",
+        "a paused job is in the status"
+    );
+    drop(daemon);
+    assert_eq!(fixture.jobs()["jobs"][0]["phase"], "paused");
+    // Without the service, `available` reads its records: the same shape.
+    let (service, standard) = fixture.available();
+    assert_eq!(service, "not_running");
+    assert_eq!(standard["job"]["phase"], "paused", "{standard}");
+    let shown = fixture.quip(&["model", "available"]);
+    assert!(
+        text(&shown.stdout).contains(
+            "\nThe Quip service is not running: these install jobs are from its records, and \
+             continue when it starts, a paused one once it is resumed.\n"
+        ),
+        "{shown:?}"
+    );
+    daemon = fixture.daemon();
+    thread::sleep(Duration::from_millis(200));
+    let listed = fixture.jobs();
+    assert_eq!(listed["service"], "running");
+    assert_eq!(listed["jobs"][0]["phase"], "paused", "{listed}");
+    let resumed = fixture.quip(&["model", "resume", "qwen4-standard"]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(
+        text(&resumed.stdout).starts_with(&format!("Model job {id} continues: ")),
+        "{resumed:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let job = fixture.jobs()["jobs"][0].clone();
+        if job["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Another Quip process"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the job never waited: {job}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let resumed = fixture.quip(&["model", "resume", &id]);
+    assert!(
+        text(&resumed.stdout).starts_with(&format!("Model job {id} is not paused; it is queued")),
+        "{resumed:?}"
+    );
 
     // A download in this terminal, or another directory, needs the lock:
     // a state that exits 3, not a bare error. The waiting job does not
@@ -199,6 +317,12 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     let listed = fixture.jobs();
     assert_eq!(listed["jobs"][0]["id"], id.as_str());
     assert_eq!(listed["jobs"][0]["phase"], "cancelled");
+    assert_eq!(
+        fixture.status().get("models"),
+        None,
+        "a finished job leaves the status"
+    );
+    assert_eq!(fixture.available().1["job"], Value::Null, "and the listing");
 
     // The daemon goes before the lock, so nothing downloads.
     drop(daemon);
@@ -222,4 +346,97 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
         said.contains("quip model download qwen4-standard"),
         "{said}"
     );
+}
+
+/// `quip status` asks for the model jobs before the engine, whose status
+/// waits while the engine starts or loads a model. An engine that does not
+/// answer in time closes the connection, and the Models block is still
+/// there.
+#[test]
+fn a_slow_engine_status_leaves_the_models_block_in_the_status() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.path("state").join("daemon.sock")).unwrap();
+    let downloading = ModelJob {
+        id: ModelJobId::new(),
+        model: "qwen4-standard".into(),
+        name: "Qwen4 35B A3B Standard (8-bit)".into(),
+        phase: ModelJobPhase::Downloading,
+        message: "Downloading Qwen4 35B A3B Standard (8-bit) from Hugging Face.".into(),
+        next_step: None,
+        failure: None,
+        progress: ModelJobProgress {
+            total_bytes: 62_060_000_000,
+            present_bytes: 14_300_000_000,
+            total_files: 12,
+            bytes_per_second: 85_200_000,
+            eta_seconds: Some(590),
+            ..ModelJobProgress::default()
+        },
+        destination: None,
+        created_at: 1,
+        updated_at: 2,
+    };
+    let jobs = ModelJobList {
+        revision: 7,
+        jobs: vec![downloading.clone()],
+    };
+    // Answers each request at once, except the engine's status, which it
+    // never answers, as an engine busy loading a model does not in time.
+    let daemon = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut asked = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return asked;
+            }
+            let request: ClientRequest = serde_json::from_str(&line).unwrap();
+            let result = match &request.action {
+                ClientAction::Status => Ok(serde_json::from_value(serde_json::json!({
+                    "type": "status",
+                    "data": {"journal_version": 7, "last_event": 12, "daemon_pid": 99}
+                }))
+                .unwrap()),
+                ClientAction::Models(_) => Ok(ServerResult::Models(Box::new(ModelReply::Jobs(
+                    jobs.clone(),
+                )))),
+                ClientAction::Engine(_) => {
+                    asked.push("engine");
+                    continue;
+                }
+                _ => Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "this fixture answers nothing else",
+                )),
+            };
+            asked.push(match &request.action {
+                ClientAction::Status => "status",
+                ClientAction::Models(_) => "models",
+                _ => "other",
+            });
+            let response = ServerResponse {
+                version: request.version,
+                request_id: request.request_id,
+                result,
+            };
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            if writer.write_all(&bytes).is_err() {
+                return asked;
+            }
+        }
+    });
+
+    let data = fixture.status();
+    assert_eq!(data["daemon_pid"], 99);
+    assert_eq!(data["models"]["revision"], 7);
+    assert_eq!(
+        data["models"]["jobs"],
+        serde_json::to_value([&downloading]).unwrap()
+    );
+    assert_eq!(data.get("gpu_wait"), None);
+    // The engine's status timed out, and nothing was asked after it.
+    assert_eq!(daemon.join().unwrap(), ["status", "models", "engine"]);
 }

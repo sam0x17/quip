@@ -51,9 +51,10 @@ pub(in crate::app) fn job(id: ModelJobId, phase: ModelJobPhase) -> ModelJob {
         ModelJobPhase::Downloading => (12_300_000_000, 0, 85_200_000, Some(590)),
         ModelJobPhase::Verifying => (FIXTURE_BYTES, FIXTURE_BYTES / 2, 1_900_000_000, Some(16)),
         ModelJobPhase::Installed => (FIXTURE_BYTES, FIXTURE_BYTES, 0, Some(0)),
-        ModelJobPhase::Cancelled | ModelJobPhase::Failed | ModelJobPhase::NeedsTerminal => {
-            (12_300_000_000, 0, 0, None)
-        }
+        ModelJobPhase::Cancelled
+        | ModelJobPhase::Failed
+        | ModelJobPhase::NeedsTerminal
+        | ModelJobPhase::Paused => (12_300_000_000, 0, 0, None),
         _ => (0, 0, 0, None),
     };
     let message = match phase {
@@ -70,6 +71,9 @@ pub(in crate::app) fn job(id: ModelJobId, phase: ModelJobPhase) -> ModelJob {
         }
         ModelJobPhase::Cancelled => format!(
             "Cancelled. 12.3 GB of {NAME} is kept in /Users/fixture/.quip/models/qwen4-standard."
+        ),
+        ModelJobPhase::Paused => format!(
+            "Paused. 12.3 GB of {NAME} is kept in /Users/fixture/.quip/models/qwen4-standard."
         ),
         ModelJobPhase::NeedsTerminal => "Hugging Face did not answer (connection timed out). \
                                          The Quip service downloads models from Hugging Face only."
@@ -100,6 +104,14 @@ pub(in crate::app) fn job(id: ModelJobId, phase: ModelJobPhase) -> ModelJob {
                 needed_bytes: None,
                 free_bytes: None,
             }),
+        ),
+        ModelJobPhase::Paused => (
+            Some(
+                "quip model resume qwen4-standard continues it from the files already \
+                 downloaded; quip model cancel qwen4-standard ends it."
+                    .into(),
+            ),
+            None,
         ),
         _ => (None, None),
     };
@@ -366,7 +378,8 @@ fn the_progress_screen_follows_the_job_to_its_result() {
     assert!(
         flat(&text).contains(
             "Use for all agents opens /settings on the Model row with it selected. Saving there \
-             switches every agent to it and restarts the Quip service to load it."
+             makes it every agent's default from its next turn, with no restart; a chat can also \
+             pick it in /model now."
         ),
         "{text}"
     );
@@ -434,7 +447,7 @@ fn the_result_offers_what_applies_to_the_model() {
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
     app.set_model_catalog(Some(ModelCatalog::Managed(CuratedModels {
         models: vec![standard],
-        switch: ModelSwitch::SettingsDownloads,
+        switch: ModelSwitch::SettingsNextTurn,
     })));
     let (actions, mut messages) = mpsc::channel(16);
     app.command("/model install qwen4-standard", &actions);
@@ -1019,6 +1032,10 @@ fn the_footer_names_the_running_job() {
             vec![job(id, ModelJobPhase::Queued)],
             Some("models: qwen4-standard queued"),
         ),
+        (
+            vec![job(id, ModelJobPhase::Paused)],
+            Some("models: qwen4-standard paused 19%"),
+        ),
         (vec![job(id, ModelJobPhase::Installed)], None),
         (vec![job(id, ModelJobPhase::Unknown)], None),
         (Vec::new(), None),
@@ -1039,6 +1056,20 @@ fn the_footer_names_the_running_job() {
     assert_eq!(
         app.model_jobs_footer().as_deref(),
         Some("models: qwen4-standard 19% · 9m")
+    );
+    // A job that waits goes before one that is paused.
+    let waiting = ModelJob {
+        model: "qwen4-abliterated".into(),
+        ..job(ModelJobId::new(), ModelJobPhase::Queued)
+    };
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Paused), waiting]),
+        &actions,
+    );
+    assert_eq!(
+        app.model_jobs_footer().as_deref(),
+        Some("models: qwen4-abliterated queued")
     );
     assert_eq!(short_duration(42), "42s");
     assert_eq!(short_duration(3_900), human_duration(3_900));
@@ -1518,4 +1549,197 @@ fn the_mouse_on_an_install_screen_leaves_the_editor_alone() {
     assert!(screen(&app, 110).contains("Downloading model"));
     press(&mut app, KeyCode::Esc, &actions);
     assert!(screen(&app, 110).contains(" Stop download?"));
+}
+
+/// A job paused elsewhere keeps its progress screen, titled "Install
+/// paused", with Resume, which asks the service to queue it again, and
+/// Done, which leaves it paused; the screen follows it once it runs.
+#[test]
+fn a_paused_job_shows_its_state_and_resumes_on_request() {
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Paused)]),
+        &actions,
+    );
+    let text = screen(&app, 110);
+    assert_rows(
+        &text,
+        &[
+            " Install paused",
+            "",
+            " Paused. 12.3 GB of Qwen4 35B A3B Standard (8-bit) is kept in \
+             /Users/fixture/.quip/models/qwen4-standard.",
+        ],
+    );
+    assert!(
+        text.contains(" 12.3 GB of 62.1 GB\n"),
+        "no rate or ETA: {text}"
+    );
+    assert!(
+        flat(&text).contains(
+            "Resume puts the install back in the queue, to continue from the files already \
+             downloaded; Done leaves it paused."
+        ),
+        "{text}"
+    );
+    assert_rows(&text, &[" ▸ Resume", "", "   Done"]);
+    assert!(
+        text.ends_with(" ↑↓ navigate  enter select  esc stop\n"),
+        "{text:?}"
+    );
+    sent(&mut messages);
+
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(sent(&mut messages).jobs, vec![ModelJobs::Resume(id)]);
+    assert!(
+        screen(&app, 110).contains(" Asking the Quip service to resume the install."),
+        "{}",
+        screen(&app, 110)
+    );
+    // A second Enter while the service has not answered sends nothing.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(sent(&mut messages), Sent::default());
+
+    // A service that cannot resume says so on the screen.
+    update(
+        &mut app,
+        ModelJobsUpdate::ResumeFailed {
+            reason: crate::network::older_pause_note(),
+            away: false,
+        },
+        &actions,
+    );
+    let text = screen(&app, 110);
+    assert!(
+        flat(&text).contains("This Quip service is older than pausing model installs"),
+        "{text}"
+    );
+    assert!(text.contains(" ▸ Resume"), "{text}");
+
+    // Resumed: the screen follows the job again.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(sent(&mut messages).jobs, vec![ModelJobs::Resume(id)]);
+    update(
+        &mut app,
+        ModelJobsUpdate::Job(Box::new(job(id, ModelJobPhase::Queued))),
+        &actions,
+    );
+    let text = screen(&app, 110);
+    assert!(text.contains(" Installing model"), "{text}");
+    assert!(!text.contains("Resume"), "{text}");
+    assert!(!text.contains("older than pausing"), "{text}");
+    assert!(text.ends_with(" esc stop\n"), "{text:?}");
+}
+
+/// A resume the service answers with the job still paused, as when another
+/// terminal paused it again at once, says so, and Resume asks again.
+#[test]
+fn a_resume_answered_with_the_job_still_paused_can_be_asked_again() {
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Paused);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(sent(&mut messages).jobs, vec![ModelJobs::Resume(id)]);
+    update(
+        &mut app,
+        ModelJobsUpdate::Job(Box::new(job(id, ModelJobPhase::Paused))),
+        &actions,
+    );
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Paused)]),
+        &actions,
+    );
+    let text = screen(&app, 110);
+    assert!(!text.contains("Asking the Quip service"), "{text}");
+    assert!(
+        flat(&text).contains("The install is still paused; Resume tries again."),
+        "{text}"
+    );
+    assert_rows(&text, &[" ▸ Resume", "", "   Done"]);
+
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(sent(&mut messages).jobs, vec![ModelJobs::Resume(id)]);
+    let text = screen(&app, 110);
+    assert!(
+        text.contains(" Asking the Quip service to resume the install."),
+        "{text}"
+    );
+    assert!(!text.contains("still paused"), "{text}");
+    // Resumed this time: the screen follows the job again.
+    update(
+        &mut app,
+        ModelJobsUpdate::Job(Box::new(job(id, ModelJobPhase::Queued))),
+        &actions,
+    );
+    let text = screen(&app, 110);
+    assert!(text.contains(" Installing model"), "{text}");
+    assert!(!text.contains("Resume"), "{text}");
+    assert!(!text.contains("still paused"), "{text}");
+}
+
+/// Done and Ctrl+C leave a paused job paused, which the footer and the
+/// job's `/model` row show; Esc's question ends it with Yes.
+#[test]
+fn a_paused_job_stays_paused_until_resumed_or_stopped() {
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Paused);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(
+        app.install_rows(110, 40).is_none(),
+        "Done closes the screen"
+    );
+    assert!(app.models.modal.is_some());
+    assert!(
+        panel_text(&app, 110).contains("paused 19%"),
+        "{}",
+        panel_text(&app, 110)
+    );
+    assert!(
+        flat(&panel_text(&app, 110)).contains(
+            "Paused. 12.3 GB of Qwen4 35B A3B Standard (8-bit) is kept in \
+             /Users/fixture/.quip/models/qwen4-standard. Enter shows it, with Resume to continue \
+             the install."
+        ),
+        "{}",
+        panel_text(&app, 110)
+    );
+    // Enter on the row opens the paused screen again.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(screen(&app, 110).contains(" Install paused"));
+    app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &actions);
+    assert!(app.install_rows(110, 40).is_none());
+    assert_eq!(
+        app.status,
+        "qwen4-standard stays paused; the footer shows it."
+    );
+    assert_eq!(
+        app.model_jobs_footer().as_deref(),
+        Some("models: qwen4-standard paused 19%")
+    );
+    sent(&mut messages);
+
+    // Esc asks whether to end it; Yes cancels the paused job.
+    app.command("/model install qwen4-standard", &actions);
+    assert!(screen(&app, 110).contains(" Install paused"));
+    press(&mut app, KeyCode::Esc, &actions);
+    let text = screen(&app, 110);
+    assert!(text.contains(" Stop install?"), "{text}");
+    assert!(
+        flat(&text).contains(
+            "Yes ends the paused install of Qwen4 35B A3B Standard (8-bit). The files downloaded \
+             so far are kept, and installing it again continues from them. No goes back, and \
+             Keep in background closes this screen; the install stays paused, as the footer \
+             shows."
+        ),
+        "{text}"
+    );
+    sent(&mut messages);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(sent(&mut messages).jobs, vec![ModelJobs::Cancel(id)]);
+    assert!(
+        screen(&app, 110).contains(" Stopping the install;"),
+        "{}",
+        screen(&app, 110)
+    );
+    assert!(!screen(&app, 110).contains("Resume"));
 }

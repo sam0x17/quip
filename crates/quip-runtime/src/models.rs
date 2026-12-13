@@ -7,7 +7,9 @@
 //! so it keeps going when the client that started it goes away, and its
 //! record under `<state>/model-registry/jobs` lets a restarted daemon resume
 //! it from the verified partial files, never downloading a file twice. One
-//! model downloads at a time; later requests wait as `queued`.
+//! model downloads at a time; later requests wait as `queued`. A user may
+//! pause a job (MIA2b): it keeps its files, gives the download slot to the
+//! next job, stays paused across restarts and continues only when resumed.
 //!
 //! Daemon jobs download from Hugging Face only, through the plain
 //! [`Downloader`]. A failure the in-terminal download may get around by
@@ -76,6 +78,20 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// Finished jobs kept for `quip model jobs`; older ones are removed.
 const KEPT_FINISHED_JOBS: usize = 32;
 
+/// The next step of an installed model. A Mac's managed engine adds every
+/// installed model while it runs, which a chat then picks in `/model`, and
+/// takes a new default model at the next turn.
+fn installed_next_step() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "To use it for all agents, choose it in /settings on the Model row. With the engine Quip \
+         manages, chats can pick it in /model now, and the default changes at the next turn \
+         without a restart; otherwise the Quip service restarts to load it."
+    } else {
+        "To use it for all agents, choose it in /settings on the Model row; the Quip service \
+         restarts to load it."
+    }
+}
+
 /// What the service downloads from, and how. Production uses the catalog,
 /// `statvfs` and the downloader's defaults (four workers per download).
 pub(crate) struct ModelEnvironment {
@@ -117,6 +133,8 @@ struct Inner {
     wake: Notify,
     /// The revision, for clients that wait for a change.
     changed: watch::Sender<u64>,
+    /// Counts the models installed, so the engine serves them.
+    installed: watch::Sender<u64>,
     /// Cancelled when the daemon stops.
     stopping: DownloadCancellation,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -140,6 +158,20 @@ struct Entry {
     retry_at: Option<Instant>,
     /// Why the last write of the record failed, while it has.
     unsaved: Option<String>,
+    /// How often this service has resumed the job, so a pause that is
+    /// still settling leaves a later resume alone.
+    resumes: u64,
+}
+
+impl Entry {
+    fn new(record: JobRecord) -> Self {
+        Self {
+            record,
+            retry_at: None,
+            unsaved: None,
+            resumes: 0,
+        }
+    }
 }
 
 struct Running {
@@ -152,8 +184,48 @@ struct Running {
 #[derive(Clone, Copy, Debug)]
 enum Stop {
     User,
+    /// A user paused the job.
+    Pause,
     Daemon,
     Disk(Shortfall),
+}
+
+/// What a user's stop asks of a job that has not finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Halt {
+    Cancel,
+    Pause,
+}
+
+impl Halt {
+    fn stop(self) -> Stop {
+        match self {
+            Self::Cancel => Stop::User,
+            Self::Pause => Stop::Pause,
+        }
+    }
+
+    fn phase(self) -> ModelJobPhase {
+        match self {
+            Self::Cancel => ModelJobPhase::Cancelled,
+            Self::Pause => ModelJobPhase::Paused,
+        }
+    }
+
+    fn outcome(self) -> Outcome {
+        match self {
+            Self::Cancel => Outcome::Cancelled,
+            Self::Pause => Outcome::Paused,
+        }
+    }
+
+    /// The command's name, as `quip model` spells it.
+    fn command(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Pause => "pause",
+        }
+    }
 }
 
 impl State {
@@ -188,6 +260,8 @@ enum Outcome {
         transient: bool,
     },
     Cancelled,
+    /// A user paused it; it continues only when resumed.
+    Paused,
     /// The daemon stopped; the job continues at its next start.
     Interrupted,
 }
@@ -255,6 +329,11 @@ fn stopped_unexpectedly() -> Outcome {
 }
 
 impl ModelService {
+    /// Changes each time a model is installed.
+    pub(crate) fn installs(&self) -> watch::Receiver<u64> {
+        self.0.installed.subscribe()
+    }
+
     /// Load the jobs under `paths.state`, put those a stopped daemon left
     /// unfinished back in the queue, and start the worker.
     pub(crate) async fn start(paths: &RuntimePaths, environment: ModelEnvironment) -> Self {
@@ -312,14 +391,7 @@ impl ModelService {
             environment,
             store,
             state: Mutex::new(State {
-                jobs: records
-                    .into_iter()
-                    .map(|record| Entry {
-                        record,
-                        retry_at: None,
-                        unsaved: None,
-                    })
-                    .collect(),
+                jobs: records.into_iter().map(Entry::new).collect(),
                 salt,
                 counter: 0,
                 running: None,
@@ -327,6 +399,7 @@ impl ModelService {
             saving: Mutex::new(()),
             wake: Notify::new(),
             changed: watch::Sender::new(salt),
+            installed: watch::Sender::new(0),
             stopping: DownloadCancellation::new(),
             worker: Mutex::new(None),
         }));
@@ -367,7 +440,13 @@ impl ModelService {
             ModelCommand::Install(request) => {
                 ModelReply::Job(Box::new(self.install(request).await?))
             }
-            ModelCommand::Cancel { job } => ModelReply::Job(Box::new(self.cancel(job).await?)),
+            ModelCommand::Cancel { job } => {
+                ModelReply::Job(Box::new(self.halt(job, Halt::Cancel).await?))
+            }
+            ModelCommand::Pause { job } => {
+                ModelReply::Job(Box::new(self.halt(job, Halt::Pause).await?))
+            }
+            ModelCommand::Resume { job } => ModelReply::Job(Box::new(self.resume(job).await?)),
         };
         Ok(ServerResult::Models(Box::new(reply)))
     }
@@ -396,8 +475,19 @@ impl ModelService {
 
     /// Change a job, stamp it and move the revision on.
     fn update(&self, id: ModelJobId, change: impl FnOnce(&mut Entry)) -> Option<ModelJob> {
+        self.update_if(id, |_| true, change)
+    }
+
+    /// [`Self::update`] when `current` holds for the job, under the same
+    /// lock; `None` when it does not.
+    fn update_if(
+        &self,
+        id: ModelJobId,
+        current: impl FnOnce(&Entry) -> bool,
+        change: impl FnOnce(&mut Entry),
+    ) -> Option<ModelJob> {
         let mut state = self.state();
-        let entry = state.entry_mut(id)?;
+        let entry = state.entry_mut(id).filter(|entry| current(entry))?;
         change(entry);
         entry.record.job.updated_at = now_ms();
         let job = entry.record.job.clone();
@@ -490,23 +580,14 @@ impl ModelService {
                 }
                 (entry.record.job.id, true)
             } else {
-                let ahead = state
-                    .jobs
-                    .iter()
-                    .find(|entry| !finished(entry.record.job.phase))
-                    .map(|entry| entry.record.job.name.clone());
+                let ahead = ahead_of(&state, None);
                 let now = now_ms();
                 let job = ModelJob {
                     id: ModelJobId::new(),
                     model: request.model.clone(),
                     name: plan.name.clone(),
                     phase: ModelJobPhase::Queued,
-                    message: match ahead {
-                        Some(other) => {
-                            format!("Waiting for {other} to finish; one model downloads at a time.")
-                        }
-                        None => "Starting.".into(),
-                    },
+                    message: waiting_message(ahead, "Starting."),
                     next_step: None,
                     failure: None,
                     progress: ModelJobProgress {
@@ -519,11 +600,9 @@ impl ModelService {
                     updated_at: now,
                 };
                 let id = job.id;
-                state.jobs.push(Entry {
-                    record: JobRecord::new(job, request.command_id),
-                    retry_at: None,
-                    unsaved: None,
-                });
+                state
+                    .jobs
+                    .push(Entry::new(JobRecord::new(job, request.command_id)));
                 state.counter += 1;
                 self.0.changed.send_replace(state.revision());
                 (id, false)
@@ -549,19 +628,37 @@ impl ModelService {
         self.job(id).ok_or_else(|| not_found(id))
     }
 
-    async fn cancel(&self, id: ModelJobId) -> Result<ModelJob, ProtocolError> {
+    /// Cancel or pause job `id`, as `halt` says, and answer with the job
+    /// once the worker has stopped it and written its record, or as it is
+    /// after [`CANCEL_WAIT`]. A cancel ends a paused job too; a job that
+    /// has finished, or is paused already for a pause, is answered as it
+    /// is, and so is one resumed after the pause began, since the later
+    /// request stands.
+    async fn halt(&self, id: ModelJobId, halt: Halt) -> Result<ModelJob, ProtocolError> {
         let deadline = tokio::time::Instant::now() + CANCEL_WAIT;
+        // The job's resumes as a pause began.
+        let mut began = None;
+        let resumed = |state: &State, began: Option<u64>| {
+            began.is_some_and(|began| state.entry(id).is_some_and(|entry| entry.resumes != began))
+        };
         loop {
             let mut changes = self.0.changed.subscribe();
             let running = {
                 let mut state = self.state();
                 let entry = state.entry_mut(id).ok_or_else(|| not_found(id))?;
-                if finished(entry.record.job.phase) {
+                let phase = entry.record.job.phase;
+                if finished(phase) || (halt == Halt::Pause && phase == ModelJobPhase::Paused) {
+                    break;
+                }
+                if halt == Halt::Pause {
+                    began.get_or_insert(entry.resumes);
+                }
+                if resumed(&state, began) {
                     break;
                 }
                 match &mut state.running {
                     Some(running) if running.id == id => {
-                        running.stop.get_or_insert(Stop::User);
+                        running.stop.get_or_insert(halt.stop());
                         running.token.cancel();
                         true
                     }
@@ -569,26 +666,30 @@ impl ModelService {
                         // Settled at once, under the lock, so the worker
                         // cannot start it meanwhile.
                         let entry = state.entry_mut(id).expect("found above");
-                        entry.record.job.phase = ModelJobPhase::Cancelled;
+                        entry.record.job.phase = halt.phase();
                         false
                     }
                 }
             };
             if !running {
-                self.finish(id, Outcome::Cancelled).await;
+                self.finish(id, halt.outcome(), Some(halt.phase())).await;
                 break;
             }
             // The worker settles it and writes its record before it lets
             // the job go; a run that ends queued, as one whose lock was
-            // busy, is settled here on the next pass.
+            // busy, is settled here on the next pass. A run after a resume
+            // is not this pause's to stop.
             let settled = tokio::time::timeout_at(deadline, async {
                 loop {
-                    let still_running = self
-                        .state()
-                        .running
-                        .as_ref()
-                        .is_some_and(|running| running.id == id);
-                    if !still_running || changes.changed().await.is_err() {
+                    let settling = {
+                        let state = self.state();
+                        state
+                            .running
+                            .as_ref()
+                            .is_some_and(|running| running.id == id)
+                            && !resumed(&state, began)
+                    };
+                    if !settling || changes.changed().await.is_err() {
                         return;
                     }
                 }
@@ -601,13 +702,17 @@ impl ModelService {
         self.0.wake.notify_one();
         let mut job = self.job(id).ok_or_else(|| not_found(id))?;
         if let Some(reason) = self.write_again(id).await
-            && job.phase == ModelJobPhase::Cancelled
+            && job.phase == halt.phase()
         {
-            // Said in this answer only: the job itself is cancelled.
+            // Said in this answer only: the job itself is stopped.
+            let command = halt.command();
+            let (then, does) = match halt {
+                Halt::Cancel => ("starts again", "stops"),
+                Halt::Pause => ("continues", "pauses"),
+            };
             let note = format!(
-                "The cancel could not be written to the job's record ({reason}), so the job \
-                 starts again if the Quip service restarts; quip model cancel {id} stops it \
-                 then."
+                "The {command} could not be written to the job's record ({reason}), so the job \
+                 {then} if the Quip service restarts; quip model {command} {id} {does} it then."
             );
             job.next_step = Some(match job.next_step.take() {
                 Some(step) => format!("{note} {step}"),
@@ -615,6 +720,40 @@ impl ModelService {
             });
         }
         Ok(job)
+    }
+
+    /// Put the paused job `id` back in the queue. It keeps its place by age,
+    /// so it runs before newer jobs once the running one stops. A job in
+    /// another phase is answered as it is.
+    async fn resume(&self, id: ModelJobId) -> Result<ModelJob, ProtocolError> {
+        let resumed = {
+            let mut state = self.state();
+            let phase = state
+                .entry(id)
+                .ok_or_else(|| not_found(id))?
+                .record
+                .job
+                .phase;
+            if phase == ModelJobPhase::Paused {
+                let ahead = ahead_of(&state, Some(id));
+                let entry = state.entry_mut(id).expect("found above");
+                entry.retry_at = None;
+                entry.resumes += 1;
+                let job = &mut entry.record.job;
+                job.phase = ModelJobPhase::Queued;
+                job.message = waiting_message(ahead, "Resuming.");
+                job.next_step = None;
+                job.updated_at = now_ms();
+                state.counter += 1;
+                self.0.changed.send_replace(state.revision());
+            }
+            phase == ModelJobPhase::Paused
+        };
+        if resumed {
+            let _ = self.save(id).await;
+            self.0.wake.notify_one();
+        }
+        self.job(id).ok_or_else(|| not_found(id))
     }
 
     /// Write job `id` again when its last write failed, and say why it
@@ -734,7 +873,7 @@ impl ModelService {
     /// Run job `id`, which [`Self::next`] claimed with `token`.
     async fn run(&self, id: ModelJobId, token: DownloadCancellation) {
         let outcome = self.attempt(id, &token).await;
-        self.finish(id, outcome).await;
+        self.finish(id, outcome, None).await;
         {
             let mut state = self.state();
             state.running = None;
@@ -753,6 +892,7 @@ impl ModelService {
             .and_then(|running| running.stop);
         match stop {
             Some(Stop::User) => Outcome::Cancelled,
+            Some(Stop::Pause) => Outcome::Paused,
             Some(Stop::Disk(short)) => disk_failure(name, model, place, short),
             Some(Stop::Daemon) | None => Outcome::Interrupted,
         }
@@ -1068,8 +1208,11 @@ impl ModelService {
         )
     }
 
-    /// Settle job `id` with `outcome`, and write it.
-    async fn finish(&self, id: ModelJobId, outcome: Outcome) {
+    /// Settle job `id` with `outcome`, and write it. `halted` is the phase
+    /// a cancel or pause gave a job that was not running, which a request
+    /// may change before the job is settled; the worker's own run passes
+    /// `None`.
+    async fn finish(&self, id: ModelJobId, outcome: Outcome, halted: Option<ModelJobPhase>) {
         let Some(job) = self.job(id) else {
             return;
         };
@@ -1081,11 +1224,7 @@ impl ModelService {
                     let job = &mut entry.record.job;
                     job.phase = ModelJobPhase::Installed;
                     job.message = format!("{name} is installed in {}.", location.display());
-                    job.next_step = Some(
-                        "To use it for all agents, choose it in /settings on the Model row; the \
-                         Quip service restarts to load it."
-                            .into(),
-                    );
+                    job.next_step = Some(installed_next_step().into());
                     job.failure = None;
                     job.destination = Some(location);
                     let progress = &mut job.progress;
@@ -1095,6 +1234,7 @@ impl ModelService {
                     progress.bytes_per_second = 0;
                     progress.eta_seconds = Some(0);
                 });
+                self.0.installed.send_modify(|count| *count += 1);
             }
             Outcome::Busy => {
                 let seconds = lock_retry.as_secs().max(1);
@@ -1154,7 +1294,8 @@ impl ModelService {
                     job.progress.eta_seconds = None;
                 });
             }
-            Outcome::Cancelled => {
+            outcome @ (Outcome::Cancelled | Outcome::Paused) => {
+                let paused = matches!(outcome, Outcome::Paused);
                 let source = Arc::clone(&self.0.environment.source);
                 let destination = job.destination.clone();
                 let present = blocking(move || {
@@ -1164,31 +1305,58 @@ impl ModelService {
                 })
                 .await
                 .flatten();
-                self.update(id, |entry| {
+                let settle = |entry: &mut Entry| {
+                    entry.retry_at = None;
                     let job = &mut entry.record.job;
-                    job.phase = ModelJobPhase::Cancelled;
+                    job.phase = if paused {
+                        ModelJobPhase::Paused
+                    } else {
+                        ModelJobPhase::Cancelled
+                    };
                     if let Some(present) = present {
                         job.progress.present_bytes = present;
                     }
                     let kept = job.progress.present_bytes;
+                    let said = if paused { "Paused" } else { "Cancelled" };
                     job.message = match (&job.destination, kept) {
                         (Some(place), 1..) => format!(
-                            "Cancelled. {} of {name} is kept in {}.",
+                            "{said}. {} of {name} is kept in {}.",
                             human_bytes(kept),
                             place.display()
                         ),
-                        _ => "Cancelled.".into(),
+                        _ => format!("{said}."),
                     };
-                    job.next_step = (kept > 0).then(|| {
-                        format!(
-                            "quip model install {} continues from the files already downloaded.",
-                            job.model
-                        )
-                    });
+                    let model = &job.model;
+                    job.next_step = if paused {
+                        Some(format!(
+                            "quip model resume {model} continues it{}; quip model cancel {model} \
+                             ends it.",
+                            if kept > 0 {
+                                " from the files already downloaded"
+                            } else {
+                                ""
+                            }
+                        ))
+                    } else {
+                        (kept > 0).then(|| {
+                            format!(
+                                "quip model install {model} continues from the files already \
+                                 downloaded."
+                            )
+                        })
+                    };
                     job.failure = None;
                     job.progress.bytes_per_second = 0;
                     job.progress.eta_seconds = None;
-                });
+                };
+                // A request that moved a halted job on while its files were
+                // counted stands, as a resume of a queued job a pause has
+                // just halted; it wrote the job itself.
+                let current =
+                    |entry: &Entry| halted.is_none_or(|phase| entry.record.job.phase == phase);
+                if self.update_if(id, current, settle).is_none() {
+                    return;
+                }
             }
             Outcome::Interrupted => {
                 self.update(id, |entry| {
@@ -1234,12 +1402,35 @@ fn take_directory(
     Ok((lock, destination))
 }
 
-/// Whether a job in `phase` will not run again on its own. A phase from a
-/// later daemon counts as finished, so this one leaves it alone: it neither
-/// runs nor cancels it, and a new install of its model starts another job.
-/// Pruning removes only the phases this build knows are final.
+/// Whether a job in `phase` will not run again. A phase from a later daemon
+/// counts as finished, so this one leaves it alone: it neither runs nor
+/// cancels it, and a new install of its model starts another job. Pruning
+/// removes only the phases this build knows are final. A paused job has
+/// not finished.
 fn finished(phase: ModelJobPhase) -> bool {
     phase.is_finished() || phase == ModelJobPhase::Unknown
+}
+
+/// The name of the oldest job, other than `except`, that runs or waits to:
+/// the one a new or resumed job waits for. Paused jobs wait for nobody.
+fn ahead_of(state: &State, except: Option<ModelJobId>) -> Option<String> {
+    state
+        .jobs
+        .iter()
+        .find(|entry| {
+            Some(entry.record.job.id) != except
+                && !finished(entry.record.job.phase)
+                && entry.record.job.phase != ModelJobPhase::Paused
+        })
+        .map(|entry| entry.record.job.name.clone())
+}
+
+/// What a queued job says: that it waits for `ahead`, or `alone`.
+fn waiting_message(ahead: Option<String>, alone: &str) -> String {
+    match ahead {
+        Some(other) => format!("Waiting for {other} to finish; one model downloads at a time."),
+        None => alone.into(),
+    }
 }
 
 /// Whether a download failed because the disk is full.

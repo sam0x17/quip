@@ -129,6 +129,9 @@ pub struct InstanceRow {
 pub struct ModelSummary {
     pub id: &'static str,
     pub name: &'static str,
+    /// Its files are installed and verified, so the managed engine can
+    /// serve it. The Model row marks the others "Install it from /model".
+    pub installed: bool,
 }
 
 /// The curated models `/model` lists beside the daemon's own, from
@@ -159,9 +162,11 @@ pub enum ModelSwitch {
     /// to it, as llama.cpp on Linux does; `/settings` refuses files that are
     /// not verified.
     Settings,
-    /// `/settings` on the Model row also downloads or verifies the model
-    /// before it switches, as managed oMLX on Apple Silicon does.
-    SettingsDownloads,
+    /// Choosing an installed model in `/settings` on the Model row makes it
+    /// every chat's default from its next turn, without a restart, as
+    /// managed oMLX on Apple Silicon does. `/settings` offers only installed
+    /// models; `/model` installs the others.
+    SettingsNextTurn,
     /// No managed engine is set up, or an inference server Quip does not
     /// manage is: each model's [`CatalogModel::setup`] command sets up the
     /// managed engine with it.

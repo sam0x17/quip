@@ -196,11 +196,23 @@ impl Source for SettingsSource {
         {
             managed.instances = count;
         }
+        // The managed engine serves only the models whose files are
+        // installed and verified; `/model` installs the others.
+        let host = crate::model_cli::Host {
+            platform: crate::model_cli::Platform::current(),
+            legacy: None,
+            default_config: None,
+        };
+        let inventory = crate::model_cli::inventory(&paths.config, &host);
         let models = MODEL_CATALOG
             .iter()
             .map(|entry| ModelSummary {
                 id: entry.id,
                 name: crate::model_cli::model_name(entry),
+                installed: inventory.models.iter().any(|model| {
+                    model.entry.id == entry.id
+                        && model.state == crate::model_cli::ModelState::Installed
+                }),
             })
             .collect();
         let preferences = Preferences {
@@ -852,6 +864,22 @@ impl EditSession {
         .map_err(|_| "Daemon connection timed out.".to_owned())?
         .map_err(|error| error.to_string())?;
         Ok(inspected.is_none_or(|status| status.settings.is_some()))
+    }
+
+    /// Whether the running daemon lists `path` as waiting for a restart
+    /// after a live save, as one from before `path` applied without a
+    /// restart does. Without a daemon that answers, nothing waits for one.
+    async fn daemon_restarts_for(&self, path: &str) -> bool {
+        let inspected = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut client = Client::connect(&self.paths).await.ok()?;
+            lifecycle_status(&mut client).await.ok()
+        })
+        .await;
+        inspected.ok().flatten().is_some_and(|status| {
+            status
+                .settings
+                .is_some_and(|live| live.restart_pending.iter().any(|pending| pending == path))
+        })
     }
 }
 

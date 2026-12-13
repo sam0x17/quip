@@ -6,7 +6,7 @@ use quip_runtime::{
     lifecycle_status,
     settings::{
         PromptTooLarge,
-        apply::{APPLY_CLASSES, activation, changes},
+        apply::{APPLY_CLASSES, MODE_CLASSES, activation, changes},
     },
 };
 use quip_tui::settings::PermissionsProblem;
@@ -214,9 +214,13 @@ async fn run_with(
                         "settings": status.settings,
                     })
                 });
+                // A row for one execution mode names it.
                 let classes: Vec<_> = APPLY_CLASSES
                     .iter()
                     .map(|(path, class)| serde_json::json!({"path": path, "class": class}))
+                    .chain(MODE_CLASSES.iter().map(|(mode, path, class)| {
+                        serde_json::json!({"path": path, "class": class, "mode": mode})
+                    }))
                     .collect();
                 write_json(serde_json::json!({
                     "desired_stamp": snapshot.stamp,

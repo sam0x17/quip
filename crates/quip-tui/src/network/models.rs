@@ -23,9 +23,12 @@
 //! not lost when another starts. An install forgotten after it was sent
 //! may have started a job all the same: the service's answer, or the first
 //! list that shows a job it made, is stopped. A stop can take the service
-//! up to ten seconds, so it goes on a connection of its own. A service from
-//! before model jobs refuses the requests as unread, which is a state the
-//! app shows, never an error.
+//! up to ten seconds, so it goes on a connection of its own. A resume of a
+//! paused job answers at once, on the worker's connection. A paused job
+//! does not count as running for the pace: nothing changes until someone
+//! resumes it. A service from before model jobs refuses the requests as
+//! unread, and one from before pausing refuses a resume so, which are
+//! states the app shows, never errors.
 
 use super::*;
 use tokio::task::JoinSet;
@@ -61,6 +64,8 @@ pub(crate) enum ModelJobs {
     Install(ModelInstallRequest),
     /// Stop a job; its files are kept.
     Cancel(ModelJobId),
+    /// Put a paused job back in the queue.
+    Resume(ModelJobId),
     /// The user stopped an install before the service answered it: it is
     /// not sent again, and a job it started all the same is stopped.
     Forget(CommandId),
@@ -86,6 +91,9 @@ pub(crate) enum ModelJobsUpdate {
     /// A stop did not reach the service: why, and whether that was because
     /// the service is away, which its next answer ends.
     CancelFailed { reason: String, away: bool },
+    /// A resume did not reach the service, or it cannot resume jobs: why,
+    /// and whether the service is away, which its next answer ends.
+    ResumeFailed { reason: String, away: bool },
 }
 
 /// The model jobs this terminal reads and follows.
@@ -214,12 +222,25 @@ fn running(phase: ModelJobPhase) -> bool {
     !phase.is_finished() && phase != ModelJobPhase::Unknown
 }
 
+/// Whether a job in `phase` changes by itself: it runs and is not paused.
+fn active(phase: ModelJobPhase) -> bool {
+    running(phase) && phase != ModelJobPhase::Paused
+}
+
 /// What the app says of a service older than model installs. `/model`'s
 /// own line names the command that downloads in a terminal, so this names
 /// only the restart that lets `/model` install.
 pub(crate) fn older_service_note() -> String {
     "This Quip service is older than model installs; it updates at its next restart. Run quip \
      restart to install from /model."
+        .into()
+}
+
+/// What the app says of a service that runs model jobs but cannot resume
+/// one, since it is older than pausing.
+pub(crate) fn older_pause_note() -> String {
+    "This Quip service is older than pausing model installs; it updates at its next restart. Run \
+     quip restart, then resume the install from /model."
         .into()
 }
 
@@ -283,6 +304,7 @@ impl Worker {
                 self.send_install(command_id).await;
             }
             ModelJobs::Cancel(job) => self.cancel_model_job(job),
+            ModelJobs::Resume(job) => self.resume_model_job(job).await,
             ModelJobs::Forget(command_id) => self.forget_install(command_id),
         }
     }
@@ -356,7 +378,7 @@ impl Worker {
                 match *reply {
                     ModelReply::Jobs(list) => {
                         self.model_jobs.revision = Some(list.revision);
-                        self.model_jobs.follow = list.jobs.iter().any(|job| running(job.phase));
+                        self.model_jobs.follow = list.jobs.iter().any(|job| active(job.phase));
                         let stop = self.model_jobs.forgotten_jobs(&list.jobs);
                         self.emit(Update::ModelJobs(ModelJobsUpdate::Jobs(list.jobs)))
                             .await;
@@ -435,7 +457,7 @@ impl Worker {
                 self.model_jobs_back().await;
                 match *reply {
                     ModelReply::Job(job) => {
-                        self.model_jobs.follow |= running(job.phase);
+                        self.model_jobs.follow |= active(job.phase);
                         // The list read next names this job too.
                         self.model_jobs.revision = None;
                         let answered = &mut self.model_jobs.answered;
@@ -557,6 +579,78 @@ impl Worker {
             };
             let _ = updates.send(Update::ModelJobs(update)).await;
         });
+    }
+
+    /// Put the paused `job` back in the queue; the job it answers with, or
+    /// why it did not resume, arrives as an update.
+    async fn resume_model_job(&mut self, job: ModelJobId) {
+        let answer = self
+            .ask_within(
+                ClientAction::Models(Box::new(ModelCommand::Resume { job })),
+                INSTALL_TIMEOUT,
+            )
+            .await;
+        let update = match answer {
+            Ok(ServerResult::Models(reply)) => {
+                self.model_jobs_back().await;
+                match *reply {
+                    ModelReply::Job(job) => {
+                        self.model_jobs.follow |= active(job.phase);
+                        // The list read next names the resumed job too.
+                        self.model_jobs.revision = None;
+                        ModelJobsUpdate::Job(job)
+                    }
+                    _ => ModelJobsUpdate::ResumeFailed {
+                        reason: unreadable_answer(),
+                        away: false,
+                    },
+                }
+            }
+            Ok(_) => ModelJobsUpdate::ResumeFailed {
+                reason: unreadable_answer(),
+                away: false,
+            },
+            Err(error) => {
+                let unread = matches!(&error, TuiError::Runtime(RuntimeError::Remote(error))
+                    if quip_runtime::refused_unread(error)
+                        && !quip_runtime::refused_as_older(error)
+                        && error.code != ErrorCode::VersionMismatch);
+                if unread {
+                    // It reads the jobs, so it is older than pausing only.
+                    ModelJobsUpdate::ResumeFailed {
+                        reason: older_pause_note(),
+                        away: false,
+                    }
+                } else if let Some(state) = older(&error) {
+                    ModelJobsUpdate::ResumeFailed {
+                        reason: state,
+                        away: false,
+                    }
+                } else if self.away(&error).await.is_some()
+                    || !matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
+                {
+                    ModelJobsUpdate::ResumeFailed {
+                        reason: "The Quip service is away, so the install did not resume; it \
+                                 stays paused, and Resume tries again when the service is back."
+                            .into(),
+                        away: true,
+                    }
+                } else {
+                    ModelJobsUpdate::ResumeFailed {
+                        reason: format!(
+                            "The install did not resume: {}. Resume tries again.",
+                            match &error {
+                                TuiError::Runtime(RuntimeError::Remote(error)) => refusal(error),
+                                error => error.to_string(),
+                            }
+                            .trim_end_matches('.')
+                        ),
+                        away: false,
+                    }
+                }
+            }
+        };
+        self.emit(Update::ModelJobs(update)).await;
     }
 
     /// What a screen waiting for the service says: `what` happens when it
