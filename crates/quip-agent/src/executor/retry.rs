@@ -267,6 +267,11 @@ impl Executor {
         self.command(Command::RecordModelRetry {
             lease,
             update: ModelRetryUpdate::Fail {
+                retry_after_ms: error
+                    .transient
+                    .and(error.retry_after_ms)
+                    .filter(|ms| *ms > 0)
+                    .map(|ms| ms.min(MAX_RETRY_DELAY_MS)),
                 attempt: request.attempt,
                 max_attempts,
                 cause: error.transient,

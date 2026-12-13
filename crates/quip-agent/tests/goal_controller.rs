@@ -858,6 +858,8 @@ fn resume_retries_work_blocked_on_a_permission_as_it_is() {
 
 fn transient(error: &str) -> AttemptDirective {
     AttemptDirective::TransientFailure {
+        retry_not_before: None,
+        pending: None,
         error: error.into(),
     }
 }
@@ -1072,4 +1074,128 @@ fn the_last_failure_is_optional_in_stored_records() {
     let written = serde_json::to_value(&retry).unwrap();
     assert_eq!(written["last_failure"], "Service Unavailable");
     assert_eq!(serde_json::from_value::<WorkRetry>(written).unwrap(), retry);
+}
+
+fn limited(until: u64) -> AttemptDirective {
+    AttemptDirective::TransientFailure {
+        error: "Slow down".into(),
+        retry_not_before: Some(until),
+        pending: None,
+    }
+}
+
+#[test]
+fn retry_after_survives_a_pause_before_settlement_and_restart() {
+    let mut goal = goal();
+    let lease = claim(&mut goal, ROOT, 10);
+    apply(
+        &mut goal,
+        Authority::User,
+        GoalCommand::Pause(PauseReason::UserRequested),
+        11,
+    );
+    let (_, halted) = settle(&mut goal, lease, limited(60_000), 12);
+    assert_eq!(halted.verdict, AttemptVerdict::Halted);
+    assert_eq!(halted.retry.consecutive_unchanged(), 0);
+    assert_eq!(halted.retry.last_failure(), None);
+    let mut goal = restart(&goal);
+    apply(
+        &mut goal,
+        Authority::User,
+        GoalCommand::Resume { retry_item: None },
+        13,
+    );
+    assert_eq!(goal.next_runnable(13), None);
+    assert_eq!(goal.next_runnable(59_999), None);
+    assert_eq!(goal.next_runnable(60_000), Some(ROOT));
+}
+
+#[test]
+fn retry_after_extends_but_never_shortens_goal_backoff_or_grants_an_extra_attempt() {
+    let mut goal = goal();
+    for (start, deadline, until) in [(10, 15_010, 15_010), (15_010, 15_100, 20_010)] {
+        let lease = claim(&mut goal, ROOT, start);
+        let predicted = goal
+            .unchanged_charge(
+                lease,
+                &goal.work()[&ROOT].progress,
+                &limited(deadline),
+                start,
+            )
+            .unwrap()
+            .unwrap();
+        let (status, step) = settle(&mut goal, lease, limited(deadline), start);
+        assert_eq!(step.retry, predicted);
+        assert_eq!(step.retry.eligible_at(), Some(until));
+        assert_eq!(
+            status,
+            GoalStatus::Waiting {
+                item: ROOT,
+                reason: WaitReason::Backoff { until }
+            }
+        );
+        goal = restart(&goal);
+        assert_eq!(goal.next_runnable(until - 1), None);
+        assert_eq!(goal.next_runnable(until), Some(ROOT));
+    }
+    let lease = claim(&mut goal, ROOT, 20_010);
+    let (status, last) = settle(&mut goal, lease, limited(99_000), 20_010);
+    assert_eq!(last.retry.eligible_at(), None);
+    assert_eq!(
+        status,
+        GoalStatus::Blocked {
+            block: GoalBlock::NoProgress { item: ROOT }
+        }
+    );
+    assert_eq!(goal.next_runnable(100_000), None);
+}
+
+#[test]
+fn retry_after_survives_progress_and_a_pending_child_without_charging_a_failure() {
+    for pending in [false, true] {
+        let mut goal = goal();
+        let lease = claim(&mut goal, ROOT, 10);
+        let mut progress = goal.work()[&ROOT].progress.clone();
+        if !pending {
+            progress
+                .tool_observations
+                .insert(ToolObservation::Effect(Digest([11; 32])));
+        }
+        let directive = AttemptDirective::TransientFailure {
+            error: "Slow down".into(),
+            retry_not_before: Some(6_000),
+            pending: pending.then(|| WaitReason::Child {
+                session: SessionId::new(),
+            }),
+        };
+        controller(
+            &mut goal,
+            GoalCommand::Settle {
+                lease,
+                progress: progress.clone(),
+                directive,
+            },
+            10,
+        );
+        let mut goal = restart(&goal);
+        if pending {
+            progress
+                .tool_observations
+                .insert(ToolObservation::Effect(Digest([13; 32])));
+            controller(
+                &mut goal,
+                GoalCommand::Observe {
+                    item: ROOT,
+                    progress,
+                    availability: WorkAvailability::Ready,
+                },
+                15,
+            );
+        }
+        let retry = &goal.work()[&ROOT].retry;
+        assert_eq!(retry.consecutive_unchanged(), 0);
+        assert_eq!(retry.last_failure(), None);
+        assert_eq!(goal.next_runnable(5_999), None);
+        assert_eq!(goal.next_runnable(6_000), Some(ROOT));
+    }
 }

@@ -6,7 +6,7 @@
 use super::App;
 use crate::network::Action;
 use quip_runtime::prompt::Attachment;
-use quip_types::{Branch, QueuedInputKind, Run, RunState, Session};
+use quip_types::{Branch, QueuedInputKind, Run, RunState, Session, ToolState};
 
 /// The status when the chat's unfinished turn can only be continued.
 pub(super) const UNFINISHED: &str =
@@ -57,6 +57,15 @@ impl App {
                 })
             }
             RunState::Running | RunState::Waiting if replaceable => Err(PAUSING),
+            RunState::Blocked | RunState::Paused | RunState::Interrupted
+                if !self.ephemeral
+                    && session.parent_id.is_none()
+                    && self.tool_summaries.values().any(|tool| {
+                        tool.run_id == Some(run.id) && tool.state == ToolState::OutcomeUnknown
+                    }) =>
+            {
+                Err("Check the tool outcome. Use /reconcile, then /run-resume. Draft preserved.")
+            }
             RunState::Paused | RunState::Interrupted if replaceable => Ok(Action::Submit {
                 session,
                 branch,

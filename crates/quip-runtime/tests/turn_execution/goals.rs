@@ -425,6 +425,16 @@ pub(super) async fn unavailable(stream: &mut TcpStream) {
     .await;
 }
 
+pub(super) async fn retry_after(stream: &mut TcpStream, seconds: u64) {
+    refuse(
+        stream,
+        &format!("503 Service Unavailable\r\nRetry-After: {seconds}"),
+        "server_error",
+        "Slow down",
+    )
+    .await;
+}
+
 /// With retries off, a backend that keeps answering 503 costs a goal one
 /// request per attempt: each failed attempt is an attempt without progress
 /// under the goal's 1 s and 5 s backoff, and the third blocks the goal with
@@ -477,6 +487,7 @@ async fn a_goal_whose_model_keeps_failing_transiently_backs_off_then_blocks() {
     assert_eq!(
         retry.status,
         ModelRetryStatus::Failed {
+            retry_not_before: None,
             final_transient: true
         }
     );
@@ -638,5 +649,52 @@ async fn a_retry_that_succeeds_inside_a_goal_attempt_is_not_an_attempt() {
     let item = &waiting.work_items[0];
     assert_eq!(item.consecutive_unchanged, 1);
     assert_eq!(item.last_failure, None);
+    daemon.stop().await;
+}
+
+/// A delay beyond the per-request policy ends that attempt immediately.
+/// The goal must wait for the provider even across a daemon restart.
+#[tokio::test]
+async fn retry_after_beyond_the_model_cap_defers_the_next_goal_attempt() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = retry::start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let session = fixture.session(&mut client).await;
+    let create = create(session.id);
+    let goal = GoalId(create.id.0);
+    submit(&mut client, &create).await;
+    let (mut call, _) = request(&listener).await;
+    let earliest = quip_runtime::now_ms() + 60_000;
+    retry_after(&mut call, 60).await;
+    let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    let item = &waiting.work_items[0];
+    assert_eq!(item.consecutive_unchanged, 1);
+    let deadline = item.eligible_at.unwrap();
+    assert!(deadline >= earliest);
+    let ServerResult::Runs(runs) = ask(
+        &mut client,
+        ClientAction::ListRuns {
+            session_id: Some(session.id),
+            after: None,
+            limit: 8,
+        },
+    )
+    .await
+    else {
+        panic!("expected runs")
+    };
+    let record = runs[0].model_retry.as_ref().unwrap();
+    assert_eq!(record.retry_not_before(), Some(deadline));
+    assert_eq!(record.attempt, 0);
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = retry::start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let restored = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(restored.work_items[0].eligible_at, Some(deadline));
+    assert!(
+        request_within(&listener, Duration::from_millis(100))
+            .await
+            .is_none()
+    );
     daemon.stop().await;
 }

@@ -159,6 +159,7 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        quip_types::fault_point!("tool.dispatch.after_start");
         dispatch_span.finish();
         progress.tool(&tool.call_id, &name, &arguments);
         // The model saw the spellings its request neutralised and may copy

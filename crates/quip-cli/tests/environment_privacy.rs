@@ -25,14 +25,9 @@
 //! writes, and in SQLite databases also value by value. Only `quip session
 //! refresh-env --dry-run`, which runs in the client, may print names.
 //!
-//! One exception is pinned: Quip finds skills and global instructions under
-//! `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and the chat's context names
-//! those files by path, as the reference agent's does. Those paths, and so
-//! the markers in them, may appear wherever the context goes: the model's
-//! requests, the journal, the socket, history, events and exports. Anywhere
-//! else, or in any other text there, those markers fail the search too. An
-//! export to Claude Code or Codex may print the path it wrote in its own
-//! terminal's directories.
+//! Paths of resources found through the snapshot must be abbreviated on
+//! every surface. Only a client writing a Claude Code or Codex session may
+//! print the destination in its own terminal's directories.
 
 use base64::Engine;
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
@@ -108,8 +103,10 @@ struct Markers {
     /// In the directory `TMPDIR` names.
     tmp: String,
     /// In the directory `HOME` names, under which the terminals' agent
-    /// directory, `~/agent`, holds global instructions.
+    /// directory holds global instructions.
     home: String,
+    /// In the agent directory override under HOME.
+    agent: String,
     /// In the directory `CLAUDE_CONFIG_DIR` names, where Quip finds skills.
     claude: String,
     /// In the directory `CODEX_HOME` names, where Quip finds skills.
@@ -129,13 +126,14 @@ impl Markers {
             path: marker(),
             tmp: marker(),
             home: marker(),
+            agent: marker(),
             claude: marker(),
             codex: marker(),
         }
     }
 
     /// The markers that must stay in the snapshot store.
-    fn strict(&self) -> [&str; 8] {
+    fn strict(&self) -> [&str; 10] {
         [
             &self.a,
             &self.b,
@@ -145,17 +143,18 @@ impl Markers {
             &self.shell,
             &self.path,
             &self.tmp,
+            &self.home,
+            &self.agent,
         ]
     }
 
-    /// The markers of the directories where Quip finds skills and global
-    /// instructions, whose paths a chat's context names.
-    fn placed(&self) -> [&str; 3] {
-        [&self.home, &self.claude, &self.codex]
+    /// Only a client export's destination may contain these markers.
+    fn placed(&self) -> [&str; 2] {
+        [&self.claude, &self.codex]
     }
 
     /// Every marker in a value, which the refresh dry run must not print.
-    fn values(&self) -> [&str; 10] {
+    fn values(&self) -> [&str; 11] {
         [
             &self.a,
             &self.b,
@@ -165,6 +164,7 @@ impl Markers {
             &self.path,
             &self.tmp,
             &self.home,
+            &self.agent,
             &self.claude,
             &self.codex,
         ]
@@ -333,18 +333,10 @@ fn decode_transfers(stream: &[u8]) -> Vec<u8> {
     text
 }
 
-/// What a surface may hold of the directories `HOME`, `CLAUDE_CONFIG_DIR`
-/// and `CODEX_HOME` name.
+/// Only client export receipts may name the two files written.
 enum Placed<'a> {
-    /// Nothing.
     Never,
-    /// Only within these paths: the files a chat's context names, or the
-    /// files a client wrote in its own terminal's directories.
     Within(&'a [String]),
-    /// Searched in another form: database pages split a long value, so the
-    /// values the database holds are searched, and a transfer's base64 data
-    /// is searched decoded.
-    SearchedApart,
 }
 
 /// The searches for the strict and the placed markers.
@@ -371,7 +363,6 @@ impl Searches {
                 &format!("{what}, outside the paths it may name,"),
                 &without(bytes, allowed),
             ),
-            Placed::SearchedApart => {}
         }
     }
 }
@@ -539,6 +530,7 @@ impl Fixture {
             live_values: Mutex::new(Vec::new()),
         };
         for (directory, skill) in [
+            (fixture.marked("home").join(".agents"), "privacy-home"),
             (fixture.marked("claude"), "privacy-claude"),
             (fixture.marked("codex"), "privacy-codex"),
         ] {
@@ -550,9 +542,16 @@ impl Fixture {
             )
             .unwrap();
         }
-        let agent = fixture.marked("home").join("agent");
+        let agent = fixture
+            .marked("home")
+            .join(format!("agent-{}", fixture.markers.agent));
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::write(agent.join("AGENTS.md"), "Answer briefly.\n").unwrap();
+        let prompts = fixture.marked("home").join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("privacy.md"), "Private template").unwrap();
+        std::fs::create_dir_all(agent.join("prompts")).unwrap();
+        std::fs::write(agent.join("prompts/privacy.md"), "A different template").unwrap();
         fixture.configure_probes();
         fixture
     }
@@ -574,19 +573,6 @@ impl Fixture {
             _ => unreachable!("{name}"),
         };
         self.path(&format!("{name}-{marker}"))
-    }
-
-    /// The files a chat's context names by path, which are under the
-    /// directories `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` name.
-    fn located(&self) -> Vec<String> {
-        [
-            self.marked("claude").join("skills/privacy-claude/SKILL.md"),
-            self.marked("codex").join("skills/privacy-codex/SKILL.md"),
-            self.marked("home").join("agent/AGENTS.md"),
-        ]
-        .iter()
-        .map(|path| path.to_str().unwrap().to_owned())
-        .collect()
     }
 
     fn state(&self) -> PathBuf {
@@ -619,7 +605,10 @@ impl Fixture {
             ("CLAUDE_CONFIG_DIR".into(), marked("claude")),
             ("CODEX_HOME".into(), marked("codex")),
             // Global instructions, under `HOME`.
-            (compat::AGENT_DIR_VAR.into(), "~/agent".into()),
+            (
+                compat::AGENT_DIR_VAR.into(),
+                format!("~/agent-{}", self.markers.agent),
+            ),
             ("QUIP_PRIVACY_MARKER".into(), value.into()),
             ("QUIP_PRIVACY_EXPECTED".into(), value.into()),
             ("QUIP_PRIVACY_SNAPSHOT".into(), label.into()),
@@ -759,7 +748,10 @@ done
 "#,
             log = protocol.join("extension").display()
         );
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            prompt_paths: vec!["~/prompts".into()],
+            ..Settings::default()
+        };
         settings.mcp.servers.insert(
             "probe".into(),
             McpServerSettings::Stdio {
@@ -1667,12 +1659,53 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
     else {
         panic!("expected the chat's resources");
     };
+    const AGENT: &str = "quip-resource://agent/AGENTS.md";
+    const SKILLS: &[&str] = &[
+        "~/.agents/skills/privacy-home/SKILL.md",
+        "quip-resource://codex/skills/privacy-codex/SKILL.md",
+        "quip-resource://claude/skills/privacy-claude/SKILL.md",
+    ];
+    assert!(
+        resources.instructions.iter().any(|path| path == AGENT),
+        "{resources:?}"
+    );
+    for location in SKILLS {
+        assert!(
+            resources.skills.iter().any(|skill| skill.path == *location),
+            "{resources:?}"
+        );
+    }
     assert!(
         resources
-            .instructions
+            .templates
             .iter()
-            .any(|path| fixture.located().contains(path)),
+            .any(|template| template.path == "quip-resource://agent/prompts/privacy.md")
+    );
+    assert!(
+        resources.prompt_diagnostics.iter().any(|diagnostic| {
+            diagnostic.collision.as_ref().is_some_and(|collision| {
+                collision.winner_path == "quip-resource://agent/prompts/privacy.md"
+                    && collision.loser_path == "~/prompts/privacy.md"
+            })
+        }),
         "{resources:?}"
+    );
+    let ServerResult::ExpandedPrompt(Some(expanded)) = request(
+        paths,
+        ClientAction::ExpandPromptTemplate {
+            session_id: scene.root,
+            input: "/skill:privacy-codex".into(),
+            templates_only: false,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat's skill");
+    };
+    assert!(expanded.contains(SKILLS[1]), "{expanded}");
+    assert!(
+        expanded.contains("References are relative to quip-resource://codex/skills/privacy-codex."),
+        "{expanded}"
     );
 
     // Snapshot A, which no chat names since the refresh, is listed and
@@ -1745,15 +1778,11 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
         );
     }
 
-    // The search. The markers of the directories where Quip finds skills
-    // and global instructions may appear only within the paths of those
-    // files, which the chat's context names, as the reference agent's does,
-    // wherever the context goes; and within the files an export wrote in
-    // its own terminal's directories, in the output that names them.
+    // Prove that the paths were present in the model's requests, then
+    // search every surface, including raw pages and decoded transfers.
     let markers = &fixture.markers;
-    let located = fixture.located();
     let requests = scene.model.requests.lock().unwrap();
-    for path in &located {
+    for path in SKILLS.iter().copied().chain([AGENT]) {
         assert!(
             requests
                 .iter()
@@ -1779,26 +1808,20 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
         .collect();
     let mut searched: Vec<(String, Vec<u8>, Placed)> = Vec::new();
     for request in requests.iter() {
-        searched.push((
-            "a model request".into(),
-            request.raw.clone(),
-            Placed::Within(&located),
-        ));
+        searched.push(("a model request".into(), request.raw.clone(), Placed::Never));
     }
     for stream in streams {
         let decoded = decode_transfers(&stream);
         let what = "bytes on the daemon's socket";
-        searched.push((what.into(), stream, Placed::SearchedApart));
+        searched.push((what.into(), stream, Placed::Never));
         searched.push((
             format!("{what}, transfers decoded,"),
             decoded,
-            Placed::Within(&located),
+            Placed::Never,
         ));
     }
     for (what, output) in fixture.outputs.lock().unwrap().iter() {
-        let placed = if what.starts_with("quip session history ") || what == "quip events" {
-            Placed::Within(&located)
-        } else if what.contains(" --to ") {
+        let placed = if what.contains(" --to ") {
             Placed::Within(&written)
         } else {
             Placed::Never
@@ -1817,17 +1840,10 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
     let mut databases = 0;
     for path in &found {
         let name = path.file_name().unwrap().to_string_lossy();
-        let placed = if name.starts_with("journal.sqlite3") {
-            Placed::SearchedApart
-        } else if carries_context.iter().any(|root| path.starts_with(root)) {
-            Placed::Within(&located)
-        } else {
-            Placed::Never
-        };
         searched.push((
             path.display().to_string(),
             std::fs::read(path).unwrap(),
-            placed,
+            Placed::Never,
         ));
         if name == "journal.sqlite3" || name.starts_with("journal.sqlite3.pre-v") {
             databases += 1;
@@ -1835,7 +1851,7 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
                 searched.push((
                     format!("a value in {}", path.display()),
                     value,
-                    Placed::Within(&located),
+                    Placed::Never,
                 ));
             }
         }
@@ -1867,10 +1883,10 @@ async fn snapshot_values_stay_in_the_snapshot_store() {
         "no write-ahead log was read while the daemon ran"
     );
     for (what, bytes) in live_pages.iter() {
-        searched.push((what.clone(), bytes.clone(), Placed::SearchedApart));
+        searched.push((what.clone(), bytes.clone(), Placed::Never));
     }
     for (what, value) in fixture.live_values.lock().unwrap().iter() {
-        searched.push((what.clone(), value.clone(), Placed::Within(&located)));
+        searched.push((what.clone(), value.clone(), Placed::Never));
     }
     let searches = Searches::new(markers);
     for (what, bytes, placed) in &searched {

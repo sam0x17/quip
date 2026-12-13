@@ -492,6 +492,7 @@ mod tests {
             model_retry: retry(
                 2,
                 ModelRetryStatus::Failed {
+                    retry_not_before: None,
                     final_transient: true,
                 },
             ),
@@ -545,6 +546,7 @@ mod tests {
             model_retry: retry(
                 1,
                 ModelRetryStatus::Failed {
+                    retry_not_before: None,
                     final_transient: false,
                 },
             ),
@@ -647,6 +649,7 @@ mod tests {
             model_retry: retry(
                 1,
                 ModelRetryStatus::Failed {
+                    retry_not_before: None,
                     final_transient: true,
                 },
             ),
@@ -902,6 +905,7 @@ mod tests {
             model_retry: retry(
                 1,
                 ModelRetryStatus::Failed {
+                    retry_not_before: None,
                     final_transient: true,
                 },
             ),
@@ -936,6 +940,7 @@ mod tests {
             model_retry: retry(
                 attempt,
                 ModelRetryStatus::Failed {
+                    retry_not_before: None,
                     final_transient: true,
                 },
             ),

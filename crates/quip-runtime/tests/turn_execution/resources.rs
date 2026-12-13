@@ -430,6 +430,12 @@ fn skill(home: &std::path::Path, directory: &str, frontmatter: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// A skill under captured HOME and the path that may leave the daemon.
+fn user_skill(home: &std::path::Path, directory: &str, frontmatter: &str) -> String {
+    skill(home, directory, frontmatter);
+    format!("~/{directory}/SKILL.md")
+}
+
 /// A daemon with inference whose chats run discovery under `home`.
 async fn inference_daemon(f: &Fixture) -> (Daemon, Client, TcpListener) {
     let (listener, endpoint) = listener().await;
@@ -469,16 +475,16 @@ fn break_settings(f: &Fixture) {
 async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
-    let edit = skill(
+    let edit = user_skill(
         &home,
         ".codex/skills/edit",
         "name: edit\ndescription: |\n  Edit prose.\n  Keep it short.",
     );
-    let broken = skill(&home, ".claude/skills/broken", "name: broken");
+    let broken = user_skill(&home, ".claude/skills/broken", "name: broken");
     // A skill whose frontmatter is not valid YAML, and a link to a skill
     // directory that is gone, which the listing shows as the daemon sends
     // them.
-    let colon = skill(
+    let colon = user_skill(
         &home,
         ".claude/skills/colon",
         "name: colon\ndescription: Use when: needed",
@@ -486,17 +492,17 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
     let gone = home.join(".codex/skills/gone");
     let deleted = home.join("deleted");
     std::os::unix::fs::symlink(&deleted, &gone).unwrap();
-    let skipped = skill(
+    let skipped = user_skill(
         &home,
         ".claude/skills/edit",
         "name: edit\ndescription: Another edit",
     );
-    let manual = skill(
+    let manual = user_skill(
         &home,
         ".claude/skills/manual",
         "name: manual\ndescription: By hand only\ndisable-model-invocation: true",
     );
-    let review = skill(
+    let review = user_skill(
         &home,
         "plugin/skills/review",
         "name: review\ndescription: Review a change",
@@ -545,11 +551,10 @@ async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
         [
             ResourceDiagnostic {
                 severity: DiagnosticSeverity::Warning,
-                path: Some(gone.to_string_lossy().into_owned()),
-                message: format!(
-                    "broken link: {} does not exist; remove the link or restore its target",
-                    deleted.display()
-                ),
+                path: Some("~/.codex/skills/gone".into()),
+                message:
+                    "broken link: ~/deleted does not exist; remove the link or restore its target"
+                        .into(),
                 collision: None,
             },
             ResourceDiagnostic {
@@ -721,7 +726,15 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
         .skills
         .iter()
         .filter(|skill| skill.model_invocable)
-        .map(|skill| (skill.name.clone(), fs::canonicalize(&skill.path).unwrap()))
+        .map(|skill| {
+            let path = PathBuf::from(&skill.path);
+            let location = if path.starts_with("~") || skill.path.starts_with("quip-resource://") {
+                path
+            } else {
+                fs::canonicalize(path).unwrap()
+            };
+            (skill.name.clone(), location)
+        })
         .collect();
     assert_eq!(invocable, offered);
     // Each user source is offered, in discovery's order, then the project
@@ -777,12 +790,12 @@ async fn project_and_legacy_user_skills_are_listed_with_their_scope_and_expand()
         &notes,
         "---\nname: notes\ndescription: Take notes\n---\nNote it.",
     );
-    let legacy = skill(
+    skill(
         &home,
         &compat_agent_skills("legacy"),
         "name: legacy\ndescription: From the compatible agent directory",
     );
-    let edit = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    let edit = user_skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
     let shadowed = skill(
         &f.cwd,
         &compat_project_skills("edit"),
@@ -816,7 +829,11 @@ async fn project_and_legacy_user_skills_are_listed_with_their_scope_and_expand()
             .collect::<Vec<_>>(),
         [
             ("notes", notes.as_str(), ResourceScope::User),
-            ("legacy", legacy.as_str(), ResourceScope::User),
+            (
+                "legacy",
+                "quip-resource://agent/skills/legacy/SKILL.md",
+                ResourceScope::User
+            ),
             ("edit", edit.as_str(), ResourceScope::User),
             ("local", local.as_str(), ResourceScope::Project),
             ("ancestor", ancestor.as_str(), ResourceScope::Project),
@@ -852,7 +869,7 @@ async fn project_and_legacy_user_skills_are_listed_with_their_scope_and_expand()
 }
 
 /// The skills the model was offered in `request`: each one's name, source
-/// kind and canonical file.
+/// kind and advertised file location.
 fn offered_skills(request: &Value) -> Vec<(String, String, PathBuf)> {
     let system = super::settings::system(request);
     let (_, index) = system
@@ -885,7 +902,7 @@ async fn a_trusted_folders_project_skill_replaces_the_users_from_the_next_turn()
 
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
-    let user = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    let user = user_skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
     let project = f.cwd.join(".agents/skills/edit/SKILL.md");
     write(
         &project,
@@ -933,7 +950,7 @@ async fn a_trusted_folders_project_skill_replaces_the_users_from_the_next_turn()
     // Until the folder is trusted, the user's skill keeps the name.
     assert_eq!(
         edit(&quiet_turn(&listener, &mut client, &session).await),
-        ("codex".to_owned(), canonical(&user))
+        ("codex".to_owned(), PathBuf::from(&user))
     );
     let users = (
         (user.clone(), ResourceScope::User),
@@ -979,7 +996,7 @@ async fn a_trusted_folders_project_skill_replaces_the_users_from_the_next_turn()
     assert_eq!(listed(inventory(&mut client, session.id).await), users);
     assert_eq!(
         edit(&quiet_turn(&listener, &mut client, &session).await),
-        ("codex".to_owned(), canonical(&user))
+        ("codex".to_owned(), PathBuf::from(&user))
     );
     drop(client);
     daemon.stop().await;
@@ -1053,7 +1070,7 @@ async fn extensions_are_listed_only_in_chats_where_they_may_launch() {
 async fn invalid_settings_leave_an_inventory_that_names_their_error() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
-    let edit = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    let edit = user_skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
     write(&f.cwd.join(".quip/prompts/local.md"), "local body");
     write(&home.join("extra prompts/extra.md"), "extra body");
     settings_with_extensions(&f, vec!["~/extra prompts".into()]);
@@ -1128,7 +1145,7 @@ async fn a_daemon_without_inference_lists_the_skills_its_settings_file_names() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
     skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
-    let review = skill(
+    let review = user_skill(
         &home,
         ".claude/skills/review",
         "name: review\ndescription: Review",
@@ -1263,7 +1280,7 @@ async fn skill_commands_expand_to_their_block_before_templates() {
         &fixture,
         "\u{feff}---\r\nname: fixture\r\ndescription: Fixture\r\n---\r\n\r\nUse the fixture.\r\nThen stop.\r\n",
     );
-    let manual = skill(
+    let manual = user_skill(
         &home,
         ".claude/skills/manual",
         "name: manual\ndescription: By hand only\ndisable-model-invocation: true",
@@ -1282,20 +1299,20 @@ async fn skill_commands_expand_to_their_block_before_templates() {
     let session = f
         .session_with_environment(&mut client, vec![("HOME".into(), home.into())])
         .await;
-    let fixture = fixture.to_string_lossy().into_owned();
+    let fixture = "~/.codex/skills/fixture/SKILL.md";
     let body = "Use the fixture.\nThen stop.";
     assert_eq!(
         expand(&mut client, session.id, "/skill:fixture do it").await,
-        Ok(Some(expected_block("fixture", &fixture, body, "do it")))
+        Ok(Some(expected_block("fixture", fixture, body, "do it")))
     );
     // Arguments are trimmed as JavaScript trims.
     assert_eq!(
         expand(&mut client, session.id, "/skill:fixture \u{3000}do\n it\t").await,
-        Ok(Some(expected_block("fixture", &fixture, body, "do\n it")))
+        Ok(Some(expected_block("fixture", fixture, body, "do\n it")))
     );
     assert_eq!(
         expand(&mut client, session.id, "/skill:fixture").await,
-        Ok(Some(expected_block("fixture", &fixture, body, "")))
+        Ok(Some(expected_block("fixture", fixture, body, "")))
     );
     // A tab stays part of the name, which no skill has, and the templates
     // split at any whitespace.
@@ -1364,7 +1381,7 @@ async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
         expand(&mut client, session.id, "/skill:bytes now").await,
         Ok(Some(expected_block(
             "bytes",
-            &bytes.to_string_lossy(),
+            "~/.codex/skills/bytes/SKILL.md",
             "\u{fffd}\u{fffd} body",
             "now"
         )))
@@ -1411,8 +1428,8 @@ async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
 async fn skill_commands_find_only_the_skills_the_chats_turns_would() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
-    let edit = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
-    let review = skill(
+    let edit = user_skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    let review = user_skill(
         &home,
         ".claude/skills/review",
         "name: review\ndescription: Review",

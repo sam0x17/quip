@@ -10,16 +10,41 @@ use std::{
 
 #[path = "failure_matrix/binding.rs"]
 mod binding;
+#[path = "failure_matrix/compaction.rs"]
+mod compaction;
 #[path = "failure_matrix/journal.rs"]
 mod journal;
+#[path = "failure_matrix/mail.rs"]
+mod mail;
 #[path = "failure_matrix/recovery.rs"]
 mod recovery;
 #[path = "failure_matrix/settings.rs"]
 mod settings;
 #[path = "failure_matrix/storage.rs"]
 mod storage;
+#[path = "failure_matrix/tools.rs"]
+mod tools;
 
 const QUIP: &str = env!("CARGO_BIN_EXE_quip");
+
+async fn history(
+    rpc: &mut quip_runtime::Client,
+    branch_id: quip_types::BranchId,
+) -> Vec<quip_types::ConversationNode> {
+    use quip_test_support::bounded::bounded;
+    use quip_types::{ClientAction, ServerResult};
+    let ServerResult::Nodes(mut raw) = bounded(rpc.request(ClientAction::ReadBranch {
+        branch_id,
+        before: None,
+        limit: 64,
+    }))
+    .await
+    .unwrap() else {
+        panic!("expected branch history")
+    };
+    raw.reverse();
+    raw
+}
 
 fn cli(dirs: &RuntimeDirs) -> Command {
     let mut command = private_command(Path::new(QUIP), dirs);

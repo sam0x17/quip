@@ -2,6 +2,7 @@
 mod system_files;
 mod template;
 
+use crate::ResourceLabels;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use quip_types::{
     DiagnosticSeverity, MAX_STORED_TEXT_BYTES, PromptTemplateInfo, ResourceCollision,
@@ -46,7 +47,9 @@ pub struct ProjectResources {
     escaped_instructions: String,
     system_files: SystemPromptFiles,
     inventory: ResourceInventory,
-    bodies: BTreeMap<String, String>,
+    labels: ResourceLabels,
+    /// Actual file and text by command name. Only its label enters the inventory.
+    bodies: BTreeMap<String, (PathBuf, String)>,
     omitted: OmittedDiagnostics,
 }
 
@@ -81,6 +84,23 @@ impl ProjectResources {
         compat_agent_dir: Option<&Path>,
         extra_prompts: &[PathBuf],
     ) -> Result<Self, ResourceError> {
+        Self::load_labeled(
+            cwd,
+            config,
+            compat_agent_dir,
+            extra_prompts,
+            ResourceLabels::default(),
+        )
+    }
+
+    /// As `load`, with session labels for locations in prompts and listings.
+    pub fn load_labeled(
+        cwd: &Path,
+        config: &Path,
+        compat_agent_dir: Option<&Path>,
+        extra_prompts: &[PathBuf],
+        labels: ResourceLabels,
+    ) -> Result<Self, ResourceError> {
         if extra_prompts.len() > MAX_EXTRA_PATHS
             || extra_prompts
                 .iter()
@@ -90,7 +110,7 @@ impl ProjectResources {
                 "explicit prompt paths exceed the resource limits",
             ));
         }
-        let mut resources = Self::load_instructions(cwd, config, compat_agent_dir)?;
+        let mut resources = Self::load_instructions_labeled(cwd, config, compat_agent_dir, labels)?;
         let agent_dir = compat_agent_dir.map(|dir| cwd.join(dir));
         let mut budget = Budget {
             entries: MAX_ENTRIES,
@@ -137,6 +157,16 @@ impl ProjectResources {
         config: &Path,
         compat_agent_dir: Option<&Path>,
     ) -> Result<Self, ResourceError> {
+        Self::load_instructions_labeled(cwd, config, compat_agent_dir, ResourceLabels::default())
+    }
+
+    /// As `load_instructions`, shortening paths before escaping and budgeting.
+    pub fn load_instructions_labeled(
+        cwd: &Path,
+        config: &Path,
+        compat_agent_dir: Option<&Path>,
+        labels: ResourceLabels,
+    ) -> Result<Self, ResourceError> {
         if !cwd.is_absolute() || !config.is_absolute() || !cwd.is_dir() {
             return Err(ResourceError(
                 "resource discovery needs an absolute session directory and config path",
@@ -149,7 +179,10 @@ impl ProjectResources {
         {
             return Err(ResourceError("resource path exceeds 4096 bytes"));
         }
-        let mut resources = Self::default();
+        let mut resources = Self {
+            labels,
+            ..Self::default()
+        };
         let ancestors: Vec<_> = cwd.ancestors().take(129).collect();
         if ancestors.len() > 128 {
             return Err(ResourceError("session path has too many ancestors"));
@@ -168,7 +201,7 @@ impl ProjectResources {
             resources
                 .inventory
                 .instructions
-                .push(loaded.path.to_string_lossy().into_owned());
+                .push(resources.labels.text(&loaded.path));
         }
         let mut instructions = Vec::new();
         // The project addendum is ordinary project text: it comes first among
@@ -179,7 +212,7 @@ impl ProjectResources {
                 None => resources
                     .inventory
                     .instructions
-                    .push(loaded.path.to_string_lossy().into_owned()),
+                    .push(resources.labels.text(&loaded.path)),
             }
         }
         for directory in agent_dir
@@ -205,7 +238,7 @@ impl ProjectResources {
         }
         let mut remaining = MAX_INSTRUCTIONS;
         for (path, body) in instructions {
-            let origin = path.to_string_lossy();
+            let origin = resources.labels.text(&path);
             let attribute = origin
                 .replace('&', "&amp;")
                 .replace('"', "&quot;")
@@ -239,7 +272,7 @@ impl ProjectResources {
             remaining -= bytes;
             resources.instructions.push_str(&section);
             resources.escaped_instructions.push_str(&escaped);
-            resources.inventory.instructions.push(origin.into_owned());
+            resources.inventory.instructions.push(origin);
         }
         resources.system_files = system_files;
         Ok(resources)
@@ -290,7 +323,7 @@ impl ProjectResources {
             .unwrap_or((command, ""));
         self.bodies
             .get(name)
-            .map(|body| {
+            .map(|(_, body)| {
                 template::expand(
                     body,
                     args.trim_start_matches(crate::js_whitespace),
@@ -413,18 +446,11 @@ impl ProjectResources {
             );
             return;
         };
-        if let Some(winner) = self
-            .inventory
-            .templates
-            .iter()
-            .find(|info| info.name == name)
-        {
+        if let Some((loaded, _)) = self.bodies.get(name) {
             // The same file reached by another path, or a byte-for-byte copy
             // of the template that loaded, changes nothing.
-            let loaded = PathBuf::from(&winner.path);
-            if loaded != path && !same_template(&loaded, path, budget) {
-                let winner = winner.path.clone();
-                self.collide(name, winner, path);
+            if loaded != path && !same_template(loaded, path, budget) {
+                self.collide(name, self.labels.text(loaded), path);
             }
             return;
         }
@@ -448,7 +474,7 @@ impl ProjectResources {
             Ok((description, argument_hint, body)) => {
                 let info = PromptTemplateInfo {
                     name: name.to_owned(),
-                    path: path.to_string_lossy().into_owned(),
+                    path: self.labels.text(path),
                     description,
                     argument_hint,
                     scope: Some(scope),
@@ -467,26 +493,27 @@ impl ProjectResources {
                 }
                 budget.metadata -= size;
                 self.inventory.templates.push(info);
-                self.bodies.insert(name.to_owned(), body);
+                self.bodies.insert(name.to_owned(), (path.to_owned(), body));
             }
             Err(message) => self.warn(Origin::Prompt, path, message),
         }
     }
 
     fn warn(&mut self, origin: Origin, path: &Path, message: &str) {
+        let path = self.labels.text(path);
         let diagnostic = ResourceDiagnostic {
             severity: DiagnosticSeverity::Warning,
-            path: Some(path.to_string_lossy().into_owned()),
+            path: Some(path.clone()),
             message: message.to_owned(),
             collision: None,
         };
-        self.record(origin, format!("{}: {message}", path.display()), diagnostic);
+        self.record(origin, format!("{path}: {message}"), diagnostic);
     }
 
     /// A template whose name an earlier one took, reported as the reference
     /// agent's `dedupePrompts` reports it.
     fn collide(&mut self, name: &str, winner: String, loser: &Path) {
-        let loser = loser.to_string_lossy().into_owned();
+        let loser = self.labels.text(loser);
         let legacy = format!("{loser}: prompt /{name} already loaded from {winner}");
         let diagnostic = ResourceDiagnostic {
             severity: DiagnosticSeverity::Warning,

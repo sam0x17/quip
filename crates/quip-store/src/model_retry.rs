@@ -135,6 +135,7 @@ pub(super) fn record(
             changed(c, run, now)
         }
         ModelRetryUpdate::Fail {
+            retry_after_ms,
             attempt,
             max_attempts,
             cause,
@@ -152,12 +153,20 @@ pub(super) fn record(
             // disabled during a retried request may fall below the retries
             // already scheduled (the final `attempt >= maxAttempts`).
             bounds(*attempt, *max_attempts, error)?;
+            if retry_after_ms.is_some_and(|ms| cause.is_none() || ms > MAX_RETRY_DELAY_MS) {
+                return Err(StoreError::Invalid(
+                    "invalid retry delay for final failure".into(),
+                ));
+            }
             run.model_retry = Some(ModelRetry {
                 attempt: *attempt,
                 max_attempts: *max_attempts,
                 cause: *cause,
                 error: error.clone(),
                 status: ModelRetryStatus::Failed {
+                    retry_not_before: retry_after_ms
+                        .filter(|ms| *ms > 0)
+                        .map(|ms| now.saturating_add(ms)),
                     final_transient: cause.is_some(),
                 },
             });
@@ -185,6 +194,7 @@ pub(super) fn stamp(run: &mut Run) {
             }
             retry.cause = None;
             ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: false,
             }
         }

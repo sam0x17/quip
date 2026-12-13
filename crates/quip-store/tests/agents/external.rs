@@ -602,6 +602,60 @@ fn unread(fixture: &Fixture, session: SessionId) -> Vec<AgentInboxItem> {
         .unwrap()
 }
 
+#[test]
+fn a_byte_limited_inbox_page_never_skips_mail_before_an_owed_external_reply() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let child = fixture.spawn(root);
+    let owed = request(root, uuid::Uuid::now_v7(), "Can you review this?");
+    receipt(deliver(&mut fixture, &owed, 5));
+    let lease = fixture.run(root, branch);
+    stage(
+        &mut fixture,
+        (root, branch),
+        lease,
+        1,
+        MailStaging::AnswerRun,
+    );
+    assert_eq!(fixture.store.owed_external_replies(root).unwrap().len(), 1);
+
+    // These unread messages fill the byte budget before the item limit.
+    // The older external message still belongs on the last page.
+    let actor = AgentActor::Session {
+        id: child.id,
+        lease: fixture.run_agent(&child),
+    };
+    let body = "x".repeat(64 * 1024);
+    for _ in 0..33 {
+        fixture
+            .operation(actor, &send(child.id, root, MailKind::Update, None, &body))
+            .unwrap();
+    }
+    let mut before = None;
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let page = fixture
+            .store
+            .agent_inbox_page(
+                root,
+                quip_store::InboxQuery {
+                    after: 0,
+                    before,
+                    limit: 100,
+                    unread_only: true,
+                    newest_first: true,
+                },
+                ENGINE,
+                30,
+            )
+            .unwrap();
+        assert!(!page.is_empty());
+        before = page.last().map(|item| item.item.sequence);
+        seen.extend(page.iter().map(|item| item.item.sequence));
+    }
+    assert_eq!(seen, (1..=34).rev().collect::<Vec<_>>());
+}
+
 /// External mail that expects a reply and that a one-turn answer run read
 /// stays unread, its reply owed, until a full turn is asked for it: the
 /// node that asks, whose ID derives from the chat and the mail, ends the

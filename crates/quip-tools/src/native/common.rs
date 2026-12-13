@@ -18,8 +18,27 @@ pub(crate) fn check_cancelled(cancellation: &Cancellation) -> Result<(), ToolErr
     }
 }
 
+/// Only native reads accept the explicit locations advertised for resource
+/// overrides. The editor, shell and normal `~/` paths keep their meaning.
+pub(crate) fn resolve_read_path(context: &ToolContext, path: &str) -> Result<PathBuf, ToolError> {
+    let resource = path.strip_prefix('@').unwrap_or(path);
+    if resource.starts_with("quip-resource://") {
+        return crate::ResourceLabels::from_snapshot(&context.environment, &context.cwd)
+            .resolve(resource)
+            .ok_or_else(|| {
+                ToolError::Invalid("resource location unavailable in this chat".into())
+            });
+    }
+    resolve_path(context, path)
+}
+
 pub(crate) fn resolve_path(context: &ToolContext, path: &str) -> Result<PathBuf, ToolError> {
     let path = path.strip_prefix('@').unwrap_or(path);
+    if path.starts_with("quip-resource://") {
+        return Err(ToolError::Invalid(
+            "resource locations are read-only".into(),
+        ));
+    }
     if path.is_empty() || path.contains('\0') {
         return Err(ToolError::Invalid(
             "path must be nonempty and contain no NUL".into(),
