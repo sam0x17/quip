@@ -101,6 +101,27 @@ fn inspection_preserves_old_and_current_journal_bytes() {
     }
 }
 
+#[test]
+fn inspection_accepts_parent_aliases_but_refuses_a_link_in_place_of_the_journal() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("state");
+    fs::create_dir(&directory).unwrap();
+    let db = directory.join("journal");
+    seed(&db, true);
+    let alias = root.path().join("alias");
+    symlink(&directory, &alias).unwrap();
+    assert_eq!(
+        Store::check_journal(&alias.join("journal"))
+            .unwrap()
+            .receipts,
+        4
+    );
+    symlink(&db, directory.join("link")).unwrap();
+    assert!(Store::check_journal(&alias.join("link")).is_err());
+}
+
 fn rejects(sql: &str, expected: &str) {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("journal");
