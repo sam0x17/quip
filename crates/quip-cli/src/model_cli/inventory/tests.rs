@@ -395,9 +395,9 @@ fn the_saved_engine_marks_the_model_in_use_and_says_how_to_switch() {
         let shown = text(|output| inventory.write_available(false, output));
         let (switch, footer) = match platform {
             Platform::MacMlx => (
-                ModelSwitch::SettingsDownloads,
-                "/settings downloads a model too: choose it there on the Model row to download \
-                 it and switch every chat to it.\n",
+                ModelSwitch::SettingsNextTurn,
+                "To switch every chat to a downloaded model, choose it in /settings on the Model \
+                 row; new turns use it with no restart.\n",
             ),
             Platform::LinuxGguf => (
                 ModelSwitch::Settings,
@@ -662,13 +662,14 @@ fn a_model_in_the_earlier_install_is_reused_rather_than_downloaded() {
         "earlier_install"
     );
 
-    // With the managed engine, /settings does the reusing.
+    // With the managed engine too, setup does the reusing: /settings
+    // offers only installed models.
     save(&config, managed(Platform::MacMlx));
     let shown = text(|output| super::inventory(&config, &mac).write_available(false, output));
     assert!(
         shown.ends_with(
-            "A model in the earlier install needs no download: choosing the model in /settings \
-             on the Model row verifies and reuses its files.\n"
+            "A model in the earlier install needs no download: `quip setup --model ID` verifies \
+             and reuses its files.\n"
         ),
         "{shown}"
     );

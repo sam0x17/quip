@@ -18,9 +18,11 @@
 //! its progress.
 //!
 //! The result offers what applies. "Use for all agents" opens `/settings`
-//! on the Model row with the model selected, whose save restarts the
-//! service to load it, since models do not switch without a restart yet;
-//! without a managed engine the setup command is copied instead. "Measure
+//! on the Model row with the model selected. On a Mac its save makes the
+//! model every agent's default from the next turn, as the managed engine
+//! serves every installed model without a restart (MIA4); on Linux the
+//! save restarts the service to load it. Without a managed engine the setup
+//! command is copied instead. "Measure
 //! capacity" is offered for the model the settings run only, as a probe
 //! measures that one. When Hugging Face failed in a way the download in a
 //! terminal may get around through the Pirate Face mirror, which the
@@ -962,6 +964,12 @@ impl Screen {
                      setup command copies it.",
                     row.setup
                 ),
+                ModelSwitch::SettingsNextTurn => "Use for all agents opens /settings on the Model \
+                                                  row with it selected. Saving there makes it \
+                                                  every agent's default from its next turn, with \
+                                                  no restart; a chat can also pick it in /model \
+                                                  now."
+                    .to_owned(),
                 _ => "Use for all agents opens /settings on the Model row with it selected. \
                       Saving there switches every agent to it and restarts the Quip service to \
                       load it."

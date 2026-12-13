@@ -196,11 +196,23 @@ impl Source for SettingsSource {
         {
             managed.instances = count;
         }
+        // The managed engine serves only the models whose files are
+        // installed and verified; `/model` installs the others.
+        let host = crate::model_cli::Host {
+            platform: crate::model_cli::Platform::current(),
+            legacy: None,
+            default_config: None,
+        };
+        let inventory = crate::model_cli::inventory(&paths.config, &host);
         let models = MODEL_CATALOG
             .iter()
             .map(|entry| ModelSummary {
                 id: entry.id,
                 name: crate::model_cli::model_name(entry),
+                installed: inventory.models.iter().any(|model| {
+                    model.entry.id == entry.id
+                        && model.state == crate::model_cli::ModelState::Installed
+                }),
             })
             .collect();
         let preferences = Preferences {

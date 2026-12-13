@@ -378,7 +378,8 @@ fn the_progress_screen_follows_the_job_to_its_result() {
     assert!(
         flat(&text).contains(
             "Use for all agents opens /settings on the Model row with it selected. Saving there \
-             switches every agent to it and restarts the Quip service to load it."
+             makes it every agent's default from its next turn, with no restart; a chat can also \
+             pick it in /model now."
         ),
         "{text}"
     );
@@ -446,7 +447,7 @@ fn the_result_offers_what_applies_to_the_model() {
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
     app.set_model_catalog(Some(ModelCatalog::Managed(CuratedModels {
         models: vec![standard],
-        switch: ModelSwitch::SettingsDownloads,
+        switch: ModelSwitch::SettingsNextTurn,
     })));
     let (actions, mut messages) = mpsc::channel(16);
     app.command("/model install qwen4-standard", &actions);

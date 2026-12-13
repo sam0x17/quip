@@ -215,8 +215,9 @@ impl CatalogRow {
         use CatalogModelState as State;
         match (&self.switch, &self.state) {
             (ModelSwitch::UnreadableSettings { doctor, .. }, _) => Some(doctor),
-            (ModelSwitch::Setup, State::Installed | State::EarlierInstall) => Some(&self.setup),
-            (ModelSwitch::SettingsDownloads, State::EarlierInstall) | (_, State::Installed) => None,
+            (ModelSwitch::Setup | ModelSwitch::SettingsNextTurn, State::EarlierInstall)
+            | (ModelSwitch::Setup, State::Installed) => Some(&self.setup),
+            (_, State::Installed) => None,
             _ => Some(&self.download),
         }
     }
@@ -240,6 +241,10 @@ impl CatalogRow {
                 "{name} is downloaded. Run `{setup}` in a terminal to set up Quip's managed engine \
                  with it."
             ),
+            (State::Installed, ModelSwitch::SettingsNextTurn) => format!(
+                "{name} is downloaded. Choose it {row} to make it the default for every chat from \
+                 its next turn, with no restart."
+            ),
             (State::Installed, _) => {
                 format!("{name} is downloaded. Choose it {row} to switch every chat to it.")
             }
@@ -247,16 +252,15 @@ impl CatalogRow {
                 "Your earlier install has {name}. Run `{setup}` in a terminal to verify its files \
                  and set up Quip's managed engine with it, with no download."
             ),
-            (State::EarlierInstall, ModelSwitch::SettingsDownloads) => format!(
-                "Your earlier install has {name}. Choose it {row} to verify its files and switch \
-                 to it, with no download."
+            (State::EarlierInstall, ModelSwitch::SettingsNextTurn) => format!(
+                "Your earlier install has {name}. Run `{setup}` in a terminal to verify its files \
+                 and switch to it, with no download."
             ),
-            (State::NotDownloaded | State::EarlierInstall, ModelSwitch::Settings) => format!(
+            (
+                State::NotDownloaded | State::EarlierInstall,
+                ModelSwitch::Settings | ModelSwitch::SettingsNextTurn,
+            ) => format!(
                 "Run `{download}` in a terminal to download {name}, {size}, then choose it {row}."
-            ),
-            (State::NotDownloaded, ModelSwitch::SettingsDownloads) => format!(
-                "Choose {name} {row} to download it, {size}, and switch to it, or run \
-                 `{download}` in a terminal to download it only."
             ),
             (State::NotDownloaded, ModelSwitch::Setup) => format!(
                 "Run `{setup}` in a terminal to download {name}, {size}, and set up Quip's \
@@ -265,13 +269,9 @@ impl CatalogRow {
             (State::Partial(present), switch) => {
                 let partly = format!("{name} is partly downloaded, {present} of {size}.");
                 match switch {
-                    ModelSwitch::Settings => format!(
+                    ModelSwitch::Settings | ModelSwitch::SettingsNextTurn => format!(
                         "{partly} Run `{download}` in a terminal to finish the download, then \
                          choose it {row}."
-                    ),
-                    ModelSwitch::SettingsDownloads => format!(
-                        "{partly} Choose it {row} to finish the download and switch to it, or \
-                         run `{download}` in a terminal to finish the download only."
                     ),
                     _ => format!(
                         "{partly} Run `{setup}` in a terminal to finish it and set up Quip's \
@@ -282,13 +282,9 @@ impl CatalogRow {
             (State::Unverified, switch) => {
                 let unverified = format!("{name} is downloaded but not verified.");
                 match switch {
-                    ModelSwitch::Settings => format!(
+                    ModelSwitch::Settings | ModelSwitch::SettingsNextTurn => format!(
                         "{unverified} Run `{download}` in a terminal to verify it, with no \
                          download, then choose it {row}."
-                    ),
-                    ModelSwitch::SettingsDownloads => format!(
-                        "{unverified} Choose it {row} to verify it and switch to it, or run \
-                         `{download}` in a terminal to verify it only, with no download."
                     ),
                     _ => format!(
                         "{unverified} Run `{setup}` in a terminal to verify it and set up Quip's \

@@ -453,7 +453,7 @@ impl Inventory {
                 reason: reason.clone(),
                 doctor: self.doctor_command(),
             },
-            (Backend::Managed(_), Platform::MacMlx) => ModelSwitch::SettingsDownloads,
+            (Backend::Managed(_), Platform::MacMlx) => ModelSwitch::SettingsNextTurn,
             (Backend::Managed(_), Platform::LinuxGguf) => ModelSwitch::Settings,
             (Backend::NotSetUp | Backend::ExternalEndpoint, _) => ModelSwitch::Setup,
         }
@@ -759,9 +759,9 @@ impl Inventory {
                 ModelSwitch::Settings => "To switch every chat to a downloaded model, choose it \
                                           in /settings on the Model row."
                     .to_owned(),
-                ModelSwitch::SettingsDownloads => "/settings downloads a model too: choose it \
-                                                   there on the Model row to download it and \
-                                                   switch every chat to it."
+                ModelSwitch::SettingsNextTurn => "To switch every chat to a downloaded model, \
+                                                  choose it in /settings on the Model row; new \
+                                                  turns use it with no restart."
                     .to_owned(),
                 _ => format!(
                     "To run a model on Quip's managed engine, `{setup}` sets the engine up with \
@@ -774,7 +774,7 @@ impl Inventory {
             .any(|model| model.state == ModelState::EarlierInstall)
         {
             let reuse = match switch {
-                ModelSwitch::Setup => format!("`{setup}` verifies"),
+                ModelSwitch::Setup | ModelSwitch::SettingsNextTurn => format!("`{setup}` verifies"),
                 _ => "choosing the model in /settings on the Model row verifies".to_owned(),
             };
             writeln!(

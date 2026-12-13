@@ -372,9 +372,10 @@ pub(in crate::app) fn curated_with(
     })
 }
 
-/// [`curated_with`] on a Mac's managed oMLX, whose `/settings` downloads.
+/// [`curated_with`] on a Mac's managed oMLX, whose `/settings` default
+/// applies at the next turn.
 pub(in crate::app) fn curated(standard: CatalogModelState) -> ModelCatalog {
-    curated_with(standard, ModelSwitch::SettingsDownloads)
+    curated_with(standard, ModelSwitch::SettingsNextTurn)
 }
 
 pub(in crate::app) fn managed_panel(standard: CatalogModelState) -> App {
@@ -517,9 +518,9 @@ fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
         .join("\n");
     assert!(
         flat(&older).contains(
-            "Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Choose it \
-             in /settings on the Model row to finish the download and switch to it, or run `quip \
-             model download qwen4-standard` in a terminal to finish the download only."
+            "Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Run `quip \
+             model download qwen4-standard` in a terminal to finish the download, then choose it \
+             in /settings on the Model row."
         ),
         "{older}"
     );
@@ -611,25 +612,33 @@ fn each_engine_names_its_own_way_to_a_model() {
         ),
         (
             State::NotDownloaded,
-            ModelSwitch::SettingsDownloads,
+            ModelSwitch::SettingsNextTurn,
             download,
-            "Choose Standard in /settings on the Model row to download it, 30.6 GB, and switch to \
-             it, or run `quip model download qwen4-standard` in a terminal to download it only.",
+            "Run `quip model download qwen4-standard` in a terminal to download Standard, 30.6 \
+             GB, then choose it in /settings on the Model row.",
         ),
         (
             State::Unverified,
-            ModelSwitch::SettingsDownloads,
+            ModelSwitch::SettingsNextTurn,
             download,
-            "Standard is downloaded but not verified. Choose it in /settings on the Model row to \
-             verify it and switch to it, or run `quip model download qwen4-standard` in a \
-             terminal to verify it only, with no download.",
+            "Standard is downloaded but not verified. Run `quip model download qwen4-standard` in \
+             a terminal to verify it, with no download, then choose it in /settings on the Model \
+             row.",
+        ),
+        (
+            State::Installed,
+            ModelSwitch::SettingsNextTurn,
+            None,
+            "Standard is downloaded. Choose it in /settings on the Model row to make it the \
+             default for every chat from its next turn, with no restart.",
         ),
         (
             State::EarlierInstall,
-            ModelSwitch::SettingsDownloads,
-            None,
-            "Your earlier install has Standard. Choose it in /settings on the Model row to verify \
-             its files and switch to it, with no download.",
+            ModelSwitch::SettingsNextTurn,
+            setup,
+            "Your earlier install has Standard. Run `quip setup --linux-candidate --model \
+             qwen4-standard` in a terminal to verify its files and switch to it, with no \
+             download.",
         ),
         (
             State::NotDownloaded,
@@ -707,10 +716,10 @@ fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
     let shown = flat(&notices(&mut app).join("\n"));
     assert!(
         shown.contains(
-            "Choose Qwen4 35B A3B Standard (8-bit) in /settings on the Model row to download it, \
-             62.1 GB, and switch to it, or run `quip model download qwen4-standard` in a terminal \
-             to download it only. This Quip service is older than model installs; it updates at \
-             its next restart. Run quip restart to install from /model."
+            "Run `quip model download qwen4-standard` in a terminal to download Qwen4 35B A3B \
+             Standard (8-bit), 62.1 GB, then choose it in /settings on the Model row. This Quip \
+             service is older than model installs; it updates at its next restart. Run quip \
+             restart to install from /model."
         ),
         "{shown}"
     );
@@ -974,7 +983,7 @@ fn a_downloaded_model_the_daemon_does_not_serve_says_where_to_switch() {
     assert!(
         shown.contains(
             "Qwen4 35B A3B Standard (8-bit) is downloaded. Choose it in /settings on the Model \
-             row to switch every chat to it."
+             row to make it the default for every chat from its next turn, with no restart."
         ),
         "{shown}"
     );
