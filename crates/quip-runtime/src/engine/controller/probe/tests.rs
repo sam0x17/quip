@@ -2437,6 +2437,8 @@ async fn a_lifecycle_stop_ends_a_swap_without_launching_a_generation() {
 async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_restart() {
     let mut harness = Harness::new(None);
     harness.initialize().await;
+    // The configured model's own ceiling, below the other's.
+    harness.measure(1, 131_072);
     let store = SettingsStore::open(&harness.paths.config).unwrap();
     let python = harness.python.join("python");
     let omlx = |model: &str| Settings {
@@ -2492,6 +2494,26 @@ async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_rest
     .await;
     assert!(!status.inhibited);
     assert_eq!(staged(&harness.newest_generation()).0, 2);
+    // A new terminal's footer names the new default, as a chat on it does,
+    // at that model's ceiling.
+    let catalog = chat_model_catalog(&mut client).await;
+    let row = catalog
+        .models
+        .iter()
+        .find(|model| model.id == "qwen4-standard")
+        .unwrap();
+    let Ok(ServerResult::DisplayProfile(Some(profile))) =
+        ask(&mut client, ClientAction::GetDisplayProfile).await
+    else {
+        panic!("expected the display profile");
+    };
+    assert_eq!(
+        (profile.model.as_str(), profile.context_tokens),
+        ("qwen4-standard", row.context_tokens)
+    );
+    assert!(row.context_tokens > 131_072);
+    let policy = profile.context_policy.unwrap();
+    assert!(policy.trigger_tokens > 131_072, "{policy:?}");
     // The daemon applied the change without a restart.
     let Ok(ServerResult::Lifecycle(lifecycle)) = ask(
         &mut client,
