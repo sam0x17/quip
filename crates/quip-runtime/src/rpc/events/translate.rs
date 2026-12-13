@@ -11,6 +11,8 @@
 //! - A run that stops working closes an open message as `aborted` and an
 //!   open turn with the tool results so far, then writes `agent_end`, and
 //!   `agent_settled` unless a scheduled retry or an active goal will go on.
+//!   It is `aborted` when it stopped short of completing after the user
+//!   asked it to pause, as a tool the pause cut short leaves it blocked.
 //!
 //! A stream's records come from previews: `message_start` when a generating
 //! stream begins, then `message_update` deltas taken exactly from the
@@ -792,8 +794,9 @@ impl Translator {
                 }
             }
             state => {
-                let aborted =
-                    matches!(state, RunState::Paused | RunState::Cancelled) && run.pause_requested;
+                // The user asked it to stop, and it stopped before it
+                // finished: paused, or blocked by a tool the stop cut short.
+                let aborted = state != RunState::Completed && run.pause_requested;
                 let continues = state == RunState::Completed && self.goal_continues;
                 if ours {
                     self.close_turn();

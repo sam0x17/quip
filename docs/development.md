@@ -8825,8 +8825,10 @@ or `manual` for a compaction this process runs; and, when a run stops
 working, the open reply ended `aborted`, `turn_end` with the results so far,
 `agent_end` with at most 8 MiB of messages (`messagesOmitted` counts the
 rest) and `agent_settled`, unless a scheduled retry or an active goal goes on,
-which `agent_end` says with `willRetry` or `goalContinues`. A reply streams
-from the live run's previews: `message_start` when its stream begins, then
+which `agent_end` says with `willRetry` or `goalContinues`; `agent_settled`
+has `aborted: true` for a run that stopped short of completing after a pause
+was asked for, whether it paused or a tool it cut short left it blocked. A
+reply streams from the live run's previews: `message_start` when its stream begins, then
 deltas taken exactly from the previews' byte offsets, with `resync {reason:
 "stream_gap"}` where bytes fell between two previews. Its journal node ends
 each block with the stored content, giving a block no preview streamed its

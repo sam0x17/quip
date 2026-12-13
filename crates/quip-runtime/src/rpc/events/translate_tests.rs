@@ -592,6 +592,23 @@ fn a_run_stopped_before_its_reply_ends_the_turn_with_an_empty_aborted_message() 
     assert_eq!(blocked[1]["message"]["content"], json!([]));
     assert_eq!(blocked[1]["message"]["stopReason"], "aborted");
     assert_eq!(blocked[4]["aborted"], false, "only a pause request aborts");
+
+    // A pause that cuts a tool short leaves the run blocked, aborted.
+    let mut chat = Chat::new();
+    chat.start();
+    chat.user("hi");
+    chat.run.pause_requested = true;
+    chat.run.reason = Some("tool reported an uncertain external effect".into());
+    let stopped = chat.run(RunState::Blocked);
+    assert_eq!(stopped.last().unwrap()["type"], "agent_settled");
+    assert_eq!(stopped.last().unwrap()["aborted"], true);
+    // One that finished before the pause took effect is not.
+    let mut chat = Chat::new();
+    chat.start();
+    chat.user("hi");
+    chat.run.pause_requested = true;
+    let completed = chat.run(RunState::Completed);
+    assert_eq!(completed.last().unwrap()["aborted"], false);
 }
 
 #[test]
