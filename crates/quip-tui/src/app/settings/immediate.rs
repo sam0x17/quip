@@ -6,13 +6,14 @@
 use super::super::{Action, App};
 use crate::{
     TerminalMode, TuiError,
+    keymap::{Action as KeyAction, Keymap},
     settings::{PreferenceRefusal, Preferences},
     terminal::TerminalGuard,
     transcript::safe_text,
 };
 use quip_types::{
-    ChatModelChange, DefaultProjectTrust, DoubleEscapeAction, QuietStartup, ReasoningLevel,
-    SessionId, ThinkingLevel, TreeFilterMode, TuiMode,
+    ChatModelChange, DefaultProjectTrust, DoubleEscapeAction, QueueMode, QuietStartup,
+    ReasoningLevel, SessionId, ThinkingLevel, TreeFilterMode, TuiMode,
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -32,8 +33,13 @@ pub(in crate::app) enum Setting {
     AutoCompact,
     BlockImages,
     HideThinking,
+    ShowImages,
+    ImageWidth,
+    SkillCommands,
     EditorPadding,
     AutocompleteMaxVisible,
+    SteeringMode,
+    FollowUpMode,
     QuietStartup,
     /// `default_project_trust`, which the daemon reads at each trust
     /// check rather than this terminal.
@@ -41,33 +47,77 @@ pub(in crate::app) enum Setting {
     DoubleEscapeAction,
     TreeFilterMode,
     TuiMode,
+    CopyOnSelect,
+}
+
+/// The terminal features and shortcuts when the panel opened.
+#[derive(Default)]
+pub(super) struct Interface {
+    images: bool,
+    steering: String,
+    follow_up: String,
+    copy: String,
+}
+
+impl Interface {
+    fn new(images: bool, keys: &Keymap) -> Self {
+        const DELIVERY: &str =
+            "'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.";
+        let submit = keys.display(KeyAction::TuiInputSubmit);
+        let follow_up = keys.display(KeyAction::AppMessageFollowUp);
+        let copy = keys.display(KeyAction::AppMessageCopy);
+        Self {
+            images,
+            steering: if submit.is_empty() {
+                format!("No submit shortcut is bound. {DELIVERY}")
+            } else {
+                format!("{submit} while streaming queues steering messages. {DELIVERY}")
+            },
+            follow_up: if follow_up.is_empty() {
+                format!("No follow-up shortcut is bound. {DELIVERY}")
+            } else {
+                format!("{follow_up} queues follow-up messages until agent stops. {DELIVERY}")
+            },
+            copy: if copy.is_empty() {
+                "Automatically copy selected text in fullscreen mode. No copy shortcut is bound."
+                    .into()
+            } else {
+                format!(
+                    "Automatically copy selected text in fullscreen mode; disable to copy selections with {copy}"
+                )
+            },
+        }
+    }
+
+    /// Keep both display controls while images are hidden so the user can
+    /// turn them on again. Only lack of a protocol hides the controls.
+    pub(super) fn rows(&self) -> impl Iterator<Item = Setting> {
+        Setting::ALL.into_iter().filter(|row| match row {
+            Setting::AutoCompact | Setting::BlockImages | Setting::HideThinking => false,
+            Setting::ShowImages | Setting::ImageWidth => self.images,
+            _ => true,
+        })
+    }
 }
 
 impl Setting {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 16] = [
         Self::AutoCompact,
         Self::BlockImages,
         Self::HideThinking,
+        Self::ShowImages,
+        Self::ImageWidth,
+        Self::SkillCommands,
         Self::EditorPadding,
         Self::AutocompleteMaxVisible,
+        Self::SteeringMode,
+        Self::FollowUpMode,
         Self::QuietStartup,
         Self::DefaultProjectTrust,
         Self::DoubleEscapeAction,
         Self::TreeFilterMode,
         Self::TuiMode,
-    ];
-
-    /// The rows of the Terminal interface page, in order. Default project
-    /// trust sits between Quiet startup and Double Escape, where the
-    /// reference agent's settings list has it.
-    pub(super) const INTERFACE: [Self; 7] = [
-        Self::EditorPadding,
-        Self::AutocompleteMaxVisible,
-        Self::QuietStartup,
-        Self::DefaultProjectTrust,
-        Self::DoubleEscapeAction,
-        Self::TreeFilterMode,
-        Self::TuiMode,
+        Self::CopyOnSelect,
     ];
 
     fn index(self) -> usize {
@@ -82,6 +132,12 @@ impl Setting {
             Self::AutoCompact => "Automatic compaction",
             Self::BlockImages => "Block images",
             Self::HideThinking => "Show thinking",
+            Self::ShowImages => "Show images",
+            Self::ImageWidth => "Image width",
+            Self::SkillCommands => "Skill commands",
+            Self::SteeringMode => "Steering mode",
+            Self::FollowUpMode => "Follow-up mode",
+            Self::CopyOnSelect => "Fullscreen copy on select",
             Self::EditorPadding => "Editor padding",
             Self::AutocompleteMaxVisible => "Autocomplete rows",
             Self::QuietStartup => "Quiet startup",
@@ -93,7 +149,7 @@ impl Setting {
     }
 
     /// What the row does, shown under the page while the row is selected.
-    pub(super) fn description(self) -> &'static str {
+    pub(super) fn description(self, interface: &Interface) -> &str {
         match self {
             Self::AutoCompact => {
                 "Compacts the context automatically when it gets too large. Saves at once."
@@ -102,6 +158,12 @@ impl Setting {
                 "Replaces each image with a note in model requests, from the next request. Saves at once."
             }
             Self::HideThinking => "Saves at once. Ctrl+T switches it too.",
+            Self::ShowImages => "Render images inline in terminal",
+            Self::ImageWidth => "Preferred inline image width in terminal cells",
+            Self::SkillCommands => "Register skills as /skill:name commands",
+            Self::SteeringMode => &interface.steering,
+            Self::FollowUpMode => &interface.follow_up,
+            Self::CopyOnSelect => &interface.copy,
             Self::EditorPadding => "Columns of space on each side of the editor, 0 to 3.",
             Self::AutocompleteMaxVisible => "Rows the completion menu shows, 3 to 20.",
             Self::QuietStartup => {
@@ -121,7 +183,14 @@ impl Setting {
     /// The saved values Enter or Space cycles through, in order.
     fn values(self) -> &'static [&'static str] {
         match self {
-            Self::AutoCompact | Self::BlockImages | Self::HideThinking => &["true", "false"],
+            Self::AutoCompact
+            | Self::BlockImages
+            | Self::HideThinking
+            | Self::ShowImages
+            | Self::SkillCommands
+            | Self::CopyOnSelect => &["true", "false"],
+            Self::ImageWidth => &["60", "80", "120"],
+            Self::SteeringMode | Self::FollowUpMode => &["one-at-a-time", "all"],
             Self::EditorPadding => &["0", "1", "2", "3"],
             Self::AutocompleteMaxVisible => &["3", "5", "7", "10", "15", "20"],
             Self::QuietStartup => &["true", "header", "false"],
@@ -155,6 +224,12 @@ impl Setting {
             Self::AutoCompact => "context.auto_compaction",
             Self::BlockImages => "images.block_images",
             Self::HideThinking => "appearance.hide_thinking",
+            Self::ShowImages => "ui.terminal.show_images",
+            Self::ImageWidth => "ui.terminal.image_width_cells",
+            Self::SkillCommands => "ui.skill_commands",
+            Self::SteeringMode => "steering_mode",
+            Self::FollowUpMode => "follow_up_mode",
+            Self::CopyOnSelect => "ui.copy_on_select",
             Self::EditorPadding => "ui.editor_padding_x",
             Self::AutocompleteMaxVisible => "ui.autocomplete_max_visible",
             Self::QuietStartup => "ui.quiet_startup",
@@ -205,6 +280,13 @@ fn quoted(key: &str) -> String {
 
 fn flag(value: bool) -> String {
     value.to_string()
+}
+
+fn queue_value(mode: QueueMode) -> &'static str {
+    match mode {
+        QueueMode::OneAtATime => "one-at-a-time",
+        QueueMode::All => "all",
+    }
 }
 
 fn quiet_value(quiet: QuietStartup) -> &'static str {
@@ -268,7 +350,7 @@ fn parse_mode(value: &str) -> TuiMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Shown {
     /// Each setting's saved form, in [`Setting::ALL`] order.
-    values: [String; 10],
+    values: [String; Setting::ALL.len()],
     /// `[thinking.models]`, as saved and as `/settings` changed it.
     pub(super) levels: BTreeMap<String, String>,
 }
@@ -282,6 +364,12 @@ impl Shown {
             Setting::AutoCompact => flag(preferences.context.auto_compaction),
             Setting::BlockImages => flag(preferences.images.block_images),
             Setting::HideThinking => flag(hide_thinking),
+            Setting::ShowImages => flag(ui.terminal.show_images),
+            Setting::ImageWidth => ui.terminal.image_width_cells.to_string(),
+            Setting::SkillCommands => flag(ui.skill_commands),
+            Setting::SteeringMode => queue_value(preferences.queue.steering).into(),
+            Setting::FollowUpMode => queue_value(preferences.queue.follow_up).into(),
+            Setting::CopyOnSelect => flag(ui.copy_on_select),
             Setting::EditorPadding => ui.editor_padding_x.to_string(),
             Setting::AutocompleteMaxVisible => ui.autocomplete_max_visible.to_string(),
             Setting::QuietStartup => quiet_value(ui.quiet_startup).into(),
@@ -370,6 +458,9 @@ struct Write {
 
 struct Running {
     write: Write,
+    /// A later Ctrl+T choice survives even when a subsequent panel
+    /// change coalesces its queued save.
+    keep_local: bool,
     result: oneshot::Receiver<Result<(), PreferenceRefusal>>,
 }
 
@@ -421,6 +512,11 @@ impl Queue {
     /// Ctrl+T's change, which holds whether or not it saves, so a later
     /// change that is refused restores it.
     fn change_quietly(&mut self, target: Target, value: Option<String>) {
+        if let Some(running) = &mut self.running
+            && running.write.target == target
+        {
+            running.keep_local = true;
+        }
         self.restore.insert(target.clone(), value.clone());
         self.queue(Write {
             target,
@@ -497,6 +593,7 @@ impl App {
         let Some(modal) = &mut self.settings else {
             return;
         };
+        modal.interface = Interface::new(self.capabilities.images.is_some(), &self.keymap);
         let queue = &mut self.preference_writes.queue;
         let mut saved = modal.shown.saved();
         let shown = &mut modal.shown;
@@ -710,6 +807,13 @@ impl App {
                 self.thinking = value != "true";
                 self.transcript.set_visibility(self.thinking, self.tools);
             }
+            Setting::ShowImages => ui.terminal.show_images = value == "true",
+            Setting::ImageWidth => {
+                ui.terminal.image_width_cells =
+                    value.parse().unwrap_or(ui.terminal.image_width_cells);
+            }
+            Setting::SkillCommands => ui.skill_commands = value == "true",
+            Setting::CopyOnSelect => ui.copy_on_select = value == "true",
             Setting::EditorPadding => {
                 ui.editor_padding_x = value.parse().unwrap_or(ui.editor_padding_x);
             }
@@ -743,9 +847,12 @@ impl App {
                 ui.tui_mode = parse_mode(value);
                 self.preference_writes.layout = Some(ui.tui_mode.into());
             }
-            // The daemon reads these: images at the next model request, and
-            // the trust fallback at its next trust check.
-            Setting::BlockImages | Setting::DefaultProjectTrust => {}
+            // The daemon reads these at the next model request, trust
+            // check or delivery of queued messages, even in a running turn.
+            Setting::BlockImages
+            | Setting::DefaultProjectTrust
+            | Setting::SteeringMode
+            | Setting::FollowUpMode => {}
         }
         self.apply_ui(ui);
     }
@@ -795,7 +902,11 @@ impl App {
                 )));
             }
         }
-        queue.running = Some(Running { write, result });
+        queue.running = Some(Running {
+            write,
+            result,
+            keep_local: false,
+        });
     }
 
     /// Takes a finished save, as [`App::preference_write_finished`]
@@ -856,7 +967,10 @@ impl App {
         actions: &mpsc::Sender<Action>,
     ) {
         let queue = &mut self.preference_writes.queue;
-        let Some(Running { write, .. }) = queue.running.take() else {
+        let Some(Running {
+            write, keep_local, ..
+        }) = queue.running.take()
+        else {
             return;
         };
         match outcome {
@@ -872,6 +986,12 @@ impl App {
                     if let Target::Level(model) = &write.target {
                         queue.chat.remove(model);
                     }
+                } else if !keep_local && matches!(write.target, Target::Setting(_)) {
+                    // A later change is still queued. On refusal return to
+                    // this saved value, preserving a later Ctrl+T choice.
+                    queue
+                        .restore
+                        .insert(write.target.clone(), write.value.clone());
                 }
                 // Before the next save starts, so the panel's session finds
                 // this save alone.

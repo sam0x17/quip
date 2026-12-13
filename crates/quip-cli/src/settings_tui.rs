@@ -217,6 +217,7 @@ impl Source for SettingsSource {
             .collect();
         let preferences = Preferences {
             ui: original.ui,
+            queue: original.queue_modes(),
             images: original.images,
             context: original.context,
             thinking: original.thinking.clone(),
@@ -1776,6 +1777,60 @@ mod tests {
         assert_eq!(cleared.settings.ui.editor_padding_x, 3);
     }
 
+    #[tokio::test]
+    async fn interface_rows_save_queue_modes_and_nested_keys_beside_the_draft() {
+        use quip_types::QueueMode;
+
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let panel = SettingsSource.open(&paths).unwrap();
+        let rows = [
+            ("ui.terminal.show_images", "true", "false"),
+            ("ui.terminal.image_width_cells", "60", "120"),
+            ("ui.skill_commands", "true", "false"),
+            ("steering_mode", "one-at-a-time", "all"),
+            ("follow_up_mode", "one-at-a-time", "all"),
+            ("ui.copy_on_select", "true", "false"),
+        ];
+        for (path, default, value) in rows {
+            SettingsSource
+                .replace_preference(&paths, path, Some(default), Some(value))
+                .await
+                .unwrap();
+            panel.session.note_preference(path);
+        }
+        let mut draft = panel.draft;
+        draft.system_prompt = "Keep the prompt".into();
+        panel.session.save(Some(draft)).await.unwrap();
+        let saved = SettingsSource.open(&paths).unwrap();
+        assert_eq!(saved.draft.system_prompt, "Keep the prompt");
+        let preferences = saved.preferences;
+        assert_eq!(preferences.queue.steering, QueueMode::All);
+        assert_eq!(preferences.queue.follow_up, QueueMode::All);
+        assert!(!preferences.ui.copy_on_select);
+        assert!(!preferences.ui.skill_commands);
+        assert!(!preferences.ui.terminal.show_images);
+        assert_eq!(preferences.ui.terminal.image_width_cells, 120);
+
+        for (path, default, value) in rows {
+            SettingsSource
+                .replace_preference(&paths, path, Some(value), Some(default))
+                .await
+                .unwrap();
+        }
+        let restored = store.load().unwrap();
+        assert!(!restored.toml.contains("[ui"));
+        assert!(!restored.toml.contains("steering_mode"));
+        assert!(!restored.toml.contains("follow_up_mode"));
+        assert_eq!(
+            SettingsSource.open(&paths).unwrap().preferences,
+            Preferences::default()
+        );
+    }
+
     /// The Default project trust row of `/settings` saves the top-level
     /// `default_project_trust` over the value it showed and keeps the file's
     /// comments; Ask, the default, removes the line. A draft saved after the
@@ -1946,6 +2001,7 @@ mod tests {
         settings.ui.quiet_startup = QuietStartup::Header;
         settings.ui.editor_padding_x = 2;
         settings.ui.autocomplete_max_visible = 3;
+        settings.steering_mode = quip_types::QueueMode::All;
         settings.images.block_images = true;
         settings.context.auto_compaction = false;
         settings
@@ -1959,6 +2015,7 @@ mod tests {
             preferences,
             Preferences {
                 ui: saved.ui,
+                queue: saved.queue_modes(),
                 images: saved.images,
                 context: saved.context,
                 thinking: saved.thinking,
@@ -1966,6 +2023,11 @@ mod tests {
             }
         );
         assert_eq!(preferences.ui.tree_filter_mode, TreeFilterMode::UserOnly);
+        assert_eq!(preferences.queue.steering, quip_types::QueueMode::All);
+        assert_eq!(
+            preferences.queue.follow_up,
+            quip_types::QueueMode::OneAtATime
+        );
         assert_eq!(
             preferences.default_project_trust,
             quip_types::DefaultProjectTrust::Never

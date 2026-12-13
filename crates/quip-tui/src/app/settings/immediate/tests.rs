@@ -216,9 +216,10 @@ fn open(app: &mut App, row: MainRow, actions: &mpsc::Sender<Action>) {
 /// Changes `setting` on the Terminal interface page, which is open.
 fn change(app: &mut App, setting: Setting, actions: &mpsc::Sender<Action>) {
     assert!(matches!(modal(app).mode, Mode::Interface));
-    let row = Setting::INTERFACE
-        .iter()
-        .position(|candidate| *candidate == setting)
+    let row = modal(app)
+        .interface
+        .rows()
+        .position(|candidate| candidate == setting)
         .unwrap();
     choose(app, row, actions);
 }
@@ -260,54 +261,241 @@ async fn the_terminal_interface_page_lists_its_rows() {
     assert_eq!(
         options(&app),
         [
+            "Skill commands: true",
             "Editor padding: 0",
             "Autocomplete rows: 5",
+            "Steering mode: one-at-a-time",
+            "Follow-up mode: one-at-a-time",
             "Quiet startup: off",
             "Default project trust: Ask",
             "Double Escape: open /tree",
             "Tree filter: default",
             "TUI mode: regular",
+            "Fullscreen copy on select: true",
             "Back to settings",
         ]
     );
     let text = screen(&mut app, 100);
     assert_eq!(text[1], " Terminal interface");
     assert_eq!(text[2], " Each change applies and saves at once.");
-    // Default project trust sits between Quiet startup and Double Escape,
-    // and the values start after it, the widest label.
+    // The values start after the longest label. Each note describes the
+    // highlighted row, including when both image rows are absent.
     assert_eq!(
-        text[4..17],
+        text[4..25],
         [
-            " ▸ Editor padding          0",
+            " ▸ Skill commands              true",
             "",
-            "   Autocomplete rows       5",
+            "   Editor padding              0",
             "",
-            "   Quiet startup           off",
+            "   Autocomplete rows           5",
             "",
-            "   Default project trust   Ask",
+            "   Steering mode               one-at-a-time",
             "",
-            "   Double Escape           open /tree",
+            "   Follow-up mode              one-at-a-time",
             "",
-            "   Tree filter             default",
+            "   Quiet startup               off",
             "",
-            "   TUI mode                regular",
+            "   Default project trust       Ask",
+            "",
+            "   Double Escape               open /tree",
+            "",
+            "   Tree filter                 default",
+            "",
+            "   TUI mode                    regular",
+            "",
+            "   Fullscreen copy on select   true",
         ]
     );
     let description = text
         .iter()
-        .position(|row| row == " Columns of space on each side of the editor, 0 to 3.")
+        .position(|row| row == " Register skills as /skill:name commands")
         .expect("the selected row's description");
     assert_eq!(
         text[description + 2],
         " ↑↓ move  space/enter change  esc back"
     );
     // The way back has neither a description nor the change hint.
-    choose(&mut app, Setting::INTERFACE.len(), &actions);
+    let back = modal(&app).interface.rows().count();
+    choose(&mut app, back, &actions);
     assert!(matches!(modal(&app).mode, Mode::Main));
     assert_eq!(
         modal(&app).selected,
         modal(&app).main_index(MainRow::Interface)
     );
+}
+
+#[tokio::test]
+async fn image_controls_follow_the_protocol_even_with_show_images_off() {
+    use crate::terminal_caps::{Detector, Environment, ImageProtocol};
+
+    let mut preferences = Saved::default();
+    preferences.ui.terminal.show_images = false;
+    preferences.ui.terminal.image_width_cells = 73;
+    let (mut app, host, _) = with_host(preferences, false, Vec::new());
+    app.apply_ui(host.preferences.ui);
+    app.detect_terminal(Detector::new(
+        Environment::of(&[("TERM_PROGRAM", "kitty")]),
+        || None,
+    ));
+    assert_eq!(app.capabilities.images, Some(ImageProtocol::Kitty));
+    assert!(!app.image_display().shown());
+    let (actions, _) = mpsc::channel(4);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::Interface, &actions);
+    assert_eq!(
+        &options(&app)[..3],
+        [
+            "Show images: false",
+            "Image width: 73",
+            "Skill commands: true"
+        ]
+    );
+    assert_eq!(
+        modal(&app).preference_note().unwrap(),
+        "Render images inline in terminal"
+    );
+    // A custom value is shown as saved. The first change takes the first
+    // standard width, with no effect on the model's Block images setting.
+    for (from, to) in [(73, 60), (60, 80), (80, 120), (120, 60)] {
+        change(&mut app, Setting::ImageWidth, &actions);
+        assert_eq!(
+            modal(&app).preference_note().unwrap(),
+            "Preferred inline image width in terminal cells"
+        );
+        assert_eq!(app.image_display().width_cells, to);
+        assert!(!app.image_display().shown());
+        finish_writes(&mut app, &actions).await;
+        assert_eq!(
+            host.writes(),
+            [recorded(
+                "ui.terminal.image_width_cells",
+                &from.to_string(),
+                &to.to_string()
+            )]
+        );
+    }
+    change(&mut app, Setting::ShowImages, &actions);
+    assert!(app.image_display().shown());
+    change(&mut app, Setting::ShowImages, &actions);
+    assert!(!app.image_display().shown());
+    assert_eq!(options(&app)[1], "Image width: 60");
+    assert_eq!(value(&app, Setting::BlockImages), "false");
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("ui.terminal.show_images", "false", "true"),
+            recorded("ui.terminal.show_images", "true", "false"),
+        ]
+    );
+
+    // iTerm2 still supports images in regular mode even when the current
+    // fullscreen layout must show a fallback.
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    app.fullscreen = true;
+    app.capabilities.images = Some(ImageProtocol::Iterm2);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::Interface, &actions);
+    assert_eq!(
+        &options(&app)[..2],
+        ["Show images: false", "Image width: 73"]
+    );
+}
+
+#[tokio::test]
+async fn skills_delivery_and_copy_follow_the_active_shortcuts_and_save_independently() {
+    use crate::keymap::{KeyId, Platform};
+    let (mut app, host, _) = with_host(Saved::default(), false, Vec::new());
+    app.keymap = Keymap::new(
+        Platform::default(),
+        vec![
+            (
+                KeyAction::AppMessageFollowUp,
+                vec![KeyId::parse("f7").unwrap()],
+            ),
+            (
+                KeyAction::AppMessageCopy,
+                vec![KeyId::parse("ctrl+y").unwrap()],
+            ),
+        ],
+    );
+    let (actions, _) = mpsc::channel(4);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::Interface, &actions);
+    change(&mut app, Setting::SkillCommands, &actions);
+    assert!(!app.input.menu.skill_commands);
+    change(&mut app, Setting::SteeringMode, &actions);
+    assert_eq!(
+        modal(&app).preference_note().unwrap(),
+        "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once."
+    );
+    assert_eq!(value(&app, Setting::SteeringMode), "all");
+    assert_eq!(value(&app, Setting::FollowUpMode), "one-at-a-time");
+    change(&mut app, Setting::FollowUpMode, &actions);
+    assert_eq!(
+        modal(&app).preference_note().unwrap(),
+        "F7 queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once."
+    );
+    change(&mut app, Setting::CopyOnSelect, &actions);
+    assert_eq!(
+        modal(&app).preference_note().unwrap(),
+        "Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+Y"
+    );
+    assert!(!app.preferences.ui.copy_on_select);
+    assert!(modal(&app).original == modal(&app).draft);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("ui.skill_commands", "true", "false"),
+            recorded("steering_mode", "one-at-a-time", "all"),
+            recorded("follow_up_mode", "one-at-a-time", "all"),
+            recorded("ui.copy_on_select", "true", "false"),
+        ]
+    );
+}
+
+#[test]
+fn unbound_shortcuts_have_complete_descriptions() {
+    let keys = Keymap::new(
+        Default::default(),
+        vec![
+            (KeyAction::TuiInputSubmit, Vec::new()),
+            (KeyAction::AppMessageFollowUp, Vec::new()),
+            (KeyAction::AppMessageCopy, Vec::new()),
+        ],
+    );
+    let interface = Interface::new(false, &keys);
+    for setting in [
+        Setting::SteeringMode,
+        Setting::FollowUpMode,
+        Setting::CopyOnSelect,
+    ] {
+        assert!(
+            setting
+                .description(&interface)
+                .contains("shortcut is bound.")
+        );
+    }
+}
+
+#[tokio::test]
+async fn refusing_a_skill_copy_or_delivery_change_restores_the_row_and_effect() {
+    let (mut app, _, _) = opened(false, vec![PreferenceRefusal::Changed; 3]);
+    let (actions, _) = mpsc::channel(4);
+    open(&mut app, MainRow::Interface, &actions);
+    let original = options(&app);
+    change(&mut app, Setting::SkillCommands, &actions);
+    change(&mut app, Setting::CopyOnSelect, &actions);
+    change(&mut app, Setting::FollowUpMode, &actions);
+    assert!(!app.input.menu.skill_commands);
+    assert!(!app.preferences.ui.copy_on_select);
+    finish_writes(&mut app, &actions).await;
+    assert!(app.input.menu.skill_commands);
+    assert!(app.preferences.ui.copy_on_select);
+    assert_eq!(options(&app), original);
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
 }
 
 /// The rows show the saved values, Show thinking what the transcript shows,
@@ -318,6 +506,9 @@ async fn the_rows_show_saved_values_and_the_live_layout() {
     let mut preferences = Saved::default();
     preferences.context.auto_compaction = false;
     preferences.images.block_images = true;
+    preferences.ui.skill_commands = false;
+    preferences.ui.copy_on_select = false;
+    preferences.queue.follow_up = QueueMode::All;
     preferences.ui.editor_padding_x = 2;
     preferences.ui.autocomplete_max_visible = 15;
     preferences.ui.quiet_startup = QuietStartup::Header;
@@ -342,15 +533,19 @@ async fn the_rows_show_saved_values_and_the_live_layout() {
     );
     open(&mut app, MainRow::Interface, &actions);
     assert_eq!(
-        options(&app)[..7],
+        options(&app)[..11],
         [
+            "Skill commands: false",
             "Editor padding: 2",
             "Autocomplete rows: 15",
+            "Steering mode: one-at-a-time",
+            "Follow-up mode: all",
             "Quiet startup: header only",
             "Default project trust: Never trust",
             "Double Escape: nothing",
             "Tree filter: labeled-only",
             "TUI mode: fullscreen",
+            "Fullscreen copy on select: false",
         ]
     );
     press(&mut app, KeyCode::Esc, &actions);
@@ -527,6 +722,59 @@ async fn quitting_waits_for_the_writes_not_finished() {
     assert_eq!(app.preferences.ui.editor_padding_x, 1);
 }
 
+#[tokio::test]
+async fn a_refused_second_width_restores_the_first_successful_save() {
+    let (mut app, host, release) = with_host(Saved::default(), true, Vec::new());
+    app.capabilities.images = Some(crate::terminal_caps::ImageProtocol::Kitty);
+    let (actions, _) = mpsc::channel(4);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::Interface, &actions);
+    change(&mut app, Setting::ImageWidth, &actions);
+    host.refusals
+        .lock()
+        .unwrap()
+        .push_back(PreferenceRefusal::Changed);
+    change(&mut app, Setting::ImageWidth, &actions);
+    assert_eq!(app.image_display().width_cells, 120);
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("ui.terminal.image_width_cells", "60", "80"),
+            recorded("ui.terminal.image_width_cells", "80", "120"),
+        ]
+    );
+    assert_eq!(options(&app)[1], "Image width: 80");
+    assert_eq!(app.image_display().width_cells, 80);
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+}
+
+#[tokio::test]
+async fn a_later_quiet_choice_survives_a_saved_then_refused_panel_write() {
+    let (mut app, host, release) = opened(true, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    open(&mut app, MainRow::Appearance, &actions);
+    choose(&mut app, 0, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    toggle_thinking(&mut app, &actions);
+    assert!(app.thinking);
+    host.refusals
+        .lock()
+        .unwrap()
+        .push_back(PreferenceRefusal::Changed);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::Appearance, &actions);
+    choose(&mut app, 0, &actions);
+    assert!(!app.thinking);
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(app.thinking);
+    assert_eq!(value(&app, Setting::HideThinking), "false");
+}
+
 /// A refused write restores the value its key showed before the first
 /// change not yet saved, here and in the panel, and drops the key's queued
 /// write; the status says why.
@@ -548,7 +796,7 @@ async fn a_refused_write_restores_the_value_and_says_why() {
         release.send(true).unwrap();
         finish_writes(&mut app, &actions).await;
         assert_eq!(host.writes(), [recorded("ui.editor_padding_x", "0", "1")]);
-        assert_eq!(options(&app)[0], "Editor padding: 0");
+        assert_eq!(options(&app)[1], "Editor padding: 0");
         assert_eq!(app.preferences.ui.editor_padding_x, 0);
         assert_eq!(app.status, status);
         assert!(host.session.noted.lock().unwrap().is_empty());
@@ -577,9 +825,10 @@ async fn the_default_project_trust_row_cycles_and_saves_at_once() {
     let (actions, mut sent) = mpsc::channel(16);
     let before = app.preferences.ui;
     open(&mut app, MainRow::Interface, &actions);
-    let row = Setting::INTERFACE
-        .iter()
-        .position(|setting| *setting == Setting::DefaultProjectTrust)
+    let row = modal(&app)
+        .interface
+        .rows()
+        .position(|setting| setting == Setting::DefaultProjectTrust)
         .unwrap();
     for _ in 0..row {
         press(&mut app, KeyCode::Down, &actions);
@@ -702,11 +951,16 @@ async fn a_click_changes_a_row() {
     open(&mut app, MainRow::Interface, &actions);
     screen(&mut app, 100);
     let settings = app.settings.as_mut().unwrap();
+    let autocomplete = settings
+        .interface
+        .rows()
+        .position(|setting| setting == Setting::AutocompleteMaxVisible)
+        .unwrap();
     settings.body_origin = 10;
     let &(row, _) = settings
         .hit_rows
         .iter()
-        .find(|(_, index)| *index == 1)
+        .find(|(_, index)| *index == autocomplete)
         .unwrap();
     let click = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -715,7 +969,7 @@ async fn a_click_changes_a_row() {
         modifiers: KeyModifiers::NONE,
     };
     assert!(app.mouse(click, &actions));
-    assert_eq!(options(&app)[1], "Autocomplete rows: 7");
+    assert_eq!(options(&app)[autocomplete], "Autocomplete rows: 7");
     finish_writes(&mut app, &actions).await;
     assert_eq!(
         host.writes(),

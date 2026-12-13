@@ -20,7 +20,7 @@ Bare `strapon` now opens a streaming terminal chat. `strapon resume [ID]` opens 
 
 Print mode accepts `--print`, `--json`, and piped input. Plain output contains the final assistant text. JSONL separates ephemeral previews from durable events. Ctrl-C records a pause for the accepted execution epoch, while a closed output pipe detaches without stopping the run. Administrative session/run commands, status, events, RPC, and path commands remain available.
 
-The `settings` commands read and update the private TOML execution profile using revision and digest checks. The daemon records the saved snapshot it applied at startup and reads the saved custom prompt and skill settings again for each new turn. The custom prompt is a journaled section that updates when an existing chat next executes. The custom prompt may be up to 1 MiB in the CLI, `/settings` and the legacy settings import. The [development guide](development.md#saved-settings-and-user-services) maps each setting the plan names to its key, its row in the interactive `/settings` panel and its apply class. The remaining settings work is platform model presets; the `/settings` rows of batch PX17 for `steering_mode`, `follow_up_mode` and the `[ui]` keys the surfaces lane adds, which waits for that lane's PX11 and PX15; rows for the `skills.claude_plugins`, `skills.builtin` and `skills.disabled_skills` keys, which only the file and the CLI change; and keybindings, which live in their own file that key handling does not read yet and whose row reads `defaults` until the surfaces lane's TK9 to TK11 land.
+The `settings` commands read and update the private TOML execution profile using revision and digest checks. The daemon records the saved snapshot it applied at startup and reads the saved custom prompt and skill settings again for each new turn. The custom prompt is a journaled section that updates when an existing chat next executes. The custom prompt may be up to 1 MiB in the CLI, `/settings` and the legacy settings import. The [development guide](development.md#saved-settings-and-user-services) maps each setting the plan names to its key, its row in the interactive `/settings` panel and its apply class. The Terminal interface page covers queue delivery modes, skill commands, copying selections and inline images. The remaining settings work includes platform model presets, rows for the `skills.claude_plugins`, `skills.builtin` and `skills.disabled_skills` keys, which only the file and the CLI change, and keybindings, which live in their own file that key handling does not read yet and whose row reads `defaults` until the surfaces lane's TK9 to TK11 land.
 
 `SYSTEM.md` and `APPEND_SYSTEM.md` files now shape the system prompt. A global `SYSTEM.md` from `~/.quip` or the compatible agent directory, the reference agent's global configuration directory, replaces Quip's built-in instructions through a journaled section, so the chat's base text stays in its history and the override survives compaction. Removing the file restores the built-in text at the next execution. A global `APPEND_SYSTEM.md` follows the custom prompt, and a project `APPEND_SYSTEM.md` comes first among the project instructions. A project `SYSTEM.md` produces only a diagnostic. The startup `[Context]` list names the files in the order they apply. Context costs and the request budget charge the override in place of the base text. Tests cover candidate order and fallback, oversized, non-UTF-8 and blank files, home as the working directory, edits and removal through the daemon with one patch each, a delegated agent's prompt, compaction, and print mode. A build without this support sends both prompts for a chat that used `SYSTEM.md`.
 
@@ -1622,6 +1622,55 @@ A review of PX16 found two points, settled here. iTerm2 images were sent with `h
 The second point: the design still specified drawing fully visible iTerm2 images in fullscreen and sending them again on scroll. Its §3.10, §9 item 12, PX16's scope, files and tests, and PTY scenario 71 now describe what this batch built after the reference agent: fallback lines in fullscreen, reads near the view, and the rows an exit leaves printing the images the client holds, with scenario 71 covering a fullscreen exit. The design lives outside the repository, so no commit carries that change. Differences from the reference agent: the iTerm2 command names `height` in cells where the reference agent sends `auto`, and an iTerm2 image is kept at most 255 rows. No version moves.
 
 On December 12, 2026, on macOS with Rust 1.100 and the code of `3d0190a51`, formatting, strict Clippy, 6,677 workspace tests in one run with a temporary home (24 ignored, none failed), the documentation tests with one ignored, rustdoc with warnings denied, the client-only, SDK-only and no-SDK checks, the example extension's and the TUI's builds and boundaries, the dependency boundaries with the mirror check, the reference name check and a Rust 1.89 workspace check in its own target directory all passed. No real model was called. The PTY comparison, the Linux run in Docker, hosted CI and the package rehearsal have not run on these changes. Merge notes: `git merge-tree` against `origin/main` at `685bdc8e8` conflicts only in `docs/progress.md`, where each side appends its paragraphs.
+
+PX17 adds six rows to **Terminal interface** in `/settings`. **Skill commands**
+precedes the editor settings. **Steering mode** and **Follow-up mode** follow
+**Autocomplete rows**. **Fullscreen copy on select** follows **TUI mode**.
+On supported terminals, **Show images** and **Image width** appear first,
+even with images hidden.
+The descriptions show the active shortcuts. The Context policy page keeps
+Block images separate from display, and auto-resize stays hidden until
+Quip can apply it.
+
+The legacy import now reads queue delivery, skill command, copy and
+terminal preferences. Tests exercise the two old spellings, precedence
+when both spellings occur, fractional and out-of-range image widths,
+the rows with and without image support, the effects of a refused write
+and a draft save after changing nested and top-level keys.
+
+The import also leaves an unrecognized terminal value unmapped and
+continues reading other preferences. When two writes overlap and only
+the first succeeds, the panel and terminal now return to the value that
+actually saved. A newer local choice made with Ctrl+T still holds.
+
+**Terminal comparisons, December 13.** Scenarios 60–72 used the reference
+agent 1.8.0 at 100 columns by 32 rows and a fake provider. Saved comparisons
+cover skill menus and calls (60–62) and links with OSC 8 on and off (67–68).
+Skill text, styles and the submitted block matched. Links had the same text
+and targets with different escape sequences.
+
+New captures covered drag, word and line selection with a simulated
+clipboard (63–64). The highlighted cells matched for the requested cases.
+Quip shows the character count after copying. In an extra Japanese
+double-click test it selected one character where the reference selected
+the word. Escape restored steering and follow-up text with a blank line
+between them (65). For an interrupted shell command Quip preserved the
+uncertain effect for reconciliation. The debug notice and first two
+log headings matched (66). Rendered line counts differed, and Quip
+added a client state section.
+
+The expanded PNG fallback matched (69). In compact mode a click opened
+the read after Ctrl+O. In both layouts the kitty and iTerm2 fixtures
+reserved 15 rows at 60 columns (70–71). Quip left one fewer surrounding
+blank line. Both clients printed one iTerm2 image after leaving fullscreen.
+Quip specified 15 rows and the reference requested automatic height.
+A native iTerm2 check remains open.
+
+With and without image support, the six applicable settings rows matched
+in relative order, labels, defaults and descriptions after accounting
+for wrapping (72). Quip groups them on a separate page. Both image
+controls stayed available after hiding images. The width cycled from
+60 to 80 to 120 and back to 60, with the final values verified on disk.
 
 The surfaces lane's merge point M3 is complete on its branch. It holds batches PX12, PX11, PX13, PX15 and PX16 of the extras design with their review fixes, each described above: 43 commits after `3d55f1aa4`, which `main` holds, and 44 with this record. The terminal client now finds out what its terminal can show, kitty or iTerm2 images, 24-bit color and OSC 8 links, in the reference agent's order, and applies `QUIP_IMAGE_PROTOCOL`, `QUIP_HYPERLINKS` and `QUIP_TRUE_COLOR`, then the new `[ui.terminal]` table, over what it finds; inside tmux it asks tmux about links once, when it first needs them. The `[ui]` switches `skill_commands` and `copy_on_select` decide whether the slash menu lists the skills and whether releasing a fullscreen selection copies it, Ctrl+X copying the selection while copy on select is off, and `/reload` now applies the whole saved `[ui]` table but the layout and the header. Markdown links, autolinks and the bare URLs, `www.` addresses and e-mail addresses that marked 18 finds are drawn as OSC 8 links where the terminal shows them and with their ` (url)` fallback where it does not, the path in a read, write, edit or ls call links to its file, and a fullscreen click on a link opens it. Tool-result images are drawn below their calls: on kitty terminals in fullscreen, in the regular layout and in the rows an exit leaves, and on iTerm2 terminals in the regular layout and the exit rows, while fullscreen keeps their fallback lines, since the reference agent turns iTerm2 images off there; `show_images` and `image_width_cells` now take the `client` class. The settings the sequencing plan names for M3, `[ui]` `skill_commands` and `copy_on_select` and the `[ui.terminal]` table, are additive under settings schema 1, and nothing new goes on the wire or into the journal, so the local protocol stays at 11, the journal schema at 18, the settings schema at 1 and the model job record schema at 1; a build from before them refuses a settings file that has any of them, as the changelog and the guide say. The only new crates come with the `jpeg`, `gif` and `webp` decoders of `image` 0.25.10, now on every platform: gif 0.14.2, image-webp 0.2.5 and color_quant 1.1.0, all MIT or Apache-2.0 and building on Rust 1.89. Lane 4's SC8 and lane 2's PX3, which M3 waits for, are both on `main` and in this branch's base. [Terminal controls](development.md#terminal-controls), [Terminal preferences](development.md#terminal-preferences)
 

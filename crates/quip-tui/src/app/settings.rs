@@ -271,6 +271,7 @@ pub(super) struct Modal {
     draft: Draft,
     /// The settings that save at once, outside the draft.
     shown: Shown,
+    interface: immediate::Interface,
     /// The chat's models, while the thinking level per model pages are open.
     levels: Option<levels::Models>,
     selected: usize,
@@ -398,6 +399,7 @@ impl Modal {
         Ok(Self {
             path: paths.config.join("settings.toml"),
             shown: Shown::new(&preferences, draft.appearance.hide_thinking),
+            interface: Default::default(),
             levels: None,
             original: draft.clone(),
             draft,
@@ -566,7 +568,7 @@ impl Modal {
             (Mode::Appearance, row) if row == AppearanceRow::ShowThinking.index() => {
                 Some(Setting::HideThinking)
             }
-            (Mode::Interface, row) => Setting::INTERFACE.get(row).copied(),
+            (Mode::Interface, row) => self.interface.rows().nth(row),
             _ => None,
         }
     }
@@ -574,7 +576,7 @@ impl Modal {
     /// The selected row's description, for a row that saves at once.
     fn preference_note(&self) -> Option<String> {
         self.preference_row()
-            .map(|setting| setting.description().to_owned())
+            .map(|setting| setting.description(&self.interface).to_owned())
     }
 
     pub(super) fn changed_appearance(&self) -> Option<quip_types::Appearance> {
@@ -807,7 +809,7 @@ impl Modal {
                 .as_ref()
                 .map_or(0, |memory| memory.options.len()),
             Mode::Appearance => APPEARANCE_ROWS.len(),
-            Mode::Interface => Setting::INTERFACE.len() + 1,
+            Mode::Interface => self.interface.rows().count() + 1,
             Mode::Context => context::ROWS,
             Mode::Thinking => self.thinking_choices().len() + 1,
             Mode::Models => self.levels.as_ref().map_or(1, levels::Models::rows),
@@ -1773,13 +1775,14 @@ impl Modal {
                 page
             }
             Mode::Interface => {
-                let mut options: Vec<String> = Setting::INTERFACE
-                    .iter()
+                let mut options: Vec<String> = self
+                    .interface
+                    .rows()
                     .map(|setting| {
                         format!(
                             "{}: {}",
                             setting.label(),
-                            setting.display(self.shown.value(*setting))
+                            setting.display(self.shown.value(setting))
                         )
                     })
                     .collect();

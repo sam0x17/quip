@@ -9,8 +9,9 @@ use crate::{
 };
 use quip_models::catalog::{MODEL_CATALOG, catalog_entry};
 use quip_types::{
-    BUILTIN_TOOL_NAMES, DoubleEscapeAction, MAX_CONTEXT_OVERRIDE_TOKENS, QuietStartup,
-    ThinkingLevel, ToolSettings, TreeFilterMode, TuiMode, UiPreferences,
+    AutoBool, BUILTIN_TOOL_NAMES, DoubleEscapeAction, ImageProtocolPreference,
+    MAX_CONTEXT_OVERRIDE_TOKENS, QueueMode, QuietStartup, TerminalPreferences, ThinkingLevel,
+    ToolSettings, TreeFilterMode, TuiMode, UiPreferences,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -302,6 +303,15 @@ struct AgentPreferences {
     tui_mode: Option<TuiMode>,
     auto_resize: Option<bool>,
     block_images: Option<bool>,
+    steering: Option<QueueMode>,
+    follow_up: Option<QueueMode>,
+    skill_commands: Option<bool>,
+    copy_on_select: Option<bool>,
+    show_images: Option<bool>,
+    image_width_cells: Option<u16>,
+    image_protocol: Option<ImageProtocolPreference>,
+    hyperlinks: Option<AutoBool>,
+    true_color: Option<AutoBool>,
     /// `tools.default` for a `defaultTools` list that leaves out a built-in
     /// tool. A list that keeps them all maps to no value, so built-in tools
     /// a later Quip adds stay on.
@@ -490,6 +500,50 @@ const AGENT_SETTINGS: &[(&str, AgentReader)] = &[
     ("images.blockImages", |_, value, agent| {
         flag(value, &mut agent.block_images)
     }),
+    ("steeringMode", |_, value, agent| {
+        Ok(queue_mode(value, &mut agent.steering))
+    }),
+    ("queueMode", |_, value, agent| {
+        Ok(queue_mode(value, &mut agent.steering))
+    }),
+    ("followUpMode", |_, value, agent| {
+        Ok(queue_mode(value, &mut agent.follow_up))
+    }),
+    ("enableSkillCommands", |_, value, agent| {
+        Ok(decode(value, &mut agent.skill_commands))
+    }),
+    ("skills.enableSkillCommands", |_, value, agent| {
+        Ok(decode(value, &mut agent.skill_commands))
+    }),
+    ("fullscreenCopyOnSelect", |_, value, agent| {
+        Ok(decode(value, &mut agent.copy_on_select))
+    }),
+    ("terminal.showImages", |_, value, agent| {
+        Ok(decode(value, &mut agent.show_images))
+    }),
+    ("terminal.imageWidthCells", |_, value, agent| {
+        let Some(width) = value.as_f64().map(|number| number.floor().max(1.0)) else {
+            return Ok(Mapping::Unmapped(OUT_OF_RANGE));
+        };
+        if width > f64::from(TerminalPreferences::MAX_IMAGE_WIDTH_CELLS) {
+            return Ok(Mapping::Unmapped(OUT_OF_RANGE));
+        }
+        agent.image_width_cells = Some(width as u16);
+        Ok(Mapping::Mapped)
+    }),
+    ("terminal.images", |_, value, agent| {
+        if matches!(value.as_str(), Some("kitty" | "iterm2")) || value.as_bool() == Some(false) {
+            Ok(decode(value, &mut agent.image_protocol))
+        } else {
+            Ok(Mapping::Unmapped(OUT_OF_RANGE))
+        }
+    }),
+    ("terminal.hyperlinks", |_, value, agent| {
+        Ok(terminal_flag(value, &mut agent.hyperlinks))
+    }),
+    ("terminal.trueColor", |_, value, agent| {
+        Ok(terminal_flag(value, &mut agent.true_color))
+    }),
     ("defaultTools", default_tools),
     ("retry.enabled", |_, value, agent| {
         flag(value, &mut agent.retry.enabled)
@@ -533,15 +587,15 @@ impl AgentPreferences {
     /// Read the agent settings through [`AGENT_SETTINGS`]. Each key Quip applies is
     /// added to `mapped`, and every other key to `unmapped`, with the reason
     /// when Quip cannot take its value. A JSON `null` is an unset key. A
-    /// value of the wrong type stops the read, naming the key as the review
-    /// would.
+    /// row can report an unsupported value or stop the read on a type error,
+    /// naming the key as the review would.
     fn read(
         fields: &Map<String, Value>,
         mapped: &mut Vec<String>,
         unmapped: &mut Vec<String>,
     ) -> Result<Self, SettingsImportError> {
         let mut agent = Self::default();
-        agent.read_object(None, "agent", fields, mapped, unmapped)?;
+        agent.read_object(None, "agent", fields, fields, mapped, unmapped)?;
         // The retry values map as one table. When Quip cannot take it, each
         // of them is out of range and Quip keeps its own table.
         if agent.retry.table().is_none() {
@@ -564,6 +618,7 @@ impl AgentPreferences {
         &mut self,
         parent: Option<&str>,
         section: &str,
+        root: &Map<String, Value>,
         fields: &Map<String, Value>,
         mapped: &mut Vec<String>,
         unmapped: &mut Vec<String>,
@@ -571,6 +626,25 @@ impl AgentPreferences {
         for (key, value) in fields {
             let path = parent.map_or_else(|| key.clone(), |parent| format!("{parent}.{key}"));
             if value.is_null() && !NULL_READ.contains(&path.as_str()) {
+                continue;
+            }
+            // Only absence enables a legacy spelling, even when the
+            // current key is null or invalid. Do not depend on map order.
+            if (parent.is_none() && key == "queueMode" && root.contains_key("steeringMode"))
+                || (parent == Some("skills")
+                    && key == "enableSkillCommands"
+                    && root.contains_key("enableSkillCommands"))
+            {
+                unmapped.push(format!("{section}.{key} (superseded)"));
+                continue;
+            }
+            if parent.is_none()
+                && matches!(key.as_str(), "skills" | "terminal")
+                && !value.is_object()
+            {
+                // These previously unmapped keys may have other shapes,
+                // including a list of skill paths. Keep their siblings.
+                unmapped.push(format!("{section}.{key}"));
                 continue;
             }
             if let Some(read) = agent_reader(parent, key) {
@@ -581,7 +655,7 @@ impl AgentPreferences {
                 let Some(entries) = value.as_object() else {
                     return Err(SettingsImportError::WrongJsonType(section));
                 };
-                self.read_object(Some(&path), &section, entries, mapped, unmapped)?;
+                self.read_object(Some(&path), &section, root, entries, mapped, unmapped)?;
             } else if let Some(read) = parent.and_then(|parent| legacy_row(&format!("{parent}.*")))
             {
                 let mapping = read(key, value, self);
@@ -633,6 +707,15 @@ impl AgentPreferences {
             self.autocomplete_max_visible,
         );
         overlay(&mut ui.tui_mode, self.tui_mode);
+        overlay(&mut settings.steering_mode, self.steering);
+        overlay(&mut settings.follow_up_mode, self.follow_up);
+        overlay(&mut ui.skill_commands, self.skill_commands);
+        overlay(&mut ui.copy_on_select, self.copy_on_select);
+        overlay(&mut ui.terminal.show_images, self.show_images);
+        overlay(&mut ui.terminal.image_width_cells, self.image_width_cells);
+        overlay(&mut ui.terminal.images, self.image_protocol);
+        overlay(&mut ui.terminal.hyperlinks, self.hyperlinks);
+        overlay(&mut ui.terminal.true_color, self.true_color);
         overlay(&mut settings.images.auto_resize, self.auto_resize);
         overlay(&mut settings.images.block_images, self.block_images);
         if let Some(default) = &self.tools_default {
@@ -871,6 +954,24 @@ fn model_thinking_level(
 
 fn text(value: &Value) -> Result<&str, WrongType> {
     value.as_str().ok_or(WrongType)
+}
+
+// A JSON string only. Serde can also read a unit variant from an
+// externally tagged object such as {"all": null}, which the source cannot.
+fn queue_mode(value: &Value, setting: &mut Option<QueueMode>) -> Mapping {
+    if value.is_string() {
+        decode(value, setting)
+    } else {
+        Mapping::Unmapped(OUT_OF_RANGE)
+    }
+}
+
+fn terminal_flag(value: &Value, setting: &mut Option<AutoBool>) -> Mapping {
+    if value.is_boolean() {
+        decode(value, setting)
+    } else {
+        Mapping::Unmapped(OUT_OF_RANGE)
+    }
 }
 
 fn flag(value: &Value, setting: &mut Option<bool>) -> Result<Mapping, WrongType> {
