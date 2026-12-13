@@ -23,19 +23,33 @@ use std::{
 /// only large chats outside the page cache or a busy journal reach it.
 const BUDGET: Duration = Duration::from_millis(250);
 
-/// A chat's card: the journal's summary of it, its goal and its mail badges.
+/// The journal summary, plus the goal and mail badges for a saved chat.
 /// `GetSessionCard`'s arm in `server.rs` reads the same three parts on its
 /// own, and the daemon's tests compare the two requests' cards.
 fn card(
     store: &Store,
     blobs: &BlobStore,
     view: MailView,
+    ephemeral: bool,
     session_id: SessionId,
-) -> Result<SessionCard, StoreError> {
-    let mut card = store.session_card(session_id)?;
-    card.goal = goals::session_card_goal(store, blobs, session_id)?;
-    card.mail = store.mail_badges(session_id, view, now_ms())?;
-    Ok(card)
+) -> Result<Option<SessionCard>, StoreError> {
+    // The summary already checks the requested session. Only its absence
+    // skips a card. Missing data for a goal or mailbox remains an error.
+    let mut card = match store.session_card(session_id) {
+        Ok(card) => card,
+        Err(StoreError::NotFound {
+            kind: "session",
+            id,
+        }) if id == session_id.to_string() => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if !ephemeral {
+        card.goal = goals::session_card_goal(store, blobs, session_id)?;
+        card.mail = store.mail_badges(session_id, view, now_ms())?;
+    }
+    Ok(Some(card))
 }
 
 /// Answers [`ClientAction::ListSessionCards`] from `journal`, the
@@ -81,18 +95,7 @@ async fn read(
         }
         let blobs = blobs.clone();
         let read = journal
-            .call(move |store| {
-                match store.get_session(session_id) {
-                    Ok(_) => {}
-                    Err(StoreError::NotFound { .. }) => return Ok(None),
-                    Err(error) => return Err(error),
-                }
-                if ephemeral {
-                    store.session_card(session_id).map(Some)
-                } else {
-                    card(store, &blobs, view, session_id).map(Some)
-                }
-            })
+            .call(move |store| card(store, &blobs, view, ephemeral, session_id))
             .await
             .map_err(store_error)?;
         let Some(card) = read else {

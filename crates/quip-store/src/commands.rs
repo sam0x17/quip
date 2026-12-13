@@ -1359,7 +1359,12 @@ fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Resu
     Ok(())
 }
 pub(super) fn live_run(c: &Connection, id: SessionId) -> Result<Option<Run>> {
-    let record: Option<String> = c.query_row("SELECT record FROM runs WHERE session_id = ?1 AND state NOT IN ('completed','cancelled')", [id.to_string()], |r| r.get(0)).optional()?;
+    let record: Option<String> = c
+        .prepare_cached(
+            "SELECT record FROM runs WHERE session_id = ?1 AND state NOT IN ('completed','cancelled')",
+        )?
+        .query_row([id.to_string()], |r| r.get(0))
+        .optional()?;
     record
         .map(|value| Ok(serde_json::from_str(&value)?))
         .transpose()

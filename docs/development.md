@@ -12504,6 +12504,17 @@ asking again for the chats a reply leaves for later as the picker does; run
 it with `cargo test -p quip-bench --test host_cards -- --ignored`, which
 builds the fixture in the default cache when it is missing.
 
+The store reuses prepared SQLite statements on the journal connection.
+It reads each summary in a short transaction and checks the current
+schema version each time it needs an optional table. The mailbox read
+uses its own snapshot. Two indexed lookups tell it whether the chat ever
+received mail and whether mail ever started a turn there. Only chats
+with incoming mail need the hold, deferral and open-question checks.
+Only chats with mail-started turns need a scan for the last user message.
+Turns count when they started strictly after that message, or whenever
+they started if the user has yet to write. No badge values are cached
+between cards.
+
 **The continued chat** (`quip-tui/src/network/latest.rs`,
 `quip-store/src/latest_session.rs`). `quip continue` and `-c` open the most
 recently updated chat stored in the current directory that is neither
@@ -12539,22 +12550,18 @@ daemon serving a copy of `host-heavy`, the 41 card requests took 1.27 s, and
 the parts of a card read straight from the store took, for all 4,096 chats,
 1.0 to 1.1 s for the mail badges (`Store::mail_badges`), 0.21 s for the
 store's card (`Store::session_card`), 50 ms for the goals and 20 ms for the
-runs. A profile of the mail badges finds most of their time in SQLite's
-parser and planner: their queries, `owed_questions` and the waking-mail
-query above all, are prepared for each chat, and the waking-mail query is
-prepared again at its first step. The design's next step for B1c, a
-generated `kind` column with an index on `(session_id, kind)`, would answer
-the card's message count from the index: on a copy of the journal it took
-the counts for all 4,096 chats from 136 ms to 12 ms, and building it took
-0.43 s. The mail badges' own scan of each chat's nodes for its newest
-prompt, which filters on the same field, gains little from it: 91% of the
-fixture's 99,656 nodes are messages, and with the scan rewritten to use
-the column it took 140 to 180 ms for all chats against 185 to 220 ms
-without the index (and about as long with the index but the scan as
-written). The index would save under 0.2 s of a picker that takes 1.3 to
-1.5 s, so this batch adds no schema step; whether to add it, or first to
-cut the mail badges' cost in a batch of its own, is the owner's decision
-([progress](progress.md)).
+runs. Before the store changes above, a profile attributed most of the
+mail badge cost to SQLite preparing queries for every chat, especially
+the owed-question and waking-mail queries. The proposed generated
+`kind` column and index on `(session_id, kind)` reduced message counting
+from 136 ms to 12 ms on a copy of the journal. Building the index took
+0.43 s. The last-user-message scan gained less because 91% of the
+fixture's 99,656 nodes are messages. Across 4,162 chats that scan took
+140 to 180 ms with the index and a rewritten query, against 185 to 220 ms
+without the index. The [follow-up](progress.md) optimizes the card and
+badge queries without changing the schema. B1c still needs a full run
+on a quiet host.
+
 `attach.continue_deep`, `quip
 continue` in `host-heavy`'s project below 4,000 newer chats elsewhere, fell
 from 49.5 ms at the median and 52.5 ms at p95 to 28.4 and 29.2 ms (51.3 and

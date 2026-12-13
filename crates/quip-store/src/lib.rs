@@ -239,30 +239,32 @@ impl Store {
 
     /// Summarize a session without walking each branch or reloading any blobs.
     pub fn session_card(&self, id: SessionId) -> Result<SessionCard> {
+        // Share one read transaction across this summary's queries. Drop it
+        // before reading a goal or mailbox, and never hold it across cards.
+        let snapshot = self.connection.unchecked_transaction()?;
         let active_run = self.active_run(id)?;
-        let (message_count, saved_shell): (u64, bool) = self.connection.query_row(
-            "SELECT COUNT(*) FILTER (WHERE kind = 'message'),
-                    COUNT(*) FILTER (WHERE kind = 'user_shell') > 0
-             FROM (SELECT json_extract(record, '$.payload.type') AS kind
-                   FROM nodes WHERE session_id = ?1)",
-            [id.to_string()],
-            |row| Ok((read_u64(row, 0)?, row.get(1)?)),
-        )?;
-        let shell = if user_shell::running_in_session(&self.connection, id)? {
+        let key = id.to_string();
+        let (message_count, saved_shell): (u64, bool) = snapshot
+            .prepare_cached(
+                "SELECT COUNT(*) FILTER (WHERE kind = 'message'),
+                        COUNT(*) FILTER (WHERE kind = 'user_shell') > 0
+                 FROM (SELECT json_extract(record, '$.payload.type') AS kind
+                       FROM nodes WHERE session_id = ?1)",
+            )?
+            .query_row([&key], |row| Ok((read_u64(row, 0)?, row.get(1)?)))?;
+        let shell = if user_shell::running_in_session(&snapshot, id)? {
             Some(SessionShellActivity::Running)
         } else {
             saved_shell.then_some(SessionShellActivity::Finished)
         };
-        let record = self
-            .connection
-            .query_row(
+        let record = snapshot
+            .prepare_cached(
                 "SELECT record FROM nodes
                  WHERE session_id = ?1 AND json_extract(record, '$.payload.type') = 'message'
                    AND json_extract(record, '$.payload.data.role') = 'user'
                  ORDER BY ordinal LIMIT 1",
-                [id.to_string()],
-                |row| row.get::<_, String>(0),
-            )
+            )?
+            .query_row([&key], |row| row.get::<_, String>(0))
             .optional()?;
         let mut first_prompt = None;
         if let Some(record) = record {
@@ -1037,7 +1039,7 @@ fn page_records<T: DeserializeOwned>(
     sql: &str,
     params: impl Params,
 ) -> Result<Vec<T>> {
-    let mut stmt = connection.prepare(sql)?;
+    let mut stmt = connection.prepare_cached(sql)?;
     let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
     let mut result = Vec::new();
     let mut bytes = 0;
@@ -1058,7 +1060,10 @@ fn record<T: DeserializeOwned>(
     id: String,
     kind: &'static str,
 ) -> Result<T> {
-    let value: Option<String> = connection.query_row(sql, [&id], |r| r.get(0)).optional()?;
+    let value: Option<String> = connection
+        .prepare_cached(sql)?
+        .query_row([&id], |r| r.get(0))
+        .optional()?;
     let value = value.ok_or(StoreError::NotFound { kind, id })?;
     check_record(&value)?;
     Ok(serde_json::from_str(&value)?)

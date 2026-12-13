@@ -96,7 +96,11 @@ pub(super) fn validate(connection: &Connection, supported: u32) -> Result<u32> {
 }
 
 pub(super) fn version(connection: &Connection) -> Result<u32> {
-    Ok(connection.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    // Each card checks several optional features. Reuse the statement
+    // while reading the current version even across lazy migrations.
+    Ok(connection
+        .prepare_cached("PRAGMA user_version")?
+        .query_row([], |row| row.get(0))?)
 }
 
 /// Initialize an empty journal or open a supported one without advancing it,
@@ -553,6 +557,18 @@ mod tests {
     use super::*;
     use crate::Store;
     use quip_types::*;
+
+    #[test]
+    fn cached_version_query_tracks_upgrade_and_rollback() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize(&mut connection, None).unwrap();
+        assert_eq!(version(&connection).unwrap(), BASE_SCHEMA_VERSION);
+        let tx = connection.transaction().unwrap();
+        activate_goals(&tx, None).unwrap();
+        assert_eq!(version(&tx).unwrap(), GOAL_SCHEMA_VERSION);
+        tx.rollback().unwrap();
+        assert_eq!(version(&connection).unwrap(), BASE_SCHEMA_VERSION);
+    }
 
     #[test]
     fn chat_models_upgrade_the_user_shell_journal() {

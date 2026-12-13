@@ -1019,10 +1019,10 @@ journal format or the library APIs.
 - Detached jobs wait for their output helper to finish writing. Engine and
   provider starts share the lock that prevents other processes from
   inheriting a tool's output pipe on macOS.
-- The picker that `quip resume`, `-r` and `/resume` open reads what its rows
-  show of each chat (the first prompt, message count, run, goal, sub-agent
-  and mail badges) for up to 100 chats in one request, where it asked for
-  each chat on its own, up to 4,096 requests before it showed the list.
+- The picker in `quip resume`, `-r` and `/resume` reads up to 100 chat
+  summaries per request. The daemon reuses prepared queries and skips
+  mail badge calculations for chats with no incoming mail or mail-started
+  turns. It still lets other clients run between chats.
   [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
 - `quip continue` and `-c` ask the daemon for the directory's newest chat in
   one request, where they read the chat list 100 chats at a time, newest

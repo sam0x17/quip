@@ -234,30 +234,51 @@ impl Store {
             return Ok(None);
         }
         let c = &snapshot;
-        let state = Unread::new(c, id, view, &self.limits, now)?;
-        let since: Option<i64> = c.query_row(
-            "SELECT max(json_extract(record, '$.created_at')) FROM nodes
-             WHERE session_id = ?1 AND json_extract(record, '$.payload.type') = 'message'
-               AND json_extract(record, '$.payload.data.role') = 'user'",
-            [id.to_string()],
-            |row| row.get(0),
-        )?;
-        let mail_turns: u32 = c.query_row(
-            "SELECT count(*) FROM agent_turns
-             WHERE session_id = ?1 AND mail_started = 1 AND started_at > ?2",
-            params![id.to_string(), since.unwrap_or(-1)],
-            |row| row.get(0),
-        )?;
-        let badges = MailBadges {
-            held: state.hold(c, id)?.map_or(0, |hold| hold.messages),
-            open_questions: u32::try_from(owed(c, id)?.len()).unwrap_or(u32::MAX),
-            deferred: if state.deferred.is_some() {
-                u32::try_from(state.waking_from_agents().len()).unwrap_or(u32::MAX)
-            } else {
-                0
-            },
-            mail_turns,
-        };
+        // Most cards have neither incoming mail nor mail-started turns.
+        // Probe both indexes in this card's snapshot. Each job still
+        // yields to new mail and turns between cards.
+        let key = id.to_string();
+        let (has_mail, has_turns): (bool, bool) = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM mail WHERE recipient = ?1),
+                        EXISTS(SELECT 1 FROM agent_turns
+                                WHERE session_id = ?1 AND mail_started = 1)",
+            )?
+            .query_row([&key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut badges = MailBadges::default();
+        if has_mail {
+            let state = Unread::new(c, id, view, &self.limits, now)?;
+            badges.held = state.hold(c, id)?.map_or(0, |hold| hold.messages);
+            if state.ended.is_none() {
+                let owed = obligations::owed_questions(c, id, MAX_QUERY_ITEMS)?;
+                badges.open_questions = u32::try_from(owed.len()).unwrap_or(u32::MAX);
+            }
+            if state.deferred.is_some() {
+                badges.deferred =
+                    u32::try_from(state.waking_from_agents().len()).unwrap_or(u32::MAX);
+            }
+        } else {
+            // An unknown or malformed session is still an error.
+            session(c, id)?;
+        }
+        if has_turns {
+            // Read the timestamp as an integer before comparing it. SQLite
+            // sorts text above numbers, so a damaged timestamp would otherwise
+            // silently hide every mail-started turn.
+            let since: Option<i64> = c
+                .prepare_cached(
+                    "SELECT max(json_extract(record, '$.created_at')) FROM nodes
+                     WHERE session_id = ?1 AND json_extract(record, '$.payload.type') = 'message'
+                       AND json_extract(record, '$.payload.data.role') = 'user'",
+                )?
+                .query_row([&key], |row| row.get(0))?;
+            badges.mail_turns = c
+                .prepare_cached(
+                    "SELECT count(*) FROM agent_turns
+                     WHERE session_id = ?1 AND mail_started = 1 AND started_at > ?2",
+                )?
+                .query_row(params![key, since.unwrap_or(-1)], |row| row.get(0))?;
+        }
         Ok((!badges.is_empty()).then_some(badges))
     }
 }
@@ -519,7 +540,7 @@ impl Unread {
         };
         let imported = crate::legacy_import::is_imported_session(c, id)?;
         let waking = {
-            let mut statement = c.prepare(WAKING_MAIL)?;
+            let mut statement = c.prepare_cached(WAKING_MAIL)?;
             let rows = statement.query_map(
                 params![id.to_string(), limits.chatter_limit, UNREAD_SCAN],
                 |row| {
