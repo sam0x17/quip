@@ -241,12 +241,18 @@ impl HealthRecord {
         }
     }
 
-    /// What to tell the user about a suspect receipt.
-    pub fn suspect_notice(&self) -> Option<String> {
+    /// What to tell the user about a suspect receipt, which names the GPUs
+    /// of a `split` across several of them.
+    pub fn suspect_notice(&self, split: bool) -> Option<String> {
         self.suspect_at_ms?;
+        let (gpu, this) = if split {
+            ("GPUs", "these GPUs")
+        } else {
+            ("GPU", "this GPU")
+        };
         Some(format!(
-            "{SUSPECT_LOADS} llama.cpp loads in 24 hours did not land entirely on the GPU while \
-             no other GPU job ran, so the measured capacity may no longer fit this GPU; a driver \
+            "{SUSPECT_LOADS} llama.cpp loads in 24 hours did not land entirely on the {gpu} while \
+             no other GPU job ran, so the measured capacity may no longer fit {this}; a driver \
              or desktop change may have taken GPU memory. Run /probe to measure it again."
         ))
     }
@@ -318,6 +324,8 @@ struct MonitorState {
     record: Option<HealthRecord>,
     /// The launched generation's ceiling.
     ceiling: u64,
+    /// The launched generation is split across several GPUs.
+    split: bool,
     /// The full-offload ceiling of the receipt the generation launched
     /// with, which a context pin with `allow_partial_offload` may exceed.
     measured: Option<u64>,
@@ -382,6 +390,7 @@ impl HealthMonitor {
         state.degraded = None;
         state.pipeline_off = None;
         state.ceiling = applied.context_tokens;
+        state.split = applied.gpus.len() > 1;
         state.measured = measured;
         let kept = state
             .record
@@ -500,7 +509,10 @@ impl HealthMonitor {
         let health = quip_types::CapacityHealth {
             cap_tokens: state.cap.map(|cap| cap.tokens),
             cap_notice: state.cap.map(|cap| cap.notice()),
-            suspect: state.record.as_ref().and_then(HealthRecord::suspect_notice),
+            suspect: state
+                .record
+                .as_ref()
+                .and_then(|record| record.suspect_notice(state.split)),
             degraded: state.degraded.clone(),
             pipeline_off: state.pipeline_off.clone(),
         };

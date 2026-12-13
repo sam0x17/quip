@@ -202,17 +202,22 @@ impl CapacityView {
     }
 
     /// What the engine's capacity health says now: repeated capacity
-    /// errors that call for a lower ceiling, and a suspect receipt.
+    /// errors that call for a lower ceiling, and a suspect receipt, which
+    /// names the GPUs when the last launch split the model across several.
     pub(crate) fn health_notices(&self, now: quip_types::TimestampMs) -> Vec<String> {
         let Some(health) = &self.health else {
             return Vec::new();
         };
+        let split = self
+            .applied
+            .as_ref()
+            .is_some_and(|applied| applied.gpus.len() > 1);
         // The daemon's cap itself lives in memory; `quip status` shows it.
         health
             .cap(now)
             .map(|cap| cap.notice())
             .into_iter()
-            .chain(health.suspect_notice())
+            .chain(health.suspect_notice(split))
             .collect()
     }
 
@@ -830,6 +835,54 @@ pub(crate) mod tests {
         parts: Parts,
     ) -> CapacityView {
         CapacityView::from_parts(target, lookup, parts)
+    }
+
+    /// The suspect receipt's notice says the GPU, or the GPUs when the
+    /// last launch split the model across several.
+    #[test]
+    fn the_suspect_notice_names_the_gpus_of_a_split() {
+        let target = mac_target(true);
+        let mut health = HealthRecord::new(&target.profile.backend, &target.profile.model, None);
+        health.suspect_at_ms = Some(MEASURED_AT);
+        let mut applied = AppliedCapacity::new(
+            &target.profile,
+            &ReceiptLookup::Missing,
+            &target.resolve_lookup(ReceiptLookup::Missing),
+            1,
+            MEASURED_AT,
+        );
+        let notices = |applied: &AppliedCapacity| {
+            view(
+                target.clone(),
+                ReceiptLookup::Missing,
+                Parts {
+                    applied: Some(applied.clone()),
+                    health: Some(health.clone()),
+                    ..Parts::default()
+                },
+            )
+            .health_notices(MEASURED_AT)
+        };
+        assert_eq!(
+            notices(&applied),
+            [
+                "3 llama.cpp loads in 24 hours did not land entirely on the GPU while no other GPU \
+              job ran, so the measured capacity may no longer fit this GPU; a driver or desktop \
+              change may have taken GPU memory. Run /probe to measure it again."
+            ]
+        );
+        applied.gpus = vec![
+            "gpu-ce7fc115-a5a0-e854-7230-66f5e1a81583".into(),
+            "gpu-e97ced9a-8975-3c69-2ee4-b5506c58b591".into(),
+        ];
+        assert_eq!(
+            notices(&applied),
+            [
+                "3 llama.cpp loads in 24 hours did not land entirely on the GPUs while no other GPU \
+              job ran, so the measured capacity may no longer fit these GPUs; a driver or desktop \
+              change may have taken GPU memory. Run /probe to measure it again."
+            ]
+        );
     }
 
     #[test]

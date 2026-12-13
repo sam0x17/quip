@@ -137,13 +137,11 @@ fn three_unexplained_degraded_loads_mark_the_receipt_suspect() {
     clock.advance(HOUR);
     monitor.degraded_load(PlacementVerdict::Spilled, 184_320, false, None);
     let suspect = monitor.status().unwrap().suspect.unwrap();
-    assert!(
-        suspect.starts_with("3 llama.cpp loads in 24 hours"),
-        "{suspect}"
-    );
-    assert!(
-        suspect.ends_with("Run /probe to measure it again."),
-        "{suspect}"
+    assert_eq!(
+        suspect,
+        "3 llama.cpp loads in 24 hours did not land entirely on the GPU while no other GPU job \
+         ran, so the measured capacity may no longer fit this GPU; a driver or desktop change may \
+         have taken GPU memory. Run /probe to measure it again."
     );
 
     let restarted = HealthMonitor::with_clock(Some(&state), read);
@@ -151,6 +149,43 @@ fn three_unexplained_degraded_loads_mark_the_receipt_suspect() {
     assert_eq!(restarted.status().unwrap().suspect, Some(suspect));
     restarted.launched(&applied(Some(digest('c')), 184_320), Some(184_320));
     assert_eq!(restarted.status(), None);
+}
+
+/// A generation split across several GPUs says the GPUs in its suspect
+/// notice; the record, which is the receipt's, is the same.
+#[test]
+fn a_split_s_suspect_notice_names_the_gpus() {
+    let (_root, state) = state_dir();
+    let (_clock, read) = Clock::new();
+    let monitor = HealthMonitor::with_clock(Some(&state), read.clone());
+    let mut split = applied(Some(digest('a')), 933_888);
+    split.gpus = vec![
+        "gpu-ce7fc115-a5a0-e854-7230-66f5e1a81583".into(),
+        "gpu-e97ced9a-8975-3c69-2ee4-b5506c58b591".into(),
+    ];
+    monitor.launched(&split, Some(933_888));
+    for _ in 0..SUSPECT_LOADS {
+        monitor.degraded_load(PlacementVerdict::Unknown, 933_888, false, None);
+    }
+    assert_eq!(
+        monitor.status().unwrap().suspect.as_deref(),
+        Some(
+            "3 llama.cpp loads in 24 hours did not land entirely on the GPUs while no other GPU \
+             job ran, so the measured capacity may no longer fit these GPUs; a driver or desktop \
+             change may have taken GPU memory. Run /probe to measure it again."
+        )
+    );
+    // The same receipt launched on one GPU says the GPU.
+    let restarted = HealthMonitor::with_clock(Some(&state), read);
+    restarted.launched(&applied(Some(digest('a')), 933_888), Some(933_888));
+    assert!(
+        restarted
+            .status()
+            .unwrap()
+            .suspect
+            .unwrap()
+            .contains("entirely on the GPU while")
+    );
 }
 
 /// A kept degraded load shows its notice until a load lands on the GPU or
