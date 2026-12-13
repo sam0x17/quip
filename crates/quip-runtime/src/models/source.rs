@@ -79,7 +79,9 @@ impl ModelSource for CatalogSource {
     }
 
     fn verified(&self, config: &Path, model: &str, directory: &Path) -> Option<PathBuf> {
-        platform_weights::verified_model_path(config, model, directory).ok()
+        let result = platform_weights::verified_model_path(config, model, directory).ok()?;
+        super::remove::adopt_verified(config, model);
+        Some(result)
     }
 
     fn verify(
@@ -90,9 +92,15 @@ impl ModelSource for CatalogSource {
         cancellation: &DownloadCancellation,
         progress: &mut dyn FnMut(DownloadProgress),
     ) -> Result<PathBuf, String> {
-        platform_weights::verify_model_for_setup(config, model, directory, cancellation, |sample| {
-            progress(sample)
-        })
-        .map_err(|error| error.to_string())
+        let path = platform_weights::verify_model_for_setup(
+            config,
+            model,
+            directory,
+            cancellation,
+            progress,
+        )
+        .map_err(|error| error.to_string())?;
+        super::remove::adopt_verified(config, model);
+        Ok(path)
     }
 }

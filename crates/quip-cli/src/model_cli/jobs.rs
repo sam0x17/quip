@@ -86,9 +86,49 @@ pub(crate) async fn run(paths: &RuntimePaths, action: &ModelAction) -> Result<()
         ModelAction::Cancel(args) => cancel(paths, args).await,
         ModelAction::Pause(args) => pause(paths, args).await,
         ModelAction::Resume(args) => resume(paths, args).await,
+        ModelAction::Remove(args) => remove(&mut Service::new(paths), args).await,
         ModelAction::Download(_) | ModelAction::List(_) | ModelAction::Available(_) => {
             unreachable!("handled without the service")
         }
+    }
+}
+
+async fn remove(service: &mut impl JobService, args: &super::ModelRemoval) -> Result<()> {
+    if quip_models::catalog::catalog_entry(&args.model).is_none() {
+        return Err(CliExit::new(
+            ExitCode::NotFound,
+            "Unknown model. Run quip model list to see installed models.",
+        )
+        .into());
+    }
+    let command = ModelCommand::Remove {
+        model: args.model.clone(),
+        keep_files: args.keep_files,
+    };
+    match service.request(command).await {
+        Ok(reply @ ModelReply::Removed { .. }) => {
+            let ModelReply::Removed { model, message, .. } = &reply else { unreachable!() };
+            if *model != args.model {
+                return Err("the Quip service answered for another model".into());
+            }
+            if args.json {
+                println!("{}", serde_json::to_string(&reply)?);
+            } else {
+                println!("{}", crate::terminal_safe(message));
+            }
+            Ok(())
+        }
+        Ok(_) => Err("the Quip service did not answer with a removal result".into()),
+        Err(Unanswered::Refused(error)) if refused_unread(&error) => Err(CliExit::new(
+            ExitCode::Blocked,
+            "This Quip service cannot remove models. Run quip restart after updating Quip.",
+        ).into()),
+        Err(Unanswered::Refused(error)) => Err(refusal(error, None)),
+        Err(Unanswered::Failed(error)) => Err(error),
+        Err(Unanswered::Gone { .. }) => Err(CliExit::new(
+            ExitCode::Unreachable,
+            "The Quip service is unavailable. Removal requires a running service. Check quip model list before retrying.",
+        ).into()),
     }
 }
 
@@ -179,6 +219,10 @@ impl JobService for Service<'_> {
                     ));
                 }
                 Err(error) => match lost(error) {
+                    // Never repeat a destructive command after a lost reply.
+                    Lost::Dropped if matches!(command, ModelCommand::Remove { .. }) => {
+                        return Err(self.gone());
+                    }
                     Lost::Dropped => self.client = None,
                     Lost::Draining => {
                         self.client = None;

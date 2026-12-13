@@ -53,7 +53,7 @@ pub(crate) async fn start_mock(base: &Path) -> Result<OmlxEngine, OmlxError> {
     for _ in 0..5 {
         let prepared = prepared(base, spare_port());
         let command = fixture_command(&prepared);
-        match OmlxEngine::start(&prepared, command, Duration::from_secs(5)).await {
+        match OmlxEngine::start(&prepared, command, Duration::from_secs(5), &[]).await {
             Err(OmlxError::AddressInUse) => continue,
             Err(OmlxError::StartupExit) if fs::remove_file(base.join(PORT_TAKEN)).is_ok() => {
                 continue;
@@ -507,7 +507,8 @@ async fn startup_refuses_unowned_ports_wrong_pids_and_unpinned_versions() {
         OmlxEngine::start(
             &occupied,
             fixture_command(&occupied),
-            Duration::from_secs(5)
+            Duration::from_secs(5),
+            &[]
         )
         .await,
         Err(OmlxError::AddressInUse)

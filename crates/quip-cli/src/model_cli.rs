@@ -62,6 +62,8 @@ pub(crate) enum ModelAction {
     Pause(ModelJobTarget),
     /// Continue a paused model install job from its downloaded files.
     Resume(ModelJobTarget),
+    /// Remove an installed model. Files outside Quip's store are always kept.
+    Remove(ModelRemoval),
 }
 
 impl ModelAction {
@@ -70,9 +72,26 @@ impl ModelAction {
     pub(crate) fn uses_service(&self) -> bool {
         matches!(
             self,
-            Self::Install(_) | Self::Jobs(_) | Self::Cancel(_) | Self::Pause(_) | Self::Resume(_)
+            Self::Install(_)
+                | Self::Jobs(_)
+                | Self::Cancel(_)
+                | Self::Pause(_)
+                | Self::Resume(_)
+                | Self::Remove(_)
         )
     }
+}
+
+#[derive(Args)]
+pub(crate) struct ModelRemoval {
+    /// Installed catalog model. Run quip model list to see the choices.
+    model: String,
+    /// Remove the registration but leave the model files in place.
+    #[arg(long)]
+    keep_files: bool,
+    /// Print the removal result as a single JSON object.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -129,6 +148,7 @@ pub(crate) async fn run(
         | ModelAction::Jobs(_)
         | ModelAction::Cancel(_)
         | ModelAction::Pause(_)
+        | ModelAction::Remove(_)
         | ModelAction::Resume(_) => unreachable!("model jobs need the state directory"),
         ModelAction::List(listing) | ModelAction::Available(listing) => {
             // The service's jobs when it answers, its records otherwise.
@@ -201,6 +221,7 @@ pub(crate) async fn run(
             }
         }
     }
+    quip_runtime::models::remove::adopt_verified(&config, model.id);
     println!("Model files ready in {}", destination.display());
     Ok(())
 }

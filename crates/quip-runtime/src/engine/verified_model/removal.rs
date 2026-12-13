@@ -1,0 +1,322 @@
+//! Retire the receipt before moving any weights. Its exact file identities
+//! double as a durable deletion plan. Recovery can finish a move or an
+//! unlink without trusting a filename in a trash directory.
+
+use super::{Directory, FileStamp, Inode, MAX_RECEIPT_BYTES, READ_FLAGS, Receipt, receipt_name};
+use quip_models::download::ArtifactManifest;
+use rustix::fs::{AtFlags, Mode, RenameFlags};
+use std::{collections::BTreeSet, fs::File, io, path::Path};
+
+const FORMAT: &str = if cfg!(target_os = "linux") {
+    "llama-gguf"
+} else {
+    "omlx"
+};
+
+fn invalid() -> io::Error {
+    io::Error::other("the model files changed during removal")
+}
+
+/// Generation leases are keyed by the directory inode, not by a state or
+/// configuration path. Independent daemons and aliases therefore contend
+/// for the same lock without writing into a legacy store.
+#[derive(Clone)]
+pub(crate) struct Serving(std::sync::Arc<File>);
+
+impl Serving {
+    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
+        let directory = File::from(rustix::fs::open(
+            path.canonicalize()?,
+            READ_FLAGS | rustix::fs::OFlags::DIRECTORY,
+            Mode::empty(),
+        )?);
+        fs2::FileExt::try_lock_shared(&directory)?;
+        Ok(Self(std::sync::Arc::new(directory)))
+    }
+
+    /// Keep the same flock in a backend that survives its controller. The
+    /// originals stay close-on-exec. Only these duplicates are inheritable,
+    /// and only while other launches are excluded by the process-wide lock.
+    pub(crate) fn spawn<'a>(
+        command: &mut tokio::process::Command,
+        stores: impl IntoIterator<Item = &'a Self>,
+    ) -> io::Result<tokio::process::Child> {
+        quip_types::spawning::exclusive(|| {
+            let _inherited = stores
+                .into_iter()
+                .map(|store| rustix::io::dup(&*store.0))
+                .collect::<Result<Vec<_>, _>>()?;
+            command.spawn()
+        })
+    }
+
+    fn covers(&self, directory: &Directory) -> io::Result<bool> {
+        Ok(Inode::of(&self.0.metadata()?) == Inode::of(&directory.descriptor().metadata()?))
+    }
+}
+
+/// Keep this inside the destination lock, which serializes upgrades. The
+/// controller also excludes local requests while its idle alias is retired.
+/// A failed flock conversion may release the shared lock, so restore it
+/// before letting the next writer enter, even on an unsuccessful upgrade.
+pub(crate) struct Exclusive<'a> {
+    file: &'a File,
+    restore: bool,
+}
+
+impl Drop for Exclusive<'_> {
+    fn drop(&mut self) {
+        if self.restore {
+            let _ = fs2::FileExt::lock_shared(self.file);
+        } else {
+            let _ = fs2::FileExt::unlock(self.file);
+        }
+    }
+}
+
+pub(crate) fn exclusive<'a>(
+    weights: &'a Directory,
+    serving: Option<&'a Serving>,
+) -> io::Result<Exclusive<'a>> {
+    let permit = match serving {
+        Some(local) if local.covers(weights)? => Exclusive {
+            file: &local.0,
+            restore: true,
+        },
+        _ => Exclusive {
+            file: weights.descriptor(),
+            restore: false,
+        },
+    };
+    fs2::FileExt::try_lock_exclusive(permit.file)?;
+    Ok(permit)
+}
+
+pub(crate) fn registered(config: &Directory, model: &str, path: &Path) -> io::Result<bool> {
+    config
+        .read(&receipt_name(FORMAT, model, path), MAX_RECEIPT_BYTES)
+        .map(|record| record.is_some())
+        .map_err(io::Error::other)
+}
+
+/// A kept receipt is a record of unfinished bookkeeping only. It can
+/// never authorize a move or deletion, even after a subsequent install.
+pub(crate) fn kept(model: &str, path: &Path) -> String {
+    format!("kept-{}", receipt_name(FORMAT, model, path))
+}
+
+pub(crate) fn pending_keep(config: &Directory, model: &str, path: &Path) -> io::Result<bool> {
+    let Some(bytes) = config
+        .read(&kept(model, path), MAX_RECEIPT_BYTES)
+        .map_err(io::Error::other)?
+    else {
+        return Ok(false);
+    };
+    let saved: Receipt = serde_json::from_slice(&bytes)?;
+    if saved.model != model
+        || saved.version != super::RECEIPT_VERSION
+        || saved.canonical_path != path
+    {
+        return Err(invalid());
+    }
+    Ok(true)
+}
+
+/// Withdraw a verified model without authorizing deletion. The rename
+/// commits the withdrawal. A failed sync leaves the record for recovery.
+pub(crate) fn forget(config: &Directory, model: &str, path: &Path) -> io::Result<bool> {
+    // Never let an interrupted deletion become active upon withdrawal.
+    if Retirement::exists(config, model, path)? {
+        return Err(invalid());
+    }
+    config.descriptor().sync_all()?;
+    rustix::fs::renameat_with(
+        config.descriptor(),
+        receipt_name(FORMAT, model, path),
+        config.descriptor(),
+        kept(model, path),
+        RenameFlags::NOREPLACE,
+    )?;
+    Ok(config.descriptor().sync_all().is_ok())
+}
+
+/// Only a receipt retired by a removal can authorize trash cleanup. A
+/// fresh install at the same location wins over an interrupted removal.
+pub(crate) struct Retirement {
+    name: String,
+    saved: Receipt,
+}
+
+impl Retirement {
+    pub(crate) fn pending(model: &str, path: &Path) -> String {
+        format!("removing-{}", receipt_name(FORMAT, model, path))
+    }
+
+    pub(crate) fn exists(config: &Directory, model: &str, path: &Path) -> io::Result<bool> {
+        Ok(config
+            .read(&Self::pending(model, path), MAX_RECEIPT_BYTES)
+            .map_err(io::Error::other)?
+            .is_some())
+    }
+
+    pub(crate) fn resume(
+        config: &Directory,
+        model: &str,
+        weights: &Directory,
+    ) -> io::Result<Option<Self>> {
+        let name = Self::pending(model, weights.path());
+        let Some(bytes) = config
+            .read(&name, MAX_RECEIPT_BYTES)
+            .map_err(io::Error::other)?
+        else {
+            return Ok(None);
+        };
+        Self::checked(name, model, weights, &bytes).map(Some)
+    }
+
+    fn checked(name: String, model: &str, weights: &Directory, bytes: &[u8]) -> io::Result<Self> {
+        let saved: Receipt = serde_json::from_slice(bytes)?;
+        if saved.model != model
+            || saved.version != super::RECEIPT_VERSION
+            || saved.canonical_path != weights.path()
+            || saved.directory != Inode::of(&weights.descriptor().metadata()?)
+        {
+            return Err(invalid());
+        }
+        Ok(Self { name, saved })
+    }
+
+    /// Commit point for a removal. A lost reply cannot turn a retry into a
+    /// second deletion, and a competing receipt is never overwritten.
+    pub(crate) fn begin(config: &Directory, model: &str, weights: &Directory) -> io::Result<Self> {
+        let old = receipt_name(FORMAT, model, weights.path());
+        let name = Self::pending(model, weights.path());
+        let bytes = config
+            .read(&old, MAX_RECEIPT_BYTES)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)?;
+        let plan = Self::checked(name, model, weights, &bytes)?;
+        rustix::fs::renameat_with(
+            config.descriptor(),
+            &old,
+            config.descriptor(),
+            &plan.name,
+            RenameFlags::NOREPLACE,
+        )?;
+        Ok(plan)
+    }
+
+    /// The new name is already visible. Make it durable before discarding
+    /// any measurement, even when startup resumes an interrupted removal.
+    pub(crate) fn sync(&self, config: &Directory) -> io::Result<()> {
+        quip_types::fault_io!(
+            "settings.write.after_rename",
+            self.name,
+            scope = config.path()
+        );
+        config.descriptor().sync_all()
+    }
+
+    /// Iterate the pinned manifest, never arbitrary paths from the record.
+    /// A crash after rename changes ctime, so a file already in trash is
+    /// matched by inode, size, mode and mtime. A source must still match
+    /// every field including ctime.
+    pub(crate) fn finish(
+        self,
+        config: &Directory,
+        weights: &Directory,
+        trash: &Directory,
+        manifest: &ArtifactManifest,
+        shared: &BTreeSet<String>,
+    ) -> io::Result<u64> {
+        let reinstalled = registered(config, &self.saved.model, weights.path())?;
+        self.cleanup(
+            config,
+            trash,
+            manifest,
+            (!reinstalled).then_some((weights, shared)),
+        )
+    }
+
+    /// A keep can clear old trash, but it never supplies a source from
+    /// which to move weights.
+    pub(crate) fn finish_trash(
+        self,
+        config: &Directory,
+        trash: &Directory,
+        manifest: &ArtifactManifest,
+    ) -> io::Result<u64> {
+        self.cleanup(config, trash, manifest, None)
+    }
+
+    fn cleanup(
+        self,
+        config: &Directory,
+        trash: &Directory,
+        manifest: &ArtifactManifest,
+        source: Option<(&Directory, &BTreeSet<String>)>,
+    ) -> io::Result<u64> {
+        // No weight may move until the retirement plan is durable.
+        config.descriptor().sync_all()?;
+        let mut bytes = 0;
+        for artifact in manifest.artifacts() {
+            let name = artifact.path();
+            if name.contains('/') || matches!(name, "." | "..") {
+                return Err(invalid());
+            }
+            let expected = self
+                .saved
+                .artifacts
+                .get(name)
+                .filter(|file| file.sha256 == artifact.sha256())
+                .ok_or_else(invalid)?;
+            if stamp(trash, name, artifact.size())?.is_none() {
+                let Some((weights, shared)) = source else {
+                    continue;
+                };
+                if shared.contains(name) {
+                    continue;
+                }
+                let Some(source) = stamp(weights, name, artifact.size())? else {
+                    continue;
+                };
+                if source != expected.identity {
+                    return Err(invalid());
+                }
+                move_file(weights, name, trash, name)?;
+            }
+            let mut moved = stamp(trash, name, artifact.size())?.ok_or_else(invalid)?;
+            moved.changed = expected.identity.changed;
+            if moved != expected.identity {
+                return Err(invalid());
+            }
+            rustix::fs::unlinkat(trash.descriptor(), name, AtFlags::empty())?;
+            bytes += artifact.size();
+        }
+        trash.descriptor().sync_all()?;
+        config
+            .remove(&self.name, || Ok(()))
+            .map_err(io::Error::other)?;
+        Ok(bytes)
+    }
+}
+
+fn stamp(directory: &Directory, name: &str, size: u64) -> io::Result<Option<FileStamp>> {
+    match rustix::fs::openat(directory.descriptor(), name, READ_FLAGS, Mode::empty()) {
+        Ok(file) => FileStamp::checked(&File::from(file).metadata()?, size).map(Some),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn move_file(from: &Directory, old: &str, to: &Directory, new: &str) -> io::Result<()> {
+    rustix::fs::renameat_with(
+        from.descriptor(),
+        old,
+        to.descriptor(),
+        new,
+        RenameFlags::NOREPLACE,
+    )?;
+    to.descriptor().sync_all()?;
+    from.descriptor().sync_all()
+}

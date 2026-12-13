@@ -215,6 +215,8 @@ impl OmlxLease {
 /// Own this handle for the lifetime of the daemon. Drop is emergency cleanup.
 /// Use `stop(false)` for an idle-checked shutdown.
 pub struct OmlxEngine {
+    pub(crate) stores:
+        std::collections::BTreeMap<&'static str, crate::engine::weight_removal::Serving>,
     child: Child,
     pid: u32,
     control: Control,
@@ -266,13 +268,14 @@ impl PreparedOmlx {
     /// The Python path is kept as supplied so a venv's executable symlink keeps
     /// its intended package environment.
     pub async fn launch(&self, python: &Path) -> Result<OmlxEngine, OmlxError> {
-        self.launch_with_lease(python, None).await
+        self.launch_with_lease(python, None, &[]).await
     }
 
     pub(super) async fn launch_with_lease(
         &self,
         python: &Path,
         process_lease: Option<File>,
+        stores: &[&crate::engine::weight_removal::Serving],
     ) -> Result<OmlxEngine, OmlxError> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err(OmlxError::UnsupportedPlatform);
@@ -283,7 +286,7 @@ impl PreparedOmlx {
             // the engine lease held if the parent dies before reaping the child.
             command.stdin(Stdio::from(lease));
         }
-        OmlxEngine::start(self, command, STARTUP_TIMEOUT).await
+        OmlxEngine::start(self, command, STARTUP_TIMEOUT, stores).await
     }
 
     fn command(&self, python: &Path) -> Result<Command, OmlxError> {
@@ -323,6 +326,7 @@ impl OmlxEngine {
         prepared: &PreparedOmlx,
         mut command: Command,
         startup_timeout: Duration,
+        stores: &[&crate::engine::weight_removal::Serving],
     ) -> Result<Self, OmlxError> {
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, prepared.port.get());
         match TcpListener::bind(address) {
@@ -333,7 +337,10 @@ impl OmlxEngine {
             Err(error) => return Err(error.into()),
         }
         let control = Control::new(address, &prepared.api_key)?;
-        let child = quip_types::spawning::exclusive(|| command.kill_on_drop(true).spawn())?;
+        let child = crate::engine::weight_removal::Serving::spawn(
+            command.kill_on_drop(true),
+            stores.iter().copied(),
+        )?;
         let pid = child.id().ok_or(OmlxError::StartupExit)?;
         let mut engine = Self {
             child,
@@ -348,6 +355,7 @@ impl OmlxEngine {
                 models: prepared.models.clone(),
                 directories: prepared.directories.clone(),
             })),
+            stores: Default::default(),
             probe: None,
         };
         let readiness = timeout(startup_timeout, engine.wait_until_ready())

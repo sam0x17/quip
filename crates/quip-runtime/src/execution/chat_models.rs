@@ -1713,6 +1713,19 @@ impl InferenceRouter for ChatInference {
                     }
                 }
             };
+            // A background summary has no preview and must not consume
+            // the next turn's notice.
+            if run.is_some()
+                && let Some(managed) = &self.managed
+                && let Some(saved) = &preferences.model
+                && *saved != model.id
+                && managed.first_removal_notice(saved, session, private)
+            {
+                route.notices.push(format!(
+                    "{saved} was removed; this chat now uses {}",
+                    model.id
+                ));
+            }
             route.reasoning = reasoning;
             // Every instance of a managed model counts alike.
             route.model = Some(model.id.clone());
@@ -1722,6 +1735,58 @@ impl InferenceRouter for ChatInference {
 }
 
 impl Supervisor {
+    /// Check durable and ephemeral turns, including a turn that started
+    /// under the previous default and has no inference slot right now.
+    pub(crate) async fn removal_default(
+        &mut self,
+        id: &str,
+    ) -> std::result::Result<Option<String>, ProtocolError> {
+        let default = self.turn_settings().default_model;
+        if default.as_deref() == Some(id) {
+            return Err(protocol(
+                ErrorCode::Busy,
+                format!("{id} is the default model. Choose another default first."),
+            ));
+        }
+        let busy = || {
+            protocol(
+                ErrorCode::Busy,
+                format!(
+                    "{id} has queued or running work. Wait for the chat, goal or agent to finish."
+                ),
+            )
+        };
+        for run in self.active.values() {
+            let journal = run
+                .ephemeral
+                .as_ref()
+                .map_or(&self.journal, |chat| &chat.journal);
+            let session = run.session_id;
+            let preferences = journal
+                .call(move |store| store.chat_model_preferences(session))
+                .await
+                .map_err(store_error)?;
+            if preferences
+                .model
+                .as_ref()
+                .or(run.default_model.as_ref())
+                .is_some_and(|model| model == id)
+            {
+                return Err(busy());
+            }
+        }
+        let model = id.to_owned();
+        if self
+            .journal
+            .call(move |store| store.selected_model_has_work(&model))
+            .await
+            .map_err(store_error)?
+        {
+            return Err(busy());
+        }
+        Ok(default)
+    }
+
     pub(super) fn chat_inference(&self, journal: &JournalHandle) -> ChatInference {
         self.chat_inference_for(journal, &self.turn_settings())
     }
@@ -3534,6 +3599,51 @@ mod tests {
             assert_eq!(resident, [false, true]);
             drop((lease, route));
             worker.abort();
+        }
+
+        #[tokio::test]
+        async fn a_removed_model_uses_the_default_with_one_notice_and_keeps_the_saved_preference() {
+            let (journal, session) = journal_with_chat().await;
+            let saved = ChatModelPreferences {
+                model: Some("qwen4-standard".into()),
+                ..Default::default()
+            };
+            let saved = journal
+                .call(move |store| store.set_chat_model_preferences(session, saved, 2))
+                .await
+                .unwrap();
+            let (backend, capacity) = generation(None);
+            let routes = Arc::new(EngineRoutes::launched(backend, capacity));
+            let chats = ChatInference {
+                journal,
+                managed: Some(routes.clone()),
+                ..inference(config().chat_models.to_vec())
+            };
+            routes.withdraw("qwen4-standard");
+            let Routing::Ready(summary) = chats.route(session, None, false).await.unwrap() else {
+                panic!("chat lost its summary route")
+            };
+            assert!(summary.notices.is_empty());
+            drop(summary);
+            for first in [true, false] {
+                let Routing::Ready(route) = chats
+                    .route(session, Some(RunId::new()), false)
+                    .await
+                    .unwrap()
+                else {
+                    panic!("chat lost its default model")
+                };
+                assert_eq!(route.model.as_deref(), Some("qwen4-abliterated"));
+                if first {
+                    assert_eq!(
+                        route.notices,
+                        ["qwen4-standard was removed; this chat now uses qwen4-abliterated"]
+                    );
+                } else {
+                    assert!(route.notices.is_empty());
+                }
+                assert_eq!(chats.preferences(session).await.unwrap(), saved);
+            }
         }
 
         /// An engine that serves one model and unloads it once idle, as

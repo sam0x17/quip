@@ -3632,6 +3632,30 @@ at once, and the default changes at the next turn without a restart
 ([Installed models in the oMLX engine](#installed-models-in-the-omlx-engine));
 on Linux the save restarts the service to load it.
 
+To unregister an installed model, run `quip model remove ID` with the
+service running. Use `--keep-files` to retain the weights or `--json` for
+the removal result. The service refuses removal of a default or a model
+with queued work, active turns, unfinished installs or a running goal or
+agent. An idle chat that used the removed model gets a notice when its
+next turn falls back to the default. If the connection drops, check
+`quip model list` before retrying.
+
+Only verified catalog files in an owned directory under the configured
+model root are eligible for deletion. Quip identifies these stores by a
+`.quip-store` marker inside `.quip-download`. Files at legacy locations,
+unrelated files and files shared with another model stay in place.
+An engine using the same files can block deletion across service
+instances. Quip records a pending removal before moving files through
+`.quip-trash` under the same root. At startup the service finishes pending
+removals and marks verified catalog stores. When a lock blocks a store,
+the service retries it up to 60 times at one-second intervals. If the lock
+stays busy, the next service start checks the store again.
+With `--keep-files` or an unmarked store, Quip retires the registration
+separately. Recovery can finish clearing that model’s capacity measurements
+without deleting weights. A fresh registration protects new measurements.
+Use `quip doctor` to check verification receipts, reviewed code, leftover
+downloads and trash.
+
 In the TUI, `/model` starts and follows the same jobs: Enter on an Available
 row, or `/model install ID`, opens the install screens, and the footer shows a
 running job ([Terminal controls](#terminal-controls) has the screens).

@@ -30,6 +30,12 @@ use tokio::task::{JoinSet, spawn_blocking};
 
 pub use tokio_util::sync::CancellationToken as DownloadCancellation;
 
+/// Exclude a transfer in another Quip configuration that names the same
+/// destination. Hold through all moves out of a model store.
+pub fn lock_destination(path: &Path) -> Result<impl Drop, DownloadError> {
+    Cache::open(path)
+}
+
 const MAX_WORKERS: usize = 16;
 const MAX_ARTIFACTS: usize = 16_384;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);

@@ -200,6 +200,12 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     };
     assert_eq!(waiting["phase"], "queued");
     assert_eq!(waiting["model"], "qwen4-standard");
+    let busy = fixture.quip(&["model", "remove", "qwen4-standard"]);
+    assert_eq!(busy.status.code(), Some(3), "{busy:?}");
+    assert!(
+        text(&busy.stderr).contains("unfinished install"),
+        "{busy:?}"
+    );
     let id = waiting["id"].as_str().unwrap().to_owned();
     let models = fixture.status()["models"].clone();
     assert_eq!(models["jobs"][0]["id"], id.as_str(), "{models}");
@@ -439,4 +445,41 @@ fn a_slow_engine_status_leaves_the_models_block_in_the_status() {
     assert_eq!(data.get("gpu_wait"), None);
     // The engine's status timed out, and nothing was asked after it.
     assert_eq!(daemon.join().unwrap(), ["status", "models", "engine"]);
+}
+
+#[test]
+fn remove_requires_the_service_and_only_deletes_verified_owned_files() {
+    use quip_runtime::models::storage::{platform_manifest, platform_weights};
+    let id = "qwen4-standard";
+    for keep in [true, false] {
+        let fixture = Fixture::new();
+        let config = fixture.path("config");
+        let weights = config.join("models").join(id);
+        platform_weights::sparse_verified_fixture(&config, id, &weights);
+        let offline = fixture.quip(&["model", "remove", id]);
+        assert_eq!(offline.status.code(), Some(8), "{offline:?}");
+        assert!(platform_weights::verified_model_path(&config, id, &weights).is_ok());
+        let _daemon = fixture.daemon();
+        let unknown = fixture.quip(&["model", "remove", "unknown-model"]);
+        assert_eq!(unknown.status.code(), Some(7), "{unknown:?}");
+        let manifest = platform_manifest(quip_models::catalog::catalog_entry(id).unwrap()).unwrap();
+        if keep {
+            let output = fixture.quip(&["model", "remove", id, "--keep-files"]);
+            assert!(output.status.success(), "{output:?}");
+            assert!(text(&output.stdout).contains("Files were kept"));
+        } else {
+            let output = fixture.quip(&["model", "remove", id, "--json"]);
+            assert!(output.status.success(), "{output:?}");
+            let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(response["type"], "removed");
+            assert_eq!(response["data"]["model"], id);
+            assert_eq!(response["data"]["removed_bytes"], manifest.total_bytes());
+        }
+        assert!(platform_weights::verified_model_path(&config, id, &weights).is_err());
+        for file in manifest.artifacts() {
+            assert_eq!(weights.join(file.path()).exists(), keep);
+        }
+        let missing = fixture.quip(&["model", "remove", id]);
+        assert_eq!(missing.status.code(), Some(7), "{missing:?}");
+    }
 }

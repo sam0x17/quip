@@ -35,6 +35,7 @@ use tokio::{
 };
 
 mod probe;
+mod removal;
 
 #[cfg(test)]
 pub(crate) use probe::ProbeScript;
@@ -116,6 +117,7 @@ pub(crate) struct EngineControl {
 pub(crate) enum EngineRequest {
     Engine(EngineCommand),
     Capacity(CapacityCommand),
+    Remove { model: String, keep_files: bool },
 }
 
 pub(crate) enum EnginePlan {
@@ -244,6 +246,7 @@ pub(crate) struct EngineRoutes {
     /// The models installed since the current generation launched, which
     /// the next one serves (design section 7.3).
     inventory: Mutex<Inventory>,
+    removals: removal::Removals,
     /// Sent when a generation is published or revoked, so a request for a
     /// model only the next generation serves looks again.
     generations: watch::Sender<u64>,
@@ -459,6 +462,7 @@ impl EngineRoutes {
             capacity: Mutex::new(capacity),
             health,
             inventory: Mutex::new(Inventory::new()),
+            removals: Default::default(),
             generations: watch::channel(0).0,
             wanted: tokio::sync::Notify::new(),
             reread: AtomicBool::new(false),
@@ -551,6 +555,7 @@ impl EngineRoutes {
 
     /// Replace what chats see of a stopped engine's capacity.
     fn show_capacity(&self, capacity: Arc<GenerationCapacity>) {
+        self.removals.serving(&capacity);
         *self.capacity.lock().expect("engine capacity mutex") = capacity;
     }
 
@@ -561,7 +566,7 @@ impl EngineRoutes {
     }
 
     fn publish(&self, inference: ManagedInference, capacity: Arc<GenerationCapacity>) {
-        *self.capacity.lock().expect("engine capacity mutex") = capacity.clone();
+        self.show_capacity(capacity.clone());
         let replaced = self
             .current
             .lock()
@@ -599,7 +604,7 @@ impl EngineRoutes {
     /// serves, which stay the last one's while the engine is stopped, and
     /// then those installed since, which the next generation serves.
     pub(crate) fn local_models(&self) -> Arc<[ChatModel]> {
-        let served = self.capacity().models.clone();
+        let served = self.removals.listed(&self.capacity());
         let inventory = self.inventory();
         if inventory.added.is_empty() {
             return served;
@@ -615,7 +620,7 @@ impl EngineRoutes {
     /// model only the next generation serves, the next one's.
     pub(crate) fn choices_of(&self, model: &str) -> crate::execution::ContextChoices {
         let current = self.capacity();
-        if !current.serves(model)
+        if (!current.serves(model) || self.removals.withdrawn(model))
             && let Some(next) = self.inventory().next.clone()
             && next.serves(model)
         {
@@ -657,7 +662,7 @@ impl EngineRoutes {
     /// List the models `next` serves beyond those the current generation
     /// does, as the next generation adds them.
     fn set_next(&self, next: Arc<GenerationCapacity>) {
-        let served = self.capacity().models.clone();
+        let served = self.removals.listed(&self.capacity());
         let added: Vec<ChatModel> = next
             .models
             .iter()
@@ -794,7 +799,8 @@ impl EngineRoutes {
             .expect("engine routes mutex")
             .as_ref()
             .is_none_or(|generation| generation.capacity.serves(model));
-        !served && self.inventory().added.iter().any(|row| row.id == model)
+        (!served || self.removals.withdrawn(model))
+            && self.inventory().added.iter().any(|row| row.id == model)
     }
 
     /// Let busy chats keep the engine from draining for `wait` once a
@@ -883,6 +889,7 @@ impl EngineRoutes {
     ) -> Routing {
         // Counts this request among those waiting for the next generation
         // until it stops waiting, also when its turn is cancelled.
+        let claim = self.removals.claim(model);
         let mut waiter = None;
         let _transition = loop {
             // Subscribed before looking, so a generation published in
@@ -908,7 +915,10 @@ impl EngineRoutes {
             }
         };
         drop(waiter);
-        self.route_current(session, run, private, model, requested)
+        if self.removals.withdrawn(model) {
+            return Routing::Blocked(format!("{model} was removed. Choose an installed model."));
+        }
+        self.route_current(session, run, private, model, requested, claim)
             .into()
     }
 
@@ -937,6 +947,7 @@ impl EngineRoutes {
         private: bool,
         model: &str,
         requested: Option<u64>,
+        claim: removal::Claim,
     ) -> Option<InferenceRoute> {
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
@@ -989,7 +1000,7 @@ impl EngineRoutes {
             policy: None,
             larger_policies: Vec::new(),
             revoked: generation.revoked.clone(),
-            assignment: Box::new((route.assignment, run)),
+            assignment: Box::new((route.assignment, run, claim)),
             notices: Vec::new(),
         })
     }
@@ -1088,7 +1099,9 @@ impl EngineController {
             }
         };
         let capacity = Arc::new(GenerationCapacity::new(&config));
-        let routes = Arc::new(EngineRoutes::new(capacity.clone(), health));
+        let mut routes = EngineRoutes::new(capacity.clone(), health);
+        routes.removals.restore(&directory, &capacity);
+        let routes = Arc::new(routes);
         if process.is_some() {
             routes.publish(
                 config
@@ -1267,8 +1280,8 @@ impl EngineController {
         // What the engine serves now, which it serves again if the next
         // generation does not start.
         let previous: Vec<String> = routes
-            .capacity()
-            .models
+            .removals
+            .listed(&routes.capacity())
             .iter()
             .map(|model| model.id.clone())
             .collect();

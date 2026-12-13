@@ -240,6 +240,7 @@ pub enum LlamaError {
 }
 
 pub struct LlamaEngine {
+    pub(crate) store_lease: Option<crate::engine::weight_removal::Serving>,
     child: Child,
     gate: Arc<LlamaGate>,
     control: Arc<Control>,
@@ -353,7 +354,7 @@ impl LlamaEngine {
             control,
             endpoint,
             owned,
-        } = Spawned::start(command, api_key)?;
+        } = Spawned::start(command, api_key, &config.weights)?;
         let router = || Router {
             control: control.clone(),
             model_id: config.model_id.clone(),
@@ -404,6 +405,7 @@ impl LlamaEngine {
             endpoint,
             stopping: false,
             idle: None,
+            store_lease: None,
             reports: None,
         };
         let ready = timeout(STARTUP_TIMEOUT, engine.wait_for_ready())
@@ -593,7 +595,7 @@ struct Spawned {
 impl Spawned {
     /// Start the staged `command` on a free loopback port. The router and
     /// its workers authenticate with `api_key`.
-    fn start(mut command: Command, api_key: String) -> Result<Self, LlamaError> {
+    fn start(mut command: Command, api_key: String, weights: &Path) -> Result<Self, LlamaError> {
         let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = match reservation.local_addr()? {
             std::net::SocketAddr::V4(address) => address,
@@ -609,8 +611,15 @@ impl Spawned {
         let control = Arc::new(Control::new(address, api_key)?);
         command.arg("--port").arg(address.port().to_string());
 
+        // The managed launch already protects verification. Give the
+        // router and its workers their own lease through exec as well.
+        let store = super::weight_removal::Serving::acquire(
+            weights
+                .parent()
+                .ok_or(LlamaError::Invalid("missing model directory"))?,
+        )?;
         drop(reservation);
-        let child = quip_types::spawning::exclusive(|| command.spawn())?;
+        let child = super::weight_removal::Serving::spawn(&mut command, [&store])?;
         let pid = child.id().ok_or(LlamaError::StartupExit)?;
         let owned: ListenerCheck = Arc::new(move || owns_listener(pid, address).unwrap_or(false));
         Ok(Self {

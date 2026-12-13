@@ -53,6 +53,13 @@ pub enum ModelCommand {
     /// Put a paused job back in the queue, to continue from its files. A job
     /// in another phase is answered as it is.
     Resume { job: ModelJobId },
+    /// Deregister a curated model. The service removes only files it owns
+    /// and no other model references, unless asked to leave all files.
+    Remove {
+        model: String,
+        #[serde(default)]
+        keep_files: bool,
+    },
 }
 
 /// One install request.
@@ -74,6 +81,13 @@ pub enum ModelReply {
         revision: u64,
     },
     Job(Box<ModelJob>),
+    /// Only returned in response to a removal request.
+    Removed {
+        model: String,
+        removed_bytes: u64,
+        kept_files: bool,
+        message: String,
+    },
 }
 
 /// The daemon's jobs at one revision.

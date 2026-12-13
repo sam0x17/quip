@@ -230,6 +230,15 @@ impl ManagedLlamaPlan {
         Ok((environment, self.verified_weights()?))
     }
 
+    fn lease_store(&self) -> RuntimeResult<super::weight_removal::Serving> {
+        let location = self
+            .settings
+            .model_storage
+            .destination(&self.config_dir, self.catalog.id)
+            .map_err(super::state_error)?;
+        super::weight_removal::Serving::acquire(&location).map_err(super::state_error)
+    }
+
     fn verified_weights(&self) -> SettingsResult<VerifiedWeights> {
         let location = self
             .settings
@@ -453,6 +462,7 @@ impl ManagedLlamaPlan {
                 "managed llama.cpp preflight belongs to a different state or config directory",
             ));
         }
+        let lease = self.lease_store()?;
         let (environment, weights) = self.verified_inputs().map_err(super::state_error)?;
         let lease_dir = paths.state.join("managed-llama");
         let work = lease_dir.join(format!("generation-{}", quip_types::CommandId::new()));
@@ -463,7 +473,7 @@ impl ManagedLlamaPlan {
         let gpus = self.read_gpus().await;
         let (capacity, launched) =
             self.resolve_launch(&paths.state, weights.tier, &gpus.host, &gpus.facts());
-        let engine = launch(self.launch_config(
+        let mut engine = launch(self.launch_config(
             (environment.executable(), environment.library_directory()),
             &weights,
             &capacity,
@@ -472,6 +482,7 @@ impl ManagedLlamaPlan {
         ))
         .await
         .map_err(super::state_error)?;
+        engine.store_lease = Some(lease);
         // The healthy router holds the lease, so no earlier router can still
         // use an earlier generation, and no probe can be running.
         generations::prune_previous(&lease_dir, &work, 0, "llama.cpp");
@@ -554,6 +565,7 @@ impl ManagedLlamaPlan {
         // The preset takes the probe's engine claim first, so nothing is
         // staged while an earlier probe router has not stopped.
         let preset = ProbePreset::new(probe).map_err(super::state_error)?;
+        let lease = self.lease_store()?;
         let (environment, weights) = self.verified_inputs().map_err(super::state_error)?;
         let work = probe.next_generation();
         Directory::create(&work).map_err(super::state_error)?;
@@ -568,7 +580,9 @@ impl ManagedLlamaPlan {
         // The probe judges its own loads; production's health is not its.
         config.allow_partial_offload = partial_offload;
         config.health = None;
-        launch(config, preset).await.map_err(super::state_error)
+        let mut router = launch(config, preset).await.map_err(super::state_error)?;
+        router.store_lease = Some(lease);
+        Ok(router)
     }
 
     /// The execution profile without a generation. Its compaction policy is

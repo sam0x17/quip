@@ -391,7 +391,7 @@ impl Worker {
                     ModelReply::Unchanged { .. } => {
                         self.model_jobs.forgotten_jobs(&[]);
                     }
-                    ModelReply::Job(_) => {}
+                    ModelReply::Job(_) | ModelReply::Removed { .. } => {}
                 }
             }
             // A background read says nothing of an answer it cannot use.

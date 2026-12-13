@@ -24,11 +24,12 @@
 //! user changed while the job waited is the one it uses.
 //!
 //! Clients reach the service through [`quip_types::ClientAction::Models`]
-//! and poll it; a later removal (MIA5) runs through the engine's transition
-//! queue instead.
+//! and poll it. A removal runs through the engine controller to exclude
+//! competing transitions and new routes.
 
 mod disk;
 mod records;
+pub mod remove;
 mod source;
 pub mod storage;
 #[cfg(test)]
@@ -126,6 +127,9 @@ struct Inner {
     /// then, since their jobs would not survive a restart.
     store: Result<Arc<JobStore>, String>,
     state: Mutex<State>,
+    /// A removal checks for existing jobs and holds off new ones until it
+    /// has finished deregistering the model.
+    changes: tokio::sync::Mutex<()>,
     /// Held while a record is written, so the newest state of a job is
     /// written last.
     saving: Mutex<()>,
@@ -390,6 +394,7 @@ impl ModelService {
             config: paths.config.clone(),
             environment,
             store,
+            changes: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 jobs: records.into_iter().map(Entry::new).collect(),
                 salt,
@@ -438,6 +443,7 @@ impl ModelService {
                 ModelReply::Job(Box::new(self.job(job).ok_or_else(|| not_found(job))?))
             }
             ModelCommand::Install(request) => {
+                let _changes = self.0.changes.lock().await;
                 ModelReply::Job(Box::new(self.install(request).await?))
             }
             ModelCommand::Cancel { job } => {
@@ -447,6 +453,12 @@ impl ModelService {
                 ModelReply::Job(Box::new(self.halt(job, Halt::Pause).await?))
             }
             ModelCommand::Resume { job } => ModelReply::Job(Box::new(self.resume(job).await?)),
+            ModelCommand::Remove { .. } => {
+                return Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "Model removal requires the engine controller.",
+                ));
+            }
         };
         Ok(ServerResult::Models(Box::new(reply)))
     }

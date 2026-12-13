@@ -1,5 +1,7 @@
 //! Reuse content verification by checking the identity of each pinned file.
 
+pub(crate) mod removal;
+
 use crate::settings::{SettingsError, filesystem::Directory};
 use quip_models::download::{Artifact, ArtifactManifest, DownloadCancellation, DownloadProgress};
 use rustix::fs::{Dir, Mode, OFlags};
@@ -258,6 +260,11 @@ pub(super) fn has_receipt(
     })
 }
 
+fn receipt_name(format: &str, model: &str, canonical: &Path) -> String {
+    let path = hex(&Sha256::digest(canonical.as_os_str().as_bytes()));
+    format!("verified-{format}-{model}-{path}.json")
+}
+
 fn config_directory(config: &Path) -> Result<Directory, ModelVerificationError> {
     if !config.is_absolute() {
         return Err(ModelVerificationError::Invalid(
@@ -452,11 +459,10 @@ impl<'a> ModelDirectory<'a> {
     }
 
     fn receipt_name(&self) -> String {
-        let path = hex(&Sha256::digest(self.canonical.as_os_str().as_bytes()));
-        format!(
-            "verified-{}-{}-{path}.json",
+        receipt_name(
             self.pin.format.receipt_name(),
-            self.pin.model
+            self.pin.model,
+            &self.canonical,
         )
     }
 
