@@ -8281,9 +8281,10 @@ output (not executed)" header. While the daemon waits to retry a failed
 request, the row above the editor reads
 `Retrying (1/2) in 2s... (escape to cancel)`, with the spinner in
 the theme's warning color, and counts down from the delay the daemon scheduled.
-A client that attaches during the wait shows the seconds that remain. Esc
-cancels the wait as it interrupts any turn. When the retries end without an
-answer, an `Error: Retry failed after 2 attempts: …` line follows, or
+When the delay ends the row reads Working, never `in 0s`, as the retried
+request starts. A client that attaches during the wait shows the seconds that
+remain. Esc cancels the wait as it interrupts any turn. When the retries end
+without an answer, an `Error: Retry failed after 2 attempts: …` line follows, or
 `… Retry cancelled` after Esc, below the attempt the run saved last. That
 line is not saved, so only a client that watched the retry shows it. The
 resume picker marks a chat that waits to retry `retrying`. The daemon retries
@@ -10753,9 +10754,10 @@ uv run --offline --no-project --with pyte python3 -I \
 
 `[retry]` keeps its defaults. A 503 and then an answer must show the failed
 attempt's red `Error:` line and the countdown row going from `in 2s` to
-`in 1s`, its spinner in the warning color and its text muted, then the answer
-after two requests. A stream cut after one delta must show its partial text
-once, above its `Error:` line, in every frame. A 503 on every request must
+`in 1s` and never to `in 0s`, its spinner in the warning color and its text
+muted, then the answer after two requests. A stream cut after one delta must
+show its partial text once, above its `Error:` line, in every frame. A 503 on
+every request must
 count down `Retrying (2/2) in 4s` and end with
 `Error: Retry failed after 2 attempts: …` after three requests, the run
 blocked. Escape during the countdown must add `… Retry cancelled` and pause
@@ -10771,8 +10773,10 @@ the first, third and fourth cases the same three ways. It compares the rows
 from the prompt to the editor, with the provider's error texts masked, and
 records for each property whether the two agree: the row's text, the spinner
 and text colors, where the row sits, the `Error:` lines with their color and
-spacing, the countdown and the request count. Both programs run under
-`sandbox-exec` with loopback-only networking. `--repeat-b N` runs only the cut
+spacing, the countdown (exactly, and without a `0` the reference agent can
+show for a frame when its timer fires before its retried request starts) and
+the request count. Both programs run under `sandbox-exec` with loopback-only
+networking. `--repeat-b N` runs only the cut
 stream, N times, and counts the runs with a frame that shows its text twice or
 loses it. The evidence goes to `quip-model-retry-pty/report.json` beside the
 script.
