@@ -218,6 +218,9 @@ pub struct ServeOptions {
     /// The automatic probe's idle window instead of ten minutes.
     #[cfg(test)]
     pub(crate) auto_probe_idle: Option<Duration>,
+    /// An inventory swap's bounds instead of two minutes each.
+    #[cfg(test)]
+    pub(crate) swap_wait: Option<Duration>,
     /// Model jobs download from this source instead of the catalog.
     #[cfg(test)]
     pub(crate) models: Option<crate::models::ModelEnvironment>,
@@ -434,6 +437,10 @@ async fn serve_inner(
             engine.script_probes(script);
         }
         let engine_routes = engine.routes();
+        #[cfg(test)]
+        if let (Some(wait), Some(routes)) = (options.swap_wait, &engine_routes) {
+            routes.set_swap_wait(wait);
+        }
         // A managed engine resolved its receipt when it launched, and does
         // again at each later launch; only an external endpoint applies one here.
         if let Some(config) = &mut execution {
@@ -869,6 +876,9 @@ async fn serve_inner(
                 }
             }
         };
+        // An inventory swap launches nothing once the daemon stops, before
+        // its turns end and let the engine drain.
+        transitions::preempt(None, engine_routes.as_deref(), ProbeStop::Daemon);
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         // A running model download checkpoints its partial files and stays
@@ -877,7 +887,9 @@ async fn serve_inner(
         // service manager's exit timeout.
         let (_, stopped) = tokio::join!(models.shutdown(), async {
             if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-            transitions::preempt(probe.as_ref(), engine_routes.as_deref(), ProbeStop::Daemon);
+            if let Some(handle) = &probe {
+                handle.stop(ProbeStop::Daemon);
+            }
             if probe.is_some() {
                 // A probe that does not end in time is recovered at the next
                 // start from its record.
