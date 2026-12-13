@@ -414,8 +414,9 @@ impl App {
         }
     }
 
-    /// Whether a fullscreen frame may change images, so it is written as one synchronized
-    /// update with the commands that follow it.
+    /// Whether the terminal holds or shows fullscreen images. Every fullscreen frame is one
+    /// synchronized update with the commands that follow it, so only tests ask.
+    #[cfg(test)]
     pub(super) fn images_engaged(&self) -> bool {
         !self.images.placed.is_empty() || !self.images.uploaded.is_empty()
     }
