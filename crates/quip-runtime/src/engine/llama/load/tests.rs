@@ -238,6 +238,29 @@ impl Harness {
         copies: u64,
         estimate: Option<VramModel>,
     ) -> Self {
+        Self::split_offload(context, mode, copies, estimate, true).await
+    }
+
+    /// The split launch of [`Self::split`] with `allow_partial_offload`,
+    /// whose preset leaves each GPU's share to llama.cpp's fit, so only the
+    /// GPUs' total is checked, and whose host keeps four copies of the
+    /// graph inputs.
+    async fn split_partial(context: u32) -> Self {
+        let mut harness =
+            Self::split_offload(context, PipelineMode::On, 1, Some(ESTIMATE), false).await;
+        harness.gate.loader.keep_partial = true;
+        harness
+    }
+
+    /// A split whose expectation checks each GPU's share with `full`
+    /// offload and leaves it to llama.cpp's fit without.
+    async fn split_offload(
+        context: u32,
+        mode: PipelineMode,
+        copies: u64,
+        estimate: Option<VramModel>,
+        full: bool,
+    ) -> Self {
         let counts = [20, 22];
         let fake = FakeRouter::start().await;
         let (proc, records) = (private_temp(), private_temp());
@@ -259,10 +282,10 @@ impl Harness {
                     .enumerate()
                     .map(|(index, bytes)| GpuShare {
                         label: format!("GPU {index} (GPU-0000000{index}…)"),
-                        model_bytes: Some(bytes),
+                        model_bytes: full.then_some(bytes),
                     })
                     .collect(),
-                pipeline_context: (mode == PipelineMode::On).then_some(u64::from(context)),
+                pipeline_context: (full && mode == PipelineMode::On).then_some(u64::from(context)),
                 copy_bytes_per_token:
                     crate::engine::llama::placement::PIPELINE_COPY_BYTES_PER_TOKEN,
             }),
@@ -1691,6 +1714,61 @@ async fn a_split_load_without_pipeline_parallelism_is_kept_with_a_notice() {
         free_after_mib: FREE_AFTER_MIB,
     };
     assert_eq!(harness.recorded(), Some(vec![full; 2]));
+}
+
+/// With `allow_partial_offload`, a split load whose fit moved tensors off
+/// the GPUs is kept with a notice that names the GPUs, as the two-GPU
+/// qualification's partial-offload load at 1,048,576 tokens did: every
+/// layer slot stayed on the GPUs, 3.27 GiB of tensors moved to the host,
+/// and only the report's rows show it.
+#[tokio::test]
+async fn a_partial_offload_split_that_moved_tensors_to_the_host_is_kept_naming_the_gpus() {
+    let context = 1_048_576;
+    let fit = || {
+        let mut memory = split_memory(&[20, 22], u64::from(context), 1);
+        memory["devices"][0]["model"] = 8_128_079_360_u64.into();
+        memory["devices"][1]["model"] = 5_519_647_744_u64.into();
+        memory["devices"][2]["model"] = 15_570_251_776_u64.into();
+        memory
+    };
+    let mut harness = Harness::split_partial(context).await;
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    harness.fake.with(|state| state.memory = Some(fit()));
+    harness.dispatch().await.unwrap();
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 0);
+    assert_eq!(
+        monitor.status().unwrap().degraded.as_deref(),
+        Some(
+            "llama.cpp loaded local-qwen4 with part of it on the CPU (the router reports 13,015 \
+             MiB of weights on the GPUs; full offload puts at least 16,198 MiB there). \
+             allow_partial_offload keeps the load, so replies at the 1,048,576-token context may \
+             be slower; the next load after an idle unload tries the GPUs again."
+        )
+    );
+    // A partial-offload load writes no VRAM record.
+    assert_eq!(harness.recorded(), None);
+}
+
+/// A full-offload split load that no signal can confirm is unloaded, and
+/// the message names the GPUs.
+#[tokio::test]
+async fn an_unconfirmed_split_load_is_unloaded_naming_the_gpus() {
+    let harness = Harness::split(262_144).await;
+    harness.fake.with(|state| {
+        state.memory = None;
+        state.proc = None;
+    });
+    let (error, worker) = blocked(&harness).await;
+    assert_eq!(
+        error,
+        "Quip could not confirm that llama.cpp loaded local-qwen4 entirely on the GPUs (the \
+         router sent no memory report and the worker's memory could not be read), so Quip \
+         unloaded it"
+    );
+    assert_unloaded(&harness, worker).await;
 }
 
 /// A split load with one GPU short of its share is spilled, and the

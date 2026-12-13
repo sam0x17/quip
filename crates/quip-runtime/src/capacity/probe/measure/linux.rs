@@ -177,6 +177,16 @@ where
             .map_or(1, |split| split.devices.len())
     }
 
+    /// The GPU, or for a split the GPUs, as a step's text names where the
+    /// model loaded.
+    fn gpu_noun(&self) -> &'static str {
+        if self.inputs.split.is_some() {
+            "GPUs"
+        } else {
+            "GPU"
+        }
+    }
+
     /// The label of a split's GPU `index`; `None` on one GPU.
     fn label(&self, index: usize) -> Option<&str> {
         let split = self.inputs.split.as_ref()?;
@@ -375,14 +385,14 @@ where
                     // In the probe, anything other than a load verified
                     // entirely on the GPU fails the load.
                     step.outcome = ProbeStepOutcome::Spilled;
-                    step.detail = Some(
-                        if verdict == PlacementVerdict::Spilled {
-                            "llama.cpp loaded part of the model on the CPU"
-                        } else {
-                            "Quip could not confirm that the model loaded entirely on the GPU"
-                        }
-                        .into(),
-                    );
+                    step.detail = Some(if verdict == PlacementVerdict::Spilled {
+                        "llama.cpp loaded part of the model on the CPU".into()
+                    } else {
+                        format!(
+                            "Quip could not confirm that the model loaded entirely on the {}",
+                            self.gpu_noun()
+                        )
+                    });
                     self.state.steps.push(step);
                     self.stop_engine(cx).await;
                     return Ok(LinuxLoad::Failed);
@@ -639,7 +649,8 @@ where
                 }
             }
             if !spilled {
-                text.push_str("; the load still fit entirely on the GPU");
+                text.push_str("; the load still fit entirely on the ");
+                text.push_str(self.gpu_noun());
             }
             Ok(text)
         }

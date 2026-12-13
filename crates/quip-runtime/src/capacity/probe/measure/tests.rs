@@ -2015,6 +2015,15 @@ async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
             .unwrap();
         let first = &report.steps[0];
         assert_eq!(first.outcome, ProbeStepOutcome::Spilled, "{placed:?}");
+        if matches!(
+            placed,
+            Placed::Reported(PlacementVerdict::Unknown) | Placed::Missing
+        ) {
+            assert_eq!(
+                first.detail.as_deref(),
+                Some("Quip could not confirm that the model loaded entirely on the GPU")
+            );
+        }
         let facts = first.placement.as_ref().unwrap();
         assert_eq!(
             facts.verdict,
@@ -2043,6 +2052,39 @@ async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
         );
         assert_eq!(lock(&probe.world).running, None);
     }
+}
+
+/// A split load that no signal confirms entirely on the GPUs fails as on
+/// one GPU, and its step says the GPUs.
+#[tokio::test]
+async fn an_unconfirmed_split_load_fails_naming_the_gpus() {
+    let target = linux_target();
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        placements: vec![(0, Placed::Reported(PlacementVerdict::Unknown))],
+        ..two_gpus([1_000, 1_000])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-split-unconfirmed", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let loads = loads(&probe.world);
+    assert_eq!(loads[0], (933_888, true));
+    assert!(applied_receipt(&state, &target, 1).context_tokens < 933_888);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let first = &report.steps[0];
+    assert_eq!(first.outcome, ProbeStepOutcome::Spilled);
+    assert_eq!(
+        first.detail.as_deref(),
+        Some("Quip could not confirm that the model loaded entirely on the GPUs")
+    );
 }
 
 /// A split load that fit only after llama.cpp turned pipeline parallelism

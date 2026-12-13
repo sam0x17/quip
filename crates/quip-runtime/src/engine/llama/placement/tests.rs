@@ -935,6 +935,89 @@ fn the_pipeline_check_reads_the_qualifications_host_rows() {
     }
 }
 
+/// The memory report of a split load of the two-GPU qualification of
+/// 2026-12-12, as the router sent it: each GPU's `model` bytes, then the
+/// `Host` row's.
+fn qualification_report(gpus: [u64; 2], host: u64) -> Option<MemoryReport> {
+    let row = |index: usize, model: u64| {
+        json!({"kind": "device", "name": format!("CUDA{index}"), "model": model,
+               "context": 0, "compute": 0})
+    };
+    memory_report(
+        json!({"devices": [
+            row(0, gpus[0]),
+            row(1, gpus[1]),
+            {"kind": "host", "name": "Host", "model": host, "context": 0, "compute": 0},
+        ]}),
+        2,
+    )
+}
+
+/// The qualification's loads read as they landed. With full offload every
+/// split held its planned shares exactly (8,121.62 and 8,240.93 MiB at 20
+/// and 22 slots), with pipeline parallelism on or off and at every
+/// context. Its partial-offload load at 1,048,576 tokens kept all 42 layer
+/// slots on the GPUs but moved 3.27 GiB of tensors to the host, so the
+/// spill shows only in the rows: the GPUs together short of the weights,
+/// and the host above the file bytes. Nothing reads a layer count, and the
+/// evidence names the GPUs.
+#[test]
+fn the_two_gpu_qualifications_reports_read_as_its_loads_landed() {
+    let host_full = 12_060_602_368;
+    for (counts, gpus) in [
+        ([20, 22], [8_516_134_144, 8_641_242_368]),
+        ([21, 21], [8_906_873_600, 8_250_502_912]),
+    ] {
+        let report = qualification_report(gpus, host_full);
+        assert_eq!(
+            check(&split(&counts, None), report.as_ref(), Some(gib(0.55)), &[]),
+            Verdict::Full,
+            "{counts:?}"
+        );
+        // Each GPU held its share to the planned bytes, within the 30,720
+        // bytes the router counts above the pinned weights.
+        for (share, measured) in split_shares(&counts).into_iter().zip(gpus) {
+            assert!(measured >= share && measured - share < 32 * 1024);
+        }
+    }
+
+    // Partial offload: llama.cpp's fit decides the shares, so only the
+    // GPUs' total and the host row are checked.
+    let fit = qualification_report([8_128_079_360, 5_519_647_744], 15_570_251_776);
+    let mut partial = split(&[20, 22], None);
+    for gpu in &mut partial.split.as_mut().unwrap().gpus {
+        gpu.model_bytes = None;
+    }
+    let verdict = check(&partial, fit.as_ref(), Some(gib(0.55)), &[]);
+    let Verdict::Spilled(evidence) = verdict else {
+        panic!("{verdict:?}")
+    };
+    assert!(matches!(evidence, Evidence::GpuShort { split: true, .. }));
+    assert_eq!(
+        evidence.to_string(),
+        "the router reports 13,015 MiB of weights on the GPUs; full offload puts at least \
+         16,198 MiB there"
+    );
+    // Its host row alone also reads as the spill: 3,509,649,408 bytes
+    // above full offload's.
+    assert_eq!(15_570_251_776 - host_full, 3_509_649_408);
+    let host_only = qualification_report([8_516_134_144, 8_641_242_368], 15_570_251_776);
+    assert!(matches!(
+        check(&partial, host_only.as_ref(), Some(gib(0.55)), &[]),
+        Verdict::Spilled(Evidence::HostOver { .. })
+    ));
+    // A one-GPU load short on the GPU still says so in the singular.
+    let one = report(gib(15.5), 12_060_602_368);
+    let Verdict::Spilled(evidence) = classify(EXPECTED, one, Some(gib(0.55)), None) else {
+        panic!("a one-GPU spill")
+    };
+    assert_eq!(
+        evidence.to_string(),
+        "the router reports 15,872 MiB of weights on the GPU; full offload puts at least \
+         16,198 MiB there"
+    );
+}
+
 #[test]
 fn the_split_rules_have_their_own_identity() {
     // A launch on several GPUs folds this text into its capacity preset

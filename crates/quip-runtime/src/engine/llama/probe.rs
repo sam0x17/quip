@@ -780,6 +780,7 @@ impl LlamaOracle {
 
     fn placement_message(&self, verdict: &Verdict) -> String {
         let model = &self.router.model_id;
+        let gpu = self.placement.expectation().gpu_noun();
         match verdict {
             Verdict::Spilled(
                 evidence @ (Evidence::DeviceShort { .. } | Evidence::DeviceVramShort { .. }),
@@ -787,10 +788,10 @@ impl LlamaOracle {
                 format!("llama.cpp put part of {model} on the CPU: {evidence}")
             }
             Verdict::Spilled(evidence) => format!(
-                "llama.cpp loaded {model} with part of it on the CPU instead of the GPU ({evidence})"
+                "llama.cpp loaded {model} with part of it on the CPU instead of the {gpu} ({evidence})"
             ),
             Verdict::Unknown(evidence) => format!(
-                "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU ({evidence})"
+                "Quip could not confirm that llama.cpp loaded {model} entirely on the {gpu} ({evidence})"
             ),
             Verdict::Full | Verdict::FellBack => String::new(),
         }

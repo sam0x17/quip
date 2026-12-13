@@ -1061,11 +1061,14 @@ removes the table. `quip settings set` changes every key:
   the free GPU memory spills part of the model to the CPU and is kept, with
   a notice in status and the TUI that replies at that context may be
   slower, instead of being unloaded while the request waits for GPU memory.
-  The next load after an idle unload tries the GPU again. A
-  `context_tokens` pin may then exceed the measurement. Every probe measures
-  the ceiling entirely on the GPU whatever the setting says, so the preset
-  digest that names a receipt's backend build leaves it out, and changing it
-  keeps the receipt.
+  The next load after an idle unload tries the GPU again. On a split across
+  several GPUs the notice and its evidence name the GPUs: llama.cpp's fit
+  may keep every layer on them and move tensors to the host instead, which
+  shows only as the GPUs' weights short of full offload and the host's
+  above it. A `context_tokens` pin may then exceed the measurement. Every
+  probe measures the ceiling entirely on the GPU whatever the setting says,
+  so the preset digest that names a receipt's backend build leaves it out,
+  and changing it keeps the receipt.
 - `gpus`, managed llama.cpp on Linux: the GPUs the model may use. Left out,
   or `"all"`, it is every GPU that can run the model, including one added
   later; otherwise it is a list of 1 to 16 NVIDIA GPU UUIDs in lowercase,

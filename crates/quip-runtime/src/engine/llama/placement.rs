@@ -302,6 +302,9 @@ pub(super) enum Evidence {
     GpuShort {
         reported: u64,
         minimum: u64,
+        /// The weights are split across several GPUs, whose rows the
+        /// report sums.
+        split: bool,
     },
     /// One GPU of a split holds less than its share of the weights.
     DeviceShort {
@@ -351,10 +354,16 @@ impl fmt::Display for Evidence {
                 mib(reported),
                 grouped(share.div_ceil(MIB))
             ),
-            Self::GpuShort { reported, minimum } => write!(
+            Self::GpuShort {
+                reported,
+                minimum,
+                split,
+            } => write!(
                 f,
-                "the router reports {} MiB of weights on the GPU; full offload puts at least {} MiB there",
+                "the router reports {} MiB of weights on the {}; full offload puts at least {} MiB \
+                 there",
                 mib(reported),
+                if split { "GPUs" } else { "GPU" },
                 mib(minimum)
             ),
             Self::HostOver { reported, maximum } => write!(
@@ -445,6 +454,12 @@ impl Expectation {
         }
     }
 
+    /// The GPU, or for a split the GPUs, as a message names where the
+    /// weights belong.
+    pub fn gpu_noun(&self) -> &'static str {
+        if self.split.is_some() { "GPUs" } else { "GPU" }
+    }
+
     /// The GPUs of the launch, whose rows its memory report carries.
     pub fn gpus(&self) -> usize {
         self.split
@@ -478,6 +493,7 @@ impl Expectation {
             Err(Evidence::GpuShort {
                 reported: report.gpu_model(),
                 minimum: weights.minimum_gpu(),
+                split: self.split.is_some(),
             })
         } else if report.host_model() > weights.maximum_host() {
             Err(Evidence::HostOver {

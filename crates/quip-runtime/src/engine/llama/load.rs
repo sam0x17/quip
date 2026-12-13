@@ -912,6 +912,7 @@ impl Loader {
     /// keeps.
     fn kept_message(&self, verdict: &Verdict) -> String {
         let model = &self.router.model_id;
+        let gpu = self.gpu_noun();
         let what = match verdict {
             Verdict::Spilled(
                 evidence @ (Evidence::DeviceShort { .. } | Evidence::DeviceVramShort { .. }),
@@ -922,20 +923,29 @@ impl Loader {
                 format!("llama.cpp loaded {model} with part of it on the CPU ({evidence})")
             }
             Verdict::Unknown(evidence) => format!(
-                "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU \
+                "Quip could not confirm that llama.cpp loaded {model} entirely on the {gpu} \
                  ({evidence})"
             ),
             Verdict::Full | Verdict::FellBack => unreachable!("a full load needs no notice"),
         };
         format!(
             "{what}. allow_partial_offload keeps the load, so replies at the {}-token context \
-             may be slower; the next load after an idle unload tries the GPU again.",
+             may be slower; the next load after an idle unload tries the {gpu} again.",
             grouped(u64::from(self.context_tokens))
         )
     }
 
+    /// The GPU, or for a load split across several GPUs the GPUs, as the
+    /// placement messages name them.
+    fn gpu_noun(&self) -> &'static str {
+        self.offload
+            .as_ref()
+            .map_or("GPU", |offload| offload.placement.expectation().gpu_noun())
+    }
+
     fn placement_message(&self, verdict: &Verdict, unloaded: bool) -> String {
         let model = &self.router.model_id;
+        let gpu = self.gpu_noun();
         let action = if unloaded {
             "Quip unloaded it"
         } else {
@@ -949,11 +959,11 @@ impl Loader {
                 self.hint()
             ),
             Verdict::Spilled(evidence) => format!(
-                "llama.cpp loaded {model} with part of it on the CPU instead of the GPU ({evidence}), so {action}{}",
+                "llama.cpp loaded {model} with part of it on the CPU instead of the {gpu} ({evidence}), so {action}{}",
                 self.hint()
             ),
             Verdict::Unknown(evidence) => format!(
-                "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU ({evidence}), so {action}"
+                "Quip could not confirm that llama.cpp loaded {model} entirely on the {gpu} ({evidence}), so {action}"
             ),
             Verdict::Full | Verdict::FellBack => unreachable!("a full load needs no message"),
         }
