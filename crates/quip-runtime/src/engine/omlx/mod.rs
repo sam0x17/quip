@@ -333,7 +333,7 @@ impl OmlxEngine {
             Err(error) => return Err(error.into()),
         }
         let control = Control::new(address, &prepared.api_key)?;
-        let child = command.kill_on_drop(true).spawn()?;
+        let child = quip_types::spawning::exclusive(|| command.kill_on_drop(true).spawn())?;
         let pid = child.id().ok_or(OmlxError::StartupExit)?;
         let mut engine = Self {
             child,

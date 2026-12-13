@@ -544,6 +544,10 @@ async fn a_refused_endpoint_refuses_until_a_server_takes_its_port() {
         assert!(endpoint.ends_with("/v1/chat/completions"), "{endpoint}");
         let address = url_address(&endpoint);
         match TcpStream::connect(address).await {
+            // A listener can take the released port and close it during
+            // connect. A reset proves nothing about refusal. Try another
+            // port, still requiring a refusal and a successful round trip.
+            Err(error) if error.kind() == ErrorKind::ConnectionReset && attempt < 3 => continue,
             Err(error) => assert_eq!(error.kind(), ErrorKind::ConnectionRefused),
             // A parallel test or another process bound the released port
             // before the probe; try a new one.

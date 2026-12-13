@@ -17,11 +17,13 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{fs::OpenOptionsExt, process::CommandExt},
+        unix::fs::OpenOptionsExt,
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Stdio,
 };
+
+use tokio::process::{Child, Command};
 
 /// The internal command a job's spooler runs as.
 pub const JOB_SPOOL_COMMAND: &str = "__job-spool";
@@ -96,6 +98,7 @@ pub(crate) fn start(
     rustix::io::ioctl_fionbio(&reader, false)?;
     let spooler = super::spawning::exclusive(|| {
         Command::new(helper)
+            .kill_on_drop(false)
             .arg(JOB_SPOOL_COMMAND)
             .arg(limit.to_string())
             .env_clear()
@@ -339,8 +342,9 @@ mod tests {
 
     /// The same when the spooler cannot start: no spooler holds the lock, so
     /// nothing else should.
-    #[test]
-    fn a_spooler_that_cannot_start_leaves_the_spool_unlocked_while_a_starting_process_shares_it() {
+    #[tokio::test]
+    async fn a_spooler_that_cannot_start_leaves_the_spool_unlocked_while_a_starting_process_shares_it()
+     {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("job.out");
         let (reader, _writer) = io::pipe().unwrap();

@@ -80,7 +80,16 @@ async fn an_untested_version_calibrates_once_and_runs_with_a_notice() {
     let codex = fake.codex(UNTESTED, "text");
     let pipe = pipe_with_codex(&fake, &codex);
     let provider = CodexPipeProvider::new(Arc::clone(&pipe), fake.settings(PROVIDER));
-    assert_eq!(answered(&provider).await, ["Hello", " from Codex."]);
+    let mut waits = Vec::new();
+    let mut stream = provider
+        .stream_with_version_wait(hello(), |state| waits.push(state))
+        .await
+        .unwrap();
+    assert_eq!(waits, [true, false]);
+    let (events, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    assert_eq!(texts(&events), ["Hello", " from Codex."]);
+    drop(stream);
     assert_eq!(
         pipe.take_notices(),
         [PipeNotice::UntestedVersion {
@@ -106,7 +115,14 @@ async fn an_untested_version_calibrates_once_and_runs_with_a_notice() {
     assert!(!fake.home().join("config.toml").exists());
 
     // The verdict holds for the pipe: no other run, no second notice.
-    assert_eq!(answered(&provider).await, ["Hello", " from Codex."]);
+    let mut stream = provider
+        .stream_with_version_wait(hello(), |_| panic!("cached verdict waited"))
+        .await
+        .unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    assert_eq!(texts(&events), ["Hello", " from Codex."]);
+    drop(stream);
     assert_eq!(pipe.take_notices(), []);
     assert_eq!(app_servers(&fake), 1);
 

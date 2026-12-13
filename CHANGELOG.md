@@ -1013,6 +1013,12 @@ journal format or the library APIs.
 
 ### Fixed
 
+- The Codex pipe now gives Codex a minute to report a connection failure
+  during calibration. Versions 0.177.3 and 0.177.4 passed the offline
+  checks. Longer checks show `Checking Codex compatibility`.
+- Detached jobs wait for their output helper to finish writing. Engine and
+  provider starts share the lock that prevents other processes from
+  inheriting a tool's output pipe on macOS.
 - The picker that `quip resume`, `-r` and `/resume` open reads what its rows
   show of each chat (the first prompt, message count, run, goal, sub-agent
   and mail badges) for up to 100 chats in one request, where it asked for

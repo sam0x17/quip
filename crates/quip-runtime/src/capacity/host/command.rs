@@ -36,14 +36,16 @@ pub(crate) fn run_within<S: AsRef<OsStr>>(
     args: &[S],
     limit: Duration,
 ) -> io::Result<String> {
-    let mut child = Command::new(executable)
-        .env_clear()
-        .env("LANG", "C")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child = quip_types::spawning::exclusive(|| {
+        Command::new(executable)
+            .env_clear()
+            .env("LANG", "C")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    })?;
     let deadline = Instant::now() + limit;
     let timed_out = || {
         io::Error::new(

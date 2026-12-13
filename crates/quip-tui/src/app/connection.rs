@@ -98,6 +98,7 @@ impl App {
             TurnWait::Engine => "Waiting for the engine".into(),
             TurnWait::Model if self.gpu_wait.is_some() => "Waiting for the GPU".into(),
             TurnWait::Model => "Loading the model".into(),
+            TurnWait::CodexCalibration => "Checking Codex compatibility".into(),
             TurnWait::Unknown => return None,
         };
         let elapsed = self
@@ -336,6 +337,15 @@ mod tests {
         );
         let dock = document(&mut app);
         assert!(dock.contains("Waiting for the engine… (0s"), "{dock}");
+        app.update(Update::Preview(preview_with(
+            &app,
+            Some(TurnWait::CodexCalibration),
+        )));
+        assert_eq!(
+            app.wait_progress().unwrap(),
+            "Checking Codex compatibility… (0s · escape to interrupt)"
+        );
+        assert!(document(&mut app).contains("Checking Codex compatibility…"));
         app.update(Update::Preview(preview_with(&app, None)));
         assert_eq!(app.wait_progress(), None);
         let dock = document(&mut app);
