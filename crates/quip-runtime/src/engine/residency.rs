@@ -24,7 +24,8 @@
 //! model stays resident and the requests waiting for another model end
 //! with the reason, which their turns show; the next one tries again.
 
-use quip_types::SessionId;
+use quip_agent::executor::name_route_wait;
+use quip_types::{SessionId, TurnWait};
 use std::{
     collections::HashMap,
     future::Future,
@@ -104,6 +105,9 @@ struct State {
     switching: bool,
     /// Admitted requests that have not ended, by model.
     active: HashMap<String, usize>,
+    /// A full-window request has the entire memory budget until its
+    /// inference lease drops, even on an engine with several aliases.
+    exclusive: bool,
     /// Requests waiting to be admitted, oldest first.
     waiting: Vec<Waiter>,
     /// Requests that waited for a model that could not load because the
@@ -118,6 +122,7 @@ struct State {
 
 struct Waiter {
     id: u64,
+    exclusive: bool,
     model: String,
     session: SessionId,
     since: Instant,
@@ -126,6 +131,7 @@ struct Waiter {
 /// What one waiting request does next.
 enum Step {
     Admitted,
+    Queued(u32),
     /// The resident model did not unload, so this request's model cannot
     /// load: the request ends with this state.
     Refused(String),
@@ -194,16 +200,22 @@ impl Residency {
         self.state.lock().expect("residency mutex")
     }
 
+    #[cfg(test)]
+    async fn admit(self: &Arc<Self>, model: &str, session: SessionId) -> Result<Admission, String> {
+        self.admit_window(model, session, false).await
+    }
+
     /// Wait until a request of `session` for `model` may be sent, unloading
     /// another model when it is its turn. The admission lasts until the
     /// returned value drops, which the request keeps until its reply ends.
     /// Dropping this future gives up the request's place. The error is the
     /// state the request's turn shows when the loaded model would not
     /// unload, so `model` could not load.
-    pub(crate) async fn admit(
+    pub(crate) async fn admit_window(
         self: &Arc<Self>,
         model: &str,
         session: SessionId,
+        exclusive: bool,
     ) -> Result<Admission, String> {
         let id = {
             let mut state = self.lock();
@@ -211,6 +223,7 @@ impl Residency {
             state.next_waiter += 1;
             state.waiting.push(Waiter {
                 id,
+                exclusive,
                 model: model.to_owned(),
                 session,
                 since: Instant::now(),
@@ -225,7 +238,12 @@ impl Residency {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.step(id) {
+            let step = self.step(id);
+            name_route_wait(match &step {
+                Step::Queued(ahead) => TurnWait::Queued { ahead: *ahead },
+                _ => TurnWait::Model,
+            });
+            match step {
                 Step::Admitted => {
                     place.id = None;
                     // Other requests for the same model may follow it in.
@@ -241,7 +259,7 @@ impl Residency {
                     return Err(state);
                 }
                 Step::Unload(model) => self.spawn_unload(model),
-                Step::Wait(None) => notified.await,
+                Step::Wait(None) | Step::Queued(_) => notified.await,
                 Step::Wait(Some(deadline)) => {
                     tokio::select! {
                         () = notified => {}
@@ -264,6 +282,19 @@ impl Residency {
         let Some(position) = state.waiting.iter().position(|waiter| waiter.id == id) else {
             return Step::Wait(None);
         };
+        // Only the prefix before the first exclusive request may batch.
+        // At the head it drains the active calls and runs alone. A younger
+        // request for another model cannot force that prefix to drain or
+        // it could prevent the head from being admitted at all.
+        let barrier = state.waiting.iter().position(|waiter| waiter.exclusive);
+        let exclusive = state.waiting[position].exclusive;
+        if state.exclusive
+            || barrier.is_some_and(|first| position > first)
+            || (exclusive && (position != 0 || !state.active.is_empty()))
+        {
+            return Step::Queued(u32::try_from(position).unwrap_or(u32::MAX));
+        }
+        let batch = barrier.unwrap_or(state.waiting.len()).max(1);
         let now = Instant::now();
         let (model, session) = {
             let waiter = &state.waiting[position];
@@ -274,11 +305,13 @@ impl Residency {
             state
                 .waiting
                 .iter()
+                .take(batch)
                 .find(|waiter| state.resident.as_deref() != Some(waiter.model.as_str()))
                 .map(|waiter| (waiter.model.clone(), waiter.since))
         };
         let admit = |state: &mut State| {
             state.waiting.remove(position);
+            state.exclusive = exclusive;
             *state.active.entry(model.clone()).or_default() += 1;
             state.resident = Some(model.clone());
             state.recent.remove(&session);
@@ -413,6 +446,9 @@ impl Residency {
                 if *count == 0 {
                     state.active.remove(model);
                 }
+            }
+            if state.active.is_empty() {
+                state.exclusive = false;
             }
             if state.resident.as_deref() == Some(model) {
                 let now = Instant::now();

@@ -3828,6 +3828,29 @@ mod tests {
     }
 
     #[test]
+    fn home_returns_to_a_smaller_automatic_window_after_a_full_context_request() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.models[0].local = Some(Default::default());
+        state.models[0].context = Some(quip_types::ModelContext {
+            choices: vec![32_768, 131_072, 1_048_576],
+            default: 131_072,
+            reason: "Measured on this host".into(),
+        });
+        state.preferences.context_tokens = Some(1_048_576);
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
+        assert!(panel_text(&app, 120).contains("●1.0M (pinned)"));
+        app.key(key(KeyCode::Home, KeyModifiers::NONE), &actions);
+        let text = panel_text(&app, 120);
+        assert!(text.contains("●131k (auto)"), "{text}");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert_eq!(sent_change(&mut messages), ChatModelChange::Context(None));
+    }
+
+    #[test]
     fn context_home_selects_auto_and_a_conflict_keeps_the_panel_open() {
         let mut app = attached();
         let mut state = model_state(&app);

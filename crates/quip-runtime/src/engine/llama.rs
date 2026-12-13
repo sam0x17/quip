@@ -331,6 +331,29 @@ impl Router {
         self.verify()?;
         self.control.model_state(&self.model_id).await
     }
+
+    /// The worker reports its per-slot context in /props. The model list
+    /// only exposes the training limit without the probe's memory flag.
+    async fn full_slot(&self) -> Result<bool, LlamaError> {
+        #[derive(Deserialize)]
+        struct Properties {
+            total_slots: u32,
+            default_generation_settings: Generation,
+        }
+        #[derive(Deserialize)]
+        struct Generation {
+            n_ctx: u64,
+        }
+        self.verify()?;
+        let bytes = self
+            .control
+            .get(&format!("/props?model={}&autoload=false", self.model_id))
+            .await?;
+        let props: Properties =
+            serde_json::from_slice(&bytes).map_err(|_| LlamaError::InvalidStatus)?;
+        Ok(props.total_slots == 1
+            && props.default_generation_settings.n_ctx == quip_types::FULL_CONTEXT_TOKENS)
+    }
 }
 
 impl LlamaEngine {
@@ -340,6 +363,27 @@ impl LlamaEngine {
     }
 
     async fn launch(config: LlamaConfig, device: Option<GpuDevice>) -> Result<Self, LlamaError> {
+        let host_floor = if device.is_some()
+            && config.allow_partial_offload
+            && u64::from(config.context_tokens) == quip_types::FULL_CONTEXT_TOKENS
+        {
+            let overhead = config
+                .overhead
+                .ok_or(LlamaError::Invalid("missing 1M memory estimate"))?;
+            let files = fs::metadata(&config.weights)?
+                .len()
+                .checked_add(fs::metadata(&config.projector)?.len())
+                .ok_or(LlamaError::Invalid("invalid 1M model file sizes"))?;
+            Some(
+                crate::capacity::probe::measure::full_window_host_bytes(
+                    files,
+                    overhead.bytes(quip_types::FULL_CONTEXT_TOKENS),
+                )
+                .map_err(LlamaError::Invalid)?,
+            )
+        } else {
+            None
+        };
         let Prepared {
             command,
             api_key,
@@ -388,7 +432,8 @@ impl LlamaEngine {
             offload,
             load::LOAD_TIMING,
         )
-        .with_health(config.health.clone(), config.allow_partial_offload);
+        .with_health(config.health.clone(), config.allow_partial_offload)
+        .with_host_floor(host_floor);
         let mut engine = Self {
             child,
             gate: Arc::new(LlamaGate {
@@ -610,7 +655,7 @@ impl Spawned {
         command.arg("--port").arg(address.port().to_string());
 
         drop(reservation);
-        let child = command.spawn()?;
+        let child = quip_types::spawning::exclusive(|| command.spawn())?;
         let pid = child.id().ok_or(LlamaError::StartupExit)?;
         let owned: ListenerCheck = Arc::new(move || owns_listener(pid, address).unwrap_or(false));
         Ok(Self {

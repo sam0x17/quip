@@ -9,6 +9,7 @@
 //! [`crate::engine::llama::LlamaOracle`] through a [`RecallSession`].
 
 mod linux;
+pub(crate) use linux::{check_full_window_memory, full_window_host_bytes};
 mod mac;
 
 pub use linux::{LinuxMeasurement, LinuxProbeInputs, partial_offload_context};
@@ -49,6 +50,8 @@ pub struct Loaded {
     pub guard_ceiling_bytes: Option<u64>,
     /// The llama.cpp worker and its verified placement.
     pub worker_pid: Option<u32>,
+    /// Context allocated by the running llama.cpp worker, from memory.effective.
+    pub effective_context_tokens: Option<u64>,
     pub placement: Option<PlacementFacts>,
 }
 
@@ -59,6 +62,7 @@ impl From<OmlxLoad> for Loaded {
             warmup: load.warmup,
             guard_ceiling_bytes: load.guard_ceiling_bytes,
             worker_pid: None,
+            effective_context_tokens: None,
             placement: None,
         }
     }
@@ -71,6 +75,7 @@ impl From<LlamaLoad> for Loaded {
             warmup: load.warmup,
             guard_ceiling_bytes: None,
             worker_pid: load.worker_pid,
+            effective_context_tokens: load.memory.effective.map(|worker| worker.context_tokens),
             placement: Some(load.placement),
         }
     }

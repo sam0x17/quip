@@ -357,3 +357,36 @@ fn a_device_pin_and_an_automatic_validation_follow_the_measured_card() {
     assert!(evaluate(&pinned, &memory).is_err());
     assert!(evaluate(&pinned, &other).is_ok());
 }
+
+#[test]
+fn an_agent_only_copy_cannot_evade_the_validation_or_health_limit() {
+    let host = profile("omlx");
+    let mut spec = plan(1, Memory::Resident);
+    spec.copies.push(CopySpec {
+        role: Role::Agents,
+        ..spec.copies[0].clone()
+    });
+    spec.copies[0].role = Role::Main;
+    spec.copies[0].pool_tokens = Some(131_072);
+    let mut memory = mac_memory(1, Memory::Resident, 3_000_000);
+    let MemoryBudget::Mac(mac) = &mut memory else {
+        unreachable!()
+    };
+    mac.copies.push(mac.copies[0].clone());
+    let mut data = measurements(&host, &spec);
+    let check = |stats: &Measurements, cap| {
+        let candidate = Candidate::new(&host, spec.clone(), &memory, stats).unwrap();
+        assert_eq!(candidate.evaluation().largest_single, 131_072);
+        assert_eq!(candidate.evaluation().largest_routable, FULL_CONTEXT_TOKENS);
+        let candidates = [candidate];
+        let selected = select(&host, &candidates, &Default::default(), cap);
+        assert!(selected.full_context.is_none());
+        selected.recommended.is_some()
+    };
+    assert!(check(&data, None));
+    assert!(!check(&data, Some(131_072)));
+    data.full_context = None;
+    assert!(!check(&data, None));
+    data.validated_window = 131_072;
+    assert!(!check(&data, None));
+}

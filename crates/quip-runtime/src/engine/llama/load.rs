@@ -287,6 +287,7 @@ pub(super) struct Loader {
     /// `allow_partial_offload`: keep a degraded load instead of unloading
     /// it.
     keep_partial: bool,
+    host_floor: Option<u64>,
 }
 
 impl Loader {
@@ -308,7 +309,13 @@ impl Loader {
             state: Mutex::default(),
             health: None,
             keep_partial: false,
+            host_floor: None,
         }
+    }
+
+    pub fn with_host_floor(mut self, floor: Option<u64>) -> Self {
+        self.host_floor = floor;
+        self
     }
 
     /// Report degraded loads to `health`, and with `keep_partial` keep
@@ -454,9 +461,26 @@ impl Loader {
                     }
                     // Even a loaded model never competes with another
                     // compute job.
+                    let full_window =
+                        u64::from(self.context_tokens) == quip_types::FULL_CONTEXT_TOKENS;
                     return Ok(match self.admit(None, None, dispatch).await? {
                         Admit::Wait(message) => Pass::Wait(message),
-                        Admit::Go(_) => Pass::Ready,
+                        Admit::Go(Some(gpu)) if full_window && gpu.free_mib < RESERVE_MIB => {
+                            return Err(LoadError::Host(format!(
+                                "The 1M window needs {RESERVE_MIB} MiB free on the GPU after loading. Only {} MiB remain.",
+                                gpu.free_mib
+                            )));
+                        }
+                        Admit::Go(_) => {
+                            // Recheck even a previously verified worker. The
+                            // profile was qualified by a separate process.
+                            if full_window && !self.router.full_slot().await.unwrap_or(false) {
+                                return Err(LoadError::Host(
+                                    "The loaded llama.cpp worker did not confirm one 1,048,576-token slot. Run quip probe --full-context before retrying.".into(),
+                                ));
+                            }
+                            Pass::Ready
+                        }
                     });
                 }
                 Some(ModelState::Failed { exit_code }) if requested.is_some() => {
@@ -492,6 +516,13 @@ impl Loader {
                     {
                         Admit::Wait(message) => return Ok(Pass::Wait(message)),
                         Admit::Go(gpu) => admitted = gpu,
+                    }
+                    if let Some(floor) = self.host_floor {
+                        crate::capacity::probe::measure::check_full_window_memory(
+                            floor,
+                            admitted.as_ref().map(|gpu| gpu.available_ram_kib),
+                        )
+                        .map_err(LoadError::Host)?;
                     }
                     requests += 1;
                     state.worker = None;

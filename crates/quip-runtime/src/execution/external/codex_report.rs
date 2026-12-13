@@ -1287,27 +1287,19 @@ mod tests {
         };
         // Tested for both paths: no line.
         assert_eq!(cli("0.175.0").drift(), None);
-        // Tested for the configuration, not the pipe.
-        assert_eq!(
-            cli("0.177.3").drift().as_deref(),
-            Some(
-                "0.177.3: configuration reading tested on 0.175.0, 0.177.3; the Codex pipe \
-                 was tested on 0.175.0 and calibrates 0.177.3 before its first step"
-            )
-        );
+        assert_eq!(cli("0.177.3").drift(), None);
         // Between two tested versions is untested too.
         assert_eq!(
             cli("0.176.2").drift().as_deref(),
             Some(
                 "0.176.2 is untested (configuration reading tested on 0.175.0, 0.177.3); the \
-                 Codex pipe was tested on 0.175.0 and calibrates 0.176.2 before its first step"
+                 Codex pipe was tested on 0.175.0, 0.177.3, 0.177.4 and calibrates 0.176.2 before its first step"
             )
         );
-        assert!(
-            cli("0.177.4")
-                .drift()
-                .unwrap()
-                .starts_with("0.177.4 is newer than the tested 0.177.3; ")
+        // The pipe gate alone doesn't qualify configuration reading.
+        assert_eq!(
+            cli("0.177.4").drift().as_deref(),
+            Some("0.177.4 is newer than the tested 0.177.3")
         );
         assert_eq!(
             cli("0.169.0")

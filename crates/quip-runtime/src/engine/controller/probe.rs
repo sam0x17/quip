@@ -848,7 +848,7 @@ impl ProbeHost for DaemonHost {
             CapacityStart::Idle => loop {
                 routes.idle().await;
                 routes.close_dispatch();
-                if routes.is_idle() {
+                if routes.drain_ready() {
                     break;
                 }
                 routes.open_dispatch();
@@ -863,6 +863,13 @@ impl ProbeHost for DaemonHost {
         let (wait, cancel) = (self.wait, self.cancel.clone());
         let managed = self.managed();
         let routes = managed.routes.clone();
+        // The controller cannot reload the engine for a queued turn
+        // while this probe holds it. Recheck under the transition lock.
+        if routes.window_check().is_some() {
+            return Err(ProductionError::Busy(
+                "A chat needs the 1M profile. Retry the probe after it finishes.".into(),
+            ));
+        }
         if managed.process.is_none() {
             routes.revoke();
             return Ok(());

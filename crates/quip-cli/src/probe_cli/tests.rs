@@ -988,7 +988,12 @@ fn full_context_requires_exact_input_and_the_entire_reply_budget() {
     // An older daemon can propose a perfectly valid ordinary receipt
     // after ignoring the trial flag. Only a deep validation can succeed.
     use quip_runtime::capacity::{ProbeStep, ProbeStepKind, ProbeStepOutcome};
+    report.profile.host = quip_runtime::capacity::fingerprint(&report.host_facts);
     assert!(check_full_context(&report).is_err());
+    let mut load = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
+    load.context_tokens = Some(quip_types::FULL_CONTEXT_TOKENS);
+    load.effective_context_tokens = Some(quip_types::FULL_CONTEXT_TOKENS);
+    report.steps.push(load.clone());
     let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
     step.context_tokens = Some(1_048_576);
     step.prompt_tokens = Some(32_768);
@@ -1017,6 +1022,17 @@ fn full_context_requires_exact_input_and_the_entire_reply_budget() {
         report.steps.push(step.clone());
         assert_eq!(check_full_context(&report).is_ok(), pass);
     }
+    report.profile.host.push('0');
+    assert!(check_full_context(&report).is_err());
+    report.profile.host = quip_runtime::capacity::fingerprint(&report.host_facts);
+    for effective in [None, Some(1_020_000)] {
+        load.effective_context_tokens = effective;
+        report.steps.push(load.clone());
+        report.steps.push(step.clone());
+        assert!(check_full_context(&report).is_err());
+    }
+    load.effective_context_tokens = Some(quip_types::FULL_CONTEXT_TOKENS);
+    report.steps.push(load);
     step.outcome = ProbeStepOutcome::RecallFailed;
     report.steps.push(step);
     assert!(check_full_context(&report).is_err());

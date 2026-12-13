@@ -278,6 +278,7 @@ impl ProbeSession for MacSession {
             warmup: answer(11_264, true, script.prefill, script.decode),
             guard_ceiling_bytes: Some(99 * GIB),
             worker_pid: None,
+            effective_context_tokens: None,
             placement: None,
         })
     }
@@ -393,6 +394,10 @@ struct LinuxScript {
     /// that does not fit the GPU with part of the model on the CPU.
     partial_offload: bool,
     available_gib: u64,
+    /// What the loaded worker reports when asked for the model limit.
+    full_window: Option<u64>,
+    /// Free GPU memory at warmup, before the post-load sample.
+    warmup_free_mib: Option<u64>,
     short_spill: bool,
     /// Decode of a load partly on the CPU, near the start and at depth, as
     /// a share of the same on the GPU.
@@ -439,6 +444,8 @@ impl Default for LinuxScript {
             ask_twists: Vec::new(),
             partial_offload: false,
             available_gib: 48,
+            full_window: Some(MODEL_LIMIT),
+            warmup_free_mib: None,
             short_spill: false,
             spilled_decode_percent: 60,
         }
@@ -480,14 +487,17 @@ impl Sampler for LinuxSampler {
     }
 
     fn sample(&mut self) -> LinuxSample {
-        let world = lock(&self.0);
+        let mut world = lock(&self.0);
         world.clock.advance(Duration::from_secs(1));
         let idle = world.script.idle_free_mib * MIB;
         let used = world.worker_vram.unwrap_or(0);
+        let warmup = world
+            .worker_vram
+            .and_then(|_| world.script.warmup_free_mib.take());
         LinuxSample {
             at: world.clock.now(),
             gpu: Some(GpuSample {
-                free_mib: Some(idle.saturating_sub(used) / MIB),
+                free_mib: Some(warmup.unwrap_or(idle.saturating_sub(used) / MIB)),
                 utilization_percent: Some(0),
                 owned: world
                     .worker_vram
@@ -570,6 +580,11 @@ impl ProbeSession for Router {
         apply(twist, &clock, &cancel).await;
         let mut world = lock(&self.0);
         let context = world.running.expect("a router runs");
+        let effective_context_tokens = if context == MODEL_LIMIT {
+            world.script.full_window
+        } else {
+            Some(context)
+        };
         if world.script.foreign_at_load == Some(world.loads.len()) {
             world.foreign = true;
         }
@@ -596,6 +611,7 @@ impl ProbeSession for Router {
                 warmup: answer(11_264, true, 7_000.0, shallow),
                 guard_ceiling_bytes: None,
                 worker_pid: Some(WORKER_PID),
+                effective_context_tokens,
                 placement: Some(placement(PlacementVerdict::Spilled)),
             });
         }
@@ -619,6 +635,7 @@ impl ProbeSession for Router {
             warmup: answer(11_264, true, 7_000.0, shallow),
             guard_ceiling_bytes: None,
             worker_pid: Some(WORKER_PID),
+            effective_context_tokens,
             placement,
         })
     }
@@ -3158,6 +3175,62 @@ fn full_window_needs_measured_backend_usage_within_both_bounds() {
 }
 
 #[tokio::test]
+async fn a_temporary_gpu_reserve_shortfall_during_warmup_stops_the_full_context_trial() {
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        available_gib: 60,
+        warmup_free_mib: Some(1_023),
+        ..Default::default()
+    });
+    let mut trial = request("worker-reserve", linux_target());
+    trial.mode = ProbeMode::FullContext;
+    let run = probe_run(
+        &state,
+        Production::default(),
+        trial,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert!(run.outcome.detail.unwrap().contains("1,024 MiB reserve"));
+    assert!(lock(&probe.world).asks.is_empty());
+    assert!(run.outcome.report.is_none());
+}
+
+#[tokio::test]
+async fn the_full_context_trial_requires_the_running_workers_entire_window_before_recall() {
+    // Even 1,020,000 tokens would fit this prompt and the short marker
+    // reply, while leaving too little room for the promised output.
+    for full_window in [None, Some(1_020_000), Some(MODEL_LIMIT + 1)] {
+        let (_root, state) = state();
+        let target = linux_target();
+        let mut probe = linux_probe(LinuxScript {
+            available_gib: 60,
+            full_window,
+            ..Default::default()
+        });
+        let mut trial = request("worker-window", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+        assert!(run.outcome.detail.unwrap().contains("llama.cpp worker"));
+        let world = lock(&probe.world);
+        assert_eq!(world.loads, [(MODEL_LIMIT, false)]);
+        assert!(world.asks.is_empty());
+        assert!(world.running.is_none());
+        assert!(target.full_window(&state).is_none());
+    }
+}
+
+#[tokio::test]
 async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_separate() {
     for (available_gib, fits, short_spill) in
         [(48, false, false), (60, true, false), (60, true, true)]
@@ -3211,7 +3284,33 @@ async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_
                 lock(&probe.world).asks,
                 [quip_types::FULL_CONTEXT_MAX_INPUT]
             );
-            assert!(report.unwrap().full_context_passed());
+            let mut report = report.unwrap();
+            assert!(report.full_context_passed());
+            for step in &report.steps {
+                assert_eq!(step.min_gpu_free_bytes, Some(GIB));
+                assert_eq!(step.min_host_available_bytes, Some(60 * GIB));
+            }
+            assert_eq!(report.steps[0].effective_context_tokens, Some(MODEL_LIMIT));
+            report.steps[0].effective_context_tokens = None;
+            assert!(!report.full_context_passed());
+            report.steps[0].effective_context_tokens = Some(1_020_000);
+            assert!(!report.full_context_passed());
+            assert_eq!(target.full_window(&state).unwrap().limit, MODEL_LIMIT);
+            let mut changed = target.clone();
+            changed.profile.host = fingerprint(&facts("other"));
+            assert!(changed.full_window(&state).is_none());
+            let mut changed = target.clone();
+            changed.profile.weights = "Q4_K_M".into();
+            assert!(changed.full_window(&state).is_none());
+            let mut changed = target.clone();
+            changed.profile.backend_revision.push_str(" updated");
+            assert!(changed.full_window(&state).is_none());
+            let mut changed = target.clone();
+            changed.gpus = crate::capacity::host::GpuFacts::Unknown;
+            assert!(changed.full_window(&state).is_none());
+            let mut changed = target.clone();
+            changed.model_limit = Some(131_072);
+            assert!(changed.full_window(&state).is_none());
         } else {
             assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
             assert!(
@@ -3290,6 +3389,8 @@ async fn mac_full_window_uses_one_ssd_engine_without_the_regular_search_or_an_in
             let report = report.unwrap();
             assert!(report.full_context_passed());
             assert!(report.profile.ple_ssd_offload);
+            let capacity = target.full_window(&state).unwrap();
+            assert_eq!((capacity.limit, capacity.instances), (MODEL_LIMIT, 1));
             assert!(run.outcome.candidate.is_none());
             assert!(run.outcome.proposal.is_none());
         }

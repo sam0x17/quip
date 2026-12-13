@@ -1561,3 +1561,87 @@ async fn allow_partial_offload_keeps_a_spilled_load_with_a_notice() {
     assert_unloaded(&harness, worker).await;
     assert_eq!(monitor.status(), None);
 }
+
+#[tokio::test]
+async fn full_window_checks_host_memory_before_loading_and_gpu_reserve_afterwards() {
+    let mut harness = Harness::gpu_sized(
+        SPILLED_RSS_KIB,
+        Some(full_offload_memory()),
+        timing(),
+        private_temp(),
+        quip_types::FULL_CONTEXT_TOKENS as u32,
+        Some(ESTIMATE),
+    )
+    .await;
+    harness.gate.loader.keep_partial = true;
+    harness.gate.loader.host_floor = Some(55 * 1024 * MIB);
+    harness
+        .fake
+        .with(|state| state.gpu.available_ram_kib = 54 * 1024 * 1024);
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.contains("available host memory"), "{error}");
+    assert_eq!(harness.fake.load_requests(), 0);
+    harness.fake.with(|state| {
+        state.gpu.available_ram_kib = 56 * 1024 * 1024;
+        state.gpu.idle_free_mib = WORKER_MIB + RESERVE_MIB - 1;
+    });
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.contains("1024 MiB free on the GPU"), "{error}");
+    assert_eq!(harness.fake.load_requests(), 1);
+    harness.fake.with(|state| state.gpu.idle_free_mib += 1);
+    let expected = quip_types::FULL_CONTEXT_TOKENS;
+    let properties = |slots: u32, window: u64| {
+        serde_json::json!({
+            "total_slots": slots,
+            "default_generation_settings": {"n_ctx": window}
+        })
+    };
+    for invalid in [
+        serde_json::Value::Null,
+        properties(1, expected - 1),
+        properties(2, expected),
+    ] {
+        harness.fake.with(|state| state.properties = invalid);
+        let error = harness.dispatch().await.unwrap_err();
+        assert!(error.contains("1,048,576-token slot"), "{error}");
+    }
+    harness
+        .fake
+        .with(|state| state.properties = properties(1, expected));
+    harness.dispatch().await.unwrap();
+    harness
+        .fake
+        .with(|state| state.properties = properties(1, 8192));
+    assert!(harness.dispatch().await.is_err());
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_resident_full_window_checks_the_worker_even_without_partial_offload() {
+    let expected = quip_types::FULL_CONTEXT_TOKENS;
+    let harness = Harness::gpu_sized(
+        FULL_RSS_KIB,
+        Some(full_offload_memory()),
+        timing(),
+        private_temp(),
+        expected as u32,
+        Some(ESTIMATE),
+    )
+    .await;
+    assert!(harness.gate.loader.host_floor.is_none());
+    harness.fake.with(|state| {
+        state.gpu.total_mib = Some(64 * 1024);
+        state.gpu.idle_free_mib = 63 * 1024;
+    });
+    assert!(!harness.gate.loader.keep_partial);
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.contains("1,048,576-token slot"), "{error}");
+    harness.fake.with(|state| {
+        state.properties = serde_json::json!({
+            "total_slots": 1,
+            "default_generation_settings": {"n_ctx": expected}
+        });
+    });
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}

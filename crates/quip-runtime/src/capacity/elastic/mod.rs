@@ -231,7 +231,10 @@ pub enum MemoryBudget {
 pub struct Evaluation {
     /// Memory available to the backend before per-request margins.
     pub pool_tokens: u64,
+    /// Largest window a root chat can use. This is the ranking metric.
     pub largest_single: u64,
+    /// Validation and health bounds cover agent-only copies as well.
+    pub largest_routable: u64,
     pub window_each: u64,
     pub agent_sequences: u8,
     pub child_window: u64,
@@ -305,6 +308,7 @@ fn gpu(copy: &CopySpec, memory: &GpuMemory) -> Result<Evaluation, String> {
     Ok(Evaluation {
         pool_tokens: tokens,
         largest_single: single,
+        largest_routable: single,
         window_each: each,
         agent_sequences: copy.sequences,
         child_window: (each / 1024) * 1024,
@@ -393,6 +397,11 @@ fn mac(plan: &CapacityPlan, memory: &MacMemory) -> Result<Evaluation, String> {
     Ok(Evaluation {
         pool_tokens: tokens,
         largest_single: single,
+        largest_routable: models
+            .iter()
+            .map(|model| model.window)
+            .max()
+            .unwrap_or_default(),
         window_each: each,
         agent_sequences: agents,
         child_window: child,

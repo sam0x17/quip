@@ -6,22 +6,6 @@ impl Store {
         load(&self.connection, id)
     }
 
-    /// A delegated full window follows the running plan. Only an explicit
-    /// user pin should ask the engine to change plans for a single chat.
-    pub fn chat_route_preferences(&self, id: SessionId) -> Result<ChatModelPreferences> {
-        let chat = session(&self.connection, id)?;
-        let mut preferences = load(&self.connection, id)?;
-        if chat.parent_id.is_some()
-            && preferences.context_tokens == Some(FULL_CONTEXT_TOKENS)
-            && agents::find_agent(&self.connection, id)?
-                .and_then(|agent| agent.context)
-                .is_some_and(|grant| grant.requested == ContextRequest::Full)
-        {
-            preferences.context_tokens = None;
-        }
-        Ok(preferences)
-    }
-
     pub fn set_chat_model_preferences(
         &mut self,
         id: SessionId,

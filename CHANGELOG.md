@@ -10,6 +10,14 @@ journal format or the library APIs.
 
 ### Added
 
+- The local context picker can pin a 1,048,576-token window to one chat.
+  Run `quip probe --full-context` to test a separate single-request
+  profile on the current host. Press End on the Context row of `/model`
+  to select 1M, or Home to return to automatic sizing. When a reload is
+  needed, other local requests queue until the usual engine returns.
+- The `agent_spawn` tool accepts `context` set to `default`, `full` or
+  a token count. The child receives a window on the current plan.
+
 - [Session RPC](docs/rpc.md) lets a host run a chat over JSONL with
   `quip rpc` or `quip --mode rpc`. Follow live messages, queue input,
   cancel work and reconnect to saved chats. Use `quip rpc --raw-ipc`
@@ -1013,6 +1021,12 @@ journal format or the library APIs.
 
 ### Fixed
 
+- The Codex pipe now gives Codex a minute to report a connection failure
+  during calibration. Versions 0.177.3 and 0.177.4 passed the offline
+  checks. Longer checks show `Checking Codex compatibility`.
+- Detached jobs wait for their output helper to finish writing. Engine and
+  provider starts share the lock that prevents other processes from
+  inheriting a tool's output pipe on macOS.
 - The picker that `quip resume`, `-r` and `/resume` open reads what its rows
   show of each chat (the first prompt, message count, run, goal, sub-agent
   and mail badges) for up to 100 chats in one request, where it asked for

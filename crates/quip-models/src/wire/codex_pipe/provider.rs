@@ -393,7 +393,40 @@ impl CodexPipeProvider {
     /// Dropping this future releases whatever it started: a thread whose
     /// start is answered later, and a turn whose start is.
     pub async fn stream(&self, request: CompletionRequest) -> Result<CodexPipeStream> {
-        self.stream_with(request, false).await
+        self.stream_with(request, false, &mut |_| {}).await
+    }
+
+    /// As [`Self::stream`], reporting a version check that lasts past the
+    /// preview grace period. The callback receives true while waiting and
+    /// false when the check ends, including on a refusal. Dropping this
+    /// future cancels the check and its progress together.
+    pub async fn stream_with_version_wait(
+        &self,
+        request: CompletionRequest,
+        mut waiting: impl FnMut(bool) + Send,
+    ) -> Result<CodexPipeStream> {
+        self.stream_with(request, false, &mut waiting).await
+    }
+
+    async fn version_check(
+        &self,
+        live: &Live,
+        waiting: &mut (dyn FnMut(bool) + Send),
+    ) -> Result<pipe::GateRun> {
+        let check =
+            self.pipe
+                .inner
+                .check_version(live, self.target(), self.settings.codex_path.as_deref());
+        tokio::pin!(check);
+        tokio::select! {
+            biased;
+            result = &mut check => return result,
+            () = tokio::time::sleep(Duration::from_millis(quip_types::TURN_WAIT_GRACE_MS)) => {}
+        }
+        waiting(true);
+        let result = check.await;
+        waiting(false);
+        result
     }
 
     /// [`Self::stream`], with every seal left out when `strip_seals`: the
@@ -402,6 +435,7 @@ impl CodexPipeProvider {
         &self,
         request: CompletionRequest,
         strip_seals: bool,
+        waiting: &mut (dyn FnMut(bool) + Send),
     ) -> Result<CodexPipeStream> {
         if !self.settings.catalog.lists(&self.settings.model) {
             return Err(unlisted(&self.settings.model));
@@ -451,9 +485,7 @@ impl CodexPipeProvider {
         let inner = &self.pipe.inner;
         let guard = inner.begin_step();
         let (live, _) = inner.connection().await.map_err(pipe_error)?;
-        let run = inner
-            .check_version(&live, self.target(), self.settings.codex_path.as_deref())
-            .await?;
+        let run = self.version_check(&live, waiting).await?;
         let degraded = run.raw_events == Some(false);
         let controls = self.controls(&projected, &live.connection);
         let step = Step {
@@ -492,7 +524,8 @@ impl CodexPipeProvider {
         } else {
             ThreadUse::PerStep
         };
-        self.fresh(step, items, &sizes, cwd, busy, used).await
+        self.fresh(step, items, &sizes, cwd, (busy, used), waiting)
+            .await
     }
 
     /// A step on a fresh thread. An MCP server that reports starting for
@@ -505,8 +538,8 @@ impl CodexPipeProvider {
         items: Vec<Value>,
         sizes: &[usize],
         cwd: PathBuf,
-        busy: Option<Busy>,
-        used: ThreadUse,
+        (busy, used): (Option<Busy>, ThreadUse),
+        waiting: &mut (dyn FnMut(bool) + Send),
     ) -> Result<CodexPipeStream> {
         let mut retried = false;
         let mut degraded = step.degraded;
@@ -518,15 +551,7 @@ impl CodexPipeProvider {
                     // decides whether the degrade path is allowed (CP
                     // §12.4).
                     self.pipe.inner.drift();
-                    let run = self
-                        .pipe
-                        .inner
-                        .check_version(
-                            &step.live,
-                            self.target(),
-                            self.settings.codex_path.as_deref(),
-                        )
-                        .await?;
+                    let run = self.version_check(&step.live, waiting).await?;
                     if run.raw_events != Some(false) {
                         return Err(pipe::version_blocked(
                             "Codex refused raw events, and Quip couldn't calibrate this Codex version to run without them, so the Codex pipe won't use it".into(),

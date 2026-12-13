@@ -784,6 +784,13 @@ impl CompactionPolicy {
         self.with_fixed_costs(fixed).holds_fixed(fixed.total())
     }
 
+    /// The threshold above which a full-window request needs proof of
+    /// its prompt size, even when the user configured a smaller reserve.
+    pub(crate) fn automatic_trigger_tokens(self) -> u64 {
+        self.context_window
+            .saturating_sub(automatic_reserve(self.context_window, self.output_tokens))
+    }
+
     pub fn trigger_tokens(self) -> u64 {
         self.context_window.saturating_sub(self.reserve_tokens)
     }

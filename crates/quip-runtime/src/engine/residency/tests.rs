@@ -465,3 +465,71 @@ async fn an_unload_that_does_not_free_the_model_keeps_it_and_refuses_the_others(
     assert!(!engine.overlapped.load(Ordering::SeqCst));
     drop(admitted);
 }
+
+#[tokio::test]
+async fn a_full_window_drains_both_aliases_and_releases_them_together() {
+    let (residency, _) = gate(Duration::ZERO, Duration::ZERO);
+    let first = residency.admit("a", session(1)).await.unwrap();
+    let second = residency.admit("a", session(2)).await.unwrap();
+    let mut full = Box::pin(residency.admit_window("a", session(3), true));
+    assert!(pending(&mut full).await);
+    let mut later = Box::pin(residency.admit("a", session(4)));
+    assert!(pending(&mut later).await);
+    drop(first);
+    assert!(pending(&mut full).await);
+    assert!(pending(&mut later).await);
+    drop(second);
+    let full = tokio::time::timeout(Duration::from_secs(2), full)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending(&mut later).await);
+    drop(full);
+    let _resumed = tokio::time::timeout(Duration::from_secs(2), later)
+        .await
+        .unwrap()
+        .unwrap();
+    let _parallel = tokio::time::timeout(Duration::from_secs(2), residency.admit("a", session(5)))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_a_full_window_unblocks_a_later_alias_before_the_active_one_finishes() {
+    let (residency, _) = gate(Duration::ZERO, Duration::ZERO);
+    let _active = residency.admit("a", session(1)).await.unwrap();
+    let mut full = Box::pin(residency.admit_window("b", session(2), true));
+    assert!(pending(&mut full).await);
+    let mut later = Box::pin(residency.admit("a", session(3)));
+    assert!(pending(&mut later).await);
+    drop(full);
+    let _admitted = tokio::time::timeout(Duration::from_secs(2), later)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_younger_model_cannot_starve_the_first_full_window() {
+    let (residency, engine) = gate(Duration::ZERO, Duration::ZERO);
+    let active = residency.admit("a", session(1)).await.unwrap();
+    engine.serve("a");
+    let mut full = Box::pin(residency.admit_window("a", session(2), true));
+    assert!(pending(&mut full).await);
+    let mut other = Box::pin(residency.admit_window("b", session(3), true));
+    assert!(pending(&mut other).await);
+    drop(active);
+    let granted = tokio::time::timeout(Duration::from_secs(2), full)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending(&mut other).await);
+    assert_eq!(engine.events(), ["load a"]);
+    drop(granted);
+    let _next = tokio::time::timeout(Duration::from_secs(2), other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(engine.events(), ["load a", "unload a"]);
+}

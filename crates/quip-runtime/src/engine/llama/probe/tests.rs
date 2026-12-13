@@ -777,6 +777,7 @@ async fn a_probe_session_loads_the_model_before_it_sizes_the_warmup() {
     let mut session = RecallSession::new(oracle, spec());
     let loaded = session.load().await.unwrap();
     assert!(loaded.warmup.passed(), "{:?}", loaded.warmup);
+    assert_eq!(loaded.effective_context_tokens, Some(184_320));
     assert_eq!(
         loaded.placement.map(|placement| placement.verdict),
         Some(PlacementVerdict::Full)
@@ -793,15 +794,22 @@ async fn a_probe_session_loads_the_model_before_it_sizes_the_warmup() {
 #[tokio::test]
 async fn full_context_sends_the_real_budget_and_requires_a_natural_stop() {
     use crate::capacity::probe::RecallMode;
-    use quip_types::{FULL_CONTEXT_MAX_INPUT, FULL_CONTEXT_MIN_INPUT};
+    use quip_types::{FULL_CONTEXT_MAX_INPUT, FULL_CONTEXT_MIN_INPUT, FULL_CONTEXT_TOKENS};
 
     let Harness {
         fake,
         _proc,
         oracle,
     } = Harness::new(FULL_RSS_KIB).await;
+    // Leave the estimate at 184,320. The session must use the running
+    // worker's allocation even when the two figures disagree.
+    fake.with(|state| {
+        let (_, effective) = state.margin.as_mut().unwrap();
+        effective["n_ctx"] = FULL_CONTEXT_TOKENS.into();
+    });
     let mut session = RecallSession::new(oracle, spec());
-    session.load().await.unwrap();
+    let loaded = session.load().await.unwrap();
+    assert_eq!(loaded.effective_context_tokens, Some(FULL_CONTEXT_TOKENS));
     let answer = session
         .ask(FULL_CONTEXT_MAX_INPUT, RecallMode::FullContext)
         .await

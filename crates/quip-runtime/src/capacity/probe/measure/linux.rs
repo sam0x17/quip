@@ -67,36 +67,46 @@ pub struct LinuxProbeInputs {
     pub partial_offload: bool,
 }
 
-impl LinuxProbeInputs {
-    /// Before asking llama.cpp to choose its own CPU placement, budget for
-    /// all mapped files, the whole KV and compute estimate, the host-side
-    /// graph mask and the Linux stop reserve. Never count swap as free RAM.
-    /// This is a preflight. Runtime sampling stays active throughout.
-    fn check_host_budget(&self, available_kib: Option<u64>) -> Result<(), String> {
-        use crate::capacity::plan::split::PipelineMode;
-        use crate::capacity::probe::contract::LINUX_ABORT_AVAILABLE_KIB;
-        use quip_types::FULL_CONTEXT_TOKENS;
-        let available = available_kib
-            .and_then(|value| value.checked_mul(1024))
-            .ok_or("The 1M trial needs a valid MemAvailable reading.")?;
-        let files = self.prediction.file_bytes;
-        if files == 0 {
-            return Err("The 1M trial needs verified model file sizes.".into());
-        }
-        let required = files
-            .checked_add(self.model.overhead.bytes(FULL_CONTEXT_TOKENS))
-            .and_then(|total| total.checked_add(PipelineMode::Off.host_bytes(FULL_CONTEXT_TOKENS)))
-            .and_then(|total| total.checked_add(LINUX_ABORT_AVAILABLE_KIB * 1024))
-            .ok_or("The 1M host memory estimate is too large.")?;
-        if available < required {
-            return Err(format!(
-                "The 1M trial needs at least {} MiB of available host memory including the 8 GiB reserve. Only {} MiB are available",
-                required.div_ceil(MIB),
-                available / MIB
-            ));
-        }
-        Ok(())
+/// Host floor shared by the trial and each real worker load. Assume the
+/// entire model, cache and compute buffers might need host memory.
+pub(crate) fn full_window_host_bytes(files: u64, overhead: u64) -> Result<u64, &'static str> {
+    use crate::capacity::plan::split::PipelineMode;
+    use crate::capacity::probe::contract::LINUX_ABORT_AVAILABLE_KIB;
+    if files == 0 {
+        return Err("The 1M window needs verified model file sizes.");
     }
+    files
+        .checked_add(overhead)
+        .and_then(|total| {
+            total.checked_add(PipelineMode::Off.host_bytes(quip_types::FULL_CONTEXT_TOKENS))
+        })
+        .and_then(|total| total.checked_add(LINUX_ABORT_AVAILABLE_KIB * 1024))
+        .ok_or("The 1M host memory estimate is too large.")
+}
+
+pub(crate) fn check_full_window_memory(
+    required: u64,
+    available_kib: Option<u64>,
+) -> Result<(), String> {
+    let available = available_kib
+        .and_then(|value| value.checked_mul(1024))
+        .ok_or("The 1M window needs a valid MemAvailable reading.")?;
+    if available < required {
+        return Err(format!(
+            "The 1M window needs at least {} MiB of available host memory including the 8 GiB reserve. Only {} MiB are available",
+            required.div_ceil(MIB),
+            available / MIB
+        ));
+    }
+    Ok(())
+}
+
+/// Preserve the lowest sampled headroom separately from idle and post-load
+/// memory. A worker can use more during warmup or prefill.
+fn record_headroom(step: &mut ProbeStep, watch: &LinuxWatch) {
+    let summary = watch.summary();
+    step.min_gpu_free_bytes = summary.gpu_free_mib.map(|s| s.min.saturating_mul(MIB));
+    step.min_host_available_bytes = summary.available_kib.map(|s| s.min.saturating_mul(1024));
 }
 
 /// Measures a GPU's ceiling with probe llama.cpp routers, one load each.
@@ -249,8 +259,14 @@ where
 
         let baseline = stepper.sample().await;
         let meter = LoadMeter::start(prediction, baseline.clone());
-        // A load is judged by the free memory it leaves, after it.
-        let mut watch = LinuxWatch::new(LinuxContract { reserve_mib: 0 }, baseline);
+        // The ordinary search judges the free memory left after a load.
+        // A 1M trial must keep the reserve through loading and warmup too.
+        let contract = if cx.full_context {
+            LinuxContract::V1
+        } else {
+            LinuxContract { reserve_mib: 0 }
+        };
+        let mut watch = LinuxWatch::new(contract, baseline);
         let Some(session) = self.state.session.as_mut() else {
             return Ok(LinuxLoad::Failed);
         };
@@ -293,6 +309,20 @@ where
                 placement.gpu_free_bytes = free.or(placement.gpu_free_bytes);
                 let verdict = placement.verdict;
                 step.placement = Some(placement);
+                if cx.full_context {
+                    record_headroom(&mut step, &watch);
+                    step.effective_context_tokens = loaded.effective_context_tokens;
+                    if loaded.effective_context_tokens != Some(context) {
+                        let actual = match loaded.effective_context_tokens {
+                            Some(n) => format!("{} tokens", grouped(n)),
+                            None => "no context size".into(),
+                        };
+                        return Err(End::Failed(format!(
+                            "The llama.cpp worker reported {actual}. The 1M trial needs {} tokens including room for a 32,768-token reply.",
+                            grouped(context)
+                        )));
+                    }
+                }
                 if partial && cx.full_context && free.is_none_or(|free| free < GPU_RESERVE_BYTES) {
                     step.outcome = ProbeStepOutcome::Error;
                     step.detail =
@@ -444,6 +474,7 @@ where
                     let deep = answer.decode_tokens_per_second();
                     step.decode_tokens_per_second = rate(deep);
                     if cx.full_context {
+                        record_headroom(&mut step, &watch);
                         step.full_context = Some(super::full_context_usage(&answer)?);
                     }
                     if !answer.passed() {
@@ -644,8 +675,12 @@ where
                     "This model cannot serve a 1,048,576-token window.".into(),
                 ));
             }
-            self.inputs
-                .check_host_budget(stepper.sample().await.available_kib())
+            let required = full_window_host_bytes(
+                self.inputs.prediction.file_bytes,
+                self.inputs.model.overhead.bytes(context),
+            )
+            .map_err(|reason| End::Failed(reason.into()))?;
+            check_full_window_memory(required, stepper.sample().await.available_kib())
                 .map_err(End::Failed)?;
             let load = self
                 .load(stepper, cx, context, LoadPurpose::PartialOffload, 0)

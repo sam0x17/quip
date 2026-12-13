@@ -1155,7 +1155,7 @@ impl Panel {
         }
     }
 
-    /// Home: the default, which is max (automatic) for a local model.
+    /// Home restores automatic sizing, even below a separate 1M choice.
     fn automatic_context(&mut self, state: &ChatModelState, model: Option<&ChatModel>) {
         // Mark the draft even when the slider already shows the default: a
         // stored request above a lowered ceiling looks the same until cleared.
@@ -1234,7 +1234,7 @@ struct ContextView {
     /// Ascending; the last is the largest ceiling.
     choices: Vec<u64>,
     /// The position Home selects and `Context(None)` means: the model's
-    /// default for an external model, max (automatic) for a local one.
+    /// default for an external model, the ordinary window for a local one.
     default: u64,
     external: bool,
     full_requested: bool,
@@ -1271,6 +1271,8 @@ impl ContextView {
                 " (pinned)"
             } else if Some(&tokens) == self.choices.last() {
                 " (max)"
+            } else if tokens == self.default {
+                " (auto)"
             } else {
                 ""
             };
@@ -1310,8 +1312,9 @@ fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<Con
         None => return None,
     };
     let last = *choices.last()?;
+    let default = own.map_or(last, |context| context.default);
     let current = match state.preferences.context_tokens {
-        None => last,
+        None => default,
         Some(_) if model.is_some_and(|model| model.id == state.display.model) => {
             state.display.context_tokens
         }
@@ -1319,7 +1322,7 @@ fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<Con
     };
     Some(ContextView {
         choices,
-        default: last,
+        default,
         external: false,
         full_requested: state.preferences.context_tokens == Some(FULL_CONTEXT_TOKENS),
         recommended: false,
@@ -1753,7 +1756,7 @@ impl Modal {
             }
             // While a probe measures, the ceiling it will set is unknown,
             // so the context row only shows that it is probing.
-            KeyCode::Left | KeyCode::Right | KeyCode::Home
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
                 if probing && local_context && panel.focus == Focus::Context => {}
             // `p` asks for the probe's plan, which starts nothing before
             // Enter, and does nothing while a probe runs. With a search

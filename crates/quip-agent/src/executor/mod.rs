@@ -1421,6 +1421,8 @@ impl Executor {
                 // that is not a token count.
                 let over_items = provider.reaches_item_trigger(&request);
                 let over_trigger = input_tokens > policy.trigger_tokens();
+                let verify_prompt =
+                    full_context && input_tokens > policy.automatic_trigger_tokens();
                 // An explicit full window must never silently summarize the
                 // request. A matching text and tools count can use the spare
                 // automatic reserve, but must still leave room for output.
@@ -1429,8 +1431,8 @@ impl Executor {
                         input_tokens <= policy.context_window.saturating_sub(policy.output_tokens);
                     if !fits
                         || over_items
-                        || (over_trigger
-                            && (policy.overrides.reserve.is_some() || !counted_full_context))
+                        || (over_trigger && policy.overrides.reserve.is_some())
+                        || (verify_prompt && !counted_full_context)
                     {
                         drop(permit);
                         return self.block(lease, format!(
@@ -1502,6 +1504,23 @@ impl Executor {
                 let generation = self
                     .generate(provider, request, &stop, revoked, progress)
                     .await;
+                // A near-limit request used the exact count to spend the
+                // automatic reserve. Do not commit an answer or execute
+                // tools if the backend cannot confirm that whole prompt.
+                if verify_prompt
+                    && let Generation::Complete(response) = &generation
+                    && response.usage.input != input_tokens
+                {
+                    drop(permit);
+                    let received = match response.usage.input {
+                        0 => "no prompt count".to_owned(),
+                        tokens => format!("{tokens} prompt tokens"),
+                    };
+                    return self.block(lease, format!(
+                        "The 1M backend reported {received} for {input_tokens} counted input tokens. \
+                         Quip could not verify the full prompt. The response was discarded. Check the engine or change context in /model."
+                    )).await;
+                }
                 if let (Generation::Interrupted { error, .. }, Some(gate)) = (&generation, gate)
                     && is_capacity(error)
                     && !std::mem::replace(&mut retry.reported_capacity, true)

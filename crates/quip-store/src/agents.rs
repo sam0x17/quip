@@ -310,7 +310,11 @@ impl ContextGrantTable {
                 requested,
                 window_tokens,
             },
-            preference,
+            // The grant records the requested size. Only an explicit
+            // chat preference may trigger an exclusive 1M reload. At
+            // that ceiling the child follows the ordinary plan until
+            // the user chooses a window, even after a relaunch.
+            preference.filter(|tokens| *tokens != FULL_CONTEXT_TOKENS),
         ))
     }
 }

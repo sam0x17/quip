@@ -53,7 +53,7 @@ fn grants_ignore_parent_ceiling_preserve_other_preferences_and_reopen() {
     for (context, window, stored) in [
         (None, 84_992, None),
         (Some(Automatic), 84_992, None),
-        (Some(Full), 170_496, Some(FULL_CONTEXT_TOKENS)),
+        (Some(Full), 170_496, None),
         (Some(Tokens(82_000)), 65_536, Some(65_536)),
         (Some(Tokens(84_992)), 84_992, Some(84_992)),
         (Some(Tokens(900_000)), 170_496, Some(170_496)),
@@ -88,14 +88,41 @@ fn grants_ignore_parent_ceiling_preserve_other_preferences_and_reopen() {
                 .context_tokens,
             Some(32_768)
         );
-        // A grant never initiates a switch to the exclusive plan.
+    }
+}
+
+#[test]
+fn a_child_grant_cannot_trigger_a_reload_but_a_later_user_pin_can() {
+    for context in [Full, Tokens(FULL_CONTEXT_TOKENS)] {
+        let mut fixture = Fixture::new();
+        fixture.policy.context_grants = Some(ContextGrantTable::Ready {
+            offered: vec![32_768, FULL_CONTEXT_TOKENS],
+            default: 32_768,
+            full: FULL_CONTEXT_TOKENS,
+            minimum: 32_768,
+            model_limit: FULL_CONTEXT_TOKENS,
+        });
+        let request = request(fixture.root, Some(context));
+        let child = start(&mut fixture, &request);
+        assert_eq!(
+            child.context.unwrap().window_tokens,
+            Some(FULL_CONTEXT_TOKENS)
+        );
+        let mut preferences = fixture.store.chat_model_preferences(child.id).unwrap();
+        assert_eq!(preferences.context_tokens, None);
+        preferences.context_tokens = Some(FULL_CONTEXT_TOKENS);
+        fixture
+            .store
+            .set_chat_model_preferences(child.id, preferences, 2)
+            .unwrap();
+        fixture.reopen();
         assert_eq!(
             fixture
                 .store
-                .chat_route_preferences(child.id)
+                .chat_model_preferences(child.id)
                 .unwrap()
                 .context_tokens,
-            stored.filter(|_| context != Some(Full))
+            Some(FULL_CONTEXT_TOKENS)
         );
     }
 }
@@ -157,7 +184,7 @@ fn stopped_engine_defers_full_and_automatic_to_first_use() {
                 .chat_model_preferences(child.id)
                 .unwrap()
                 .context_tokens,
-            (context == Full).then_some(FULL_CONTEXT_TOKENS)
+            None
         );
     }
 }

@@ -694,6 +694,8 @@ impl DaemonDisplay {
 #[derive(Clone)]
 pub(crate) struct ContextChoices {
     limit: u64,
+    /// A separately measured 1M profile can exceed the normal ceiling.
+    normal: u64,
     choices: Arc<[u64]>,
     reason: Arc<str>,
     hint: &'static str,
@@ -739,6 +741,7 @@ impl ContextChoices {
         let (fixed, counted) = config.fixed_context_costs(tools, custom_system_prompt);
         Self {
             limit: policy.context_window,
+            normal: policy.context_window,
             choices: context_choices(policy, fixed).into(),
             reason: capacity.reason().into(),
             hint: capacity.raise_hint(),
@@ -783,7 +786,7 @@ impl ContextChoices {
     fn model_context(&self) -> Option<ModelContext> {
         (!self.choices.is_empty()).then(|| ModelContext {
             choices: self.choices.to_vec(),
-            default: self.limit,
+            default: self.normal,
             reason: self.reason.to_string(),
         })
     }
@@ -800,6 +803,7 @@ impl ContextChoices {
             .unwrap_or(fitted.policy);
         Self {
             limit: policy.context_window,
+            normal: policy.context_window,
             choices: context_choices(policy, fitted.fixed).into(),
             policy,
             fixed: fitted.fixed,
@@ -818,7 +822,11 @@ impl ContextChoices {
     /// A stored request above a later, smaller ceiling is clamped rather than
     /// discarded, so it applies again if the ceiling returns.
     pub(crate) fn effective(&self, requested: Option<u64>) -> u64 {
-        requested.map_or(self.limit, |tokens| tokens.min(self.limit))
+        match requested {
+            Some(FULL_CONTEXT_TOKENS) => self.limit.min(FULL_CONTEXT_TOKENS),
+            Some(tokens) => tokens.min(self.normal),
+            None => self.normal,
+        }
     }
 }
 
@@ -827,6 +835,7 @@ impl ContextChoices {
 /// profile. A managed engine builds one at every launch; an endpoint Quip
 /// does not manage has one for the daemon's lifetime.
 pub(crate) struct GenerationCapacity {
+    pub(crate) full_window: bool,
     pub(crate) capacity: crate::capacity::ContextCapacity,
     pub(crate) choices: ContextChoices,
     pub(crate) display: DisplayProfile,
@@ -855,6 +864,7 @@ impl GenerationCapacity {
             )
         };
         Self {
+            full_window: config.full_window,
             capacity: config.capacity.clone(),
             choices: choices(&config.capacity),
             display: config.display_profile(),
@@ -1178,7 +1188,27 @@ impl ChatInference {
     fn context_of(&self, model: &str) -> ContextChoices {
         self.managed.as_ref().map_or_else(
             || self.context.clone(),
-            |routes| routes.choices_of(model).refit(&self.context),
+            |routes| {
+                let mut choices = routes.choices_of(model).refit(&self.context);
+                if choices.limit < FULL_CONTEXT_TOKENS
+                    && self.context.policy.context_window >= FULL_CONTEXT_TOKENS
+                    && self.context.policy.holds_fixed_costs(choices.fixed)
+                    && routes.offers_full_window(model)
+                {
+                    let mut offered = choices.choices.to_vec();
+                    offered.push(FULL_CONTEXT_TOKENS);
+                    choices.choices = offered.into();
+                    choices.limit = FULL_CONTEXT_TOKENS;
+                    choices.policy = self.context.policy;
+                    choices.hint = "";
+                    choices.reason = format!(
+                        "{} A 1M request reloads the engine and queues other chats.",
+                        choices.reason
+                    )
+                    .into();
+                }
+                choices
+            },
         )
     }
 
@@ -1225,10 +1255,18 @@ impl ChatInference {
         let kept: Vec<ChatModel> = enabled
             .listed_local(&local_models)
             .map(|model| ChatModel {
-                context: model
-                    .context
-                    .clone()
-                    .or_else(|| self.context_of(&model.id).model_context()),
+                context: if self
+                    .managed
+                    .as_ref()
+                    .is_some_and(|routes| routes.offers_full_window(&model.id))
+                {
+                    self.context_of(&model.id).model_context()
+                } else {
+                    model
+                        .context
+                        .clone()
+                        .or_else(|| self.context_of(&model.id).model_context())
+                },
                 local: model.local.map(|local| LocalModelInfo {
                     resident: resident.as_deref() == Some(model.id.as_str()),
                     ..local
@@ -1600,7 +1638,7 @@ impl ChatInference {
                         // follow later measurements automatically.
                         let full = tokens == FULL_CONTEXT_TOKENS;
                         preferences.context_tokens =
-                            (full || tokens != context.limit).then_some(tokens);
+                            (full || tokens != context.normal).then_some(tokens);
                     }
                 }
             }
@@ -1658,7 +1696,7 @@ impl InferenceRouter for ChatInference {
         Box::pin(async move {
             let preferences = self
                 .journal
-                .call(move |store| store.chat_route_preferences(session))
+                .call(move |store| store.chat_model_preferences(session))
                 .await?;
             let mut view = self.view();
             // Only a request for a Codex model reads the login through the
@@ -3399,6 +3437,50 @@ mod tests {
                 assert_eq!(route.full_context, explicit);
                 assert_eq!(route.context_tokens, Some(1_048_576));
             }
+
+            // A direct full-window assignment is a barrier even before
+            // the executor takes its alias's semaphore.
+            let Routing::Ready(long) = chats.route(full, None, false).await.unwrap() else {
+                panic!("expected a full-window assignment");
+            };
+            let next = chats.route(automatic, None, false);
+            tokio::pin!(next);
+            tokio::select! {
+                biased;
+                _ = &mut next => panic!("ordinary route passed the full-window assignment"),
+                () = tokio::task::yield_now() => {}
+            }
+            drop(long);
+            assert!(matches!(next.await.unwrap(), Routing::Ready(_)));
+
+            // Separate trial evidence adds an explicit choice without
+            // increasing automatic or stale intermediate requests.
+            let (inference, mut capacity) = generation(Some(262_144));
+            Arc::get_mut(&mut capacity).unwrap().full_window = true;
+            routes.relaunch(inference, capacity);
+            let state = chats.state(automatic, chats.preferences(automatic).await.unwrap());
+            assert_eq!(state.display.context_tokens, 262_144);
+            assert_eq!(state.context_limit, FULL_CONTEXT_TOKENS);
+            assert_eq!(state.context_choices.last(), Some(&FULL_CONTEXT_TOKENS));
+            assert_eq!(state.models[0].context.as_ref().unwrap().default, 262_144);
+            assert!(state.context_reason.contains("reloads"));
+            assert_eq!(routed(&chats, automatic).await, Some((262_144, 262_144)));
+            let mut stale = state.preferences.clone();
+            stale.context_tokens = Some(524_288);
+            assert_eq!(
+                chats.state(automatic, stale).display.context_tokens,
+                262_144
+            );
+            let mut automatic_again = state.preferences;
+            chats
+                .apply(
+                    &mut automatic_again,
+                    ChatModelChange::Context(Some(262_144)),
+                )
+                .unwrap();
+            assert_eq!(automatic_again.context_tokens, None);
+            let (inference, capacity) = generation(Some(FULL_CONTEXT_TOKENS));
+            routes.relaunch(inference, capacity);
 
             // A measurement at the model's limit launches first. One chat
             // chooses half of it.

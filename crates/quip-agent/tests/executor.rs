@@ -2706,12 +2706,64 @@ async fn explicit_full_context_leaves_history_intact_on_overflow_or_backend_reje
     }
 }
 
+fn counted_reply(mut reply: Reply, prompt: u64) -> Reply {
+    reply
+        .bytes
+        .truncate(reply.bytes.len() - b"data: [DONE]\n\n".len());
+    let usage = json!({"choices":[], "usage":{"prompt_tokens":prompt, "completion_tokens":9, "total_tokens":prompt+9}});
+    reply
+        .bytes
+        .extend(format!("data: {usage}\n\ndata: [DONE]\n\n").as_bytes());
+    reply
+}
+
+#[tokio::test]
+async fn explicit_full_context_requires_usage_before_accepting_a_reply_or_tool_call() {
+    for reserve in [None, Some(32_768)] {
+        for reply in [
+            answer("unverified reply"),
+            counted_reply(answer("short reply"), 32_768),
+            counted_reply(tool_reply("bad", "read", json!({"path":"missing"})), 32_768),
+        ] {
+            let server =
+                FakeServer::start(vec![local_count(1_014_927, FULL_CONTEXT_TOKENS), reply]).await;
+            let mut fixture = counted_fixture(&server, true, FULL_CONTEXT_TOKENS);
+            fixture.executor.policy = CompactionPolicy::for_capacity_with(
+                FULL_CONTEXT_TOKENS,
+                32_768,
+                ContextOverrides {
+                    reserve,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let before = fixture.history().len();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(15),
+                fixture
+                    .executor
+                    .execute(fixture.run.lease(), Cancellation::new()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                matches!(&outcome, TurnOutcome::Blocked { reason }
+            if reason.contains("could not verify the full prompt")),
+                "{outcome:?}"
+            );
+            assert_eq!(fixture.history().len(), before);
+            assert_eq!(server.finish().await.len(), 2);
+        }
+    }
+}
+
 #[tokio::test]
 async fn explicit_full_context_preserves_the_counted_prompt_and_output_allowance() {
     for input in [1_014_927, 1_015_808] {
         let server = FakeServer::start(vec![
             local_count(input, 1_048_576),
-            answer("start-marker and end-marker"),
+            counted_reply(answer("start-marker and end-marker"), input as u64),
         ])
         .await;
         let fixture = counted_fixture(&server, true, FULL_CONTEXT_TOKENS);

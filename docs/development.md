@@ -1065,6 +1065,21 @@ run until it ends and prints the context and instances before and after:
   active receipt and pins alone and creates no candidate for `--apply`.
   Installed qualification also checks a cold chat, compaction and
   recovery of waiting requests.
+- In `/model`, focus **Context** and press **End** to pin 1M to this chat.
+  **Home** goes back to automatic sizing, which can be smaller. If a
+  matching trial qualifies a larger window, the picker warns about the
+  reload. Quip stops assigning new work, lets current requests finish,
+  starts the measured profile for one request and restores the normal
+  engine before serving the queue. The owner can cancel a waiting turn.
+  A changed GPU, model or backend makes the earlier trial inapplicable.
+  Use `quip probe --full-context` again on that configuration.
+- A pinned request never triggers automatic summarization. A text and
+  tools count from the backend can use part of the automatic reserve
+  when there is room for the reply. The prompt count on that reply must
+  agree before Quip accepts text or runs any tools. An explicit reserve
+  still applies. Ordinary automatic sizing keeps its compaction trigger.
+  A child asking for `full` receives the largest window of its current
+  plan. Only selecting 1M in the chat requests a temporary engine change.
 - `--allow-partial-offload`, on managed llama.cpp only, measures one more
   context after the ceiling: a third more than the ceiling, rounded up to a
   multiple of 65,536 tokens and at most the model limit, so 262,144 above
@@ -6225,8 +6240,11 @@ history, two held calls answered by call id, in whatever order Codex asks,
 making exactly one next request with the outputs in the calls' order, an
 inject on an idle thread extending the request exactly, an interrupt of a
 stalled response making no further request, a 429 making one request and no
-retry, an unreachable provider failing within 2 s, and the canaries never
-firing. No model call is made and nothing connects anywhere but loopback.
+retry, an unreachable provider failing within 60 s, and the canaries never
+firing. Calibration has two minutes overall. A version check that lasts
+more than 250 ms shows `Checking Codex compatibility` through the preview
+wait `codex_calibration`. The wait ends when the check returns. No model
+call is made and nothing connects anywhere but loopback.
 `CalibrationStore` keeps each `CalibrationRecord` (version, binary digest,
 pass, raw events, failures by kind, the Quip version that ran it) owner-only
 in `calibration/<version>-<sha16>.json`, so a version and binary calibrate
@@ -6321,7 +6339,8 @@ under `sandbox-exec` with every outbound connection denied but loopback and
 Unix sockets (`QUIP_CODEX_PIPE_REAL_UNSANDBOXED=1` turns that off), which
 checks that calibration needs nothing else. It never touches the real
 `CODEX_HOME`, daemon or account. Without the variable it passes at once.
-The versions it passed on are `TESTED_CODEX_PIPE` (0.175.0); a newer Codex
+The versions it passed on are `TESTED_CODEX_PIPE` (0.175.0, 0.177.3 and
+0.177.4). An untested Codex above the minimum
 calibrates once in the daemon and runs with the untested-version notice. A
 version whose calibration failed or could not finish keeps that refusal as
 the daemon's Codex state in `/model` and `/login`

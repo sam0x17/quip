@@ -26,6 +26,8 @@ pub mod host;
 pub mod plan;
 pub mod probe;
 mod records;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use records::write_full_context_report;
 mod stale;
 
 pub use fingerprint::{
@@ -480,6 +482,40 @@ impl CapacityTarget {
             allow_partial_offload,
             gpus: gpus.clone(),
         })
+    }
+
+    /// A separate 1M validation applies only to the exact backend, weights
+    /// and host that passed it. The ordinary instance count and memory
+    /// mode can differ. No ordinary receipt is changed by this lookup.
+    pub(crate) fn full_window(&self, state: &Path) -> Option<ContextCapacity> {
+        use quip_types::FULL_CONTEXT_TOKENS;
+
+        if self.model_limit? < FULL_CONTEXT_TOKENS || self.gpus == GpuFacts::Unknown {
+            return None;
+        }
+        let mut profile = self.profile.clone();
+        profile.instances = 1;
+        profile.ple_ssd_offload = profile.backend == "omlx";
+        let report = read_full_context_report(state, &profile.backend, &profile.model).ok()??;
+        if report.profile != profile
+            || !report.facts_match_profile()
+            || report.probe_version != probe::search::PROBE_VERSION
+            || report.decision.ple_ssd_offload != profile.ple_ssd_offload
+            || !report.full_context_passed()
+        {
+            return None;
+        }
+        let measured = CapacityReceipt::new(
+            profile,
+            FULL_CONTEXT_TOKENS,
+            report.measured_at_ms,
+            "full-window validation",
+        );
+        Some(ContextCapacity::resolve(
+            FULL_CONTEXT_TOKENS,
+            self.model_limit,
+            ReceiptLookup::Matched(measured),
+        ))
     }
 
     /// Read and classify this profile's receipt under its instance policy.

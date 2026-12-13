@@ -216,6 +216,7 @@ pub(super) struct RouterState {
     pub processing: u64,
     pub deferred: u64,
     pub metrics: MetricsScript,
+    pub properties: Value,
     /// The worker's work counters. A new worker starts at zero, and each
     /// request it answers adds to all of them.
     pub prompt_tokens: u64,
@@ -291,6 +292,7 @@ impl Default for RouterState {
             processing: 0,
             deferred: 0,
             metrics: MetricsScript::Counters,
+            properties: Value::Null,
             prompt_tokens: 0,
             predicted_tokens: 0,
             prompt_seconds: 0.0,
@@ -633,6 +635,9 @@ impl FakeRouter {
                     "200 OK",
                     json!({"data": [model], "object": "list"}).to_string(),
                 )
+            }
+            ("GET", "/props?model=local-qwen4&autoload=false") => {
+                ("200 OK", state.properties.to_string())
             }
             ("GET", "/metrics?model=local-qwen4&autoload=false") => {
                 let requests = format!(

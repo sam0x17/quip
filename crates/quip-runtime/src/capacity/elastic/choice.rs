@@ -105,9 +105,9 @@ impl Candidate {
         let same_profile = data.validated_plan.as_deref() == Some(validation_digest.as_str());
         let validation = same_profile
             && matches!(data.basis, Basis::Measured | Basis::Derived)
-            && data.validated_window >= evaluation.largest_single
+            && data.validated_window >= evaluation.largest_routable
             && data.validated_window <= FULL_CONTEXT_TOKENS
-            && (evaluation.largest_single != FULL_CONTEXT_TOKENS
+            && (evaluation.largest_routable != FULL_CONTEXT_TOKENS
                 || data
                     .full_context
                     .as_ref()
@@ -264,7 +264,7 @@ pub fn select<'a>(
     for candidate in candidates {
         if candidate.profile != identity
             || !pins.matches(&candidate.plan)
-            || health_cap.is_some_and(|cap| cap < candidate.evaluation.largest_single)
+            || health_cap.is_some_and(|cap| cap < candidate.evaluation.largest_routable)
         {
             continue;
         }

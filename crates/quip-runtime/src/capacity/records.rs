@@ -163,6 +163,10 @@ pub struct ProbeStep {
     pub outcome: ProbeStepOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    /// The loaded llama.cpp worker's allocation for the 1M trial, from
+    /// `memory.effective.n_ctx`. A preset or estimate cannot prove it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
     /// Only the separate full-context report carries this field.
@@ -178,6 +182,11 @@ pub struct ProbeStep {
     pub peak_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_free_percent: Option<u8>,
+    /// Lowest sampled GPU and host headroom during a Linux 1M trial step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gpu_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_available_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_tokens_per_second: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +211,7 @@ impl ProbeStep {
             kind,
             outcome,
             context_tokens: None,
+            effective_context_tokens: None,
             prompt_tokens: None,
             full_context: None,
             duration_ms: None,
@@ -209,6 +219,8 @@ impl ProbeStep {
             resident_bytes: None,
             peak_bytes: None,
             min_free_percent: None,
+            min_gpu_free_bytes: None,
+            min_host_available_bytes: None,
             prefill_tokens_per_second: None,
             decode_tokens_per_second: None,
             estimated_bytes: None,
@@ -430,7 +442,25 @@ impl CapacityProbeReport {
             FULL_CONTEXT_MAX_INPUT, FULL_CONTEXT_MIN_INPUT, FULL_CONTEXT_OUTPUT,
             FULL_CONTEXT_TOKENS,
         };
-        self.decision.instances == 1
+        // A short natural reply can succeed even if llama.cpp fitted a
+        // smaller cache. Only the worker used for the final recall counts.
+        let ssd = self.profile.backend == "omlx";
+        let window_confirmed = ssd
+            || self
+                .steps
+                .iter()
+                .rev()
+                .find(|step| step.kind == ProbeStepKind::Load)
+                .is_some_and(|load| {
+                    load.outcome == ProbeStepOutcome::Passed
+                        && load.context_tokens == Some(FULL_CONTEXT_TOKENS)
+                        && load.effective_context_tokens == Some(FULL_CONTEXT_TOKENS)
+                });
+        window_confirmed
+            && self.profile.ple_ssd_offload == ssd
+            && self.decision.ple_ssd_offload == ssd
+            && self.facts_match_profile()
+            && self.decision.instances == 1
             && self.profile.instances == 1
             && self.decision.parallel == 1
             && self.decision.output_tokens == FULL_CONTEXT_OUTPUT

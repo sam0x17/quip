@@ -20,8 +20,18 @@ impl Store {
     /// Check an existing journal without opening it for writes or performing
     /// the startup migrations and recovery that could change the evidence.
     pub fn check_journal(path: &std::path::Path) -> Result<ConsistencyReport> {
+        // SQLite's NOFOLLOW applies to every path component. Resolve
+        // parent aliases such as macOS /var, never the journal itself.
+        let name = path
+            .file_name()
+            .ok_or_else(|| StoreError::Invalid("journal inspection requires a filename".into()))?;
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .canonicalize()?;
         let connection = Connection::open_with_flags(
-            path,
+            parent.join(name),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,

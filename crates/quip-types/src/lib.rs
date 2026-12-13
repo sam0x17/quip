@@ -33,6 +33,8 @@ pub mod skill_block;
 pub mod fault;
 pub mod image;
 pub mod rpc;
+#[doc(hidden)]
+pub mod spawning;
 
 pub use agent::*;
 pub use appearance::{Appearance, Collapse, TranscriptPreset};
