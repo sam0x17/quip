@@ -10816,6 +10816,49 @@ stream, N times, and counts the runs with a frame that shows its text twice or
 loses it. The evidence goes to `quip-model-retry-pty/report.json` beside the
 script.
 
+`.local/verification/quip-settings-panel-pty.py` checks `/settings` and the
+`[ui]` preferences on the same kind of harness, each scenario with its own
+disposable daemon, a fake endpoint and temporary home, state and config
+directories, under `sandbox-exec` with loopback-only networking:
+
+```sh
+cargo build -p quip-cli --locked
+uv run --offline --no-project --with pyte python3 -I \
+    .local/verification/quip-settings-panel-pty.py target/debug/quip --source .
+```
+
+`rows`, at 104x40 in fullscreen and 80x24 in regular mode, walks every row of
+the main page in order and opens the backend, MCP and extension pages and the
+context page, whose numbers it checks before and after a save. It refuses a
+reserve of 0 with the budget error, saves a reserve, a recent tail and a
+default thinking level with `Settings saved. New turns use them.`, keeps a
+comment at the top of the file, and sees the footer follow the saved level and
+the reopened page show both budgets clamped for the 32,768-token backend; a
+save of goal recovery alone gives its own message. `checkboxes`, against a
+journal-only daemon at 104x38 and 40x18 in fullscreen and 80x32 in regular
+mode, toggles checkboxes with Space and, in fullscreen, a click, writes
+`auto_update = false` and removes it when the box is checked again, keeps two
+comments, and sees **Show thinking** saved before **Save and apply changes**.
+`immediate` checks the rows that save at once: the footer's ` (auto)` going
+and coming back, each **Terminal interface** row written to `[ui]`, the
+editor two columns in and three completion rows once the panel closes, TUI
+mode switching to regular and back with its status, and a level for the
+chat's model saved under `[thinking.models]`, shown in the footer and
+cleared. `thinking` checks `/thinking`'s hint and ` · default` marker, Ctrl+S
+opening the default level list on its level, the save, and a new chat and its
+request at the saved level. `escape` checks two Escapes with each
+`double_escape_action`, a draft, the saved tree filter and a running turn.
+`startup` checks each `quiet_startup` value with Ctrl+O, `tui_mode` from the
+file and the flag over it, and padding and completion rows read at start.
+`long_prompt` saves a 70,000-byte custom prompt, reads it in the read-only view
+from its first word to its last, edits it in an external editor, where a
+second edit that leaves 1 MiB + 1 byte is refused by its size, saves the first
+edit, sends the prompt whole in a turn on a 262,144-token backend, and on the
+32,768-token one records the blocked run's reason and the `/compact` refusal.
+`--only NAME` runs some scenarios and updates their results. The report, with the screens it names, goes to
+`quip-settings-panel-pty/report.json` beside the script; its `notes` list what
+the scenarios record without failing on it.
+
 ## Fixtures and live qualification
 
 Use synthetic sessions and fake providers for automated tests. Keep temporary
