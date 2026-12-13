@@ -47,6 +47,7 @@ impl MemoryBlobs {
             media_type,
             max_bytes.min(self.max_bytes),
             cancelled,
+            None,
         )?;
         let mut contents = self
             .contents

@@ -95,7 +95,7 @@ impl Store {
             after,
             CommandResult::Session(chat.clone()),
         )?;
-        tx.commit()?;
+        crate::txn::commit(tx, "branch.summary", self.path.as_deref())?;
         Ok(chat)
     }
 }

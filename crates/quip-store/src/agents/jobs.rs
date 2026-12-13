@@ -120,7 +120,7 @@ impl Store {
                 sql_integer(job.timeout_at.max(now))?,
             ],
         )?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.record_job", self.path.as_deref())?;
         Ok(true)
     }
 
@@ -261,7 +261,7 @@ impl Store {
             attachments,
             now,
         )?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.end_job", self.path.as_deref())?;
         Ok(Some(job))
     }
 }

@@ -42,7 +42,7 @@ impl Store {
         let CommandResult::Run(pausing) = execution.outcome.result else {
             unreachable!("request_run_pause returns the run");
         };
-        tx.commit()?;
+        crate::txn::commit(tx, request.command.name(), self.path.as_deref())?;
         Ok(Some(pausing))
     }
 }

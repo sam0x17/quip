@@ -1422,7 +1422,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     };
                     let reference = blobs
                         .put(bytes.as_slice(), media_type, limit as u64)
-                        .map_err(store_error)?;
+                        .map_err(|error| {
+                            if error.is_storage_full() {
+                                ProtocolError::storage_full(quip_types::StorageArea::Blobs)
+                            } else {
+                                store_error(error)
+                            }
+                        })?;
                     Ok(ServerResult::StoredBlob(reference))
                 })
                 .await

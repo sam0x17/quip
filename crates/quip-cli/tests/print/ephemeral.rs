@@ -43,10 +43,9 @@ fn rejected_ephemeral_session_never_uploads_a_large_prompt_or_saves_its_environm
         assert_eq!(stream.read_line(&mut unexpected).unwrap(), 0);
         assert!(!fixture.directory.path().join("environments").exists());
     });
-    let mut child = ChildGuard(Some(command.spawn().unwrap()));
+    let mut child = ChildGuard::spawn(&mut command).unwrap();
     child
-        .stdin
-        .take()
+        .stdin()
         .unwrap()
         .write_all(&vec![b'p'; 1_010_000])
         .unwrap();

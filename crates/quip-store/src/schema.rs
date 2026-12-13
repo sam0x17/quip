@@ -120,7 +120,7 @@ pub(super) fn initialize(connection: &mut Connection, path: Option<&Path>) -> Re
             MIGRATIONS,
         )?;
     }
-    tx.commit()?;
+    crate::txn::commit(tx, "schema.initialize", path)?;
     Ok(())
 }
 
@@ -139,7 +139,7 @@ pub(super) fn initialize_with_migrations(
         supported,
         migrations,
     )?;
-    tx.commit()?;
+    crate::txn::commit(tx, "schema.initialize", path)?;
     Ok(())
 }
 

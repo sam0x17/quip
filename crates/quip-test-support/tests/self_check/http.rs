@@ -567,3 +567,34 @@ async fn a_refused_endpoint_refuses_until_a_server_takes_its_port() {
         break;
     }
 }
+
+#[tokio::test]
+async fn receive_leaves_the_socket_available_for_a_custom_reply() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = send(listener.local_addr().unwrap(), &post("/some?query", b"{}")).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let request = quip_test_support::http::receive(&mut socket).await;
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/some?query");
+    assert_eq!(request.header("Host"), Some("fixture"));
+    assert_eq!(request.json(), json!({}));
+    socket.write_all(b"ok").await.unwrap();
+    socket.shutdown().await.unwrap();
+    assert_eq!(
+        read_response(&mut client, Duration::from_secs(1)).await,
+        (b"ok".to_vec(), End::Eof)
+    );
+}
+
+#[tokio::test]
+#[should_panic(expected = "exceed")]
+async fn receive_rejects_an_oversized_declaration_before_reading_the_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _client = send(
+        listener.local_addr().unwrap(),
+        b"POST / HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n",
+    )
+    .await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    quip_test_support::http::receive(&mut socket).await;
+}

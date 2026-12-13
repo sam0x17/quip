@@ -26,7 +26,7 @@ pub struct BlobStore {
 }
 
 enum Backend {
-    Directory(File),
+    Directory(File, Option<std::path::PathBuf>),
     Memory(MemoryBlobs),
 }
 
@@ -120,7 +120,10 @@ impl BlobStore {
         directory.sync_all()?;
         parent.sync_all()?;
         Ok(Self {
-            backend: Backend::Directory(directory),
+            backend: Backend::Directory(
+                directory,
+                quip_types::fault::ENABLED.then(|| path.to_owned()),
+            ),
         })
     }
 
@@ -142,8 +145,8 @@ impl BlobStore {
     ) -> Result<BlobRef> {
         validate_media_type(media_type)?;
         check_cancelled(&mut cancelled)?;
-        let directory = match &self.backend {
-            Backend::Directory(directory) => directory,
+        let (directory, scope) = match &self.backend {
+            Backend::Directory(directory, scope) => (directory, scope.as_deref()),
             Backend::Memory(memory) => {
                 return memory.put(reader, media_type, max_bytes, &mut cancelled);
             }
@@ -155,9 +158,13 @@ impl BlobStore {
             media_type,
             max_bytes,
             &mut cancelled,
+            scope,
         )?;
         temporary.file.sync_all()?;
         check_cancelled(&mut cancelled)?;
+        if let Some(error) = quip_types::fault::io("blob.write.before_publish", None, scope) {
+            return Err(error.into());
+        }
         match rustix::fs::renameat_with(
             directory,
             temporary.name.as_ref().expect("unpublished temporary"),
@@ -184,7 +191,7 @@ impl BlobStore {
     pub fn open_reader(&self, reference: &BlobRef) -> Result<BlobReader> {
         validate_reference(reference)?;
         let reader = match &self.backend {
-            Backend::Directory(directory) => {
+            Backend::Directory(directory, _) => {
                 Reader::File(Self::verified_file(directory, reference, &mut || false)?)
             }
             Backend::Memory(memory) => Reader::Memory(Cursor::new(memory.get(reference)?)),
@@ -289,6 +296,7 @@ fn copy_blob(
     media_type: &str,
     max_bytes: u64,
     cancelled: &mut impl FnMut() -> bool,
+    disk: Option<&Path>,
 ) -> Result<BlobRef> {
     let mut buffer = [0u8; BUFFER_BYTES];
     let mut hasher = Sha256::new();
@@ -311,6 +319,11 @@ fn copy_blob(
             return Err(StoreError::Invalid(format!(
                 "blob exceeds byte limit {max_bytes}"
             )));
+        }
+        if disk.is_some()
+            && let Some(error) = quip_types::fault::io("blob.write.data", None, disk)
+        {
+            return Err(error.into());
         }
         writer.write_all(&buffer[..count])?;
         hasher.update(&buffer[..count]);

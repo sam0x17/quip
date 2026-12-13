@@ -25,6 +25,10 @@ path = "src/bin/pty_exec.rs"
 # use them as a development dependency without crossing its dependency
 # boundary. tests/self_check/manifest.rs enforces this.
 default = []
+journal = ["dep:rusqlite"]
+store = ["journal", "dep:quip-store"]
+runtime = ["store", "dep:quip-runtime"]
+process-daemon = []
 # The screen model and harness for terminal programs under a
 # pseudo-terminal (src/pty.rs).
 pty = ["dep:vt100"]
@@ -33,7 +37,10 @@ pty = ["dep:vt100"]
 # Without fault-injection: a consumer that injects faults enables it in its own
 # development dependencies, so ordinary builds never contain fault points.
 quip-types.workspace = true
+quip-store = { workspace = true, optional = true }
+quip-runtime = { workspace = true, features = ["server"], optional = true }
 base64 = "0.22.1"
+rusqlite = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
 serde_json.workspace = true
 sha2.workspace = true

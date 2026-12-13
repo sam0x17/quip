@@ -1,6 +1,6 @@
 use quip_store::{CommandDisposition, Store, StoreError};
+use quip_test_support::journal::TriggerFault;
 use quip_types::*;
-use rusqlite::Connection;
 use serde_json::json;
 
 fn execute(store: &mut Store, command: Command) -> CommandResult {
@@ -301,17 +301,16 @@ fn waiting_pause_survives_recovery_and_old_records_default_to_no_request() {
 #[test]
 fn pause_receipt_failure_rolls_back_intent_and_can_retry_same_command() {
     let (directory, mut store, owned) = fixture();
-    let db = Connection::open(directory.path().join("journal.sqlite3")).unwrap();
     let request = CommandRequest::new(Command::RequestRunPause {
         lease: owned.lease(),
     });
-    db.execute_batch(&format!("CREATE TRIGGER reject_pause BEFORE INSERT ON commands WHEN NEW.id = '{}' BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;", request.id)).unwrap();
+    let fault = TriggerFault::fail_receipt(&directory.path().join("journal.sqlite3"), request.id);
     let sequence = store.last_event_sequence().unwrap();
     assert!(store.execute(&request, 11).is_err());
     assert_eq!(store.get_run(owned.id).unwrap(), owned);
     assert_eq!(store.last_event_sequence().unwrap(), sequence);
     assert!(store.replay_command(&request).unwrap().is_none());
-    db.execute_batch("DROP TRIGGER reject_pause").unwrap();
+    drop(fault);
     assert!(run(store.execute(&request, 12).unwrap().result).pause_requested);
 }
 
@@ -629,17 +628,16 @@ fn stop_requests_leave_inactive_runs_and_their_reasons_unchanged() {
 #[test]
 fn stop_receipt_failure_rolls_back_both_intent_fields_and_reason() {
     let (directory, mut store, owned) = fixture();
-    let db = Connection::open(directory.path().join("journal.sqlite3")).unwrap();
     let request = CommandRequest::new(Command::RequestRunStopPause {
         lease: owned.lease(),
     });
-    db.execute_batch(&format!("CREATE TRIGGER reject_stop BEFORE INSERT ON commands WHEN NEW.id = '{}' BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;", request.id)).unwrap();
+    let fault = TriggerFault::fail_receipt(&directory.path().join("journal.sqlite3"), request.id);
     let sequence = store.last_event_sequence().unwrap();
     assert!(store.execute(&request, 11).is_err());
     assert_eq!(store.get_run(owned.id).unwrap(), owned);
     assert_eq!(store.last_event_sequence().unwrap(), sequence);
     assert!(store.replay_command(&request).unwrap().is_none());
-    db.execute_batch("DROP TRIGGER reject_stop").unwrap();
+    drop(fault);
     let pending = run(store.execute(&request, 12).unwrap().result);
     assert!(pending.pause_requested);
     assert_eq!(pending.pause_reason.as_deref(), Some("user_requested_stop"));

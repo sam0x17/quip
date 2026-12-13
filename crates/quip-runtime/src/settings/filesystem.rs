@@ -330,8 +330,20 @@ impl Directory {
             file.sync_all()?;
             self.check()?;
             before_rename()?;
+            if let Some(error) = quip_types::fault::io(
+                "settings.write.before_rename",
+                Some(name),
+                Some(self.path()),
+            ) {
+                return Err(error.into());
+            }
             rustix::fs::renameat(&self.file, temporary.as_str(), &self.file, name)
                 .map_err(io::Error::from)?;
+            if let Some(error) =
+                quip_types::fault::io("settings.write.after_rename", Some(name), Some(self.path()))
+            {
+                return Err(error.into());
+            }
             // Failure here is an ambiguous durability outcome: the new bytes
             // are already visible. Callers must reload before retrying.
             sync_directory(&self.file)?;
@@ -453,6 +465,29 @@ mod tests {
             Err(SettingsError::Conflict)
         ));
         assert_eq!(directory.read(name, 64).unwrap().unwrap(), b"new");
+    }
+
+    #[test]
+    fn temporary_write_enospc_keeps_the_previous_document() {
+        use quip_types::fault::{Action, Errno, FaultPlan};
+        let root = tempfile::tempdir().unwrap();
+        let directory = Directory::create(&root.path().join("private")).unwrap();
+        let name = "settings.toml";
+        directory.write(name, b"old", || Ok(())).unwrap();
+        let guard = FaultPlan::new()
+            .at(
+                "settings.write.before_rename/settings.toml",
+                Action::Error(Errno::Enospc),
+            )
+            .scoped(directory.path())
+            .install();
+        let result = directory.write(name, b"new", || Ok(()));
+        drop(guard);
+        assert!(
+            matches!(result, Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::StorageFull)
+        );
+        assert_eq!(directory.read(name, 64).unwrap().unwrap(), b"old");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

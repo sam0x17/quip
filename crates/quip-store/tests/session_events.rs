@@ -1,6 +1,6 @@
 use quip_store::{MAX_PAGE_BYTES, Store, StoreError};
+use quip_test_support::journal::TriggerFault;
 use quip_types::*;
-use rusqlite::Connection;
 
 fn execute(store: &mut Store, command: Command) -> CommandOutcome {
     store.execute(&CommandRequest::new(command), 1000).unwrap()
@@ -233,19 +233,12 @@ fn a_rolled_back_commit_gives_its_sequence_to_the_next_chat_that_commits() {
     let committed = create(&mut store, "committed");
     let cursor = store.last_event_sequence().unwrap();
     let request = CommandRequest::new(rename(&rolled_back, 0, "never saved"));
-    let fault = Connection::open(&path).unwrap();
-    fault
-        .execute_batch(&format!(
-            "CREATE TRIGGER fail_receipt BEFORE INSERT ON commands WHEN NEW.id = '{}' \
-             BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
-            request.id
-        ))
-        .unwrap();
+    let fault = TriggerFault::fail_receipt(&path, request.id);
     // The rename inserts its event before the receipt fails, then rolls back.
     assert!(store.execute(&request, 1000).is_err());
     assert_eq!(store.last_event_sequence().unwrap(), cursor);
     assert!(store.session_heads_since(cursor).unwrap().is_empty());
-    fault.execute_batch("DROP TRIGGER fail_receipt;").unwrap();
+    drop(fault);
 
     let renamed = execute(&mut store, rename(&committed, 0, "saved"));
     assert_eq!(

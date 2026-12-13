@@ -7,7 +7,7 @@ use std::{
     net::TcpListener,
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -293,37 +293,27 @@ fn doctor_reports_the_cap_the_running_daemon_holds() {
     daemon.join().unwrap();
 }
 
-struct Daemon(Child);
+use quip_test_support::process::ChildGuard;
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-impl Daemon {
-    fn start(paths: &RuntimePaths, directory: &Path) -> Self {
-        let mut daemon = Self(
-            command(paths)
-                .args(["daemon", "run"])
-                .current_dir(directory)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap(),
+fn start_daemon(paths: &RuntimePaths, directory: &Path) -> ChildGuard {
+    let mut daemon = ChildGuard::spawn(
+        command(paths)
+            .args(["daemon", "run"])
+            .current_dir(directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null()),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while UnixStream::connect(paths.socket()).is_err() {
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "daemon exited before binding"
         );
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while UnixStream::connect(paths.socket()).is_err() {
-            assert!(
-                daemon.0.try_wait().unwrap().is_none(),
-                "daemon exited before binding"
-            );
-            assert!(Instant::now() < deadline, "daemon socket did not appear");
-            thread::sleep(Duration::from_millis(20));
-        }
-        daemon
+        assert!(Instant::now() < deadline, "daemon socket did not appear");
+        thread::sleep(Duration::from_millis(20));
     }
+    daemon
 }
 
 #[test]
@@ -349,7 +339,7 @@ fn doctor_compares_live_startup_settings_and_keeps_endpoint_secrets_private() {
     };
     let store = SettingsStore::open(&paths.config).unwrap();
     let original = store.initialize(settings).unwrap();
-    let _daemon = Daemon::start(&paths, root.path());
+    let _daemon = start_daemon(&paths, root.path());
 
     let current = doctor(&paths);
     assert!(current.status.success(), "{current:?}");
@@ -558,7 +548,7 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
         .unwrap()
         .initialize(settings.clone())
         .unwrap();
-    let _daemon = Daemon::start(&paths, root.path());
+    let _daemon = start_daemon(&paths, root.path());
     let report = || -> Value {
         let output = doctor(&paths);
         assert!(output.status.success(), "{output:?}");
@@ -767,16 +757,15 @@ fn doctor_names_chats_whose_snapshot_is_gone_old_unnamed_ones_and_missing_mcp_cr
             .stdin(Stdio::null());
         command
     };
-    let mut daemon = Daemon(
+    let mut daemon = ChildGuard::spawn(
         quip(&[], &["daemon", "run"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while UnixStream::connect(paths.socket()).is_err() {
-        assert!(daemon.0.try_wait().unwrap().is_none(), "daemon exited");
+        assert!(daemon.try_wait().unwrap().is_none(), "daemon exited");
         assert!(Instant::now() < deadline, "daemon socket did not appear");
         thread::sleep(Duration::from_millis(20));
     }

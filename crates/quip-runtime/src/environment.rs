@@ -280,6 +280,11 @@ impl EnvironmentStore {
                 .open(&temporary)?;
             file.write_all(&encoded)?;
             file.sync_all()?;
+            if let Some(error) =
+                quip_types::fault::io("environment.save.before_rename", None, Some(&target))
+            {
+                return Err(error.into());
+            }
             fs::rename(&temporary, &target)?;
             File::open(&self.directory)?.sync_all()?;
             Ok(())

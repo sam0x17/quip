@@ -867,7 +867,7 @@ impl Supervisor {
                     .await
                     .map_err(|error| RuntimeError::State(error.to_string()))?;
                 if current.epoch == run.lease.epoch && !current.state.is_terminal() {
-                    return Err(RuntimeError::State(error.to_string()));
+                    return Err(RuntimeError::State(store_error(error).message));
                 }
             }
         }
@@ -1810,6 +1810,9 @@ pub(crate) fn protocol(code: ErrorCode, message: impl Into<String>) -> ProtocolE
 }
 
 pub(crate) fn store_error(error: quip_store::StoreError) -> ProtocolError {
+    if error.is_storage_full() {
+        return ProtocolError::storage_full(quip_types::StorageArea::Journal);
+    }
     protocol(error.code(), error.to_string())
 }
 

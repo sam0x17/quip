@@ -356,7 +356,7 @@ impl Store {
                         result,
                     };
                     write_receipt(&tx, &hash, &outcome)?;
-                    tx.commit()?;
+                    crate::txn::commit(tx, "agent.command", self.path.as_deref())?;
                     return Ok(AgentExecution {
                         outcome,
                         disposition: CommandDisposition::Replayed,
@@ -373,7 +373,7 @@ impl Store {
                     result: AgentCommandResult::Mail(Box::new(accepted.envelope)),
                 };
                 write_receipt(&tx, &hash, &outcome)?;
-                tx.commit()?;
+                crate::txn::commit(tx, "agent.send_mail", self.path.as_deref())?;
                 return Ok(AgentExecution {
                     outcome,
                     disposition: accepted.disposition,
@@ -387,7 +387,7 @@ impl Store {
             result,
         };
         write_receipt(&tx, &hash, &outcome)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.command", self.path.as_deref())?;
         Ok(AgentExecution {
             outcome,
             disposition: CommandDisposition::Applied,
@@ -451,7 +451,7 @@ impl Store {
             key,
             now,
         )?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.send_status", self.path.as_deref())?;
         Ok(id)
     }
 
@@ -502,7 +502,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let next = obligations::send_due(&tx, &limits, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.send_notices", self.path.as_deref())?;
         Ok(next)
     }
 
@@ -524,7 +524,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let session = run(&tx, run_id)?.session_id;
         let id = obligations::capture(&tx, &limits, policy, (session, run_id), reply, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.capture_reply", self.path.as_deref())?;
         Ok(id)
     }
 
@@ -612,7 +612,7 @@ impl Store {
                 params![run_id.to_string(), json(&record)?],
             )?;
         }
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.answer_with_mail_only", self.path.as_deref())?;
         Ok(())
     }
 
@@ -636,7 +636,7 @@ impl Store {
         } else {
             end_answer(&tx, run, now)?
         };
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.end_stopped_answer_run", self.path.as_deref())?;
         Ok(run)
     }
 
@@ -656,7 +656,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         answers::notify_held(&tx, &limits, run_id, engine_available, paused_root, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.notify_held_senders", self.path.as_deref())?;
         Ok(())
     }
 

@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::{
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -13,14 +13,7 @@ struct Fixture {
     root: tempfile::TempDir,
 }
 
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use quip_test_support::process::ChildGuard;
 
 impl Fixture {
     fn new() -> Self {
@@ -59,8 +52,8 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
-    fn daemon(&self) -> Daemon {
-        let mut daemon = Daemon(
+    fn daemon(&self) -> ChildGuard {
+        let mut daemon = ChildGuard::spawn(
             self.command()
                 .args([
                     "daemon",
@@ -70,15 +63,14 @@ impl Fixture {
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
         let socket = self.root.path().join("state/daemon.sock");
         let deadline = Instant::now() + Duration::from_secs(10);
         while UnixStream::connect(&socket).is_err() {
             assert!(
-                daemon.0.try_wait().unwrap().is_none(),
+                daemon.try_wait().unwrap().is_none(),
                 "daemon exited before binding"
             );
             assert!(Instant::now() < deadline, "daemon socket did not appear");

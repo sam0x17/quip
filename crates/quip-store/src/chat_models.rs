@@ -37,7 +37,7 @@ impl Store {
             },
             now,
         )?;
-        tx.commit()?;
+        crate::txn::commit(tx, "chat_models.set", self.path.as_deref())?;
         Ok(preferences)
     }
 }

@@ -973,52 +973,13 @@ async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_too
         prepare_checkpoint,
     };
     use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        net::TcpListener,
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        for (finish, text) in [("length", "incomplete"), ("stop", "confirmed summary")] {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut size = None;
-            loop {
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    size = Some(value.trim().parse::<usize>().unwrap());
-                }
-            }
-            let size = size.unwrap();
-            assert!(size < 64 * 1024);
-            let mut body = vec![0; size];
-            stream.read_exact(&mut body).await.unwrap();
-            requests.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
-            let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":finish}]});
-            let body = format!("data: {event}\n\ndata: [DONE]\n\n");
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            stream
-                .get_mut()
-                .write_all(headers.as_bytes())
-                .await
-                .unwrap();
-            stream.get_mut().write_all(body.as_bytes()).await.unwrap();
-        }
-        requests
-    });
+    let server = quip_test_support::provider::FakeProvider::start(vec![
+        summary_reply("length", "incomplete"),
+        summary_reply("stop", "confirmed summary"),
+    ])
+    .await;
     let provider: quip_models::ModelProvider = OpenAiProvider::new(
-        EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap(),
+        EndpointConfig::new(&server.endpoint()).unwrap(),
         ProviderProfile::qwen_omlx("local-qwen4"),
         StreamLimits::default(),
     )
@@ -1052,7 +1013,7 @@ async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_too
     .unwrap();
     assert_eq!(checkpoint.summary, "confirmed summary");
     assert_eq!(checkpoint.source_revision, 7);
-    let requests = server.await.unwrap();
+    let requests = server.finish().await;
     assert_eq!(requests.len(), 2);
     for (request, max_tokens) in requests.iter().zip([4096, 8192]) {
         assert_eq!(request["reasoning_effort"], "off");
@@ -1069,39 +1030,10 @@ async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_too
     }
 }
 
-/// One request to a one-shot summary server, and its parsed body.
-async fn capture_summary_request(listener: tokio::net::TcpListener) -> serde_json::Value {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    let (stream, _) = listener.accept().await.unwrap();
-    let mut stream = BufReader::new(stream);
-    let mut size = 0;
-    loop {
-        let mut line = String::new();
-        stream.read_line(&mut line).await.unwrap();
-        if line == "\r\n" {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            size = value.trim().parse::<usize>().unwrap();
-        }
-    }
-    let mut body = vec![0; size];
-    stream.read_exact(&mut body).await.unwrap();
-    let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":"notes"},"finish_reason":"stop"}]});
-    let reply = format!("data: {event}\n\ndata: [DONE]\n\n");
-    let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        reply.len()
-    );
-    stream
-        .get_mut()
-        .write_all(headers.as_bytes())
-        .await
-        .unwrap();
-    stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
-    serde_json::from_slice(&body).unwrap()
+fn summary_reply(finish: &str, text: &str) -> quip_test_support::http::Reply {
+    let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":finish}]});
+    quip_test_support::http::Reply::sse(vec![format!("data: {event}\n\ndata: [DONE]\n\n")])
+        .with_framing(quip_test_support::http::Framing::ContentLength)
 }
 
 #[tokio::test]
@@ -1133,11 +1065,11 @@ async fn marked_summary_requests_wrap_tool_output_and_neutralise_control_tokens(
     ]))
     .unwrap();
     for marks in [true, false] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(capture_summary_request(listener));
+        let server =
+            quip_test_support::provider::FakeProvider::start(vec![summary_reply("stop", "notes")])
+                .await;
         let provider = OpenAiProvider::new(
-            EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap(),
+            EndpointConfig::new(&server.endpoint()).unwrap(),
             ProviderProfile::qwen_llama_cpp("managed"),
             StreamLimits::default(),
         )
@@ -1164,7 +1096,7 @@ async fn marked_summary_requests_wrap_tool_output_and_neutralise_control_tokens(
         .await
         .unwrap()
         .unwrap();
-        let request = server.await.unwrap();
+        let request = server.finish().await.remove(0);
         let wire = request.to_string();
         let system = request["messages"][0]["content"]
             .as_str()
@@ -1212,40 +1144,14 @@ async fn manual_summary_failures_keep_their_text_when_the_error_is_transient() {
         SummaryFailure, plan_compaction, prepare_checkpoint,
     };
     use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        net::TcpListener,
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut stream = BufReader::new(stream);
-        let mut size = None;
-        loop {
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                size = Some(value.trim().parse::<usize>().unwrap());
-            }
-        }
-        let mut body = vec![0; size.unwrap()];
-        stream.read_exact(&mut body).await.unwrap();
-        let stream = stream.get_mut();
-        let body = r#"{"error":{"message":"Try again shortly.","type":"server_error"}}"#;
-        let response = format!(
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).await.unwrap();
-    });
+    let transient = quip_test_support::http::Reply::json(
+        503,
+        serde_json::json!({"error":{"message":"Try again shortly.","type":"server_error"}}),
+    )
+    .with_header("Retry-After", "1");
+    let server = quip_test_support::provider::FakeProvider::start(vec![transient]).await;
     let provider: quip_models::ModelProvider = OpenAiProvider::new(
-        EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap(),
+        EndpointConfig::new(&server.endpoint()).unwrap(),
         ProviderProfile::qwen_omlx("local-qwen4"),
         StreamLimits::default(),
     )
@@ -1287,7 +1193,7 @@ async fn manual_summary_failures_keep_their_text_when_the_error_is_transient() {
         error.to_string(),
         "summary provider failed: backend: Try again shortly."
     );
-    server.await.unwrap();
+    assert_eq!(server.finish().await.len(), 1);
 }
 
 /// Both Claude routes and both Codex routes send the request

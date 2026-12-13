@@ -8,7 +8,7 @@ use std::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
-    process::{Child, Command as ProcessCommand, Stdio},
+    process::{Command as ProcessCommand, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -853,13 +853,8 @@ fn broken_stdout_detaches_without_sending_a_pause() {
             matches!(fixture.listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
         );
     });
-    let mut child = ChildGuard(Some(
-        command
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::from(stdout)).stderr(Stdio::piped())).unwrap();
     // Closing a pipe's reader can leave it open in a concurrent fork until
     // exec. Shutdown causes EPIPE even when another process inherits a copy.
     writer.shutdown(Shutdown::Write).unwrap();
@@ -870,7 +865,7 @@ fn broken_stdout_detaches_without_sending_a_pause() {
     assert_eq!(output.status.code(), Some(1));
 }
 
-fn signal(child: &Child) {
+fn signal(child: &ChildGuard) {
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
         rustix::process::Signal::INT,
@@ -878,42 +873,10 @@ fn signal(child: &Child) {
     .unwrap();
 }
 
-struct ChildGuard(Option<Child>);
-impl ChildGuard {
-    fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
-        self.0.take().unwrap().wait_with_output()
-    }
-}
-impl std::ops::Deref for ChildGuard {
-    type Target = Child;
-    fn deref(&self) -> &Child {
-        self.0.as_ref().unwrap()
-    }
-}
-impl std::ops::DerefMut for ChildGuard {
-    fn deref_mut(&mut self) -> &mut Child {
-        self.0.as_mut().unwrap()
-    }
-}
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
+use quip_test_support::process::ChildGuard;
 
-fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("print client did not exit within its test deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+fn wait_exit(child: &mut ChildGuard) {
+    child.wait_within(Duration::from_secs(10));
 }
 
 #[test]
@@ -946,13 +909,8 @@ fn ctrl_c_durably_pauses_the_original_lease_and_waits_for_cleanup() {
             ServerResult::Events(vec![ended(&run, 12, RunState::Paused)]),
         );
     });
-    let mut child = ChildGuard(Some(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
     observed.recv_timeout(Duration::from_secs(10)).unwrap();
     signal(&child);
     wait_exit(&mut child);
@@ -983,13 +941,8 @@ fn second_ctrl_c_detaches_while_pause_acknowledgement_is_delayed() {
         let mut rest = String::new();
         assert_eq!(control.read_line(&mut rest).unwrap(), 0);
     });
-    let mut child = ChildGuard(Some(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
     observed.recv_timeout(Duration::from_secs(10)).unwrap();
     signal(&child);
     observed.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1031,13 +984,8 @@ fn ctrl_c_during_turn_acceptance_requests_pause_without_resubmitting() {
         let mut rest = String::new();
         assert_eq!(original.read_line(&mut rest).unwrap(), 0);
     });
-    let mut child = ChildGuard(Some(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
     observed.recv_timeout(Duration::from_secs(10)).unwrap();
     signal(&child);
     wait_exit(&mut child);
@@ -1075,13 +1023,8 @@ fn daemon_failure_after_pause_acknowledgement_preserves_interrupt_status() {
         assert_events(&request);
         // Close this request without a reply, after the pause was acknowledged.
     });
-    let mut child = ChildGuard(Some(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
     observed.recv_timeout(Duration::from_secs(10)).unwrap();
     signal(&child);
     wait_exit(&mut child);
@@ -1129,19 +1072,9 @@ fn piped_input_automatically_selects_print_and_precedes_the_prompt() {
             ]),
         );
     });
-    let mut child = ChildGuard(Some(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"piped input\n")
-        .unwrap();
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+    child.stdin().unwrap().write_all(b"piped input\n").unwrap();
     let output = child.wait_with_output().unwrap();
     server.join().unwrap();
     assert!(
@@ -1216,19 +1149,9 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
             ]),
         );
     });
-    let mut child = ChildGuard(Some(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+    child.stdin().unwrap().write_all(input.as_bytes()).unwrap();
     let output = child.wait_with_output().unwrap();
     server.join().unwrap();
     assert!(
@@ -1488,14 +1411,9 @@ fn interruption_during_terminal_json_write_does_not_follow_a_resumed_run() {
             "the settled attempt must not query and follow a later resumed epoch: {unexpected}"
         );
     });
-    let mut child = ChildGuard(Some(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+    let mut stdout = BufReader::new(child.stdout().unwrap());
     let mut prefix = Vec::new();
     stdout.read_until(b'\n', &mut prefix).unwrap();
     let mut first_event_byte = [0];
@@ -1879,13 +1797,8 @@ fn positional_files_and_piped_data_survive_template_expansion() {
             ServerResult::Events(vec![ended(&run, 12, RunState::Completed)]),
         );
     });
-    let mut child = ChildGuard(Some(command.spawn().unwrap()));
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"stdin data\n")
-        .unwrap();
+    let mut child = ChildGuard::spawn(&mut command).unwrap();
+    child.stdin().unwrap().write_all(b"stdin data\n").unwrap();
     let output = child.wait_with_output().unwrap();
     server.join().unwrap();
     assert!(
@@ -1897,14 +1810,6 @@ fn positional_files_and_piped_data_survive_template_expansion() {
 
 #[test]
 fn print_mode_sends_the_global_system_file_in_place_of_the_built_in_prompt() {
-    struct Daemon(Child);
-    impl Drop for Daemon {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let root = tempfile::Builder::new()
         .prefix("quip-print-system-")
         .tempdir_in("/tmp")
@@ -1933,19 +1838,18 @@ fn print_mode_sends_the_global_system_file_in_place_of_the_built_in_prompt() {
             .stdin(Stdio::null());
         command
     };
-    let mut daemon = Daemon(
+    let mut daemon = ChildGuard::spawn(
         command()
             .args(["daemon", "run", "--endpoint", &endpoint])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
     let socket = root.path().join("state/daemon.sock");
     let deadline = Instant::now() + Duration::from_secs(10);
     while UnixStream::connect(&socket).is_err() {
         assert!(
-            daemon.0.try_wait().unwrap().is_none(),
+            daemon.try_wait().unwrap().is_none(),
             "daemon exited before binding"
         );
         assert!(Instant::now() < deadline, "daemon socket did not appear");
@@ -2341,7 +2245,7 @@ fn restart_daemon(directory: &std::path::Path, listener: UnixListener) -> UnixLi
 
 /// A launch started with its output piped, read on threads of their own.
 struct Watched {
-    child: Child,
+    child: ChildGuard,
     /// Each line of the watched stream as it comes.
     lines: mpsc::Receiver<String>,
     stdout: std::thread::JoinHandle<String>,
@@ -2351,11 +2255,8 @@ struct Watched {
 /// Starts `command` with its output piped, watching stdout when `json`
 /// and stderr otherwise.
 fn watch(mut command: ProcessCommand, json: bool) -> Watched {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
     let (sender, lines) = mpsc::channel();
     let read = |stream: Box<dyn Read + Send>, sender: Option<mpsc::Sender<String>>| {
         std::thread::spawn(move || {
@@ -2372,13 +2273,10 @@ fn watch(mut command: ProcessCommand, json: bool) -> Watched {
         })
     };
     let stdout = read(
-        Box::new(child.stdout.take().unwrap()),
+        Box::new(child.stdout().unwrap()),
         json.then(|| sender.clone()),
     );
-    let stderr = read(
-        Box::new(child.stderr.take().unwrap()),
-        (!json).then_some(sender),
-    );
+    let stderr = read(Box::new(child.stderr().unwrap()), (!json).then_some(sender));
     Watched {
         child,
         lines,
@@ -2394,7 +2292,7 @@ impl Watched {
         match self.lines.recv_timeout(Duration::from_secs(20)) {
             Ok(line) => line,
             Err(error) => {
-                let _ = self.child.kill();
+                self.child.kill();
                 panic!("the launch said nothing while it waited: {error}");
             }
         }

@@ -1078,3 +1078,36 @@ fn retry_abort_before_begin_fences_the_timer_once() {
     assert_eq!(store.last_event_sequence().unwrap(), before);
     assert_eq!(store.get_run(run.id).unwrap(), pausing);
 }
+
+#[test]
+fn retry_abort_recovers_from_both_sides_of_the_pause_commit() {
+    use quip_types::fault::{Action, Errno, FaultPlan};
+    for (side, persisted) in [("before", false), ("after", true)] {
+        let (dir, mut store, run) = fixture();
+        let db = dir.path().join("journal.sqlite3");
+        retrying(&mut store, &run, false);
+        let fault = FaultPlan::new()
+            .at(
+                &format!("journal.commit.{side}/request_run_pause"),
+                Action::Error(Errno::Eio),
+            )
+            .scoped(&db)
+            .install();
+        assert!(matches!(
+            store.pause_scheduled_retry(run.session_id, 101),
+            Err(StoreError::Io(_))
+        ));
+        drop(fault);
+        drop(store);
+        let mut store = Store::open(&db).unwrap();
+        assert_eq!(store.get_run(run.id).unwrap().pause_requested, persisted);
+        let before = store.last_event_sequence().unwrap();
+        let retried = store.pause_scheduled_retry(run.session_id, 102).unwrap();
+        assert_eq!(retried.is_some(), !persisted);
+        if persisted {
+            assert_eq!(store.last_event_sequence().unwrap(), before);
+        }
+        assert!(store.get_run(run.id).unwrap().pause_requested);
+        store.check_consistency().unwrap();
+    }
+}

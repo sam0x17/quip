@@ -175,7 +175,7 @@ impl Store {
         } else {
             InputAdvance::Empty
         };
-        tx.commit()?;
+        crate::txn::commit(tx, "input.advance", self.path.as_deref())?;
         Ok(outcome)
     }
 }

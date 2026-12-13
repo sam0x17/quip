@@ -280,6 +280,49 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// The command's serialized type name, without encoding its contents.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::CreateSession { .. } => "create_session",
+            Self::RenameSession { .. } => "rename_session",
+            Self::ArchiveSession { .. } => "archive_session",
+            Self::UnarchiveSession { .. } => "unarchive_session",
+            Self::SetChatTools { .. } => "set_chat_tools",
+            Self::AppendNode { .. } => "append_node",
+            Self::ForkBranch { .. } => "fork_branch",
+            Self::SelectBranch { .. } => "select_branch",
+            Self::NavigateTree { .. } => "navigate_tree",
+            Self::SetTreeLabel { .. } => "set_tree_label",
+            Self::ForkSession { .. } => "fork_session",
+            Self::RefreshSessionEnvironment { .. } => "refresh_session_environment",
+            Self::SetSessionCwdOverride { .. } => "set_session_cwd_override",
+            Self::BeginRun { .. } => "begin_run",
+            Self::BeginGoalContinuation { .. } => "begin_goal_continuation",
+            Self::BeginTurn { .. } => "begin_turn",
+            Self::QueueInput { .. } => "queue_input",
+            Self::TakeQueuedInputs { .. } => "take_queued_inputs",
+            Self::SetRunState { .. } => "set_run_state",
+            Self::RequestRunPause { .. } => "request_run_pause",
+            Self::RequestRunStopPause { .. } => "request_run_stop_pause",
+            Self::RequestRunBoundaryPause { .. } => "request_run_boundary_pause",
+            Self::ResumeRun { .. } => "resume_run",
+            Self::RecordModelRetry { .. } => "record_model_retry",
+            Self::PrepareTool { .. } => "prepare_tool",
+            Self::StartTool { .. } => "start_tool",
+            Self::BindToolProcess { .. } => "bind_tool_process",
+            Self::SettleTool { .. } => "settle_tool",
+            Self::SettleToolAndAppend { .. } => "settle_tool_and_append",
+            Self::MarkToolUncertain { .. } => "mark_tool_uncertain",
+            Self::ReconcileTool { .. } => "reconcile_tool",
+            Self::SettleUnrunCall { .. } => "settle_unrun_call",
+            Self::EndAnswerRun { .. } => "end_answer_run",
+            Self::SendMail { .. } => "send_mail",
+            Self::MarkMailDelivered { .. } => "mark_mail_delivered",
+        }
+    }
+}
+
 /// What an answer run records for a call it will not execute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

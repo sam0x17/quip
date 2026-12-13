@@ -1,4 +1,5 @@
 use quip_store::{CommandDisposition, Store, StoreError};
+use quip_test_support::journal::TriggerFault;
 use quip_types::*;
 use rusqlite::Connection;
 use serde_json::json;
@@ -128,15 +129,6 @@ fn assert_absent(db: &Connection, table: &str, id: impl ToString) {
         )
         .unwrap();
     assert_eq!(count, 0, "unexpected row in {table}");
-}
-
-fn fail_receipt(db: &Connection, request: &CommandRequest) {
-    db.execute_batch(&format!(
-        "CREATE TRIGGER fail_receipt BEFORE INSERT ON commands WHEN NEW.id = '{}' \
-         BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
-        request.id
-    ))
-    .unwrap();
 }
 
 fn blob() -> BlobRef {
@@ -375,7 +367,7 @@ fn begin_turn_receipt_failure_rolls_back_all_projections() {
         unreachable!()
     };
     let db = Connection::open(&path).unwrap();
-    fail_receipt(&db, &request);
+    let fault = TriggerFault::fail_receipt(&path, request.id);
     let sequence = store.last_event_sequence().unwrap();
     let branch = store.get_branch(session.active_branch).unwrap();
     assert!(matches!(
@@ -389,7 +381,7 @@ fn begin_turn_receipt_failure_rolls_back_all_projections() {
     assert_eq!(store.get_session(session.id).unwrap(), session);
     assert_eq!(store.get_branch(branch.id).unwrap(), branch);
     assert_eq!(store.last_event_sequence().unwrap(), sequence);
-    db.execute_batch("DROP TRIGGER fail_receipt;").unwrap();
+    drop(fault);
 
     let applied = store.execute_with_disposition(&request, 2001).unwrap();
     assert_eq!(applied.disposition, CommandDisposition::Applied);
@@ -556,7 +548,7 @@ fn settlement_receipt_failure_rolls_back_outcome_and_result_link() {
         unreachable!()
     };
     let db = Connection::open(&path).unwrap();
-    fail_receipt(&db, &request);
+    let fault = TriggerFault::fail_receipt(&path, request.id);
     let branch = store.get_branch(session.active_branch).unwrap();
     let session_before = store.get_session(session.id).unwrap();
     let sequence = store.last_event_sequence().unwrap();
@@ -572,7 +564,7 @@ fn settlement_receipt_failure_rolls_back_outcome_and_result_link() {
     assert_absent(&db, "nodes", node_id);
     assert_absent(&db, "commands", request.id);
     assert_eq!(store.replay_command(&request).unwrap(), None);
-    db.execute_batch("DROP TRIGGER fail_receipt;").unwrap();
+    drop(fault);
 
     let applied = store.execute_with_disposition(&request, 2001).unwrap();
     assert_eq!(applied.disposition, CommandDisposition::Applied);

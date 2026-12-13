@@ -150,7 +150,7 @@ impl Launch {
             .stdin(Stdio::from(terminal.try_clone().unwrap()))
             .stdout(Stdio::from(terminal.try_clone().unwrap()))
             .stderr(Stdio::null());
-        let child = ChildGuard(Some(command.spawn().unwrap()));
+        let child = ChildGuard::spawn(&mut command).unwrap();
         drop(command);
         fcntl_setfl(&controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
         Self {

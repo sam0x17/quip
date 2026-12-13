@@ -11,7 +11,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command as Process, Output, Stdio},
+    process::{Command as Process, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -20,14 +20,7 @@ struct Fixture {
     root: tempfile::TempDir,
 }
 
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use quip_test_support::process::ChildGuard;
 
 impl Fixture {
     fn new() -> Self {
@@ -70,8 +63,8 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
-    fn daemon(&self) -> Daemon {
-        let daemon = Daemon(
+    fn daemon(&self) -> ChildGuard {
+        let daemon = ChildGuard::spawn(
             self.command()
                 .args([
                     "daemon",
@@ -81,10 +74,9 @@ impl Fixture {
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
         let socket = self.state().join("daemon.sock");
         let deadline = Instant::now() + Duration::from_secs(10);
         while UnixStream::connect(&socket).is_err() {

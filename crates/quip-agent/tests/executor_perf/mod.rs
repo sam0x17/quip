@@ -393,7 +393,7 @@ async fn recorded_spans() {
     let fixture = Fixture::new(server.endpoint.clone());
     let cancellation = Cancellation::new();
     let cancel = async {
-        server.sent.notified().await;
+        server.http.wait_for_replies(1).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         cancellation.cancel();
     };
@@ -428,7 +428,7 @@ async fn recorded_spans() {
     tokio::select! {
         _ = execution => panic!("the stream is held open"),
         () = async {
-            server.sent.notified().await;
+            server.http.wait_for_replies(1).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         } => {}
     }

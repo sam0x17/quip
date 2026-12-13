@@ -435,29 +435,9 @@ async fn request_within(listener: &TcpListener, wait: Duration) -> Option<(TcpSt
     Some(read_request(stream).await)
 }
 
-async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
-    let mut stream = BufReader::new(stream);
-    let mut length = None;
-    let mut header_bytes = 0;
-    loop {
-        let mut line = String::new();
-        let size = bounded(stream.read_line(&mut line)).await.unwrap();
-        assert!(size > 0, "request headers ended early");
-        header_bytes += size;
-        assert!(header_bytes < 32 * 1024);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = Some(value.trim().parse::<usize>().unwrap());
-        }
-    }
-    let length = length.expect("bounded JSON request must have content length");
-    // Room for system prompt files and a custom prompt at their limits.
-    assert!(length < 8 * 1024 * 1024);
-    let mut body = vec![0; length];
-    bounded(stream.read_exact(&mut body)).await.unwrap();
-    (stream.into_inner(), serde_json::from_slice(&body).unwrap())
+async fn read_request(mut stream: TcpStream) -> (TcpStream, Value) {
+    let request = quip_test_support::http::receive(&mut stream).await;
+    (stream, request.json())
 }
 
 fn delta(value: Value, finish: Value) -> String {

@@ -119,7 +119,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = claim(&tx, &limits, paused_root, false, session_id, model, now)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.claim_turn", self.path.as_deref())?;
         Ok(result)
     }
 
@@ -148,7 +148,7 @@ impl Store {
             // Dropping the transaction undoes the claim.
             return Ok(AgentClaim::Idle);
         }
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.claim_answer_run", self.path.as_deref())?;
         Ok(result)
     }
 
@@ -259,7 +259,7 @@ impl Store {
                 params![run_id.to_string(), sql_integer(now)?],
             )?;
         }
-        tx.commit()?;
+        crate::txn::commit(tx, "agent.settle_turn", self.path.as_deref())?;
         Ok(())
     }
 }

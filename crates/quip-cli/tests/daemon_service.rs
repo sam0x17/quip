@@ -5,7 +5,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -70,37 +70,13 @@ fn external_settings(auth: Option<AuthReference>) -> Settings {
     }
 }
 
-struct ChildGuard(Option<Child>);
-impl ChildGuard {
-    fn output(mut command: Command) -> Output {
-        let mut child = Self(Some(
-            command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        ));
-        child.wait();
-        child.0.take().unwrap().wait_with_output().unwrap()
-    }
-    fn wait(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.0.as_mut().unwrap().try_wait().unwrap().is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "daemon CLI did not finish within its test deadline"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
+use quip_test_support::process::ChildGuard;
+
+fn run_bounded(mut command: Command) -> Output {
+    let mut child =
+        ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+    child.wait_within(Duration::from_secs(10));
+    child.wait_with_output().unwrap()
 }
 
 #[test]
@@ -111,7 +87,7 @@ fn saved_authentication_is_loaded_without_endpoint_flags_and_is_redacted() {
     })));
     let mut command = fixture.command(&["daemon", "run"]);
     command.env_remove("STRAPON_CLI_MISSING_SAVED_AUTH");
-    let output = ChildGuard::output(command);
+    let output = run_bounded(command);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(!fixture.state.exists());
@@ -126,7 +102,7 @@ fn saved_authentication_is_loaded_without_endpoint_flags_and_is_redacted() {
 fn invalid_saved_toml_fails_before_startup_without_echoing_values() {
     let fixture = Fixture::new();
     fixture.raw_settings("schema_version = \"private-marker-never-echo\"\n");
-    let output = ChildGuard::output(fixture.command(&["daemon", "run"]));
+    let output = run_bounded(fixture.command(&["daemon", "run"]));
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(!fixture.state.exists());
@@ -146,7 +122,7 @@ fn foreground_credentials_require_private_files_before_creating_state() {
     fixture.settings(&external_settings(Some(AuthReference::File {
         path: credential,
     })));
-    let output = ChildGuard::output(fixture.command(&["daemon", "run"]));
+    let output = run_bounded(fixture.command(&["daemon", "run"]));
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(!fixture.state.exists());
@@ -165,7 +141,7 @@ fn install_rejects_environment_authentication_before_any_manager_operation() {
     })));
     let mut command = fixture.command(&["daemon", "install"]);
     command.env("STRAPON_CLI_SERVICE_AUTH", "private-env-test-api-key");
-    let output = ChildGuard::output(command);
+    let output = run_bounded(command);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(!fixture.state.exists());
@@ -181,7 +157,7 @@ fn install_rejects_environment_authentication_before_any_manager_operation() {
 fn unmanaged_entry_rejects_identity_before_reading_credentials() {
     let fixture = Fixture::new();
     fixture.raw_settings("schema_version = \"private-marker-never-echo\"\n");
-    let output = ChildGuard::output(fixture.command(&[
+    let output = run_bounded(fixture.command(&[
         "daemon",
         "serve-managed",
         "--service-id",
@@ -212,18 +188,13 @@ async fn ready_foreground_records_saved_snapshot_and_explicit_overrides() {
         if overridden {
             command.args(["--model", "explicit-wire-model"]);
         }
-        let mut child = ChildGuard(Some(
-            command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        ));
-        let pid = child.0.as_ref().unwrap().id();
+        let mut child =
+            ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+        let pid = child.id();
         let deadline = Instant::now() + Duration::from_secs(10);
         let applied = loop {
             assert!(
-                child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                child.try_wait().unwrap().is_none(),
                 "foreground daemon exited before readiness"
             );
             if let Some(applied) = store.load_applied(&fixture.state).unwrap()
@@ -251,8 +222,8 @@ async fn ready_foreground_records_saved_snapshot_and_explicit_overrides() {
             rustix::process::Signal::TERM,
         )
         .unwrap();
-        child.wait();
-        let output = child.0.take().unwrap().wait_with_output().unwrap();
+        child.wait_within(Duration::from_secs(10));
+        let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "{}",

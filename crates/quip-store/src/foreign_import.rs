@@ -329,7 +329,7 @@ impl Store {
                 }
             } else {
                 schema::activate_interchange(&tx, self.path.as_deref())?;
-                tx.commit()?;
+                crate::txn::commit(tx, "foreign_import.schema", self.path.as_deref())?;
             }
         }
         // Each insert keeps a statement journal for its triggers and foreign
@@ -367,7 +367,7 @@ impl Store {
         if let Some(saved) = unchanged(&tx, &prepared.identity)? {
             insert_receipt(&tx, request.command_id, hash, &saved)?;
             let chat = session(&tx, saved.session_id)?;
-            tx.commit()?;
+            crate::txn::commit(tx, "foreign_import.publish", self.path.as_deref())?;
             return Ok(ForeignImportOutcome {
                 revision: saved,
                 session: chat,
@@ -377,7 +377,7 @@ impl Store {
         let saved = publish(&tx, request, prepared, now)?;
         insert_receipt(&tx, request.command_id, hash, &saved)?;
         let chat = session(&tx, saved.session_id)?;
-        tx.commit()?;
+        crate::txn::commit(tx, "foreign_import.publish", self.path.as_deref())?;
         Ok(ForeignImportOutcome {
             revision: saved,
             session: chat,

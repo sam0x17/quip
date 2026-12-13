@@ -11,7 +11,21 @@ documentation = "https://docs.rs/quip-store"
 keywords = ["sqlite", "journal", "agent", "llm", "quip"]
 categories = ["database", "development-tools", "artificial-intelligence"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # SQLite fault triggers live in the workspace-only test harness.
+    "!tests/failure_matrix.rs",
+    "!tests/failure_matrix/**",
+    "!tests/journal.rs",
+    "!tests/pause_intent.rs",
+    "!tests/session_events.rs",
+    "!tests/turn_commands.rs",
+    "!tests/user_shell.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true
@@ -30,5 +44,7 @@ uuid.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+quip-test-support = { path = "../quip-test-support", features = ["journal"] }
+quip-types = { workspace = true, features = ["fault-injection"] }
 # The thread CPU clock that the maximum import test reads.
 rustix = { workspace = true, features = ["time"] }

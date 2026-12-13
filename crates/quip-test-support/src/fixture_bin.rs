@@ -47,6 +47,14 @@ pub fn fixture_bin(package: &str, name: &str) -> PathBuf {
     path
 }
 
+/// Shared by the extension host and RPC suites. Keep the original
+/// override usable for existing builds of the example.
+pub fn hello_extension() -> PathBuf {
+    env::var_os("QUIP_TEST_HELLO_EXTENSION")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fixture_bin("quip-hello-extension", "quip-hello-extension"))
+}
+
 fn workspace() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     fs::canonicalize(&root).unwrap_or(root)

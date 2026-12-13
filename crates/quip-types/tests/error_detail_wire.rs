@@ -88,7 +88,7 @@ fn kinds_and_problems_from_a_newer_daemon_read_as_unknown() {
     let error: ProtocolError = serde_json::from_value(json!({
         "code": "busy",
         "message": "the journal's disk is full",
-        "detail": {"kind": "storage_full", "area": "journal"},
+        "detail": {"kind": "future_refusal", "area": "journal"},
     }))
     .unwrap();
     assert_eq!(error.detail, Some(ErrorDetail::Unknown));
@@ -106,4 +106,32 @@ fn kinds_and_problems_from_a_newer_daemon_read_as_unknown() {
             ..
         }
     ));
+}
+
+#[test]
+fn storage_full_is_actionable_without_changing_the_error_code() {
+    for (area, name) in [
+        (StorageArea::Journal, "journal"),
+        (StorageArea::Blobs, "blobs"),
+        (StorageArea::Environment, "environment"),
+        (StorageArea::Settings, "settings"),
+    ] {
+        let error = ProtocolError::storage_full(area);
+        let value = serde_json::to_value(&error).unwrap();
+        assert_eq!(value["code"], "internal");
+        assert_eq!(value["detail"], json!({"kind":"storage_full","area":name}));
+        assert!(error.message.ends_with("Free space, then retry."));
+        assert_eq!(
+            serde_json::from_value::<ProtocolError>(value).unwrap(),
+            error
+        );
+    }
+    let unknown: ErrorDetail =
+        serde_json::from_value(json!({"kind":"storage_full","area":"future"})).unwrap();
+    assert_eq!(
+        unknown,
+        ErrorDetail::StorageFull {
+            area: StorageArea::Other
+        }
+    );
 }

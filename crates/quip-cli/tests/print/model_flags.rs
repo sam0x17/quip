@@ -557,7 +557,7 @@ fn a_terminal_launch_with_an_unknown_model_exits_before_the_alternate_screen() {
         serve_catalog(&fixture.listener);
         fixture
     });
-    let mut child = ChildGuard(Some(command.spawn().unwrap()));
+    let mut child = ChildGuard::spawn(&mut command).unwrap();
     drop(command);
     wait_exit(&mut child);
     let output = child.wait_with_output().unwrap();
@@ -595,7 +595,7 @@ fn a_terminal_launch_with_a_known_model_enters_the_alternate_screen() {
         serve_catalog(&fixture.listener);
         fixture
     });
-    let child = ChildGuard(Some(command.spawn().unwrap()));
+    let child = ChildGuard::spawn(&mut command).unwrap();
     drop(command);
     fcntl_setfl(&controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
