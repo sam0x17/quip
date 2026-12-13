@@ -237,12 +237,13 @@ pub(crate) struct EngineRoutes {
     /// Sent when a generation is published or revoked, so a request for a
     /// model only the next generation serves looks again.
     generations: watch::Sender<u64>,
-    /// Woken when a request waits for such a model, or a turn's saved
-    /// default model is not listed.
+    /// Woken when a request waits for such a model, or the installed
+    /// models are to be read again.
     wanted: tokio::sync::Notify,
-    /// A turn's saved default model is not listed: the installed models
-    /// are to be read again.
-    unlisted_default: AtomicBool,
+    /// A client listed the chat models, or a turn's saved default model is
+    /// not listed: the installed models are to be read again, as a model
+    /// may have been installed outside the daemon since.
+    reread: AtomicBool,
     /// An inventory swap runs as the engine's transition.
     swapping: AtomicBool,
     /// A lifecycle stop or restart, `quip engine stop` or the daemon's
@@ -425,7 +426,7 @@ impl EngineRoutes {
             inventory: Mutex::new(Inventory::new()),
             generations: watch::channel(0).0,
             wanted: tokio::sync::Notify::new(),
-            unlisted_default: AtomicBool::new(false),
+            reread: AtomicBool::new(false),
             swapping: AtomicBool::new(false),
             swap_stopped: AtomicBool::new(false),
             transition: Arc::default(),
@@ -593,19 +594,27 @@ impl EngineRoutes {
     /// read, so they are read again.
     pub(crate) fn note_default(&self, model: &str) {
         if !self.local_models().iter().any(|row| row.id == model) {
-            self.unlisted_default.store(true, Ordering::Release);
-            self.wanted.notify_one();
+            self.request_reread();
         }
     }
 
-    /// Whether a turn's saved default model was not listed since the last
-    /// call.
-    pub(crate) fn take_unlisted_default(&self) -> bool {
-        self.unlisted_default.swap(false, Ordering::AcqRel)
+    /// Have the installed models read again soon, as when a client lists
+    /// the chat models: `quip model download` in a terminal installs one
+    /// without the daemon. The daemon reads them at most once every few
+    /// seconds.
+    pub(crate) fn request_reread(&self) {
+        self.reread.store(true, Ordering::Release);
+        self.wanted.notify_one();
+    }
+
+    /// Whether the installed models were asked to be read again since the
+    /// last call.
+    pub(crate) fn take_reread(&self) -> bool {
+        self.reread.swap(false, Ordering::AcqRel)
     }
 
     /// Resolves when a request waits for a model only the next generation
-    /// serves, or a turn's saved default model is not listed.
+    /// serves, or the installed models are to be read again.
     pub(crate) async fn wanted(&self) {
         self.wanted.notified().await;
     }

@@ -258,11 +258,10 @@ impl ExecutionConfig {
             |routes| routes.local_models().to_vec(),
         );
         let listed = default.filter(|id| models.iter().any(|model| model.id == *id));
-        // One installed since the engine last read its models is read.
-        if listed.is_none()
-            && let (Some(default), Some(routes)) = (default, &self.engine_routes)
-        {
-            routes.note_default(default);
+        // A model installed outside the daemon since it last read them, as
+        // the saved default may be, is listed from the next listing.
+        if let Some(routes) = &self.engine_routes {
+            routes.request_reread();
         }
         let default_model = listed
             .or_else(|| models.first().map(|model| model.id.as_str()))
@@ -1846,6 +1845,11 @@ impl Supervisor {
                 })
                 .await
                 .map_err(store_error)?;
+        }
+        // A model installed outside the daemon, as by `quip model download`
+        // in a terminal, is listed from a later answer.
+        if let Some(routes) = &self.config.engine_routes {
+            routes.request_reread();
         }
         Ok(ServerResult::ChatModels(
             models.state(session_id, preferences),

@@ -2217,6 +2217,47 @@ async fn chat_model_catalog(client: &mut Client) -> ChatModelCatalog {
     catalog
 }
 
+/// A model `quip model download` installs in a terminal while the engine
+/// runs, outside the daemon, is listed from a later listing of the chat
+/// models, with the default unchanged (design section 7.3), so a chat can
+/// pick it in `/model`.
+#[tokio::test]
+async fn a_model_installed_in_a_terminal_is_listed_from_a_later_listing() {
+    let mut harness = Harness::new(None);
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    Harness::plan_in(&harness.paths, &harness.python, None, false).install("qwen4-standard");
+    let catalog = bounded(async {
+        loop {
+            let catalog = chat_model_catalog(&mut client).await;
+            if catalog.models.len() == 2 {
+                return catalog;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(catalog.models[1].id, "qwen4-standard");
+    assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
+    let Ok(ServerResult::ChatModels(state)) = ask(
+        &mut client,
+        ClientAction::GetChatModels {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat's models");
+    };
+    assert!(
+        state
+            .models
+            .iter()
+            .any(|model| model.id == "qwen4-standard")
+    );
+    harness.stop().await;
+}
+
 /// A default model saved while the engine runs, installed after it
 /// launched, becomes the default without a daemon or engine restart
 /// command (design sections 7.3 and 7.5): the daemon reads the saved

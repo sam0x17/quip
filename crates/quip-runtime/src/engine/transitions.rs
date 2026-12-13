@@ -34,9 +34,10 @@ use tokio::{
 /// How often a pending swap looks for its drain point.
 const SWAP_POLL: Duration = Duration::from_millis(250);
 
-/// How long after reading the installed models a turn whose saved default
-/// model is not listed has them read again.
-const UNLISTED_DEFAULT_REREAD: Duration = Duration::from_secs(10);
+/// How long after reading the installed models a listing of the chat
+/// models, or a turn whose saved default model is not listed, has them
+/// read again.
+const REREAD_INTERVAL: Duration = Duration::from_secs(10);
 
 /// An engine transition that waits for the engine to be free, ordered
 /// from the highest priority. Lifecycle commands, engine commands and
@@ -109,14 +110,20 @@ pub(crate) fn preempt(
 }
 
 /// Follows what changes the models a running engine is to serve: an
-/// install the daemon finished, and a turn whose saved default model is
-/// not listed; and while a swap waits, its drain point.
+/// install the daemon finished, at once, and a listing of the chat models
+/// or a turn whose saved default model is not listed, at most once every
+/// [`REREAD_INTERVAL`]; and while a swap waits, its drain point.
 pub(crate) struct InventoryWatch {
     installs: watch::Receiver<u64>,
     routes: Option<Arc<EngineRoutes>>,
-    /// The installed models are to be read again.
+    /// The installed models are to be read again now.
     stale: bool,
+    /// They are to be read again once the interval since the last read
+    /// has passed.
+    requested: bool,
     read_at: Option<Instant>,
+    /// [`REREAD_INTERVAL`], or a test's.
+    interval: Duration,
     poll: Interval,
 }
 
@@ -128,7 +135,9 @@ impl InventoryWatch {
             installs,
             routes,
             stale: false,
+            requested: false,
             read_at: None,
+            interval: REREAD_INTERVAL,
             poll,
         }
     }
@@ -136,12 +145,19 @@ impl InventoryWatch {
     /// Whether the installed models are to be read now; the caller reads
     /// them.
     pub(crate) fn take_stale(&mut self) -> bool {
-        if self.stale {
+        let due =
+            self.stale || self.requested && self.reread_at().is_none_or(|at| at <= Instant::now());
+        if due {
             self.stale = false;
+            self.requested = false;
             self.read_at = Some(Instant::now());
-            return true;
         }
-        false
+        due
+    }
+
+    /// When a requested read may run: the interval after the last read.
+    fn reread_at(&self) -> Option<Instant> {
+        self.read_at.map(|at| at + self.interval)
     }
 
     /// Where a swap to the added models stands.
@@ -158,17 +174,13 @@ impl InventoryWatch {
             return std::future::pending().await;
         };
         let pending = routes.swap_check() != SwapCheck::None;
+        // A read asked for within the interval runs once it has passed.
+        let reread_at = self.reread_at().filter(|_| self.requested);
         tokio::select! {
             Ok(()) = self.installs.changed() => self.stale = true,
-            () = routes.wanted() => {
-                if routes.take_unlisted_default()
-                    && self
-                        .read_at
-                        .is_none_or(|at| at.elapsed() >= UNLISTED_DEFAULT_REREAD)
-                {
-                    self.stale = true;
-                }
-            }
+            () = routes.wanted() => self.requested |= routes.take_reread(),
+            () = tokio::time::sleep_until(reread_at.unwrap_or_else(Instant::now)),
+                if reread_at.is_some() => {}
             _ = self.poll.tick(), if pending => {}
         }
     }
@@ -177,6 +189,42 @@ impl InventoryWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ExecutionConfig, execution::BackendModels};
+
+    /// A listing asks for the installed models to be read again: at once
+    /// the first time, then once the interval since the last read has
+    /// passed, with no second request. An install the daemon finished is
+    /// read at once.
+    #[tokio::test]
+    async fn a_listing_has_the_installed_models_read_at_most_once_per_interval() {
+        let config = ExecutionConfig::for_backend(
+            quip_models::EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions").unwrap(),
+            BackendModels::omlx(quip_models::catalog::catalog_entry("qwen4-abliterated").unwrap()),
+            "/fixture/quip-exec".into(),
+        )
+        .unwrap();
+        let routes = Arc::new(EngineRoutes::unpublished(&config));
+        let (installs, receiver) = watch::channel(0);
+        let mut inventory = InventoryWatch::new(receiver, Some(routes.clone()));
+        inventory.interval = Duration::from_millis(200);
+        assert!(!inventory.take_stale());
+        routes.request_reread();
+        inventory.changed().await;
+        assert!(inventory.take_stale());
+
+        let read = Instant::now();
+        routes.request_reread();
+        inventory.changed().await;
+        assert!(!inventory.take_stale());
+        inventory.changed().await;
+        assert!(read.elapsed() >= inventory.interval);
+        assert!(inventory.take_stale());
+        assert!(!inventory.take_stale());
+
+        installs.send_modify(|count| *count += 1);
+        inventory.changed().await;
+        assert!(inventory.take_stale());
+    }
 
     const ALL: [Transition; 4] = [
         Transition::EngineStop,
