@@ -10569,22 +10569,24 @@ each part at its limit: a 1 MiB custom prompt, a 1 MiB global
 still blocks the turn as one over the journal record limit. A compaction
 checkpoint keeps the reference.
 
-Chats with the same prompt share one blob. A section whose blob cannot be
-read matches no text, so a turn whose prompt holds that text stores it
-again: a missing blob is written again under the same reference, which
-restores the section for every chat that refers to it, and a changed prompt
-replaces the section without reading it. The store never overwrites a file it
-already holds. If the blob cannot be read or stored, a turn that sends the
-section is blocked with `system section NAME is unavailable (blob SHA256
-REASON)`. REASON is `missing`; `corrupt`, when the file's bytes no longer
-match the SHA-256; `unusable:` with the store's reason, such as `blob storage
-requires private files and directories owned by the current user`; or
-`unreadable:` or `not stored:` with the filesystem error. The blob is the file
-named by that SHA-256 in `blobs/` under the state directory. Remove a corrupt
-one, or restore a good copy, then retry the turn with `/run-resume`. A
-restored copy must be a regular file owned by you with mode 0600 and a single
-link, so copy it with `cp -p` or run `chmod 600` on it, and do not hard-link
-it.
+Chats with the same prompt share one blob. When a turn has the complete
+section text, Quip hashes it again. A matching digest lets Quip recreate
+a missing blob or replace a damaged private file atomically. This repairs
+the section for every chat that shares it. A changed prompt gets its own
+digest and leaves the old file alone. Regular uploads cannot replace a
+damaged blob.
+
+When Quip cannot read or store a required section, the turn blocks with
+`system section NAME is unavailable (blob SHA256 REASON)`. A missing file
+gives `missing` and a digest mismatch gives `corrupt`. Check the file type,
+owner and permissions for `unusable`. The messages `unreadable` and
+`not stored` include the filesystem error.
+
+If Quip no longer has the original text, restore a known good copy under
+its SHA-256 name in the state directory's `blobs/` folder. Use a regular
+file owned by you with mode 0600 and a single link. Quip refuses to
+repair symlinks, hard links and files with unsafe permissions. Retry
+the turn with `/run-resume`.
 
 A JSONL export keeps the reference too, as provenance, without the blob: an
 import replaces the chat's system records, and its first turn applies the
