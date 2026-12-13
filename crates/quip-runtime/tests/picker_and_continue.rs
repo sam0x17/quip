@@ -359,8 +359,9 @@ async fn a_card_request_names_at_most_a_hundred_chats() {
 }
 
 /// The connection's journal answers: a connection bound to an ephemeral chat
-/// reads that chat's card, which an unbound connection, reading the durable
-/// journal, leaves out.
+/// reads that chat's card as `GetSessionCard` reads it, the journal's
+/// summary alone, and an unbound connection, reading the durable journal,
+/// leaves it out.
 #[tokio::test]
 async fn an_ephemeral_chat_is_carded_on_its_own_connection() {
     let fixture = Fixture::new();

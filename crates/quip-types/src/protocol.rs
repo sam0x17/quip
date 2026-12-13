@@ -864,7 +864,8 @@ pub enum ClientAction {
     /// as [`ClientAction::GetSessionCard`] reads it, in
     /// [`ServerResult::SessionCards`] in the order asked. The connection's
     /// journal answers, so an ephemeral chat's card still comes from
-    /// `GetSessionCard`. Protocol 12 added it.
+    /// `GetSessionCard`. The daemon reads each card in a journal job of its
+    /// own, so other requests run between them. Protocol 12 added it.
     ListSessionCards {
         ids: Vec<SessionId>,
     },
@@ -1013,8 +1014,9 @@ pub enum ServerResult {
     // performance
     /// The cards [`ClientAction::ListSessionCards`] asked for, in the order
     /// asked. `more` lists the asked chats left out to keep the cards within
-    /// [`MAX_PAGE_BYTES`] of JSON, the first card always included; ask for
-    /// them again. A chat the journal does not hold is in neither.
+    /// [`MAX_PAGE_BYTES`] of JSON, or once the request has read cards for a
+    /// quarter of a second, the first card always included; ask for them
+    /// again. A chat the journal does not hold is in neither.
     SessionCards {
         cards: Vec<SessionCardEntry>,
         more: Vec<SessionId>,

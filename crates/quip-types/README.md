@@ -140,9 +140,10 @@ are, or `Conflict` when that node is no longer on the path; a terminal reads
 the page again with `ReadBranch` then. It also added
 `ClientAction::ListSessionCards`, the cards of up to `MAX_SESSION_CARDS`
 (100) chats in one request, each as `GetSessionCard` reads it, in the order
-asked, within `MAX_PAGE_BYTES` of JSON: `ServerResult::SessionCards` names
-the chats left out after that bound in `more`, and leaves out chats the
-journal does not hold. And it added `ClientAction::LatestSessionAt`, the chat
+asked, within `MAX_PAGE_BYTES` of JSON and a quarter of a second of reading:
+`ServerResult::SessionCards` names the chats left out after either bound in
+`more`, and leaves out chats the journal does not hold. The daemon reads
+each card in a journal job of its own, so other requests run between them. And it added `ClientAction::LatestSessionAt`, the chat
 `quip continue` opens: the most recently updated chat stored in a directory
 that is neither deleted nor a sub-agent's, in `ServerResult::SessionMatch`,
 with directories compared by their components.

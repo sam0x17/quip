@@ -11480,15 +11480,23 @@ goal, the sub-agent's state and the mail badges. The picker reads the cards
 of its persistent chats 100 at a time (`ClientAction::ListSessionCards`,
 protocol 12, at most `MAX_SESSION_CARDS`), newest first, where it sent
 `GetSessionCard` for each chat, up to 4,096 requests before it showed the
-list. The daemon reads each card with the function that answers
-`GetSessionCard`, in one job on its journal worker, and answers in the order
-asked. A card's first prompt and objectives stop at 512 characters, but a
-run's reason has no bound of its own, so the daemon stops adding cards once
-their JSON would pass 2 MiB (`MAX_PAGE_BYTES`), the first card always
-included, and names the chats it left out in `more`; the picker asks for
-those first in its next request. A chat the journal does not hold is left
-out and keeps no card. An ephemeral chat's card still comes from
-`GetSessionCard`, which the daemon reads from that chat's own journal. A
+list. The daemon reads the same parts of each card as `GetSessionCard`
+does, the store's summary, the goal and the mail badges, and answers in
+the order asked. It reads each card in a journal job of its own, as
+`ReadContext` reads a projection, so another client's request or an
+agent's commit waits for at most one card rather than for a whole request,
+and a client that hangs up ends the reads. A card's first prompt and
+objectives stop at 512 characters, but a run's reason has no bound of its
+own, so the daemon stops adding cards once their JSON would pass 2 MiB
+(`MAX_PAGE_BYTES`), or once it has read cards for a quarter of a second,
+the first card always included, and names the chats it left out in
+`more`; the picker asks for those first in its next request. A hundred
+warm `host-heavy` cards take about 35 ms, so only large chats outside the
+page cache or a busy journal reach the time bound. A chat the journal does
+not hold is left out and keeps no card. An ephemeral chat's card still
+comes from `GetSessionCard`, which the daemon reads from that chat's own
+journal, and on a connection bound to an ephemeral chat a listed card is,
+as there, the journal's summary alone. A
 request may take 30 s instead of the worker's usual 2 s: each card counts
 its chat's messages, which takes longer for a large chat whose journal is
 not in the page cache, and the expiry of the usual limit would close the
@@ -11496,9 +11504,14 @@ picker's connection. A request that fails, and a reply that is not a card
 list or leaves every chat for later, make the picker read the cards it has
 not read one chat at a time, as before, so a daemon at protocol 12 that
 cannot read the request (`invalid_request`) still opens the picker. Daemon
-tests compare each card with `GetSessionCard` for chats with and without
+tests compare each card with `GetSessionCard`, whose arm in `server.rs`
+reads the same parts in code of its own, for chats with and without
 messages, a run, a sub-agent's chat, a deleted chat, a goal and mail
-badges, and read six cards whose runs have 400 KB reasons in two replies;
+badges, the last two also against the goal and badges each test expects,
+and read six cards whose runs have 400 KB reasons in two replies;
+unit tests run the journal worker by hand and find another client's read,
+sent during a request's first card, answered before its second, one job
+per card, and the chats past the time bound named in `more`;
 scripted worker tests read 250 chats in three requests, with a reply that
 leaves 40 chats for the next, and fall back for a refusal and for a reply
 that reads nothing. An opt-in `quip-bench` test, `host_cards`, reads the

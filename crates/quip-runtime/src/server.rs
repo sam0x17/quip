@@ -1213,6 +1213,17 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 }
                 () = hung_up(&mut stream) => return Ok(()),
             }
+        } else if let ClientAction::ListSessionCards { ids } = request.action {
+            // performance: one journal job per card, so other clients' jobs
+            // run between them, and a client that hangs up ends the reads.
+            let view = mail_views
+                .as_ref()
+                .map_or(quip_store::MailView::STOPPED, |views| views.view());
+            let ephemeral = bound.is_some();
+            tokio::select! {
+                result = crate::session_cards::cards(journal, blobs, view, ephemeral, ids) => result,
+                () = hung_up(&mut stream) => return Ok(()),
+            }
         } else if let ClientAction::ReadBlob {
             reference,
             offset,
@@ -1663,7 +1674,6 @@ fn reads_mail_state(action: &ClientAction) -> bool {
         ClientAction::ReadAgentInbox { .. }
             | ClientAction::GetMailboxSummary { .. }
             | ClientAction::GetSessionCard { .. }
-            | ClientAction::ListSessionCards { .. }
     )
 }
 
@@ -1858,10 +1868,10 @@ fn dispatch(
             ServerResult::SessionStats(store.session_stats(session_id, blobs)?)
         }
         ClientAction::GetSessionCard { session_id } => {
-            ServerResult::SessionCard(crate::session_cards::card(store, blobs, view, session_id)?)
-        }
-        ClientAction::ListSessionCards { ids } => {
-            crate::session_cards::cards(store, blobs, view, ids)?
+            let mut card = store.session_card(session_id)?;
+            card.goal = goals::session_card_goal(store, blobs, session_id)?;
+            card.mail = store.mail_badges(session_id, view, now_ms())?;
+            ServerResult::SessionCard(card)
         }
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
@@ -1922,6 +1932,7 @@ fn dispatch(
         | ClientAction::GetTurnPhase { .. }
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }
+        | ClientAction::ListSessionCards { .. }
         | ClientAction::ReadBlob { .. }
         | ClientAction::GetToolPatch { .. }
         | ClientAction::StoreImageBlob { .. }
