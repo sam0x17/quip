@@ -1163,7 +1163,17 @@ run until it ends and prints the context and instances before and after:
   For a fitted 1M window Quip requests 1,280 MiB of headroom on each
   GPU, pins the minimum fit context and checks the worker's actual slot.
   Every GPU must keep at least 1,024 MiB free during load and recall.
-  The usual time and cancellation limits apply. Budget time for a load, a warmup and a long prompt.
+  With the pinned Qwen4 Q3_K_M model on one qualified RTX 4090, the
+  fitted trial and temporary worker use q8_0 keys and values with flash
+  attention. Quip verifies the worker's cache allocation before warmup
+  and before serving a chat. The smaller cache has its own profile.
+  The two-card trial and ordinary workers keep F16. Both cache types
+  use the conservative host memory check. A 64 GiB host cannot
+  currently meet that check for the full window.
+  Allow for a load, a warmup and a long prompt. The explicit trial has
+  a 40-minute measurement limit on Linux, even on one GPU, and 45 minutes
+  on Mac.
+  Ctrl-C cancels the trial. The ordinary probe keeps its own time limits.
 - The trial counts text, tools and framing with the backend tokenizer.
   It targets 1,015,808 input tokens and asks for a short reply with room
   for 32,768 tokens. Success requires four fresh markers in order, a
@@ -1175,7 +1185,12 @@ run until it ends and prints the context and instances before and after:
   report for each hardware and model profile under `capacity/full-profile-`.
   Switching between one and two GPUs preserves each result. The device order,
   fitted memory settings, backend and weights must match on the next launch.
-  A manual context pin alone cannot qualify a 1M request.
+  A manual context pin alone cannot qualify a 1M request. With a manual
+  1M pin and no matching ordinary 1M measurement, automatic chats use
+  524,288 tokens or a higher measured ordinary limit. The backend keeps
+  the pin. A successful trial adds the full window as an explicit choice.
+  A temporary limit after repeated capacity errors also applies to the
+  model picker and new chats until the engine starts again.
   The trial leaves the normal report,
   active receipt and pins alone and creates no candidate for `--apply`.
   Installed qualification also checks a cold chat, compaction and

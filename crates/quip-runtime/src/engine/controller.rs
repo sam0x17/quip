@@ -649,6 +649,12 @@ impl EngineRoutes {
         }
     }
 
+    /// Only the configured model of the ordinary generation contributes
+    /// to this health record. Use the same cap for selection and dispatch.
+    fn health_cap(&self, capacity: &GenerationCapacity, model: &str) -> Option<u64> {
+        self.health.cap().filter(|_| capacity.is_configured(model))
+    }
+
     /// The per-chat ceilings of `model`: the current generation's, or for a
     /// model only the next generation serves, the next one's.
     pub(crate) fn choices_of(&self, model: &str) -> crate::execution::ContextChoices {
@@ -659,7 +665,10 @@ impl EngineRoutes {
         {
             return next.of(model).1.clone();
         }
-        current.of(model).1.clone()
+        current
+            .of(model)
+            .1
+            .with_health_cap(self.health_cap(&current, model))
     }
 
     /// Note that a turn's saved default model is `model`. One that is not
@@ -1049,12 +1058,14 @@ impl EngineRoutes {
         // below a lower ceiling until the engine launches again. The health
         // record is that model's, measured against its ceiling, so another
         // model's requests neither add to it nor take its cap.
-        let (capacity, choices) = generation.capacity.of(model);
+        let (_, choices) = generation.capacity.of(model);
         let configured = !generation.temporary && generation.capacity.is_configured(model);
-        let limit = match self.health.cap() {
-            Some(cap) if configured => cap.min(capacity.limit),
-            _ => capacity.limit,
+        let cap = if generation.temporary {
+            None
+        } else {
+            self.health_cap(&generation.capacity, model)
         };
+        let limit = choices.effective(cap);
         let gate: Arc<dyn InferenceGate> = if configured {
             Arc::new(HealthGate {
                 gate: route.gate,
@@ -1764,6 +1775,7 @@ mod tests {
                 run_id: "run".into(),
                 phase: Some(phase),
                 step,
+                ..ProbeProgress::default()
             }))
         };
         assert_eq!(

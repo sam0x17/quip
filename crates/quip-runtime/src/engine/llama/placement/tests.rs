@@ -16,6 +16,47 @@ const EXPECTED: WeightPlacement = WeightPlacement {
     projector_bytes: 899_263_424,
 };
 
+#[test]
+fn q8_needs_a_complete_matching_allocation_across_host_and_devices() {
+    use crate::capacity::elastic::KvCache;
+    let check = PlacementCheck::new(EXPECTED, MemoryReports::for_gpus(1));
+    assert!(check.cache_matches(None));
+    let check = check.with_cache(KvCache::Q8);
+    assert!(!check.cache_matches(None));
+    let mut report = measured_full().unwrap();
+    // The fitted 1M worker on GPU 0, including rotations and padding.
+    let expected = 14_332_202_752;
+    report.devices[0].context = Some(expected);
+    report.host.context = Some(0);
+    assert!(check.cache_matches(Some(&report)));
+    for bytes in [None, Some(1), Some(u64::MAX)] {
+        report.host.context = bytes;
+        assert!(!check.cache_matches(Some(&report)));
+    }
+    report.devices[0].context = Some(expected - 1024);
+    report.host.context = Some(1024);
+    assert!(!check.cache_matches(Some(&report)));
+    report.host.context = Some(0);
+    for bytes in [
+        None,
+        Some(expected - 1),
+        Some(expected + 1),
+        Some(14_326_792_192),
+        Some(26_909_704_192),
+    ] {
+        report.devices[0].context = bytes;
+        assert!(!check.cache_matches(Some(&report)));
+    }
+    report.devices[0].context = Some(expected);
+    report.devices.push(ReportedBytes::default());
+    assert!(!check.cache_matches(Some(&report)));
+    let split_check = PlacementCheck::expecting(split(&[20, 22], None), MemoryReports::for_gpus(2))
+        .with_cache(KvCache::Q8);
+    report.devices[0].context = Some(expected / 2);
+    report.devices[1].context = Some(expected / 2);
+    assert!(!split_check.cache_matches(Some(&report)));
+}
+
 fn gib(value: f64) -> u64 {
     (value * GIB) as u64
 }

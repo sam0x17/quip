@@ -78,6 +78,73 @@ fn full_context_binds_the_legacy_gpu_even_if_the_normal_profile_omits_it() {
     assert_ne!(trial_profiles[0], trial_profiles[1]);
 }
 
+#[test]
+fn one_gpu_q8_is_separate_from_f16_and_bound_to_the_pin() {
+    use elastic::KvCache;
+    let mut target = llama_target(None);
+    assert_eq!(target.full_context_cache(), KvCache::F16);
+    let uuid = "GPU-00000000-0000-0000-0000-000000000001";
+    target.gpus = GpuFacts::Known(GpuSetFacts {
+        listed: 1,
+        legacy: Some(uuid.into()),
+        used: vec![uuid.into()],
+        memory_total_mib: vec![Some(24_564)],
+    });
+    let mut split = target.clone();
+    let gpus = GpuSetFacts {
+        listed: 2,
+        legacy: Some(uuid.into()),
+        used: vec![
+            uuid.into(),
+            "GPU-00000000-0000-0000-0000-000000000002".into(),
+        ],
+        memory_total_mib: vec![Some(24_564), Some(24_564)],
+    };
+    split.profile.backend_revision = split.llama_set(&gpus).unwrap().backend_revision;
+    split.gpus = GpuFacts::Known(gpus);
+    assert_eq!(split.full_context_cache(), KvCache::F16);
+    assert!(
+        split
+            .full_context_profile()
+            .backend_revision
+            .contains(" fit:83097ed8 ")
+    );
+    let ordinary = target.profile.clone();
+    let profile = target.full_context_profile();
+    assert_eq!(target.profile, ordinary);
+    assert_eq!(target.full_context_cache(), KvCache::Q8);
+    assert!(profile.backend_revision.contains(" fit:5310081f "));
+    let mut old = profile.clone();
+    old.backend_revision = old.backend_revision.replace("fit:5310081f", "fit:83097ed8");
+    assert_ne!(old.digest(), profile.digest());
+    target.profile.weights.push('x');
+    assert_eq!(target.full_context_cache(), KvCache::F16);
+    assert!(
+        target
+            .full_context_profile()
+            .backend_revision
+            .contains(" fit:83097ed8 ")
+    );
+    target.profile = ordinary;
+    target.profile.backend_revision.push('x');
+    assert_eq!(target.full_context_cache(), KvCache::F16);
+}
+
+#[test]
+fn full_window_keeps_the_f16_host_floor() {
+    use super::probe::measure::{check_full_window_memory, full_window_host_bytes};
+    let context = quip_types::FULL_CONTEXT_TOKENS;
+    let overhead = plan::QWEN4_B13085_OVERHEAD.bytes(context);
+    for (split, required) in [(false, 69_337_022_067_u64), (true, 70_215_083_571)] {
+        let bytes = full_window_host_bytes(29_715_747_104 + 899_283_168, overhead, split).unwrap();
+        assert_eq!(required, bytes);
+        assert!(check_full_window_memory(bytes, Some(required.div_ceil(1024))).is_ok());
+        assert!(check_full_window_memory(bytes, Some(required.div_ceil(1024) - 1)).is_err());
+        assert!(check_full_window_memory(bytes, Some(64 * 1024 * 1024)).is_err());
+        assert!(check_full_window_memory(bytes, None).is_err());
+    }
+}
+
 /// The tier setup installs for the default Linux model.
 fn setup_tier() -> GgufTier {
     GgufTier::setup(

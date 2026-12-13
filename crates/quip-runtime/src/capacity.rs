@@ -474,6 +474,33 @@ impl CapacityTarget {
         })
     }
 
+    /// Use the smaller cache for a fitted Q3 trial on one GPU only.
+    /// A lower admission threshold requires new, separately keyed evidence.
+    pub(crate) fn full_context_cache(&self) -> elastic::KvCache {
+        use elastic::KvCache;
+        let Some(gpus) = self.gpus.known() else {
+            return KvCache::F16;
+        };
+        let Some(entry) = quip_models::catalog::catalog_entry(&self.profile.model) else {
+            return KvCache::F16;
+        };
+        let candidate = entry.linux_candidate;
+        let artifact = candidate.model_artifact;
+        if self.profile.backend != "llama.cpp"
+            || candidate.backend_source_revision != "aa16847d7c49c1094d076dc8e1cdd2413b485a98"
+            || candidate.gguf_architecture != "qwen4exp"
+            || self.profile.weights
+                != format!("{}@{}:Q3_K_M", artifact.repository, artifact.revision)
+            || gpus.used.len() != 1
+            || self
+                .llama_set(gpus)
+                .is_none_or(|set| set.backend_revision != self.profile.backend_revision)
+        {
+            return KvCache::F16;
+        }
+        KvCache::Q8
+    }
+
     /// The trial always uses one slot. Fitted Linux loads include their
     /// placement options and even a legacy single GPU in the identity.
     pub(crate) fn full_context_profile(&self) -> CapacityProfile {
@@ -487,7 +514,11 @@ impl CapacityTarget {
                 .known()
                 .filter(|set| !set.used.is_empty())
                 .map(|set| host::inventory::set_token(&set.used));
-            let fit = digest(&[crate::engine::llama::FULL_FIT]);
+            use crate::engine::llama::{FULL_FIT, Q8_FULL_KEYS};
+            let fit = match self.full_context_cache() {
+                elastic::KvCache::F16 => digest(&[FULL_FIT]),
+                elastic::KvCache::Q8 => digest(&[FULL_FIT, Q8_FULL_KEYS, "q8-rotation-v1"]),
+            };
             let mut revision = format!("{base} fit:{}", short_digest(&fit));
             if let Some(token) = devices.as_deref().or(previous) {
                 revision.push(' ');

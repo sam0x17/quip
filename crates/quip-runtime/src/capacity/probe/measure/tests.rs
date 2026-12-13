@@ -540,6 +540,7 @@ fn q3() -> VramModel {
 
 struct LinuxWorld {
     script: LinuxScript,
+    caches: Vec<crate::capacity::elastic::KvCache>,
     clock: Arc<ManualClock>,
     cancel: ProbeCancel,
     running: Option<u64>,
@@ -642,7 +643,7 @@ impl Sampler for LinuxSampler {
             at: world.clock.now(),
             gpus: Some(gpus),
             memory: Some(MemInfo {
-                total_kib: Some(64 * 1024 * 1024),
+                total_kib: Some(64_u64.max(world.script.available_gib) * 1024 * 1024),
                 available_kib: Some(world.script.available_gib * 1024 * 1024),
                 swap_total_kib: Some(0),
                 swap_free_kib: Some(0),
@@ -668,6 +669,7 @@ impl ProbeEngines for Routers {
 
     async fn start(&mut self, spec: EngineSpec) -> Result<StartedEngine<Router>, OracleError> {
         let mut world = lock(&self.0);
+        world.caches.push(spec.kv_cache);
         world.starts += 1;
         let start = world.starts - 1;
         if let Some((_, refusal)) = world
@@ -744,7 +746,7 @@ impl ProbeSession for Router {
                 world.script.shallow_decode * world.script.spilled_decode_percent as f64 / 100.0;
             return Ok(Loaded {
                 load_time: Duration::from_secs(3),
-                warmup: answer(11_264, true, 7_000.0, shallow),
+                warmup: answer(11_264, true, 1_600.0, shallow),
                 guard_ceiling_bytes: None,
                 worker_pid: Some(WORKER_PID),
                 effective_context_tokens,
@@ -875,6 +877,7 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
     let clock = Arc::new(ManualClock::at(Duration::from_secs(1_000)));
     let world = Arc::new(Mutex::new(LinuxWorld {
         script: script.clone(),
+        caches: Vec::new(),
         clock: Arc::clone(&clock),
         cancel: ProbeCancel::new(),
         running: None,
@@ -4154,6 +4157,140 @@ async fn full_context_keeps_recall_evidence_but_reports_a_failed_production_rest
 }
 
 #[tokio::test]
+async fn pinned_full_trial_calibrates_q8_only_with_the_original_host_reserve() {
+    use crate::capacity::{
+        elastic::KvCache,
+        host::{GpuFacts, GpuSetFacts},
+        records,
+    };
+
+    let mut target = linux_target();
+    let entry = quip_models::catalog::catalog_entry(&target.profile.model).unwrap();
+    let candidate = entry.linux_candidate;
+    let artifact = candidate.model_artifact;
+    target.profile.backend = candidate.backend.into();
+    target.profile.weights = format!("{}@{}:Q3_K_M", artifact.repository, artifact.revision);
+    let uuid = "GPU-00000000-0000-0000-0000-000000000001";
+    let gpus = GpuSetFacts {
+        listed: 1,
+        legacy: Some(uuid.into()),
+        used: vec![uuid.into()],
+        memory_total_mib: vec![Some(24_564)],
+    };
+    target.profile.backend_revision = target.llama_set(&gpus).unwrap().backend_revision;
+    target.gpus = GpuFacts::Known(gpus);
+    let files = quip_models::catalog::linux_model_files(entry);
+    let file_bytes = files.weights_bytes.size + files.projector_bytes.size;
+    for (available_gib, mode, qualified) in [
+        (60, ProbeMode::FullContext, true),
+        (80, ProbeMode::FullContext, false),
+        (80, ProbeMode::FullContext, true),
+        (80, ProbeMode::Apply, true),
+    ] {
+        let (_root, dir) = state();
+        let mut probe = linux_probe_on(
+            LinuxScript {
+                available_gib,
+                prediction: LoadPrediction {
+                    file_bytes,
+                    resident_bytes: Some(file_bytes),
+                    unknown: None,
+                },
+                ..Default::default()
+            },
+            qualified,
+        );
+        let mut trial = request("calibration", target.clone());
+        let full = mode == ProbeMode::FullContext;
+        trial.mode = mode;
+        let run = probe_run(
+            &dir,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        let world = lock(&probe.world);
+        if !full {
+            assert!(!world.caches.is_empty());
+            assert!(world.caches.iter().all(|cache| *cache == KvCache::F16));
+            assert!(target.full_window(&dir).is_none());
+        } else if available_gib == 60 || !qualified {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed);
+            assert!(world.caches.is_empty());
+            assert!(target.full_window(&dir).is_none());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            assert_eq!(world.caches, [KvCache::Q8]);
+            assert_eq!(target.full_window(&dir).unwrap().limit, MODEL_LIMIT);
+            let mut old = target.full_context_profile();
+            old.backend_revision = old.backend_revision.replace("fit:5310081f", "fit:83097ed8");
+            assert!(
+                records::read_full_context_profile(&dir, &old)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_single_gpu_full_trial_can_run_past_twenty_minutes_but_still_stops() {
+    // The fake adds 145 seconds at completion for the full prompt.
+    // With 38 minutes of extra delay the answer itself crosses the
+    // deadline. At 41 minutes the sampler sees it while still waiting.
+    for (minutes, cancel, expected) in [
+        (25, false, ProbePhase::Proposed),
+        (38, false, ProbePhase::Failed),
+        (41, false, ProbePhase::Failed),
+        (25, true, ProbePhase::Cancelled),
+    ] {
+        let (_root, state) = state();
+        let target = linux_target();
+        let previous = previous_receipt(&state, &target);
+        let delay = Twist {
+            cancel,
+            slow: Some(Duration::from_secs(minutes * 60)),
+        };
+        let mut probe = linux_probe(LinuxScript {
+            available_gib: 60,
+            ask_twists: vec![(0, delay)],
+            ..Default::default()
+        });
+        let mut trial = request("single-long-recall", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        lock(&probe.world).cancel = trial.cancel.clone();
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, expected, "{:?}", run.outcome);
+        if expected == ProbePhase::Failed {
+            assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
+        }
+        assert_eq!(
+            target.full_window(&state).is_some(),
+            expected == ProbePhase::Proposed
+        );
+        assert_eq!(applied_receipt(&state, &target, 1), previous);
+        assert_eq!(
+            lock(&probe.world).asks,
+            [quip_types::FULL_CONTEXT_MAX_INPUT]
+        );
+        assert_eq!(lock(&probe.world).running, None);
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_separate() {
     for (available_gib, fits, short_spill) in
         [(48, false, false), (60, true, false), (60, true, true)]
@@ -4216,6 +4353,13 @@ async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_
                 assert_eq!(step.min_gpu_free_bytes, Some(GIB));
                 assert_eq!(step.min_host_available_bytes, Some(60 * GIB));
             }
+            assert_eq!(report.steps[0].prefill_tokens_per_second, Some(1_600));
+            let validation = run
+                .progress
+                .iter()
+                .find(|progress| progress.step.detail.starts_with("Validating"))
+                .unwrap();
+            assert_eq!(validation.step.eta.unwrap().as_secs(), 644);
             assert_eq!(report.steps[0].decode_tokens_per_second, Some(72));
             assert_eq!(report.steps[1].decode_tokens_per_second, Some(36));
             assert_eq!(report.steps[0].effective_context_tokens, Some(MODEL_LIMIT));
@@ -4263,6 +4407,9 @@ async fn mac_full_window_uses_one_ssd_engine_without_the_regular_search_or_an_in
         let previous = previous_receipt(&state, &target);
         let script = MacScript {
             guard: refuse.then_some((64 * 1024, 75 * GIB)),
+            // Below the ordinary benchmark floor. A short exact answer
+            // still establishes that one on-demand window works.
+            decode: 4.0,
             ..Default::default()
         };
         let mut probe = mac_probe(script, target.instances, false);
@@ -4295,7 +4442,8 @@ async fn mac_full_window_uses_one_ssd_engine_without_the_regular_search_or_an_in
                 instances: 1,
                 context_tokens: MODEL_LIMIT,
                 ple_ssd_offload: true,
-                partial_offload: false
+                partial_offload: false,
+                kv_cache: crate::capacity::elastic::KvCache::F16,
             }]
         );
         assert_eq!(
@@ -4317,6 +4465,10 @@ async fn mac_full_window_uses_one_ssd_engine_without_the_regular_search_or_an_in
             let report = report.unwrap();
             assert!(report.full_context_passed());
             assert!(report.profile.ple_ssd_offload);
+            assert_eq!(
+                report.steps.last().unwrap().decode_tokens_per_second,
+                Some(4)
+            );
             let capacity = target.full_window(&state).unwrap();
             assert_eq!((capacity.limit, capacity.instances), (MODEL_LIMIT, 1));
             assert!(run.outcome.candidate.is_none());

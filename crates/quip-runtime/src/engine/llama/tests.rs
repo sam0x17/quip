@@ -40,6 +40,7 @@ pub(super) fn fixture(root: &Path) -> LlamaConfig {
         working_directory: directory(&state.join("generation-1")),
         gpu_reading: None,
         allow_partial_offload: false,
+        kv_cache: KvCache::F16,
         health: None,
         layer_layout: quip_models::catalog::linux_model_files(
             quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap(),
@@ -475,6 +476,46 @@ fn split_layout() -> GpuLayout {
         config.model_limit,
     )
     .unwrap()
+}
+
+#[test]
+fn q8_calibration_keys_change_the_worker_cache_key_and_require_a_fitted_full_slot() {
+    let stage = |cache| {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        fs::write(&config.executable, []).unwrap();
+        config.context_tokens = 1_048_576;
+        config.output_tokens = 32_768;
+        config.allow_partial_offload = true;
+        config.kv_cache = cache;
+        let prepared = config
+            .prepare_blocking(Some(&device(unreadable_gpu())))
+            .unwrap();
+        let preset = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
+        (preset, prepared.preset_digest)
+    };
+    let (old, old_key) = stage(KvCache::F16);
+    let (new, new_key) = stage(KvCache::Q8);
+    assert!(old.ends_with(FULL_FIT));
+    assert!(!old.contains("cache-type-"));
+    assert_eq!(
+        new,
+        format!("{old}cache-type-k = q8_0\ncache-type-v = q8_0\nflash-attn = on\n")
+    );
+    assert_ne!(old_key, new_key);
+    for (context, partial) in [(32_768, true), (1_048_576, false)] {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        fs::write(&config.executable, []).unwrap();
+        config.kv_cache = KvCache::Q8;
+        config.context_tokens = context;
+        config.output_tokens = 16_384;
+        config.allow_partial_offload = partial;
+        assert!(matches!(
+            config.prepare_blocking(Some(&device(unreadable_gpu()))),
+            Err(LlamaError::Invalid("unsupported q8_0 full-context profile"))
+        ));
+    }
 }
 
 #[test]
@@ -1263,7 +1304,7 @@ pub(crate) mod linux {
         ProbeRouter::launch(config, preset, Some(device(idle_gpu()))).await
     }
 
-    /// Start `config` on the fixture router without a GPU, as a managed
+    /// Start `config` on the fixture router without a physical GPU, as a managed
     /// plan's launch would start `llama-server`. The router script goes into
     /// `runtime`, a private directory, so the provisioned environment the
     /// plan verifies stays unchanged.
@@ -1274,7 +1315,8 @@ pub(crate) mod linux {
         config.executable = runtime.join("llama-server");
         config.library_directory = runtime;
         write_fixture_router(&config);
-        LlamaEngine::launch(config, None).await
+        let devices = (config.kv_cache == KvCache::Q8).then(|| device(idle_gpu()));
+        LlamaEngine::launch(config, devices).await
     }
 
     /// Start `config` on a router that exits at once, as a launch whose
@@ -1286,7 +1328,8 @@ pub(crate) mod linux {
         config.executable = runtime.join("llama-server");
         config.library_directory = runtime;
         crate::test_support::write_executable(&config.executable, "#!/bin/sh\nexit 1\n");
-        LlamaEngine::launch(config, None).await
+        let devices = (config.kv_cache == KvCache::Q8).then(|| device(idle_gpu()));
+        LlamaEngine::launch(config, devices).await
     }
 
     #[tokio::test]

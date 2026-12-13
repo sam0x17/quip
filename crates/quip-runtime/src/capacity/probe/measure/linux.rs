@@ -349,6 +349,7 @@ where
                 instances: 1,
                 ple_ssd_offload: false,
                 partial_offload: partial,
+                kv_cache: cx.kv_cache,
             })
             .await
             .map_err(|error| refused_start(error, self.gpus()))?;
@@ -453,6 +454,7 @@ where
                 }
                 if partial {
                     // Placement is what this step measures, not a failure.
+                    step.prefill_tokens_per_second = rate(prefill_rate(&loaded.warmup));
                     step.first_token_ms = loaded.warmup.first_token.map(millis);
                     step.decode_tokens_per_second = rate(loaded.warmup.decode_tokens_per_second());
                     self.state.steps.push(step);
@@ -597,12 +599,22 @@ where
                 super::RecallMode::Benchmark,
             )
         };
-        let eta = Duration::from_secs_f64(prompt as f64 / 7_000.0 + 10.0);
-        self.progress(
-            cx,
-            format!("Validating {} tokens", grouped(context)),
-            Some(eta),
-        );
+        // CPU placement can make the GPU-only prefill estimate several
+        // times too fast. Use the fitted worker's own warmup for this
+        // trial. An unmeasured worker has no useful time estimate.
+        let prefill = if cx.full_context {
+            self.state
+                .steps
+                .last()
+                .filter(|step| step.kind == ProbeStepKind::Load)
+                .and_then(|step| step.prefill_tokens_per_second)
+                .filter(|speed| *speed > 0)
+        } else {
+            Some(7_000)
+        };
+        let eta =
+            prefill.map(|speed| Duration::from_secs_f64(prompt as f64 / f64::from(speed) + 10.0));
+        self.progress(cx, format!("Validating {} tokens", grouped(context)), eta);
         let mut retried = false;
         loop {
             let mut watch = LinuxWatch::new(LinuxContract::V1, stepper.sample().await);
@@ -840,6 +852,11 @@ where
                     "This model cannot serve a 1,048,576-token window.".into(),
                 ));
             }
+            if cx.kv_cache == crate::capacity::elastic::KvCache::Q8 && !self.inputs.qualified_gpu {
+                return Err(End::Failed(
+                    "The q8_0 full-context trial needs a qualified GPU.".into(),
+                ));
+            }
             let required = full_window_host_bytes(
                 self.inputs.prediction.file_bytes,
                 self.inputs.model.overhead.bytes(context),
@@ -861,6 +878,11 @@ where
                     .and_then(|s| s.detail.as_deref())
                     .unwrap_or("load or recall failed");
                 return Err(End::Failed(format!("The 1M trial failed. {detail}")));
+            }
+            // A completed answer can win the select before the next
+            // budget tick. Never qualify an answer past the hard limit.
+            if stepper.budget.exhausted() {
+                return Err(End::OutOfTime);
             }
             // The fit determines actual placement. Keep measured memory
             // per GPU, without claiming the ordinary preset's layer split.
@@ -1161,11 +1183,13 @@ where
         // An engine left by a run that was dropped mid-way stops first.
         self.stop_engine(cx).await;
         self.state = LinuxState::new();
-        let stepper = Stepper::new(
-            Arc::clone(&self.sampler),
-            cx.cancel.clone(),
-            TimeBudget::linux_on(Arc::clone(&self.clock), self.gpus()),
-        );
+        let clock = Arc::clone(&self.clock);
+        let budget = if cx.full_context {
+            TimeBudget::linux_full_context(clock)
+        } else {
+            TimeBudget::linux_on(clock, self.gpus())
+        };
+        let stepper = Stepper::new(Arc::clone(&self.sampler), cx.cancel.clone(), budget);
         let result = self.run(&stepper, cx).await;
         self.stop_engine(cx).await;
         stepper.watch(Watched::default());

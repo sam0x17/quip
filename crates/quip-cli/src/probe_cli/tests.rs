@@ -420,13 +420,13 @@ async fn json_prints_one_event_per_change_and_the_final_status_last() {
 }
 
 /// Without a terminal a step is written when it starts and repeated every
-/// 30 seconds while it runs with an ETA, however often the daemon is asked.
+/// 30 seconds even after its estimate expires, however often the daemon is asked.
 #[tokio::test]
 async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
     let validating = |eta| {
         status(Some(run(
             CapacityPhase::Measuring,
-            Some((5, "Validating 589,824 tokens", Some(eta))),
+            Some((5, "Validating 589,824 tokens", eta)),
         )))
     };
     let mut replies = vec![
@@ -437,8 +437,8 @@ async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
             Some((1, "Loading the model", None)),
         ))),
     ];
-    // 70 seconds of half-second polls on one step.
-    replies.extend((0..140).map(|poll| validating(170 - poll / 2)));
+    // 100 seconds of half-second polls. The last 30 have no estimate.
+    replies.extend((0..200).map(|poll| validating((poll < 140).then_some(170 - poll / 2))));
     replies.push(ended(
         CapacityPhase::Applied,
         "applied 589,824 tokens with 1 instance",
@@ -454,6 +454,7 @@ async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
             "probe: step 5/5 validating 589,824 tokens (ETA 2:50)",
             "probe: step 5/5 validating 589,824 tokens (ETA 2:20)",
             "probe: step 5/5 validating 589,824 tokens (ETA 1:50)",
+            "probe: step 5/5 validating 589,824 tokens",
             "probe: Context ceiling: 589,824 tokens (measured on 2026-12-09); was 262,144 \
              (conservative automatic limit; not measured on this host).",
             "probe: Instances: 1.",
@@ -1183,8 +1184,24 @@ fn full_context_requires_exact_input_and_the_entire_reply_budget() {
     report.steps.push(load.clone());
     report.steps.push(step.clone());
     assert!(check_full_context(&report).is_ok());
+    for mode in [Mode::Lines, Mode::Terminal, Mode::Json] {
+        let buffer = Buffer::default();
+        let mut output = Output::to(mode, Box::new(buffer.clone()));
+        output.finish_full_context(&report).unwrap();
+        let lines = buffer.lines();
+        if mode == Mode::Json {
+            assert!(lines.is_empty());
+        } else {
+            assert_eq!(lines.len(), 2);
+            assert!(lines[1].contains("/model, select Context and press End then Enter"));
+            assert!(lines[1].contains("may queue"));
+        }
+    }
     report.profile.host.push('0');
-    assert!(check_full_context(&report).is_err());
+    let buffer = Buffer::default();
+    let mut output = Output::to(Mode::Lines, Box::new(buffer.clone()));
+    assert!(output.finish_full_context(&report).is_err());
+    assert!(buffer.lines().is_empty());
     report.profile.host = quip_runtime::capacity::fingerprint(&report.host_facts);
     for effective in [None, Some(1_020_000)] {
         load.effective_context_tokens = effective;

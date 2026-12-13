@@ -23,6 +23,7 @@ pub use probe::{
 };
 
 use crate::capacity::{
+    elastic::KvCache,
     host::DetectedGpus,
     plan::{
         OverheadEstimate, VramModel,
@@ -100,6 +101,7 @@ pub struct LlamaConfig {
     /// free GPU memory, putting what does not fit on the CPU, and a load
     /// that does so is kept with a notice instead of unloaded.
     pub allow_partial_offload: bool,
+    pub kv_cache: KvCache,
     /// Where production loads report placements that were not full. A
     /// probe router reports none.
     pub health: Option<Arc<crate::capacity::health::HealthMonitor>>,
@@ -131,6 +133,8 @@ pub(crate) enum Compute {
 /// The separate fitted profile carries these exact placement options in
 /// its identity. Ordinary full-offload receipts keep their existing digest.
 pub(crate) const FULL_FIT: &str = "fit-target = 1280\nfit-ctx = 1048576\n";
+
+pub(crate) const Q8_FULL_KEYS: &str = "cache-type-k = q8_0\ncache-type-v = q8_0\nflash-attn = on\n";
 
 impl Compute {
     fn of(gpu: bool, allow_partial_offload: bool) -> Self {
@@ -805,7 +809,8 @@ impl LlamaEngine {
         let offload = device
             .zip(reports.clone())
             .map(|(device, reports)| load::Offload {
-                placement: placement::PlacementCheck::expecting(expected, reports),
+                placement: placement::PlacementCheck::expecting(expected, reports)
+                    .with_cache(config.kv_cache),
                 gpu: device.read,
                 expected: vram::ExpectedVram::open(
                     &lease_directory,
@@ -1189,6 +1194,18 @@ impl LlamaConfig {
             }
         }
         let layout = self.layout(device)?;
+        if self.kv_cache == KvCache::Q8
+            && (self.compute(device.is_some()) != Compute::PartialOffload
+                || layout.gpus != 1
+                || device.is_none_or(|set| set.gpus.iter().any(|gpu| !gpu.qualified))
+                || u64::from(self.context_tokens) != quip_types::FULL_CONTEXT_TOKENS
+                || self.output_tokens != quip_types::FULL_CONTEXT_OUTPUT
+                || self.overhead != Some(crate::capacity::plan::QWEN4_B13085_OVERHEAD)
+                || self.placement.gpu_bytes != 17_157_345_792
+                || self.placement.projector_bytes != 899_263_424)
+        {
+            return Err(LlamaError::Invalid("unsupported q8_0 full-context profile"));
+        }
         let root = self.working_directory.canonicalize()?;
         private_directory(&root)?;
         if fs::read_dir(&root)?.next().is_some() {
@@ -1257,7 +1274,7 @@ impl LlamaConfig {
 
         symlink(parent, root.join("weights"))?;
         symlink(&projector, root.join("projector.gguf"))?;
-        let preset = PresetText::new(
+        let mut preset = PresetText::new(
             &self.model_id,
             weight_name,
             self.context_tokens,
@@ -1265,6 +1282,9 @@ impl LlamaConfig {
             self.compute(device.is_some()),
             &layout,
         );
+        if self.kv_cache == KvCache::Q8 {
+            preset.runtime.push_str(Q8_FULL_KEYS);
+        }
         private_file(&root.join("models.ini"))?.write_all(preset.text().as_bytes())?;
         let projector_name = projector
             .file_name()

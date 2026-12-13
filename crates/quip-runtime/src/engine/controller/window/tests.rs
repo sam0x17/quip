@@ -155,9 +155,11 @@ impl Fixture {
                     *full_dir.lock().unwrap() = config.working_directory.clone();
                     assert_eq!(u64::from(config.context_tokens), FULL_CONTEXT_TOKENS);
                     assert_eq!(config.output_tokens, FULL_CONTEXT_OUTPUT);
+                    assert_eq!(config.kv_cache, crate::capacity::elastic::KvCache::Q8);
                 } else {
                     assert_eq!(config.context_tokens, context_tokens.unwrap_or(32_768));
                     assert_eq!(config.output_tokens, 2048);
+                    assert_eq!(config.kv_cache, crate::capacity::elastic::KvCache::F16);
                 }
                 let gate = gate.clone();
                 Box::pin(async move {

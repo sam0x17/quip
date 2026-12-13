@@ -859,6 +859,14 @@ impl Loader {
             Some(mark) => placement.report_after(mark).await,
             None => placement.current_report().await,
         };
+        if !placement.cache_matches(report.as_ref()) {
+            state.worker = None;
+            state.kept = None;
+            let _ = self.unload().await;
+            return Err(LoadError::Host(
+                "The worker did not confirm the expected q8_0 context allocation.".into(),
+            ));
+        }
         let resident = match worker {
             Some(worker) => placement.rss_file(worker).await,
             None => None,

@@ -184,6 +184,7 @@ where
                 instances,
                 ple_ssd_offload: offload,
                 partial_offload: false,
+                kv_cache: crate::capacity::elastic::KvCache::F16,
             })
             .await
             .map_err(|error| End::Failed(format!("the probe engine did not start: {error}")))?;
@@ -362,7 +363,11 @@ where
                         }
                         return Ok(Asked::Failed(MacValidation::RecallFailed));
                     }
-                    if kind == ProbeStepKind::Validate
+                    // The full-window answer stops after four markers.
+                    // Its rate is useful telemetry, but only the ordinary
+                    // benchmark generates a fixed-length decode sample.
+                    if !cx.full_context
+                        && kind == ProbeStepKind::Validate
                         && answer
                             .decode_tokens_per_second()
                             .is_some_and(|rate| rate < MAC_DECODE_FLOOR)
@@ -636,7 +641,6 @@ where
                 let reason = match why {
                     MacValidation::GuardRejected { .. } => "the memory guard refused the prompt",
                     MacValidation::ContractAbort => "the memory reserve was too low",
-                    MacValidation::DecodeSlow => "decoding was too slow",
                     _ => "the reply did not recall all four markers",
                 };
                 return Err(End::Failed(format!(

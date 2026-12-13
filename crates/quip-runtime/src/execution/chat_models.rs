@@ -4,7 +4,7 @@ use super::external::{
     rows::{EnabledProviders, with_provider_rows},
 };
 use super::*;
-use crate::capacity::{CapacityTarget, host::HostFacts};
+use crate::capacity::{CapacityTarget, ContextCapacity, host::HostFacts};
 use crate::engine::EngineRoutes;
 use crate::settings::ProvidersSettings;
 use crate::settings::{ExternalQwenSettings, ManagedLlamaSettings};
@@ -70,6 +70,18 @@ fn with_limits(
         output_tokens: u32::try_from(policy.output_tokens).unwrap_or(u32::MAX),
         images: profile.supports_images,
         ..model
+    }
+}
+
+/// Automatic local chats use the ordinary generation. A manual 1M setting
+/// keeps its launch value but cannot make the full size available to chat.
+/// Keep the next smaller tick, or a larger proven ordinary measurement.
+fn ordinary_limit(capacity: &ContextCapacity) -> u64 {
+    let measured = capacity.measured.map_or(0, |value| value.tokens);
+    if capacity.limit >= FULL_CONTEXT_TOKENS && measured < FULL_CONTEXT_TOKENS {
+        measured.max(FULL_CONTEXT_TOKENS / 2)
+    } else {
+        capacity.limit
     }
 }
 
@@ -202,6 +214,13 @@ impl BackendModels {
                 let (policy, capacity) = match target {
                     Some(target) => {
                         let (policy, capacity) = receipt_policy(base, target, state_dir);
+                        let policy = if self.local {
+                            policy
+                                .with_ceiling(Some(ordinary_limit(&capacity)))
+                                .unwrap_or(policy)
+                        } else {
+                            policy
+                        };
                         (policy, Some(capacity))
                     }
                     None => (base, None),
@@ -274,7 +293,7 @@ impl ExecutionConfig {
                 let mut rows = routes.local_models().to_vec();
                 for row in &mut rows {
                     let choices = turn.for_managed_model(routes, &row.id);
-                    choices.apply_trial_limits(row);
+                    choices.apply_limits(row);
                 }
                 rows
             },
@@ -305,7 +324,7 @@ impl ExecutionConfig {
                 let capacity = self.capacity_of(&model.id);
                 let policy = self
                     .policy
-                    .with_ceiling(Some(capacity.limit))
+                    .with_ceiling(Some(ordinary_limit(capacity)))
                     .unwrap_or(self.policy);
                 ChatModel {
                     local: Some(local_model_info(Some(capacity), false)),
@@ -435,7 +454,7 @@ impl ExecutionConfig {
                 .reasoning
                 .map_or("off", ReasoningLevel::as_str)
                 .into(),
-            context_tokens: self.capacity.limit,
+            context_tokens: ordinary_limit(&self.capacity),
             automatic_compaction: self.policy.automatic(),
             context_policy: None,
         }
@@ -537,13 +556,8 @@ impl NextTurnContext {
         // The ceiling of the model a new chat's turn uses: another model
         // saved as the default has its own.
         let policy = self.routes.as_ref().map_or(self.policy, |routes| {
-            let ceiling = match &saved {
-                Some(SavedDefault {
-                    row,
-                    configured: false,
-                }) => row.context_tokens,
-                _ => routes.capacity().capacity.limit,
-            };
+            let id = saved.as_ref().map_or("", |saved| saved.row.id.as_str());
+            let ceiling = routes.choices_of(id).effective(None);
             self.policy
                 .with_ceiling(Some(ceiling))
                 .unwrap_or(self.policy)
@@ -700,9 +714,9 @@ impl DaemonDisplay {
         }) = saved
         {
             profile.model = row.id;
-            profile.context_tokens = row.context_tokens;
         }
         DisplayProfile {
+            context_tokens: policy.context_window,
             thinking: level.map_or("off", ReasoningLevel::as_str).into(),
             automatic_compaction: policy.automatic(),
             context_policy: Some(policy.view_with_fixed(fixed, counted)),
@@ -711,8 +725,8 @@ impl DaemonDisplay {
     }
 }
 
-/// Per-chat ceilings offered for one backend generation. The last entry is
-/// the generation's effective ceiling and stands for automatic sizing.
+/// Per-chat ceilings. Automatic sizing follows the ordinary generation.
+/// The last choice can be a separate, explicitly requested 1M profile.
 #[derive(Clone)]
 pub(crate) struct ContextChoices {
     limit: u64,
@@ -774,40 +788,53 @@ impl ContextChoices {
         }
     }
 
-    /// Resolve a managed choice with the current prompt and tool costs.
-    /// The normal generation may have a manual 1M ceiling without a
-    /// measurement. Only offer an explicit 1M choice when it can be served.
+    /// A cap follows the configured model's current generation. It can
+    /// fall between the usual slider ticks, so rebuild the output budget too.
+    pub(crate) fn with_health_cap(&self, cap: Option<u64>) -> Self {
+        let Some(cap) = cap.filter(|&tokens| tokens < self.normal) else {
+            return self.clone();
+        };
+        let mut capped = self.clone();
+        capped.limit = cap;
+        capped.reason = "Repeated capacity errors temporarily lowered this model's limit.".into();
+        capped.hint = "Run /probe to check the available memory.";
+        capped.refit(self)
+    }
+
+    /// Recheck the current prompt, tool costs and health before advertising
+    /// a full window, whether it is served directly or by a temporary engine.
     fn for_managed_model(&self, routes: &EngineRoutes, model: &str) -> Self {
         let mut choices = routes.choices_of(model).refit(self);
-        if routes.capacity().requires_full_window_swap(model) {
-            let mut offered = choices.choices.to_vec();
-            offered.retain(|tokens| *tokens != FULL_CONTEXT_TOKENS);
-            if routes.offers_full_window(model)
-                && self.policy.context_window >= FULL_CONTEXT_TOKENS
-                && self.policy.holds_fixed_costs(choices.fixed)
-            {
-                offered.push(FULL_CONTEXT_TOKENS);
-                choices.limit = FULL_CONTEXT_TOKENS;
-                choices.policy = self.policy;
-                choices.hint = "";
-                choices.reason = format!(
-                    "{} A 1M request reloads the engine and queues other chats.",
-                    choices.reason
-                )
-                .into();
+        if self.policy.context_window < FULL_CONTEXT_TOKENS {
+            return choices;
+        }
+        if !self.policy.holds_fixed_costs(choices.fixed) {
+            // The ordinary maximum is normally an unconditional tick.
+            // No smaller size fits when even the full window is too small.
+            if choices.limit == FULL_CONTEXT_TOKENS {
+                choices.choices = Arc::default();
             }
+        } else if choices.limit < FULL_CONTEXT_TOKENS && routes.offers_full_window(model) {
+            let mut offered = choices.choices.to_vec();
+            offered.push(FULL_CONTEXT_TOKENS);
             choices.choices = offered.into();
+            choices.limit = FULL_CONTEXT_TOKENS;
+            choices.policy = self.policy;
+            choices.hint = "";
+            choices.reason = format!(
+                "{} A 1M request reloads the engine and queues other chats.",
+                choices.reason
+            )
+            .into();
         }
         choices
     }
 
-    /// Both model listings expose the largest usable window and reply.
-    /// The ordinary generation still sets the automatic choice.
-    fn apply_trial_limits(&self, row: &mut ChatModel) {
-        if self.limit > self.normal {
-            row.context_tokens = self.limit;
-            row.output_tokens = u32::try_from(self.policy.output_tokens).unwrap_or(u32::MAX);
-        }
+    /// Both model listings use the live limit, including a health cap or
+    /// separate trial, and the matching reply budget.
+    fn apply_limits(&self, row: &mut ChatModel) {
+        row.context_tokens = self.limit;
+        row.output_tokens = u32::try_from(self.policy.output_tokens).unwrap_or(u32::MAX);
         row.context = self.model_context();
     }
 
@@ -911,16 +938,26 @@ impl GenerationCapacity {
     pub(crate) fn new(config: &ExecutionConfig) -> Self {
         let tools = NativeTools::new();
         let choices = |capacity: &crate::capacity::ContextCapacity| {
-            ContextChoices::for_capacity(
+            let ordinary = ordinary_limit(capacity);
+            let mut choices = ContextChoices::for_capacity(
                 config,
                 capacity,
                 &tools,
                 &config.custom_system_prompt,
                 config
                     .policy
-                    .with_ceiling(Some(capacity.limit))
+                    .with_ceiling(Some(ordinary))
                     .unwrap_or(config.policy),
-            )
+            );
+            if ordinary < capacity.limit {
+                choices.reason = format!(
+                    "The backend is set to 1M. The ordinary chat limit is {} tokens.",
+                    crate::capacity::grouped(ordinary)
+                )
+                .into();
+                choices.hint = "Run quip probe --full-context to check a separate 1M window.";
+            }
+            choices
         };
         Self {
             full_window: config.full_window,
@@ -940,11 +977,7 @@ impl GenerationCapacity {
     /// GPU-backed worker can allocate it. A separate trial may need SSD
     /// backing or CPU placement even at the same nominal ceiling.
     pub(crate) fn requires_full_window_swap(&self, model: &str) -> bool {
-        let (capacity, _) = self.of(model);
-        capacity.limit < FULL_CONTEXT_TOKENS
-            || capacity
-                .measured
-                .is_none_or(|measured| measured.tokens < FULL_CONTEXT_TOKENS)
+        ordinary_limit(self.of(model).0) < FULL_CONTEXT_TOKENS
     }
 
     /// Whether the generation serves `model`.
@@ -1311,7 +1344,7 @@ impl ChatInference {
                 }
                 if self.managed.is_some() {
                     let choices = self.context_of(&model.id);
-                    choices.apply_trial_limits(&mut row);
+                    choices.apply_limits(&mut row);
                 } else if row.context.is_none() {
                     row.context = self.context_of(&model.id).model_context();
                 }
@@ -3359,6 +3392,78 @@ mod tests {
         }
 
         #[test]
+        fn an_ordinary_measurement_above_the_half_window_survives_a_manual_pin() {
+            let mut capacity = generation(Some(786_432)).1.capacity.clone();
+            capacity.automatic = false;
+            capacity.measurement_bounds_pin = false;
+            capacity.limit = FULL_CONTEXT_TOKENS;
+            assert_eq!(ordinary_limit(&capacity), 786_432);
+        }
+
+        #[test]
+        fn measured_and_temporary_full_choices_follow_the_live_prompt_and_count_revision() {
+            for temporary in [false, true] {
+                let mut config = config();
+                let ordinary = if temporary {
+                    262_144
+                } else {
+                    FULL_CONTEXT_TOKENS
+                };
+                let (inference, mut capacity) = generation(Some(ordinary));
+                Arc::get_mut(&mut capacity).unwrap().full_window = temporary;
+                config.engine_routes = Some(Arc::new(EngineRoutes::launched(inference, capacity)));
+                let tools = NativeTools::new();
+                let check = |config: &ExecutionConfig, available| {
+                    let mut chats = super::inference(config.chat_models.to_vec());
+                    chats.managed = config.engine_routes.clone();
+                    chats.context = ContextChoices::new(
+                        config,
+                        &tools,
+                        &config.custom_system_prompt,
+                        config.policy,
+                    );
+                    let mut prefs = ChatModelPreferences::default();
+                    let state = chats.state(SessionId::new(), prefs.clone());
+                    let catalog = config.test_catalog();
+                    assert_eq!(catalog.models[0].context, state.models[0].context);
+                    assert_eq!(
+                        state.context_choices.contains(&FULL_CONTEXT_TOKENS),
+                        available
+                    );
+                    assert_eq!(state.display.context_tokens, ordinary);
+                    let request = ChatModelChange::Context(Some(FULL_CONTEXT_TOKENS));
+                    assert_eq!(chats.apply(&mut prefs, request).is_ok(), available);
+                };
+                check(&config, true);
+                let custom = "Keep this project rule.";
+                let prompt = SystemState::new(
+                    config.base_system_prompt.clone(),
+                    vec![(
+                        quip_agent::context::CUSTOM_PROMPT_SECTION.into(),
+                        custom.into(),
+                    )],
+                    tools.definitions(),
+                );
+                let count = |config: &ExecutionConfig, tokens| {
+                    let revision = config.system_tokens.revision();
+                    config.system_tokens.insert(
+                        compaction::SystemKey::new("qwen4-abliterated", &prompt),
+                        ConfiguredPrompt::of(&prompt),
+                        tokens,
+                    );
+                    assert_ne!(config.system_tokens.revision(), revision);
+                };
+                // A counted prompt may include additional project text.
+                count(&config, FULL_CONTEXT_TOKENS);
+                check(&config, true);
+                config.custom_system_prompt = custom.into();
+                check(&config, false);
+                count(&config, 20_000);
+                check(&config, true);
+            }
+        }
+
+        #[test]
         fn child_grants_follow_the_published_generation_and_defer_while_stopped() {
             use quip_store::{AgentPolicy, ContextGrantTable};
             let (inference, capacity) = generation(Some(262_144));
@@ -3501,16 +3606,29 @@ mod tests {
             // A pin can advertise the maximum without proving the worker
             // can hold it. A separate trial chooses the measured profile.
             for available in [false, true] {
-                let (inference, mut capacity) = generation(Some(FULL_CONTEXT_TOKENS));
-                let row = Arc::get_mut(&mut capacity).unwrap();
-                row.capacity.measured = None;
-                row.full_window = available;
-                assert!(row.requires_full_window_swap("qwen4-abliterated"));
-                routes.relaunch(inference, capacity);
-                let catalog = config.test_catalog();
-                let choices = catalog.models[0].context.as_ref().unwrap();
+                let mut pinned_config = config.clone();
+                pinned_config.capacity = ContextCapacity::configured(FULL_CONTEXT_TOKENS);
+                pinned_config.full_window = available;
+                let capacity = Arc::new(GenerationCapacity::new(&pinned_config));
+                assert!(capacity.requires_full_window_swap("qwen4-abliterated"));
+                assert_eq!(capacity.capacity.limit, FULL_CONTEXT_TOKENS);
+                routes.relaunch(generation(None).0, capacity);
+                let row = &config.test_catalog().models[0];
+                let choices = row.context.as_ref().unwrap();
                 assert_eq!(choices.choices.contains(&FULL_CONTEXT_TOKENS), available);
                 assert_eq!(choices.reason.contains("reloads the engine"), available);
+                assert!(choices.reason.contains("backend is set to 1M"));
+                assert_eq!(choices.default, 524_288);
+                assert_eq!(choices.effective(None), choices.default);
+                assert_eq!(row.context_tokens, *choices.choices.last().unwrap());
+                let state = chats.state(automatic, ChatModelPreferences::default());
+                assert_eq!(state.models[0].context, row.context);
+                assert_eq!(state.display.context_tokens, choices.default);
+                assert_eq!(
+                    config.daemon_display(None).now().context_tokens,
+                    choices.default
+                );
+                assert_eq!(routed(&chats, automatic).await, Some((524_288, 524_288)));
             }
 
             // A single-card-sized ordinary launch has a smaller output
@@ -3886,9 +4004,10 @@ mod tests {
             let (default, standard) = (session(&journal).await, session(&journal).await);
             let mut config = config();
             config.configure_chat_models("oMLX", ["qwen4-abliterated", "qwen4-standard"]);
-            let fallback = generation(None).1.capacity.clone();
-            config.capacity = fallback.clone();
-            config.other_capacity = vec![("qwen4-standard".into(), fallback)];
+            let measured = generation(Some(FULL_CONTEXT_TOKENS)).1.capacity.clone();
+            config.capacity = measured.clone();
+            config.full_window = true;
+            config.other_capacity = vec![("qwen4-standard".into(), measured)];
             let capacity = Arc::new(GenerationCapacity::new(&config));
             assert!(capacity.is_configured("qwen4-abliterated"));
             assert!(!capacity.is_configured("qwen4-standard"));
@@ -3905,6 +4024,7 @@ mod tests {
                 ),
             ]);
             let routes = Arc::new(EngineRoutes::launched(inference, capacity));
+            config.engine_routes = Some(routes.clone());
             routes.health().launched(
                 &AppliedCapacity {
                     schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
@@ -3912,14 +4032,14 @@ mod tests {
                     backend: "omlx".into(),
                     model: "qwen4-abliterated".into(),
                     receipt_digest: None,
-                    context_tokens: 262_144,
+                    context_tokens: FULL_CONTEXT_TOKENS,
                     instances: 1,
                     automatic: true,
                     reason: "fixture".into(),
                     gpus: Vec::new(),
                     models: Vec::new(),
                 },
-                None,
+                Some(FULL_CONTEXT_TOKENS),
             );
             let chats = ChatInference {
                 journal: journal.clone(),
@@ -3964,21 +4084,72 @@ mod tests {
             fail(standard).await;
             assert_eq!(routes.health().cap(), None);
             assert!(routes.health().record().unwrap().errors.is_empty());
-            assert_eq!(routed(&chats, default).await, Some((262_144, 262_144)));
-            assert_eq!(routed(&chats, standard).await, Some((262_144, 262_144)));
+            assert_eq!(
+                routed(&chats, default).await,
+                Some((FULL_CONTEXT_TOKENS, FULL_CONTEXT_TOKENS))
+            );
+            assert_eq!(
+                routed(&chats, standard).await,
+                Some((FULL_CONTEXT_TOKENS, FULL_CONTEXT_TOKENS))
+            );
 
+            let uncapped = config.test_catalog();
+            assert_eq!(uncapped.models[0].context_tokens, FULL_CONTEXT_TOKENS);
             fail(default).await;
             fail(default).await;
             assert_eq!(routes.health().cap(), Some(90_000));
             assert_eq!(routes.health().record().unwrap().errors.len(), 2);
             assert_eq!(routed(&chats, default).await, Some((90_000, 90_000)));
-            assert_eq!(routed(&chats, standard).await, Some((262_144, 262_144)));
+            assert_eq!(
+                routed(&chats, standard).await,
+                Some((FULL_CONTEXT_TOKENS, FULL_CONTEXT_TOKENS))
+            );
+            let mut prefs = ChatModelPreferences::default();
+            let state = chats.state(default, prefs.clone());
+            let catalog = config.test_catalog();
+            assert_eq!(state.context_limit, 90_000);
+            assert_eq!(state.display.context_tokens, 90_000);
+            assert_eq!(config.daemon_display(None).now().context_tokens, 90_000);
+            for rows in [&state.models, &catalog.models] {
+                let context = rows[0].context.as_ref().unwrap();
+                assert_eq!(rows[0].context_tokens, 90_000);
+                assert_eq!(rows[0].output_tokens, 11_250);
+                assert_eq!(context.default, 90_000);
+                assert_eq!(context.choices.last(), Some(&90_000));
+                assert!(context.reason.contains("capacity errors"));
+                assert_eq!(rows[1].context_tokens, FULL_CONTEXT_TOKENS);
+                assert!(
+                    rows[1]
+                        .context
+                        .as_ref()
+                        .unwrap()
+                        .choices
+                        .contains(&FULL_CONTEXT_TOKENS)
+                );
+            }
+            let request = ChatModelChange::Context(Some(FULL_CONTEXT_TOKENS));
+            assert!(chats.apply(&mut prefs, request).is_err());
+            assert!(matches!(
+                routes
+                    .routing(
+                        default,
+                        None,
+                        false,
+                        "qwen4-abliterated",
+                        Some(FULL_CONTEXT_TOKENS)
+                    )
+                    .await,
+                Routing::Blocked(_)
+            ));
             let mut policy = quip_store::AgentPolicy::new("alias".into());
             routes.child_grants(&mut policy, Some("qwen4-standard"));
             use quip_store::ContextGrantTable::Ready;
             assert!(matches!(
                 policy.context_grants,
-                Some(Ready { full: 262_144, .. })
+                Some(Ready {
+                    full: FULL_CONTEXT_TOKENS,
+                    ..
+                })
             ));
             assert!(matches!(
                 policy.context_by_model["qwen4-abliterated"],

@@ -188,6 +188,7 @@ where
 /// The probe engine a measurement asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineSpec {
+    pub kv_cache: crate::capacity::elastic::KvCache,
     /// The context the engine stages: the model limit on a Mac, and the
     /// context of the load on Linux.
     pub context_tokens: u64,
@@ -437,6 +438,7 @@ pub trait MeasureRecorder: Send {
 
 /// What a measurement knows about its run.
 pub struct MeasureContext<'a> {
+    pub kv_cache: crate::capacity::elastic::KvCache,
     pub run_id: &'a str,
     pub trigger: ProbeTrigger,
     pub profile: &'a CapacityProfile,

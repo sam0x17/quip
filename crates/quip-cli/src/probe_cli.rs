@@ -294,11 +294,7 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
     if args.full_context && code == 0 {
         let report = run.and_then(|run| probe_report(paths, run, true))
             .ok_or("The 1M trial produced no matching report. Check the daemon version and run the trial again.")?;
-        check_full_context(&report)?;
-        if !args.json {
-            output.line("The 1,048,576-token recall check passed with 32,768 tokens reserved for the reply. The applied context is unchanged.")?;
-        }
-        return Ok(());
+        return output.finish_full_context(&report);
     }
     if let Some(proposal) = run.and_then(|run| run.proposal.clone())
         && !args.json
@@ -951,6 +947,16 @@ enum Mode {
 }
 
 impl Output {
+    fn finish_full_context(
+        &mut self,
+        report: &quip_runtime::capacity::CapacityProbeReport,
+    ) -> Result<()> {
+        check_full_context(report)?;
+        self.line("The 1,048,576-token recall check passed with 32,768 tokens reserved for the reply. The applied context is unchanged.")?;
+        self.line("For a 1M chat, open /model, select Context and press End then Enter. Other requests may queue.")?;
+        Ok(())
+    }
+
     fn new(json: bool, terminal: bool) -> Self {
         let mode = if json {
             Mode::Json
@@ -1130,10 +1136,10 @@ impl Output {
             None => true,
             Some((last, at)) => {
                 *last != key
-                    || (run
-                        .progress
-                        .as_ref()
-                        .is_some_and(|p| p.eta_seconds.is_some())
+                    // A long prefill can outlast the initial estimate.
+                    // Continue to show activity after the ETA disappears.
+                    || ((run.phase == CapacityPhase::Measuring
+                        || run.progress.as_ref().is_some_and(|p| p.eta_seconds.is_some()))
                         && now.saturating_sub(*at) >= LINE_INTERVAL)
             }
         };

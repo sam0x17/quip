@@ -135,6 +135,7 @@ pub struct ProbeRouter {
     /// The preset lets llama.cpp fit the model, so a load may put part of it
     /// on the CPU (`--allow-partial-offload`).
     partial_offload: bool,
+    kv_cache: super::KvCache,
     /// Given back once the router's process group has exited.
     claim: Option<ProbeEngineClaim>,
 }
@@ -219,6 +220,7 @@ impl ProbeRouter {
             preset_digest,
             gpu,
             partial_offload: config.allow_partial_offload,
+            kv_cache: config.kv_cache,
             claim: probe_claim,
         };
         // The router leads its own process group, which its measure child
@@ -268,7 +270,8 @@ impl ProbeRouter {
             router(),
             router(),
             self.pid,
-            PlacementCheck::expecting(self.expected.clone(), reports.clone()),
+            PlacementCheck::expecting(self.expected.clone(), reports.clone())
+                .with_cache(self.kv_cache),
             reports,
             self.endpoint.clone(),
             PROBE_TIMING,
@@ -835,6 +838,12 @@ impl Oracle for LlamaOracle {
         };
         let worker = self.placement.worker(self.router_pid).await;
         let report = self.placement.report_after(mark).await;
+        if !self.placement.cache_matches(report.as_ref()) {
+            self.unload().await;
+            return Err(OracleError::Backend(
+                "The worker did not confirm the expected q8_0 context allocation.".into(),
+            ));
+        }
         let rss_file = match worker {
             Some(worker) => self.placement.rss_file(worker).await,
             None => None,

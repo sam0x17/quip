@@ -103,6 +103,22 @@ pub struct ProbeProgress {
     pub run_id: String,
     pub phase: Option<ProbePhase>,
     pub step: StepProgress,
+    /// Monotonic clock at publication, shared by all followers of a step.
+    pub step_started: Option<Instant>,
+}
+
+impl ProbeProgress {
+    /// Once the estimate has elapsed the finish time is unknown.
+    pub(crate) fn remaining_seconds(&self, now: Instant) -> Option<u64> {
+        let elapsed = self
+            .step_started
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        self.step
+            .eta?
+            .as_secs()
+            .checked_sub(elapsed.as_secs())
+            .filter(|seconds| *seconds > 0)
+    }
 }
 
 /// How a run ended.
@@ -162,7 +178,10 @@ impl MeasureRecorder for Recorder<'_> {
     }
 
     fn progress(&mut self, step: StepProgress) {
-        self.progress.send_modify(|progress| progress.step = step);
+        self.progress.send_modify(|progress| {
+            progress.step_started = Some(Instant::now());
+            progress.step = step;
+        });
     }
 }
 
@@ -248,7 +267,7 @@ impl<H: ProbeHost> ProbeController<H> {
         self.progress.send_replace(ProbeProgress {
             run_id: run.run_id.clone(),
             phase: Some(ProbePhase::Pending),
-            step: StepProgress::default(),
+            ..ProbeProgress::default()
         });
         let outcome = self
             .drive(
@@ -357,6 +376,11 @@ impl<H: ProbeHost> ProbeController<H> {
                 trigger: request.trigger,
                 profile,
                 full_context: request.mode == ProbeMode::FullContext,
+                kv_cache: if request.mode == ProbeMode::FullContext {
+                    request.target.full_context_cache()
+                } else {
+                    crate::capacity::elastic::KvCache::F16
+                },
                 cancel: cancel.clone(),
                 reusable,
                 recorder: &mut recorder,

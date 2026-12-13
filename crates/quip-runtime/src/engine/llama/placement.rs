@@ -693,6 +693,7 @@ fn rss_file_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
 
 /// The memory report and worker readings for loads through one router.
 pub(super) struct PlacementCheck {
+    cache: super::KvCache,
     expected: Expectation,
     reports: Arc<MemoryReports>,
     proc_root: PathBuf,
@@ -714,8 +715,40 @@ impl PlacementCheck {
             expected,
             reports,
             proc_root: PathBuf::from("/proc"),
+            cache: super::KvCache::F16,
             grace: REPORT_GRACE,
         }
+    }
+
+    pub fn with_cache(mut self, cache: super::KvCache) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Check the one-card cache placement on every fresh worker before
+    /// requesting warmup, recording a successful trial or serving a chat.
+    /// The pinned Qwen4 worker's context includes the recurrent state.
+    pub fn cache_matches(&self, report: Option<&MemoryReport>) -> bool {
+        if self.cache == super::KvCache::F16 {
+            return true;
+        }
+        let Some(report) = report else {
+            return false;
+        };
+        const RECURRENT: u64 = 66_158_592;
+        const Q8_BYTES_PER_TOKEN: u64 = 25_600 / 64 * 34;
+        // b13085 allocates F32 rotations for the K, V and indexer K of
+        // each attention block. Only the 256-wide indexer needs padding
+        // to a 512-wide final CUDA row. Eight q8_0 blocks of 34 bytes
+        // occupy 384 bytes after the allocator's 128-byte alignment.
+        const ROTATIONS: u64 = 10 * 4 * (256 * 256 + 64 * 64 + 256 * 256);
+        const PADDING: u64 = 10 * (8 * 34_u64).next_multiple_of(128);
+        let expected =
+            RECURRENT + Q8_BYTES_PER_TOKEN * quip_types::FULL_CONTEXT_TOKENS + ROTATIONS + PADDING;
+        self.expected.gpus() == 1
+            && report.devices.len() == 1
+            && report.devices[0].context == Some(expected)
+            && report.host.context == Some(0)
     }
 
     #[cfg(test)]

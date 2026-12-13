@@ -12,6 +12,7 @@ use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimePaths,
     capacity::{
         AppliedCapacity, CapacityTarget, ContextCapacity,
+        elastic::KvCache,
         health::HealthMonitor,
         host::{
             DetectedGpus, Eligibility, EligibilityOptions, GpuChoice, GpuFacts, GpuInventory,
@@ -462,6 +463,7 @@ impl ManagedLlamaPlan {
             working_directory: work,
             gpu_reading,
             allow_partial_offload: self.settings.capacity.allow_partial_offload,
+            kv_cache: KvCache::F16,
             health: self.health.clone(),
             layer_layout: files.weights_bytes.layer_layout,
             model_limit: u64::from(self.catalog.mac_profile.context_tokens),
@@ -490,10 +492,10 @@ impl ManagedLlamaPlan {
         state: &Path,
         tier: GgufTier,
         gpus: &LaunchGpus,
-    ) -> Option<ContextCapacity> {
+    ) -> Option<(ContextCapacity, KvCache)> {
         gpus.reading.as_ref()?.selection.launched().first()?;
-        self.capacity_target_on(tier, &gpus.host, &gpus.facts())?
-            .full_window(state)
+        let target = self.capacity_target_on(tier, &gpus.host, &gpus.facts())?;
+        Some((target.full_window(state)?, target.full_context_cache()))
     }
 
     pub(crate) async fn start_profile(
@@ -536,12 +538,15 @@ impl ManagedLlamaPlan {
         // GPU of which the router loads.
         let gpus = self.read_gpus().await;
         let validated = self.full_window(&paths.state, weights.tier, &gpus);
-        let (capacity, launched) = if full {
-            (validated.clone().ok_or_else(|| super::state_error(
+        let has_full_window = validated.is_some();
+        let (capacity, launched, cache) = if full {
+            let (capacity, cache) = validated.ok_or_else(|| super::state_error(
                 "The selected GPU or model has no matching 1M trial. Run quip probe --full-context."
-            ))?, None)
+            ))?;
+            (capacity, None, cache)
         } else {
-            self.resolve_launch(&paths.state, weights.tier, &gpus, true)
+            let (capacity, launched) = self.resolve_launch(&paths.state, weights.tier, &gpus, true);
+            (capacity, launched, KvCache::F16)
         };
         let mut router = self.launch_config(
             (environment.executable(), environment.library_directory()),
@@ -555,6 +560,7 @@ impl ManagedLlamaPlan {
             // still respect a smaller saved output preference.
             router.output_tokens = quip_types::FULL_CONTEXT_OUTPUT;
             router.allow_partial_offload = true;
+            router.kv_cache = cache;
             router.health = None;
         }
         let engine = launch(router).await.map_err(super::state_error)?;
@@ -565,7 +571,7 @@ impl ManagedLlamaPlan {
         let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
         config.capacity = capacity;
         config.launched = launched;
-        config.full_window = validated.is_some();
+        config.full_window = has_full_window;
         // The router's idle release unloads the model once no request has
         // run for the idle timeout, and the route's residency follows it.
         let idle = (self.managed.idle_timeout_seconds > 0)
@@ -616,6 +622,7 @@ impl ManagedLlamaPlan {
         probe: &ProbeGenerations,
         context_tokens: u32,
         partial_offload: bool,
+        kv_cache: KvCache,
         gpus: Option<Arc<DetectedGpus>>,
     ) -> Result<ProbeRouter, ProbeStartError> {
         self.start_probe_with(
@@ -623,7 +630,10 @@ impl ManagedLlamaPlan {
             context_tokens,
             partial_offload,
             gpus,
-            ProbeRouter::start,
+            |mut config, preset| {
+                config.kv_cache = kv_cache;
+                ProbeRouter::start(config, preset)
+            },
         )
         .await
     }

@@ -35,6 +35,8 @@ pub const MAC_HARD_BUDGET: Duration = Duration::from_secs(45 * 60);
 /// Soft and hard time budgets of one quantization tier on Linux.
 pub const LINUX_SOFT_BUDGET: Duration = Duration::from_secs(8 * 60);
 pub const LINUX_HARD_BUDGET: Duration = Duration::from_secs(20 * 60);
+/// The explicit trial processes a million tokens even on a single GPU.
+const LINUX_FULL_CONTEXT_BUDGET: Duration = Duration::from_secs(40 * 60);
 /// The same for one copy split by layers across several GPUs, whose
 /// ceiling is several times one GPU's: the near-full recall prompt at it
 /// alone may take minutes to prefill. The two-GPU qualification of
@@ -347,6 +349,13 @@ impl TimeBudget {
         } else {
             Self::new(clock, LINUX_SOFT_BUDGET, LINUX_HARD_BUDGET)
         }
+    }
+
+    /// One explicit fitted 1M trial on any GPU count. Even one card
+    /// must process the entire prompt, potentially with CPU offload.
+    /// The gate, load, warmup and both recall attempts share this clock.
+    pub(super) fn linux_full_context(clock: Arc<dyn Clock>) -> Self {
+        Self::new(clock, LINUX_FULL_CONTEXT_BUDGET, LINUX_FULL_CONTEXT_BUDGET)
     }
 
     pub fn elapsed(&self) -> Duration {

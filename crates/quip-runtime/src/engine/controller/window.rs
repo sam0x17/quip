@@ -128,11 +128,9 @@ impl EngineRoutes {
         let current = self.capacity();
         (model.is_empty() || current.serves(model))
             && !current.requires_full_window_swap(model)
-            && (!current.is_configured(model)
-                || self
-                    .health
-                    .cap()
-                    .is_none_or(|cap| cap >= FULL_CONTEXT_TOKENS))
+            && self
+                .health_cap(&current, model)
+                .is_none_or(|cap| cap >= FULL_CONTEXT_TOKENS)
     }
 
     pub(super) fn temporary_window(&self) -> bool {
