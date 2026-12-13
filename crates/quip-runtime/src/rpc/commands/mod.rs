@@ -159,7 +159,7 @@ pub(crate) async fn run(
         "compact" => return jobs::compact(shared, ticket, slot, record).await,
         "bash" => return jobs::bash(shared, request, slot, record).await,
         "prompt" => return prompt::prompt(shared, ticket, slot, record).await,
-        "steer" | "follow_up" => return prompt::queue(shared, ticket, slot, command, record).await,
+        "steer" | "follow_up" => return prompt::queue(shared, ticket, command, record).await,
         "clear_queue" => return prompt::clear_queue(shared, ticket).await,
         "resume_run" => return prompt::resume_run(shared, ticket).await,
         "abort" => return prompt::abort(shared, ticket).await,

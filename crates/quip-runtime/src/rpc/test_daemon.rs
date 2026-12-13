@@ -95,9 +95,10 @@ pub(crate) struct FakeDaemon {
     pub extension_commands: Arc<Mutex<Vec<ExtensionCommandInfo>>>,
     /// Listings of the extension commands asked for.
     pub listings: Arc<AtomicUsize>,
-    /// While set, a listing is never answered, as with an extension that
-    /// hangs at startup.
+    /// While set, a listing is answered only once `listing_release` is
+    /// notified, as with an extension that hangs at startup.
     pub hold_listings: Arc<AtomicBool>,
+    pub listing_release: Arc<Notify>,
     /// The chat's unfinished run, which a turn's start creates running, a
     /// pause pauses and a resume runs again at the next epoch.
     pub run: Arc<Mutex<Option<Run>>>,
@@ -597,7 +598,7 @@ impl FakeDaemon {
             ClientAction::ListExtensionCommands { .. } => {
                 self.listings.fetch_add(1, Ordering::SeqCst);
                 if self.hold_listings.load(Ordering::SeqCst) {
-                    std::future::pending::<()>().await;
+                    self.listing_release.notified().await;
                 }
                 Ok(ServerResult::ExtensionCommands(ExtensionCommandList {
                     commands: self.extension_commands.lock().unwrap().clone(),

@@ -8965,9 +8965,13 @@ whose message is `/name arguments`, the name ending at the first space,
 naming one of the chat's extension commands as `get_commands` last listed
 them, runs that command at once on a daemon connection of its own, waiting up
 to 15 minutes for the extension; arguments over 16 KiB fail
-`invalid_request`. The first such message of a binding before any
-`get_commands` lists the commands itself, once for messages sent together, and
-holds up no change read after it. Its output becomes an
+`invalid_request`. The first `/` message of a binding before any
+`get_commands` lists the commands itself, once for messages sent together,
+which starts the chat's extensions; the changes read after it wait for the
+listing, as they wait for any prompt, so a message that names no command
+goes to the turn with the chat, model and settings it was sent for. A
+message that names a command holds up no change read after it once the
+command is found. Its output becomes an
 `extension_ui_request` with method `notify`, `message` and `notifyType`
 `info` or `error`; its panel one with method `setWidget`, `widgetKey`
 `<extension>:<panel>`, `widgetLines` and `widgetTitle`; and a failure
@@ -8976,9 +8980,7 @@ extension}`. These records precede the answer, `{disposition: "handled"}`.
 `cancel` closes the command's connection, which cancels it in the daemon.
 `steer` and `follow_up` refuse an extension command with `Extension command
 "/<name>" cannot be queued. Use prompt() or execute the command when not
-streaming.`; when it names no command, a first such message lists them in the
-same way, then takes a new place in the order, after the changes read while
-it listed them.
+streaming.`; a first such message lists them in the same way.
 
 Any other message is a turn's. `prompt` starts a turn when the chat has none
 working: it expands a slash command that names a prompt template or a skill

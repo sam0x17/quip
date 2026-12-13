@@ -16,10 +16,12 @@
 //!
 //! A message is checked against the chat's commands as `get_commands` last
 //! listed them. Listing starts every enabled extension, so only the first
-//! `/` message of a binding before any `get_commands` lists them itself,
-//! and it gives up its place in the order of the changes meanwhile. When it
-//! names no command, it takes a new place, after the changes read while it
-//! listed them.
+//! `/` message of a binding before any `get_commands` lists them itself. It
+//! keeps its place in the order of the changes while it does, so the
+//! changes read after it wait for the listing and a message that names no
+//! command goes to the turn with the chat, model and settings it was sent
+//! for. Only one that names a command gives up its place, once it has
+//! found the command.
 
 use super::{Answer, Data};
 use crate::rpc::{
@@ -175,28 +177,6 @@ async fn find(
         .cloned())
 }
 
-/// [`find`], giving up the message's place in the order of the changes
-/// while the commands are listed, which can take minutes. A message that
-/// names no command then takes a new place and waits for it.
-async fn lookup(
-    shared: &Shared,
-    pool: &Arc<Pool>,
-    slot: &mut Slot,
-    lease: &mut Option<Lease>,
-    name: &str,
-) -> Result<Option<ExtensionCommandInfo>, RpcError> {
-    if shared.command_list.get(pool.binding.generation).is_some() {
-        return find(shared, pool, lease, name).await;
-    }
-    slot.leave();
-    let found = find(shared, pool, lease, name).await?;
-    if found.is_none() {
-        *slot = Slot::take(&shared.order);
-        slot.ready().await;
-    }
-    Ok(found)
-}
-
 /// `prompt`: runs the extension command the message names, or returns
 /// `None` when it names none.
 pub(super) async fn prompt(
@@ -210,7 +190,7 @@ pub(super) async fn prompt(
     };
     let pool = shared.pool();
     let mut lease = None;
-    let Some(command) = lookup(shared, &pool, slot, &mut lease, invocation.name).await? else {
+    let Some(command) = find(shared, &pool, &mut lease, invocation.name).await? else {
         return Ok(None);
     };
     // The command changes nothing in the chat, so it holds up none of the
@@ -287,16 +267,12 @@ fn records(outcome: &ExtensionCommandOutcome) -> Vec<Value> {
 }
 
 /// `steer` and `follow_up`: an extension command cannot wait in the queue.
-pub(super) async fn refuse_queued(
-    shared: &Arc<Shared>,
-    slot: &mut Slot,
-    message: &str,
-) -> Result<(), RpcError> {
+pub(super) async fn refuse_queued(shared: &Arc<Shared>, message: &str) -> Result<(), RpcError> {
     let Some(invocation) = Invocation::parse(message) else {
         return Ok(());
     };
     let pool = shared.pool();
-    match lookup(shared, &pool, slot, &mut None, invocation.name).await? {
+    match find(shared, &pool, &mut None, invocation.name).await? {
         Some(_) => Err(RpcError::invalid_request(format!(
             "Extension command \"/{}\" cannot be queued. Use prompt() or execute the command when not streaming.",
             invocation.name

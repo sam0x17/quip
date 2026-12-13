@@ -696,7 +696,7 @@ fn extension_command(name: &str) -> quip_types::ExtensionCommandInfo {
 }
 
 #[tokio::test]
-async fn a_slash_message_lists_the_commands_once_without_holding_up_later_changes() {
+async fn a_slash_message_lists_the_commands_once_and_holds_its_place_meanwhile() {
     let fixture = fixture();
     fixture
         .daemon
@@ -725,22 +725,26 @@ async fn a_slash_message_lists_the_commands_once_without_holding_up_later_change
     })
     .await
     .expect("the prompt must list the commands");
-    // A read waits for the changes read before it, which the listing does
-    // not hold up.
+    // A read waits for the changes read before it, the listing included.
     send(
         &mut stdin,
         &[json!({"id": "mode", "type": "set_steering_mode", "mode": "all"})],
     )
     .await;
-    let mode = answers(&mut lines, 1).await;
-    assert_eq!(mode[0].0, "mode", "{mode:?}");
+    let quiet = tokio::time::timeout(Duration::from_millis(150), lines.next_line());
+    assert!(quiet.await.is_err(), "the read waits for the listing");
     send(
         &mut stdin,
         &[json!({"id": "stop", "type": "cancel", "targetId": "slow"})],
     )
     .await;
-    let stopped: HashMap<_, _> = answers(&mut lines, 2).await.into_iter().collect();
+    let stopped: HashMap<_, _> = answers(&mut lines, 3).await.into_iter().collect();
     assert_eq!(stopped["slow"]["code"], "cancelled", "{}", stopped["slow"]);
+    assert_eq!(
+        stopped["mode"]["code"], "unsupported",
+        "{}",
+        stopped["mode"]
+    );
 
     // The next lookup lists them, and later ones check that list. A
     // message that names no command is a turn's.

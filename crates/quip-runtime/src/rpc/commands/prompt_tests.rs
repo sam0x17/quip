@@ -399,6 +399,38 @@ async fn abort_cancels_a_resume_waiting_behind_a_change_and_nothing_resumes() {
     rpc.serving.abort();
 }
 
+/// A first slash message keeps its place while the commands are listed, so
+/// a change read after it, such as a rename or another chat, waits and
+/// never comes first.
+#[tokio::test]
+async fn a_change_read_after_a_slash_prompt_waits_for_its_turn_to_start() {
+    let mut rpc = Loop::start().await;
+    rpc.daemon.hold_listings.store(true, Ordering::SeqCst);
+    rpc.send(&[
+        json!({"id": "review", "type": "prompt", "message": "/review the code"}),
+        json!({"id": "rename", "type": "set_session_name", "name": "later"}),
+    ])
+    .await;
+    tokio::time::timeout(LIMIT, async {
+        while rpc.daemon.listings.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the prompt lists the commands");
+    assert!(rpc.quiet().await);
+    assert_eq!(rpc.daemon.commands.load(Ordering::SeqCst), 0);
+    rpc.daemon.listing_release.notify_one();
+    let answered = rpc.answers(1).await;
+    let review = &answered["review"];
+    assert_eq!(review["data"]["disposition"], "started", "{review}");
+    assert_eq!(*rpc.daemon.turn_actions.lock().unwrap(), ["start"]);
+    holding(&rpc).await;
+    rpc.daemon.release.notify_one();
+    assert_eq!(rpc.answers(1).await["rename"]["success"], true);
+    rpc.serving.abort();
+}
+
 #[tokio::test]
 async fn cancel_stops_a_prompt_during_its_upload_and_no_turn_starts() {
     let mut rpc = Loop::start().await;

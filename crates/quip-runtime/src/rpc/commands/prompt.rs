@@ -369,12 +369,11 @@ pub(super) async fn prompt(
 pub(super) async fn queue(
     shared: &Arc<Shared>,
     ticket: &Ticket,
-    slot: &mut Slot,
     command: &str,
     record: Value,
 ) -> Result<Answer, RpcError> {
     let message: Message = fields(command, record)?;
-    extensions::refuse_queued(shared, slot, &message.message).await?;
+    extensions::refuse_queued(shared, &message.message).await?;
     let kind = match command {
         "steer" => QueuedInputKind::Steering,
         _ => QueuedInputKind::FollowUp,
