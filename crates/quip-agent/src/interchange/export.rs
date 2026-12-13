@@ -600,7 +600,7 @@ fn clip_request(text: &str, tokens: u64, counter: TokenCounter) -> String {
 
 /// A fence one backtick longer than the longest run in `text`, at least
 /// three.
-fn fence_for(text: &str) -> String {
+pub(super) fn fence_for(text: &str) -> String {
     let mut longest = 0;
     let mut run = 0;
     for character in text.chars() {
@@ -1484,7 +1484,8 @@ fn document_cost(document: &ExportDocument, counter: TokenCounter) -> (u64, u64)
         ExportDocument::Claude(entries) => {
             for entry in entries {
                 match entry {
-                    claude::Entry::CompactBoundary { .. } => {}
+                    // Exports write no attachment lines.
+                    claude::Entry::CompactBoundary { .. } | claude::Entry::Attachment(_) => {}
                     claude::Entry::CompactSummary { text } => add(text),
                     claude::Entry::User(blocks) => {
                         for block in blocks {

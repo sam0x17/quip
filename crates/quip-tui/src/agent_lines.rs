@@ -28,6 +28,11 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
         _ => lines.push("↳ /agents reply <agent|id> <answer>".into()),
     }
     for line in &summary.unread {
+        // Mail from outside Quip names its sender, never the user.
+        if let Some(sender) = &line.external {
+            lines.push(format!("{}: {}", external_sender(sender), line.preview));
+            continue;
+        }
         // A note Quip wrote the chat about itself, such as a background
         // job's end, has no agent to name.
         if line.from == line.to {
@@ -63,6 +68,20 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
         ));
     }
     lines
+}
+
+/// How the terminal names the sender of mail from outside Quip: its label,
+/// marked external, and whether it waits for a reply.
+pub(crate) fn external_sender(sender: &ExternalMail) -> String {
+    format!(
+        "External · {}{}",
+        external_label_for_display(&sender.label),
+        if sender.expects_reply {
+            " (expects a reply)"
+        } else {
+            ""
+        }
+    )
 }
 
 /// What the user wrote, while it waits, once its recipient read it, or
@@ -138,6 +157,7 @@ pub(crate) fn origin_label(origin: Option<AgentMailOrigin>) -> &'static str {
         Some(AgentMailOrigin::Agent) => "Agent",
         Some(AgentMailOrigin::User) => "User",
         Some(AgentMailOrigin::System) => "Quip",
+        Some(AgentMailOrigin::External) => "External",
         Some(AgentMailOrigin::Unknown) => "Unknown",
         None => "Legacy",
     }
@@ -181,6 +201,10 @@ pub(crate) fn agent_state(agent: &AgentRecord) -> String {
         Some(PauseCause::User) => format!("{state} by you"),
         Some(PauseCause::System) => format!("{state} after a tool call with an unknown outcome"),
         Some(PauseCause::Ancestor) => format!("{state} while a chat above it is paused"),
+        Some(PauseCause::Environment) => match agent.reason.as_deref() {
+            Some(reason) => format!("{state} until its chat can run ({reason})"),
+            None => format!("{state} until its chat can run"),
+        },
         Some(PauseCause::Unknown) | None => state.to_owned(),
     }
 }
@@ -200,7 +224,16 @@ pub(crate) fn traffic_line(
             .unwrap_or_else(|| crate::agents::short(id))
     };
     let origin = item.context.as_ref().map(|context| context.origin);
+    let external = item
+        .context
+        .as_ref()
+        .and_then(|context| context.external.as_ref())
+        .filter(|_| origin == Some(AgentMailOrigin::External));
     let from = match origin {
+        Some(AgentMailOrigin::External) => match external {
+            Some(sender) => format!("{} (external)", external_label_for_display(&sender.label)),
+            None => "External sender".to_owned(),
+        },
         Some(AgentMailOrigin::User) if mail.from == this => "You".to_owned(),
         Some(AgentMailOrigin::User) => format!("You as {}", name(mail.from)),
         Some(AgentMailOrigin::System) => format!("Quip for {}", name(mail.from)),
@@ -349,7 +382,71 @@ mod tests {
             read: false,
             undelivered: None,
             waiting: false,
+            external: None,
         }
+    }
+
+    #[test]
+    fn external_mail_names_its_sender_and_never_the_user() {
+        let chat = SessionId::new();
+        let sender = ExternalMail {
+            label: "gent:alice".into(),
+            message_id: MailId::new().0,
+            expects_reply: true,
+        };
+        let external = MailLine {
+            origin: AgentMailOrigin::External,
+            from: chat,
+            from_name: "gent:alice".into(),
+            to: chat,
+            external: Some(sender.clone()),
+            ..line(MailKind::Update, "gent:alice", "Can you review PR 12?")
+        };
+        let quiet = MailLine {
+            external: Some(ExternalMail {
+                expects_reply: false,
+                ..sender.clone()
+            }),
+            ..external.clone()
+        };
+        let summary = MailboxSummary {
+            unread: vec![external, quiet],
+            unread_count: 2,
+            ..MailboxSummary::default()
+        };
+        assert_eq!(
+            pending(&summary, 0),
+            [
+                "External · gent:alice (expects a reply): Can you review PR 12?",
+                "External · gent:alice: Can you review PR 12?",
+            ]
+        );
+        assert_eq!(origin_label(Some(AgentMailOrigin::External)), "External");
+        let id = MailId::new();
+        let mut context = AgentMailContext::new(id, id, AgentMailOrigin::External);
+        context.external = Some(sender);
+        let item = AgentInboxItem {
+            item: MailItem {
+                sequence: 1,
+                mail: AgentMail {
+                    id,
+                    from: chat,
+                    to: chat,
+                    reply_to: None,
+                    kind: MailKind::Update,
+                    body: "Hi.".into(),
+                    attachments: Vec::new(),
+                },
+            },
+            context: Some(context),
+            accepted_at: None,
+            state: None,
+        };
+        let names = [(chat, "Parent chat".to_owned())].into_iter().collect();
+        assert_eq!(
+            traffic_line(&item, chat, &names),
+            "gent:alice (external) -> Parent chat: Hi. (update)"
+        );
     }
 
     #[test]
@@ -521,6 +618,37 @@ mod tests {
             answer_run("Read the mail below."),
             ("Woken for one turn to answer mail".into(), "where it was")
         );
+    }
+
+    #[test]
+    fn an_agent_paused_because_its_chat_cannot_run_shows_the_problem() {
+        let id = SessionId::new();
+        let mut agent = AgentRecord {
+            id,
+            parent_id: SessionId::new(),
+            root_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_goal: None,
+            depth: 1,
+            objective: "Read the fixture.".into(),
+            model: "fixture".into(),
+            permissions: AgentPermissions::FULL,
+            workspace: AgentWorkspace::Shared,
+            state: AgentState::Paused,
+            reason: Some("working directory missing: /gone".into()),
+            result: None,
+            revision: 2,
+            created_at: 1,
+            updated_at: 2,
+            assignment_event: 0,
+            pause_cause: Some(PauseCause::Environment),
+        };
+        assert_eq!(
+            agent_state(&agent),
+            "paused until its chat can run (working directory missing: /gone)"
+        );
+        agent.reason = None;
+        assert_eq!(agent_state(&agent), "paused until its chat can run");
     }
 
     #[test]

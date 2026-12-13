@@ -67,10 +67,7 @@ pub(crate) async fn reload(
 ) -> Result<std::result::Result<ServerResult, ProtocolError>> {
     let mcp = match control {
         Some(control) => restart(control, bound, session_id).await?,
-        None if !admission.is_open() => Err(protocol(
-            ErrorCode::Busy,
-            "daemon admission is closed for shutdown",
-        )),
+        None if !admission.is_open() => Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)),
         None => view::chat(journal, session_id, bound.is_some())
             .await
             .map(|_| McpReload::Unavailable),
@@ -94,6 +91,7 @@ async fn restart(
         reply,
         ephemeral: bound.cloned(),
         _activity: None,
+        caller: crate::perf_trace::daemon::Caller::current(),
     });
     if let Err(error) = sent {
         return Ok(Err(protocol(

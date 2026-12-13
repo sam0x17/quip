@@ -15,8 +15,18 @@ include = [
     "src/**",
     "tests/**",
     # Tests that share quip-external-config's test support need the
-    # workspace; they run in CI, not from the package.
+    # workspace, and the Codex pipe tests load their fake daemon's client
+    # from tests/support, which stays out with it; they run in CI, not from
+    # the package.
     "!tests/anthropic_provider.rs",
+    "!tests/claude_session_gate.rs",
+    "!tests/claude_session_process.rs",
+    "!tests/claude_session_provider.rs",
+    "!tests/codex_pipe.rs",
+    "!tests/codex_pipe_audit.rs",
+    "!tests/codex_pipe_calibration.rs",
+    "!tests/codex_pipe_login.rs",
+    "!tests/codex_pipe_sessions.rs",
     "!tests/credential_commands.rs",
     "!tests/external_http.rs",
     "!tests/harness.rs",
@@ -30,13 +40,80 @@ include = [
 [lints]
 workspace = true
 
+# A test-only fake of Codex's app-server daemon (CP §19.1), for the codex-pipe
+# tests. Only the `fake-codex-appserver` feature builds it.
+[[bin]]
+name = "quip-fake-codex-appserver"
+path = "tests/fakes/codex_appserver/main.rs"
+required-features = ["fake-codex-appserver"]
+test = false
+doc = false
+bench = false
+
+# A test-only fake of `claude -p` (CT §19.1), for the claude-session tests.
+# Only the `fake-claude` feature builds it.
+[[bin]]
+name = "quip-fake-claude"
+path = "tests/fakes/claude/main.rs"
+required-features = ["fake-claude"]
+test = false
+doc = false
+bench = false
+
+[[test]]
+name = "codex_pipe"
+path = "tests/codex_pipe.rs"
+required-features = ["fake-codex-appserver"]
+
+[[test]]
+name = "codex_pipe_sessions"
+path = "tests/codex_pipe_sessions.rs"
+required-features = ["fake-codex-appserver"]
+
+[[test]]
+name = "codex_pipe_audit"
+path = "tests/codex_pipe_audit.rs"
+required-features = ["fake-codex-appserver"]
+
+[[test]]
+name = "codex_pipe_calibration"
+path = "tests/codex_pipe_calibration.rs"
+required-features = ["fake-codex-appserver"]
+
+[[test]]
+name = "codex_pipe_login"
+path = "tests/codex_pipe_login.rs"
+required-features = ["fake-codex-appserver"]
+
+[[test]]
+name = "claude_session_process"
+path = "tests/claude_session_process.rs"
+required-features = ["fake-claude"]
+
+[[test]]
+name = "claude_session_provider"
+path = "tests/claude_session_provider.rs"
+required-features = ["fake-claude"]
+
+[[test]]
+name = "claude_session_gate"
+path = "tests/claude_session_gate.rs"
+required-features = ["fake-claude"]
+
 [dependencies]
 quip-types.workspace = true
+# Fits images to Codex's limits before the pipe sends them (CP §6.4).
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 quip-external-config = { workspace = true, features = ["credentials"] }
 quip-secrets.workspace = true
+quip-codex-pipe.workspace = true
+# The claude-session transport writes each step's session file with the
+# Claude session writer (CT §4.2).
+quip-external-session.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+# `process`: calibration runs a private `codex app-server` (CP §12.2).
+tokio = { workspace = true, features = ["process"] }
 base64 = "0.22.1"
 bytes = "1.10.1"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
@@ -59,6 +136,16 @@ librqbit-core = { version = "=9.1.0", default-features = false, optional = true 
 anyhow = { version = "1.0.100", optional = true }
 # Only for the seeder of the `test-fixtures` feature.
 tempfile = { workspace = true, optional = true }
+# Step and instance names for the claude-session transport (CT §5.1).
+uuid = { workspace = true, features = ["v4"] }
+# The fake daemon's server side; the same versions the pipe client uses.
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"], optional = true }
+
+# A claude-session step's start time, for the start-up sweep, and its
+# resident size (CT §13, §14.2).
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15.0"
 
 [features]
 # The Pirate Face lookup, torrent checks and swarm transfer for model downloads.
@@ -68,8 +155,19 @@ mirror = ["dep:sha1", "dep:librqbit", "dep:librqbit-core", "dep:anyhow"]
 # in-process seeder and a fetch that uses them instead of the public site and
 # swarm. Only quip-cli's dev-dependency enables it; no release build has it.
 test-fixtures = ["mirror", "dep:tempfile"]
+# The hidden `bench` module: the stream and request stages one at a time,
+# for the workspace's performance harness.
+bench = []
+# Builds `quip-fake-claude` and the claude-session tests that drive it.
+# Test builds only: nothing in the product enables it.
+fake-claude = []
+# Builds `quip-fake-codex-appserver` and the codex-pipe tests that drive it.
+# Test builds only: nothing in the product enables it.
+fake-codex-appserver = ["dep:tokio-tungstenite", "dep:futures-util"]
 
 [dev-dependencies]
 tempfile.workspace = true
 # Only the self-signed TLS fixture, with the provider reqwest already uses.
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+# `socket::verify_in`, to reach the fake daemon under a stand-in for `/tmp`.
+quip-codex-pipe = { workspace = true, features = ["test-support"] }

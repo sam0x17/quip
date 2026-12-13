@@ -5,7 +5,7 @@
 //! streaming reply and the tool calls it already shows, and stays there once
 //! the reply is saved, ahead of the calls that started streaming after it.
 
-use super::{EntryKind, Kind, Notice, Rows, Transcript};
+use super::{EntryKind, Kind, Notice, Transcript};
 use quip_types::NodeId;
 use ratatui::text::Line;
 use std::ops::RangeBounds;
@@ -41,7 +41,7 @@ impl Transcript {
         calls: impl RangeBounds<usize>,
     ) -> Vec<Line<'static>> {
         let latest = self.latest_id();
-        let mut rows = Rows::new(self.theme);
+        let mut rows = self.new_rows();
         self.render_notices(&mut rows, width, |notice| {
             notice.after == latest
                 && matches!(notice.place, Place::Streaming(call) if calls.contains(&call))

@@ -20,7 +20,7 @@
 use super::refusal::Dispatch;
 use super::{Executor, ExecutorError};
 use quip_tools::native::Cancellation;
-use quip_types::AgentPermissions;
+use quip_types::{AgentPermissions, ToolFilter};
 use serde_json::Value;
 use std::{
     ffi::OsStr,
@@ -170,14 +170,16 @@ impl Executor {
         &self,
         name: &str,
         arguments: &Value,
+        filter: &ToolFilter,
         cancellation: &Cancellation,
     ) -> Result<Option<Dispatch>, ExecutorError> {
         if self.quip_paths.is_none() || !matches!(name, "write" | "edit") {
-            return Ok(Some(self.dispatch_check(name, arguments)));
+            return Ok(Some(self.dispatch_check(name, arguments, filter)));
         }
         let owner = self.clone();
-        let (name, arguments) = (name.to_owned(), arguments.clone());
-        let check = tokio::task::spawn_blocking(move || owner.dispatch_check(&name, &arguments));
+        let (name, arguments, filter) = (name.to_owned(), arguments.clone(), filter.clone());
+        let check =
+            tokio::task::spawn_blocking(move || owner.dispatch_check(&name, &arguments, &filter));
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Ok(None),

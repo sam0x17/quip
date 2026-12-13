@@ -411,10 +411,12 @@ impl ManagedLlamaPlan {
         {
             let launched = reading.selection.launched();
             capacity.gpu_labels = launched.iter().map(|gpu| gpu.label()).collect();
-            applied.gpus = launched
-                .iter()
-                .map(|gpu| lowercase_uuid(&gpu.device.uuid))
-                .collect();
+            applied = applied.on_gpus(
+                launched
+                    .iter()
+                    .map(|gpu| lowercase_uuid(&gpu.device.uuid))
+                    .collect(),
+            );
         }
         (capacity, Some(applied))
     }
@@ -520,9 +522,14 @@ impl ManagedLlamaPlan {
         let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
         config.capacity = capacity;
         config.launched = launched;
+        // The router's idle release unloads the model once no request has
+        // run for the idle timeout, and the route's residency follows it.
+        let idle = (self.managed.idle_timeout_seconds > 0)
+            .then(|| std::time::Duration::from_secs(u64::from(self.managed.idle_timeout_seconds)));
         config.managed_inference = Some(ManagedInference::single(
             config.provider.clone(),
             engine.gate(),
+            idle,
         ));
         Ok((config, engine))
     }
@@ -811,8 +818,13 @@ mod tests {
     #[test]
     fn the_engine_plan_and_the_installation_name_the_verified_tier() {
         let root = tempfile::tempdir().unwrap();
-        let managed = ManagedLlamaSettings::default();
-        let (plan, settings) = fixture_plan(root.path(), managed.clone());
+        let (plan, _) = two_gpu_plan(root.path(), two_rtx_4090s());
+        let settings = &plan.settings;
+        // The launch reads the inventory and populates the cache that
+        // the installation uses to identify the same GPU set.
+        let reading = plan.read_gpus_now();
+        let host = &reading.host;
+        assert_eq!(reading.facts().known().unwrap().used.len(), 2);
         let config_dir = plan.config_dir.clone();
         let catalog = plan.catalog;
         let weights = settings
@@ -826,21 +838,21 @@ mod tests {
             state: plan.state_dir.clone(),
             config: config_dir,
         };
-        let installed = CapacityTarget::for_installation(&settings, &paths).unwrap();
+        let installed = CapacityTarget::for_installation_on(
+            settings,
+            &paths.config,
+            host,
+            &GpuFacts::cached_for(settings, &paths.state, host),
+        )
+        .unwrap();
         assert_eq!(
             plan.capacity_target(verified.tier).as_ref(),
             Some(&installed)
         );
         assert_eq!(
             installed,
-            CapacityTarget::llama(
-                &managed,
-                verified.tier,
-                &HostFacts::detect(),
-                false,
-                &GpuFacts::default(),
-            )
-            .unwrap()
+            CapacityTarget::llama(&plan.managed, verified.tier, host, false, &reading.facts())
+                .unwrap()
         );
 
         // Changed weights fail verification, and the plan refuses them.
@@ -1593,8 +1605,16 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             let capacity = std::sync::Arc::new(GenerationCapacity::new(&config));
-            let routes =
-                EngineRoutes::launched(config.managed_inference.take().unwrap(), capacity.clone());
+            // The route's residency reads the model as unloaded once the
+            // router's idle release has unloaded it.
+            let inference = config.managed_inference.take().unwrap();
+            assert_eq!(
+                inference.idle(),
+                Some(std::time::Duration::from_secs(u64::from(
+                    plan.managed.idle_timeout_seconds
+                )))
+            );
+            let routes = EngineRoutes::launched(inference, capacity.clone());
             let route = routes
                 .route_model(
                     quip_types::SessionId::new(),
@@ -1964,6 +1984,7 @@ mod tests {
             ..ManagedLlamaSettings::default()
         };
         let (plan, settings) = fixture_plan(&private(root.path().join("plan")), managed);
+        let plan = plan.with_host(Arc::new(|| rtx_4090_host("595.91.07")));
         let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1").unwrap();
         for receipt in [None, Some(24_576)] {
             if let Some(tokens) = receipt {
@@ -1972,7 +1993,10 @@ mod tests {
             let mut execution = plan.execution(endpoint.clone()).unwrap();
             execution.capacity = plan.resolve(&plan.state_dir);
             let generation = GenerationCapacity::new(&execution);
-            let listed = settings.chat_model_catalog(&plan.state_dir).unwrap();
+            let paths = crate::RuntimePaths::new(&plan.state_dir, root.path()).unwrap();
+            let listed = settings
+                .chat_model_catalog_on(&paths, &(plan.host)())
+                .unwrap();
             assert_eq!(listed.models, generation.models.to_vec());
             let [model] = &listed.models[..] else {
                 panic!("one managed model");

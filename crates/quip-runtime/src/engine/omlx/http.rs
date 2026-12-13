@@ -8,7 +8,20 @@ use crate::service::ManagerCommand;
 use crate::service::{CommandRunner, SystemCommandRunner};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long an explicit unload may take: oMLX frees the model's memory
+/// before it answers.
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STATUS_BYTES: usize = 64 * 1024;
+
+/// What oMLX answered an unload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnloadAnswer {
+    /// The model's memory is free.
+    Freed,
+    /// oMLX frees the model once it has finished loading it or ending its
+    /// requests, so the unload is asked again; the text says which.
+    Pending(&'static str),
+}
 
 pub(crate) struct Control {
     client: Client,
@@ -126,6 +139,55 @@ impl Control {
             queued_requests: status.waiting_requests,
             accounted_model_bytes: status.model_memory_used,
         })
+    }
+
+    /// Ask oMLX to unload the model it discovered in the instance directory
+    /// `directory`, which its admin routes name models by, and wait for the
+    /// answer. A model oMLX unloaded (200), has not loaded (400) or does not
+    /// list (404) is freed, as is every model of a server that no longer
+    /// listens. One whose requests oMLX is still aborting (202) unloads
+    /// once they end, and one still loading (409) cannot unload yet, so
+    /// both are pending, as is an unload oMLX did not answer.
+    pub(super) async fn unload(&self, directory: &str) -> Result<UnloadAnswer, OmlxError> {
+        if directory.is_empty()
+            || !directory
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(OmlxError::Invalid("invalid oMLX model directory name"));
+        }
+        let request = self
+            .client
+            .post(format!(
+                "http://{}/admin/api/models/{directory}/unload",
+                self.address
+            ))
+            .timeout(UNLOAD_TIMEOUT);
+        let request = match &self.authorization {
+            Some(authorization) => {
+                request.header(reqwest::header::AUTHORIZATION, authorization.clone())
+            }
+            None => request,
+        };
+        let response = match request.send().await {
+            Ok(response) => response,
+            // Nothing listens on the server's port: it has exited, and the
+            // memory of its models with it.
+            Err(error) if error.is_connect() && !error.is_timeout() => {
+                return Ok(UnloadAnswer::Freed);
+            }
+            Err(_) => return Ok(UnloadAnswer::Pending("oMLX did not answer the unload")),
+        };
+        match response.status() {
+            StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => {
+                Ok(UnloadAnswer::Freed)
+            }
+            StatusCode::ACCEPTED => Ok(UnloadAnswer::Pending(
+                "oMLX is still ending the model's requests",
+            )),
+            StatusCode::CONFLICT => Ok(UnloadAnswer::Pending("oMLX is still loading the model")),
+            status => Err(OmlxError::UnloadRefused(status.as_u16())),
+        }
     }
 
     pub(super) async fn check_aliases(&self, aliases: &[String]) -> Result<(), OmlxError> {

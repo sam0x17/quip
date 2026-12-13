@@ -12,18 +12,22 @@
 //! `{disposition: "handled"}`, follows them.
 //!
 //! An extension command never waits in the queue: `steer` and `follow_up`
-//! refuse one. Prompts that start or steer a turn are not served yet.
+//! refuse one. Any other message goes to the turn (`prompt.rs`).
 //!
 //! A message is checked against the chat's commands as `get_commands` last
 //! listed them. Listing starts every enabled extension, so only the first
-//! `/` message of a binding before any `get_commands` lists them itself,
-//! and it gives up its place in the order of the changes first.
+//! `/` message of a binding before any `get_commands` lists them itself. It
+//! keeps its place in the order of the changes while it does, so the
+//! changes read after it wait for the listing and a message that names no
+//! command goes to the turn with the chat, model and settings it was sent
+//! for. Only one that names a command gives up its place, once it has
+//! found the command.
 
-use super::{Answer, Data, Outcome, fields};
+use super::{Answer, Data};
 use crate::rpc::{
     Shared, daemon_error,
     pool::{Lease, Pool},
-    requests::Slot,
+    requests::{Slot, Ticket},
     unexpected,
 };
 use quip_types::{
@@ -31,7 +35,6 @@ use quip_types::{
     ExtensionCommandRequest, MAX_EXTENSION_COMMAND_ARGUMENT_BYTES, ServerResult,
     rpc::{RpcError, RpcErrorCode},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
@@ -42,11 +45,6 @@ use std::{
 /// minutes) plus startup and cancellation grace. Listing starts every
 /// enabled extension in turn.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-
-#[derive(Deserialize)]
-struct Message {
-    message: String,
-}
 
 /// A message that names a command: `/name arguments`.
 #[derive(Debug, PartialEq, Eq)]
@@ -179,31 +177,26 @@ async fn find(
         .cloned())
 }
 
-fn not_served(command: &str) -> RpcError {
-    RpcError::new(
-        RpcErrorCode::Unsupported,
-        format!("This build runs only extension commands through {command}"),
-    )
-}
-
-/// `prompt`: runs the extension command its message names.
+/// `prompt`: runs the extension command the message names, or returns
+/// `None` when it names none.
 pub(super) async fn prompt(
     shared: &Arc<Shared>,
+    ticket: &Ticket,
     slot: &mut Slot,
-    record: Value,
-) -> Result<Answer, RpcError> {
-    let Message { message } = fields("prompt", record)?;
-    let Some(invocation) = Invocation::parse(&message) else {
-        return Err(not_served("prompt"));
+    message: &str,
+) -> Result<Option<Answer>, RpcError> {
+    let Some(invocation) = Invocation::parse(message) else {
+        return Ok(None);
     };
     let pool = shared.pool();
-    // The command changes nothing in the chat, so neither its lookup nor
-    // the command holds up the changes read after it.
-    slot.leave();
     let mut lease = None;
     let Some(command) = find(shared, &pool, &mut lease, invocation.name).await? else {
-        return Err(not_served("prompt"));
+        return Ok(None);
     };
+    // The command changes nothing in the chat, so it holds up none of the
+    // changes read after it, and `abort` leaves it running.
+    slot.leave();
+    ticket.not_turn_input();
     if invocation.arguments.len() > MAX_EXTENSION_COMMAND_ARGUMENT_BYTES {
         return Err(RpcError::invalid_request(
             "Extension command arguments exceed 16 KiB.",
@@ -233,7 +226,7 @@ pub(super) async fn prompt(
         shared.output.event(line).await;
     }
     shared.output.fence().await;
-    Ok(Data::Value(json!({"disposition": "handled"})).into())
+    Ok(Some(Data::Value(json!({"disposition": "handled"})).into()))
 }
 
 /// The records that show an extension command's outcome, in the order the
@@ -274,31 +267,18 @@ fn records(outcome: &ExtensionCommandOutcome) -> Vec<Value> {
 }
 
 /// `steer` and `follow_up`: an extension command cannot wait in the queue.
-pub(super) async fn queue(
-    shared: &Arc<Shared>,
-    slot: &mut Slot,
-    command: &str,
-    record: Value,
-) -> Outcome {
-    let Message { message } = fields(command, record)?;
-    if let Some(invocation) = Invocation::parse(&message) {
-        let pool = shared.pool();
-        // Nothing is queued yet, so the lookup holds up no change.
-        slot.leave();
-        if find(shared, &pool, &mut None, invocation.name)
-            .await?
-            .is_some()
-        {
-            return Err(RpcError::invalid_request(format!(
-                "Extension command \"/{}\" cannot be queued. Use prompt() or execute the command when not streaming.",
-                invocation.name
-            )));
-        }
+pub(super) async fn refuse_queued(shared: &Arc<Shared>, message: &str) -> Result<(), RpcError> {
+    let Some(invocation) = Invocation::parse(message) else {
+        return Ok(());
+    };
+    let pool = shared.pool();
+    match find(shared, &pool, &mut None, invocation.name).await? {
+        Some(_) => Err(RpcError::invalid_request(format!(
+            "Extension command \"/{}\" cannot be queued. Use prompt() or execute the command when not streaming.",
+            invocation.name
+        ))),
+        None => Ok(()),
     }
-    Err(RpcError::new(
-        RpcErrorCode::Unsupported,
-        format!("This build does not queue messages with {command} yet"),
-    ))
 }
 
 #[cfg(test)]

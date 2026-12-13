@@ -173,18 +173,72 @@ pub struct ItemTag {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    /// The item as a Codex pipe received it, when Quip's own replay of the
+    /// block would send it differently (CP §6.3). An older Quip ignores it,
+    /// and one this build cannot read loads as none, keeping the id and
+    /// phase.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_replay"
+    )]
+    pub replay: Option<Box<ItemReplay>>,
 }
 
 impl ItemTag {
     /// The tag, or `None` when it holds nothing.
     pub fn boxed(self) -> Option<Box<Self>> {
-        (self.id.is_some() || self.phase.is_some()).then(|| Box::new(self))
+        (self.id.is_some() || self.phase.is_some() || self.replay.is_some()).then(|| Box::new(self))
     }
 
     /// Bytes the tag adds to its message, for storage bounds.
     pub fn byte_length(&self) -> usize {
-        self.id.as_ref().map_or(0, String::len) + self.phase.as_ref().map_or(0, String::len)
+        self.id.as_ref().map_or(0, String::len)
+            + self.phase.as_ref().map_or(0, String::len)
+            + self
+                .replay
+                .as_ref()
+                .map_or(0, |replay| replay.byte_length())
     }
+}
+
+/// Largest [`ItemReplay::raw`] kept: a larger record is not kept, and the
+/// block replays as Quip projects it.
+pub const MAX_ITEM_REPLAY_BYTES: usize = 64 * 1024;
+
+/// What a Codex pipe received for an output item that the block alone
+/// doesn't hold (CP §6.3): the model-visible field exactly as the backend
+/// sent it, such as a call's arguments with the model's own spacing or a
+/// message's content parts with their annotations. Only the endpoint and
+/// model that produced it replay it, as with a seal; every other target
+/// projects the block as usual.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemReplay {
+    /// The endpoint's key, as a seal's.
+    pub endpoint: String,
+    /// The wire model id that produced the item.
+    pub model: String,
+    /// The field as JSON text: a message's `content` array, or a call's
+    /// `arguments` string.
+    pub raw: String,
+}
+
+impl ItemReplay {
+    pub fn byte_length(&self) -> usize {
+        self.endpoint.len() + self.model.len() + self.raw.len()
+    }
+}
+
+/// A replay record that does not decode loads as none.
+fn lenient_replay<'de, D>(deserializer: D) -> Result<Option<Box<ItemReplay>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<ItemReplay>(value)
+        .ok()
+        .filter(|replay| replay.raw.len() <= MAX_ITEM_REPLAY_BYTES)
+        .map(Box::new))
 }
 
 /// Largest seal kept with a thinking block, counted by
@@ -354,6 +408,30 @@ pub struct TokenUsage {
     pub cache_write: u64,
 }
 
+impl TokenUsage {
+    /// The whole prompt, its cached part included. An OpenAI-compatible
+    /// backend's prompt count, which a local model's reply records as
+    /// `input`, already holds the cached part, and a stream cut short there
+    /// can report the cache before the prompt. Claude and Codex replies
+    /// ([`ExternalProviderId::of_model`](crate::ExternalProviderId::of_model))
+    /// and session files keep it apart from `input` (`cache_apart`).
+    pub fn prompt(&self, cache_apart: bool) -> u64 {
+        let cache = self.cache_read.saturating_add(self.cache_write);
+        if cache_apart {
+            self.input.saturating_add(cache)
+        } else {
+            self.input.max(cache)
+        }
+    }
+
+    /// Whether the usage of a reply from `model`, the model id the reply
+    /// records, keeps the cached part of the prompt apart from `input`: a
+    /// Claude or Codex reply's does ([`TokenUsage::prompt`]).
+    pub fn cache_apart_for(model: Option<&str>) -> bool {
+        model.is_some_and(|model| crate::ExternalProviderId::of_model(model).is_some())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -401,10 +479,73 @@ pub struct ToolDefinition {
 /// The colon keeps the name apart from every section Quip generates or imports.
 pub const SYSTEM_OVERRIDE_SECTION: &str = "quip:system";
 
+/// The largest system section a journal record holds as text. A longer
+/// section is stored as a blob and the record holds its [`BlobRef`].
+pub const MAX_INLINE_SECTION_BYTES: usize = 64 * 1024;
+
+/// The largest system section stored as a blob. The custom prompt's section
+/// holds the custom prompt, the global `APPEND_SYSTEM.md` and the project
+/// instructions after them, and the first two may each be
+/// [`MAX_SYSTEM_PROMPT_BYTES`](crate::MAX_SYSTEM_PROMPT_BYTES) long.
+pub const MAX_SECTION_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+/// The media type of a system section stored as a blob.
+pub const SECTION_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
+
+/// A system section's value as a journal record holds it: the text itself,
+/// written as a plain JSON string, or a reference to a blob that holds it,
+/// written as `{"blob": {...}}`. Sections up to
+/// [`MAX_INLINE_SECTION_BYTES`] are always text, so records without large
+/// sections are unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SectionText {
+    Inline(String),
+    Blob { blob: BlobRef },
+}
+
+impl SectionText {
+    /// The length of the text in bytes, also for a blob.
+    pub fn byte_length(&self) -> u64 {
+        match self {
+            Self::Inline(text) => text.len() as u64,
+            Self::Blob { blob } => blob.byte_length,
+        }
+    }
+
+    /// The text, when the record holds it.
+    pub fn as_inline(&self) -> Option<&str> {
+        match self {
+            Self::Inline(text) => Some(text),
+            Self::Blob { .. } => None,
+        }
+    }
+
+    /// The blob that holds the text, when the record holds a reference.
+    pub fn blob(&self) -> Option<&BlobRef> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Blob { blob } => Some(blob),
+        }
+    }
+}
+
+impl From<String> for SectionText {
+    fn from(text: String) -> Self {
+        Self::Inline(text)
+    }
+}
+
+impl From<&str> for SectionText {
+    fn from(text: &str) -> Self {
+        Self::Inline(text.to_owned())
+    }
+}
+
 /// Ordered sections preserve prompt replay order. None removes a section.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SystemPatch {
-    pub sections: Vec<(String, Option<String>)>,
+    pub sections: Vec<(String, Option<SectionText>)>,
     pub text: Option<String>,
     pub tools_added: Vec<ToolDefinition>,
     pub tools_removed: Vec<String>,

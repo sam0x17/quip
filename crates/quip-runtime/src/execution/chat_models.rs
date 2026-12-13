@@ -1,6 +1,7 @@
 use super::external::{
     CLAUDE_PREFIX, ChatEnvironment, ClaudeModel, ClaudeResolution, ExternalProviders,
     codex::{CODEX_PREFIX, CodexModel, CodexResolution},
+    rows::{EnabledProviders, with_provider_rows},
 };
 use super::*;
 use crate::capacity::{CapacityTarget, host::HostFacts};
@@ -41,6 +42,22 @@ pub(super) fn chat_model(id: &str, provider: &str, reasoning: bool) -> ChatModel
     }
 }
 
+/// What a managed engine's row says about a model with `capacity`: whether
+/// a measurement sets its ceiling, and whether the engine has it loaded.
+pub(crate) fn local_model_info(
+    capacity: Option<&crate::capacity::ContextCapacity>,
+    resident: bool,
+) -> LocalModelInfo {
+    LocalModelInfo {
+        receipt: if capacity.is_some_and(|capacity| capacity.measured.is_some()) {
+            LocalReceipt::Measured
+        } else {
+            LocalReceipt::Fallback
+        },
+        resident,
+    }
+}
+
 /// `model` with the effective ceiling, the request output limit and the image
 /// admission that a daemon's compaction policy and provider profile imply.
 fn with_limits(
@@ -73,6 +90,14 @@ pub(crate) struct BackendModels {
     /// configuration stays at the model's limit, so only the catalog of a
     /// client that finds no daemon reads this.
     pub(super) launch_target: Option<CapacityTarget>,
+    /// As `launch_target`, the profile of each model after the first that
+    /// the managed engine serves, by id, or none for a model without one.
+    /// The other models share the first model's target, as the models of
+    /// one endpoint do.
+    pub(super) other_targets: Vec<(String, Option<CapacityTarget>)>,
+    /// A managed engine serves these models, so each row says where its
+    /// ceiling comes from and whether it is loaded.
+    pub(super) local: bool,
 }
 
 impl BackendModels {
@@ -82,11 +107,13 @@ impl BackendModels {
         Self {
             provider: "OpenAI-compatible",
             models: external.models().map(str::to_owned).collect(),
-            profile: ExecutionConfig::external_profile(&external.model),
+            profile: ExecutionConfig::external_profile_for(&external.model, external.protocol),
             context_tokens: external.context_tokens,
             output_tokens: external.output_tokens,
             capacity_target: Some(CapacityTarget::external(external, host)),
             launch_target: None,
+            other_targets: Vec::new(),
+            local: false,
         }
     }
 
@@ -103,6 +130,8 @@ impl BackendModels {
             output_tokens: profile.max_output_tokens,
             capacity_target: None,
             launch_target: None,
+            other_targets: Vec::new(),
+            local: true,
         }
     }
 
@@ -120,6 +149,8 @@ impl BackendModels {
                 .unwrap_or(ManagedLlamaSettings::MAX_DERIVED_OUTPUT_TOKENS),
             capacity_target: None,
             launch_target: None,
+            other_targets: Vec::new(),
+            local: true,
         }
     }
 
@@ -130,26 +161,58 @@ impl BackendModels {
         self
     }
 
+    /// These models and, after them, the other installed models the same
+    /// engine serves, each listed as the launch with its target, when it
+    /// has one, would serve it.
+    pub(crate) fn serving(
+        mut self,
+        others: impl IntoIterator<Item = (String, Option<CapacityTarget>)>,
+    ) -> Self {
+        for (model, target) in others {
+            self.other_targets.push((model.clone(), target));
+            self.models.push(model);
+        }
+        self
+    }
+
     /// The catalog a daemon serving these models lists, after it applies a
     /// capacity receipt in `state_dir` as it does at startup or, for a
     /// managed engine, at its next launch.
     pub(crate) fn catalog(&self, state_dir: &Path) -> Result<ChatModelCatalog> {
-        let mut policy =
+        let base =
             CompactionPolicy::for_capacity(self.context_tokens, u64::from(self.output_tokens))
                 .map_err(|error| RuntimeError::State(error.to_string()))?;
-        if let Some(target) = self
+        let first = self
             .capacity_target
             .as_ref()
-            .or(self.launch_target.as_ref())
-        {
-            policy = receipt_policy(policy, target, state_dir).0;
-        }
+            .or(self.launch_target.as_ref());
         let models: Vec<ChatModel> = self
             .models
             .iter()
-            .map(|id| {
+            .enumerate()
+            .map(|(index, id)| {
+                let own = self
+                    .other_targets
+                    .iter()
+                    .find(|(model, _)| index > 0 && model == id);
+                let target = match own {
+                    Some((_, target)) => target.as_ref(),
+                    None => first,
+                };
+                let (policy, capacity) = match target {
+                    Some(target) => {
+                        let (policy, capacity) = receipt_policy(base, target, state_dir);
+                        (policy, Some(capacity))
+                    }
+                    None => (base, None),
+                };
                 let model = chat_model(id, self.provider, self.profile.qwen_reasoning);
-                with_limits(model, &policy, &self.profile)
+                ChatModel {
+                    local: self
+                        .local
+                        .then(|| local_model_info(capacity.as_ref(), false)),
+                    ..with_limits(model, &policy, &self.profile)
+                }
             })
             .collect();
         Ok(ChatModelCatalog {
@@ -185,32 +248,59 @@ impl ExecutionConfig {
         self.chat_models = models;
     }
 
-    /// The catalog `ListChatModels` returns. The first model is the one a
-    /// chat without a saved model uses. A managed engine's models carry the
-    /// limits of its current generation.
-    pub(crate) fn chat_model_catalog(&self) -> ChatModelCatalog {
+    /// The catalog `ListChatModels` returns. Its default, the model a chat
+    /// without a saved model uses, is `default` when the daemon lists it,
+    /// as a managed oMLX engine's saved default model, else the first. A
+    /// managed engine's models carry the limits of its current generation.
+    pub(crate) fn chat_model_catalog(&self, default: Option<&str>) -> ChatModelCatalog {
         let models = self.engine_routes.as_ref().map_or_else(
-            || self.chat_models.clone(),
-            |routes| routes.capacity().models.clone(),
+            || self.chat_models.to_vec(),
+            |routes| routes.local_models().to_vec(),
         );
+        let listed = default.filter(|id| models.iter().any(|model| model.id == *id));
+        // A model installed outside the daemon since it last read them, as
+        // the saved default may be, is listed from the next listing.
+        if let Some(routes) = &self.engine_routes {
+            routes.request_reread();
+        }
+        let default_model = listed
+            .or_else(|| models.first().map(|model| model.id.as_str()))
+            .map(str::to_owned);
         ChatModelCatalog {
-            default_model: models.first().map(|model| model.id.clone()),
-            models: models.to_vec(),
+            default_model,
+            models,
         }
     }
 
     /// The models with the limits of this configuration's capacity. A
-    /// managed engine's policy is the backend's maximum, so its models are
-    /// lowered to the ceiling its launch resolved.
+    /// managed engine's policy is the backend's maximum, so each of its
+    /// models is lowered to the ceiling its launch resolved for that model,
+    /// and its row says where that ceiling comes from.
     fn models_at_capacity(&self) -> Arc<[ChatModel]> {
-        let policy = self
-            .policy
-            .with_ceiling(Some(self.capacity.limit))
-            .unwrap_or(self.policy);
         self.chat_models
             .iter()
-            .map(|model| with_limits(model.clone(), &policy, self.provider.profile()))
+            .map(|model| {
+                let capacity = self.capacity_of(&model.id);
+                let policy = self
+                    .policy
+                    .with_ceiling(Some(capacity.limit))
+                    .unwrap_or(self.policy);
+                ChatModel {
+                    local: Some(local_model_info(Some(capacity), false)),
+                    ..with_limits(model.clone(), &policy, self.provider.profile())
+                }
+            })
             .collect()
+    }
+
+    /// The capacity a managed launch resolved for `model`: its own when the
+    /// generation serves it beside the configured model, else the
+    /// configured model's.
+    pub(crate) fn capacity_of(&self, model: &str) -> &crate::capacity::ContextCapacity {
+        self.other_capacity
+            .iter()
+            .find(|(id, _)| id == model)
+            .map_or(&self.capacity, |(_, capacity)| capacity)
     }
 
     /// The production request shape a capacity probe's prompts take: the
@@ -347,11 +437,11 @@ fn fixed_context_costs(
 ) -> (FixedContextCosts, bool) {
     let mut definitions = tools.definitions();
     definitions.extend(coordinated_tool_definitions());
-    let system = SystemState {
-        content: base_system_prompt.to_owned(),
-        sections: vec![("custom".into(), custom_system_prompt.to_owned())],
-        tools: definitions,
-    };
+    let system = SystemState::new(
+        base_system_prompt,
+        vec![("custom".into(), custom_system_prompt.into())],
+        definitions,
+    );
     let estimate = FixedContextCosts::from_system(&system, 0, 0);
     let counted = counts.and_then(|(cache, model)| {
         cache.configured(
@@ -374,7 +464,7 @@ struct NextTurnContext {
     policy: CompactionPolicy,
     base_system_prompt: String,
     /// The prompt the daemon started with, used without saved settings.
-    custom_system_prompt: String,
+    custom_system_prompt: Arc<str>,
     /// The levels the daemon started with, used without saved settings.
     thinking: ThinkingPreferences,
     /// Whether the daemon started blocking images, used without saved
@@ -400,6 +490,17 @@ struct TurnStart {
     thinking: ThinkingPreferences,
     /// Requests send each image as its placeholder text.
     block_images: bool,
+    /// The row of the saved default model, when the daemon reads it at
+    /// each turn and the engine lists it.
+    saved: Option<SavedDefault>,
+}
+
+/// The row of the saved default model, which a new chat's turn uses.
+struct SavedDefault {
+    row: ChatModel,
+    /// It is the generation's configured model, which the startup profile
+    /// and the generation's ceiling describe.
+    configured: bool,
 }
 
 impl NextTurnContext {
@@ -407,28 +508,42 @@ impl NextTurnContext {
     /// touch the settings file.
     fn current(&self) -> TurnStart {
         let hot = self.live.as_ref().map(|live| live.current());
+        let default_model = hot.as_ref().and_then(|hot| hot.default_model.clone());
+        let saved = default_model
+            .as_deref()
+            .and_then(|id| self.saved_default(id));
+        // The ceiling of the model a new chat's turn uses: another model
+        // saved as the default has its own.
         let policy = self.routes.as_ref().map_or(self.policy, |routes| {
+            let ceiling = match &saved {
+                Some(SavedDefault {
+                    row,
+                    configured: false,
+                }) => row.context_tokens,
+                _ => routes.capacity().capacity.limit,
+            };
             self.policy
-                .with_ceiling(Some(routes.capacity().capacity.limit))
+                .with_ceiling(Some(ceiling))
                 .unwrap_or(self.policy)
         });
         let (policy, custom, thinking, block_images) = match &hot {
             Some(hot) => (
                 policy.with_overrides(hot.context.into()),
-                hot.custom_system_prompt.as_str(),
+                &*hot.custom_system_prompt,
                 &hot.thinking,
                 hot.images.block_images,
             ),
             None => (
                 policy,
-                self.custom_system_prompt.as_str(),
+                &*self.custom_system_prompt,
                 &self.thinking,
                 self.block_images,
             ),
         };
-        let counts = self
-            .default_model
+        // The counts of the model a new chat's turn uses now.
+        let counts = default_model
             .as_deref()
+            .or(self.default_model.as_deref())
             .map(|model| (&self.system_tokens, model));
         let (fixed, counted) = fixed_context_costs(
             &self.base_system_prompt,
@@ -442,7 +557,30 @@ impl NextTurnContext {
             counted,
             thinking: thinking.clone(),
             block_images,
+            saved,
         }
+    }
+
+    /// The row of `id`, saved as the default model, when the engine lists
+    /// it. When it does not, the installed models are to be read again.
+    fn saved_default(&self, id: &str) -> Option<SavedDefault> {
+        let routes = self.routes.as_ref()?;
+        let Some(row) = routes
+            .local_models()
+            .iter()
+            .find(|model| model.id == id)
+            .cloned()
+        else {
+            // One installed since the engine last read its models is read,
+            // as for a turn.
+            routes.request_reread();
+            return None;
+        };
+        let current = routes.capacity();
+        Some(SavedDefault {
+            configured: current.serves(id) && current.is_configured(id),
+            row,
+        })
     }
 }
 
@@ -478,9 +616,10 @@ impl ImportDestination {
     }
 }
 
-/// The daemon's display profile: its default model and its ceiling, fixed
-/// at startup, with the level and the compaction a new chat's turn starting
-/// now gets.
+/// The daemon's display profile: the model a new chat's turn starting now
+/// uses, with its ceiling, level and compaction. That is the model the daemon
+/// started with, at a managed engine's current ceiling, until another model
+/// the engine lists is saved as the default.
 pub(crate) struct DaemonDisplay {
     /// The startup values, with automatic compaction as the daemon started.
     profile: DisplayProfile,
@@ -516,19 +655,31 @@ impl DaemonDisplay {
             fixed,
             counted,
             thinking,
+            saved,
             ..
         } = self.next_turn.current();
-        let level = self
-            .default_model
+        let level = saved
             .as_ref()
+            .map(|saved| &saved.row)
+            .or(self.default_model.as_ref())
             .map_or(self.backend_thinking, |model| {
                 default_level(model, &thinking, self.backend_thinking)
             });
         // A managed engine's profile follows its current generation.
-        let profile = self.next_turn.routes.as_ref().map_or_else(
+        let mut profile = self.next_turn.routes.as_ref().map_or_else(
             || self.profile.clone(),
             |routes| routes.capacity().display.clone(),
         );
+        // Another model saved as the default is named as a chat on it is,
+        // at its own ceiling.
+        if let Some(SavedDefault {
+            row,
+            configured: false,
+        }) = saved
+        {
+            profile.model = row.id;
+            profile.context_tokens = row.context_tokens;
+        }
         DisplayProfile {
             thinking: level.map_or("off", ReasoningLevel::as_str).into(),
             automatic_compaction: policy.automatic(),
@@ -568,17 +719,43 @@ impl ContextChoices {
         custom_system_prompt: &str,
         policy: CompactionPolicy,
     ) -> Self {
+        Self::for_capacity(
+            config,
+            &config.capacity,
+            tools,
+            custom_system_prompt,
+            policy,
+        )
+    }
+
+    /// [`Self::new`] for a model whose launch resolved `capacity`.
+    fn for_capacity(
+        config: &ExecutionConfig,
+        capacity: &crate::capacity::ContextCapacity,
+        tools: &NativeTools,
+        custom_system_prompt: &str,
+        policy: CompactionPolicy,
+    ) -> Self {
         let (fixed, counted) = config.fixed_context_costs(tools, custom_system_prompt);
         Self {
             limit: policy.context_window,
             choices: context_choices(policy, fixed).into(),
-            reason: config.capacity.reason().into(),
-            hint: config.capacity.raise_hint(),
-            conservative: config.capacity.conservative(),
+            reason: capacity.reason().into(),
+            hint: capacity.raise_hint(),
+            conservative: capacity.conservative(),
             policy,
             fixed,
             counted,
         }
+    }
+
+    /// The choices as a model row carries them, when there are any.
+    fn model_context(&self) -> Option<ModelContext> {
+        (!self.choices.is_empty()).then(|| ModelContext {
+            choices: self.choices.to_vec(),
+            default: self.limit,
+            reason: self.reason.to_string(),
+        })
     }
 
     /// A generation's ceilings, `self`, for the turn policy and fixed costs
@@ -625,25 +802,62 @@ pub(crate) struct GenerationCapacity {
     pub(crate) display: DisplayProfile,
     /// The chat models with this generation's limits.
     pub(crate) models: Arc<[ChatModel]>,
+    /// The capacity and ceilings of each other model the generation serves
+    /// beside the configured one, by id.
+    others: Vec<(String, crate::capacity::ContextCapacity, ContextChoices)>,
 }
 
 impl GenerationCapacity {
-    /// The capacity of `config`, whose `capacity` the launch resolved.
+    /// The capacity of `config`, whose `capacity` and `other_capacity` the
+    /// launch resolved.
     pub(crate) fn new(config: &ExecutionConfig) -> Self {
-        Self {
-            capacity: config.capacity.clone(),
-            choices: ContextChoices::new(
+        let tools = NativeTools::new();
+        let choices = |capacity: &crate::capacity::ContextCapacity| {
+            ContextChoices::for_capacity(
                 config,
-                &NativeTools::new(),
+                capacity,
+                &tools,
                 &config.custom_system_prompt,
                 config
                     .policy
-                    .with_ceiling(Some(config.capacity.limit))
+                    .with_ceiling(Some(capacity.limit))
                     .unwrap_or(config.policy),
-            ),
+            )
+        };
+        Self {
+            capacity: config.capacity.clone(),
+            choices: choices(&config.capacity),
             display: config.display_profile(),
             models: config.models_at_capacity(),
+            others: config
+                .other_capacity
+                .iter()
+                .map(|(model, capacity)| (model.clone(), capacity.clone(), choices(capacity)))
+                .collect(),
         }
+    }
+
+    /// Whether the generation serves `model`.
+    pub(crate) fn serves(&self, model: &str) -> bool {
+        self.models.iter().any(|row| row.id == model)
+    }
+
+    /// Whether `model` is the generation's configured model, or one it does
+    /// not serve, rather than another model it serves beside that one.
+    pub(crate) fn is_configured(&self, model: &str) -> bool {
+        !self.others.iter().any(|(id, _, _)| id == model)
+    }
+
+    /// The capacity and per-chat ceilings of `model`: its own when the
+    /// generation serves it beside the configured model, else the
+    /// configured model's.
+    pub(crate) fn of(&self, model: &str) -> (&crate::capacity::ContextCapacity, &ContextChoices) {
+        self.others
+            .iter()
+            .find(|(id, _, _)| id == model)
+            .map_or((&self.capacity, &self.choices), |(_, capacity, choices)| {
+                (capacity, choices)
+            })
     }
 }
 
@@ -716,6 +930,10 @@ pub(super) struct ChatInference {
     admission: Arc<Semaphore>,
     managed: Option<Arc<EngineRoutes>>,
     external: Option<ExternalChat>,
+    /// The saved default model of the turn this serves, when the daemon
+    /// reads it at each turn; a chat without a model of its own uses it
+    /// once the engine serves it.
+    default_model: Option<String>,
 }
 
 /// Where a chat reads `[providers]`: the daemon's live settings, read again
@@ -759,6 +977,25 @@ impl ExternalChat {
         let (settings, generation) = self.settings();
         self.providers
             .codex(&self.environment, &settings, generation)
+    }
+
+    /// Before a request for one of the chat's Claude models, waits for
+    /// Claude Code's answer about its login when a listing went on without
+    /// it.
+    fn prepare_claude(&self) {
+        let (settings, generation) = self.settings();
+        self.providers
+            .prepare_claude(&self.environment, &settings, generation);
+    }
+
+    /// Reads what the chat's resolutions wait on before a request for one
+    /// of its Codex models: the Codex login through the Codex pipe (CP
+    /// §3.1).
+    async fn prepare(&self) {
+        let (settings, generation) = self.settings();
+        self.providers
+            .prepare_codex(&self.environment, &settings, generation)
+            .await;
     }
 
     /// Every credential value the chat's Claude Code and Codex
@@ -837,16 +1074,29 @@ impl ExternalModel<'_> {
 /// Codex models its configurations list.
 struct ChatView {
     models: Vec<ChatModel>,
+    /// The ids of the daemon's rows among `models`: a row with one of them
+    /// routes locally, even when a provider lists the same id.
+    local: Vec<String>,
     claude: Option<Arc<ClaudeResolution>>,
     codex: Option<Arc<CodexResolution>>,
 }
 
 impl ChatView {
+    fn is_local(&self, id: &str) -> bool {
+        self.local.iter().any(|local| local == id)
+    }
+
     fn claude_model(&self, id: &str) -> Option<&ClaudeModel> {
+        if self.is_local(id) {
+            return None;
+        }
         self.claude.as_deref()?.model(id)
     }
 
     fn codex_model(&self, id: &str) -> Option<&CodexModel> {
+        if self.is_local(id) {
+            return None;
+        }
         self.codex.as_deref()?.model(id)
     }
 
@@ -891,18 +1141,30 @@ impl ChatView {
 }
 
 impl ChatInference {
-    /// The ceilings of the current engine generation, which stay those of
-    /// the last generation while the engine is stopped.
-    fn context(&self) -> ContextChoices {
+    /// The ceilings of `model` in the current engine generation, which stay
+    /// those of the last generation while the engine is stopped. A model the
+    /// generation does not serve beside the configured one, and every model
+    /// of an endpoint Quip does not manage, gets the configured model's.
+    fn context_of(&self, model: &str) -> ContextChoices {
         self.managed.as_ref().map_or_else(
             || self.context.clone(),
-            |routes| routes.capacity().choices.refit(&self.context),
+            |routes| routes.choices_of(model).refit(&self.context),
         )
     }
 
     pub(super) fn with_external(mut self, external: Option<ExternalChat>) -> Self {
         self.external = external;
         self
+    }
+
+    /// Reads what the chat's Codex resolution waits on before a request
+    /// for one of its Codex models: the login, through the user's Codex
+    /// daemon. Listing models and routing any other model never connect
+    /// to the daemon.
+    async fn prepare(&self) {
+        if let Some(external) = &self.external {
+            external.prepare().await;
+        }
     }
 
     fn view(&self) -> ChatView {
@@ -913,39 +1175,50 @@ impl ChatInference {
             .is_some_and(|claude| !claude.is_disabled());
         let codex_enabled = codex.as_deref().is_some_and(|codex| !codex.is_disabled());
         // `claude/` and `codex/` are reserved while their provider is
-        // enabled (EP §6.1). Local rows carry the daemon's choices as their
-        // own context, so a panel that highlights one while an external
-        // model is current shows them.
-        let context = self.context();
-        let local = (!context.choices.is_empty()).then(|| ModelContext {
-            choices: context.choices.to_vec(),
-            default: context.limit,
-            reason: context.reason.to_string(),
-        });
-        // A managed engine's models carry its current generation's limits.
-        let local_models = self.managed.as_ref().map_or_else(
-            || self.models.clone(),
-            |routes| routes.capacity().models.clone(),
-        );
-        let mut models: Vec<ChatModel> = local_models
-            .iter()
-            .filter(|model| {
-                !(claude_enabled && model.id.starts_with(CLAUDE_PREFIX)
-                    || codex_enabled && model.id.starts_with(CODEX_PREFIX))
-            })
+        // enabled (EP §6.1). Local rows carry the daemon's choices for
+        // their model as their own context, so a panel that highlights one
+        // while another model is current shows them.
+        // A managed engine's models carry its current generation's limits,
+        // and the one it has loaded says so.
+        let local_models = self
+            .managed
+            .as_ref()
+            .map_or_else(|| self.models.clone(), |routes| routes.local_models());
+        let resident = self.managed.as_ref().and_then(|routes| routes.resident());
+        // A reserved prefix never hides every local model, and a kept local
+        // row hides a provider row with its id; the CLI's model flags apply
+        // the same rules (`rows`).
+        let enabled = EnabledProviders {
+            claude: claude_enabled,
+            codex: codex_enabled,
+        };
+        let kept: Vec<ChatModel> = enabled
+            .listed_local(&local_models)
             .map(|model| ChatModel {
-                context: model.context.clone().or_else(|| local.clone()),
+                context: model
+                    .context
+                    .clone()
+                    .or_else(|| self.context_of(&model.id).model_context()),
+                local: model.local.map(|local| LocalModelInfo {
+                    resident: resident.as_deref() == Some(model.id.as_str()),
+                    ..local
+                }),
                 ..model.clone()
             })
             .collect();
-        if let Some(claude) = &claude {
-            models.extend(claude.models().iter().map(|model| model.row.clone()));
-        }
-        if let Some(codex) = &codex {
-            models.extend(codex.models().iter().map(|model| model.row.clone()));
-        }
+        let local: Vec<String> = kept.iter().map(|model| model.id.clone()).collect();
+        let claude_rows = claude.as_deref().map_or(&[][..], ClaudeResolution::models);
+        let codex_rows = codex.as_deref().map_or(&[][..], CodexResolution::models);
+        let models = with_provider_rows(
+            kept,
+            claude_rows
+                .iter()
+                .map(|model| model.row.clone())
+                .chain(codex_rows.iter().map(|model| model.row.clone())),
+        );
         ChatView {
             models,
+            local,
             claude,
             codex,
         }
@@ -959,10 +1232,30 @@ impl ChatInference {
         view: &'a ChatView,
         preferences: &ChatModelPreferences,
     ) -> (&'a ChatModel, Option<ReasoningLevel>) {
+        // Without a saved choice the chat gets a local model: a Claude or
+        // Codex model is only ever one the user picked, even when every
+        // local row is hidden behind a reserved prefix.
+        // The saved default model, when it is one of the daemon's own, comes
+        // before the first of them.
+        let local = |id: &str| {
+            let found = view
+                .models
+                .iter()
+                .find(|model| model.id == id && view.is_local(&model.id));
+            // One installed since the engine last read its models is read.
+            if found.is_none()
+                && let Some(routes) = &self.managed
+            {
+                routes.note_default(id);
+            }
+            found
+        };
         let model = preferences
             .model
             .as_ref()
             .and_then(|id| view.models.iter().find(|model| model.id == *id))
+            .or_else(|| self.default_model.as_deref().and_then(local))
+            .or_else(|| view.models.iter().find(|model| view.is_local(&model.id)))
             .unwrap_or(&view.models[0]);
         (model, self.level_on(model, preferences.thinking))
     }
@@ -1057,7 +1350,7 @@ impl ChatInference {
                 Some((other.id.clone(), self.level_on(other, own)?))
             })
             .collect();
-        let context = self.context();
+        let context = self.context_of(&model.id);
         let context_tokens = context.effective(preferences.context_tokens);
         let mut display = DisplayProfile {
             model: model.id.clone(),
@@ -1129,7 +1422,7 @@ impl ChatInference {
     /// instead.
     pub(super) async fn context_ceilings(&self, id: SessionId) -> quip_store::Result<(u64, u64)> {
         let preferences = self.preferences(id).await?;
-        let context = self.context();
+        let context = self.context_of(preferences.model.as_deref().unwrap_or_default());
         Ok((context.limit, context.effective(preferences.context_tokens)))
     }
 
@@ -1267,7 +1560,7 @@ impl ChatInference {
                 match tokens {
                     None => preferences.context_tokens = None,
                     Some(tokens) => {
-                        let context = self.context();
+                        let context = self.context_of(&selected.id);
                         if !context.choices.contains(&tokens) {
                             return Err(context_error(tokens, &context.choices));
                         }
@@ -1330,7 +1623,26 @@ impl InferenceRouter for ChatInference {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_> {
         Box::pin(async move {
             let preferences = self.preferences(session).await?;
-            let view = self.view();
+            let mut view = self.view();
+            // Only a request for a Codex model reads the login through the
+            // user's Codex daemon (CP §3.1, §3.4).
+            let model = match preferences.model.as_deref() {
+                Some(saved) => saved,
+                None => &self.selection(&view, &preferences).0.id,
+            };
+            // A local row never waits for a provider, whatever its id.
+            let local = view.is_local(model);
+            if model.starts_with(CODEX_PREFIX) && !local {
+                self.prepare().await;
+                view = self.view();
+            } else if let Some(external) = self
+                .external
+                .as_ref()
+                .filter(|_| model.starts_with(CLAUDE_PREFIX) && !local)
+            {
+                external.prepare_claude();
+                view = self.view();
+            }
             if let Some(reason) = view.unavailable(&preferences) {
                 return Ok(Routing::Blocked(reason));
             }
@@ -1339,7 +1651,7 @@ impl InferenceRouter for ChatInference {
             if let (Some(external), Some(claude), Some(resolution)) = (
                 &self.external,
                 view.claude_model(&model.id),
-                view.claude.as_deref(),
+                view.claude.as_ref(),
             ) {
                 return Ok(external.providers.route(
                     &external.environment,
@@ -1368,13 +1680,13 @@ impl InferenceRouter for ChatInference {
             // takes it from the generation it routes to.
             let mut route = match &self.managed {
                 Some(managed) => {
-                    let Some(route) = managed
-                        .route_model(session, run, private, &model.id, preferences.context_tokens)
+                    match managed
+                        .routing(session, run, private, &model.id, preferences.context_tokens)
                         .await
-                    else {
-                        return Ok(None.into());
-                    };
-                    route
+                    {
+                        Routing::Ready(route) => *route,
+                        blocked @ Routing::Blocked(_) => return Ok(blocked),
+                    }
                 }
                 None => {
                     let provider = self.provider.clone().for_model(&model.id);
@@ -1396,6 +1708,7 @@ impl InferenceRouter for ChatInference {
                         larger_policies: Vec::new(),
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
+                        notices: Vec::new(),
                     }
                 }
             };
@@ -1427,6 +1740,7 @@ impl Supervisor {
             admission: self.admission.clone(),
             managed: self.config.engine_routes.clone(),
             external: None,
+            default_model: turn.default_model.clone(),
         }
     }
 
@@ -1562,6 +1876,8 @@ impl Supervisor {
         let external = self
             .external_chat(journal, session_id, ephemeral.as_ref())
             .await;
+        // Listing reads nothing through the Codex daemon: a Codex model's
+        // first request does (CP §3.1, §3.4).
         let models = self.chat_inference(journal).with_external(external);
         let mut preferences = models.preferences(session_id).await.map_err(store_error)?;
         if let Some(update) = update {
@@ -1575,6 +1891,11 @@ impl Supervisor {
                 })
                 .await
                 .map_err(store_error)?;
+        }
+        // A model installed outside the daemon, as by `quip model download`
+        // in a terminal, is listed from a later answer.
+        if let Some(routes) = &self.config.engine_routes {
+            routes.request_reread();
         }
         Ok(ServerResult::ChatModels(
             models.state(session_id, preferences),
@@ -1804,6 +2125,7 @@ mod tests {
             admission: Arc::new(Semaphore::new(1)),
             managed: None,
             external: None,
+            default_model: None,
         }
     }
 
@@ -1829,7 +2151,7 @@ mod tests {
         )
         .unwrap();
         llama.configure_chat_models("llama.cpp", ["qwen4-standard"]);
-        let catalog = omlx.chat_model_catalog();
+        let catalog = omlx.chat_model_catalog(None);
         assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
         let [model] = &catalog.models[..] else {
             panic!("one model");
@@ -1843,7 +2165,7 @@ mod tests {
             ),
             ("Qwen4 35B A3B Uncensored (8-bit)", 1_048_576, 32_768, true)
         );
-        let [model] = &llama.chat_model_catalog().models[..] else {
+        let [model] = &llama.chat_model_catalog(None).models[..] else {
             panic!("one model");
         };
         // The request output limit is an eighth of a small window, below
@@ -1852,6 +2174,33 @@ mod tests {
             (model.context_tokens, model.output_tokens, model.images),
             (32_768, 4_096, true)
         );
+    }
+
+    /// A chat without a model of its own uses the saved default model at
+    /// its next turn once the daemon lists it, with no restart; a chat that
+    /// chose a model keeps it.
+    #[test]
+    fn a_chat_without_its_own_model_follows_the_saved_default() {
+        let mut inference = inference(vec![
+            chat_model("qwen4-abliterated", "oMLX", true),
+            chat_model("qwen4-standard", "oMLX", true),
+        ]);
+        let view = inference.view();
+        let unset = ChatModelPreferences::default();
+        let chosen = ChatModelPreferences {
+            model: Some("qwen4-abliterated".into()),
+            ..ChatModelPreferences::default()
+        };
+        assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-abliterated");
+        inference.default_model = Some("qwen4-standard".into());
+        assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-standard");
+        assert_eq!(
+            inference.selection(&view, &chosen).0.id,
+            "qwen4-abliterated"
+        );
+        // A default the daemon does not list leaves the first model.
+        inference.default_model = Some("qwen4-other".into());
+        assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-abliterated");
     }
 
     #[test]
@@ -2306,13 +2655,15 @@ mod tests {
             (Some(estimate.prompt_and_tools()), false)
         );
 
-        let state = |custom: &str| SystemState {
-            content: config.base_system_prompt.clone(),
-            sections: vec![(
-                quip_agent::context::CUSTOM_PROMPT_SECTION.into(),
-                custom.to_owned(),
-            )],
-            tools: tools.definitions(),
+        let state = |custom: &str| {
+            SystemState::new(
+                config.base_system_prompt.clone(),
+                vec![(
+                    quip_agent::context::CUSTOM_PROMPT_SECTION.into(),
+                    custom.into(),
+                )],
+                tools.definitions(),
+            )
         };
         let keep = |model: &str, custom: &str, tokens| {
             config.system_tokens.insert(
@@ -2377,16 +2728,8 @@ mod tests {
         assert!(!counted);
         let fixed = fixed.total();
         let schemas = |tools| {
-            FixedContextCosts::from_system(
-                &SystemState {
-                    content: String::new(),
-                    sections: Vec::new(),
-                    tools,
-                },
-                0,
-                0,
-            )
-            .tool_schemas
+            FixedContextCosts::from_system(&SystemState::new("", Vec::new(), tools), 0, 0)
+                .tool_schemas
         };
         let native = schemas(NativeTools::new().definitions());
         let coordinated = schemas(coordinated_tool_definitions());
@@ -2407,6 +2750,377 @@ mod tests {
         assert_eq!(choices.effective(None), 1_048_576);
         assert_eq!(choices.effective(Some(65_536)), 65_536);
         assert_eq!(choices.effective(Some(2_097_152)), 1_048_576);
+    }
+
+    /// A journal over an in-memory store with one chat, which `route`
+    /// reads its preferences from.
+    async fn journal_with_chat() -> (JournalHandle, SessionId) {
+        let (sender, mut jobs) = tokio::sync::mpsc::channel::<crate::journal::Job>(8);
+        std::thread::spawn(move || {
+            let mut store = quip_store::Store::in_memory().unwrap();
+            while let Some(job) = jobs.blocking_recv() {
+                job(&mut store);
+            }
+        });
+        let journal = JournalHandle::new(sender);
+        let session = SessionId::new();
+        journal
+            .call(move |store| {
+                store.execute(
+                    &CommandRequest::new(Command::CreateSession {
+                        id: session,
+                        branch_id: BranchId::new(),
+                        parent_id: None,
+                        cwd: "/project".into(),
+                        name: "Codex".into(),
+                        environment: None,
+                        tools: None,
+                    }),
+                    1,
+                )
+            })
+            .await
+            .unwrap();
+        (journal, session)
+    }
+
+    /// Listing a chat's models and routing its local model never connect
+    /// to the user's Codex daemon; only a request for a Codex model reads
+    /// the login through it (CP §3.1, §3.4). The daemon's socket looks
+    /// present, but under the temporary home nothing answers, so a read
+    /// fails before any connect and says so.
+    #[tokio::test]
+    async fn only_a_request_for_a_codex_model_reads_the_login_through_the_daemon() {
+        use quip_models::wire::codex_pipe::DaemonPresence;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let catalog = root.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            serde_json::json!({"models": [{
+                "slug": "gpt-5.5", "display_name": "GPT-5.5", "context_window": 272_000,
+                "visibility": "list", "priority": 1, "supported_in_api": true,
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!("model_catalog_json = {catalog:?}\nmodel = \"gpt-5.5\"\n"),
+        )
+        .unwrap();
+        let providers = Arc::new(ExternalProviders::with_state(&root.path().join("state")));
+        providers.fake_codex_daemon(Some(DaemonPresence::Running), None);
+        let mut settings = ProvidersSettings::default();
+        settings.codex.enabled = crate::settings::ProviderEnabled::On;
+        let external = ExternalChat {
+            providers,
+            environment: ChatEnvironment::stored(
+                EnvironmentId::new(),
+                root.path().to_owned(),
+                vec![
+                    ("CODEX_HOME".into(), home.clone().into()),
+                    ("PATH".into(), "/nonexistent".into()),
+                ],
+            ),
+            settings: ProvidersSource::Fixed(Arc::new(settings)),
+        };
+        let (journal, session) = journal_with_chat().await;
+        let inference = ChatInference {
+            journal: journal.clone(),
+            ..inference(vec![chat_model("qwen", "oMLX", true)])
+        }
+        .with_external(Some(external.clone()));
+        let login = || {
+            let status = external.codex().status();
+            (
+                status.code,
+                status.transport.map(|transport| transport.kind),
+            )
+        };
+        let waiting = (String::new(), Some("codex_login".to_owned()));
+
+        // The listing names the Codex model, read from files only.
+        let state = inference.state(session, ChatModelPreferences::default());
+        assert!(
+            state.models.iter().any(|model| model.id == "codex/gpt-5.5"),
+            "{:?}",
+            state.models
+        );
+        assert_eq!(login(), waiting);
+        // The local model routes without a look at the daemon.
+        match inference.route(session, None, false).await.unwrap() {
+            Routing::Ready(route) => assert_eq!(route.provider.model(), "qwen"),
+            Routing::Blocked(reason) => panic!("{reason}"),
+        }
+        assert_eq!(login(), waiting);
+
+        // A request for the Codex model reads the login first.
+        journal
+            .call(move |store| {
+                store.set_chat_model_preferences(
+                    session,
+                    ChatModelPreferences {
+                        model: Some("codex/gpt-5.5".into()),
+                        ..ChatModelPreferences::default()
+                    },
+                    2,
+                )
+            })
+            .await
+            .unwrap();
+        let Routing::Blocked(reason) = inference.route(session, None, false).await.unwrap() else {
+            panic!("no daemon answers");
+        };
+        assert!(reason.contains("codex.pipe_daemon_not_running"), "{reason}");
+        assert_eq!(login(), ("codex.pipe_daemon_not_running".into(), None));
+    }
+
+    /// With the default settings a configured Claude and Codex are listed
+    /// beside the local model, but the chat stays on the local model, even
+    /// when every local row is hidden behind a reserved prefix; an
+    /// unconfigured provider lists nothing and hides nothing.
+    #[tokio::test]
+    async fn default_settings_list_claude_and_codex_but_select_the_local_model() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let codex_home = root.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let catalog = root.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            serde_json::json!({"models": [{
+                "slug": "gpt-5.5", "display_name": "GPT-5.5", "context_window": 272_000,
+                "visibility": "list", "priority": 1, "supported_in_api": true,
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            format!(
+                "model_catalog_json = {catalog:?}\nmodel = \"gpt-5.5\"\n\
+                 model_provider = \"gateway\"\n\
+                 [model_providers.gateway]\nname = \"Gateway\"\n\
+                 base_url = \"http://127.0.0.1:9/v1\"\nenv_key = \"GATEWAY_KEY\"\n\
+                 wire_api = \"responses\"\n"
+            ),
+        )
+        .unwrap();
+        let configured = vec![
+            ("HOME".into(), home.clone().into()),
+            ("CODEX_HOME".into(), codex_home.clone().into()),
+            ("PATH".into(), "/nonexistent".into()),
+            ("ANTHROPIC_API_KEY".into(), "sk-ant-test-key".into()),
+            ("GATEWAY_KEY".into(), "gateway-test-key".into()),
+        ];
+        let chat = |variables: Vec<(std::ffi::OsString, std::ffi::OsString)>, local: &str| {
+            let external = ExternalChat {
+                providers: Arc::new(ExternalProviders::with_state(&root.path().join("state"))),
+                environment: ChatEnvironment::stored(
+                    EnvironmentId::new(),
+                    root.path().to_owned(),
+                    variables,
+                ),
+                settings: ProvidersSource::Fixed(Arc::new(ProvidersSettings::default())),
+            };
+            inference(vec![chat_model(local, "oMLX", true)]).with_external(Some(external))
+        };
+        let (journal, session) = journal_with_chat().await;
+
+        let inference = chat(configured.clone(), "qwen");
+        let state = inference.state(session, ChatModelPreferences::default());
+        let ids: Vec<&str> = state.models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids[0], "qwen", "{ids:?}");
+        assert!(
+            ids.iter().any(|id| id.starts_with(CLAUDE_PREFIX)),
+            "{ids:?}"
+        );
+        assert!(ids.contains(&"codex/gpt-5.5"), "{ids:?}");
+        assert_eq!(state.display.model, "qwen");
+
+        // A detected provider's prefix never hides the only local model,
+        // which stays the chat's default.
+        let reserved = chat(configured.clone(), "claude/local");
+        let state = reserved.state(session, ChatModelPreferences::default());
+        let ids: Vec<&str> = state.models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids[0], "claude/local", "{ids:?}");
+        assert!(ids.len() > 2, "{ids:?}");
+        assert_eq!(state.display.model, "claude/local");
+
+        // Nothing configured: nothing listed, the local `claude/` row kept.
+        let bare = chat(
+            vec![
+                ("HOME".into(), home.into()),
+                ("CODEX_HOME".into(), root.path().join("missing").into()),
+                ("PATH".into(), "/nonexistent".into()),
+            ],
+            "claude/local",
+        );
+        let state = bare.state(session, ChatModelPreferences::default());
+        let ids: Vec<&str> = state.models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["claude/local"]);
+        assert_eq!(state.display.model, "claude/local");
+
+        // A kept local row named exactly like a listed Claude row: one row,
+        // the local one, which the chat selects and routes locally.
+        let listed = chat(configured.clone(), "qwen")
+            .state(session, ChatModelPreferences::default())
+            .models
+            .into_iter()
+            .find(|model| model.id.starts_with(CLAUDE_PREFIX))
+            .unwrap()
+            .id;
+        let colliding = ChatInference {
+            journal,
+            ..chat(configured, &listed)
+        };
+        let state = colliding.state(session, ChatModelPreferences::default());
+        let same: Vec<&ChatModel> = state
+            .models
+            .iter()
+            .filter(|model| model.id == listed)
+            .collect();
+        assert_eq!(same.len(), 1, "{:?}", state.models);
+        assert!(same[0].external.is_none(), "{:?}", same[0]);
+        assert_eq!(state.display.model, listed);
+        match colliding.route(session, None, false).await.unwrap() {
+            Routing::Ready(route) => {
+                assert!(
+                    !matches!(route.provider, quip_models::ModelProvider::Anthropic(_)),
+                    "{:?}",
+                    route.provider
+                );
+                assert_eq!(route.provider.model(), listed);
+            }
+            Routing::Blocked(reason) => panic!("{reason}"),
+        }
+    }
+
+    /// A chat whose saved model is a Claude one waits for Claude Code's
+    /// answer about its login when a listing went on without it, and
+    /// routes; the listing itself waited at most a second and showed no
+    /// Claude row meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claude_chat_routes_after_a_slow_login_answer() {
+        const FAKE_CLAUDE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/fake-cli/claude"
+        );
+        const AUTH: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/claude-2.1.341/auth-status/claude-ai.json"
+        );
+        if !std::path::Path::new(FAKE_CLAUDE).exists() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["fast", "slow", "home", "config", "state"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::copy(FAKE_CLAUDE, root.path().join("fast/claude")).unwrap();
+        std::fs::write(
+            root.path().join("slow/claude"),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = auth ]; then sleep 2; fi\nexec {FAKE_CLAUDE:?} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(root.path().join("slow/claude"), executable).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("qrs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let environment = |bin: &str| {
+            ChatEnvironment::stored(
+                EnvironmentId::new(),
+                root.path().join("home"),
+                [
+                    (
+                        "PATH",
+                        format!("{}:/usr/bin:/bin", root.path().join(bin).display()),
+                    ),
+                    ("HOME", root.path().join("home").display().to_string()),
+                    (
+                        "CLAUDE_CONFIG_DIR",
+                        root.path().join("config").display().to_string(),
+                    ),
+                    (
+                        "CODEX_HOME",
+                        root.path().join("missing").display().to_string(),
+                    ),
+                    ("FAKE_CLAUDE_AUTH", AUTH.to_owned()),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+            )
+        };
+        let chat = |bin: &str, journal: Option<JournalHandle>| {
+            let external = ExternalChat {
+                providers: Arc::new(ExternalProviders::with_state_and_scratch(
+                    &root.path().join("state"),
+                    std::fs::canonicalize(scratch.path()).unwrap().join(bin),
+                )),
+                environment: environment(bin),
+                settings: ProvidersSource::Fixed(Arc::new(ProvidersSettings::default())),
+            };
+            let base = inference(vec![chat_model("qwen", "oMLX", true)]);
+            ChatInference {
+                journal: journal.unwrap_or_else(|| base.journal.clone()),
+                ..base
+            }
+            .with_external(Some(external))
+        };
+        let (journal, session) = journal_with_chat().await;
+        // The subscription's first row, as a fast `claude` lists it.
+        let id = chat("fast", None)
+            .state(session, ChatModelPreferences::default())
+            .models
+            .into_iter()
+            .find(|model| model.id.starts_with(CLAUDE_PREFIX))
+            .expect("a Claude row")
+            .id;
+
+        let slow = chat("slow", Some(journal.clone()));
+        let started = std::time::Instant::now();
+        let state = slow.state(session, ChatModelPreferences::default());
+        assert!(started.elapsed() < std::time::Duration::from_millis(1_800));
+        assert!(
+            !state
+                .models
+                .iter()
+                .any(|model| model.id.starts_with(CLAUDE_PREFIX)),
+            "{:?}",
+            state.models
+        );
+        let saved = id.clone();
+        journal
+            .call(move |store| {
+                store.set_chat_model_preferences(
+                    session,
+                    ChatModelPreferences {
+                        model: Some(saved),
+                        ..ChatModelPreferences::default()
+                    },
+                    2,
+                )
+            })
+            .await
+            .unwrap();
+        match slow.route(session, None, false).await.unwrap() {
+            Routing::Ready(route) => {
+                assert!(matches!(
+                    route.provider,
+                    quip_models::ModelProvider::ClaudeSession(_)
+                ));
+            }
+            Routing::Blocked(reason) => panic!("{reason}"),
+        }
     }
 
     /// A managed chat sees the capacity of the engine generation that is
@@ -2451,10 +3165,8 @@ mod tests {
             config
         }
 
-        /// A generation launched with the measurement `measured`, or with
-        /// none.
-        fn generation(measured: Option<u64>) -> (ManagedInference, Arc<GenerationCapacity>) {
-            let host = HostFacts {
+        fn mac_host() -> HostFacts {
+            HostFacts {
                 os: "macos".into(),
                 arch: "aarch64".into(),
                 platform: PlatformFacts::Mac(MacFacts {
@@ -2465,11 +3177,16 @@ mod tests {
                     wired_limit_mb: Some(229_376),
                     translated: false,
                 }),
-            };
+            }
+        }
+
+        /// A generation launched with the measurement `measured`, or with
+        /// none.
+        fn generation(measured: Option<u64>) -> (ManagedInference, Arc<GenerationCapacity>) {
             let target = CapacityTarget::omlx_with_maximum(
                 &ManagedOmlxSettings::new("/fixture/python".into()),
                 3,
-                &host,
+                &mac_host(),
             )
             .unwrap();
             let lookup = measured.map_or(ReceiptLookup::Missing, |tokens| {
@@ -2482,7 +3199,8 @@ mod tests {
             });
             let mut config = config();
             config.capacity = target.resolve_lookup(lookup);
-            let inference = ManagedInference::single(config.provider.clone(), Arc::new(OpenGate));
+            let inference =
+                ManagedInference::single(config.provider.clone(), Arc::new(OpenGate), None);
             (inference, Arc::new(GenerationCapacity::new(&config)))
         }
 
@@ -2495,6 +3213,7 @@ mod tests {
                 cwd: "/".into(),
                 name: "generation test".into(),
                 environment: None,
+                tools: None,
             };
             journal
                 .call(move |store| {
@@ -2545,6 +3264,7 @@ mod tests {
                 admission: Arc::new(Semaphore::new(1)),
                 managed: Some(routes.clone()),
                 external: None,
+                default_model: None,
             };
 
             // A measurement at the model's limit launches first. One chat
@@ -2618,6 +3338,324 @@ mod tests {
                 "{}",
                 state.context_reason
             );
+            worker.abort();
+        }
+
+        /// A client that finds no daemon lists each model a managed engine
+        /// serves as its next launch would: the configured model with the
+        /// conservative fallback of its own target, and another installed
+        /// model at the ceiling its own receipt measured.
+        #[test]
+        fn the_catalog_without_a_daemon_reads_each_served_model_s_own_receipt() {
+            use quip_types::LocalReceipt;
+            let root = tempfile::tempdir().unwrap();
+            let host = mac_host();
+            let managed = ManagedOmlxSettings::new("/fixture/python".into());
+            let first = CapacityTarget::omlx_with_maximum(&managed, 3, &host).unwrap();
+            let other = CapacityTarget::omlx_other(&managed, "qwen4-standard", &host).unwrap();
+            crate::capacity::write_receipt(
+                root.path(),
+                &CapacityReceipt::new(other.profile.clone(), 131_072, MEASURED_AT, "fixture probe"),
+            )
+            .unwrap();
+            let fallback = first.resolve(root.path()).limit;
+            assert_ne!(fallback, 131_072);
+            let entry = quip_models::catalog::catalog_entry("qwen4-abliterated").unwrap();
+            let catalog = BackendModels::omlx(entry)
+                .launching(Some(first))
+                .serving([("qwen4-standard".to_owned(), Some(other))])
+                .catalog(root.path())
+                .unwrap();
+            let rows: Vec<_> = catalog
+                .models
+                .iter()
+                .map(|model| {
+                    let local = model.local.unwrap();
+                    (
+                        model.id.as_str(),
+                        model.context_tokens,
+                        local.receipt,
+                        local.resident,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("qwen4-abliterated", fallback, LocalReceipt::Fallback, false),
+                    ("qwen4-standard", 131_072, LocalReceipt::Measured, false),
+                ]
+            );
+            assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
+        }
+
+        /// Each model of a generation that serves two has its own limit,
+        /// ceilings and receipt: a chat's rows, its state, the ceilings it
+        /// may choose and its routes follow the model it uses, and the row
+        /// of the model the engine has loaded says so.
+        #[tokio::test]
+        async fn each_model_of_a_generation_has_its_own_ceilings_and_says_whether_it_is_loaded() {
+            use quip_types::LocalReceipt;
+            let (sender, mut receiver) = mpsc::channel::<Job>(16);
+            let mut store = Store::in_memory().unwrap();
+            let worker = tokio::spawn(async move {
+                while let Some(job) = receiver.recv().await {
+                    job(&mut store);
+                }
+            });
+            let journal = JournalHandle::new(sender);
+            let (default, standard) = (session(&journal).await, session(&journal).await);
+            let mut config = config();
+            config.configure_chat_models("oMLX", ["qwen4-abliterated", "qwen4-standard"]);
+            // The configured model has no measurement; the other one does.
+            let (_, fallback) = generation(None);
+            config.capacity = fallback.capacity.clone();
+            let measured = generation(Some(131_072)).1.capacity.clone();
+            config.other_capacity = vec![("qwen4-standard".into(), measured)];
+            let capacity = Arc::new(GenerationCapacity::new(&config));
+            assert_eq!(capacity.of("qwen4-standard").0.limit, 131_072);
+            assert_eq!(capacity.of("qwen4-abliterated").0.limit, 262_144);
+            assert_eq!(capacity.of("claude/unknown").0.limit, 262_144);
+            let inference = ManagedInference::serving(vec![
+                (
+                    "qwen4-abliterated",
+                    config.provider.clone(),
+                    Arc::new(OpenGate) as Arc<dyn InferenceGate>,
+                ),
+                (
+                    "qwen4-standard",
+                    config.provider.clone().for_model("local-qwen4-standard"),
+                    Arc::new(OpenGate),
+                ),
+            ]);
+            let routes = Arc::new(EngineRoutes::launched(inference, capacity));
+            let chats = ChatInference {
+                journal: journal.clone(),
+                models: config.chat_models.clone(),
+                default_reasoning: config.request_options.reasoning,
+                thinking: Arc::default(),
+                context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
+                provider: config.provider.clone(),
+                admission: Arc::new(Semaphore::new(1)),
+                managed: Some(routes.clone()),
+                external: None,
+                default_model: None,
+            };
+
+            let mut preferences = chats.preferences(standard).await.unwrap();
+            chats
+                .apply(
+                    &mut preferences,
+                    ChatModelChange::Model("qwen4-standard".into()),
+                )
+                .unwrap();
+            // The other model's ceilings stop at its own limit.
+            assert!(
+                chats
+                    .apply(&mut preferences, ChatModelChange::Context(Some(262_144)))
+                    .is_err()
+            );
+            journal
+                .call(move |store| store.set_chat_model_preferences(standard, preferences, 1))
+                .await
+                .unwrap();
+            let state = chats.state(standard, chats.preferences(standard).await.unwrap());
+            assert_eq!(state.display.model, "qwen4-standard");
+            assert_eq!(state.context_limit, 131_072);
+            assert_eq!(state.display.context_tokens, 131_072);
+            assert_eq!(
+                state.context_reason,
+                "measured on 2026-12-09; configured 1,048,576"
+            );
+            let rows: Vec<_> = state
+                .models
+                .iter()
+                .map(|model| {
+                    let context = model.context.as_ref().unwrap();
+                    let local = model.local.unwrap();
+                    (
+                        model.id.as_str(),
+                        model.context_tokens,
+                        context.default,
+                        local.receipt,
+                        local.resident,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (
+                        "qwen4-abliterated",
+                        262_144,
+                        262_144,
+                        LocalReceipt::Fallback,
+                        false
+                    ),
+                    (
+                        "qwen4-standard",
+                        131_072,
+                        131_072,
+                        LocalReceipt::Measured,
+                        false
+                    ),
+                ]
+            );
+            assert_eq!(routed(&chats, standard).await, Some((131_072, 131_072)));
+            assert_eq!(routed(&chats, default).await, Some((262_144, 262_144)));
+            assert_eq!(
+                chats.context_ceilings(standard).await.unwrap(),
+                (131_072, 131_072)
+            );
+
+            // A request on the other model that the residency admitted makes
+            // its row the loaded one.
+            let Routing::Ready(route) = chats.route(standard, None, false).await.unwrap() else {
+                panic!("the chat routes");
+            };
+            let gate = route.gate.clone().unwrap();
+            let lease = gate.acquire().unwrap();
+            gate.check_dispatch().await.unwrap();
+            assert_eq!(routes.resident().as_deref(), Some("qwen4-standard"));
+            let state = chats.state(default, chats.preferences(default).await.unwrap());
+            let resident: Vec<_> = state
+                .models
+                .iter()
+                .map(|model| model.local.unwrap().resident)
+                .collect();
+            assert_eq!(resident, [false, true]);
+            drop((lease, route));
+            worker.abort();
+        }
+
+        /// An engine that serves one model and unloads it once idle, as
+        /// managed llama.cpp's idle release does, reads as not loaded once
+        /// that long has passed since its last request ended.
+        #[tokio::test]
+        async fn a_single_model_engine_reads_as_unloaded_after_its_idle_timeout() {
+            let config = config();
+            let idle = std::time::Duration::from_millis(100);
+            let inference =
+                ManagedInference::single(config.provider.clone(), Arc::new(OpenGate), Some(idle));
+            assert_eq!(inference.idle(), Some(idle));
+            let model = config.provider.profile().model.clone();
+            let route = inference.route_model(SessionId::new(), &model).unwrap();
+            let lease = route.gate.acquire().unwrap();
+            route.gate.check_dispatch().await.unwrap();
+            tokio::time::sleep(idle * 2).await;
+            assert_eq!(inference.resident(), Some(model.clone()));
+            drop((lease, route));
+            assert_eq!(inference.resident(), Some(model));
+            tokio::time::sleep(idle + idle / 2).await;
+            assert_eq!(inference.resident(), None);
+        }
+
+        /// The health record measures the configured model against its own
+        /// ceiling, so capacity errors on another model of the generation
+        /// neither add to it nor lower any route, while errors on the
+        /// configured model cap its routes and leave the other model's alone.
+        #[tokio::test]
+        async fn capacity_errors_on_another_model_leave_the_configured_model_s_health_alone() {
+            use crate::capacity::{AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION};
+            use quip_models::{ErrorKind, ModelError};
+            let (sender, mut receiver) = mpsc::channel::<Job>(16);
+            let mut store = Store::in_memory().unwrap();
+            let worker = tokio::spawn(async move {
+                while let Some(job) = receiver.recv().await {
+                    job(&mut store);
+                }
+            });
+            let journal = JournalHandle::new(sender);
+            let (default, standard) = (session(&journal).await, session(&journal).await);
+            let mut config = config();
+            config.configure_chat_models("oMLX", ["qwen4-abliterated", "qwen4-standard"]);
+            let fallback = generation(None).1.capacity.clone();
+            config.capacity = fallback.clone();
+            config.other_capacity = vec![("qwen4-standard".into(), fallback)];
+            let capacity = Arc::new(GenerationCapacity::new(&config));
+            assert!(capacity.is_configured("qwen4-abliterated"));
+            assert!(!capacity.is_configured("qwen4-standard"));
+            let inference = ManagedInference::serving(vec![
+                (
+                    "qwen4-abliterated",
+                    config.provider.clone(),
+                    Arc::new(OpenGate) as Arc<dyn InferenceGate>,
+                ),
+                (
+                    "qwen4-standard",
+                    config.provider.clone().for_model("local-qwen4-standard"),
+                    Arc::new(OpenGate),
+                ),
+            ]);
+            let routes = Arc::new(EngineRoutes::launched(inference, capacity));
+            routes.health().launched(
+                &AppliedCapacity {
+                    schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+                    applied_at_ms: MEASURED_AT,
+                    backend: "omlx".into(),
+                    model: "qwen4-abliterated".into(),
+                    receipt_digest: None,
+                    context_tokens: 262_144,
+                    instances: 1,
+                    automatic: true,
+                    reason: "fixture".into(),
+                    gpus: Vec::new(),
+                    models: Vec::new(),
+                },
+                None,
+            );
+            let chats = ChatInference {
+                journal: journal.clone(),
+                models: config.chat_models.clone(),
+                default_reasoning: config.request_options.reasoning,
+                thinking: Arc::default(),
+                context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
+                provider: config.provider.clone(),
+                admission: Arc::new(Semaphore::new(1)),
+                managed: Some(routes.clone()),
+                external: None,
+                default_model: None,
+            };
+            let mut preferences = chats.preferences(standard).await.unwrap();
+            chats
+                .apply(
+                    &mut preferences,
+                    ChatModelChange::Model("qwen4-standard".into()),
+                )
+                .unwrap();
+            journal
+                .call(move |store| store.set_chat_model_preferences(standard, preferences, 1))
+                .await
+                .unwrap();
+            // Each error comes from a run of its own, so each would count.
+            let fail = |session: SessionId| {
+                let chats = &chats;
+                async move {
+                    let Routing::Ready(route) = chats
+                        .route(session, Some(RunId::new()), false)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("the chat routes");
+                    };
+                    let error = ModelError::new(ErrorKind::MemoryAdmission, "guard");
+                    route.gate.unwrap().capacity_error(100_000, &error);
+                }
+            };
+
+            fail(standard).await;
+            fail(standard).await;
+            assert_eq!(routes.health().cap(), None);
+            assert!(routes.health().record().unwrap().errors.is_empty());
+            assert_eq!(routed(&chats, default).await, Some((262_144, 262_144)));
+            assert_eq!(routed(&chats, standard).await, Some((262_144, 262_144)));
+
+            fail(default).await;
+            fail(default).await;
+            assert_eq!(routes.health().cap(), Some(90_000));
+            assert_eq!(routes.health().record().unwrap().errors.len(), 2);
+            assert_eq!(routed(&chats, default).await, Some((90_000, 90_000)));
+            assert_eq!(routed(&chats, standard).await, Some((262_144, 262_144)));
             worker.abort();
         }
     }

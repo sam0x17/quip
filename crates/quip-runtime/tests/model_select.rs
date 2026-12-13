@@ -6,8 +6,8 @@
 //! fixture stays the oracle's own output.
 
 use quip_runtime::model_select::{
-    NO_MODELS, Reference, Status, Suffix, locale_compare, resolve_cli_model,
-    resolve_model_reference,
+    NO_MODELS, Reference, Status, Suffix, locale_compare, parse_scope, resolve_cli_model,
+    resolve_model_reference, resolve_scope,
 };
 use quip_types::{ChatModel, ReasoningLevel, ThinkingLevel};
 use serde::Deserialize;
@@ -76,9 +76,8 @@ fn fixture() -> Fixture {
     fixture
 }
 
-fn catalog(fixture: &Fixture) -> Vec<ChatModel> {
-    fixture
-        .models
+fn catalog(models: &[FixtureModel]) -> Vec<ChatModel> {
+    models
         .iter()
         .map(|model| ChatModel {
             id: model.id.clone(),
@@ -137,7 +136,7 @@ fn quip_expectation(case: &CliCase) -> Result<Option<(String, Option<String>)>, 
 #[test]
 fn cli_models_resolve_as_the_oracle_resolves_them() {
     let fixture = fixture();
-    let models = catalog(&fixture);
+    let models = catalog(&fixture.models);
     let mut rewritten = 0;
     for case in &fixture.cli {
         let expected = quip_expectation(case);
@@ -166,7 +165,7 @@ fn cli_models_resolve_as_the_oracle_resolves_them() {
 #[test]
 fn every_suffix_rule_matches_the_oracle() {
     let fixture = fixture();
-    let models = catalog(&fixture);
+    let models = catalog(&fixture.models);
     for case in &fixture.references {
         let suffix = match case.suffix.as_str() {
             "none" => Suffix::None,
@@ -222,4 +221,76 @@ fn ascii_collation_matches_javascript_locale_compare() {
             assert_eq!(locale_compare(a, b), expected, "{a:?} against {b:?}");
         }
     }
+}
+
+/// The expected `--models` scopes, captured from the reference CLI's
+/// `resolveModelScopeFromModels` by `fixtures/model-scope.mjs`.
+#[derive(Deserialize)]
+struct ScopeFixture {
+    source: Source,
+    models: Vec<FixtureModel>,
+    scopes: Vec<ScopeCase>,
+}
+
+#[derive(Deserialize)]
+struct ScopeCase {
+    patterns: Vec<String>,
+    scoped: Vec<ScopedCase>,
+    diagnostics: Vec<DiagnosticCase>,
+}
+
+#[derive(Deserialize)]
+struct ScopedCase {
+    model: String,
+    thinking: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DiagnosticCase {
+    r#type: String,
+    message: String,
+}
+
+#[test]
+fn model_scopes_resolve_as_the_reference_resolves_them() {
+    let fixture: ScopeFixture =
+        serde_json::from_str(include_str!("fixtures/model-scope.json")).unwrap();
+    assert_eq!(fixture.source.version, "1.8.0");
+    let models = catalog(&fixture.models);
+    assert!(fixture.scopes.len() >= 30, "{}", fixture.scopes.len());
+    for case in &fixture.scopes {
+        let scope = resolve_scope(&case.patterns, &models);
+        let found: Vec<(String, Option<ThinkingLevel>)> = scope
+            .models
+            .iter()
+            .map(|scoped| (name(scoped.model), scoped.thinking))
+            .collect();
+        let expected: Vec<(String, Option<ThinkingLevel>)> = case
+            .scoped
+            .iter()
+            .map(|scoped| (scoped.model.clone(), level(&scoped.thinking)))
+            .collect();
+        assert_eq!(found, expected, "--models {:?}", case.patterns);
+        assert!(
+            case.diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.r#type == "warning")
+        );
+        let warnings: Vec<&str> = case
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(scope.warnings, warnings, "--models {:?}", case.patterns);
+    }
+}
+
+#[test]
+fn a_models_value_splits_on_commas_and_drops_empty_patterns() {
+    assert_eq!(
+        parse_scope(" sonnet:high ,,\u{a0}haiku , claude/*"),
+        ["sonnet:high", "haiku", "claude/*"]
+    );
+    assert!(parse_scope(" , ").is_empty());
+    assert!(parse_scope("").is_empty());
 }

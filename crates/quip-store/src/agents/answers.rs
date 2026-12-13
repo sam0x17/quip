@@ -261,7 +261,8 @@ pub(in crate::agents) fn broken(c: &Connection, id: SessionId) -> Result<Option<
 /// work turn: `id` is a finished or paused child, a child below a paused
 /// chat, a root the user paused with one-turn answers on, or a root whose
 /// goal is paused with one-turn answers on or blocked other than by an
-/// unknown effect.
+/// unknown effect. A child paused because its chat could not run answers
+/// nothing: it reads its mail in the turn that resumes it.
 pub(in crate::agents) fn answers_mail(
     c: &Connection,
     id: SessionId,
@@ -283,13 +284,50 @@ pub(in crate::agents) fn answers_mail(
         },
         Some(child) => match child.state {
             AgentState::Complete | AgentState::Failed => true,
-            AgentState::Paused => {
-                child.paused_by() != Some(PauseCause::Ancestor) || paused_ancestor(c, id)?.is_some()
-            }
+            AgentState::Paused => match child.paused_by() {
+                Some(PauseCause::Environment) => false,
+                Some(PauseCause::Ancestor) => paused_ancestor(c, id)?.is_some(),
+                _ => true,
+            },
             AgentState::Pending | AgentState::Waiting => paused_ancestor(c, id)?.is_some(),
             _ => false,
         },
     })
+}
+
+/// Why mail from outside Quip to `id` waits where other waking mail would
+/// start a one-turn answer run (see [`answers_mail`]): such a run cannot
+/// use the delivering service's tools, so it could not reply. The mail
+/// waits for the chat's next full turn instead.
+pub(in crate::agents) fn external_hold(
+    c: &Connection,
+    id: SessionId,
+    agent: Option<&AgentRecord>,
+    live: Option<&Run>,
+    paused_root: PausedRootMail,
+) -> Result<Option<HoldReason>> {
+    if !answers_mail(c, id, agent, live, paused_root)? {
+        return Ok(None);
+    }
+    let blocked = |reason: &str| HoldReason::Blocked {
+        reason: reason.into(),
+    };
+    Ok(Some(match agent {
+        None => match goals::active(c, id)? {
+            Some(goal) if goal.checkpoint.status == GoalStatusKind::Blocked => {
+                blocked("its goal is blocked")
+            }
+            _ => HoldReason::UserPaused,
+        },
+        Some(child) => match child.state {
+            AgentState::Complete | AgentState::Failed => blocked("the agent finished its work"),
+            AgentState::Paused if child.paused_by() == Some(PauseCause::User) => {
+                HoldReason::UserPaused
+            }
+            AgentState::Paused => blocked("the agent is paused"),
+            _ => blocked("a chat above it is paused"),
+        },
+    }))
 }
 
 /// Count a model request of the answer run in `run`, if it is one, so that
@@ -355,6 +393,10 @@ pub(in crate::agents) fn framing(
                 Some(PauseCause::User | PauseCause::Unknown) => "paused by the user".to_owned(),
                 Some(PauseCause::System) => {
                     "paused after a tool call with an unknown outcome".to_owned()
+                }
+                Some(PauseCause::Environment) => {
+                    "paused because your working directory or environment snapshot cannot be used"
+                        .to_owned()
                 }
                 Some(PauseCause::Ancestor) | None => match paused_ancestor(c, id)? {
                     Some(ancestor) => {

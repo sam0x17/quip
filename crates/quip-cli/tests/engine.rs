@@ -1,6 +1,6 @@
 use quip_types::{
     ClientAction, ClientRequest, EngineActivity, EngineBackend, EngineCommand, EngineStatus,
-    ErrorCode, ProtocolError, ServerResponse, ServerResult,
+    ErrorCode, ModelCommand, ModelJobList, ModelReply, ProtocolError, ServerResponse, ServerResult,
 };
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -185,8 +185,17 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
                         "data": {"journal_version": 7, "last_event": 12, "daemon_pid": 99}
                     }))
                     .unwrap();
+                    // The model jobs go before the engine, which can be slow.
                     for (expected, result) in [
                         (ClientAction::Status, Ok(status)),
+                        (
+                            ClientAction::Models(Box::new(ModelCommand::Jobs {
+                                since_revision: None,
+                            })),
+                            Ok(ServerResult::Models(Box::new(ModelReply::Jobs(
+                                ModelJobList::default(),
+                            )))),
+                        ),
                         (
                             ClientAction::Engine(EngineCommand::Status),
                             engine.clone().map(ServerResult::Engine),

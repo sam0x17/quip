@@ -9,6 +9,7 @@ mod archive;
 mod blobs;
 mod branch_summary;
 mod chat_models;
+mod chat_tools;
 mod commands;
 mod compact;
 mod environment_binding;
@@ -17,12 +18,14 @@ mod error;
 mod foreign_import;
 mod goals;
 mod input_queue;
+mod latest_session;
 mod legacy_import;
 mod migration;
 mod model_retry;
 mod schema;
 mod session_stats;
 mod session_tree;
+mod supersede;
 mod tool_patch;
 mod tool_summaries;
 mod transfer;
@@ -31,8 +34,8 @@ mod user_shell;
 pub use agents::delivery::MailLimits;
 pub use agents::turns::{AgentClaim, AgentTurnClaim};
 pub use agents::{
-    AgentActor, AgentExecution, AgentPolicy, FinalReply, InboxQuery, JobEnding, JobLimits,
-    MailView, NewJob, RunFence,
+    AgentActor, AgentExecution, AgentPolicy, BindingProblem, FinalReply, InboxQuery, JobEnding,
+    JobLimits, MailView, NewJob, RunFence, external_mail_id, external_reply_node_id,
 };
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
@@ -59,6 +62,7 @@ pub use legacy_import::{
 };
 pub use quip_types::AgentTurnTrigger;
 pub use schema::SCHEMA_VERSION;
+pub use supersede::{SUPERSEDED_CALL, SUPERSEDED_REASON};
 pub use tool_patch::{PatchSource, ToolPatchRecord, ToolPatchText};
 pub use transfer::{
     HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, MAX_EXPORT_BLOBS,
@@ -79,9 +83,8 @@ use std::{
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 // An assistant message may use half a record, so one seal always can.
 const _: () = assert!(MAX_SEAL_PAYLOAD_BYTES <= MAX_RECORD_BYTES / 2);
-/// Queries may return fewer rows than the requested item count. Continue from
-/// the last returned cursor; no row is skipped when a byte boundary is reached.
-pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+// Clients bound the pages they keep with the same value.
+pub use quip_types::MAX_PAGE_BYTES;
 
 pub struct Store {
     connection: Connection,
@@ -335,6 +338,62 @@ impl Store {
         }
     }
 
+    /// The chat `reference` names, as a command line names a chat by its
+    /// ID: the chat whose ID it is, deleted or not, and otherwise the most
+    /// recently updated chat that is not deleted and whose ID starts with
+    /// it, a root chat before a sub-agent's, then a chat stored in `cwd`
+    /// before any other. Case does not matter. A reference that cannot be
+    /// the start of an ID, such as an empty one or one with a character no
+    /// ID has, names none.
+    ///
+    /// Sub-agent chats come last because a root and the chats it spawns
+    /// within about a minute share the start of their IDs, so the start of
+    /// the user's own chat would otherwise name a newer sub-agent chat.
+    pub fn resolve_session(&self, reference: &str, cwd: &str) -> Result<Option<Session>> {
+        const ID_LENGTH: usize = 36;
+        let reference = reference.to_ascii_lowercase();
+        if reference.is_empty()
+            || reference.len() > ID_LENGTH
+            || !reference
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Ok(None);
+        }
+        let exact = self
+            .connection
+            .query_row(
+                "SELECT record FROM sessions WHERE id = ?1",
+                [&reference],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        // The pattern holds only hex digits and hyphens, so `*` is its one
+        // wildcard and the primary key's index serves the prefix.
+        let record = match exact {
+            Some(record) => Some(record),
+            None => self
+                .connection
+                .query_row(
+                    "SELECT record FROM sessions
+                     WHERE id GLOB ?1 AND archived = 0
+                     ORDER BY parent_id IS NULL DESC,
+                              json_extract(record, '$.cwd') = ?2 DESC,
+                              updated_at DESC, id DESC
+                     LIMIT 1",
+                    params![format!("{reference}*"), cwd],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?,
+        };
+        record
+            .map(|record| {
+                check_record(&record)?;
+                Ok(serde_json::from_str(&record)?)
+            })
+            .transpose()
+    }
+
     /// Lists all run states in ascending UUID order, optionally within a session.
     /// The cursor is exclusive; UUID order does not guarantee chronological order.
     /// Pages are not a snapshot: concurrent inserts below the cursor may be omitted.
@@ -409,6 +468,45 @@ impl Store {
             branch.head
         };
         read_history_page(&self.connection, branch.session_id, start, None, limit)
+    }
+
+    /// The nodes after `after` on this branch's current path, newest first,
+    /// bounded as [`Store::read_branch`] pages are. When they fit, the last
+    /// one is the child of `after`; when they do not, the page is the
+    /// branch's newest, as `read_branch` reads it without a cursor. `after`
+    /// at the head reads nothing. A node that is not on the current path,
+    /// such as one of an abandoned fork or of another chat, is a conflict.
+    /// The walk stops at `after`, so a page costs what it holds; only a page
+    /// that stops at its bounds first checks that `after` is on the path.
+    pub fn read_branch_after(
+        &self,
+        id: BranchId,
+        after: NodeId,
+        limit: u32,
+    ) -> Result<Vec<ConversationNode>> {
+        query_limit(limit)?;
+        let branch = branch(&self.connection, id)?;
+        let page = read_history_page(
+            &self.connection,
+            branch.session_id,
+            branch.head,
+            Some(after),
+            limit,
+        )?;
+        let on_path = match page.last() {
+            Some(oldest) if oldest.parent == Some(after) => true,
+            // The walk reached the root without meeting `after`.
+            Some(oldest) if oldest.parent.is_none() => false,
+            None if branch.head == Some(after) => true,
+            // The page stopped at its bounds before `after`.
+            _ => is_ancestor(&self.connection, branch.session_id, branch.head, after)?,
+        };
+        if !on_path {
+            return Err(StoreError::Conflict(
+                "node cursor is not on the requested branch's current path".into(),
+            ));
+        }
+        Ok(page)
     }
 
     /// A page of `node` and its ancestors, newest first: `node` itself, then
@@ -760,6 +858,8 @@ fn execute_command(
                 request.command,
                 Command::NavigateTree { .. }
                     | Command::TakeQueuedInputs { .. }
+                    // Unchanged tool flags are returned as they are.
+                    | Command::SetChatTools { .. }
                     // Success without a retry record changes nothing.
                     | Command::RecordModelRetry {
                         update: ModelRetryUpdate::Succeeded,
@@ -832,7 +932,22 @@ fn json<T: Serialize>(value: &T) -> Result<String> {
     }
     Ok(json)
 }
+std::thread_local! {
+    /// Bytes of stored records read on this thread (performance design 4.11).
+    static RECORD_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes of stored records this thread has read so far: every record a
+/// query reads into Rust counts once, whether or not its page keeps it. The
+/// daemon's performance trace reads it before and after each journal job.
+/// It never resets and wraps at `u64::MAX`, so take differences with
+/// `wrapping_sub`.
+pub fn record_bytes_read() -> u64 {
+    RECORD_BYTES_READ.with(std::cell::Cell::get)
+}
+
 fn check_record(value: &str) -> Result<()> {
+    RECORD_BYTES_READ.with(|read| read.set(read.get().wrapping_add(value.len() as u64)));
     if value.len() > MAX_RECORD_BYTES {
         return Err(StoreError::Corrupt(
             "stored record exceeds its size limit".into(),

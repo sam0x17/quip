@@ -20,8 +20,8 @@ pub use prompt::load_skill_definition;
 pub use tool::ActiveSkill;
 
 pub use builtin::{
-    BUILTIN_SKILLS, BUILTIN_SKILLS_VERSION, BuiltinSkill, MaterializedSkills, builtin_root,
-    materialize_builtin,
+    BUILTIN_SKILLS, BUILTIN_SKILLS_VERSION, BuiltinFile, BuiltinSkill, MaterializedSkills,
+    builtin_root, materialize_builtin,
 };
 pub use command::{body, invocation_text};
 pub use discovery::{discover, discover_with_cancellation};
@@ -83,6 +83,12 @@ pub struct SkillPaths {
     /// The root of the skills shipped with Quip, as [`materialize_builtin`]
     /// wrote it. Searched last, so any other skill with the same name wins.
     pub builtin: Option<PathBuf>,
+    /// Search the project roots before every other root, so that a project
+    /// skill replaces another skill of the same name, as for a folder that a
+    /// trust decision trusts. Otherwise they are searched after the user,
+    /// Codex, Claude and plugin roots, so that a project cannot replace a
+    /// user's skill. Set by [`with_project_first`](Self::with_project_first).
+    pub project_first: bool,
 }
 
 impl SkillPaths {
@@ -96,6 +102,7 @@ impl SkillPaths {
             quip_config: None,
             compat_agent: None,
             builtin: None,
+            project_first: false,
         }
     }
 
@@ -117,6 +124,14 @@ impl SkillPaths {
     /// The same paths, also searching the built-in skill root.
     pub fn with_builtin(mut self, root: impl Into<PathBuf>) -> Self {
         self.builtin = Some(root.into());
+        self
+    }
+
+    /// The same paths, searching the project roots first when `first` is
+    /// set, for a chat whose folder a trust decision trusts, and otherwise
+    /// after the user, Codex, Claude and plugin roots.
+    pub fn with_project_first(mut self, first: bool) -> Self {
+        self.project_first = first;
         self
     }
 
@@ -343,10 +358,29 @@ pub enum SkillError {
     Changed,
     #[error("{0}")]
     Invalid(&'static str),
+    /// Frontmatter that is not valid YAML: the line of the skill file where
+    /// the problem is, counted from 1, and the parser's reason in plain
+    /// words, with the usual fix when there is one. The reason never quotes
+    /// the frontmatter.
+    #[error("invalid YAML frontmatter at line {line}: {reason}")]
+    Frontmatter { line: usize, reason: &'static str },
     #[error("{0}")]
     Limit(&'static str),
-    #[error("skill filesystem operation failed ({0})")]
+    #[error("could not read the skill files: {}", io_words(.0))]
     Io(std::io::ErrorKind),
+}
+
+/// What went wrong with a file, in plain words, after a colon: `could not
+/// list this folder: permission denied`.
+pub(super) fn io_words(kind: &std::io::ErrorKind) -> std::borrow::Cow<'static, str> {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::NotFound => "not found".into(),
+        ErrorKind::PermissionDenied => "permission denied".into(),
+        ErrorKind::NotADirectory => "part of the path is not a folder".into(),
+        ErrorKind::IsADirectory => "it is a folder".into(),
+        other => other.to_string().into(),
+    }
 }
 
 pub(super) fn check_cancelled(
@@ -363,6 +397,7 @@ impl From<std::io::Error> for SkillError {
     fn from(error: std::io::Error) -> Self {
         // Do not copy parser excerpts or arbitrary filesystem error strings into
         // diagnostics; they can contain instruction bodies or secret values.
+        // Only the error's kind is kept, and it is reported in fixed words.
         Self::Io(error.kind())
     }
 }

@@ -1,15 +1,20 @@
 use super::{
-    EditDiff, Item, MAX_SCAN_BYTES, Rows, agent,
+    EditDiff, Entry, Item, MAX_SCAN_BYTES, Rows, agent,
     diff::{DiffRole, DiffView},
     fragment,
     group::CallView,
     json_preview, sanitize,
 };
+use crate::{
+    images::fit_in,
+    row_source::{ImageRow, RowSource},
+};
 use quip_types::{ToolState, ToolSummary};
 use ratatui::{
     style::{Modifier, Style},
-    text::Span,
+    text::{Line, Span},
 };
+use std::sync::Arc;
 
 const LOADING: &str = "Loading diff…";
 const UNAVAILABLE: &str = "Diff unavailable from this daemon; quip restart to update";
@@ -70,7 +75,11 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
         (call.detail.clone(), call.range.clone())
     };
     let mut title = vec![Span::styled(title_name, rows.theme.tool_title)];
+    // The path a file tool names links to the file.
+    let mut links = Vec::new();
     if !detail.is_empty() {
+        let link = call.path().and_then(|path| rows.file_link(path));
+        links.extend([None, None, link]);
         title.push(Span::raw(" "));
         title.push(Span::styled(
             detail.as_str(),
@@ -91,7 +100,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             },
         ));
     }
-    rows.styled(&title, width, base, true);
+    rows.styled_linked(&title, &links, width, base, true);
     if agent {
         // A failure shows what was asked only when expanded, above the
         // error output; a success or pending call shows it with what the
@@ -156,9 +165,12 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             (_, _, _) => 10,
         };
         if limit > 0 {
+            // Images the terminal draws below the box leave their fallback lines out of it.
+            let drawn = rows.images.display.shown();
             let mut output = result
                 .sections
                 .iter()
+                .filter(|section| !(drawn && section.image.is_some()))
                 .map(|section| section.body.trim_end_matches('\n'))
                 .filter(|body| !body.is_empty())
                 .collect::<Vec<_>>()
@@ -211,6 +223,87 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             Style::default(),
             true,
         );
+    }
+    render_images(rows, width, result);
+}
+
+/// A result's images below its call while the terminal draws them, whatever the expansion
+/// state, each after a blank row, as the reference agent adds an image component below a
+/// call: the rows the image covers, the first holding its fallback line until the terminal
+/// draws the image over it. An image that cannot be drawn is its fallback line alone, and so
+/// is one whose size is not known yet, until it is, and, where the display lays out only the
+/// images the client holds, one it does not hold. Where the client reads images it does not
+/// draw, the call's last row marks them instead.
+pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>) {
+    let Some(result) = result else {
+        return;
+    };
+    let Some(protocol) = rows.images.display.protocol else {
+        if rows.images.display.marked {
+            let images = result
+                .sections
+                .iter()
+                .filter_map(|section| section.image.clone());
+            rows.mark_images(images.map(Arc::new));
+        }
+        return;
+    };
+    let display = rows.images.display;
+    for section in &result.sections {
+        let Some(source) = &section.image else {
+            continue;
+        };
+        let prepared = rows.images.prepared.get(&source.sha256).copied();
+        rows.spacer();
+        let fallback = Line::styled(
+            crate::app::render::truncate(&section.body, usize::from(width), ""),
+            rows.theme.tool_output,
+        );
+        let source = Arc::new(source.clone());
+        let size = match prepared {
+            Some(None) => {
+                rows.push_with(fallback, RowSource::from(0));
+                continue;
+            }
+            Some(Some(size)) => Some(size),
+            None => section.size,
+        };
+        let size = size.filter(|_| !display.held_only || rows.images.held.contains(&source.sha256));
+        let Some(size) = size else {
+            let image = ImageRow {
+                source,
+                row: 0,
+                fit: None,
+            };
+            rows.push_with(
+                fallback,
+                RowSource {
+                    image: Some(image),
+                    ..RowSource::from(0)
+                },
+            );
+            continue;
+        };
+        let fit = fit_in(width, display.width_cells, size, display.cell, protocol);
+        let mut line = Some(fallback);
+        for row in 0..fit.rows {
+            let image = ImageRow {
+                source: source.clone(),
+                row,
+                fit: Some(fit),
+            };
+            let (line, source) = match line.take() {
+                Some(line) => (line, RowSource::from(0)),
+                None => (Line::raw(""), RowSource::SYNTHETIC),
+            };
+            rows.push_with(
+                line,
+                RowSource {
+                    image: Some(image),
+                    ..source
+                },
+            );
+        }
     }
 }
 
@@ -276,7 +369,24 @@ fn render_diff(rows: &mut Rows, width: u16, view: &DiffView, base: Style) {
         if at < line.text.len() {
             spans.push(Span::styled(&line.text[at..], style));
         }
+        let first = rows.pushed;
         rows.styled(&spans, width, base, true);
+        if line.skip {
+            rows.synthetic_since(first);
+            continue;
+        }
+        // The line number after the sign is not part of the line. When the code's first word
+        // did not fit beside it, the row ends inside the number's space, which the wrap
+        // dropped: the copy must not put it back.
+        let drawn = rows.row_width(first);
+        if let Some(source) = rows.source_mut(first) {
+            let gutter = (source.start + 1, source.start + 1 + line.gutter as u16);
+            source.hole = gutter;
+            if let (Some(gap), Some(drawn)) = (source.wraps, drawn) {
+                let inside = usize::from(gutter.1).saturating_sub(drawn);
+                source.wraps = Some(gap.saturating_sub(inside as u16));
+            }
+        }
     }
     if let Some(end) = &view.truncated {
         rows.padded(end, width, crate::palette::role("dim"), base, true);
@@ -297,16 +407,14 @@ fn render_tool_body(
         return;
     }
     if keep_end {
-        let mut wrapped = Rows::new(rows.theme);
+        let mut wrapped = rows.nested();
         wrapped.padded(text, width, style, base, true);
         let hidden = wrapped.rows.len().saturating_sub(limit) + usize::from(wrapped.omitted);
         if hidden > 0 {
             expand_hint(rows, width, &format!("... ({hidden} earlier lines,"), base);
         }
         let count = wrapped.rows.len().saturating_sub(limit);
-        for line in wrapped.rows.into_iter().skip(count) {
-            rows.push(line);
-        }
+        rows.take_rows(wrapped, count, 0);
         return;
     }
     let lines: Vec<_> = text.lines().collect();
@@ -330,7 +438,10 @@ pub(super) fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) 
         Span::styled(" to expand", muted),
         Span::styled(")", muted),
     ];
+    // A hint about the box, not text of it, which a copy leaves out.
+    let first = rows.pushed;
     rows.styled(&spans, width, base, true);
+    rows.synthetic_since(first);
 }
 
 /// The preview of a write's content: its lines without the empty ones at
@@ -354,6 +465,26 @@ fn render_write_body(rows: &mut Rows, width: u16, content: &str, expanded: bool,
             base,
         );
     }
+}
+
+/// The longest path a call's title links to, in bytes.
+const MAX_LINKED_PATH: usize = 4096;
+
+/// The path a read, write, edit or ls call names, which its title links to as a file, as the
+/// upstream `renderToolPath` links it: `ls` without a path lists `.`. A path over
+/// [`MAX_LINKED_PATH`] bytes links nowhere.
+pub(super) fn call_path(name: &str, args: &serde_json::Value) -> Option<String> {
+    let path = args
+        .get("file_path")
+        .or_else(|| args.get("path"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty());
+    let path = match name {
+        "read" | "write" | "edit" => path?,
+        "ls" => path.unwrap_or("."),
+        _ => return None,
+    };
+    (path.len() <= MAX_LINKED_PATH).then(|| path.to_owned())
 }
 
 pub(super) fn call_details(name: &str, args: &serde_json::Value) -> (String, String) {

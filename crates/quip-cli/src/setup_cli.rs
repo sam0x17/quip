@@ -84,7 +84,7 @@ pub(crate) struct SetupArgs {
     #[arg(long)]
     reprobe: bool,
     /// Prepare and activate this model. Defaults to the saved model.
-    #[arg(long, value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
+    #[arg(long, value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
     model: Option<String>,
     /// Review the settings of your previous setup and apply compatible preferences during setup.
     #[arg(long)]
@@ -820,7 +820,12 @@ async fn run_setup(
     if let Some(imported) = imported {
         imported.verify_sources(source)?;
     }
-    settings.providers = external_models(settings.providers, token).await?;
+    settings.providers = external_models(
+        settings.providers,
+        crate::provider_cli::session_state(&paths),
+        token,
+    )
+    .await?;
 
     eprintln!("Starting the Quip user service");
     let expected = snapshot.as_ref().map(|snapshot| &snapshot.stamp);
@@ -872,6 +877,7 @@ fn finish_line(intent: std::result::Result<EngineIntent, RuntimeError>) -> Strin
 /// cancelled setup returns without waiting for the answer.
 async fn external_models(
     saved: quip_runtime::settings::ProvidersSettings,
+    session_state: PathBuf,
     token: &DownloadCancellation,
 ) -> Result<quip_runtime::settings::ProvidersSettings> {
     use std::io::IsTerminal;
@@ -879,7 +885,7 @@ async fn external_models(
     std::thread::spawn(move || {
         let env = quip_runtime::providers::EnvView::from_vars(std::env::vars_os());
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let found = providers::survey(&env, &cwd, &saved);
+        let found = providers::survey(&env, &cwd, &saved, &session_state);
         let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
         let mut input = io::stdin().lock();
         let result = providers::step(

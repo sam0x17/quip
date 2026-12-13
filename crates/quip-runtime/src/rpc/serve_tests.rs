@@ -16,11 +16,11 @@ use serde_json::json;
 use std::{collections::HashMap, sync::atomic::Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, DuplexStream};
 
-const LIMIT: Duration = Duration::from_secs(5);
+pub(super) const LIMIT: Duration = Duration::from_secs(5);
 
 /// What the loop shares, writing to `stdout` within a 1 KiB response
 /// budget.
-async fn shared(fixture: &Fixture, stdout: DuplexStream) -> Arc<Shared> {
+pub(super) async fn shared(fixture: &Fixture, stdout: DuplexStream) -> Arc<Shared> {
     let (control, pid) = pool::handshake(&fixture.paths, LIMIT).await.unwrap();
     let tuning = RpcTuning {
         drain: Duration::from_millis(200),
@@ -48,7 +48,7 @@ async fn shared(fixture: &Fixture, stdout: DuplexStream) -> Arc<Shared> {
     ))
 }
 
-fn spawn_serve<R: AsyncBufRead + Unpin + Send + 'static>(
+pub(super) fn spawn_serve<R: AsyncBufRead + Unpin + Send + 'static>(
     shared: Arc<Shared>,
     input: Input<R>,
     mut signals: mpsc::Receiver<RpcSignal>,
@@ -258,13 +258,13 @@ async fn cancelling_an_export_removes_its_partial_file_and_closes_its_connection
 }
 
 /// Writes each record on a line of its own.
-async fn send(stdin: &mut DuplexStream, records: &[Value]) {
+pub(super) async fn send(stdin: &mut DuplexStream, records: &[Value]) {
     let text: String = records.iter().map(|record| format!("{record}\n")).collect();
     stdin.write_all(text.as_bytes()).await.unwrap();
 }
 
 /// The next `count` responses, by `id`.
-async fn answers(
+pub(super) async fn answers(
     lines: &mut tokio::io::Lines<BufReader<DuplexStream>>,
     count: usize,
 ) -> Vec<(String, Value)> {
@@ -696,7 +696,7 @@ fn extension_command(name: &str) -> quip_types::ExtensionCommandInfo {
 }
 
 #[tokio::test]
-async fn a_slash_message_lists_the_commands_once_without_holding_up_later_changes() {
+async fn a_slash_message_lists_the_commands_once_and_holds_its_place_meanwhile() {
     let fixture = fixture();
     fixture
         .daemon
@@ -725,48 +725,58 @@ async fn a_slash_message_lists_the_commands_once_without_holding_up_later_change
     })
     .await
     .expect("the prompt must list the commands");
-    // A read waits for the changes read before it, which the listing does
-    // not hold up.
+    // A read waits for the changes read before it, the listing included.
     send(
         &mut stdin,
         &[json!({"id": "mode", "type": "set_steering_mode", "mode": "all"})],
     )
     .await;
-    let mode = answers(&mut lines, 1).await;
-    assert_eq!(mode[0].0, "mode", "{mode:?}");
+    let quiet = tokio::time::timeout(Duration::from_millis(150), lines.next_line());
+    assert!(quiet.await.is_err(), "the read waits for the listing");
     send(
         &mut stdin,
         &[json!({"id": "stop", "type": "cancel", "targetId": "slow"})],
     )
     .await;
-    let stopped: HashMap<_, _> = answers(&mut lines, 2).await.into_iter().collect();
+    let stopped: HashMap<_, _> = answers(&mut lines, 3).await.into_iter().collect();
     assert_eq!(stopped["slow"]["code"], "cancelled", "{}", stopped["slow"]);
+    assert_eq!(
+        stopped["mode"]["code"], "unsupported",
+        "{}",
+        stopped["mode"]
+    );
 
-    // The next lookup lists them, and later ones check that list.
+    // The next lookup lists them, and later ones check that list. A
+    // message that names no command is a turn's.
     fixture.daemon.hold_listings.store(false, Ordering::SeqCst);
     send(
         &mut stdin,
         &[
             json!({"id": "other", "type": "prompt", "message": "/goodbye"}),
-            json!({"id": "steer", "type": "steer", "message": "/goodbye"}),
             json!({"id": "queued", "type": "follow_up", "message": "/hello Ada"}),
         ],
     )
     .await;
-    let looked: HashMap<_, _> = answers(&mut lines, 3).await.into_iter().collect();
+    let looked: HashMap<_, _> = answers(&mut lines, 2).await.into_iter().collect();
     assert_eq!(
-        looked["other"]["code"], "unsupported",
+        looked["other"]["data"]["disposition"], "started",
         "{}",
         looked["other"]
     );
     assert_eq!(
-        looked["steer"]["code"], "unsupported",
-        "{}",
-        looked["steer"]
-    );
-    assert_eq!(
         looked["queued"]["error"],
         "Extension command \"/hello\" cannot be queued. Use prompt() or execute the command when not streaming."
+    );
+    send(
+        &mut stdin,
+        &[json!({"id": "steer", "type": "steer", "message": "/goodbye"})],
+    )
+    .await;
+    let steered = answers(&mut lines, 1).await;
+    assert_eq!(
+        steered[0].1["data"]["disposition"], "queued",
+        "{:?}",
+        steered[0]
     );
     assert_eq!(fixture.daemon.listings.load(Ordering::SeqCst), 2);
 

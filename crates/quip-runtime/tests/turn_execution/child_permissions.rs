@@ -49,7 +49,7 @@ pub(super) fn last_result(request: &Value) -> String {
         .rev()
         .find(|message| message["role"] == "tool")
         .unwrap_or_else(|| panic!("expected a tool result: {request}"));
-    content_text(&result["content"])
+    super::without_delimiters(&content_text(&result["content"]))
 }
 
 /// The texts of the results a request carries for the calls its model
@@ -67,7 +67,7 @@ fn call_results(request: &Value) -> Vec<String> {
     messages
         .iter()
         .filter(|message| message["role"] == "tool" && !mail.contains(&&message["tool_call_id"]))
-        .map(|message| content_text(&message["content"]))
+        .map(|message| super::without_delimiters(&content_text(&message["content"])))
         .collect()
 }
 

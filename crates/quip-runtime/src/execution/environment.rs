@@ -5,9 +5,10 @@
 
 use crate::{
     EnvironmentStore,
-    execution::{Supervisor, goals, protocol, store_error},
+    execution::{Supervisor, agents::PAGE, goals, protocol, store_error},
     journal::JournalHandle,
 };
+use quip_store::{BindingProblem, StoreError};
 use quip_types::*;
 use std::path::{Path, PathBuf};
 
@@ -193,11 +194,12 @@ impl Supervisor {
     /// Commit a checked refresh or override, then let what it fixed run
     /// again: goals of the chat and of each descendant it changed that were
     /// blocked on a missing directory or unusable snapshot are re-evaluated,
-    /// and the agent scheduler looks again at chats it skipped. A repeated
-    /// request does the same, since a lost reply or a crash may have kept the
-    /// first one from finishing this. Once the change has committed, the
-    /// reply is its receipt: a goal that cannot be re-evaluated is logged and
-    /// never turns the reply into a refusal.
+    /// agents among them paused because their chat could not run resume
+    /// once it can, and the agent scheduler looks again at chats it skipped.
+    /// A repeated request does the same, since a lost reply or a crash may
+    /// have kept the first one from finishing this. Once the change has
+    /// committed, the reply is its receipt: a goal that cannot be
+    /// re-evaluated is logged and never turns the reply into a refusal.
     pub(super) async fn change_binding(
         &mut self,
         request: CommandRequest,
@@ -215,22 +217,34 @@ impl Supervisor {
         {
             let mut changed = descendants.clone();
             changed.push(session.id);
-            self.reevaluate_binding_blocks(changed).await;
+            self.binding_skips
+                .retain(|(session, _)| !changed.contains(session));
+            self.reevaluate_binding_blocks(changed.clone()).await;
+            for id in changed {
+                self.retry_environment_pause(id).await;
+            }
             self.notify_agent_scheduler();
         }
         Ok(ServerResult::Command(Box::new(execution.outcome)))
     }
 
-    /// Let goals blocked on their chat's directory or snapshot run again once
-    /// the chat could run: the directory or snapshot came back, as on a
-    /// remounted volume, or a change bound the chat while no executing daemon
-    /// saw it, such as one committed by a daemon without a model, an import
-    /// or a migration. This runs when the daemon starts and then every
-    /// [`BINDING_RECHECK_MS`] while such a goal stays blocked. It makes the
-    /// check a goal's admission makes, so a chat that still cannot run keeps
-    /// its block and nothing is written for it.
+    /// Let goals blocked on their chat's directory or snapshot, and agents
+    /// paused because their chat could not run, run again once the chat
+    /// could run: the directory or snapshot came back, as on a remounted
+    /// volume or a worktree restored by hand, or a change bound the chat
+    /// while no executing daemon saw it, such as one committed by a daemon
+    /// without a model, an import or a migration. This runs when the daemon
+    /// starts and then every [`BINDING_RECHECK_MS`] while such a goal stays
+    /// blocked or such an agent stays paused. It makes the check a turn's
+    /// admission makes, so a chat that still cannot run keeps its block or
+    /// pause and nothing is written for it, unless its problem changed.
     pub(super) async fn recheck_binding_blocks(&mut self) {
         self.binding_recheck_at = None;
+        self.recheck_blocked_goals().await;
+        self.recheck_paused_agents().await;
+    }
+
+    async fn recheck_blocked_goals(&mut self) {
         let blobs = self.blobs.clone();
         let blocked = match self
             .journal
@@ -288,8 +302,121 @@ impl Supervisor {
         }
     }
 
-    /// Check goals blocked on their chat's directory or snapshot again in
-    /// [`BINDING_RECHECK_MS`], unless a check is due sooner.
+    async fn recheck_paused_agents(&mut self) {
+        let mut after = None;
+        loop {
+            let page = match self
+                .journal
+                .call(move |store| store.environment_paused_agents(after, PAGE))
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    eprintln!(
+                        "quip: agents paused because their chat could not run could not be listed ({:?})",
+                        error.code()
+                    );
+                    self.arm_binding_recheck();
+                    return;
+                }
+            };
+            let Some(last) = page.last().copied() else {
+                return;
+            };
+            after = Some(last);
+            for id in page {
+                if self.retry_environment_pause(id).await {
+                    self.arm_binding_recheck();
+                }
+            }
+        }
+    }
+
+    /// Check whether the agent `id`, paused because its chat could not run,
+    /// can run now, and resume it if it can; the scheduler then starts the
+    /// turn it waits for. The check first looks only at the metadata of the
+    /// snapshot file and the directory, and makes the turn's full
+    /// preparation, which reads the snapshot, only once both exist or when
+    /// the directory alone is missing for an agent paused for something
+    /// else. A chat that still cannot run keeps its pause, and a problem that
+    /// changed is recorded with a new notice to the parent. Returns whether
+    /// it stays paused for this reason. A failure is logged by chat and error
+    /// kind, and the agent stays paused for the next check.
+    async fn retry_environment_pause(&mut self, id: AgentId) -> bool {
+        let read = self
+            .journal
+            .call(move |store| match store.get_agent(id) {
+                Ok(agent) => Ok(Some((agent, store.get_session(id)?))),
+                Err(StoreError::NotFound { .. }) => Ok(None),
+                Err(error) => Err(error),
+            })
+            .await;
+        let (agent, session) = match read {
+            Ok(Some((agent, session))) if agent.paused_by() == Some(PauseCause::Environment) => {
+                (agent, session)
+            }
+            Ok(_) => return false,
+            Err(error) => {
+                eprintln!(
+                    "quip: agent {id} could not be read to check its directory and snapshot ({:?})",
+                    error.code()
+                );
+                return true;
+            }
+        };
+        let problem = match stat_problem(&self.quip_paths.state, &session) {
+            // The preparation checks the snapshot before the directory, so a
+            // snapshot problem the metadata shows is the one it would find.
+            Some(problem @ BindingProblem::Environment(_)) => Some(problem),
+            // A missing directory the pause already names needs no read of
+            // the snapshot.
+            Some(problem) if agent.reason.as_deref() == Some(problem.reason().as_str()) => {
+                Some(problem)
+            }
+            _ => match self.prepare_execution(session) {
+                Ok(_) => None,
+                Err(error) => error.detail.as_ref().and_then(BindingProblem::from_detail),
+            },
+        };
+        if let Some(problem) = problem {
+            // The same problem again changes nothing.
+            if agent.reason.as_deref() == Some(problem.reason().as_str()) {
+                return true;
+            }
+            if let Err(error) = self.pause_for_environment(&agent, problem).await {
+                eprintln!(
+                    "quip: the pause of agent {id} could not record its problem ({:?})",
+                    error.code()
+                );
+            }
+            return true;
+        }
+        // Another refusal is the scheduler's to handle once the agent is
+        // pending again, as for any pending agent.
+        match self
+            .journal
+            .call(move |store| store.resume_agent_after_environment(id, crate::now_ms()))
+            .await
+        {
+            Ok(resumed) => {
+                if resumed.is_some() {
+                    self.notify_agent_scheduler();
+                }
+                false
+            }
+            Err(error) => {
+                eprintln!(
+                    "quip: agent {id} could not be resumed after its directory and snapshot could be used ({:?})",
+                    error.code()
+                );
+                true
+            }
+        }
+    }
+
+    /// Check goals blocked on their chat's directory or snapshot, and agents
+    /// paused for it, again in [`BINDING_RECHECK_MS`], unless a check is due
+    /// sooner.
     pub(super) fn arm_binding_recheck(&mut self) {
         self.binding_recheck_at
             .get_or_insert(crate::now_ms().saturating_add(BINDING_RECHECK_MS));
@@ -299,6 +426,25 @@ impl Supervisor {
 /// How long a goal blocked on its chat's directory or snapshot waits before
 /// the daemon checks again whether the chat could run.
 pub(super) const BINDING_RECHECK_MS: TimestampMs = 30_000;
+
+/// What the metadata of `session`'s snapshot file and directory show that
+/// keeps its chat from running, in the order a turn's preparation checks
+/// them, without reading the snapshot. A snapshot that exists may still be
+/// one the preparation cannot use.
+fn stat_problem(state: &Path, session: &Session) -> Option<BindingProblem> {
+    let Some(environment) = session.environment else {
+        return Some(BindingProblem::Environment(EnvironmentProblem::NotBound));
+    };
+    if let Err(error) = EnvironmentStore::check_file(state, environment) {
+        return Some(BindingProblem::Environment(EnvironmentStore::problem(
+            &error,
+        )));
+    }
+    let cwd = Path::new(session.effective_cwd());
+    (!cwd.is_absolute() || !cwd.is_dir()).then(|| BindingProblem::MissingDirectory {
+        path: session.effective_cwd().to_owned(),
+    })
+}
 
 /// The refusal for a chat whose snapshot cannot be used. It names the
 /// recovery and never a variable or value.

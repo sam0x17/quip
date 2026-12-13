@@ -16,6 +16,7 @@
 //! unless `auto_probe = "off"`, a measurement repeated spills made suspect.
 
 use super::{
+    listing::wrap,
     models::grouped,
     settings::{CHECKED, UNCHECKED, checkbox, hint, push_choices, push_text},
     tree::summary::progress_row,
@@ -27,7 +28,7 @@ use quip_types::{
     CapacityStart, CapacityStatus, CapacitySummary, CapacityTrigger, EngineBackend, MemoryMode,
 };
 use ratatui::{
-    style::Modifier,
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 use std::path::{Path, PathBuf};
@@ -432,29 +433,22 @@ impl Probe {
         {
             return;
         }
-        let idle = if status.auto_probe == AutoProbe::Idle {
-            " The daemon measures it once nothing has run for 10 minutes;"
+        // One row at 120 columns and two at 80; `/probe` opens the plan,
+        // which says how long the probe may take and what it interrupts.
+        let measure = if status.auto_probe == AutoProbe::Idle {
+            "Daemon probes after 10 idle min; /probe now"
         } else {
-            ""
+            "/probe measures it"
         };
         self.banner_key = Some(BannerKey::Offer(generation.clone()));
-        let now = if idle.is_empty() { "" } else { " now" };
-        let probe = duration(status.backend, current.gpus.len());
+        let minutes = ProbeTime::of(status.backend, current.gpus.len()).typical_minutes;
+        let tokens = grouped(current.context_tokens);
         self.banner = Some(match provisional(current) {
             Some((_, measured_on)) => format!(
-                "This host's capacity is not measured on {}: chats use a provisional {}-token \
-                 context measured on {measured_on}.{idle} /probe measures it{now} ({probe}).",
-                if current.gpus.len() > 1 {
-                    format!("its {} GPUs", current.gpus.len())
-                } else {
-                    "the GPUs it uses now".to_owned()
-                },
-                grouped(current.context_tokens),
+                "Provisional {tokens}-token context from {measured_on}. {measure} (about {minutes} min)."
             ),
             None => format!(
-                "This host's capacity is not measured: chats use a conservative {}-token \
-                 context.{idle} /probe measures it{now} ({probe}).",
-                grouped(current.context_tokens),
+                "Capacity not measured: conservative {tokens}-token context. {measure} (about {minutes} min)."
             ),
         });
     }
@@ -897,7 +891,7 @@ fn compacting(open_chat: Option<OpenChat<'_>>, limit: u64) -> String {
 /// `CompactionPolicy::for_capacity` sets it: the window less a reserve of a
 /// quarter of it, at most 65,536 tokens, and at least the output it allows,
 /// an eighth of the window up to 32,768 tokens.
-fn compaction_trigger(window: u64) -> u64 {
+pub(super) fn compaction_trigger(window: u64) -> u64 {
     if window < 2 {
         return 0;
     }
@@ -1006,21 +1000,39 @@ fn joined(labels: &[String]) -> String {
     }
 }
 
-/// How long a probe takes on `backend` with its model on `gpus` GPUs:
-/// llama.cpp split across several takes longer.
-fn duration(backend: EngineBackend, gpus: usize) -> String {
-    match backend {
-        EngineBackend::LlamaCpp if gpus > 1 => {
-            "about 7 minutes, 80 seconds more if the weights are read from disk, at most 40 \
-             minutes"
+/// How long a probe stops the model on a backend, as the daemon's plan
+/// says it: the banner gives the usual minutes, the `/probe` plan all of it.
+struct ProbeTime {
+    /// The minutes a probe usually takes.
+    typical_minutes: u64,
+    /// What follows `about N minutes` in the plan.
+    bounds: &'static str,
+}
+
+impl ProbeTime {
+    fn of(backend: EngineBackend, gpus: usize) -> Self {
+        match backend {
+            EngineBackend::LlamaCpp if gpus > 1 => Self {
+                typical_minutes: 7,
+                bounds: "80 seconds more if the weights are read from disk, at most 40 minutes",
+            },
+            EngineBackend::LlamaCpp => Self {
+                typical_minutes: 2,
+                bounds: "80 seconds more if the weights are read from disk, at most 20 minutes",
+            },
+            _ => Self {
+                typical_minutes: 8,
+                bounds: "usually under 20, at most 45",
+            },
         }
-        EngineBackend::LlamaCpp => {
-            "about 2 minutes, 80 seconds more if the weights are read from disk, at most 20 \
-             minutes"
-        }
-        _ => "about 8 minutes, usually under 20, at most 45",
     }
-    .to_owned()
+}
+
+/// How long a probe takes on `backend`: `about 8 minutes, usually under 20,
+/// at most 45` on a Mac.
+fn duration(backend: EngineBackend, gpus: usize) -> String {
+    let time = ProbeTime::of(backend, gpus);
+    format!("about {} minutes, {}", time.typical_minutes, time.bounds)
 }
 
 fn capitalized(text: &str) -> String {
@@ -1065,7 +1077,16 @@ fn clock(seconds: u64) -> String {
 pub(super) fn banner_rows(text: &str, width: u16) -> Vec<Line<'static>> {
     let muted = role("muted");
     let mut rows = Vec::new();
-    push_text(&mut rows, text, " ", width, role("warning"));
+    // Rows break between words, after a one-column margin on each side.
+    let body = usize::from(width).saturating_sub(2).max(1);
+    for line in safe_text(text).lines() {
+        for row in wrap(&[Span::raw(line.to_owned())], body, Style::default()) {
+            rows.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(row.to_string(), role("warning")),
+            ]));
+        }
+    }
     rows.push(Line::from(vec![
         Span::raw(" "),
         Span::styled("/probe", muted),

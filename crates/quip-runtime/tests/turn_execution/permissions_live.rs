@@ -157,7 +157,7 @@ pub(super) fn permissions_section(patch: &SystemPatch) -> Option<Option<&str>> {
         .sections
         .iter()
         .find(|(name, _)| name == "agent_permissions")
-        .map(|(_, text)| text.as_deref())
+        .map(|(_, text)| text.as_ref().map(|text| text.as_inline().unwrap()))
 }
 
 /// The first patch described research settings, and the last widened the
@@ -612,6 +612,7 @@ pub(super) fn configure_external_tools(fixture: &Fixture, store: &SettingsStore)
             args: vec!["-c".into(), SERVER.into()],
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
+            connection_scope: Default::default(),
         },
     );
     let mut extension = ExtensionSettings::new("/bin/sh");

@@ -24,7 +24,7 @@ use crate::{
 use quip_runtime::RuntimePaths;
 use quip_types::{
     Appearance, DiagnosticSeverity, McpReload, ResourceCollision, ResourceDiagnostic,
-    ResourceReload, ResourceScope, SessionId, TurnPhase,
+    ResourceReload, ResourceScope, SessionId, TurnPhase, UiPreferences,
 };
 use ratatui::text::Line;
 use std::{path::PathBuf, sync::Arc};
@@ -53,6 +53,10 @@ pub(crate) struct ClientLoad {
     /// The saved appearance with its theme setting, or `None` when the
     /// settings could not be read, which keeps the current one.
     pub(crate) appearance: Option<Appearance>,
+    /// The saved `[ui]`, or `None` when the settings could not be read,
+    /// which keeps the values in use. `/reload` applies it with
+    /// [`App::reload_ui`].
+    pub(crate) ui: Option<UiPreferences>,
     /// The keybinding file read again.
     pub(crate) keybindings: Keybindings,
     /// The theme files loaded again, in precedence order.
@@ -90,6 +94,7 @@ impl ClientLoad {
     /// read, and the presentation files `loaded` with them.
     pub(crate) fn new(settings: Option<Snapshot>, loaded: presentation::Loaded) -> Self {
         Self {
+            ui: settings.as_ref().map(|settings| settings.preferences.ui),
             appearance: settings.map(|settings| settings.draft.appearance),
             keybindings: loaded.keybindings,
             resources: theme_resources(&loaded.themes),
@@ -378,6 +383,12 @@ impl App {
             // The keybinding file read again. A file that cannot be read
             // keeps the keymap in use.
             self.apply_keybindings(client.keybindings);
+            // The saved `[ui]`, with what the terminal can show under its
+            // `[ui.terminal]`, so the theme below draws with its 24-bit
+            // color.
+            if let Some(ui) = client.ui {
+                self.reload_ui(ui);
+            }
             // The theme files and the saved setting read again, with
             // `--use-theme` kept, and the terminal asked for its colors
             // again, keeping those it reported before.
@@ -419,6 +430,10 @@ impl App {
                     self.status = QUEUE_BUSY.into();
                 }
             }
+            // Resources that changed since the folder's decision wait for
+            // review, which the trust question asks about.
+            self.trust_reloaded(session_id);
+            self.send_trust_reads(actions);
         }
     }
 
@@ -433,7 +448,7 @@ impl App {
             && self.delete_dialog.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
-            && self.models.modal.is_none()
+            && !self.models.shown()
             && self.settings.is_none()
             && (self.tree.is_none() || self.branch_summary_working())
     }

@@ -218,12 +218,14 @@ impl Executor {
             Some(clock) => clock.sleep(delay),
             None => Box::pin(tokio::time::sleep(delay)),
         };
+        let wait = perf::span(perf::Kind::RetryWait);
         tokio::select! {
             biased;
             _ = stop.cancelled() => {}
             _ = wait_for_engine_revoke(revoked.as_ref()) => {}
             _ = sleep => {}
         }
+        wait.end(!stop.is_cancelled() && !revoked.as_ref().is_some_and(Cancellation::is_cancelled));
         if cancellation.is_cancelled() {
             return self.pause(lease, RETRY_CANCELLED_REASON).await.map(Some);
         }

@@ -769,14 +769,32 @@ fn a_receipt_from_host_fingerprint_v1_reads_as_stale_with_the_host_named() {
 
 #[test]
 fn managed_profiles_name_their_presets_and_installed_tier() {
-    let omlx = omlx_target(None, None, 1);
+    let host = HostFacts {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        platform: host::PlatformFacts::Linux(host::LinuxFacts::default()),
+    };
+    let gpus = GpuFacts::default();
+    let omlx = CapacityTarget::omlx_with_maximum(
+        &ManagedOmlxSettings::new("/fixture/python".into()),
+        1,
+        &host,
+    )
+    .unwrap();
     let revision: Vec<&str> = omlx.profile.backend_revision.split(' ').collect();
     assert_eq!(revision.len(), 3, "{revision:?}");
     assert_eq!(revision[0], crate::engine::omlx::OMLX_VERSION);
     assert_eq!(revision[1].len(), 16);
     assert!(revision[2].starts_with("preset:") && revision[2].len() == "preset:".len() + 8);
 
-    let llama = llama_target(None);
+    let llama = CapacityTarget::llama(
+        &ManagedLlamaSettings::default(),
+        setup_tier(),
+        &host,
+        false,
+        &gpus,
+    )
+    .unwrap();
     let revision: Vec<&str> = llama.profile.backend_revision.split(' ').collect();
     assert_eq!(
         revision[0],
@@ -805,14 +823,9 @@ fn managed_profiles_name_their_presets_and_installed_tier() {
         },
     };
     let changed = |tier| {
-        let target = CapacityTarget::llama(
-            &ManagedLlamaSettings::default(),
-            tier,
-            &HostFacts::detect(),
-            false,
-            &GpuFacts::default(),
-        )
-        .unwrap();
+        let target =
+            CapacityTarget::llama(&ManagedLlamaSettings::default(), tier, &host, false, &gpus)
+                .unwrap();
         ProfileChanges::between(&target.profile, &llama.profile, llama.instances).to_string()
     };
     assert_eq!(changed(other_tier), "backend revision and weights tier");
@@ -829,16 +842,12 @@ fn managed_profiles_name_their_presets_and_installed_tier() {
     };
     let (_root, config) = state();
     assert_eq!(
-        CapacityTarget::for_settings(&settings, &config).unwrap(),
+        CapacityTarget::for_settings_on(&settings, &host, &gpus).unwrap(),
         llama
     );
     // Without verified weights the installation names the same tier.
-    let paths = crate::RuntimePaths {
-        state: config.clone(),
-        config,
-    };
     assert_eq!(
-        CapacityTarget::for_installation(&settings, &paths).unwrap(),
+        CapacityTarget::for_installation_on(&settings, &config, &host, &gpus).unwrap(),
         llama
     );
 }

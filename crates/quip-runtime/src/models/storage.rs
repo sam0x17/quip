@@ -1,0 +1,195 @@
+//! Where a curated model's files go and how they are checked, shared by
+//! `quip model download`, `quip setup`, `/settings` staging and the
+//! daemon's install jobs, so every path chooses, locks and verifies the same
+//! directory the same way. The lock is [`SettingsStore::lock_model_download`]
+//! (`model-<id>.lock` in the config directory), and the receipt is the one
+//! [`platform_weights`] writes.
+
+use crate::settings::{Settings, SettingsError, SettingsStore};
+use quip_models::{
+    catalog::{CatalogEntry, MODEL_CATALOG, ModelVariant},
+    download::DownloadError,
+};
+use std::{
+    fs::{self, DirBuilder, File},
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Component, Path, PathBuf},
+};
+
+/// The pinned files a curated model downloads on this operating system.
+#[cfg(target_os = "linux")]
+pub use quip_models::catalog::linux_download_manifest as platform_manifest;
+/// The pinned files a curated model downloads on this operating system.
+#[cfg(not(target_os = "linux"))]
+pub use quip_models::catalog::mac_download_manifest as platform_manifest;
+
+/// The receipts of this operating system's model files.
+#[cfg(target_os = "linux")]
+pub use crate::engine::llama_weights as platform_weights;
+/// The receipts of this operating system's model files.
+#[cfg(not(target_os = "linux"))]
+pub use crate::engine::omlx as platform_weights;
+
+/// Why a model directory cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
+    #[error(transparent)]
+    Download(#[from] DownloadError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("model destination overlaps the location for {0}")]
+    Overlap(&'static str),
+}
+
+/// The name of `entry` on this operating system.
+pub fn model_name(entry: &CatalogEntry) -> &'static str {
+    if cfg!(target_os = "linux") {
+        linux_model_name(entry)
+    } else {
+        entry.name
+    }
+}
+
+/// The name of `entry`'s Q3_K_M GGUF files, which Linux downloads.
+pub fn linux_model_name(entry: &CatalogEntry) -> &'static str {
+    match entry.variant {
+        ModelVariant::Abliterated => "Qwen4 35B A3B Uncensored (Q3_K_M)",
+        ModelVariant::Standard => "Qwen4 35B A3B Standard (Q3_K_M)",
+    }
+}
+
+/// The directory `model` downloads into, and the settings it was chosen
+/// under: the settings file as it is when the download starts, with any
+/// override saved into it, or the defaults without one. `override_path`
+/// must be absolute. A directory whose files already match their receipt is
+/// returned as the receipt names it; any other is created private to this
+/// user. Callers hold the model's lock.
+pub fn model_destination(
+    store: &SettingsStore,
+    config: &Path,
+    model: &CatalogEntry,
+    override_path: Option<&Path>,
+) -> Result<(PathBuf, Settings), StorageError> {
+    if override_path.is_some_and(|path| !path.is_absolute()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the model directory must be an absolute path",
+        )
+        .into());
+    }
+    // An unrelated settings edit may win the first write. Re-read its fields
+    // and validate the destination against the new snapshot before saving.
+    for _ in 0..4 {
+        let snapshot = match store.load() {
+            Ok(snapshot) => Some(snapshot),
+            Err(SettingsError::Missing) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut settings = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.settings.clone())
+            .unwrap_or_default();
+        let selected = match override_path {
+            Some(path) => path.to_owned(),
+            None => settings.model_storage.destination(config, model.id)?,
+        };
+        check_model_destination(&settings, config, model.id, &selected)?;
+
+        let selected = match platform_weights::verified_model_path(config, model.id, &selected) {
+            Ok(verified) => verified,
+            Err(_) => prepare_destination(&selected)?,
+        };
+        if override_path.is_none()
+            || settings.model_storage.locations.get(model.id) == Some(&selected)
+        {
+            return Ok((selected, settings));
+        }
+        settings
+            .model_storage
+            .locations
+            .insert(model.id.into(), selected.clone());
+        let result = match snapshot {
+            Some(snapshot) => store.update(&snapshot.stamp, settings),
+            None => store.initialize(settings),
+        };
+        match result {
+            Ok(saved) => return Ok((selected, saved.settings)),
+            Err(SettingsError::AlreadyExists | SettingsError::Conflict) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(SettingsError::Conflict.into())
+}
+
+/// Refuse a directory for `model` that contains, or lies inside, another
+/// curated model's directory under `settings`.
+pub fn check_model_destination(
+    settings: &Settings,
+    config: &Path,
+    model: &str,
+    destination: &Path,
+) -> Result<(), StorageError> {
+    let selected_location = existing_location(destination)?;
+    for other in MODEL_CATALOG.iter().filter(|entry| entry.id != model) {
+        let other_path = existing_location(&settings.model_storage.destination(config, other.id)?)?;
+        if selected_location.starts_with(&other_path) || other_path.starts_with(&selected_location)
+        {
+            return Err(StorageError::Overlap(other.id));
+        }
+    }
+    Ok(())
+}
+
+/// `path` with its existing part resolved, links included, and the missing
+/// rest appended as written.
+pub fn existing_location(path: &Path) -> io::Result<PathBuf> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(existing) {
+            Ok(mut canonical) => {
+                canonical.extend(missing.into_iter().rev());
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(existing.file_name().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "unusable model directory path")
+                })?);
+                existing = existing.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Create `path` as a directory only this user can use, or check that it is
+/// one, and return its canonical path.
+pub fn prepare_destination(path: &Path) -> Result<PathBuf, DownloadError> {
+    if path.as_os_str().is_empty() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(DownloadError::UnsafeDestination(
+            "expected a nonempty directory path without parent traversal",
+        ));
+    }
+    let path: PathBuf = path.components().collect();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(DownloadError::UnsafeDestination(
+            "download destination must be a private directory owned by the current user",
+        ));
+    }
+    let path = fs::canonicalize(path)?;
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(path)
+}

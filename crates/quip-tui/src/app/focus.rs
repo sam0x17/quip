@@ -107,7 +107,7 @@ impl App {
             && !self.switching
             && self.search.is_none()
             && self.settings.is_none()
-            && self.models.modal.is_none()
+            && !self.models.shown()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.delete_dialog.is_none()

@@ -15,8 +15,8 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
-    ChatModelState, CheckLevel, ExternalProviderId, ProviderAuth, ProviderCheckReport,
-    ProviderState, ProviderStatus, SessionId, fuzzy::fuzzy_filter,
+    ChatModelState, CheckLevel, ExternalProviderId, PlanUsage, ProviderAuth, ProviderCheckReport,
+    ProviderState, ProviderStatus, ProviderTransport, SessionId, fuzzy::fuzzy_filter,
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -134,6 +134,10 @@ fn filtered<'a>(providers: &[&'a ProviderStatus], query: &str) -> Vec<&'a Provid
 /// ` • off in settings`, and a short problem for one Quip can't use.
 fn suffix(status: &ProviderStatus) -> Vec<Span<'static>> {
     let muted = role("muted");
+    // A CLI query still running is a short state, not a problem.
+    if status.is_checking() {
+        return vec![Span::styled(checking_label(&status.code), muted)];
+    }
     match status.state {
         ProviderState::Ready => {
             let mut variables: Vec<&str> = Vec::new();
@@ -177,6 +181,15 @@ fn suffix(status: &ProviderStatus) -> Vec<Span<'static>> {
             Span::styled(" • ", muted),
             Span::styled("status unknown to this Quip", role("warning")),
         ],
+    }
+}
+
+/// The suffix of a provider whose status waits on a CLI query.
+pub(super) fn checking_label(code: &str) -> &'static str {
+    if code.ends_with(".checking_login") {
+        " • checking login…"
+    } else {
+        " • checking the CLI…"
     }
 }
 
@@ -227,6 +240,9 @@ fn problem(code: &str) -> Option<&'static str> {
         "codex.provider_invalid" => "provider configuration is invalid",
         "codex.base_url_invalid" => "provider's base URL isn't an http(s) URL",
         "codex.no_models" => "no model Quip can drive",
+        "codex.pipe_version" => "Codex version the pipe won't use",
+        "codex.pipe_calibration_failed" => "Codex version failed Quip's calibration",
+        "codex.pipe_calibration_unfinished" => "Codex version not calibrated yet",
         _ => return None,
     })
 }
@@ -279,8 +295,20 @@ fn status_phrase(status: &ProviderStatus) -> String {
     } else {
         status.code.as_str()
     };
+    if status.is_checking() {
+        return format!("checking ({code})");
+    }
     match status.state {
         ProviderState::Ready => {
+            if let Some(transport) = &status.transport {
+                let usage = transport
+                    .plan_usage
+                    .as_ref()
+                    .and_then(PlanUsage::label)
+                    .map(|label| format!(", {label}"))
+                    .unwrap_or_default();
+                return format!("ready: {} via {}{usage}", transport.login, status.endpoint);
+            }
             let credential = if status.credentials.is_empty() {
                 "no credential".to_owned()
             } else {
@@ -294,6 +322,16 @@ fn status_phrase(status: &ProviderStatus) -> String {
         ProviderState::Disabled => format!("not configured ({code})"),
         ProviderState::Unavailable => format!("unavailable ({code})"),
         ProviderState::Unknown => "status unknown to this version of Quip".into(),
+    }
+}
+
+/// A login through a transport, with the plan usage it draws on once the
+/// provider reported it: `ChatGPT login (plus), plan 12%/40%` (CP §11.3).
+/// The footer keeps its fixed fields, so `/login` and `/model` carry it.
+pub(super) fn transport_login(transport: &ProviderTransport) -> String {
+    match transport.plan_usage.as_ref().and_then(PlanUsage::label) {
+        Some(usage) => format!("{}, {usage}", transport.login),
+        None => transport.login.clone(),
     }
 }
 
@@ -539,7 +577,7 @@ impl App {
         if self.delete_dialog.is_some()
             || self.import_prompt.is_some()
             || self.rename_dialog.is_some()
-            || self.models.modal.is_some()
+            || self.models.shown()
             || self.settings.is_some()
             || self.screen != Screen::Chat
         {

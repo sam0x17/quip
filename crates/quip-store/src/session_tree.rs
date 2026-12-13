@@ -306,6 +306,7 @@ pub(super) fn fork(c: &Connection, fork: Fork<'_>, now: TimestampMs) -> Result<C
     )?;
     copy_path(c, source.id, id, branch_id, head, now)?;
     chat_models::copy(c, source.id, id)?;
+    chat_tools::copy(c, source.id, id)?;
     Ok(result)
 }
 

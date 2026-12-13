@@ -61,7 +61,8 @@ impl Worker {
         let draft = match self.tree_draft(request.session_id, request.node_id).await {
             Ok(draft) => draft,
             Err(error) => {
-                self.summary_update(false, id, SummaryUpdate::Failed(error.to_string()))
+                let message = self.said(&error).await;
+                self.summary_update(false, id, SummaryUpdate::Failed(message))
                     .await;
                 return Ok(());
             }
@@ -114,6 +115,15 @@ impl Worker {
         let compaction = matches!(job.request, SummaryRequest::Compaction(_));
         let response = match self.ask(job.request.action(action)).await {
             Ok(reply) => Ok(reply),
+            // A daemon that drains to stop took nothing; the job ends with
+            // what the service is doing, and can be started again.
+            Err(error)
+                if action == SummaryAction::Start
+                    && self.is_outage(&error)
+                    && matches!(error, TuiError::Runtime(RuntimeError::Remote(_))) =>
+            {
+                Err(self.away(&error).await.unwrap_or_default())
+            }
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if action == SummaryAction::Start || error.code != ErrorCode::Busy =>
             {

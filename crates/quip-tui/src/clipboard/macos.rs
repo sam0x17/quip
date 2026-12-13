@@ -159,6 +159,27 @@ mod tests {
 
     #[test]
     fn native_appkit_reads_file_image_text_and_tiff_from_a_private_board() {
+        // AppKit returns a null private board without a login session.
+        // An SSH connection alone says nothing about the desktop. Only
+        // skip if loginwindow owns the console and there is no GUI domain
+        // for this user. Unexpected lookup failures must surface.
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata("/dev/console").unwrap().uid() == 0 {
+            let uid = rustix::process::getuid().as_raw();
+            let domain = std::process::Command::new("/bin/launchctl")
+                .args(["print", &format!("gui/{uid}")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            // launchctl exits 125 for a missing GUI domain on a headless Mac.
+            if domain.code() == Some(125) {
+                eprintln!(
+                    "Skipping private pasteboard test without a macOS window server session."
+                );
+                return;
+            }
+        }
         let board = NSPasteboard::pasteboardWithUniqueName();
         let ty = |name| NSString::from_str(name);
         let set = |format, bytes: &[u8]| {

@@ -53,6 +53,13 @@ impl From<&str> for Unapplied {
     }
 }
 
+/// Added to the message of a save that changes the default model on
+/// managed oMLX: the daemon reads the installed models again when it does
+/// not list the new one yet, and may start an engine generation that serves
+/// it, while the turns that wait for it say so.
+const DEFAULT_MODEL_SAVED: &str = " A chat without a model of its own moves to the new default \
+     once the engine serves it; a chat that chose a model keeps it.";
+
 pub(super) type RestFuture<'a> = Pin<Box<dyn Future<Output = Result<Rest, Unapplied>> + Send + 'a>>;
 
 impl EditSession {
@@ -83,23 +90,39 @@ impl EditSession {
             None
         };
         let reads_turn = matches!(turn, Some(Ok(true)));
-        // The display profile shows the saved compaction and default level,
-        // so the terminal reads it again from a daemon that reads them at
-        // each turn, as a turn starting now reads them.
+        // The display profile shows the saved compaction, default level and
+        // default model, so the terminal reads it again from a daemon that
+        // reads them at each turn, as a turn starting now reads them.
         let refresh = reads_turn
             && changed.iter().any(|change| {
                 matches!(change.path.split('.').next(), Some("context" | "thinking"))
+                    || change.path == "execution.model"
             });
         // Only `next_daemon_start` leaves wait for the rest, and the prompt
-        // and skills unless the daemon reads them at each turn.
-        let live = |change: &SettingsChange| applies_live(change, reads_turn);
+        // and skills unless the daemon reads them at each turn. Managed oMLX
+        // runs only on Apple silicon, so elsewhere its default model goes to
+        // the rest too, which refuses the engine.
+        let foreign_model = |change: &SettingsChange| {
+            !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                && change.path == "execution.model"
+                && change.class == ApplyClass::NextTurn
+        };
+        let live =
+            |change: &SettingsChange| applies_live(change, reads_turn) && !foreign_model(change);
         let restart = changed
             .iter()
-            .any(|change| change.class == ApplyClass::DaemonStart);
+            .any(|change| change.class == ApplyClass::DaemonStart || foreign_model(change));
         if !changed.is_empty() && !restart {
             let message = match turn {
                 None | Some(Ok(true)) => {
-                    Some(LiveChanges::new(&baseline, &candidate, &changed).saved())
+                    let mut message = LiveChanges::new(&baseline, &candidate, &changed).saved();
+                    if changed
+                        .iter()
+                        .any(|change| change.path == "execution.model")
+                    {
+                        message.push_str(DEFAULT_MODEL_SAVED);
+                    }
+                    Some(message)
                 }
                 // The save cannot say the prompt is in effect.
                 Some(Err(error)) => Some(format!("Settings saved. Application pending. {error}")),
@@ -108,6 +131,16 @@ impl EditSession {
             if let Some(message) = message {
                 control.begin_apply()?;
                 self.save_live(&baseline, &candidate).await?;
+                // A daemon from before the default model applied at the next
+                // turn lists it as waiting for a restart, which the rest
+                // applies as before.
+                if changed
+                    .iter()
+                    .any(|change| change.path == "execution.model")
+                    && self.daemon_restarts_for("execution.model").await
+                {
+                    return whole(rest(self, None, control).await);
+                }
                 let profile = if refresh {
                     current_profile(&self.paths).await
                 } else {
@@ -221,6 +254,8 @@ enum Group {
     Skills,
     Appearance,
     AutoUpdate,
+    /// `[retry]`, which a run reads at its next failed model request.
+    Retry,
     /// Goal recovery, which reads its setting when a daemon starts.
     Goals,
     /// A setting the editor does not show.
@@ -240,6 +275,7 @@ impl Group {
             (Some("skills"), _) => Self::Skills,
             (Some("appearance"), _) => Self::Appearance,
             (Some("auto_update"), None) => Self::AutoUpdate,
+            (Some("retry"), _) => Self::Retry,
             (Some("goals"), _) => Self::Goals,
             _ => Self::Other,
         }
@@ -255,6 +291,7 @@ impl Group {
             Self::Skills => ("Skill settings", "skill settings"),
             Self::Appearance => ("Appearance", "appearance"),
             Self::AutoUpdate => ("Automatic update setting", "automatic update setting"),
+            Self::Retry => ("Retry setting", "retry setting"),
             Self::Goals => ("Goal recovery setting", "goal recovery setting"),
             Self::Other => ("Settings", "settings"),
         }
@@ -285,6 +322,7 @@ impl LiveChanges {
             Group::Skills,
             Group::Appearance,
             Group::AutoUpdate,
+            Group::Retry,
             Group::Goals,
             Group::Other,
         ];
@@ -329,6 +367,7 @@ impl LiveChanges {
             (None, [Group::Agents]) => "Agent settings saved.".into(),
             (None, [Group::Appearance]) => "Appearance saved.".into(),
             (None, [Group::Lightpanda]) => "Lightpanda setting saved.".into(),
+            (None, [Group::Retry]) => "Retry setting saved.".into(),
             (None, [Group::Goals]) => {
                 "Settings saved. Goal recovery uses it at the next daemon start.".into()
             }

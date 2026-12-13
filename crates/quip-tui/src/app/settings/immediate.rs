@@ -11,8 +11,8 @@ use crate::{
     transcript::safe_text,
 };
 use quip_types::{
-    ChatModelChange, DoubleEscapeAction, QuietStartup, ReasoningLevel, SessionId, ThinkingLevel,
-    TreeFilterMode, TuiMode,
+    ChatModelChange, DefaultProjectTrust, DoubleEscapeAction, QuietStartup, ReasoningLevel,
+    SessionId, ThinkingLevel, TreeFilterMode, TuiMode,
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -35,29 +35,36 @@ pub(in crate::app) enum Setting {
     EditorPadding,
     AutocompleteMaxVisible,
     QuietStartup,
+    /// `default_project_trust`, which the daemon reads at each trust
+    /// check rather than this terminal.
+    DefaultProjectTrust,
     DoubleEscapeAction,
     TreeFilterMode,
     TuiMode,
 }
 
 impl Setting {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::AutoCompact,
         Self::BlockImages,
         Self::HideThinking,
         Self::EditorPadding,
         Self::AutocompleteMaxVisible,
         Self::QuietStartup,
+        Self::DefaultProjectTrust,
         Self::DoubleEscapeAction,
         Self::TreeFilterMode,
         Self::TuiMode,
     ];
 
-    /// The rows of the Terminal interface page, in order.
-    pub(super) const INTERFACE: [Self; 6] = [
+    /// The rows of the Terminal interface page, in order. Default project
+    /// trust sits between Quiet startup and Double Escape, where the
+    /// reference agent's settings list has it.
+    pub(super) const INTERFACE: [Self; 7] = [
         Self::EditorPadding,
         Self::AutocompleteMaxVisible,
         Self::QuietStartup,
+        Self::DefaultProjectTrust,
         Self::DoubleEscapeAction,
         Self::TreeFilterMode,
         Self::TuiMode,
@@ -78,6 +85,7 @@ impl Setting {
             Self::EditorPadding => "Editor padding",
             Self::AutocompleteMaxVisible => "Autocomplete rows",
             Self::QuietStartup => "Quiet startup",
+            Self::DefaultProjectTrust => "Default project trust",
             Self::DoubleEscapeAction => "Double Escape",
             Self::TreeFilterMode => "Tree filter",
             Self::TuiMode => "TUI mode",
@@ -99,6 +107,9 @@ impl Setting {
             Self::QuietStartup => {
                 "What a terminal shows when it starts: header only keeps the logo and key hints, and on shows no header. Applies from the next start."
             }
+            Self::DefaultProjectTrust => {
+                "Fallback behavior when no saved trust decision decides project trust"
+            }
             Self::DoubleEscapeAction => "What pressing Escape twice on an empty editor opens.",
             Self::TreeFilterMode => "The filter /tree opens with.",
             Self::TuiMode => {
@@ -114,6 +125,7 @@ impl Setting {
             Self::EditorPadding => &["0", "1", "2", "3"],
             Self::AutocompleteMaxVisible => &["3", "5", "7", "10", "15", "20"],
             Self::QuietStartup => &["true", "header", "false"],
+            Self::DefaultProjectTrust => &["ask", "always", "never"],
             Self::DoubleEscapeAction => &["tree", "fork", "none"],
             Self::TreeFilterMode => &["default", "no-tools", "user-only", "labeled-only", "all"],
             Self::TuiMode => &["regular", "fullscreen"],
@@ -126,6 +138,9 @@ impl Setting {
             (Self::QuietStartup, "false") => "off",
             (Self::QuietStartup, "header") => "header only",
             (Self::QuietStartup, "true") => "on",
+            (Self::DefaultProjectTrust, "ask") => "Ask",
+            (Self::DefaultProjectTrust, "always") => "Always trust",
+            (Self::DefaultProjectTrust, "never") => "Never trust",
             (Self::DoubleEscapeAction, "tree") => "open /tree",
             (Self::DoubleEscapeAction, "fork") => "open /fork",
             (Self::DoubleEscapeAction, "none") => "nothing",
@@ -143,6 +158,7 @@ impl Setting {
             Self::EditorPadding => "ui.editor_padding_x",
             Self::AutocompleteMaxVisible => "ui.autocomplete_max_visible",
             Self::QuietStartup => "ui.quiet_startup",
+            Self::DefaultProjectTrust => "default_project_trust",
             Self::DoubleEscapeAction => "ui.double_escape_action",
             Self::TreeFilterMode => "ui.tree_filter_mode",
             Self::TuiMode => "ui.tui_mode",
@@ -199,6 +215,14 @@ fn quiet_value(quiet: QuietStartup) -> &'static str {
     }
 }
 
+fn trust_value(policy: DefaultProjectTrust) -> &'static str {
+    match policy {
+        DefaultProjectTrust::Ask => "ask",
+        DefaultProjectTrust::Always => "always",
+        DefaultProjectTrust::Never => "never",
+    }
+}
+
 fn escape_value(action: DoubleEscapeAction) -> &'static str {
     match action {
         DoubleEscapeAction::Tree => "tree",
@@ -244,7 +268,7 @@ fn parse_mode(value: &str) -> TuiMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Shown {
     /// Each setting's saved form, in [`Setting::ALL`] order.
-    values: [String; 9],
+    values: [String; 10],
     /// `[thinking.models]`, as saved and as `/settings` changed it.
     pub(super) levels: BTreeMap<String, String>,
 }
@@ -261,6 +285,7 @@ impl Shown {
             Setting::EditorPadding => ui.editor_padding_x.to_string(),
             Setting::AutocompleteMaxVisible => ui.autocomplete_max_visible.to_string(),
             Setting::QuietStartup => quiet_value(ui.quiet_startup).into(),
+            Setting::DefaultProjectTrust => trust_value(preferences.default_project_trust).into(),
             Setting::DoubleEscapeAction => escape_value(ui.double_escape_action).into(),
             Setting::TreeFilterMode => filter_value(ui.tree_filter_mode).into(),
             Setting::TuiMode => mode_value(ui.tui_mode).into(),
@@ -718,7 +743,9 @@ impl App {
                 ui.tui_mode = parse_mode(value);
                 self.preference_writes.layout = Some(ui.tui_mode.into());
             }
-            Setting::BlockImages => {}
+            // The daemon reads these: images at the next model request, and
+            // the trust fallback at its next trust check.
+            Setting::BlockImages | Setting::DefaultProjectTrust => {}
         }
         self.apply_ui(ui);
     }
@@ -870,6 +897,9 @@ impl App {
                 {
                     let _ = actions.try_send(Action::ReadChatModels(session.id));
                 }
+                if write.target == Target::Setting(Setting::DefaultProjectTrust) {
+                    self.trust_policy_saved(actions);
+                }
             }
             Err(_) if write.quiet => {
                 if !queue
@@ -936,6 +966,9 @@ impl App {
         else {
             return Ok(false);
         };
+        if self.fullscreen {
+            self.release_images();
+        }
         terminal.switch_layout(mode)?;
         *layout = mode;
         *chat_layout = mode;

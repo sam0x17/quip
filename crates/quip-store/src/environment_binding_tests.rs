@@ -24,6 +24,7 @@ fn commands_saved_before_bindings_keep_their_receipts() {
                 cwd: "/project".into(),
                 name: "Chat".into(),
                 environment: Some(EnvironmentId::new()),
+                tools: None,
             }),
             1,
         )

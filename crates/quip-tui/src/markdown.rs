@@ -1,12 +1,17 @@
 //! Styled, bounded Markdown previews for the interactive transcript.
 
-use crate::{palette::role, transcript::safe_text};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+use crate::{
+    links::{self, RowLinks},
+    palette::role,
+    row_source::{RowSource, TableCell},
+    transcript::safe_text,
+};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::{cell::Cell, ops::Range};
+use std::{borrow::Cow, cell::Cell, collections::VecDeque, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -18,6 +23,9 @@ const MAX_TABLE_CELLS: usize = 256 * 1024;
 pub(crate) struct MarkdownOptions {
     preserve_source_markers: bool,
     text: Style,
+    /// The terminal draws OSC 8 links, so a link's text carries its target instead of the
+    /// target following it in parentheses.
+    hyperlinks: bool,
 }
 
 impl MarkdownOptions {
@@ -33,17 +41,38 @@ impl MarkdownOptions {
     pub(crate) fn text(self, text: Style) -> Self {
         Self { text, ..self }
     }
+
+    /// Whether the terminal draws OSC 8 links. With them, a link's rows record its text's
+    /// columns and target; without them, a link's target follows its text in parentheses unless
+    /// the text already shows it, as the upstream `Markdown` draws links where its terminal has
+    /// none.
+    pub(crate) fn hyperlinks(self, hyperlinks: bool) -> Self {
+        Self { hyperlinks, ..self }
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn render_markdown(
     text: &str,
     width: u16,
     style: Style,
     options: MarkdownOptions,
 ) -> Vec<Line<'static>> {
+    render_markdown_sourced(text, width, style, options).0
+}
+
+/// [`render_markdown`] with each row's [`RowSource`]: soft wraps join, and code fences, rules
+/// and table borders hold no source text, while a code block's indent, a quote's border and a
+/// list item's continuation indent are decoration.
+pub(crate) fn render_markdown_sourced(
+    text: &str,
+    width: u16,
+    style: Style,
+    options: MarkdownOptions,
+) -> (Vec<Line<'static>>, Vec<RowSource>) {
     let source = safe_text(text);
     if source.trim().is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let width = usize::from(width.max(1));
     let renderer = Renderer {
@@ -58,18 +87,34 @@ pub(crate) fn render_markdown(
     };
     let mut lines = match parse(&source) {
         Some(nodes) => renderer.blocks(&nodes, width, style, true),
-        None => wrap(vec![Span::styled(source, style.patch(options.text))], width),
+        None => wrap(
+            Cells::plain(Span::styled(source, style.patch(options.text))),
+            width,
+        ),
     };
     if lines.is_empty() {
         lines.push(Line::default());
     }
-    lines
+    (lines.lines, lines.sources)
 }
 
+#[derive(Clone)]
 struct Node<'a> {
     event: Event<'a>,
     range: Range<usize>,
     children: Vec<Node<'a>>,
+}
+
+impl Node<'_> {
+    /// The source in `range` drawn as text: what a bare URL leaves of a node it runs into. Text
+    /// is drawn from its source range, so the event holds none.
+    fn raw(range: Range<usize>) -> Self {
+        Self {
+            event: Event::Text(CowStr::Borrowed("")),
+            range,
+            children: Vec::new(),
+        }
+    }
 }
 
 fn parse(source: &str) -> Option<Vec<Node<'_>>> {
@@ -113,12 +158,136 @@ struct Renderer<'a> {
     escapes: Vec<usize>,
 }
 
-type Cells = Vec<Span<'static>>;
-type Rows = Vec<Line<'static>>;
+/// Inline text being laid out: its styled spans and, beside each, the target of the link its
+/// text belongs to.
+#[derive(Default)]
+struct Cells {
+    spans: Vec<Span<'static>>,
+    links: Vec<Option<Arc<str>>>,
+}
+
+impl Cells {
+    /// One span of text outside any link.
+    fn plain(span: Span<'static>) -> Self {
+        Self {
+            spans: vec![span],
+            links: vec![None],
+        }
+    }
+
+    fn push(&mut self, text: &str, style: Style) {
+        self.push_linked(text, style, None);
+    }
+
+    /// Add `text`, joining the last span when it has the same style and link.
+    fn push_linked(&mut self, text: &str, style: Style, link: Option<&Arc<str>>) {
+        if text.is_empty() {
+            return;
+        }
+        if let (Some(last), Some(last_link)) = (self.spans.last_mut(), self.links.last())
+            && last.style == style
+            && last_link.as_ref() == link
+        {
+            last.content.to_mut().push_str(text);
+            return;
+        }
+        self.spans.push(Span::styled(text.to_owned(), style));
+        self.links.push(link.cloned());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    fn append(&mut self, other: Self) {
+        self.spans.extend(other.spans);
+        self.links.extend(other.links);
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Span<'static>, Option<&Arc<str>>)> {
+        self.spans.iter().zip(self.links.iter().map(Option::as_ref))
+    }
+
+    /// The row these cells make, with the columns of its links.
+    fn into_row(self) -> (Line<'static>, RowLinks) {
+        let links = links::row_links(
+            self.spans
+                .iter()
+                .map(Span::width)
+                .zip(self.links.iter().map(Option::as_ref)),
+        );
+        (Line::from(self.spans), links)
+    }
+}
+
+/// Where inline text stands with respect to links.
+#[derive(Clone, Copy)]
+enum Within<'a> {
+    /// Outside links, where bare URLs and e-mail addresses become links.
+    Text,
+    /// In a link's text, which carries the link's target while the terminal draws links.
+    Link(Option<&'a Arc<str>>),
+}
+
+impl<'a> Within<'a> {
+    fn target(self) -> Option<&'a Arc<str>> {
+        match self {
+            Self::Text => None,
+            Self::Link(target) => target,
+        }
+    }
+}
+
+/// Rendered rows and where each one's text comes from.
+#[derive(Default)]
+struct Rows {
+    lines: Vec<Line<'static>>,
+    sources: Vec<RowSource>,
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// A row of source text from its first column.
+    fn push(&mut self, line: Line<'static>) {
+        self.push_with(line, RowSource::default());
+    }
+
+    fn push_with(&mut self, line: Line<'static>, source: RowSource) {
+        self.lines.push(line);
+        self.sources.push(source);
+    }
+
+    fn truncate(&mut self, rows: usize) {
+        self.lines.truncate(rows);
+        self.sources.truncate(rows);
+    }
+
+    fn append(&mut self, other: &mut Self) {
+        self.lines.append(&mut other.lines);
+        self.sources.append(&mut other.sources);
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&mut Line<'static>, &mut RowSource)> {
+        self.lines.iter_mut().zip(&mut self.sources)
+    }
+
+    /// Every row as one without source text.
+    fn synthetic(mut self) -> Self {
+        self.sources.fill(RowSource::SYNTHETIC);
+        self
+    }
+}
 
 impl Renderer<'_> {
     fn blocks(&self, nodes: &[Node<'_>], width: usize, style: Style, outer: bool) -> Rows {
-        let mut lines = Vec::new();
+        let mut lines = Rows::default();
         let mut previous = None;
         let mut trailing_comment = false;
         let mut leading_comment = false;
@@ -193,16 +362,18 @@ impl Renderer<'_> {
                 } else {
                     heading_style
                 };
-                let mut cells = Vec::new();
+                let mut cells = Cells::default();
                 if *level as usize >= 3 {
-                    push(
-                        &mut cells,
-                        &format!("{} ", "#".repeat(*level as usize)),
-                        heading_style,
-                    );
+                    cells.push(&format!("{} ", "#".repeat(*level as usize)), heading_style);
                 }
                 self.without_text(|| {
-                    self.append_inline(&node.children, heading_style, &mut cells, &mut false);
+                    self.append_inline(
+                        &node.children,
+                        heading_style,
+                        &mut cells,
+                        &mut false,
+                        Within::Text,
+                    );
                 });
                 wrap(cells, width)
             }
@@ -210,34 +381,50 @@ impl Renderer<'_> {
             Event::Start(Tag::BlockQuote(_)) => {
                 let quote = style.patch(role("mdQuote")).add_modifier(Modifier::ITALIC);
                 if width < 3 {
-                    return self.without_text(|| self.blocks(&node.children, width, quote, false));
+                    let mut lines =
+                        self.without_text(|| self.blocks(&node.children, width, quote, false));
+                    for (_, source) in lines.iter_mut() {
+                        source.quote = source.quote.saturating_add(1);
+                    }
+                    return lines;
                 }
                 let mut lines =
                     self.without_text(|| self.blocks(&node.children, width - 2, quote, false));
-                for line in &mut lines {
+                for (line, source) in lines.iter_mut() {
                     let border = if line.spans.is_empty() { "│" } else { "│ " };
                     line.spans
                         .insert(0, Span::styled(border, style.patch(role("mdQuoteBorder"))));
+                    // The border is the quote's, which a copy over several lines spells `> `.
+                    let mut shifted = std::mem::take(source).shifted(border.width() as u16);
+                    shifted.quote = shifted.quote.saturating_add(1);
+                    *source = shifted;
                 }
                 lines
             }
-            Event::Start(Tag::List(_)) => self.list(node, width, style, 0),
+            Event::Start(Tag::List(_)) => self.list(node, width, style, 0, 0),
             Event::Start(Tag::Table(columns)) => self.table(node, columns.len(), width, style),
             Event::Start(Tag::HtmlBlock) => {
                 let html = strip_comments(&self.source[node.range.clone()]);
                 if html.trim().is_empty() {
-                    Vec::new()
+                    Rows::default()
                 } else {
                     wrap(
-                        vec![Span::styled(html.trim().to_owned(), self.text_style(style))],
+                        Cells::plain(Span::styled(html.trim().to_owned(), self.text_style(style))),
                         width,
                     )
                 }
             }
-            Event::Rule => vec![Line::styled(
-                "─".repeat(width.min(80)),
-                style.patch(role("mdCodeBlockBorder")),
-            )],
+            Event::Rule => {
+                let mut rows = Rows::default();
+                rows.push_with(
+                    Line::styled(
+                        "─".repeat(width.min(80)),
+                        style.patch(role("mdCodeBlockBorder")),
+                    ),
+                    RowSource::SYNTHETIC,
+                );
+                rows
+            }
             _ => wrap(self.inline(std::slice::from_ref(node), style), width),
         }
     }
@@ -256,8 +443,8 @@ impl Renderer<'_> {
     }
 
     fn inline(&self, nodes: &[Node<'_>], style: Style) -> Cells {
-        let mut cells = Vec::new();
-        self.append_inline(nodes, style, &mut cells, &mut false);
+        let mut cells = Cells::default();
+        self.append_inline(nodes, style, &mut cells, &mut false, Within::Text);
         cells
     }
 
@@ -267,11 +454,23 @@ impl Renderer<'_> {
         style: Style,
         cells: &mut Cells,
         drop_space: &mut bool,
+        within: Within<'_>,
     ) {
         let text_style = self.text_style(style);
-        for node in nodes {
+        let link = within.target();
+        // Where this inline content's source ends: a bare URL in it stops there.
+        let limit = nodes.last().map_or(0, |node| node.range.end);
+        // The nodes still to draw: the parser's own, until a bare URL runs on into some of them
+        // and leaves what is left of them.
+        let mut queue: VecDeque<Cow<'_, Node<'_>>> = nodes.iter().map(Cow::Borrowed).collect();
+        while let Some(node) = queue.pop_front() {
             let raw = &self.source[node.range.clone()];
             match &node.event {
+                Event::Start(Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                }) => self.link(&node, *link_type, dest_url, style, cells, drop_space),
                 Event::Start(tag) => {
                     let nested = match tag {
                         Tag::Emphasis => style.add_modifier(Modifier::ITALIC),
@@ -280,40 +479,200 @@ impl Renderer<'_> {
                             style.add_modifier(Modifier::CROSSED_OUT)
                         }
                         Tag::Strikethrough => {
-                            push(cells, raw, text_style);
+                            cells.push_linked(raw, text_style, link);
                             continue;
                         }
-                        Tag::Link { .. } => style
-                            .patch(role("mdLink"))
-                            .add_modifier(Modifier::UNDERLINED),
                         _ => style,
                     };
-                    self.append_inline(&node.children, nested, cells, drop_space);
+                    self.append_inline(&node.children, nested, cells, drop_space, within);
                 }
                 Event::Text(_) => {
-                    // Offset events skip the backslash in escaped punctuation and keep an entity's raw range.
-                    if self.escapes.binary_search(&node.range.start).is_ok() {
-                        push(cells, "\\", text_style);
+                    // Text that the parser split, at an escape or a delimiter that opened
+                    // nothing, is one run of source again, where a bare link can cross the split.
+                    let mut text = String::new();
+                    let mut last = node.range.clone();
+                    self.push_source(&mut text, &last, drop_space);
+                    while let Some(next) = queue.front()
+                        && matches!(next.event, Event::Text(_))
+                        && self.continues(&last, &next.range)
+                    {
+                        last = next.range.clone();
+                        queue.pop_front();
+                        self.push_source(&mut text, &last, drop_space);
                     }
-                    let text = if *drop_space {
-                        raw.trim_start_matches([' ', '\t'])
-                    } else {
-                        raw
-                    };
-                    push(cells, text, text_style);
-                    *drop_space = false;
+                    match within {
+                        Within::Text => {
+                            let url_end =
+                                self.push_autolinked(cells, &text, style, last.end, limit);
+                            if let Some(covered) = url_end {
+                                skip_covered(&mut queue, covered);
+                            }
+                        }
+                        Within::Link(target) => cells.push_linked(&text, text_style, target),
+                    }
                 }
-                Event::Code(text) => push(cells, text, style.patch(role("mdCode"))),
+                Event::Code(text) => cells.push_linked(text, style.patch(role("mdCode")), link),
                 Event::InlineHtml(_) | Event::Html(_) if raw.starts_with("<!--") => {
                     *drop_space = cells
+                        .spans
                         .last()
                         .is_none_or(|span| span.content.ends_with([' ', '\t']));
                 }
-                Event::InlineHtml(_) | Event::Html(_) => push(cells, raw, text_style),
-                Event::SoftBreak | Event::HardBreak => push(cells, "\n", text_style),
+                Event::InlineHtml(_) | Event::Html(_) => cells.push_linked(raw, text_style, link),
+                Event::SoftBreak | Event::HardBreak => cells.push_linked("\n", text_style, link),
                 Event::TaskListMarker(_) => {}
-                _ => push(cells, raw, text_style),
+                _ => cells.push_linked(raw, text_style, link),
             }
+        }
+    }
+
+    /// Add the source of a text node in `range` to `text`.
+    fn push_source(&self, text: &mut String, range: &Range<usize>, drop_space: &mut bool) {
+        // Offset events skip the backslash in escaped punctuation and keep an entity's raw range.
+        if self.escapes.binary_search(&range.start).is_ok() {
+            text.push('\\');
+        }
+        let raw = &self.source[range.clone()];
+        text.push_str(if std::mem::take(drop_space) {
+            raw.trim_start_matches([' ', '\t'])
+        } else {
+            raw
+        });
+    }
+
+    /// Whether a text node in source range `next` takes up the source where one in `previous`
+    /// ends, after an escape's backslash or not.
+    fn continues(&self, previous: &Range<usize>, next: &Range<usize>) -> bool {
+        next.start == previous.end
+            || (next.start == previous.end + 1 && self.escapes.binary_search(&next.start).is_ok())
+    }
+
+    /// The upstream `link` token: its text in `mdLink`, underlined. While the terminal draws
+    /// links, a valid target goes with the text. Otherwise the target follows in `mdLinkUrl`,
+    /// in parentheses, unless the link's source text is the target, or its address after
+    /// `mailto:`.
+    fn link(
+        &self,
+        node: &Node<'_>,
+        link_type: LinkType,
+        destination: &str,
+        style: Style,
+        cells: &mut Cells,
+        drop_space: &mut bool,
+    ) {
+        let target = if link_type == LinkType::Email && !destination.starts_with("mailto:") {
+            format!("mailto:{destination}")
+        } else {
+            destination.to_owned()
+        };
+        let linked = (self.options.hyperlinks && links::valid_target(&target))
+            .then(|| Arc::<str>::from(target.as_str()));
+        let link_style = style
+            .patch(role("mdLink"))
+            .add_modifier(Modifier::UNDERLINED);
+        self.append_inline(
+            &node.children,
+            link_style,
+            cells,
+            drop_space,
+            Within::Link(linked.as_ref()),
+        );
+        if linked.is_none() {
+            let text = match (node.children.first(), node.children.last()) {
+                (Some(first), Some(last)) => &self.source[first.range.start..last.range.end],
+                _ => "",
+            };
+            self.link_suffix(cells, text, &target, style);
+        }
+    }
+
+    /// Text outside links, where bare URLs and e-mail addresses are drawn as the upstream
+    /// GFM autolinks are: as links, whose target follows a `www.` address in parentheses
+    /// while the terminal draws no links.
+    ///
+    /// `text` is the source that ends at byte `end`, in inline content that ends at byte
+    /// `limit`. The upstream parser takes a URL before the emphasis, strikethrough, code or
+    /// escape inside it, so a URL that runs on past `end` is drawn whole from the source, and
+    /// the byte where it ends is returned.
+    fn push_autolinked(
+        &self,
+        cells: &mut Cells,
+        text: &str,
+        style: Style,
+        end: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        let text_style = self.text_style(style);
+        let link_style = self.text_style(
+            style
+                .patch(role("mdLink"))
+                .add_modifier(Modifier::UNDERLINED),
+        );
+        let draw = |cells: &mut Cells, shown: &str, target: &str| {
+            let linked = (self.options.hyperlinks && links::valid_target(target))
+                .then(|| Arc::<str>::from(target));
+            cells.push_linked(shown, link_style, linked.as_ref());
+            if linked.is_none() {
+                self.link_suffix(cells, shown, target, style);
+            }
+        };
+        let mut found = links::autolinks(text);
+        let mut beyond = None;
+        if let Some(last) = found.last_mut()
+            && let Some(url) = self.url_through(text, last, end, limit)
+        {
+            if url.range.end > end {
+                beyond = found.pop().map(|last| (last.range.start, url));
+            } else {
+                last.range.end = text.len() - (end - url.range.end);
+                last.target = url.target;
+            }
+        }
+        let mut from = 0;
+        for found in found {
+            cells.push(&text[from..found.range.start], text_style);
+            draw(cells, &text[found.range.clone()], &found.target);
+            from = found.range.end;
+        }
+        let Some((start, url)) = beyond else {
+            cells.push(&text[from..], text_style);
+            return None;
+        };
+        cells.push(&text[from..start], text_style);
+        draw(cells, &self.source[url.range.clone()], &url.target);
+        Some(url.range.end)
+    }
+
+    /// The URL that `last`, the last bare link found in `text`, starts in the source, when its
+    /// text runs to `end`, where `text` ends, and the source goes on before `limit` with
+    /// neither a space nor `<`, either of which would end it there.
+    fn url_through(
+        &self,
+        text: &str,
+        last: &links::Autolink,
+        end: usize,
+        limit: usize,
+    ) -> Option<links::Autolink> {
+        if last.target.starts_with("mailto:") {
+            return None;
+        }
+        let tail = &text[last.range.start..];
+        let start = end.checked_sub(tail.len())?;
+        let next = self.source.get(end..limit)?.chars().next()?;
+        if tail.contains(links::ends_url)
+            || links::ends_url(next)
+            || self.source.get(start..end) != Some(tail)
+        {
+            return None;
+        }
+        links::url_at(&self.source[..limit], start)
+    }
+
+    /// ` (target)` after a link drawn without its target, unless `text` already shows it.
+    fn link_suffix(&self, cells: &mut Cells, text: &str, target: &str, style: Style) {
+        let address = target.strip_prefix("mailto:").unwrap_or(target);
+        if text != target && text != address {
+            cells.push(&format!(" ({target})"), style.patch(role("mdLinkUrl")));
         }
     }
 
@@ -347,33 +706,49 @@ impl Renderer<'_> {
             CodeBlockKind::Indented => String::new(),
         };
         let border = style.patch(role("mdCodeBlockBorder"));
-        let mut lines = wrap(vec![Span::styled(format!("```{language}"), border)], width);
+        let mut lines = wrap(
+            Cells::plain(Span::styled(format!("```{language}"), border)),
+            width,
+        )
+        .synthetic();
         let content = content.strip_suffix('\n').unwrap_or(&content);
         for line in content.split('\n') {
             if lines.len() == MAX_ROWS {
                 break;
             }
             let mut next = wrap(
-                vec![Span::styled(
+                Cells::plain(Span::styled(
                     format!("  {line}"),
                     style.patch(role("mdCodeBlock")),
-                )],
+                )),
                 width,
             );
+            // The first row's two-column indent is the block's, not the code's. When the
+            // code's first word did not fit beside the indent, the wrap dropped the indent
+            // from the screen, the code's own with it, and a copy puts the code's back.
+            if let Some(first) = next.sources.first_mut() {
+                if first.lead >= 2 {
+                    first.lead -= 2;
+                } else {
+                    first.start = 2.min(width as u16);
+                }
+            }
             next.truncate(MAX_ROWS - lines.len());
             lines.append(&mut next);
         }
         if lines.len() < MAX_ROWS {
-            let mut closing = wrap(vec![Span::styled("```", border)], width);
+            let mut closing = wrap(Cells::plain(Span::styled("```", border)), width).synthetic();
             closing.truncate(MAX_ROWS - lines.len());
             lines.append(&mut closing);
         }
         lines
     }
 
-    fn list(&self, node: &Node<'_>, width: usize, style: Style, depth: usize) -> Rows {
+    /// A list `depth` lists deep, whose items the source nests under `nest` columns of the
+    /// markers of the items around it.
+    fn list(&self, node: &Node<'_>, width: usize, style: Style, depth: usize, nest: u16) -> Rows {
         let Event::Start(Tag::List(start)) = node.event else {
-            return Vec::new();
+            return Rows::default();
         };
         let loose = node
             .children
@@ -384,7 +759,7 @@ impl Renderer<'_> {
                     .windows(2)
                     .any(|parts| self.blank_between(parts[0].range.end, parts[1].range.start))
             });
-        let mut lines = Vec::new();
+        let mut lines = Rows::default();
         for (index, item) in node.children.iter().enumerate() {
             if lines.len() == MAX_ROWS {
                 break;
@@ -403,6 +778,8 @@ impl Renderer<'_> {
                 str::to_owned,
             );
             marker.push(' ');
+            // A list in this item is nested under its marker, as its source indents it.
+            let inner_nest = nest.saturating_add(marker.width() as u16);
             if let Some(checked) = task_marker(&item.children) {
                 marker.push_str(if checked { "[x] " } else { "[ ] " });
             }
@@ -420,18 +797,41 @@ impl Renderer<'_> {
                 let mut next = if from == next_list {
                     from += 1;
                     pending = false;
-                    self.list(&item.children[next_list], width, style, depth + 1)
+                    self.list(
+                        &item.children[next_list],
+                        width,
+                        style,
+                        depth + 1,
+                        inner_nest,
+                    )
                 } else {
                     let mut body =
                         self.blocks(&item.children[from..next_list], item_width, style, false);
                     from = next_list;
-                    for line in &mut body {
+                    for (line, source) in body.iter_mut() {
+                        // The item's marker is part of its text, while its indent, and that of
+                        // its later rows, is not. A copy indents the item as its source nests
+                        // it instead.
+                        let inner = std::mem::take(source);
                         let lead = if pending {
+                            let decoration = inner.start;
+                            *source = RowSource {
+                                start: indent as u16,
+                                hole: if decoration > 0 {
+                                    let marker = prefix_width as u16;
+                                    (marker, marker.saturating_add(decoration))
+                                } else {
+                                    (0, 0)
+                                },
+                                nest: Some(nest),
+                                ..inner.shifted(prefix_width as u16)
+                            };
                             Span::styled(
                                 prefix[..prefix_width].to_owned(),
                                 style.patch(role("mdListBullet")),
                             )
                         } else {
+                            *source = inner.shifted(prefix_width as u16);
                             Span::styled(" ".repeat(prefix_width), style)
                         };
                         line.spans.insert(0, lead);
@@ -443,13 +843,55 @@ impl Renderer<'_> {
                 lines.append(&mut next);
             }
             if pending && lines.len() < MAX_ROWS {
-                lines.push(Line::styled(
-                    prefix.trim_end()[..prefix.trim_end().len().min(width)].to_owned(),
-                    style.patch(role("mdCode")),
-                ));
+                lines.push_with(
+                    Line::styled(
+                        prefix.trim_end()[..prefix.trim_end().len().min(width)].to_owned(),
+                        style.patch(role("mdCode")),
+                    ),
+                    RowSource {
+                        nest: Some(nest),
+                        ..RowSource::from(indent as u16)
+                    },
+                );
             }
         }
         lines
+    }
+}
+
+/// Drop from the front of `queue` the source that a bare URL drawn up to byte `covered` took:
+/// the nodes it took whole, and the start of the node it ends in. As the upstream parser took
+/// the URL first, what is left of that node is drawn as the parser finds it after the URL: a
+/// leaf's rest as source text, and a container's opening rest, its children and its closing
+/// delimiter each in turn, the delimiters as source text.
+fn skip_covered<'n, 'e>(queue: &mut VecDeque<Cow<'n, Node<'e>>>, covered: usize) {
+    while let Some(node) = queue.pop_front() {
+        if node.range.end <= covered {
+            continue;
+        }
+        if node.range.start >= covered {
+            queue.push_front(node);
+            return;
+        }
+        let Cow::Borrowed(container) = node else {
+            queue.push_front(Cow::Owned(Node::raw(covered..node.range.end)));
+            return;
+        };
+        let (Some(first), Some(last)) = (container.children.first(), container.children.last())
+        else {
+            queue.push_front(Cow::Owned(Node::raw(covered..container.range.end)));
+            return;
+        };
+        let close = last.range.end.max(covered)..container.range.end;
+        if !close.is_empty() {
+            queue.push_front(Cow::Owned(Node::raw(close)));
+        }
+        for child in container.children.iter().rev() {
+            queue.push_front(Cow::Borrowed(child));
+        }
+        if covered < first.range.start {
+            queue.push_front(Cow::Owned(Node::raw(covered..first.range.start)));
+        }
     }
 }
 
@@ -557,8 +999,11 @@ impl Renderer<'_> {
                     .enumerate()
                     .map(|(i, cell)| {
                         let content = self.inline(&cell.children, cell_style);
-                        let plain: String =
-                            content.iter().map(|span| span.content.as_ref()).collect();
+                        let plain: String = content
+                            .spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect();
                         let longest = plain
                             .split_whitespace()
                             .map(UnicodeWidthStr::width)
@@ -573,16 +1018,23 @@ impl Renderer<'_> {
             .collect();
         let widths = table_widths(natural, minimum, width - (3 * columns + 1));
         let table_width = widths.iter().sum::<usize>() + 3 * columns + 1;
-        let mut rows = vec![table_border(&widths, ['┌', '┬', '┐'], style)];
+        let mut rows = Rows::default();
+        rows.push_with(
+            table_border(&widths, ['┌', '┬', '┐'], style),
+            RowSource::SYNTHETIC,
+        );
         let separator = table_border(&widths, ['├', '┼', '┤'], style);
         for (row_index, row) in cells.into_iter().enumerate() {
             if row_index != 0 {
-                rows.push(separator.clone());
+                rows.push_with(separator.clone(), RowSource::SYNTHETIC);
             }
             let mut wrapped: Vec<_> = row
                 .into_iter()
                 .zip(&widths)
-                .map(|(cell, &width)| wrap(cell, width).into_iter())
+                .map(|(cell, &width)| {
+                    let cell = wrap(cell, width);
+                    cell.lines.into_iter().zip(cell.sources)
+                })
                 .collect();
             let height = wrapped
                 .iter()
@@ -594,14 +1046,32 @@ impl Renderer<'_> {
             {
                 return self.raw_table(node, width, style);
             }
-            for _ in 0..height {
+            for line_index in 0..height {
                 let mut output = vec![Span::styled("│ ", style)];
+                // Each cell's columns, which a copy takes without the borders.
+                let mut sourced = Vec::with_capacity(widths.len());
+                let mut links = Vec::new();
+                let mut column = 2;
                 for (index, &width) in widths.iter().enumerate() {
                     let mut padding = width;
-                    if let Some(line) = wrapped.get_mut(index).and_then(Iterator::next) {
+                    let mut wraps = None;
+                    if let Some((line, source)) = wrapped.get_mut(index).and_then(Iterator::next) {
                         padding -= line.width();
                         output.extend(line.spans);
+                        wraps = source.wraps;
+                        links.extend(
+                            source
+                                .links
+                                .iter()
+                                .flat_map(|cell| cell.iter())
+                                .map(|link| link.shifted(column as u16)),
+                        );
                     }
+                    sourced.push(TableCell {
+                        columns: (column as u16, (column + width) as u16),
+                        wraps,
+                    });
+                    column += width + 3;
                     let pad_style = if row_index == 0 {
                         style.add_modifier(Modifier::BOLD)
                     } else {
@@ -615,13 +1085,25 @@ impl Renderer<'_> {
                     };
                     push(&mut output, separator, style);
                 }
-                rows.push(Line::from(output));
+                rows.push_with(
+                    Line::from(output),
+                    RowSource {
+                        // The rows of one table row make one line of a copy.
+                        wraps: (line_index + 1 < height).then_some(0),
+                        cells: Some(sourced.into()),
+                        links: (!links.is_empty()).then(|| links.into()),
+                        ..RowSource::default()
+                    },
+                );
             }
         }
         if rows.len() == 2 {
-            rows.push(separator);
+            rows.push_with(separator, RowSource::SYNTHETIC);
         }
-        rows.push(table_border(&widths, ['└', '┴', '┘'], style));
+        rows.push_with(
+            table_border(&widths, ['└', '┴', '┘'], style),
+            RowSource::SYNTHETIC,
+        );
         rows
     }
 
@@ -629,7 +1111,10 @@ impl Renderer<'_> {
         let raw = self.source[node.range.clone()]
             .trim_end_matches('\n')
             .to_owned();
-        wrap(vec![Span::styled(raw, self.text_style(style))], width)
+        wrap(
+            Cells::plain(Span::styled(raw, self.text_style(style))),
+            width,
+        )
     }
 }
 
@@ -683,7 +1168,7 @@ fn table_border(widths: &[usize], edges: [char; 3], style: Style) -> Line<'stati
     Line::styled(text, style)
 }
 
-fn push(cells: &mut Cells, text: &str, style: Style) {
+fn push(cells: &mut Vec<Span<'static>>, text: &str, style: Style) {
     if text.is_empty() {
         return;
     }
@@ -701,23 +1186,23 @@ struct Segment {
 }
 
 impl Segment {
-    fn push(&mut self, text: &str, style: Style) {
-        push(&mut self.cells, text, style);
+    fn push(&mut self, text: &str, style: Style, link: Option<&Arc<str>>) {
+        self.cells.push_linked(text, style, link);
         self.width += text.width();
     }
 
     fn append(&mut self, other: Self) {
-        self.cells.extend(other.cells);
+        self.cells.append(other.cells);
         self.width += other.width;
     }
 }
 
 fn wrap(cells: Cells, width: usize) -> Rows {
-    let mut rows = Vec::new();
+    let mut rows = Rows::default();
     let mut tokens = Vec::new();
     let mut token = Segment::default();
     let mut spaces = false;
-    for span in &cells {
+    for (span, link) in cells.iter() {
         for grapheme in span.content.graphemes(true) {
             if grapheme == "\n" {
                 tokens.push((std::mem::take(&mut token), spaces));
@@ -732,7 +1217,7 @@ fn wrap(cells: Cells, width: usize) -> Rows {
             if (space != spaces || cjk) && !token.cells.is_empty() {
                 tokens.push((std::mem::take(&mut token), spaces));
             }
-            token.push(grapheme, span.style);
+            token.push(grapheme, span.style, link);
             spaces = space;
             if cjk {
                 tokens.push((std::mem::take(&mut token), spaces));
@@ -744,7 +1229,16 @@ fn wrap(cells: Cells, width: usize) -> Rows {
     rows
 }
 
+/// A row of wrapped text, with the links on it.
+fn sourced_row(line: Segment, source: RowSource) -> (Line<'static>, RowSource) {
+    let (line, links) = line.cells.into_row();
+    (line, RowSource { links, ..source })
+}
+
 fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
+    let first_row = rows.len();
+    // Leading spaces that did not fit beside the first word, which the screen leaves out.
+    let mut dropped = 0;
     let mut line = Segment::default();
     let fits = tokens
         .iter()
@@ -766,15 +1260,25 @@ fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
                 continue;
             }
             if line.width + pending_space.width + token.width > width && line.width > 0 {
-                rows.push(Line::from(std::mem::take(&mut line).cells));
+                // A soft wrap: the spaces before the token are dropped between the rows.
+                let (row, source) = sourced_row(
+                    std::mem::take(&mut line),
+                    RowSource {
+                        wraps: Some(pending_space.width as u16),
+                        ..RowSource::default()
+                    },
+                );
+                rows.push_with(row, source);
             } else if pending_space.width + token.width <= width {
                 line.append(std::mem::take(&mut pending_space));
+            } else if line.width == 0 && rows.len() == first_row {
+                dropped += pending_space.width;
             }
             pending_space = Segment::default();
             if token.width <= width {
                 line.append(token);
             } else {
-                for span in token.cells {
+                for (span, link) in token.cells.iter() {
                     for grapheme in span.content.graphemes(true) {
                         let symbol = if grapheme.width() > width {
                             "�"
@@ -782,12 +1286,19 @@ fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
                             grapheme
                         };
                         if line.width + symbol.width() > width {
-                            rows.push(Line::from(std::mem::take(&mut line).cells));
+                            let (row, source) = sourced_row(
+                                std::mem::take(&mut line),
+                                RowSource {
+                                    wraps: Some(0),
+                                    ..RowSource::default()
+                                },
+                            );
+                            rows.push_with(row, source);
                         }
                         if rows.len() == MAX_ROWS {
                             return;
                         }
-                        line.push(symbol, span.style);
+                        line.push(symbol, span.style, link);
                     }
                 }
             }
@@ -797,7 +1308,11 @@ fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
         }
     }
     if rows.len() < MAX_ROWS {
-        rows.push(Line::from(line.cells));
+        let (row, source) = sourced_row(line, RowSource::default());
+        rows.push_with(row, source);
+    }
+    if let Some(first) = rows.sources.get_mut(first_row) {
+        first.lead = dropped as u16;
     }
 }
 
@@ -839,7 +1354,8 @@ mod tests {
                 "",
                 "### Heading 3",
                 "",
-                "First bold italic strike code and site.",
+                // Where the terminal shows no links, the target follows the text.
+                "First bold italic strike code and site (https://example.invalid).",
                 "Second physical line.",
                 "",
                 "- alpha",
@@ -1112,6 +1628,336 @@ mod tests {
         );
         assert!(
             render_markdown(&"x".repeat(200_000), 1, Style::default(), options).len() <= MAX_ROWS
+        );
+    }
+
+    /// Each row's text and its links as `(text, target)`.
+    fn linked(
+        text: &str,
+        width: u16,
+        options: MarkdownOptions,
+    ) -> Vec<(String, Vec<(String, String)>)> {
+        let (lines, sources) = render_markdown_sourced(text, width, Style::default(), options);
+        lines
+            .iter()
+            .zip(&sources)
+            .map(|(line, source)| {
+                let row: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                let columns: Vec<String> = row.graphemes(true).map(str::to_owned).collect();
+                let mut widths = Vec::new();
+                for grapheme in &columns {
+                    widths.push(grapheme.clone());
+                    for _ in 1..grapheme.width() {
+                        widths.push(String::new());
+                    }
+                }
+                let links = source
+                    .links
+                    .iter()
+                    .flat_map(|links| links.iter())
+                    .map(|link| {
+                        let text: String = widths
+                            [usize::from(link.start)..usize::from(link.end).min(widths.len())]
+                            .concat();
+                        (text, link.target.to_string())
+                    })
+                    .collect();
+                (row.trim_end().to_owned(), links)
+            })
+            .collect()
+    }
+
+    fn link(text: &str, target: &str) -> (String, String) {
+        (text.to_owned(), target.to_owned())
+    }
+
+    #[test]
+    fn links_show_their_targets_where_the_terminal_draws_no_links() {
+        let text = "[site](https://example.invalid), [https://x.example](https://x.example), \
+                    <https://y.example>, [mail](mailto:a@b.example), <a@b.example>, \
+                    see https://z.example. or www.w.example or c@d.example";
+        assert_eq!(
+            plain(text, 200, MarkdownOptions::default()),
+            [
+                "site (https://example.invalid), https://x.example, https://y.example, \
+                 mail (mailto:a@b.example), a@b.example, see https://z.example. or \
+                 www.w.example (http://www.w.example) or c@d.example"
+            ]
+        );
+        // Nothing records a link, and no escape reaches the text.
+        let (lines, sources) =
+            render_markdown_sourced(text, 200, Style::default(), MarkdownOptions::default());
+        assert!(sources.iter().all(|source| source.links.is_none()));
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| !span.content.contains('\x1b'))
+        );
+        // A link's text is `mdLink`, underlined, and the target after it `mdLinkUrl`.
+        let line = &render_markdown(
+            "[site](https://e.example)",
+            80,
+            Style::default(),
+            MarkdownOptions::default(),
+        )[0];
+        assert_eq!(line.spans[0].content, "site");
+        assert_eq!(
+            line.spans[0].style,
+            role("mdLink").add_modifier(Modifier::UNDERLINED)
+        );
+        let after: String = line.spans[1..]
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(after, " (https://e.example)");
+        assert!(
+            line.spans[1..]
+                .iter()
+                .all(|span| span.style == role("mdLinkUrl"))
+        );
+        // A bare URL is drawn as a link too.
+        let line = &render_markdown(
+            "go https://e.example",
+            80,
+            Style::default(),
+            MarkdownOptions::default(),
+        )[0];
+        let url = line
+            .spans
+            .iter()
+            .find(|span| span.content.starts_with("https"))
+            .unwrap();
+        assert_eq!(url.content, "https://e.example");
+        assert_eq!(url.style, role("mdLink").add_modifier(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn links_record_their_columns_where_the_terminal_draws_them() {
+        let on = MarkdownOptions::default().hyperlinks(true);
+        assert_eq!(
+            linked(
+                "See [the docs](https://e.example/docs), <a@b.example> or www.w.example.",
+                80,
+                on
+            ),
+            [(
+                "See the docs, a@b.example or www.w.example.".to_owned(),
+                vec![
+                    link("the docs", "https://e.example/docs"),
+                    link("a@b.example", "mailto:a@b.example"),
+                    link("www.w.example", "http://www.w.example"),
+                ]
+            )]
+        );
+        // A link that wraps links each of its rows.
+        assert_eq!(
+            linked("[a long link text](https://x.example) after", 10, on),
+            [
+                (
+                    "a long".to_owned(),
+                    vec![link("a long", "https://x.example")]
+                ),
+                (
+                    "link text".to_owned(),
+                    vec![link("link text", "https://x.example")]
+                ),
+                ("after".to_owned(), vec![]),
+            ]
+        );
+        // Code and emphasis inside a link are part of it.
+        assert_eq!(
+            linked("[`code` **bold**](https://x.example)", 40, on),
+            [(
+                "code bold".to_owned(),
+                vec![link("code bold", "https://x.example")]
+            )]
+        );
+        // Links keep their columns inside lists, quotes, tables and headings.
+        assert_eq!(
+            linked(
+                "- [x](https://x.example)\n  - nested https://y.example",
+                40,
+                on
+            ),
+            [
+                ("- x".to_owned(), vec![link("x", "https://x.example")]),
+                (
+                    "    - nested https://y.example".to_owned(),
+                    vec![link("https://y.example", "https://y.example")]
+                ),
+            ]
+        );
+        assert_eq!(
+            linked("> [x](https://x.example)", 40, on),
+            [("│ x".to_owned(), vec![link("x", "https://x.example")])]
+        );
+        assert_eq!(
+            linked(
+                "| a | b |\n|---|---|\n| [x](https://x.example) | y |",
+                40,
+                on
+            )[3],
+            ("│ x │ y │".to_owned(), vec![link("x", "https://x.example")])
+        );
+        assert_eq!(
+            linked("# Head https://h.example", 40, on),
+            [(
+                "Head https://h.example".to_owned(),
+                vec![link("https://h.example", "https://h.example")]
+            )]
+        );
+        // A target that is not a valid link target is drawn after its text instead.
+        assert_eq!(
+            linked("[rel](./file.md) and [bad](https://a\u{a0}b)", 80, on),
+            [(
+                "rel (./file.md) and bad (https://a\u{a0}b)".to_owned(),
+                vec![]
+            )]
+        );
+    }
+
+    #[test]
+    fn a_bare_url_takes_the_delimiters_inside_it_as_text() {
+        let on = MarkdownOptions::default().hyperlinks(true);
+        let off = MarkdownOptions::default();
+        // A reply, the row it shows, and the text and target of each link on the row, as the
+        // upstream parser links them: a URL is taken before the emphasis, strikethrough, code or
+        // escape inside it, less its trailing punctuation, and what follows it is parsed again.
+        type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+        let cases: &[Case<'_>] = &[
+            (
+                "see https://github.com/python/cpython/blob/main/Lib/__init__.py now",
+                "see https://github.com/python/cpython/blob/main/Lib/__init__.py now",
+                &[(
+                    "https://github.com/python/cpython/blob/main/Lib/__init__.py",
+                    "https://github.com/python/cpython/blob/main/Lib/__init__.py",
+                )],
+            ),
+            (
+                "x https://x.example/__tests__/a.ts",
+                "x https://x.example/__tests__/a.ts",
+                &[(
+                    "https://x.example/__tests__/a.ts",
+                    "https://x.example/__tests__/a.ts",
+                )],
+            ),
+            (
+                "https://x.example/_foo_",
+                "https://x.example/_foo_",
+                &[("https://x.example/_foo", "https://x.example/_foo")],
+            ),
+            (
+                "https://x.example/*foo*",
+                "https://x.example/*foo*",
+                &[("https://x.example/*foo", "https://x.example/*foo")],
+            ),
+            (
+                "https://x.example/a~~b~~",
+                "https://x.example/a~~b~~",
+                &[("https://x.example/a~~b", "https://x.example/a~~b")],
+            ),
+            (
+                "https://x.example/a`b`c",
+                "https://x.example/a`b`c",
+                &[("https://x.example/a`b`c", "https://x.example/a`b`c")],
+            ),
+            (
+                "https://x.example/a**b**c",
+                "https://x.example/a**b**c",
+                &[("https://x.example/a**b**c", "https://x.example/a**b**c")],
+            ),
+            (
+                "https://x.example/j\\_k",
+                "https://x.example/j\\_k",
+                &[("https://x.example/j\\_k", "https://x.example/j\\_k")],
+            ),
+            // Where the URL ends inside a span, the rest of the span is text, and its closing
+            // delimiter too.
+            (
+                "https://x.example/**a b**c",
+                "https://x.example/**a b**c",
+                &[("https://x.example/**a", "https://x.example/**a")],
+            ),
+            (
+                "https://x.example/a._b_ x",
+                "https://x.example/a._b_ x",
+                &[("https://x.example/a._b", "https://x.example/a._b")],
+            ),
+            (
+                "https://x.example/[a b](c) d",
+                "https://x.example/[a b](c) d",
+                &[("https://x.example/[a", "https://x.example/[a")],
+            ),
+            (
+                "https://x.example/`a b` c",
+                "https://x.example/`a b` c",
+                &[("https://x.example/`a", "https://x.example/`a")],
+            ),
+            (
+                "https://x.example/**a https://y.example/b**c",
+                "https://x.example/**a https://y.example/b**c",
+                &[
+                    ("https://x.example/**a", "https://x.example/**a"),
+                    ("https://y.example/b**c", "https://y.example/b**c"),
+                ],
+            ),
+            // A URL inside a span stops where the span does.
+            (
+                "*see https://x.example/a*b",
+                "see https://x.example/ab",
+                &[("https://x.example/a", "https://x.example/a")],
+            ),
+            (
+                "**https://x.example/a**b",
+                "https://x.example/ab",
+                &[("https://x.example/a", "https://x.example/a")],
+            ),
+            (
+                "https://x.example/a<b>c",
+                "https://x.example/a<b>c",
+                &[("https://x.example/a", "https://x.example/a")],
+            ),
+        ];
+        for &(text, row, expected) in cases {
+            let links: Vec<_> = expected
+                .iter()
+                .map(|&(text, target)| link(text, target))
+                .collect();
+            assert_eq!(linked(text, 200, on), [(row.to_owned(), links)], "{text}");
+            assert_eq!(plain(text, 200, off), [row], "{text}");
+        }
+        // The rest is drawn as text, not in the span's style.
+        let line = &render_markdown("https://x.example/**a b**c", 80, Style::default(), on)[0];
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| !span.style.add_modifier.contains(Modifier::BOLD)),
+            "{line:?}"
+        );
+
+        // Without links, a `www.` address's target follows the whole address.
+        assert_eq!(
+            plain("www.example.com/__main__.py", 200, off),
+            ["www.example.com/__main__.py (http://www.example.com/__main__.py)"]
+        );
+        assert_eq!(
+            plain("www.example.com/_foo_ x", 200, off),
+            ["www.example.com/_foo (http://www.example.com/_foo)_ x"]
+        );
+        assert_eq!(
+            linked("www.example.com/__main__.py", 200, on),
+            [(
+                "www.example.com/__main__.py".to_owned(),
+                vec![link(
+                    "www.example.com/__main__.py",
+                    "http://www.example.com/__main__.py"
+                )]
+            )]
         );
     }
 }

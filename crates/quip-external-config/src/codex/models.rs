@@ -4,7 +4,8 @@
 //! Nothing here reads a credential.
 
 use super::catalog::{
-    CatalogEntry, CodexWindow, ReasoningLevel, WindowConfig, is_plain_value, quip_default, window,
+    CatalogEntry, CodexWindow, QuipDefault, ReasoningLevel, WindowConfig, default_model,
+    is_plain_value, quip_default, window,
 };
 use super::layers::{CodexConfigView, LayerKind};
 
@@ -94,13 +95,22 @@ pub struct ListingInput<'a> {
     pub untested: bool,
     /// `[providers.codex] models`.
     pub extra: &'a [String],
+    /// Through the Codex pipe: every catalog model is drivable, since Codex
+    /// speaks each model's request shape, Responses Lite and code mode
+    /// among them (CP §4.4, EP §5.3.4).
+    pub pipe: bool,
+    /// A ChatGPT login through the pipe: Codex's picker also shows the
+    /// models an API key may not use, and its ChatGPT default applies.
+    pub chatgpt: bool,
 }
 
 /// Lists a chat's models (EP §5.6.2 item 4): for OpenAI's provider, the
-/// drivable catalog entries Codex's picker shows to an API key, plus the
-/// configured model; for any other provider, the configured model. Both
-/// add `[providers.codex] models`, with catalog metadata when the slug
-/// matches. Non-drivable models are listed only with `untested`.
+/// drivable catalog entries Codex's picker shows to an API key (to a
+/// ChatGPT login with `chatgpt`), plus the configured model; for any other
+/// provider, the configured model. Both add `[providers.codex] models`,
+/// with catalog metadata when the slug matches. Non-drivable models are
+/// listed only with `untested`, except through the pipe, which drives them
+/// all.
 pub fn listing(input: &ListingInput<'_>) -> CodexListing {
     let mut listing = CodexListing::default();
     let find = |slug: &str| input.entries.iter().find(|entry| entry.slug == slug);
@@ -112,7 +122,7 @@ pub fn listing(input: &ListingInput<'_>) -> CodexListing {
             return;
         }
         let entry = find(slug).cloned();
-        let drivable = entry.as_ref().is_none_or(CatalogEntry::is_drivable);
+        let drivable = input.pipe || entry.as_ref().is_none_or(CatalogEntry::is_drivable);
         if !drivable && !input.untested {
             listing.not_drivable.push(slug.to_owned());
             return;
@@ -130,12 +140,19 @@ pub fn listing(input: &ListingInput<'_>) -> CodexListing {
         };
         (model.to_owned(), source)
     });
-    let fallback = quip_default(input.entries, input.untested);
+    let fallback = if input.pipe && input.chatgpt {
+        QuipDefault {
+            model: default_model(input.entries, Some(true)).chatgpt,
+            replaced: None,
+        }
+    } else {
+        quip_default(input.entries, input.untested || input.pipe)
+    };
     if input.openai {
         let mut sorted: Vec<&CatalogEntry> = input
             .entries
             .iter()
-            .filter(|entry| entry.is_listed() && entry.in_api())
+            .filter(|entry| entry.is_listed() && (input.chatgpt || entry.in_api()))
             .collect();
         sorted.sort_by_key(|entry| entry.priority.unwrap_or(i64::MAX));
         for entry in sorted {

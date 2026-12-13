@@ -1,4 +1,4 @@
-use super::{CALL_TIMEOUT, MAX_FRAME_BYTES, McpEndpoint, McpError};
+use super::{CALL_TIMEOUT, CLIENT_NAME, MAX_FRAME_BYTES, McpEndpoint, McpError};
 use crate::native::{
     launch_check::{self, LaunchFile},
     shell::OwnedProcess,
@@ -140,17 +140,19 @@ impl ServerTarget {
                         .await
                         .map_err(|_| McpError::Spawn(io::ErrorKind::Other))??;
                 }
-                let child = Command::new(executable)
-                    .args(args)
-                    .current_dir(cwd)
-                    .env_clear()
-                    .envs(environment.iter().map(|(name, value)| (name, value)))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .process_group(0)
-                    .spawn()
-                    .map_err(|error| McpError::Spawn(error.kind()))?;
+                let child = crate::native::spawning::exclusive(|| {
+                    Command::new(executable)
+                        .args(args)
+                        .current_dir(cwd)
+                        .env_clear()
+                        .envs(environment.iter().map(|(name, value)| (name, value)))
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .process_group(0)
+                        .spawn()
+                })
+                .map_err(|error| McpError::Spawn(error.kind()))?;
                 let mut process =
                     OwnedProcess::new(child).map_err(|error| McpError::Spawn(error.kind()))?;
                 let (stdin, stdout) = process
@@ -283,7 +285,7 @@ impl ClientHandler for Handler {
     fn get_info(&self) -> ClientConfig {
         ClientConfig::new(
             ClientCapabilities::default(),
-            Implementation::new("quip", env!("CARGO_PKG_VERSION")),
+            Implementation::new(CLIENT_NAME, env!("CARGO_PKG_VERSION")),
         )
         .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
     }

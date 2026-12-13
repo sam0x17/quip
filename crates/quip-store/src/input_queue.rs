@@ -70,16 +70,37 @@ impl Store {
         self.advance_input_at(lease, boundary, now)
     }
 
-    /// Append at most one queued input and remove it atomically. At a final
-    /// boundary, completing the run shares the transaction with the empty
-    /// queue and unread mail checks, so neither a late enqueue nor mail
-    /// accepted during the final response is stranded behind completion: the
-    /// mail either continues this run or arrives after it ended and wakes the
-    /// session like any other.
+    /// Append at most one queued input and remove it atomically, as
+    /// [`Store::advance_input_with`] does with [`QueueDelivery::default`].
     pub fn advance_input_at(
         &mut self,
         lease: RunLease,
         boundary: InputBoundary,
+        now: TimestampMs,
+    ) -> Result<InputAdvance> {
+        self.advance_input_with(lease, boundary, QueueDelivery::default(), now)
+    }
+
+    /// Append queued input as `delivery` says and remove it atomically. A
+    /// delivery takes one kind only: queued steering when there is any, and
+    /// otherwise, at a final boundary, follow-ups. In
+    /// [`QueueMode::OneAtATime`] it appends the oldest input of that kind,
+    /// and in [`QueueMode::All`] every one in order whose text and attached
+    /// text files fit `max_batch_bytes`, always at least the first; an input
+    /// with an image goes alone. Each input becomes its own user message,
+    /// with the input's ID as its node ID, and the queue changes once. Inputs
+    /// left over stay queued for the next boundary.
+    ///
+    /// At a final boundary, completing the run shares the transaction with
+    /// the empty queue and unread mail checks, so neither a late enqueue nor
+    /// mail accepted during the final response is stranded behind
+    /// completion: the mail either continues this run or arrives after it
+    /// ended and wakes the session like any other.
+    pub fn advance_input_with(
+        &mut self,
+        lease: RunLease,
+        boundary: InputBoundary,
+        delivery: QueueDelivery,
         now: TimestampMs,
     ) -> Result<InputAdvance> {
         let limits = self.limits;
@@ -95,33 +116,35 @@ impl Store {
         // for the next work turn, and its end restores the run it resumed.
         let answering = agents::answer_record(&tx, run.id)?.is_some();
         let queued = if run.pause_requested || answering {
-            None
+            Vec::new()
         } else {
-            next(&tx, run.branch_id, final_response)?
+            batch(&tx, run.branch_id, final_response, delivery)?
         };
-        let outcome = if let Some(input) = queued {
-            let branch = branch(&tx, run.branch_id)?;
-            let mut message = Message::text(Role::User, input.expanded.unwrap_or(input.text));
-            message
-                .content
-                .extend(input.attachments.iter().map(InputAttachment::block));
-            commands::apply(
-                &tx,
-                &Command::AppendNode {
-                    session_id: run.session_id,
-                    branch_id: run.branch_id,
-                    expected_revision: branch.context_revision,
-                    id: input.id,
-                    payload: NodePayload::Message(message),
-                    lease: Some(lease),
-                    consume_mail: None,
-                },
-                now,
-            )?;
-            tx.execute(
-                "DELETE FROM queued_inputs WHERE id = ?1",
-                [input.id.to_string()],
-            )?;
+        let outcome = if !queued.is_empty() {
+            for input in queued {
+                let branch = branch(&tx, run.branch_id)?;
+                let mut message = Message::text(Role::User, input.expanded.unwrap_or(input.text));
+                message
+                    .content
+                    .extend(input.attachments.iter().map(InputAttachment::block));
+                commands::apply(
+                    &tx,
+                    &Command::AppendNode {
+                        session_id: run.session_id,
+                        branch_id: run.branch_id,
+                        expected_revision: branch.context_revision,
+                        id: input.id,
+                        payload: NodePayload::Message(message),
+                        lease: Some(lease),
+                        consume_mail: None,
+                    },
+                    now,
+                )?;
+                tx.execute(
+                    "DELETE FROM queued_inputs WHERE id = ?1",
+                    [input.id.to_string()],
+                )?;
+            }
             changed(&tx, run.session_id, run.branch_id, now)?;
             InputAdvance::Appended
         } else if final_response
@@ -258,9 +281,7 @@ pub(super) fn take(
     let bytes = inputs.iter().map(|input| input.text.len()).sum::<usize>()
         + inputs.len().saturating_sub(1) * 2;
     if bytes > max_bytes {
-        return Err(StoreError::Invalid(
-            "the queued messages exceed the remaining editor space".into(),
-        ));
+        return Err(StoreError::Invalid(QUEUED_INPUTS_TOO_LARGE.into()));
     }
     if !inputs.is_empty() {
         c.execute(
@@ -283,22 +304,80 @@ fn read(c: &Connection, branch: BranchId) -> Result<Vec<QueuedInput>> {
     )
 }
 
-fn next(c: &Connection, branch: BranchId, final_response: bool) -> Result<Option<QueuedInput>> {
+/// The inputs one delivery takes, oldest first: of the first kind queued
+/// that the boundary may take, one, or in [`QueueMode::All`] the longest run
+/// whose text, with the text files attached to it, fits `max_batch_bytes`,
+/// and never fewer than one. An input with an image goes alone: what an
+/// image costs depends on the model, which the store does not know.
+fn batch(
+    c: &Connection,
+    branch: BranchId,
+    final_response: bool,
+    delivery: QueueDelivery,
+) -> Result<Vec<QueuedInput>> {
     if !enabled(c)? {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let max_priority = if final_response { 1 } else { 0 };
-    let record: Option<String> = c
-        .query_row(
-            "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2
-             ORDER BY priority, ordinal LIMIT 1",
-            params![branch.to_string(), max_priority],
-            |row| row.get(0),
+    let head: Option<u32> = c.query_row(
+        "SELECT MIN(priority) FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2",
+        params![branch.to_string(), max_priority],
+        |row| row.get(0),
+    )?;
+    let Some(head) = head else {
+        return Ok(Vec::new());
+    };
+    let kind = if head == 0 {
+        QueuedInputKind::Steering
+    } else {
+        QueuedInputKind::FollowUp
+    };
+    let limit = match delivery.mode(kind) {
+        QueueMode::OneAtATime => 1,
+        QueueMode::All => MAX_QUEUED_INPUTS,
+    };
+    let inputs: Vec<QueuedInput> = records(
+        c,
+        "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority = ?2
+         ORDER BY ordinal LIMIT ?3",
+        params![branch.to_string(), head, limit],
+    )?;
+    let mut bytes = 0u64;
+    let mut taken = 0;
+    for input in &inputs {
+        bytes = bytes.saturating_add(text_bytes(input));
+        if taken > 0
+            && (bytes > delivery.max_batch_bytes || has_image(input) || has_image(&inputs[0]))
+        {
+            break;
+        }
+        taken += 1;
+    }
+    Ok(inputs.into_iter().take(taken).collect())
+}
+
+/// The bytes of text `input` adds to the context: its text, or its
+/// expansion, and every text file attached to it.
+fn text_bytes(input: &QueuedInput) -> u64 {
+    input
+        .attachments
+        .iter()
+        .filter(|attachment| !is_image(attachment))
+        .map(|attachment| attachment.source.byte_length)
+        .fold(
+            input.expanded.as_deref().unwrap_or(&input.text).len() as u64,
+            u64::saturating_add,
         )
-        .optional()?;
-    record
-        .map(|data| Ok(serde_json::from_str(&data)?))
-        .transpose()
+}
+
+fn has_image(input: &QueuedInput) -> bool {
+    input.attachments.iter().any(is_image)
+}
+
+/// Whether `attachment` reaches the model as an image rather than as text,
+/// as [`InputAttachment::block`] decides.
+fn is_image(attachment: &InputAttachment) -> bool {
+    attachment.source.media_type != "text/plain"
 }
 
 fn enabled(c: &Connection) -> Result<bool> {
@@ -347,6 +426,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     name: String::new(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )
@@ -423,7 +503,11 @@ mod tests {
                 max_bytes,
             })
         };
-        assert!(store.execute(&take(1), 10).is_err());
+        assert!(matches!(
+            store.execute(&take(1), 10),
+            Err(StoreError::Invalid(message)) if message == QUEUED_INPUTS_TOO_LARGE
+        ));
+        assert_eq!(store.queued_inputs(session_id, branch_id).unwrap().len(), 1);
         let retrieval = take(100);
         let receipt = store.execute(&retrieval, 11).unwrap();
         assert!(
@@ -441,5 +525,344 @@ mod tests {
         let mut expected = Message::text(Role::User, "attached image");
         expected.content.push(attachment.block());
         assert_eq!(history[0].payload, NodePayload::Message(expected));
+    }
+
+    /// A chat with a running turn, for the delivery tests below.
+    struct Running {
+        _root: tempfile::TempDir,
+        store: Store,
+        session_id: SessionId,
+        branch_id: BranchId,
+        lease: RunLease,
+    }
+
+    impl Running {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = Store::open(root.path().join("journal.sqlite3")).unwrap();
+            let session_id = SessionId::new();
+            let branch_id = BranchId::new();
+            let run_id = RunId::new();
+            store
+                .execute(
+                    &CommandRequest::new(Command::CreateSession {
+                        id: session_id,
+                        branch_id,
+                        parent_id: None,
+                        cwd: "/tmp".into(),
+                        name: String::new(),
+                        environment: None,
+                        tools: None,
+                    }),
+                    1,
+                )
+                .unwrap();
+            store
+                .execute(
+                    &CommandRequest::new(Command::BeginTurn {
+                        id: run_id,
+                        session_id,
+                        branch_id,
+                        expected_revision: 0,
+                        user_node_id: NodeId::new(),
+                        message: Message::text(Role::User, "initial"),
+                        supersede: None,
+                    }),
+                    2,
+                )
+                .unwrap();
+            let lease = store.get_run(run_id).unwrap().lease();
+            Self {
+                _root: root,
+                store,
+                session_id,
+                branch_id,
+                lease,
+            }
+        }
+
+        fn queue(&mut self, kind: QueuedInputKind, text: &str) -> NodeId {
+            self.queue_with(kind, text, Vec::new())
+        }
+
+        fn queue_with(
+            &mut self,
+            kind: QueuedInputKind,
+            text: &str,
+            attachments: Vec<InputAttachment>,
+        ) -> NodeId {
+            let id = NodeId::new();
+            self.store
+                .execute(
+                    &CommandRequest::new(Command::QueueInput {
+                        session_id: self.session_id,
+                        branch_id: self.branch_id,
+                        lease: self.lease,
+                        input: QueuedInput {
+                            attachments,
+                            expanded: None,
+                            id,
+                            kind,
+                            text: text.into(),
+                        },
+                    }),
+                    3,
+                )
+                .unwrap();
+            id
+        }
+
+        /// The user messages after the turn's prompt, as (node ID, text).
+        fn delivered(&self) -> Vec<(NodeId, String)> {
+            self.delivered_messages()
+                .into_iter()
+                .map(|(id, message)| match message.content.as_slice() {
+                    [ContentBlock::Text { text, .. }] => (id, text.clone()),
+                    content => panic!("a queued text message: {content:?}"),
+                })
+                .collect()
+        }
+
+        /// The user messages after the turn's prompt.
+        fn delivered_messages(&self) -> Vec<(NodeId, Message)> {
+            let mut history = self.store.read_branch(self.branch_id, None, 100).unwrap();
+            history.reverse();
+            history
+                .into_iter()
+                .skip(1)
+                .filter_map(|node| match node.payload {
+                    NodePayload::Message(message) if message.role == Role::User => {
+                        Some((node.id, message))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn queued(&self) -> Vec<String> {
+            self.store
+                .queued_inputs(self.session_id, self.branch_id)
+                .unwrap()
+                .into_iter()
+                .map(|input| input.preview)
+                .collect()
+        }
+
+        fn queue_changes(&self) -> usize {
+            self.store
+                .read_events(0, 1_000)
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event.event, Event::InputQueueChanged { .. }))
+                .count()
+        }
+
+        fn advance(&mut self, boundary: InputBoundary, delivery: QueueDelivery) -> InputAdvance {
+            self.store
+                .advance_input_with(self.lease, boundary, delivery, 10)
+                .unwrap()
+        }
+    }
+
+    fn all(max_batch_bytes: u64) -> QueueDelivery {
+        QueueDelivery::new(
+            QueueModes {
+                steering: QueueMode::All,
+                follow_up: QueueMode::All,
+            },
+            max_batch_bytes,
+        )
+    }
+
+    #[test]
+    fn all_steering_appends_every_steering_input_in_order_with_one_queue_change() {
+        let mut chat = Running::new();
+        let ids = [
+            chat.queue(QueuedInputKind::Steering, "first"),
+            chat.queue(QueuedInputKind::Steering, "second"),
+            chat.queue(QueuedInputKind::Steering, "third"),
+        ];
+        let follow_up = chat.queue(QueuedInputKind::FollowUp, "later");
+        let before = chat.queue_changes();
+        assert!(matches!(
+            chat.advance(InputBoundary::Request, all(u64::MAX)),
+            InputAdvance::Appended
+        ));
+        assert_eq!(
+            chat.delivered(),
+            [
+                (ids[0], "first".to_owned()),
+                (ids[1], "second".into()),
+                (ids[2], "third".into()),
+            ],
+            "each input is its own user message, with the input's ID"
+        );
+        assert_eq!(chat.queue_changes(), before + 1);
+        // Steering never shares a delivery with follow-ups: the follow-up
+        // waits for a final boundary, and a request boundary takes nothing.
+        assert_eq!(chat.queued(), ["later"]);
+        assert!(matches!(
+            chat.advance(InputBoundary::Request, all(u64::MAX)),
+            InputAdvance::Empty
+        ));
+        assert!(matches!(
+            chat.advance(InputBoundary::Final, all(u64::MAX)),
+            InputAdvance::Appended
+        ));
+        assert_eq!(chat.delivered()[3], (follow_up, "later".to_owned()));
+        assert!(chat.queued().is_empty());
+    }
+
+    #[test]
+    fn all_follow_ups_arrive_together_at_a_final_boundary_after_the_steering() {
+        let mut chat = Running::new();
+        chat.queue(QueuedInputKind::FollowUp, "follow one");
+        chat.queue(QueuedInputKind::Steering, "steer");
+        chat.queue(QueuedInputKind::FollowUp, "follow two");
+        let follow_ups_only = QueueDelivery::new(
+            QueueModes {
+                steering: QueueMode::OneAtATime,
+                follow_up: QueueMode::All,
+            },
+            u64::MAX,
+        );
+        assert!(matches!(
+            chat.advance(InputBoundary::Final, follow_ups_only),
+            InputAdvance::Appended
+        ));
+        let texts = |chat: &Running| -> Vec<String> {
+            chat.delivered().into_iter().map(|(_, text)| text).collect()
+        };
+        assert_eq!(texts(&chat), ["steer"], "steering goes first, alone");
+        assert!(matches!(
+            chat.advance(InputBoundary::Final, follow_ups_only),
+            InputAdvance::Appended
+        ));
+        assert_eq!(texts(&chat), ["steer", "follow one", "follow two"]);
+        assert!(matches!(
+            chat.advance(InputBoundary::Final, follow_ups_only),
+            InputAdvance::Finished(run) if run.state == RunState::Completed
+        ));
+    }
+
+    #[test]
+    fn an_all_delivery_stops_at_the_byte_bound_but_always_takes_the_first_input() {
+        let mut chat = Running::new();
+        for text in ["aaaa", "bbbb", "cccc", "dddddddddddd", "e"] {
+            chat.queue(QueuedInputKind::Steering, text);
+        }
+        let texts = |chat: &Running| -> Vec<String> {
+            chat.delivered().into_iter().map(|(_, text)| text).collect()
+        };
+        // 4 + 4 fit 9 bytes; the third would make 12.
+        chat.advance(InputBoundary::Request, all(9));
+        assert_eq!(texts(&chat), ["aaaa", "bbbb"]);
+        assert_eq!(chat.queued(), ["cccc", "dddddddddddd", "e"]);
+        chat.advance(InputBoundary::Request, all(9));
+        assert_eq!(texts(&chat), ["aaaa", "bbbb", "cccc"]);
+        // An input larger than the bound goes alone.
+        chat.advance(InputBoundary::Request, all(9));
+        assert_eq!(texts(&chat)[3], "dddddddddddd");
+        assert_eq!(chat.queued(), ["e"]);
+        chat.advance(InputBoundary::Request, all(9));
+        assert!(chat.queued().is_empty());
+    }
+
+    /// An attachment of `byte_length` bytes, named `label` in the input's
+    /// text.
+    fn attachment(label: &str, media_type: &str, byte_length: u64) -> InputAttachment {
+        InputAttachment {
+            label: label.into(),
+            source: BlobRef {
+                sha256: "38".repeat(32),
+                byte_length,
+                media_type: media_type.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn attached_text_files_count_toward_the_byte_bound_and_an_image_goes_alone() {
+        let mut chat = Running::new();
+        let text = |name: &str| attachment(name, "text/plain", 40);
+        chat.queue_with(QueuedInputKind::Steering, "read a.txt", vec![text("a.txt")]);
+        chat.queue_with(QueuedInputKind::Steering, "read b.txt", vec![text("b.txt")]);
+        chat.queue(QueuedInputKind::Steering, "plain");
+        chat.queue_with(
+            QueuedInputKind::Steering,
+            "see shot.png",
+            vec![attachment("shot.png", "image/png", 16)],
+        );
+        chat.queue(QueuedInputKind::Steering, "after");
+        let texts = |chat: &Running| -> Vec<Vec<String>> {
+            chat.delivered_messages()
+                .into_iter()
+                .map(|(_, message)| {
+                    message
+                        .content
+                        .iter()
+                        .map(|block| match block {
+                            ContentBlock::Text { text, .. } => text.clone(),
+                            ContentBlock::TextBlob { preview, .. } => format!("file {preview}"),
+                            ContentBlock::Image { .. } => "image".into(),
+                            other => panic!("unexpected block {other:?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        // The two texts alone are 20 bytes, but each attached file adds 40:
+        // the second input would make 100.
+        chat.advance(InputBoundary::Request, all(99));
+        assert_eq!(texts(&chat), [["read a.txt", "file a.txt"]]);
+        // 50 and 5 fit; the input with an image does not join them.
+        chat.advance(InputBoundary::Request, all(99));
+        assert_eq!(
+            texts(&chat)[1..],
+            [vec!["read b.txt", "file b.txt"], vec!["plain"]]
+        );
+        assert_eq!(chat.queued().len(), 2);
+        // The image's input goes alone, though the next text would fit.
+        chat.advance(InputBoundary::Request, all(99));
+        assert_eq!(texts(&chat)[3..], [["see shot.png", "image"]]);
+        assert_eq!(chat.queued(), ["after"]);
+        chat.advance(InputBoundary::Request, all(99));
+        assert_eq!(texts(&chat)[4..], [["after"]]);
+        assert!(chat.queued().is_empty());
+    }
+
+    #[test]
+    fn the_default_delivery_takes_one_input_and_a_pause_takes_none() {
+        let mut chat = Running::new();
+        chat.queue(QueuedInputKind::Steering, "one");
+        chat.queue(QueuedInputKind::Steering, "two");
+        chat.queue(QueuedInputKind::Steering, "three");
+        assert!(matches!(
+            chat.store.advance_input(chat.lease, false, 4).unwrap(),
+            InputAdvance::Appended
+        ));
+        assert!(matches!(
+            chat.advance(InputBoundary::Request, QueueDelivery::default()),
+            InputAdvance::Appended
+        ));
+        assert_eq!(chat.delivered().len(), 2);
+        assert_eq!(chat.queued(), ["three"]);
+
+        chat.store
+            .execute(
+                &CommandRequest::new(Command::RequestRunPause { lease: chat.lease }),
+                5,
+            )
+            .unwrap();
+        assert!(matches!(
+            chat.advance(InputBoundary::Request, all(u64::MAX)),
+            InputAdvance::Empty
+        ));
+        assert!(matches!(
+            chat.advance(InputBoundary::Final, all(u64::MAX)),
+            InputAdvance::Finished(run) if run.state == RunState::Paused
+        ));
+        assert_eq!(chat.delivered().len(), 2);
+        assert_eq!(chat.queued(), ["three"], "a paused run keeps its queue");
     }
 }

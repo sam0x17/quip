@@ -7,7 +7,8 @@ use quip_runtime::{
     capacity::{
         CapacityTarget, HostFact, ReceiptLookup, grouped,
         host::{
-            DetectedGpus, Exclusion, GpuChoice, GpuSetFacts, HostFacts, LLAMA_GPU, NvidiaSmi,
+            DetectedGpus, Exclusion, GpuChoice, GpuFacts, GpuSetFacts, HostFacts, LLAMA_GPU,
+            NvidiaSmi,
             choice::{canonical_uuid, lowercase_uuid},
         },
     },
@@ -28,7 +29,7 @@ pub(crate) enum HostGpus {
 impl HostGpus {
     /// This host's GPUs for `settings`, read with `nvidia-smi`, which also
     /// refreshes the inventory cache under the state directory.
-    pub(crate) fn system(paths: &RuntimePaths, settings: &Settings) -> Self {
+    pub(crate) fn system(paths: &RuntimePaths, settings: &Settings, host: &HostFacts) -> Self {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Self::Unsupported;
         }
@@ -38,7 +39,7 @@ impl HostGpus {
         Self::Read(
             GpuSetFacts::detect(
                 &paths.state,
-                &HostFacts::detect(),
+                host,
                 &NvidiaSmi::system(),
                 managed.gpu_options(),
                 &GpuChoice::All,
@@ -59,7 +60,15 @@ pub(crate) struct Prepared {
     /// The GPUs the engine launches on with the saved choice, such as
     /// `GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…)`, for the note that
     /// also gives the context the choice runs at.
-    pub(crate) engine: Option<String>,
+    pub(crate) engine: Option<EngineChoice>,
+}
+
+/// Keep the selection used to validate the setting and label the GPUs.
+/// A missing or stale disk cache must not change the receipt lookup.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EngineChoice {
+    label: String,
+    gpus: GpuFacts,
 }
 
 /// How one entry of the value names a GPU.
@@ -193,20 +202,30 @@ pub(crate) fn prepare(
     Ok(Prepared {
         value: Some(toml_list(&choice)),
         notes,
-        engine: Some(engine),
+        engine: Some(EngineChoice {
+            label: engine,
+            gpus: GpuFacts::Known(GpuSetFacts::of(&selection)),
+        }),
     })
 }
 
 /// The receipt note for a saved choice the engine launches on `engine`:
 /// when it applies, and the context it runs at until a probe measures it.
-pub(crate) fn engine_note(paths: &RuntimePaths, settings: &Settings, engine: &str) -> String {
+pub(crate) fn engine_note(
+    paths: &RuntimePaths,
+    settings: &Settings,
+    choice: &EngineChoice,
+    host: &HostFacts,
+) -> String {
+    let engine = &choice.label;
     let mut note =
         format!("{KEY}: the engine uses {engine} from its next start or quip engine restart");
-    if let Some(target) = CapacityTarget::for_installation(settings, paths) {
+    if let Some(target) =
+        CapacityTarget::for_installation_on(settings, &paths.config, host, &choice.gpus)
+    {
         // An earlier measurement can restore a receipt for the choice, or
         // give it a provisional floor.
-        let (lookup, capacity) =
-            target.resolve_earlier(&paths.state, &quip_runtime::capacity::host_facts());
+        let (lookup, capacity) = target.resolve_earlier(&paths.state, &host.fingerprint_facts());
         if !matches!(lookup, ReceiptLookup::Matched(_)) {
             let limit = capacity.limit;
             note.push_str(&format!(

@@ -357,7 +357,7 @@ async fn a_configured_reserve_survives_the_backend_window_from_the_tokenizer() {
 /// reserve leaves at a 524,288-token window (393,216), less than the
 /// automatic 65,536-token reserve leaves (458,752).
 fn large_custom_prompt(fixture: &mut Fixture) {
-    fixture.executor.custom_system_prompt = "0123456789".repeat(40_500);
+    fixture.executor.custom_system_prompt = "0123456789".repeat(40_500).into();
 }
 
 fn configured_reserve(fixture: &mut Fixture, window: u64, reserve: u64) {

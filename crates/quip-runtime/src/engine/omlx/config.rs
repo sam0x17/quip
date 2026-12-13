@@ -1,7 +1,8 @@
 use super::OmlxError;
-use quip_models::catalog::catalog_entry;
+use quip_models::catalog::{CatalogEntry, catalog_entry, mac_remote_code_pins};
 use rustix::fs::{Mode, OFlags, RenameFlags};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fmt,
     fs::{self, File},
@@ -38,13 +39,39 @@ pub struct OmlxConfig {
     pub context_tokens: u32,
     /// Zero disables oMLX's native idle timeout.
     pub idle_timeout_seconds: u32,
+    /// The other installed catalog models a production generation serves
+    /// beside `model_id`, which stays the default. Each gets one instance.
+    /// A probe stages none.
+    pub others: Vec<OmlxModel>,
 }
+
+/// Another installed catalog model a generation stages beside the
+/// configured one: one instance with its own context ceiling, serving the
+/// alias `local-<id>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmlxModel {
+    pub model_id: String,
+    /// The model's verified weights directory.
+    pub weights: PathBuf,
+    /// From 16,384 tokens to the model's limit.
+    pub context_tokens: u32,
+}
+
+/// The alias prefix of a model that is not the generation's default. The
+/// default keeps its profile's alias, so a generation of one model stages
+/// what it always did.
+pub(crate) const OTHER_ALIAS_PREFIX: &str = "local-";
 
 /// Private, staged configuration for one server generation.
 pub struct PreparedOmlx {
     pub(super) base: PathBuf,
     pub(super) model_directory: PathBuf,
     pub(super) aliases: Vec<String>,
+    /// The catalog model each alias serves, in the same order.
+    pub(super) models: Vec<String>,
+    /// The instance directory under `models` of each alias, which oMLX
+    /// names the model by in its admin routes, in the same order.
+    pub(super) directories: Vec<String>,
     pub(super) port: NonZeroU16,
     pub(super) api_key: String,
 }
@@ -70,8 +97,222 @@ impl PreparedOmlx {
         &self.aliases
     }
 
+    /// The catalog model each alias serves.
+    pub fn models(&self) -> &[String] {
+        &self.models
+    }
+
     pub fn port(&self) -> NonZeroU16 {
         self.port
+    }
+}
+
+/// The repository Python oMLX may run for one model: each file the catalog
+/// reviewed for it, with the length and SHA-256 its snapshot pins. Staging
+/// lets oMLX run the model's repository code only while every one of these
+/// files in its weights directory still hashes to its pin, so the flag
+/// follows the catalog's identity, never a setting.
+#[derive(Clone, Debug)]
+pub(crate) struct ReviewedCode {
+    model: &'static str,
+    files: Vec<ReviewedFile>,
+}
+
+#[derive(Clone, Debug)]
+struct ReviewedFile {
+    /// A file directly in the weights directory.
+    path: String,
+    size: u64,
+    /// Lowercase hex.
+    sha256: String,
+}
+
+/// The longest reviewed file Quip hashes: far more than any reviewed
+/// tokenizer source, so a file grown out of all proportion is refused
+/// without reading it.
+const MAX_REVIEWED_FILE_BYTES: u64 = 16 << 20;
+
+impl ReviewedCode {
+    /// The code the catalog reviewed for `entry`, as the embedded snapshot
+    /// of its Mac revision pins it.
+    pub(crate) fn of(entry: &'static CatalogEntry) -> Result<Self, OmlxError> {
+        let pins = mac_remote_code_pins(entry).map_err(|_| {
+            OmlxError::Invalid("the oMLX model's reviewed remote code is not pinned")
+        })?;
+        Ok(Self {
+            model: entry.id,
+            files: pins
+                .into_iter()
+                .map(|pin| ReviewedFile {
+                    path: pin.path.to_owned(),
+                    size: pin.size,
+                    sha256: pin.sha256.to_owned(),
+                })
+                .collect(),
+        })
+    }
+
+    /// The code in `weights` as it is now, standing in for the catalog's
+    /// pins, for tests whose weights are stand-ins.
+    #[cfg(test)]
+    pub(crate) fn fixture(entry: &'static CatalogEntry, weights: &Path) -> Self {
+        Self {
+            model: entry.id,
+            files: entry
+                .mac_remote_code
+                .iter()
+                .map(|path| {
+                    let bytes = fs::read(weights.join(path)).unwrap();
+                    ReviewedFile {
+                        path: (*path).to_owned(),
+                        size: bytes.len() as u64,
+                        sha256: hex(&Sha256::digest(&bytes)),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Refuse `weights` when a reviewed file there no longer hashes to its
+    /// pin, as staging would.
+    pub(crate) fn check(&self, weights: &Path) -> Result<(), OmlxError> {
+        self.trusted(weights).map(drop)
+    }
+
+    /// Whether oMLX may run the model's repository code from `weights`:
+    /// `false` when the catalog reviewed none for it, `true` when every
+    /// reviewed file there is a regular file that hashes to its pin. A file
+    /// that is missing, a link, of another length or another digest refuses
+    /// staging with the state that says how to repair it.
+    fn trusted(&self, weights: &Path) -> Result<bool, OmlxError> {
+        if self.files.is_empty() {
+            return Ok(false);
+        }
+        let directory = File::from(
+            rustix::fs::open(weights, OPEN_DIRECTORY, Mode::empty()).map_err(io::Error::from)?,
+        );
+        for file in &self.files {
+            if !file.matches(&directory)? {
+                return Err(OmlxError::ReviewedCodeChanged { model: self.model });
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl ReviewedFile {
+    /// Whether the file in `directory` is a regular file of the pinned
+    /// length whose bytes hash to the pin. Only an unreadable directory or
+    /// file is an error; anything else that differs is a mismatch.
+    fn matches(&self, directory: &File) -> Result<bool, OmlxError> {
+        if self.path.contains('/') || self.size > MAX_REVIEWED_FILE_BYTES {
+            return Err(OmlxError::Invalid(
+                "a reviewed remote-code file must sit directly in the model directory",
+            ));
+        }
+        let file = match rustix::fs::openat(
+            directory,
+            self.path.as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(false),
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != self.size {
+            return Ok(false);
+        }
+        // One byte past the pin shows a file that grew since its length was
+        // read.
+        let mut bytes = Vec::with_capacity(self.size as usize + 1);
+        file.take(self.size + 1).read_to_end(&mut bytes)?;
+        Ok(bytes.len() as u64 == self.size && hex(&Sha256::digest(&bytes)) == self.sha256)
+    }
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// What staging writes for one model: its weights, its instances and their
+/// limits, and whether oMLX may run its reviewed repository code.
+struct StagedModel<'a> {
+    entry: &'a CatalogEntry,
+    /// The generation's default model, which serves its profile's alias
+    /// and whose first instance is oMLX's default.
+    default: bool,
+    instances: NonZeroU32,
+    context_tokens: u32,
+    output_tokens: u32,
+    qwen4_ple_ssd_offload: bool,
+    trust_remote_code: bool,
+}
+
+/// One instance of a staged model: its directory under `models`, the
+/// alias it serves and its `model_settings.json` entry.
+struct StagedInstance {
+    directory: String,
+    alias: String,
+    settings: Value,
+}
+
+impl StagedModel<'_> {
+    /// The alias of the model's first instance: the profile's for the
+    /// generation's default, `local-<id>` for any other model.
+    fn alias(&self) -> String {
+        if self.default {
+            self.entry.mac_profile.model_alias.to_owned()
+        } else {
+            format!("{OTHER_ALIAS_PREFIX}{}", self.entry.id)
+        }
+    }
+
+    /// Each instance of the model, the first serving [`Self::alias`] and,
+    /// for the generation's default model, being oMLX's default. Every
+    /// instance shares the model's settings, sampled at its default
+    /// reasoning level.
+    fn instances(&self) -> Vec<StagedInstance> {
+        let profile = self.entry.mac_profile;
+        let reasoning = profile.default_reasoning;
+        let sampling = reasoning.sampling();
+        let capacity = capacity_settings(&profile);
+        let allocation = &capacity["model"];
+        let first = self.alias();
+        (1..=self.instances.get())
+            .map(|slot| {
+                let alias = if slot == 1 {
+                    first.clone()
+                } else {
+                    format!("{first}-{slot}")
+                };
+                let settings = json!({
+                    "model_alias": alias,
+                    "is_default": self.default && slot == 1,
+                    "is_pinned": false,
+                    "ttl_seconds": null,
+                    "trust_remote_code": self.trust_remote_code,
+                    "max_context_window": self.context_tokens,
+                    "max_tokens": self.output_tokens,
+                    "temperature": sampling.temperature,
+                    "top_p": sampling.top_p,
+                    "top_k": sampling.top_k,
+                    "min_p": 0.0,
+                    "repetition_penalty": 1.0,
+                    "mtp_enabled": allocation["mtp_enabled"],
+                    "mtp_adaptive_max_depth": allocation["mtp_adaptive_max_depth"],
+                    "qwen4_ple_ssd_offload": self.qwen4_ple_ssd_offload,
+                    "turboquant_kv_enabled": allocation["turboquant_kv_enabled"],
+                    "chat_template_kwargs": {"reasoning_effort": reasoning.as_str()},
+                });
+                StagedInstance {
+                    directory: format!("{}-instance-{slot}", self.entry.id),
+                    alias,
+                    settings,
+                }
+            })
+            .collect()
     }
 }
 
@@ -104,25 +345,87 @@ impl OmlxConfig {
     /// Publish a fresh generation directory under an existing private state directory.
     /// The caller verifies the catalog revision's weights before staging. The
     /// instance directories point to those weights without modifying them.
+    /// oMLX runs the model's repository code only while the files the
+    /// catalog reviewed still hash to their pins; staging refuses otherwise.
     pub fn stage(&self, base: &Path, host_memory_bytes: u64) -> Result<PreparedOmlx, OmlxError> {
-        self.stage_as(
+        let reviewed = ReviewedCode::of(self.catalog_entry()?)?;
+        let others = self
+            .others
+            .iter()
+            .map(|other| {
+                catalog_entry(&other.model_id)
+                    .ok_or(OmlxError::Invalid(
+                        "unknown oMLX model from the Qwen catalog",
+                    ))
+                    .and_then(ReviewedCode::of)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.stage_with_others(
             base,
             host_memory_bytes,
             Staging::Production { cache: None },
             false,
+            &reviewed,
+            &others,
         )
     }
 
+    fn catalog_entry(&self) -> Result<&'static CatalogEntry, OmlxError> {
+        catalog_entry(&self.model_id).ok_or(OmlxError::Invalid(
+            "unknown oMLX model from the Qwen catalog",
+        ))
+    }
+
+    /// [`Self::stage`] for `staging`, checking the model's remote code
+    /// against `reviewed`, which must be the code reviewed for this model.
     pub(super) fn stage_as(
         &self,
         base: &Path,
         host_memory_bytes: u64,
         staging: Staging<'_>,
         qwen4_ple_ssd_offload: bool,
+        reviewed: &ReviewedCode,
     ) -> Result<PreparedOmlx, OmlxError> {
-        let model = catalog_entry(&self.model_id).ok_or(OmlxError::Invalid(
-            "unknown oMLX model from the Qwen catalog",
-        ))?;
+        self.stage_with_others(
+            base,
+            host_memory_bytes,
+            staging,
+            qwen4_ple_ssd_offload,
+            reviewed,
+            &[],
+        )
+    }
+
+    /// [`Self::stage_as`] for a generation that also serves
+    /// [`Self::others`], whose reviewed remote code is `others_reviewed`,
+    /// in the same order. Each other model gets one instance at its own
+    /// context ceiling, and oMLX may run its reviewed code only while that
+    /// code still hashes to its pins, as for the default model.
+    pub(super) fn stage_with_others(
+        &self,
+        base: &Path,
+        host_memory_bytes: u64,
+        staging: Staging<'_>,
+        qwen4_ple_ssd_offload: bool,
+        reviewed: &ReviewedCode,
+        others_reviewed: &[ReviewedCode],
+    ) -> Result<PreparedOmlx, OmlxError> {
+        let model = self.catalog_entry()?;
+        if reviewed.model != model.id {
+            return Err(OmlxError::Invalid(
+                "the reviewed remote code belongs to another oMLX model",
+            ));
+        }
+        if self.others.len() != others_reviewed.len() {
+            return Err(OmlxError::Invalid(
+                "every staged oMLX model needs its reviewed remote code",
+            ));
+        }
+        if matches!(staging, Staging::Probe) && !self.others.is_empty() {
+            return Err(OmlxError::Invalid(
+                "a probe generation stages only the model it measures",
+            ));
+        }
         validate_preferences(self.instances, self.idle_timeout_seconds)?;
         check_capacity(self.instances, host_memory_bytes)?;
         let profile = model.mac_profile;
@@ -131,7 +434,7 @@ impl OmlxConfig {
                 "the oMLX context must be between 16,384 tokens and the model's limit",
             ));
         }
-        let output_tokens = output_tokens(profile.max_output_tokens, self.context_tokens);
+        let default_output = output_tokens(profile.max_output_tokens, self.context_tokens);
 
         if !self.weights.is_absolute() || !base.is_absolute() {
             return Err(OmlxError::Invalid(
@@ -161,6 +464,63 @@ impl OmlxConfig {
                 "the oMLX generation parent must be private and owned by the current user",
             ));
         }
+        // The code runs in the server, so it is hashed at every staging.
+        let staged = StagedModel {
+            entry: model,
+            default: true,
+            instances: self.instances,
+            context_tokens: self.context_tokens,
+            output_tokens: default_output,
+            qwen4_ple_ssd_offload,
+            trust_remote_code: reviewed.trusted(&weights)?,
+        };
+        let mut models = vec![(staged, weights)];
+        for (other, reviewed) in self.others.iter().zip(others_reviewed) {
+            let entry = catalog_entry(&other.model_id).ok_or(OmlxError::Invalid(
+                "unknown oMLX model from the Qwen catalog",
+            ))?;
+            if models.iter().any(|(staged, _)| staged.entry.id == entry.id) {
+                return Err(OmlxError::Invalid(
+                    "an oMLX generation stages each model once",
+                ));
+            }
+            if reviewed.model != entry.id {
+                return Err(OmlxError::Invalid(
+                    "the reviewed remote code belongs to another oMLX model",
+                ));
+            }
+            let limit = entry.mac_profile.context_tokens;
+            if !(MINIMUM_CONTEXT_TOKENS..=limit).contains(&other.context_tokens) {
+                return Err(OmlxError::Invalid(
+                    "the oMLX context must be between 16,384 tokens and the model's limit",
+                ));
+            }
+            if !other.weights.is_absolute() {
+                return Err(OmlxError::Invalid(
+                    "oMLX weight and generation paths must be absolute",
+                ));
+            }
+            let weights = fs::canonicalize(&other.weights)?;
+            if !weights.is_dir() || !weights.join("config.json").is_file() {
+                return Err(OmlxError::Invalid(
+                    "the selected oMLX weights must contain config.json",
+                ));
+            }
+            let staged = StagedModel {
+                entry,
+                default: false,
+                instances: NonZeroU32::MIN,
+                context_tokens: other.context_tokens,
+                output_tokens: output_tokens(
+                    entry.mac_profile.max_output_tokens,
+                    other.context_tokens,
+                ),
+                qwen4_ple_ssd_offload: qwen4_ple_ssd_offload
+                    && entry.family == quip_models::catalog::QWEN4_FAMILY,
+                trust_remote_code: reviewed.trusted(&weights)?,
+            };
+            models.push((staged, weights));
+        }
 
         let base = parent_path.join(generation_name);
         let model_directory = base.join("models");
@@ -189,7 +549,8 @@ impl OmlxConfig {
         // installer's perspective and a concurrent stage can never overwrite it.
         let staging_name = format!(".quip-omlx-{}", quip_types::CommandId::new());
         rustix::fs::mkdirat(&parent, &staging_name, PRIVATE_DIRECTORY).map_err(io::Error::from)?;
-        let result: Result<Vec<String>, OmlxError> = (|| {
+        type Slots = (Vec<String>, Vec<String>, Vec<String>);
+        let result: Result<Slots, OmlxError> = (|| {
             let stage = File::from(
                 rustix::fs::openat(&parent, &staging_name, OPEN_DIRECTORY, Mode::empty())
                     .map_err(io::Error::from)?,
@@ -199,48 +560,28 @@ impl OmlxConfig {
                 rustix::fs::mkdirat(&stage, PROBE_CACHE_DIRECTORY, PRIVATE_DIRECTORY)
                     .map_err(io::Error::from)?;
             }
-            let models = File::from(
+            let models_directory = File::from(
                 rustix::fs::openat(&stage, "models", OPEN_DIRECTORY, Mode::empty())
                     .map_err(io::Error::from)?,
             );
 
-            let reasoning = profile.default_reasoning;
-            let sampling = reasoning.sampling();
             let capacity = capacity_settings(&profile);
-            let allocation = &capacity["model"];
             let mut options = serde_json::Map::new();
-            let mut aliases = Vec::with_capacity(self.instances.get() as usize);
-            for slot in 1..=self.instances.get() {
-                let instance = format!("{}-instance-{slot}", model.id);
-                let alias = if slot == 1 {
-                    profile.model_alias.to_owned()
-                } else {
-                    format!("{}-{slot}", profile.model_alias)
-                };
-                rustix::fs::symlinkat(&weights, &models, &instance).map_err(io::Error::from)?;
-                options.insert(
-                    instance,
-                    json!({
-                        "model_alias": alias,
-                        "is_default": slot == 1,
-                        "is_pinned": false,
-                        "ttl_seconds": null,
-                        "trust_remote_code": true,
-                        "max_context_window": self.context_tokens,
-                        "max_tokens": output_tokens,
-                        "temperature": sampling.temperature,
-                        "top_p": sampling.top_p,
-                        "top_k": sampling.top_k,
-                        "min_p": 0.0,
-                        "repetition_penalty": 1.0,
-                        "mtp_enabled": allocation["mtp_enabled"],
-                        "mtp_adaptive_max_depth": allocation["mtp_adaptive_max_depth"],
-                        "qwen4_ple_ssd_offload": qwen4_ple_ssd_offload,
-                        "turboquant_kv_enabled": allocation["turboquant_kv_enabled"],
-                        "chat_template_kwargs": {"reasoning_effort": reasoning.as_str()},
-                    }),
-                );
-                aliases.push(alias);
+            let (mut aliases, mut served, mut directories) = (Vec::new(), Vec::new(), Vec::new());
+            for (staged, weights) in &models {
+                for instance in staged.instances() {
+                    if aliases.contains(&instance.alias) {
+                        return Err(OmlxError::Invalid(
+                            "two staged oMLX models would share an alias",
+                        ));
+                    }
+                    rustix::fs::symlinkat(weights, &models_directory, &instance.directory)
+                        .map_err(io::Error::from)?;
+                    options.insert(instance.directory.clone(), instance.settings);
+                    aliases.push(instance.alias);
+                    served.push(staged.entry.id.to_owned());
+                    directories.push(instance.directory);
+                }
             }
 
             write_json(
@@ -266,10 +607,10 @@ impl OmlxConfig {
                     "cache": cache_settings,
                     "auth": {"api_key": api_key, "skip_api_key_verification": false, "allow_unauthenticated_inference": false},
                     "huggingface": {"hf_cache_enabled": false},
-                    "sampling": {"max_context_window": self.context_tokens, "max_tokens": output_tokens},
+                    "sampling": {"max_context_window": self.context_tokens, "max_tokens": default_output},
                 }),
             )?;
-            models.sync_all()?;
+            models_directory.sync_all()?;
             stage.sync_all()?;
             rustix::fs::renameat_with(
                 &parent,
@@ -280,13 +621,16 @@ impl OmlxConfig {
             )
             .map_err(io::Error::from)?;
             parent.sync_all()?;
-            Ok(aliases)
+            Ok((aliases, served, directories))
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(parent_path.join(staging_name));
         }
+        let (aliases, models, directories) = result?;
         Ok(PreparedOmlx {
-            aliases: result?,
+            aliases,
+            models,
+            directories,
             base,
             model_directory,
             port: self.port,
@@ -386,7 +730,7 @@ fn write_json(parent: &File, name: &str, value: &Value) -> Result<(), OmlxError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_models::catalog::DEFAULT_MODEL_ID;
+    use quip_models::catalog::{DEFAULT_MODEL_ID, QWEN4_REMOTE_CODE};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
     fn private_state(root: &Path) -> PathBuf {
@@ -399,6 +743,9 @@ mod tests {
         let weights = root.join("downloaded Qwen weights");
         fs::create_dir(&weights).unwrap();
         fs::write(weights.join("config.json"), b"{}\n").unwrap();
+        for path in QWEN4_REMOTE_CODE {
+            fs::write(weights.join(path), format!("# reviewed {path}\n")).unwrap();
+        }
         OmlxConfig {
             model_id: DEFAULT_MODEL_ID.into(),
             weights,
@@ -406,7 +753,28 @@ mod tests {
             instances: NonZeroU32::new(1).unwrap(),
             context_tokens: 1_048_576,
             idle_timeout_seconds: 900,
+            others: Vec::new(),
         }
+    }
+
+    /// The stand-in weights' reviewed code as it is now.
+    fn reviewed(config: &OmlxConfig) -> ReviewedCode {
+        ReviewedCode::fixture(catalog_entry(&config.model_id).unwrap(), &config.weights)
+    }
+
+    /// [`OmlxConfig::stage`], trusting the stand-ins' reviewed code.
+    fn stage(
+        config: &OmlxConfig,
+        base: &Path,
+        host_memory_bytes: u64,
+    ) -> Result<PreparedOmlx, OmlxError> {
+        config.stage_as(
+            base,
+            host_memory_bytes,
+            Staging::Production { cache: None },
+            false,
+            &reviewed(config),
+        )
     }
 
     fn read_json(path: PathBuf) -> Value {
@@ -424,7 +792,7 @@ mod tests {
         config.weights = root.path().join("existing cache link");
         symlink(&weights, &config.weights).unwrap();
 
-        let prepared = config.stage(&state.join("first"), 256 * GIB).unwrap();
+        let prepared = stage(&config, &state.join("first"), 256 * GIB).unwrap();
         assert_eq!(prepared.port(), config.port);
         assert_eq!(
             prepared.aliases(),
@@ -486,6 +854,7 @@ mod tests {
             assert_eq!(slot["is_default"], index == 0);
             assert_eq!(slot["is_pinned"], false);
             assert!(slot["ttl_seconds"].is_null());
+            assert_eq!(slot["trust_remote_code"], true);
             assert_eq!(slot["max_context_window"], 1_048_576);
             assert_eq!(slot["max_tokens"], 32_768);
             assert_eq!(slot["mtp_enabled"], false);
@@ -495,13 +864,149 @@ mod tests {
         assert_eq!(fs::read(weights.join("config.json")).unwrap(), b"{}\n");
     }
 
+    /// Stand-in weights for the catalog's other curated model.
+    fn other_model(root: &Path, context_tokens: u32) -> (OmlxModel, ReviewedCode) {
+        let entry = catalog_entry("qwen4-standard").unwrap();
+        let weights = root.join("standard Qwen weights");
+        fs::create_dir(&weights).unwrap();
+        fs::write(weights.join("config.json"), b"{}\n").unwrap();
+        for path in entry.mac_remote_code {
+            fs::write(weights.join(path), format!("# reviewed standard {path}\n")).unwrap();
+        }
+        let reviewed = ReviewedCode::fixture(entry, &weights);
+        let model = OmlxModel {
+            model_id: entry.id.into(),
+            weights,
+            context_tokens,
+        };
+        (model, reviewed)
+    }
+
+    #[test]
+    fn another_installed_model_stages_one_instance_under_its_own_alias_and_context() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.instances = NonZeroU32::new(2).unwrap();
+        let (other, other_reviewed) = other_model(root.path(), 262_144);
+        let other_weights = fs::canonicalize(&other.weights).unwrap();
+        config.others = vec![other];
+
+        let prepared = config
+            .stage_with_others(
+                &state.join("two models"),
+                256 * GIB,
+                Staging::Production { cache: None },
+                true,
+                &reviewed(&config),
+                std::slice::from_ref(&other_reviewed),
+            )
+            .unwrap();
+        assert_eq!(
+            prepared.aliases(),
+            ["local-qwen4", "local-qwen4-2", "local-qwen4-standard"]
+        );
+        assert_eq!(
+            prepared.models(),
+            ["qwen4-abliterated", "qwen4-abliterated", "qwen4-standard"]
+        );
+        assert_eq!(
+            prepared.directories,
+            [
+                "qwen4-abliterated-instance-1",
+                "qwen4-abliterated-instance-2",
+                "qwen4-standard-instance-1"
+            ]
+        );
+        assert_eq!(
+            fs::read_link(prepared.model_directory.join("qwen4-standard-instance-1")).unwrap(),
+            other_weights
+        );
+        let models = read_json(prepared.base.join("model_settings.json"));
+        let slot = &models["models"]["qwen4-standard-instance-1"];
+        assert_eq!(slot["model_alias"], "local-qwen4-standard");
+        assert_eq!(slot["is_default"], false);
+        assert_eq!(slot["trust_remote_code"], true);
+        assert_eq!(slot["max_context_window"], 262_144);
+        assert_eq!(slot["max_tokens"], output_tokens(32_768, 262_144));
+        assert_eq!(slot["qwen4_ple_ssd_offload"], true);
+        let default = &models["models"]["qwen4-abliterated-instance-1"];
+        assert_eq!(default["is_default"], true);
+        assert_eq!(default["max_context_window"], 1_048_576);
+        // The server-wide sampling defaults stay the default model's.
+        let settings = read_json(prepared.base.join("settings.json"));
+        assert_eq!(settings["sampling"]["max_context_window"], 1_048_576);
+    }
+
+    #[test]
+    fn another_model_is_refused_when_its_review_context_or_staging_is_wrong() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        let (other, other_reviewed) = other_model(root.path(), 262_144);
+        let default_reviewed = reviewed(&config);
+        config.others = vec![other.clone()];
+        let stage_two = |config: &OmlxConfig, staging, others: &[ReviewedCode]| {
+            config.stage_with_others(
+                &state.join("refused"),
+                256 * GIB,
+                staging,
+                false,
+                &default_reviewed,
+                others,
+            )
+        };
+        let production = Staging::Production { cache: None };
+
+        assert!(matches!(
+            stage_two(&config, production, &[]),
+            Err(OmlxError::Invalid(_))
+        ));
+        assert!(matches!(
+            stage_two(
+                &config,
+                Staging::Probe,
+                std::slice::from_ref(&other_reviewed)
+            ),
+            Err(OmlxError::Invalid(_))
+        ));
+        assert!(matches!(
+            stage_two(&config, production, std::slice::from_ref(&default_reviewed)),
+            Err(OmlxError::Invalid(_))
+        ));
+        config.others[0].context_tokens = 1_048_577;
+        assert!(matches!(
+            stage_two(&config, production, std::slice::from_ref(&other_reviewed)),
+            Err(OmlxError::Invalid(_))
+        ));
+        config.others = vec![OmlxModel {
+            model_id: config.model_id.clone(),
+            weights: config.weights.clone(),
+            context_tokens: 262_144,
+        }];
+        assert!(matches!(
+            stage_two(&config, production, std::slice::from_ref(&default_reviewed)),
+            Err(OmlxError::Invalid(_))
+        ));
+        // Changed reviewed code of the other model refuses the generation.
+        config.others = vec![other.clone()];
+        let path = catalog_entry("qwen4-standard").unwrap().mac_remote_code[0];
+        fs::write(other.weights.join(path), b"# edited\n").unwrap();
+        assert!(matches!(
+            stage_two(&config, production, std::slice::from_ref(&other_reviewed)),
+            Err(OmlxError::ReviewedCodeChanged {
+                model: "qwen4-standard"
+            })
+        ));
+        // Nothing refused left a generation behind.
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    }
+
     #[test]
     fn the_capacity_digest_covers_the_staged_allocation_settings() {
         let root = tempfile::tempdir().unwrap();
         let state = private_state(root.path());
-        let prepared = fixture(root.path())
-            .stage(&state.join("digest"), 256 * GIB)
-            .unwrap();
+        let prepared = stage(&fixture(root.path()), &state.join("digest"), 256 * GIB).unwrap();
         let entry = catalog_entry(DEFAULT_MODEL_ID).unwrap();
         let capacity = capacity_settings(&entry.mac_profile);
 
@@ -571,7 +1076,7 @@ mod tests {
             ("floor", 16_384, 2_048),
         ] {
             config.context_tokens = context;
-            let prepared = config.stage(&state.join(name), 256 * GIB).unwrap();
+            let prepared = stage(&config, &state.join(name), 256 * GIB).unwrap();
             let models = read_json(prepared.base.join("model_settings.json"));
             let models = models["models"].as_object().unwrap();
             assert_eq!(models.len(), 2);
@@ -589,7 +1094,11 @@ mod tests {
         for context in [16_383, 1_048_577] {
             config.context_tokens = context;
             assert!(matches!(
-                config.stage(&state.join(format!("refused-{context}")), 256 * GIB),
+                stage(
+                    &config,
+                    &state.join(format!("refused-{context}")),
+                    256 * GIB
+                ),
                 Err(OmlxError::Invalid(_))
             ));
         }
@@ -607,6 +1116,7 @@ mod tests {
                 256 * GIB,
                 Staging::Production { cache: None },
                 true,
+                &reviewed(&config),
             )
             .unwrap();
         let settings = read_json(prepared.base.join("model_settings.json"));
@@ -684,10 +1194,17 @@ mod tests {
                     cache: Some(&cache),
                 },
                 true,
+                &reviewed(&config),
             )
             .unwrap();
         let probe = config
-            .stage_as(&state.join("probe"), 128 * GIB, Staging::Probe, true)
+            .stage_as(
+                &state.join("probe"),
+                128 * GIB,
+                Staging::Probe,
+                true,
+                &reviewed(&config),
+            )
             .unwrap();
         let production_settings = read_json(production.base.join("settings.json"));
         let probe_settings = read_json(probe.base.join("settings.json"));
@@ -752,7 +1269,7 @@ mod tests {
         config.model_id = "qwen4-standard".into();
         config.idle_timeout_seconds = 0;
         let base = state.join("first");
-        let first = config.stage(&base, 96 * GIB).unwrap();
+        let first = stage(&config, &base, 96 * GIB).unwrap();
         let settings = read_json(first.base.join("settings.json"));
         assert!(settings["idle_timeout"]["idle_timeout_seconds"].is_null());
         assert!(
@@ -763,11 +1280,255 @@ mod tests {
         );
 
         assert!(
-            matches!(config.stage(&base, 96 * GIB), Err(OmlxError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+            matches!(stage(&config, &base, 96 * GIB), Err(OmlxError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists)
         );
         assert_eq!(read_json(first.base.join("settings.json")), settings);
-        let second = config.stage(&state.join("second"), 96 * GIB).unwrap();
+        let second = stage(&config, &state.join("second"), 96 * GIB).unwrap();
         assert_ne!(first.api_key, second.api_key);
         assert_eq!(fs::read_dir(state).unwrap().count(), 2);
+    }
+
+    /// `text` with the generation's key and the temporary root replaced, as
+    /// the files under `staged/` record them.
+    fn normalized(text: &str, prepared: &PreparedOmlx, root: &Path) -> String {
+        let canonical = fs::canonicalize(root).unwrap();
+        text.replace(&prepared.api_key, "API-KEY")
+            .replace(canonical.to_str().unwrap(), "ROOT")
+            .replace(root.to_str().unwrap(), "ROOT")
+    }
+
+    #[test]
+    fn each_curated_model_stages_the_bytes_it_staged_before_the_per_model_entries() {
+        // Captured from the stager that wrote one literal for every model:
+        // a production generation of the uncensored model with an SSD
+        // cache, and a two-instance probe of the standard model with PLE
+        // offload.
+        let cases = [
+            (
+                "qwen4-abliterated",
+                1,
+                1_048_576,
+                false,
+                8200,
+                include_str!("staged/qwen4-abliterated.model_settings.json"),
+                include_str!("staged/qwen4-abliterated.settings.json"),
+            ),
+            (
+                "qwen4-standard",
+                2,
+                524_288,
+                true,
+                8201,
+                include_str!("staged/qwen4-standard.model_settings.json"),
+                include_str!("staged/qwen4-standard.settings.json"),
+            ),
+        ];
+        for (model, instances, context, probe, port, model_settings, settings) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let state = private_state(root.path());
+            let mut config = fixture(root.path());
+            config.model_id = model.into();
+            config.port = NonZeroU16::new(port).unwrap();
+            config.instances = NonZeroU32::new(instances).unwrap();
+            config.context_tokens = context;
+            let cache = root.path().join("production cache");
+            let staging = if probe {
+                Staging::Probe
+            } else {
+                Staging::Production {
+                    cache: Some(&cache),
+                }
+            };
+            let prepared = config
+                .stage_as(
+                    &state.join("generation"),
+                    256 * GIB,
+                    staging,
+                    probe,
+                    &reviewed(&config),
+                )
+                .unwrap();
+            for (name, expected) in [
+                ("model_settings.json", model_settings),
+                ("settings.json", settings),
+            ] {
+                let text = fs::read_to_string(prepared.base.join(name)).unwrap();
+                assert_eq!(
+                    normalized(&text, &prepared, root.path()),
+                    expected,
+                    "{model} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_catalog_pins_each_curated_model_s_reviewed_code() {
+        for model in ["qwen4-abliterated", "qwen4-standard"] {
+            let entry = catalog_entry(model).unwrap();
+            let reviewed = ReviewedCode::of(entry).unwrap();
+            assert_eq!(reviewed.model, model);
+            let paths: Vec<&str> = reviewed
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect();
+            assert_eq!(paths, QWEN4_REMOTE_CODE);
+            for file in &reviewed.files {
+                assert!(file.size > 0 && file.size <= MAX_REVIEWED_FILE_BYTES);
+                assert_eq!(file.sha256.len(), 64);
+                assert!(
+                    file.sha256
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stand_in_code_never_matches_the_catalog_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let config = fixture(root.path());
+        let error = config.stage(&state.join("first"), 256 * GIB).unwrap_err();
+        assert!(matches!(
+            error,
+            OmlxError::ReviewedCodeChanged {
+                model: "qwen4-abliterated"
+            }
+        ));
+        assert!(fs::read_dir(state).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_changed_reviewed_file_refuses_staging_with_the_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.model_id = "qwen4-standard".into();
+        let pinned = reviewed(&config);
+        let original = fs::read(config.weights.join("tokenization_qwen4.py")).unwrap();
+        let elsewhere = root.path().join("elsewhere.py");
+        fs::write(&elsewhere, &original).unwrap();
+        type Change = fn(&Path, &Path);
+        let changes: [(&str, Change); 5] = [
+            ("same length", |file, _| {
+                let mut bytes = fs::read(file).unwrap();
+                bytes[0] ^= 1;
+                fs::write(file, bytes).unwrap();
+            }),
+            ("appended", |file, _| {
+                let mut bytes = fs::read(file).unwrap();
+                bytes.push(b'\n');
+                fs::write(file, bytes).unwrap();
+            }),
+            ("missing", |file, _| fs::remove_file(file).unwrap()),
+            ("a link to the same bytes", |file, elsewhere| {
+                fs::remove_file(file).unwrap();
+                symlink(elsewhere, file).unwrap();
+            }),
+            ("a directory", |file, _| {
+                fs::remove_file(file).unwrap();
+                fs::create_dir(file).unwrap();
+            }),
+        ];
+        let file = config.weights.join("tokenization_qwen4.py");
+        for (name, change) in changes {
+            change(&file, &elsewhere);
+            let error = config
+                .stage_as(
+                    &state.join("changed"),
+                    256 * GIB,
+                    Staging::Production { cache: None },
+                    false,
+                    &pinned,
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "qwen4-standard's reviewed tokenizer code changed on disk; run quip model \
+                 download qwen4-standard to repair it",
+                "{name}"
+            );
+            assert!(pinned.check(&config.weights).is_err(), "{name}");
+            // Nothing is staged, not even the private directory.
+            assert!(fs::read_dir(&state).unwrap().next().is_none(), "{name}");
+            match fs::symlink_metadata(&file) {
+                Ok(metadata) if metadata.is_dir() => fs::remove_dir(&file).unwrap(),
+                Ok(_) => fs::remove_file(&file).unwrap(),
+                Err(_) => {}
+            }
+            fs::write(&file, &original).unwrap();
+        }
+
+        // The pinned bytes back in place stage again, trusted.
+        pinned.check(&config.weights).unwrap();
+        let prepared = config
+            .stage_as(
+                &state.join("repaired"),
+                256 * GIB,
+                Staging::Production { cache: None },
+                false,
+                &pinned,
+            )
+            .unwrap();
+        let models = read_json(prepared.base.join("model_settings.json"));
+        assert_eq!(
+            models["models"]["qwen4-standard-instance-1"]["trust_remote_code"],
+            true
+        );
+    }
+
+    #[test]
+    fn only_reviewed_code_of_this_model_is_trusted() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.instances = NonZeroU32::new(2).unwrap();
+        let entry = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+
+        // A model the catalog reviewed no code for stages without it.
+        let none = ReviewedCode {
+            model: entry.id,
+            files: Vec::new(),
+        };
+        let prepared = config
+            .stage_as(
+                &state.join("none"),
+                256 * GIB,
+                Staging::Production { cache: None },
+                false,
+                &none,
+            )
+            .unwrap();
+        let models = read_json(prepared.base.join("model_settings.json"));
+        for model in models["models"].as_object().unwrap().values() {
+            assert_eq!(model["trust_remote_code"], false);
+        }
+
+        // Another model's review, or a pin outside the model directory, is
+        // refused before anything is staged.
+        let foreign =
+            ReviewedCode::fixture(catalog_entry("qwen4-standard").unwrap(), &config.weights);
+        let mut nested = reviewed(&config);
+        nested.files[0].path = "nested/tokenization_qwen4.py".into();
+        for (name, code) in [("another model", foreign), ("nested", nested)] {
+            assert!(
+                matches!(
+                    config.stage_as(
+                        &state.join(name),
+                        256 * GIB,
+                        Staging::Production { cache: None },
+                        false,
+                        &code,
+                    ),
+                    Err(OmlxError::Invalid(_))
+                ),
+                "{name}"
+            );
+            assert!(!state.join(name).exists(), "{name}");
+        }
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
     }
 }

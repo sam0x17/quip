@@ -3,6 +3,7 @@ use super::super::super::tests::{
 };
 use super::super::{MainRow, Modal, Mode};
 use super::*;
+use crate::network::trust::Read;
 use crate::settings::{
     Draft, PreferenceFuture, Preferences as Saved, ReplaceFuture, SaveFuture, Session, Snapshot,
     Source,
@@ -262,6 +263,7 @@ async fn the_terminal_interface_page_lists_its_rows() {
             "Editor padding: 0",
             "Autocomplete rows: 5",
             "Quiet startup: off",
+            "Default project trust: Ask",
             "Double Escape: open /tree",
             "Tree filter: default",
             "TUI mode: regular",
@@ -271,7 +273,26 @@ async fn the_terminal_interface_page_lists_its_rows() {
     let text = screen(&mut app, 100);
     assert_eq!(text[1], " Terminal interface");
     assert_eq!(text[2], " Each change applies and saves at once.");
-    assert_eq!(text[4], " ▸ Editor padding      0");
+    // Default project trust sits between Quiet startup and Double Escape,
+    // and the values start after it, the widest label.
+    assert_eq!(
+        text[4..17],
+        [
+            " ▸ Editor padding          0",
+            "",
+            "   Autocomplete rows       5",
+            "",
+            "   Quiet startup           off",
+            "",
+            "   Default project trust   Ask",
+            "",
+            "   Double Escape           open /tree",
+            "",
+            "   Tree filter             default",
+            "",
+            "   TUI mode                regular",
+        ]
+    );
     let description = text
         .iter()
         .position(|row| row == " Columns of space on each side of the editor, 0 to 3.")
@@ -303,6 +324,7 @@ async fn the_rows_show_saved_values_and_the_live_layout() {
     preferences.ui.double_escape_action = DoubleEscapeAction::None;
     preferences.ui.tree_filter_mode = TreeFilterMode::LabeledOnly;
     preferences.ui.tui_mode = TuiMode::Regular;
+    preferences.default_project_trust = DefaultProjectTrust::Never;
     preferences.thinking.models = [("a".into(), "low".into()), ("b".into(), "off".into())].into();
     let (mut app, _, _) = with_host(preferences, false, Vec::new());
     app.thinking = false;
@@ -320,11 +342,12 @@ async fn the_rows_show_saved_values_and_the_live_layout() {
     );
     open(&mut app, MainRow::Interface, &actions);
     assert_eq!(
-        options(&app)[..6],
+        options(&app)[..7],
         [
             "Editor padding: 2",
             "Autocomplete rows: 15",
             "Quiet startup: header only",
+            "Default project trust: Never trust",
             "Double Escape: nothing",
             "Tree filter: labeled-only",
             "TUI mode: fullscreen",
@@ -530,6 +553,82 @@ async fn a_refused_write_restores_the_value_and_says_why() {
         assert_eq!(app.status, status);
         assert!(host.session.noted.lock().unwrap().is_empty());
     }
+}
+
+/// The chat's trust reads asked for so far.
+fn trust_reads(actions: &mut mpsc::Receiver<Action>) -> Vec<(SessionId, Read)> {
+    std::iter::from_fn(|| actions.try_recv().ok())
+        .filter_map(|action| match action {
+            Action::ReadTrust { session_id, read } => Some((session_id, read)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Default project trust goes from Ask to Always trust, Never trust and
+/// back, saving each value over the one shown. Nothing changes in this
+/// terminal, since the daemon reads the fallback at its next trust check,
+/// but each saved value reads the chat's trust again, quietly, so the
+/// listing follows. A refused save restores the row and reads nothing.
+#[tokio::test]
+async fn the_default_project_trust_row_cycles_and_saves_at_once() {
+    let (mut app, host, _) = opened(false, Vec::new());
+    let id = app.session.as_ref().map(|session| session.id).unwrap();
+    let (actions, mut sent) = mpsc::channel(16);
+    let before = app.preferences.ui;
+    open(&mut app, MainRow::Interface, &actions);
+    let row = Setting::INTERFACE
+        .iter()
+        .position(|setting| *setting == Setting::DefaultProjectTrust)
+        .unwrap();
+    for _ in 0..row {
+        press(&mut app, KeyCode::Down, &actions);
+    }
+    let text = screen(&mut app, 100);
+    assert!(
+        text.contains(
+            &" Fallback behavior when no saved trust decision decides project trust".into()
+        ),
+        "{text:#?}"
+    );
+    for (shown, previous, saved) in [
+        ("Always trust", "ask", "always"),
+        ("Never trust", "always", "never"),
+        ("Ask", "never", "ask"),
+    ] {
+        press(&mut app, KeyCode::Enter, &actions);
+        assert_eq!(
+            options(&app)[row],
+            format!("Default project trust: {shown}")
+        );
+        finish_writes(&mut app, &actions).await;
+        assert_eq!(
+            host.writes(),
+            [recorded("default_project_trust", previous, saved)]
+        );
+        assert_eq!(trust_reads(&mut sent), [(id, Read::Fallback)]);
+    }
+    assert_eq!(app.preferences.ui, before);
+    assert_eq!(app.status, "");
+    assert!(modal(&app).original == modal(&app).draft);
+    assert_eq!(
+        *host.session.noted.lock().unwrap(),
+        ["default_project_trust"; 3]
+    );
+
+    host.refusals
+        .lock()
+        .unwrap()
+        .push_back(PreferenceRefusal::Changed);
+    press(&mut app, KeyCode::Char(' '), &actions);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [recorded("default_project_trust", "ask", "always")]
+    );
+    assert_eq!(options(&app)[row], "Default project trust: Ask");
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(trust_reads(&mut sent).is_empty());
 }
 
 /// Automatic compaction changes the footer's `(auto)` at once, and a saved

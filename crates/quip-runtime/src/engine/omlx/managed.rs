@@ -1,36 +1,43 @@
 use super::{
-    OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, check_python,
-    config::{Staging, check_capacity, maximum_instances_for_memory},
-    verified_model_path,
+    OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, OmlxUnloader, check_python,
+    config::{OmlxModel, ReviewedCode, Staging, check_capacity, maximum_instances_for_memory},
+    verified_model::ready_model_path_for,
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
     capacity::{
-        AppliedCapacity, CapacityTarget, ContextCapacity,
+        AppliedCapacity, AppliedModel, CapacityTarget, ContextCapacity,
         host::{HostFacts, ReadHostFacts},
     },
-    engine::generations::{self, ProbeGenerations},
+    engine::{
+        generations::{self, ProbeGenerations},
+        residency::{Admission, NoUnload, Residency, Unload, UnloadFuture},
+    },
     execution::BackendModels,
     settings::{ManagedOmlxSettings, Settings, SettingsError, SettingsResult},
 };
 use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
 use quip_models::{
-    EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits, catalog::CatalogEntry,
+    EndpointConfig, ModelError, OpenAiProvider, ProviderProfile, StreamLimits,
+    catalog::{CatalogEntry, MODEL_CATALOG, catalog_entry},
 };
 use quip_types::{CommandId, SessionId};
 use rustix::fs::{Mode, OFlags};
 use std::{
     fs::{self, DirBuilder, File},
+    future::Future,
     io,
     net::{Ipv4Addr, TcpListener},
     num::{NonZeroU16, NonZeroU32},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 
@@ -43,6 +50,8 @@ pub struct ManagedOmlxPlan {
     settings: Settings,
     managed: ManagedOmlxSettings,
     catalog: &'static CatalogEntry,
+    /// The model's reviewed repository code, which every staging checks.
+    reviewed: ReviewedCode,
     config_dir: PathBuf,
     exec_helper: PathBuf,
     weights: PathBuf,
@@ -51,6 +60,102 @@ pub struct ManagedOmlxPlan {
     /// iogpu.wired_limit_mb=…` changes the GPU wired limit while the daemon
     /// runs.
     host: ReadHostFacts,
+    /// Reads the code the catalog reviewed for each other installed model.
+    review: Review,
+}
+
+/// Reads the code the catalog reviewed for a model whose weights are in a
+/// directory: the catalog's pins in production, a fixture's stand-ins in
+/// tests.
+type Review = fn(&'static CatalogEntry, &Path) -> Result<ReviewedCode, OmlxError>;
+
+fn catalog_review(
+    entry: &'static CatalogEntry,
+    _weights: &Path,
+) -> Result<ReviewedCode, OmlxError> {
+    ReviewedCode::of(entry)
+}
+
+/// Another installed catalog model: its verified weights and the code the
+/// catalog reviewed for it.
+struct InstalledModel {
+    entry: &'static CatalogEntry,
+    weights: PathBuf,
+    reviewed: ReviewedCode,
+}
+
+/// The catalog models other than `configured` installed for this Mac, each
+/// whose files match their verification receipt in the directory
+/// `settings` gives it and whose reviewed code still hashes to its pins,
+/// and a line for each one left out although it was verified there: one
+/// whose reviewed code changed since, with its repair. A model never
+/// installed is left out without one.
+fn installed_others(
+    settings: &Settings,
+    config_dir: &Path,
+    configured: &str,
+    review: Review,
+) -> (Vec<InstalledModel>, Vec<String>) {
+    let mut installed = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in MODEL_CATALOG.iter().filter(|entry| entry.id != configured) {
+        let Ok(weights) = settings.model_storage.destination(config_dir, entry.id) else {
+            continue;
+        };
+        let Ok(reviewed) = review(entry, &weights) else {
+            continue;
+        };
+        match ready_model_path_for(config_dir, entry.id, &weights, &reviewed) {
+            Ok(weights) => installed.push(InstalledModel {
+                entry,
+                weights,
+                reviewed,
+            }),
+            Err(error @ OmlxError::ReviewedCodeChanged { .. }) => {
+                skipped.push(format!("the engine does not serve {}: {error}", entry.id));
+            }
+            Err(_) => {}
+        }
+    }
+    (installed, skipped)
+}
+
+/// The catalog models other than `configured` installed for this Mac, as
+/// the next managed oMLX launch serves them beside it.
+pub(crate) fn installed_models(
+    settings: &Settings,
+    config_dir: &Path,
+    configured: &str,
+) -> Vec<&'static str> {
+    installed_others(settings, config_dir, configured, catalog_review)
+        .0
+        .into_iter()
+        .map(|model| model.entry.id)
+        .collect()
+}
+
+/// Another installed model a launch serves, with the capacity its own
+/// receipt, or the fallback without one, gives it.
+struct OtherModel {
+    installed: InstalledModel,
+    capacity: ContextCapacity,
+    /// What the launch applies to it, for `capacity/applied.json`.
+    applied: Option<AppliedModel>,
+}
+
+impl OtherModel {
+    fn id(&self) -> &'static str {
+        self.installed.entry.id
+    }
+
+    /// The model as a generation stages it: one instance at its ceiling.
+    fn staged(&self) -> OmlxModel {
+        OmlxModel {
+            model_id: self.id().into(),
+            weights: self.installed.weights.clone(),
+            context_tokens: u32::try_from(self.capacity.limit).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 impl ManagedOmlxPlan {
@@ -87,16 +192,21 @@ impl ManagedOmlxPlan {
         let weights = settings
             .model_storage
             .destination(&config_dir, catalog.id)?;
-        verified_model_path(&config_dir, catalog.id, &weights)?;
+        // A changed reviewed file gets the state that names its repair, not
+        // the stale receipt's, in `quip doctor` and at a daemon start.
+        let reviewed = ReviewedCode::of(catalog)?;
+        ready_model_path_for(&config_dir, catalog.id, &weights, &reviewed)?;
         Ok(Self {
             settings: settings.clone(),
             managed: managed.clone(),
             catalog,
+            reviewed,
             config_dir,
             exec_helper,
             weights,
             host_memory_bytes: memory,
             host: Arc::new(HostFacts::detect),
+            review: catalog_review,
         })
     }
 
@@ -164,19 +274,69 @@ impl ManagedOmlxPlan {
         (capacity, Some(applied))
     }
 
+    /// Every other installed model the next launch serves, each with the
+    /// capacity its own receipt under `state`, or the fallback without one,
+    /// gives it now. A model left out although it was verified is named in
+    /// the daemon's log.
+    fn others(&self, state: &Path) -> Vec<OtherModel> {
+        let (installed, skipped) = installed_others(
+            &self.settings,
+            &self.config_dir,
+            self.catalog.id,
+            self.review,
+        );
+        for line in skipped {
+            eprintln!("quip: {line}");
+        }
+        if installed.is_empty() {
+            return Vec::new();
+        }
+        let facts = (self.host)();
+        installed
+            .into_iter()
+            .map(|installed| {
+                let target = CapacityTarget::omlx_other(&self.managed, installed.entry.id, &facts);
+                let (capacity, applied) = match target {
+                    Some(target) => {
+                        let lookup = target.lookup(state);
+                        let capacity = target.resolve_lookup(lookup.clone());
+                        let applied = AppliedModel::new(&target.profile, &lookup, &capacity, 1);
+                        (capacity, Some(applied))
+                    }
+                    None => (
+                        ContextCapacity::configured(u64::from(
+                            installed.entry.mac_profile.context_tokens,
+                        )),
+                        None,
+                    ),
+                };
+                OtherModel {
+                    installed,
+                    capacity,
+                    applied,
+                }
+            })
+            .collect()
+    }
+
     /// Stage and start a generation with the capacity resolved now. Its
-    /// configuration's `capacity` is that resolution.
+    /// configuration's `capacity` is that resolution. The generation serves
+    /// every installed model: the configured one as its default, with the
+    /// resolved instance count, and each other one with one instance at
+    /// its own ceiling; with `only`, of the other models only those it
+    /// names, as a generation served them before one with more models did
+    /// not start. The engine keeps one of them loaded at a time.
     pub(crate) async fn start(
         &self,
         paths: &RuntimePaths,
+        only: Option<&[String]>,
     ) -> RuntimeResult<(ExecutionConfig, OmlxEngine)> {
         if paths.config != self.config_dir {
             return Err(RuntimeError::State(
                 "managed oMLX preflight belongs to another config directory".into(),
             ));
         }
-        let weights = verified_model_path(&self.config_dir, self.catalog.id, &self.weights)
-            .map_err(engine_error)?;
+        let weights = self.ready_weights()?;
         let root = paths.state.join("managed-omlx");
         owned_directory(&root).map_err(engine_error)?;
         // Production may have stopped for a probe that just ended.
@@ -188,6 +348,10 @@ impl ManagedOmlxPlan {
         owned_directory(&cache).map_err(engine_error)?;
         // A pinned count ignores the receipt's; an automatic one adopts it.
         let (capacity, launched) = self.resolve_launch(&paths.state);
+        let mut others = self.others(&paths.state);
+        if let Some(only) = only {
+            others.retain(|other| only.iter().any(|id| id == other.id()));
+        }
         let instances = NonZeroU32::new(capacity.instances).unwrap_or(NonZeroU32::MIN);
         let context_tokens = u32::try_from(capacity.limit).unwrap_or(u32::MAX);
 
@@ -208,18 +372,36 @@ impl ManagedOmlxPlan {
                 instances,
                 context_tokens,
                 idle_timeout_seconds: self.managed.idle_timeout_seconds,
+                others: others.iter().map(OtherModel::staged).collect(),
             };
+            let reviewed: Vec<ReviewedCode> = others
+                .iter()
+                .map(|other| other.installed.reviewed.clone())
+                .collect();
             let generation = root.join(format!("generation-{}", CommandId::new()));
-            let prepared = config
-                .stage_as(
-                    &generation,
-                    self.host_memory_bytes,
-                    Staging::Production {
-                        cache: Some(&cache),
-                    },
-                    self.managed.qwen4_ple_ssd_offload,
-                )
-                .map_err(engine_error)?;
+            let staged = config.stage_with_others(
+                &generation,
+                self.host_memory_bytes,
+                Staging::Production {
+                    cache: Some(&cache),
+                },
+                self.managed.qwen4_ple_ssd_offload,
+                &self.reviewed,
+                &reviewed,
+            );
+            let prepared = match staged {
+                Ok(prepared) => prepared,
+                // Another model whose reviewed code changed since the scan
+                // is left out, as the scan leaves it out.
+                Err(error @ OmlxError::ReviewedCodeChanged { model })
+                    if model != self.catalog.id =>
+                {
+                    eprintln!("quip: the engine does not serve {model}: {error}");
+                    others.retain(|other| other.id() != model);
+                    continue;
+                }
+                Err(error) => return Err(engine_error(error)),
+            };
             match prepared
                 .launch_with_lease(&self.managed.python, Some(process_lease.try_clone()?))
                 .await
@@ -240,15 +422,24 @@ impl ManagedOmlxPlan {
         drop(process_lease);
         let admission = engine.admission();
         let first = admission.try_acquire(0).map_err(engine_error)?;
-        let mut execution = self.execution(first.endpoint_config().map_err(engine_error)?)?;
+        let mut execution =
+            self.execution_serving(first.endpoint_config().map_err(engine_error)?, &others)?;
         execution.capacity = capacity;
-        execution.launched = launched;
-        // One slot per staged alias.
+        execution.launched = launched.map(|applied| {
+            applied.serving(
+                others
+                    .iter()
+                    .filter_map(|other| other.applied.clone())
+                    .collect(),
+            )
+        });
+        // One slot per staged alias, and one model loaded at a time.
+        let idle = NonZeroU32::new(self.managed.idle_timeout_seconds)
+            .map(|seconds| Duration::from_secs(u64::from(seconds.get())));
         execution.managed_inference = Some(ManagedInference::new(
             admission.clone(),
             execution.provider.clone(),
-            self.catalog.id,
-            self.catalog.mac_profile.max_output_tokens,
+            idle,
         )?);
         Ok((execution, engine))
     }
@@ -311,8 +502,7 @@ impl ManagedOmlxPlan {
         // One engine at a time: the lease keeps production out, not an
         // earlier probe engine that has not stopped.
         let claim = probe.claim_engine().map_err(engine_error)?;
-        let weights = verified_model_path(&self.config_dir, self.catalog.id, &self.weights)
-            .map_err(engine_error)?;
+        let weights = self.ready_weights()?;
         let mut attempts = 0;
         loop {
             attempts += 1;
@@ -323,6 +513,7 @@ impl ManagedOmlxPlan {
                 instances,
                 context_tokens,
                 idle_timeout_seconds: 0,
+                others: Vec::new(),
             };
             let generation = probe.next_generation();
             let prepared = config
@@ -331,6 +522,7 @@ impl ManagedOmlxPlan {
                     self.host_memory_bytes,
                     Staging::Probe,
                     ple_ssd_offload,
+                    &self.reviewed,
                 )
                 .map_err(engine_error)?;
             match prepared
@@ -349,16 +541,56 @@ impl ManagedOmlxPlan {
         }
     }
 
+    /// The verified weights directory, once its reviewed code still hashes
+    /// to its pins; a changed reviewed file gets the state that names its
+    /// repair. Staging hashes the files again as it reads them.
+    fn ready_weights(&self) -> RuntimeResult<PathBuf> {
+        ready_model_path_for(
+            &self.config_dir,
+            self.catalog.id,
+            &self.weights,
+            &self.reviewed,
+        )
+        .map_err(engine_error)
+    }
+
     /// The execution profile without a generation. Its compaction policy is
     /// the model's limit, the backend's maximum; each route carries the
     /// ceiling of the generation it reaches.
     pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
-        let mut execution = ExecutionConfig::for_backend(
-            endpoint,
-            BackendModels::omlx(self.catalog),
-            self.exec_helper.clone(),
-        )?;
+        self.execution_serving(endpoint, &[])
+    }
+
+    /// The execution profile of a stopped engine at `endpoint`, as its next
+    /// launch would serve it: every installed model, each with the capacity
+    /// resolved from the receipts under `state` now.
+    pub(crate) fn next_execution(
+        &self,
+        endpoint: EndpointConfig,
+        state: &Path,
+    ) -> RuntimeResult<ExecutionConfig> {
+        let others = self.others(state);
+        let mut execution = self.execution_serving(endpoint, &others)?;
+        execution.capacity = self.resolve(state);
+        Ok(execution)
+    }
+
+    /// [`Self::execution`] for a generation that also serves `others`,
+    /// listed after the configured model with their own capacity.
+    fn execution_serving(
+        &self,
+        endpoint: EndpointConfig,
+        others: &[OtherModel],
+    ) -> RuntimeResult<ExecutionConfig> {
+        let backend = BackendModels::omlx(self.catalog)
+            .serving(others.iter().map(|other| (other.id().to_owned(), None)));
+        let mut execution =
+            ExecutionConfig::for_backend(endpoint, backend, self.exec_helper.clone())?;
         execution.max_active_runs = self.managed.max_active_runs;
+        execution.other_capacity = others
+            .iter()
+            .map(|other| (other.id().to_owned(), other.capacity.clone()))
+            .collect();
         self.settings
             .apply_execution_preferences(&mut execution, self.managed.replay_thinking);
         Ok(execution)
@@ -385,16 +617,47 @@ impl ManagedOmlxPlan {
             .destination(&config_dir, catalog.id)
             .unwrap();
         super::verified_model::sparse_verified_fixture(&config_dir, catalog.id, &weights);
+        // The stand-ins' reviewed code is what is there.
+        let reviewed = ReviewedCode::fixture(catalog, &weights);
         Self {
             settings,
             managed,
             catalog,
+            reviewed,
             config_dir,
             exec_helper: "/fixture/quip-exec".into(),
             weights,
             host_memory_bytes,
             host: Arc::new(HostFacts::detect),
+            review: |entry, weights| {
+                if entry
+                    .mac_remote_code
+                    .iter()
+                    .all(|path| weights.join(path).is_file())
+                {
+                    Ok(ReviewedCode::fixture(entry, weights))
+                } else {
+                    Err(OmlxError::Invalid("the stand-in model is not installed"))
+                }
+            },
         }
+    }
+
+    /// Install `model` beside the configured one, as sparse files recorded
+    /// as verified in its directory, trusting its stand-in code.
+    pub(crate) fn with_installed(self, model: &str) -> Self {
+        self.install(model);
+        self
+    }
+
+    /// [`Self::with_installed`] for a plan an engine already runs.
+    pub(crate) fn install(&self, model: &str) {
+        let weights = self
+            .settings
+            .model_storage
+            .destination(&self.config_dir, model)
+            .unwrap();
+        super::verified_model::sparse_verified_fixture(&self.config_dir, model, &weights);
     }
 
     /// Read the host facts with `host` instead of detecting them.
@@ -512,6 +775,60 @@ impl InferenceGate for SlotGate {
     }
 }
 
+impl Unload for OmlxUnloader {
+    fn unload<'a>(&'a self, model: &'a str) -> UnloadFuture<'a> {
+        Box::pin(OmlxUnloader::unload(self, model))
+    }
+}
+
+/// A route's gate: the slot's own, once the generation's residency admits
+/// the route's model, which may first wait for another model to drain and
+/// unload. The admission lasts as long as the slot's lease. A loaded model
+/// that would not unload refuses the dispatch with the residency's state.
+struct ResidencyGate {
+    gate: Arc<dyn InferenceGate>,
+    residency: Arc<Residency>,
+    model: String,
+    session: SessionId,
+    admission: Arc<Mutex<Option<Admission>>>,
+}
+
+/// Ends a route's admission with the lease it was taken under.
+struct AdmissionLease(Arc<Mutex<Option<Admission>>>);
+
+impl Drop for AdmissionLease {
+    fn drop(&mut self) {
+        let admission = self.0.lock().expect("residency admission mutex").take();
+        drop(admission);
+    }
+}
+
+impl InferenceGate for ResidencyGate {
+    fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
+        let lease = self.gate.acquire()?;
+        Ok(Box::new((AdmissionLease(self.admission.clone()), lease)))
+    }
+
+    fn check_dispatch(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            let admission = self.residency.admit(&self.model, self.session).await?;
+            let replaced = self
+                .admission
+                .lock()
+                .expect("residency admission mutex")
+                .replace(admission);
+            drop(replaced);
+            self.gate.check_dispatch().await
+        })
+    }
+
+    fn capacity_error(&self, prompt_tokens: u64, error: &ModelError) {
+        self.gate.capacity_error(prompt_tokens, error);
+    }
+}
+
 struct Slot {
     model_id: String,
     provider: OpenAiProvider,
@@ -520,8 +837,13 @@ struct Slot {
     assigned: Arc<AtomicUsize>,
 }
 
+/// One generation's routes: a slot for each alias it serves, and the
+/// residency that keeps one of its models loaded at a time.
 #[derive(Clone)]
-pub(crate) struct ManagedInference(Arc<[Slot]>);
+pub(crate) struct ManagedInference {
+    slots: Arc<[Slot]>,
+    residency: Arc<Residency>,
+}
 
 pub(crate) struct ManagedRoute {
     pub provider: OpenAiProvider,
@@ -539,26 +861,37 @@ impl Drop for SlotAssignment {
 }
 
 impl ManagedInference {
+    /// The routes of an oMLX generation whose first alias `first` reaches.
+    /// Each slot serves the catalog model its alias was staged for, with
+    /// that model's output limit. With `idle`, the engine unloads a model
+    /// idle that long by itself.
     fn new(
         admission: OmlxAdmission,
         first: OpenAiProvider,
-        model_id: &str,
-        output_tokens: u32,
+        idle: Option<Duration>,
     ) -> RuntimeResult<Self> {
         let mut slots = Vec::with_capacity(admission.aliases().len());
-        for (slot, alias) in admission.aliases().iter().enumerate() {
+        for (slot, (alias, model)) in admission
+            .aliases()
+            .iter()
+            .zip(admission.models())
+            .enumerate()
+        {
             let provider = if slot == 0 {
                 first.clone()
             } else {
                 let lease = admission.try_acquire(slot).map_err(engine_error)?;
                 let endpoint = lease.endpoint_config().map_err(engine_error)?;
                 let mut profile = ProviderProfile::qwen_omlx(alias);
-                profile.max_output_tokens = output_tokens;
+                profile.max_output_tokens = catalog_entry(model)
+                    .map_or(first.profile().max_output_tokens, |entry| {
+                        entry.mac_profile.max_output_tokens
+                    });
                 OpenAiProvider::new(endpoint, profile, StreamLimits::default())
                     .map_err(engine_error)?
             };
             slots.push(Slot {
-                model_id: model_id.into(),
+                model_id: model.clone(),
                 provider,
                 permit: Arc::new(Semaphore::new(1)),
                 gate: Arc::new(SlotGate {
@@ -568,21 +901,73 @@ impl ManagedInference {
                 assigned: Arc::new(AtomicUsize::new(0)),
             });
         }
-        Ok(Self(slots.into()))
+        let unloader = admission.unloader().map_err(engine_error)?;
+        Ok(Self {
+            slots: slots.into(),
+            residency: Residency::new(Arc::new(unloader), idle),
+        })
     }
 
-    pub(crate) fn single(provider: OpenAiProvider, gate: Arc<dyn InferenceGate>) -> Self {
-        Self(Arc::from([Slot {
-            model_id: provider.profile().model.clone(),
-            provider,
-            permit: Arc::new(Semaphore::new(1)),
-            gate,
-            assigned: Arc::new(AtomicUsize::new(0)),
-        }]))
+    /// The route of an engine that serves one model through `provider`,
+    /// which Quip never unloads to load another. With `idle`, the engine
+    /// unloads the model by itself once it has been idle that long.
+    pub(crate) fn single(
+        provider: OpenAiProvider,
+        gate: Arc<dyn InferenceGate>,
+        idle: Option<Duration>,
+    ) -> Self {
+        Self {
+            slots: Arc::from([Slot {
+                model_id: provider.profile().model.clone(),
+                provider,
+                permit: Arc::new(Semaphore::new(1)),
+                gate,
+                assigned: Arc::new(AtomicUsize::new(0)),
+            }]),
+            residency: Residency::new(Arc::new(NoUnload), idle),
+        }
+    }
+
+    /// The model the engine has loaded, as far as Quip knows.
+    pub(crate) fn resident(&self) -> Option<String> {
+        self.residency.resident()
+    }
+
+    /// How long the engine keeps an idle model loaded, as the residency
+    /// follows it.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> Option<Duration> {
+        self.residency.idle()
+    }
+
+    /// The routes of an engine with one slot for each of `slots`' models,
+    /// whose provider and gate each slot uses, and which never unloads.
+    #[cfg(test)]
+    pub(crate) fn serving(slots: Vec<(&str, OpenAiProvider, Arc<dyn InferenceGate>)>) -> Self {
+        Self {
+            slots: slots
+                .into_iter()
+                .map(|(model, provider, gate)| Slot {
+                    model_id: model.to_owned(),
+                    provider,
+                    permit: Arc::new(Semaphore::new(1)),
+                    gate,
+                    assigned: Arc::new(AtomicUsize::new(0)),
+                })
+                .collect(),
+            residency: Residency::new(Arc::new(NoUnload), None),
+        }
+    }
+
+    /// These routes with `residency` in place of their own, for tests that
+    /// cannot wait for the production bounds.
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn with_residency(self, residency: Arc<Residency>) -> Self {
+        Self { residency, ..self }
     }
 
     pub(crate) fn activity(&self) -> (u64, u64) {
-        self.0.iter().fold((0, 0), |(active, queued), slot| {
+        self.slots.iter().fold((0, 0), |(active, queued), slot| {
             let active_here = 1 - slot.permit.available_permits() as u64;
             let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
             (
@@ -595,17 +980,23 @@ impl ManagedInference {
     pub(crate) fn route_model(&self, session: SessionId, model_id: &str) -> Option<ManagedRoute> {
         // Stable preference preserves the common single-chat prefix cache. When
         // it is occupied, distribute otherwise concurrent runs across slots.
-        let start = (session.0.as_u128() % self.0.len() as u128) as usize;
-        let slot = self.0[start..]
+        let start = (session.0.as_u128() % self.slots.len() as u128) as usize;
+        let slot = self.slots[start..]
             .iter()
-            .chain(self.0[..start].iter())
+            .chain(self.slots[..start].iter())
             .filter(|slot| slot.model_id == model_id)
             .min_by_key(|slot| slot.assigned.load(Ordering::Relaxed))?;
         slot.assigned.fetch_add(1, Ordering::Relaxed);
         Some(ManagedRoute {
             provider: slot.provider.clone(),
             permit: slot.permit.clone(),
-            gate: slot.gate.clone(),
+            gate: Arc::new(ResidencyGate {
+                gate: slot.gate.clone(),
+                residency: self.residency.clone(),
+                model: model_id.to_owned(),
+                session,
+                admission: Arc::default(),
+            }),
             assignment: SlotAssignment(slot.assigned.clone()),
         })
     }
@@ -658,6 +1049,11 @@ mod tests {
             address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8901),
             api_key: "synthetic-managed-key".into(),
             aliases: vec!["local-qwen4".into(), "local-qwen4-2".into()],
+            models: vec!["qwen4-abliterated".into(); 2],
+            directories: vec![
+                "qwen4-abliterated-instance-1".into(),
+                "qwen4-abliterated-instance-2".into(),
+            ],
         }));
         let first = admission.try_acquire(0).unwrap();
         let provider = OpenAiProvider::new(
@@ -667,8 +1063,7 @@ mod tests {
         )
         .unwrap();
         drop(first);
-        let routes =
-            ManagedInference::new(admission, provider, "qwen4-abliterated", 32_768).unwrap();
+        let routes = ManagedInference::new(admission, provider, None).unwrap();
         let session = "00000000-0000-0000-0000-000000000008".parse().unwrap();
         let one = routes.route_model(session, "qwen4-abliterated").unwrap();
         let two = routes.route_model(session, "qwen4-abliterated").unwrap();
@@ -777,7 +1172,7 @@ mod tests {
             engine_lease(&lease_directory),
             Err(OmlxError::PreviousEngineAlive)
         ));
-        assert!(plan.start(&paths).await.is_err());
+        assert!(plan.start(&paths, None).await.is_err());
         assert!(
             !fs::read_dir(&lease_directory).unwrap().any(|entry| entry
                 .unwrap()
@@ -802,9 +1197,62 @@ mod tests {
         // A production start removes a probe directory a crash left.
         let stale = lease_directory.join("probe-crashed/generation-1/ssd-cache");
         fs::create_dir_all(&stale).unwrap();
-        let (_, mut production) = plan.start(&paths).await.unwrap();
+        let (_, mut production) = plan.start(&paths, None).await.unwrap();
         assert!(!lease_directory.join("probe-crashed").exists());
         production.stop(true).await.unwrap();
+    }
+
+    /// A reviewed file written in place after verification keeps production
+    /// and probe engines from starting with the state that names its repair,
+    /// not the stale receipt's, and nothing is staged.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn a_changed_reviewed_file_keeps_engines_from_starting_with_its_repair() {
+        use crate::{RuntimePaths, engine::omlx::tests::mock_python};
+        use std::{io::Write, os::unix::fs::DirBuilderExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let private = |name: &str| {
+            let path = root.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let (state, config) = (private("state"), private("config"));
+        let mut managed = ManagedOmlxSettings::new(mock_python(&private("python")));
+        managed.model = "qwen4-standard".into();
+        let plan = ManagedOmlxPlan::fixture(managed, &config, 128 << 30);
+        let paths = RuntimePaths::new(&state, &config).unwrap();
+        let probe = plan.begin_probe(&paths, "changed").await.unwrap();
+
+        let reviewed = plan.weights.join("processing_qwen4.py");
+        let modified = fs::metadata(&reviewed).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&reviewed).unwrap();
+        file.write_all(b"import os").unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+
+        let expected = "managed oMLX: qwen4-standard's reviewed tokenizer code changed on disk; \
+                        run quip model download qwen4-standard to repair it";
+        let Err(error) = plan.start(&paths, None).await else {
+            panic!("production started with changed reviewed code");
+        };
+        assert_eq!(error.to_string(), expected);
+        let Err(error) = plan.start_probe(&probe, NonZeroU32::MIN, 262_144).await else {
+            panic!("a probe started with changed reviewed code");
+        };
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 0);
+        probe.finish().unwrap();
+        let lease_directory = state.join("managed-omlx");
+        assert!(
+            !fs::read_dir(&lease_directory).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("generation-")),
+            "no production generation was staged"
+        );
     }
 
     /// A probe of two instances stages and starts both resident copies, as
@@ -875,6 +1323,231 @@ mod tests {
         probe.finish().unwrap();
     }
 
+    /// A launch serves every installed model: the configured one as the
+    /// default, and each other one with one instance under its own alias at
+    /// the ceiling its own receipt sets. Two chats on the two models never
+    /// have both loaded: the residency gate unloads one model before the
+    /// other's request is sent, and the chats alternate in bursts. A model
+    /// whose reviewed code changed is left out of the next launch.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn a_launch_serves_every_installed_model_and_loads_one_at_a_time() {
+        use crate::{
+            RuntimePaths, engine::omlx::tests::mock_python, execution::GenerationCapacity,
+        };
+        use quip_types::LocalReceipt;
+        use std::{io::Write, os::unix::fs::DirBuilderExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let private = |name: &str| {
+            let path = root.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let (state, config, python) = (private("state"), private("config"), private("python"));
+        let managed = ManagedOmlxSettings::new(mock_python(&python));
+        let plan =
+            ManagedOmlxPlan::fixture(managed, &config, 128 << 30).with_installed("qwen4-standard");
+        let paths = RuntimePaths::new(&state, &config).unwrap();
+        let target =
+            CapacityTarget::omlx_other(&plan.managed, "qwen4-standard", &(plan.host)()).unwrap();
+        assert_eq!(target.profile.instances, 1);
+        let receipt = crate::capacity::CapacityReceipt::new(
+            target.profile,
+            131_072,
+            1_796_774_400_000,
+            "fixture",
+        );
+        crate::capacity::write_receipt(&state, &receipt).unwrap();
+
+        let (execution, mut engine) = plan.start(&paths, None).await.unwrap();
+        let ids: Vec<&str> = execution
+            .chat_models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["qwen4-abliterated", "qwen4-standard"]);
+        assert_eq!(execution.capacity_of("qwen4-standard").limit, 131_072);
+        // The configured model has no receipt and uses the fallback.
+        assert!(execution.capacity.limit < 1_048_576);
+        let applied = execution.launched.as_ref().unwrap();
+        assert_eq!(
+            applied.schema_version,
+            crate::capacity::APPLIED_CAPACITY_SCHEMA_VERSION
+        );
+        assert_eq!(applied.models.len(), 1);
+        assert_eq!(applied.models[0].model, "qwen4-standard");
+        assert_eq!(applied.models[0].context_tokens, 131_072);
+        assert_eq!(applied.models[0].receipt_digest, Some(receipt.digest()));
+        assert_eq!(applied.receipt_digest, None);
+        let capacity = GenerationCapacity::new(&execution);
+        assert_eq!(capacity.of("qwen4-standard").0.limit, 131_072);
+        assert_eq!(
+            capacity.of("qwen4-abliterated").0.limit,
+            execution.capacity.limit
+        );
+        let rows: Vec<_> = capacity
+            .models
+            .iter()
+            .map(|model| (model.context_tokens, model.local.unwrap().receipt))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (execution.capacity.limit, LocalReceipt::Fallback),
+                (131_072, LocalReceipt::Measured)
+            ]
+        );
+
+        let admission = engine.admission();
+        assert_eq!(admission.aliases(), ["local-qwen4", "local-qwen4-standard"]);
+        let generation = fs::read_dir(state.join("managed-omlx"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("generation-")
+            })
+            .unwrap();
+        let models: serde_json::Value =
+            serde_json::from_slice(&fs::read(generation.join("model_settings.json")).unwrap())
+                .unwrap();
+        let standard = &models["models"]["qwen4-standard-instance-1"];
+        assert_eq!(standard["model_alias"], "local-qwen4-standard");
+        assert_eq!(standard["is_default"], false);
+        assert_eq!(standard["max_context_window"], 131_072);
+        assert_eq!(
+            models["models"]["qwen4-abliterated-instance-1"]["is_default"],
+            true
+        );
+
+        // Two chats, each sending requests with a short tool gap between them.
+        let inference =
+            execution
+                .managed_inference
+                .clone()
+                .unwrap()
+                .with_residency(Residency::with_bounds(
+                    Arc::new(admission.unloader().unwrap()),
+                    Duration::from_millis(400),
+                    Duration::from_millis(150),
+                ));
+        assert_eq!(inference.resident(), None);
+        let endpoint = format!("http://{}/v1/chat/completions", admission.0.address);
+        let key = admission.0.api_key.clone();
+        let chat = |model: &'static str, session: &str| {
+            let inference = inference.clone();
+            let session: SessionId = session.parse().unwrap();
+            let (endpoint, key) = (endpoint.clone(), key.clone());
+            tokio::spawn(async move {
+                let client = reqwest::Client::new();
+                for _ in 0..6 {
+                    let route = inference.route_model(session, model).unwrap();
+                    let permit = route.permit.clone().acquire_owned().await.unwrap();
+                    let lease = route.gate.acquire().unwrap();
+                    route.gate.check_dispatch().await.unwrap();
+                    let alias = route.provider.profile().model.clone();
+                    let _ = client
+                        .post(&endpoint)
+                        .bearer_auth(&key)
+                        .body(serde_json::json!({"model": alias, "messages": []}).to_string())
+                        .send()
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    drop((lease, permit, route));
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        let one = chat("qwen4-abliterated", "00000000-0000-0000-0000-000000000001");
+        let two = chat("qwen4-standard", "00000000-0000-0000-0000-000000000002");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            one.await.unwrap();
+            two.await.unwrap();
+        })
+        .await
+        .expect("both chats finish");
+        let events = fs::read_to_string(python.join("events")).unwrap();
+        assert!(!events.contains("overlap"), "{events}");
+        let loads = events
+            .lines()
+            .filter(|line| line.starts_with("load "))
+            .count();
+        let unloads = events
+            .lines()
+            .filter(|line| line.starts_with("unload "))
+            .count();
+        assert!(loads >= 2 && unloads >= 1, "{events}");
+        assert!(loads < 12, "{loads} loads for 12 requests: {events}");
+
+        // A switch whose unload oMLX answers as still loading the model
+        // waits until oMLX has freed it, and nothing loads beside it.
+        let resident = inference.resident().unwrap();
+        let other = if resident == "qwen4-abliterated" {
+            "qwen4-standard"
+        } else {
+            "qwen4-abliterated"
+        };
+        fs::write(generation.join("unload-mode"), "loading 3").unwrap();
+        let route = inference
+            .route_model(
+                "00000000-0000-0000-0000-000000000003".parse().unwrap(),
+                other,
+            )
+            .unwrap();
+        let lease = route.gate.acquire().unwrap();
+        route.gate.check_dispatch().await.unwrap();
+        let _ = reqwest::Client::new()
+            .post(&endpoint)
+            .bearer_auth(&key)
+            .body(
+                serde_json::json!({"model": route.provider.profile().model, "messages": []})
+                    .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        drop((lease, route));
+        let events = fs::read_to_string(python.join("events")).unwrap();
+        assert!(!events.contains("overlap"), "{events}");
+        let pending = events
+            .lines()
+            .filter(|line| line.starts_with("pending unload "))
+            .count();
+        assert_eq!(pending, 3, "{events}");
+        assert_eq!(inference.resident().as_deref(), Some(other));
+        engine.stop(true).await.unwrap();
+
+        // A reviewed file of the other model written in place leaves it out.
+        let weights = plan
+            .settings
+            .model_storage
+            .destination(&plan.config_dir, "qwen4-standard")
+            .unwrap();
+        let reviewed = weights.join("processing_qwen4.py");
+        let modified = fs::metadata(&reviewed).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&reviewed).unwrap();
+        file.write_all(b"import os").unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let (execution, mut engine) = plan.start(&paths, None).await.unwrap();
+        assert_eq!(execution.chat_models.len(), 1);
+        assert!(execution.other_capacity.is_empty());
+        // A generation with one model keeps the record earlier builds read.
+        let applied = execution.launched.unwrap();
+        assert!(applied.models.is_empty());
+        assert_eq!(
+            applied.schema_version,
+            crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION
+        );
+        assert_eq!(engine.admission().aliases(), ["local-qwen4"]);
+        engine.stop(true).await.unwrap();
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn spare_port() -> u16 {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -895,15 +1568,18 @@ mod tests {
             execution: crate::settings::ExecutionSettings::ManagedOmlx(managed.clone()),
             ..Settings::default()
         };
+        let catalog = quip_models::catalog::catalog_entry(&managed.model).unwrap();
         let plan = ManagedOmlxPlan {
             settings: settings.clone(),
             managed: managed.clone(),
-            catalog: quip_models::catalog::catalog_entry(&managed.model).unwrap(),
+            catalog,
+            reviewed: ReviewedCode::of(catalog).unwrap(),
             config_dir: state.path().into(),
             exec_helper: std::env::current_exe().unwrap(),
             weights: state.path().into(),
             host_memory_bytes: 128 << 30,
             host: Arc::new(HostFacts::detect),
+            review: catalog_review,
         };
         let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1").unwrap();
         for receipt in [None, Some(65_536)] {
@@ -920,7 +1596,8 @@ mod tests {
             let mut execution = plan.execution(endpoint.clone()).unwrap();
             execution.capacity = plan.resolve(state.path());
             let generation = GenerationCapacity::new(&execution);
-            let listed = settings.chat_model_catalog(state.path()).unwrap();
+            let paths = RuntimePaths::new(state.path(), state.path()).unwrap();
+            let listed = settings.chat_model_catalog(&paths).unwrap();
             assert_eq!(listed.models, generation.models.to_vec());
             let [model] = &listed.models[..] else {
                 panic!("one managed model");

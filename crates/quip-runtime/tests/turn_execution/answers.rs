@@ -104,12 +104,12 @@ async fn quiet(listener: &TcpListener) {
 pub(super) async fn settle_root(client: &mut Client, listener: &TcpListener, root: SessionId) {
     bounded(async {
         loop {
-            match timeout(Duration::from_millis(100), request(listener)).await {
-                Ok((mut call, body)) => {
+            match request_within(listener, Duration::from_millis(100)).await {
+                Some((mut call, body)) => {
                     assert!(!from_child(&body), "only the root may take a turn");
                     say(&mut call, "Noted.").await;
                 }
-                Err(_) => {
+                None => {
                     let cursor = mailbox(client, root).await;
                     if cursor.consumed == cursor.accepted && client_idle(client, root).await {
                         break;
@@ -1034,6 +1034,55 @@ async fn ancestor_pause_stops_descendants_at_their_boundary_and_resumes_them() {
     let completed = child_at(&mut client, child.id, AgentState::Complete).await;
     assert_eq!(completed.result.unwrap().summary, RESULT);
     settle_root(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
+
+/// A child waiting to retry a failed model request stops when its root
+/// pauses: the pause ends the backoff, the child pauses with its retry
+/// cancelled, and no retried request is sent.
+#[tokio::test]
+async fn ancestor_pause_stops_a_child_during_its_retry_backoff() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = concurrent_config(&endpoint);
+    // A backoff that outlasts the test unless the pause ends it.
+    config.retry = quip_runtime::RetryPolicy {
+        base_delay_ms: 60_000,
+        max_delay_ms: 60_000,
+        ..quip_runtime::RetryPolicy::BASELINE
+    };
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (mut child_call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    goals::unavailable(&mut child_call).await;
+    let waiting = bounded(async {
+        loop {
+            let run = active_run(&mut client, child.id).await;
+            if run.state == RunState::Waiting {
+                break run;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(matches!(
+        waiting.model_retry.as_ref().unwrap().status,
+        ModelRetryStatus::Scheduled { .. }
+    ));
+
+    paused_root(&mut client, &listener, &root).await;
+    let paused = child_at(&mut client, child.id, AgentState::Paused).await;
+    assert_eq!(paused.paused_by(), Some(PauseCause::Ancestor));
+    let stopped = stopped_run(&mut client, child.id).await;
+    assert_eq!((stopped.id, stopped.state), (waiting.id, RunState::Paused));
+    let retry = stopped.model_retry.unwrap();
+    assert_eq!(
+        (retry.attempt, retry.status),
+        (1, ModelRetryStatus::Cancelled)
+    );
+    quiet(&listener).await;
     daemon.stop().await;
 }
 

@@ -136,7 +136,7 @@ fn clean(text: &str, limit: usize) -> String {
 
 /// Unicode general category Cf (format), which includes bidirectional
 /// overrides and zero-width characters.
-fn is_format(character: char) -> bool {
+pub(crate) fn is_format(character: char) -> bool {
     matches!(
         character,
         '\u{00ad}'

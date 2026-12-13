@@ -9,8 +9,11 @@
 //! `model_catalog_json`, Codex's `models_cache.json` or `codex debug models
 //! --bundled`, whose answers, with `codex --version`'s, are kept per binary.
 
+use super::codex_pipe::{
+    Login, PIPE_LABEL, Selection, first_use_notice, hidden_failure, login_label,
+};
 use super::*;
-use crate::settings::CodexProviderSettings;
+use crate::settings::{CodexProviderSettings, ServiceTierSetting};
 use quip_external_config::{
     CliQuery, ProcessSpawner, SpawnError, SpawnOutput, Spawner,
     codex::{
@@ -24,15 +27,22 @@ use quip_external_config::{
             PROVIDER_MAX_OUTPUT,
         },
         provider::printable,
+        transport::{PipeHint, PipeKind, TransportChoice},
     },
     command::CommandCredential,
     spawn::{codex_version, find_program},
 };
 use quip_models::{
     external::http::{HttpPlan, ResponsesEndpoint},
-    wire::responses::{ResponsesProvider, ResponsesSettings},
+    wire::{
+        codex_pipe::{
+            CatalogFile, CodexPipe, CodexPipeProvider, CodexPipeSettings as PipeRouteSettings,
+            PipeError, PureCatalog, ServiceTier, SweepReport,
+        },
+        responses::{ResponsesProvider, ResponsesSettings},
+    },
 };
-use quip_types::ImageTier;
+use quip_types::{ImageTier, PlanUsage, ProviderTransport};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -114,9 +124,34 @@ impl CodexModel {
     }
 }
 
+/// How a ready Codex provider's requests go out.
+enum CodexTransport {
+    /// The Responses API with the resolved credential.
+    Direct(ResponsesProvider),
+    /// The user's Codex daemon, with Codex's login (CP).
+    Pipe(PipeRoute),
+}
+
+/// What a chat's routes through the Codex pipe share.
+struct PipeRoute {
+    pipe: Arc<CodexPipe>,
+    kind: PipeKind,
+    /// The Codex provider id EP resolved.
+    provider_id: String,
+    /// The pure catalog every thread gets (CP §4.4).
+    catalog: CatalogFile,
+    /// The MCP servers the user's Codex configuration defines, turned off
+    /// per thread.
+    disabled_mcp_servers: Vec<String>,
+    /// `CODEX_HOME`'s label, for the notice.
+    home_label: String,
+    /// The chat's `PATH`, which calibration looks for `codex` on.
+    codex_path: Option<std::ffi::OsString>,
+}
+
 /// A usable Codex provider and the models it lists for one chat.
 pub(crate) struct ReadyCodex {
-    provider: ResponsesProvider,
+    transport: CodexTransport,
     /// The `[auth]` command its bearer runs, on the daemon's cache.
     commands: Vec<CommandCredential>,
     pub(crate) models: Vec<CodexModel>,
@@ -152,6 +187,31 @@ pub(crate) struct CodexResolution {
     credentials: Arc<Credentials>,
     /// The `[providers.codex]` settings it was made under.
     pub(super) settings: CodexProviderSettings,
+    /// What the Codex pipe has to do with it.
+    pipe: PipeFacts,
+    /// Made while `codex --version` or `codex debug models --bundled` was
+    /// still running ([`super::profile::RESOLVE_WAIT`]): the next look
+    /// resolves again without waiting, and a request for a Codex model
+    /// waits for it.
+    pending: bool,
+}
+
+/// The Codex pipe's part in a resolution (CP §3).
+#[derive(Default)]
+struct PipeFacts {
+    /// The kind the transport rule chose the pipe for, ready or blocked.
+    kind: Option<PipeKind>,
+    /// The pipe, whose plan usage the status shows.
+    pipe: Option<Arc<CodexPipe>>,
+    /// The login must be read through the pipe before the transport is
+    /// known. The models are listed meanwhile as a ChatGPT login lists
+    /// them, without connecting; the chat's next request for one of them
+    /// reads the login, and its route carries the one-time notice.
+    login_pending: bool,
+    /// `CODEX_HOME`'s label.
+    home_label: String,
+    /// The plan of the login the pipe read.
+    plan: Option<String>,
 }
 
 impl CodexResolution {
@@ -160,7 +220,23 @@ impl CodexResolution {
             state,
             credentials: Arc::new(credentials),
             settings: settings.clone(),
+            pipe: PipeFacts::default(),
+            pending: false,
         }
+    }
+
+    /// The pipe whose login read this resolution waits on.
+    fn pending_login(&self) -> Option<(Arc<CodexPipe>, String)> {
+        let facts = &self.pipe;
+        facts
+            .login_pending
+            .then(|| {
+                facts
+                    .pipe
+                    .clone()
+                    .map(|pipe| (pipe, facts.home_label.clone()))
+            })
+            .flatten()
     }
 
     pub(crate) fn is_disabled(&self) -> bool {
@@ -202,6 +278,7 @@ impl CodexResolution {
             guidance: String::new(),
             credentials: Vec::new(),
             endpoint: String::new(),
+            transport: None,
         };
         match &self.state {
             CodexState::Disabled { code, text } => {
@@ -218,6 +295,29 @@ impl CodexResolution {
                 status.credentials = ready.credentials.clone();
                 status.endpoint = ready.host.clone();
             }
+        }
+        if self.pipe.login_pending && status.state == ProviderState::Ready {
+            status.transport = Some(ProviderTransport {
+                transport: "codex-pipe".into(),
+                kind: PENDING_KIND.into(),
+                login: PENDING_LOGIN.into(),
+                plan_usage: None,
+            });
+        } else if let Some(kind) = self.pipe.kind {
+            status.transport = Some(ProviderTransport {
+                transport: "codex-pipe".into(),
+                kind: kind.key().into(),
+                login: login_label(kind, self.pipe.plan.as_deref()),
+                plan_usage: self
+                    .pipe
+                    .pipe
+                    .as_ref()
+                    .and_then(|pipe| pipe.plan_usage())
+                    .map(|usage| PlanUsage {
+                        primary_percent: usage.primary_percent,
+                        secondary_percent: usage.secondary_percent,
+                    }),
+            });
         }
         status
     }
@@ -276,9 +376,38 @@ impl CodexStatics {
     }
 }
 
-/// Where one query's answer for one binary is kept. A run holds its lock
-/// until the answer is in.
-type Slot = Arc<Mutex<Option<Answer>>>;
+/// Where one query's answer for one binary is kept, and whether a run for
+/// it is under way.
+type Slot = Arc<SlotCell>;
+
+#[derive(Default)]
+struct SlotCell {
+    state: Mutex<SlotState>,
+    finished: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct SlotState {
+    answer: Option<Answer>,
+    running: bool,
+    /// Runs finished, so a waiter knows its run ended even when the answer
+    /// it left no longer stands.
+    runs: u64,
+}
+
+impl SlotCell {
+    /// Keeps a run's `result` and wakes its waiters.
+    fn finish(&self, result: std::result::Result<SpawnOutput, SpawnError>) {
+        let mut state = lock(&self.state);
+        state.answer = Some(Answer {
+            result,
+            at: Instant::now(),
+        });
+        state.running = false;
+        state.runs += 1;
+        self.finished.notify_all();
+    }
+}
 
 /// One query's answer and when it came.
 struct Answer {
@@ -336,18 +465,71 @@ impl Binary {
     }
 }
 
-/// A spawner that answers the static Codex queries from [`CodexStatics`]
-/// and runs them through `inner` once per binary. Concurrent first calls
-/// for the same binary and query wait for one run, and a run or that wait
-/// happens off the Tokio worker ([`off_the_worker`]).
+/// A spawner that answers the static queries (`codex --version`, `codex
+/// debug models --bundled`, `claude --version`) from [`CodexStatics`] and
+/// runs them through its inner spawner once per binary. Concurrent first
+/// calls for the same binary and query wait for one run, and a run or that
+/// wait happens off the Tokio worker ([`off_the_worker`]). A bounded one
+/// ([`Self::bounded`]) runs a query on its own thread and waits for it at
+/// most its wait: a listing never stalls on a slow CLI. A query still
+/// running then fails with [`SpawnError::TimedOut`], which is not kept,
+/// and [`Self::pending`] says so; the run's answer is there for the next
+/// look.
 pub(crate) struct CachingSpawner<'a> {
-    inner: &'a dyn Spawner,
+    inner: Inner<'a>,
     statics: &'a CodexStatics,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+enum Inner<'a> {
+    Borrowed(&'a dyn Spawner),
+    Shared {
+        spawner: super::profile::SharedSpawner,
+        /// When the spawner's wait runs out, for all its queries together.
+        deadline: Option<Instant>,
+    },
 }
 
 impl<'a> CachingSpawner<'a> {
     pub(crate) fn new(inner: &'a dyn Spawner, statics: &'a CodexStatics) -> Self {
-        Self { inner, statics }
+        Self {
+            inner: Inner::Borrowed(inner),
+            statics,
+            pending: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// A spawner whose runs wait at most `wait` from now, all of them
+    /// together (`None`: as long as they take).
+    pub(crate) fn bounded(
+        spawner: super::profile::SharedSpawner,
+        statics: &'a CodexStatics,
+        wait: Option<Duration>,
+    ) -> Self {
+        Self {
+            inner: Inner::Shared {
+                spawner,
+                deadline: wait.map(|wait| Instant::now() + wait),
+            },
+            statics,
+            pending: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a query was still running when its wait ran out.
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn run_inner(
+        &self,
+        query: CliQuery,
+        env: &EnvView,
+    ) -> std::result::Result<SpawnOutput, SpawnError> {
+        match &self.inner {
+            Inner::Borrowed(inner) => inner.run(query, env),
+            Inner::Shared { spawner, .. } => spawner.run(query, env),
+        }
     }
 }
 
@@ -355,7 +537,7 @@ impl Spawner for CachingSpawner<'_> {
     fn run(&self, query: CliQuery, env: &EnvView) -> std::result::Result<SpawnOutput, SpawnError> {
         let program = find_program(query.program(), env).ok_or(SpawnError::NotFound)?;
         let Some(binary) = Binary::of(&program) else {
-            return self.inner.run(query, env);
+            return self.run_inner(query, env);
         };
         let key = (query, binary);
         let slot = {
@@ -368,26 +550,75 @@ impl Spawner for CachingSpawner<'_> {
             Arc::clone(answers.entry(key).or_default())
         };
         let retry_after = self.statics.retry_after;
-        // A standing answer that no run holds is read without leaving the
-        // worker.
-        if let Ok(answer) = slot.try_lock()
-            && let Some(answer) = answer.as_ref().filter(|answer| answer.stands(retry_after))
+        let mut state = lock(&slot.state);
+        // A standing answer is read without leaving the worker.
+        if let Some(answer) = state
+            .answer
+            .as_ref()
+            .filter(|answer| answer.stands(retry_after))
         {
             return answer.result.clone();
         }
-        off_the_worker(|| {
-            // The slot stays locked through the run, so a concurrent first
-            // call waits for this answer instead of starting its own.
-            let mut answer = lock(&slot);
-            if let Some(answer) = answer.as_ref().filter(|answer| answer.stands(retry_after)) {
-                return answer.result.clone();
+        let seen = state.runs;
+        let wait = match &self.inner {
+            Inner::Shared {
+                spawner,
+                deadline: Some(deadline),
+            } => {
+                if !state.running {
+                    state.running = true;
+                    let run = {
+                        let slot = Arc::clone(&slot);
+                        let spawner = Arc::clone(spawner);
+                        let env = env.clone();
+                        move || slot.finish(spawner.run(query, &env))
+                    };
+                    if let Err(error) = std::thread::Builder::new()
+                        .name("quip-cli-query".into())
+                        .spawn(run)
+                    {
+                        state.running = false;
+                        return Err(SpawnError::Start(error.kind()));
+                    }
+                }
+                Some(*deadline)
             }
-            let result = self.inner.run(query, env);
-            *answer = Some(Answer {
-                result: result.clone(),
-                at: Instant::now(),
-            });
-            result
+            _ if !state.running => {
+                // This call runs the query; a concurrent first call waits
+                // for its answer instead of starting its own.
+                state.running = true;
+                drop(state);
+                let result = off_the_worker(|| self.run_inner(query, env));
+                slot.finish(result.clone());
+                return result;
+            }
+            _ => None,
+        };
+        off_the_worker(|| {
+            while state.runs == seen {
+                state = match wait {
+                    None => slot
+                        .finished
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            self.pending
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            return Err(SpawnError::TimedOut);
+                        }
+                        slot.finished
+                            .wait_timeout(state, left)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0
+                    }
+                };
+            }
+            state
+                .answer
+                .as_ref()
+                .map_or(Err(SpawnError::TimedOut), |answer| answer.result.clone())
         })
     }
 }
@@ -409,27 +640,74 @@ pub(crate) fn load_catalog(
     (load, version)
 }
 
-/// What a chat lists for a ready endpoint.
+/// How a chat's Codex requests go out, for its listing (EP §5.3.4, CP
+/// §4.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListingPath {
+    /// The Responses API; `openai` for OpenAI's API.
+    Direct { openai: bool },
+    /// The Codex pipe, which drives every catalog model; `chatgpt` for a
+    /// ChatGPT login, which serves the models the API doesn't.
+    Pipe { openai: bool, chatgpt: bool },
+}
+
+/// What a chat lists for a ready provider.
 pub(crate) fn listing(
     config: &CodexConfig,
     entries: &[catalog::CatalogEntry],
-    endpoint: &CodexEndpoint,
+    path: ListingPath,
     settings: &CodexProviderSettings,
 ) -> CodexListing {
+    let (openai, pipe, chatgpt) = match path {
+        ListingPath::Direct { openai } => (openai, false, false),
+        ListingPath::Pipe { openai, chatgpt } => (openai, true, chatgpt),
+    };
     codex_models::listing(&ListingInput {
         view: &config.view,
         entries,
-        openai: endpoint.is_openai(),
+        openai,
         untested: settings.untested_models,
         extra: &settings.models,
+        pipe,
+        chatgpt,
     })
 }
 
 /// The `via` label for a provider other than Codex's default: "Codex
 /// provider gateway".
-fn via(endpoint: &CodexEndpoint) -> Option<String> {
-    (endpoint.provider_id != codex_config::provider::DEFAULT_PROVIDER)
-        .then(|| format!("Codex provider {}", printable(&endpoint.provider_id)))
+fn via(provider_id: &str) -> Option<String> {
+    (provider_id != codex_config::provider::DEFAULT_PROVIDER)
+        .then(|| format!("Codex provider {}", printable(provider_id)))
+}
+
+/// Where a Codex row's requests go, as its labels.
+pub(crate) struct RowLabels {
+    billing: Billing,
+    endpoint_label: String,
+    via: Option<String>,
+}
+
+impl RowLabels {
+    pub(crate) fn direct(endpoint: &CodexEndpoint) -> Self {
+        Self {
+            billing: endpoint.billing,
+            endpoint_label: endpoint.base_url.host.clone(),
+            via: via(&endpoint.provider_id),
+        }
+    }
+
+    /// Through the Codex pipe: an API key in Codex's store bills per
+    /// token; a plan's billing Quip can't see.
+    pub(crate) fn pipe(kind: PipeKind, provider_id: &str) -> Self {
+        Self {
+            billing: match kind {
+                PipeKind::ApiKeyLogin => Billing::Metered,
+                PipeKind::Chatgpt | PipeKind::TokenLogin | PipeKind::Forced => Billing::Unknown,
+            },
+            endpoint_label: PIPE_LABEL.into(),
+            via: via(provider_id),
+        }
+    }
 }
 
 /// The header the endpoint fills, as labels (EP §6.8): its bearer.
@@ -450,7 +728,7 @@ pub(crate) fn codex_model(
     config: &CodexConfig,
     model: &ListedModel,
     settings: &CodexProviderSettings,
-    endpoint: &CodexEndpoint,
+    labels: &RowLabels,
 ) -> CodexModel {
     let window = model.window(&config.view.window_config());
     let knobs = codex_models::knobs(&config.view, model, settings.reasoning_summary.as_str());
@@ -486,11 +764,12 @@ pub(crate) fn codex_model(
             efforts,
             default_effort: knobs.default_effort.clone(),
             image_tier: images.then_some(ImageTier::OpenAi),
-            billing: endpoint.billing,
-            endpoint_label: endpoint.base_url.host.clone(),
-            via: via(endpoint),
+            billing: labels.billing,
+            endpoint_label: labels.endpoint_label.clone(),
+            via: labels.via.clone(),
             untested: model.untested,
         }),
+        local: None,
     };
     CodexModel { row, window, knobs }
 }
@@ -521,6 +800,23 @@ impl ExternalProviders {
         settings: &ProvidersSettings,
         generation: u64,
     ) -> Arc<CodexResolution> {
+        self.codex_within(
+            environment,
+            settings,
+            generation,
+            Some(super::profile::RESOLVE_WAIT),
+        )
+    }
+
+    /// [`Self::codex`], waiting at most `wait` for a static `codex` query;
+    /// `None` waits for it.
+    fn codex_within(
+        &self,
+        environment: &ChatEnvironment,
+        settings: &ProvidersSettings,
+        generation: u64,
+        mut wait: Option<Duration>,
+    ) -> Arc<CodexResolution> {
         let settings = &settings.codex;
         {
             let mut cache = lock(&self.codex_cache);
@@ -529,10 +825,14 @@ impl ExternalProviders {
                 && cached.generation == generation
                 && cached.resolution.settings == *settings
             {
-                return Arc::clone(&cached.resolution);
+                if !cached.resolution.pending {
+                    return Arc::clone(&cached.resolution);
+                }
+                // The run is under way: look again without waiting.
+                wait = wait.map(|_| Duration::ZERO);
             }
         }
-        let resolution = Arc::new(self.resolve_codex(environment, settings));
+        let resolution = Arc::new(self.resolve_codex(environment, settings, wait));
         let mut cache = lock(&self.codex_cache);
         retain_fresh(&mut cache);
         cache.insert(
@@ -554,6 +854,7 @@ impl ExternalProviders {
         &self,
         environment: &ChatEnvironment,
         settings: &CodexProviderSettings,
+        wait: Option<Duration>,
     ) -> CodexResolution {
         let view = environment.view();
         let home = match codex_config::home(&view, &RealFs) {
@@ -576,36 +877,54 @@ impl ExternalProviders {
         });
         let mut credentials =
             config.redaction_credentials(&view, settings.credential_env.as_deref());
+        let mut facts = PipeFacts {
+            home_label: quip_external_config::label(&home.path, &view)
+                .as_str()
+                .to_owned(),
+            ..PipeFacts::default()
+        };
         let state = if settings.enabled == ProviderEnabled::Off {
             codex_off()
         } else {
             let login = lock(&self.logins)
                 .get(&environment.key)
                 .and_then(|logins| logins.codex);
-            let home = quip_external_config::label(&home.path, &view);
             self.codex_endpoint(
                 &config,
                 &view,
                 settings,
-                login.map(|state| (state, home.as_str())),
+                login,
+                &home.path,
                 &mut credentials,
+                &mut facts,
+                wait,
             )
         };
-        CodexResolution::new(state, credentials, settings)
+        let pending = state.is_checking();
+        let mut resolution = CodexResolution::new(state, credentials, settings);
+        resolution.pipe = facts;
+        resolution.pending = pending;
+        resolution
     }
 
     /// The usable endpoint and models, or why there are none. `login`, the
-    /// chat's last Recheck answer with `CODEX_HOME`'s label, narrows a
-    /// reason that the provider needs the Codex login, as `quip provider
-    /// check codex` narrows it.
+    /// chat's last Recheck answer, narrows a reason that the provider needs
+    /// the Codex login, as `quip provider check codex` narrows it; the
+    /// transport rule (CP §3.1) then picks the direct path or the Codex
+    /// pipe, refining that reason through the pipe when the daemon runs.
+    #[allow(clippy::too_many_arguments)]
     fn codex_endpoint(
         &self,
         config: &CodexConfig,
         view: &EnvView,
         settings: &CodexProviderSettings,
-        login: Option<(LoginState, &str)>,
+        login: Option<LoginState>,
+        home: &Path,
         credentials: &mut Credentials,
+        facts: &mut PipeFacts,
+        wait: Option<Duration>,
     ) -> CodexState {
+        let home_label = facts.home_label.clone();
         let mut resolved = resolver::resolve(
             config,
             view,
@@ -613,37 +932,106 @@ impl ExternalProviders {
                 credential_env: settings.credential_env.as_deref(),
             },
         );
-        if let Some((state, home)) = login {
-            resolved = resolved.refine(state, home);
+        if let Some(state) = login {
+            resolved = resolved.refine(state, &home_label);
         }
-        let mut endpoint = match resolved.verdict {
-            resolver::Verdict::Ready(endpoint) => endpoint,
-            resolver::Verdict::NotConfigured(reason) => {
-                return not_configured_codex(settings, reason.code, &reason.text);
+        let presence = || self.pipes.presence(home);
+        let mut selection = Selection::new(resolved, settings, presence);
+        if selection.choice == TransportChoice::Refine {
+            let Some(pipe) = self.pipes.pipe(home, &settings.pipe) else {
+                return verdict_state(settings, &selection.resolved.verdict, None);
+            };
+            match self.pipes.login(&pipe) {
+                Login::Read(answer) => {
+                    selection = selection.refined(answer.as_ref(), &home_label, settings, presence);
+                }
+                Login::Failed { code, text } => {
+                    return if hidden_failure(code) {
+                        not_configured_codex(settings, code, &text)
+                    } else {
+                        CodexState::Unavailable { code, text }
+                    };
+                }
+                Login::Pending => {
+                    // Listing never connects to the daemon (CP §3.1, §3.4):
+                    // Codex's models are listed as a ChatGPT login lists
+                    // them, and the first request for one reads the login.
+                    facts.login_pending = true;
+                    let provider_id = selection.resolved.provider.id.clone();
+                    return self.pipe_endpoint(
+                        config,
+                        view,
+                        settings,
+                        home,
+                        &provider_id,
+                        PipeKind::Chatgpt,
+                        facts,
+                        wait,
+                    );
+                }
             }
-            resolver::Verdict::Unsupported(reason) | resolver::Verdict::Refused(reason) => {
-                return CodexState::Unavailable {
-                    code: reason.code,
-                    text: reason.text,
+        }
+        facts.plan = selection.plan.clone();
+        match selection.choice {
+            TransportChoice::Direct => {}
+            TransportChoice::Pipe { kind } => {
+                facts.kind = Some(kind);
+                let provider_id = selection.resolved.provider.id.clone();
+                return self.pipe_endpoint(
+                    config,
+                    view,
+                    settings,
+                    home,
+                    &provider_id,
+                    kind,
+                    facts,
+                    wait,
+                );
+            }
+            TransportChoice::Blocked { block } => {
+                let (code, text) = selection.blocked(block, &home_label);
+                return if block.not_configured() {
+                    not_configured_codex(settings, code, &text)
+                } else {
+                    CodexState::Unavailable { code, text }
                 };
             }
+            TransportChoice::Guidance { hint } => {
+                return verdict_state(settings, &selection.resolved.verdict, hint);
+            }
+            TransportChoice::Refine => {
+                return verdict_state(settings, &selection.resolved.verdict, None);
+            }
+        }
+        let mut endpoint = match selection.resolved.verdict {
+            resolver::Verdict::Ready(endpoint) => endpoint,
+            verdict => return verdict_state(settings, &verdict, None),
         };
-        let spawner = ProcessSpawner::new(std::env::temp_dir());
-        let spawner = CachingSpawner::new(&spawner, &self.codex_statics);
+        let spawner = CachingSpawner::bounded(
+            Arc::new(ProcessSpawner::new(std::env::temp_dir())),
+            &self.codex_statics,
+            wait,
+        );
         let (catalog, _) = load_catalog(config, view, &spawner);
-        let listed = listing(config, &catalog.entries, &endpoint, settings);
+        if spawner.pending() {
+            return checking_codex(settings);
+        }
+        let listed = listing(
+            config,
+            &catalog.entries,
+            ListingPath::Direct {
+                openai: endpoint.is_openai(),
+            },
+            settings,
+        );
+        let labels = RowLabels::direct(&endpoint);
         let models: Vec<CodexModel> = listed
             .models
             .iter()
-            .map(|model| codex_model(config, model, settings, &endpoint))
+            .map(|model| codex_model(config, model, settings, &labels))
             .collect();
         let Some(first) = models.first() else {
-            return CodexState::Unavailable {
-                code: "codex.no_models",
-                text: "Quip found no Codex model it can drive: set model in Codex's config.toml, \
-                       or list one in [providers.codex] models."
-                    .into(),
-            };
+            return no_models();
         };
         let wire = first.external().wire_model.clone();
         let host = endpoint.base_url.host.clone();
@@ -678,12 +1066,145 @@ impl ExternalProviders {
                 .or_default(),
         );
         CodexState::Ready(Box::new(ReadyCodex {
-            provider: provider.with_memory(memory),
+            transport: CodexTransport::Direct(provider.with_memory(memory)),
             commands,
             models,
             credentials: slots,
             host,
         }))
+    }
+
+    /// The models a chat drives through the Codex pipe (CP §4.4): every
+    /// catalog model Codex lists for the login, with the pure catalog
+    /// written under Quip's state for the threads. No credential is
+    /// resolved or held: Codex supplies its own login.
+    #[allow(clippy::too_many_arguments)]
+    fn pipe_endpoint(
+        &self,
+        config: &CodexConfig,
+        view: &EnvView,
+        settings: &CodexProviderSettings,
+        home: &Path,
+        provider_id: &str,
+        kind: PipeKind,
+        facts: &mut PipeFacts,
+        wait: Option<Duration>,
+    ) -> CodexState {
+        let (Some(pipe), Some(state)) = (self.pipes.pipe(home, &settings.pipe), self.pipes.state())
+        else {
+            return CodexState::Unavailable {
+                code: "codex.pipe_unavailable",
+                text: "This Quip daemon has no state directory for the Codex pipe.".into(),
+            };
+        };
+        facts.pipe = Some(Arc::clone(&pipe));
+        // A version the pipe's gate refuses, such as one whose calibration
+        // failed or couldn't finish, is shown before a turn fails on it.
+        if let Some((code, text)) = pipe.standing_refusal() {
+            let code = [
+                quip_models::wire::codex_pipe::CALIBRATION_FAILED,
+                quip_models::wire::codex_pipe::CALIBRATION_UNFINISHED,
+                quip_models::wire::codex_pipe::VERSION_BLOCKED,
+            ]
+            .into_iter()
+            .find(|known| *known == code)
+            .unwrap_or(quip_models::wire::codex_pipe::VERSION_BLOCKED);
+            let text = if text.ends_with('.') {
+                text
+            } else {
+                format!("{text}.")
+            };
+            return CodexState::Unavailable { code, text };
+        }
+        let spawner = CachingSpawner::bounded(
+            Arc::new(ProcessSpawner::new(std::env::temp_dir())),
+            &self.codex_statics,
+            wait,
+        );
+        let (catalog, _) = load_catalog(config, view, &spawner);
+        if spawner.pending() {
+            return checking_codex(settings);
+        }
+        let listed = listing(
+            config,
+            &catalog.entries,
+            ListingPath::Pipe {
+                openai: config.is_openai_provider(provider_id),
+                chatgpt: kind == PipeKind::Chatgpt,
+            },
+            settings,
+        );
+        let labels = RowLabels::pipe(kind, provider_id);
+        let models: Vec<CodexModel> = listed
+            .models
+            .iter()
+            .map(|model| codex_model(config, model, settings, &labels))
+            .collect();
+        if models.is_empty() {
+            return no_models();
+        }
+        let slugs: Vec<&str> = models
+            .iter()
+            .map(|model| model.external().wire_model.as_str())
+            .collect();
+        let written = PureCatalog::build(catalog.bytes.as_slice(), &slugs)
+            .map_err(|error| error.message)
+            .and_then(|pure| {
+                pure.write(&state.join("catalog"))
+                    .map_err(|error| error.kind().to_string())
+            });
+        let catalog = match written {
+            Ok(catalog) => catalog,
+            Err(reason) => {
+                return CodexState::Unavailable {
+                    code: "codex.pipe_catalog",
+                    text: format!(
+                        "Quip couldn't prepare the catalog for its Codex pipe threads ({reason}); \
+                         Codex's models_cache.json or `codex debug models --bundled` must list \
+                         the models."
+                    ),
+                };
+            }
+        };
+        CodexState::Ready(Box::new(ReadyCodex {
+            transport: CodexTransport::Pipe(PipeRoute {
+                pipe,
+                kind,
+                provider_id: provider_id.to_owned(),
+                catalog,
+                disabled_mcp_servers: config.view.mcp_server_names(),
+                home_label: facts.home_label.clone(),
+                codex_path: view.get_os("PATH").map(ToOwned::to_owned),
+            }),
+            commands: Vec::new(),
+            models,
+            credentials: Vec::new(),
+            host: PIPE_LABEL.into(),
+        }))
+    }
+
+    /// Reads the Codex login through the pipe when the chat's resolution
+    /// waits on it (CP §3.1), then resolves again at the next look. Called
+    /// only before a request for one of the chat's Codex models, never to
+    /// list them, so Quip connects to the daemon only for a chat that uses
+    /// a Codex model, whose route carries the one-time notice.
+    pub(crate) async fn prepare_codex(
+        &self,
+        environment: &ChatEnvironment,
+        settings: &ProvidersSettings,
+        generation: u64,
+    ) {
+        let mut resolution = self.codex(environment, settings, generation);
+        if resolution.pending {
+            // A listing went on without a static `codex` query's answer:
+            // the request waits for it.
+            resolution = self.codex_within(environment, settings, generation, None);
+        }
+        let Some((pipe, home_label)) = resolution.pending_login() else {
+            return;
+        };
+        self.pipes.read_login(&pipe, &home_label).await;
+        lock(&self.codex_cache).remove(&environment.key);
     }
 
     /// A chat's route to one of its Codex models, with the settings its
@@ -704,6 +1225,16 @@ impl ExternalProviders {
                     .unwrap_or_else(|| "provider_unavailable: codex".into()),
             );
         };
+        // The request's own read of the login didn't settle it: the models
+        // were listed only on the chance of a ChatGPT login.
+        if resolution.pipe.login_pending {
+            return Routing::Blocked(format!(
+                "provider_unavailable: {}. Quip hasn't read Codex's login through the Codex \
+                 daemon for {} yet; try again.",
+                quip_external_config::guidance::CODEX_NEEDS_CODEX_LOGIN.code,
+                resolution.pipe.home_label
+            ));
+        }
         let ceiling = model.ceiling(preferences);
         // The `[context]` settings of the turn apply here too: they can make
         // compaction earlier than the CLI's own threshold, never later.
@@ -723,24 +1254,68 @@ impl ExternalProviders {
             .summary
             .clone()
             .filter(|_| effort.as_deref() != Some("none"));
-        let responses = ResponsesSettings {
-            effort,
-            summary,
-            verbosity: model.knobs.verbosity.clone(),
-            images: model.row.images,
-            prompt_cache_key: Some(session.to_string()),
-            id: Some(model.row.id.clone()),
-            seals: Some(Arc::clone(state.seals())),
-            ..ResponsesSettings::new(model.external().wire_model.clone())
+        let wire = model.external().wire_model.clone();
+        let mut notices = Vec::new();
+        let (provider, permit) = match &ready.transport {
+            CodexTransport::Direct(provider) => {
+                let responses = ResponsesSettings {
+                    effort,
+                    summary,
+                    verbosity: model.knobs.verbosity.clone(),
+                    images: model.row.images,
+                    prompt_cache_key: Some(session.to_string()),
+                    id: Some(model.row.id.clone()),
+                    seals: Some(Arc::clone(state.seals())),
+                    ..ResponsesSettings::new(wire)
+                };
+                (
+                    ModelProvider::from(provider.with_settings(responses)),
+                    self.codex_permit(resolution.settings.max_concurrent_requests),
+                )
+            }
+            CodexTransport::Pipe(route) => {
+                let pipe_settings = &resolution.settings.pipe;
+                let settings = PipeRouteSettings {
+                    effort,
+                    summary,
+                    verbosity: model.knobs.verbosity.clone(),
+                    service_tier: match pipe_settings.service_tier {
+                        ServiceTierSetting::Default => ServiceTier::Clear,
+                        ServiceTierSetting::Inherit => ServiceTier::Inherit,
+                        ServiceTierSetting::Fast => ServiceTier::Named("fast".into()),
+                        ServiceTierSetting::Flex => ServiceTier::Named("flex".into()),
+                    },
+                    images: model.row.images,
+                    disabled_mcp_servers: route.disabled_mcp_servers.clone(),
+                    id: Some(model.row.id.clone()),
+                    seals: Some(Arc::clone(state.seals())),
+                    session: pipe_settings.session_threads.then(|| session.to_string()),
+                    report_notices: true,
+                    codex_path: route.codex_path.clone(),
+                    ..PipeRouteSettings::new(wire, &route.provider_id, route.catalog.clone())
+                };
+                // Every route carries the notice until a client has it.
+                let home = route.pipe.codex_home();
+                if self.pipes.notice_due(home, route.kind) {
+                    let notice =
+                        first_use_notice(route.kind, &route.home_label, env!("CARGO_PKG_VERSION"));
+                    self.pipes.offer(&notice, home, route.kind);
+                    notices.push(notice);
+                }
+                (
+                    ModelProvider::from(CodexPipeProvider::new(Arc::clone(&route.pipe), settings)),
+                    self.pipes.permit(pipe_settings, route.kind),
+                )
+            }
         };
         Routing::Ready(Box::new(InferenceRoute {
-            provider: ModelProvider::from(ready.provider.with_settings(responses)),
+            provider,
             estimator: Some(Arc::new(ExternalEstimator::new(
                 model.row.id.clone(),
                 TokenCounter::OpenAiEstimate,
                 state,
             ))),
-            permit: self.codex_permit(resolution.settings.max_concurrent_requests),
+            permit,
             gate: None,
             reasoning: None,
             context_tokens: None,
@@ -754,13 +1329,141 @@ impl ExternalProviders {
                 .collect(),
             revoked: Cancellation::new(),
             assignment: Box::new(()),
+            notices,
         }))
+    }
+
+    /// Releases the threads an ended Quip left in the Codex daemon of this
+    /// daemon's own `CODEX_HOME` (CP §14.2), in the background, when the
+    /// pipe may be used and its leases name any. `env` is the Quip daemon's
+    /// environment, which names that home. Chats with another `CODEX_HOME`
+    /// are swept when their pipe first connects. Returns the sweep it
+    /// started, if any.
+    pub(crate) fn sweep_at_start(
+        &self,
+        settings: &ProvidersSettings,
+        env: &EnvView,
+    ) -> Option<tokio::task::JoinHandle<std::result::Result<SweepReport, PipeError>>> {
+        let codex = &settings.codex;
+        if codex.enabled == ProviderEnabled::Off
+            || !codex.pipe.enabled
+            || codex.transport == crate::settings::CodexTransportSetting::Direct
+            || codex.profile.is_some()
+        {
+            return None;
+        }
+        let home = codex_config::home(env, &RealFs).ok()?;
+        let pipe = self.pipes.pipe(&home.path, &codex.pipe)?;
+        if !pipe.has_leftovers() {
+            return None;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(async move { pipe.sweep().await }))
+    }
+
+    /// Records as shown the one-time notices among `notices`, which a
+    /// client was just handed in a turn preview (CP §3.4, CT §3.3).
+    pub(crate) fn notices_delivered(&self, notices: &[String]) {
+        self.notices.delivered(notices);
     }
 
     /// Codex's concurrency permit, separate from Claude's and from local
     /// admission.
     fn codex_permit(&self, size: u32) -> Arc<Semaphore> {
-        permit(&self.codex_permits, size)
+        permit(&self.codex_permits, (PermitClass::Configured, size))
+    }
+}
+
+#[cfg(test)]
+impl ExternalProviders {
+    /// Makes the user's Codex daemon look as `presence` has it, and its
+    /// login as `login` has it, without one; `None` leaves each to the
+    /// files and the pipe.
+    pub(crate) fn fake_codex_daemon(
+        &self,
+        presence: Option<quip_models::wire::codex_pipe::DaemonPresence>,
+        login: Option<Login>,
+    ) {
+        let mut fake = lock(&self.pipes.fake);
+        fake.presence = presence;
+        fake.login = login;
+    }
+}
+
+/// The transport kind a status names while the login is still to read.
+const PENDING_KIND: &str = "codex_login";
+
+/// The login a status names while it is still to read.
+const PENDING_LOGIN: &str = "Codex's own login, read at the first request";
+
+/// The state a verdict that isn't ready gives, with the transport's hint
+/// after its guidance.
+fn verdict_state(
+    settings: &CodexProviderSettings,
+    verdict: &resolver::Verdict,
+    hint: Option<PipeHint>,
+) -> CodexState {
+    let Some(reason) = verdict.reason() else {
+        return CodexState::Unavailable {
+            code: "codex.pipe_unavailable",
+            text: "Quip found no route for this Codex provider.".into(),
+        };
+    };
+    let text = match hint {
+        Some(hint) => format!("{} {}", reason.text, hint.guidance().text),
+        None => reason.text.clone(),
+    };
+    match verdict {
+        resolver::Verdict::NotConfigured(_) => not_configured_codex(settings, reason.code, &text),
+        _ => CodexState::Unavailable {
+            code: reason.code,
+            text,
+        },
+    }
+}
+
+/// The reason code of a resolution made while a static `codex` query was
+/// still running.
+pub(crate) const CODEX_CHECKING_CLI: &str = quip_types::CHECKING_CODES[2];
+
+/// The short state a chat shows while `codex --version` or its bundled
+/// catalog is still being read: hidden under `auto`, which may find nothing
+/// to list, and unavailable under `on`. The next look has the answer.
+fn checking_codex(settings: &CodexProviderSettings) -> CodexState {
+    let text = "Quip is still asking `codex` for its version and models; they are listed once \
+                it answers."
+        .to_owned();
+    if settings.enabled == ProviderEnabled::Auto {
+        CodexState::Disabled {
+            code: CODEX_CHECKING_CLI,
+            text,
+        }
+    } else {
+        CodexState::Unavailable {
+            code: CODEX_CHECKING_CLI,
+            text,
+        }
+    }
+}
+
+impl CodexState {
+    /// Whether it was made while a static `codex` query was still running.
+    fn is_checking(&self) -> bool {
+        match self {
+            Self::Disabled { code, .. } | Self::Unavailable { code, .. } => {
+                *code == CODEX_CHECKING_CLI
+            }
+            Self::Ready(_) => false,
+        }
+    }
+}
+
+fn no_models() -> CodexState {
+    CodexState::Unavailable {
+        code: "codex.no_models",
+        text: "Quip found no Codex model it can drive: set model in Codex's config.toml, or list \
+               one in [providers.codex] models."
+            .into(),
     }
 }
 
@@ -800,6 +1503,7 @@ fn not_configured_codex(
 mod tests {
     use super::*;
     use quip_external_config::codex::catalog::CatalogEntry;
+    use quip_models::wire::codex_pipe::{AccountKind, AccountSummary, DaemonPresence};
 
     const BEARER: &str = "quip-sentinel-codex-bearer-0001";
 
@@ -827,6 +1531,16 @@ mod tests {
 
     /// A chat environment whose CODEX_HOME holds `config` and a catalog.
     fn configured(root: &Path, config: &str, catalog: &[CatalogEntry]) -> ChatEnvironment {
+        configured_on(root, config, catalog, "/nonexistent")
+    }
+
+    /// [`configured`] with `path` as the chat's `PATH`.
+    fn configured_on(
+        root: &Path,
+        config: &str,
+        catalog: &[CatalogEntry],
+        path: &str,
+    ) -> ChatEnvironment {
         let home = root.join("codex");
         std::fs::create_dir_all(&home).unwrap();
         let catalog_path = root.join("catalog.json");
@@ -848,7 +1562,7 @@ mod tests {
             root.to_owned(),
             [
                 ("CODEX_HOME", home.to_str().unwrap()),
-                ("PATH", "/nonexistent"),
+                ("PATH", path),
                 ("GATEWAY_KEY", BEARER),
             ]
             .into_iter()
@@ -992,8 +1706,567 @@ mod tests {
         assert!(lite.row.external.as_ref().unwrap().untested);
     }
 
+    /// Providers with Quip state under `state`, whose daemon looks
+    /// `presence` and whose login reads `login`, without a daemon.
+    fn piped(
+        state: &Path,
+        presence: Option<DaemonPresence>,
+        login: Option<Login>,
+    ) -> ExternalProviders {
+        let providers = ExternalProviders::with_state(state);
+        providers.fake_codex_daemon(presence, login);
+        providers
+    }
+
+    fn chatgpt(plan: &str) -> Login {
+        Login::Read(Some(AccountSummary {
+            kind: AccountKind::Chatgpt,
+            plan_type: Some(plan.into()),
+        }))
+    }
+
+    fn api_key() -> Login {
+        Login::Read(Some(AccountSummary {
+            kind: AccountKind::ApiKey,
+            plan_type: None,
+        }))
+    }
+
+    /// The catalog of a ChatGPT login: one model the API serves, one it
+    /// doesn't, and one on the Responses Lite shape.
+    fn chatgpt_catalog() -> Vec<CatalogEntry> {
+        let mut only = gpt("gpt-chat-only", 272_000);
+        only.supported_in_api = Some(false);
+        let mut lite = gpt("gpt-lite", 272_000);
+        lite.use_responses_lite = Some(true);
+        lite.tool_mode = Some(catalog::CODE_MODE_ONLY.into());
+        vec![gpt("gpt-5.5", 272_000), only, lite]
+    }
+
+    fn ids(resolution: &CodexResolution) -> Vec<&str> {
+        resolution
+            .models()
+            .iter()
+            .map(|model| model.row.id.as_str())
+            .collect()
+    }
+
+    fn route(
+        providers: &ExternalProviders,
+        environment: &ChatEnvironment,
+        resolution: &CodexResolution,
+        id: &str,
+    ) -> Box<InferenceRoute> {
+        let model = resolution.model(id).expect("listed");
+        match providers.route_codex(
+            environment,
+            SessionId::new(),
+            resolution,
+            model,
+            &ChatModelPreferences::default(),
+            ContextOverrides::default(),
+        ) {
+            Routing::Ready(route) => route,
+            Routing::Blocked(reason) => panic!("blocked: {reason}"),
+        }
+    }
+
+    #[test]
+    fn a_chatgpt_login_lists_every_catalog_model_through_the_pipe_with_its_notice_once() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let environment = configured(root.path(), "model = \"gpt-5.5\"\n", &chatgpt_catalog());
+        let providers = piped(&state, Some(DaemonPresence::Running), Some(chatgpt("plus")));
+        let resolution = providers.codex(&environment, &enabled(ProviderEnabled::Auto), 0);
+        let status = resolution.status();
+        assert_eq!(status.state, ProviderState::Ready, "{status:?}");
+        assert_eq!(status.endpoint, "Codex pipe");
+        assert!(status.credentials.is_empty());
+        let transport = status.transport.clone().unwrap();
+        assert_eq!(transport.transport, "codex-pipe");
+        assert_eq!(transport.kind, "chatgpt");
+        assert_eq!(transport.login, "ChatGPT login (plus)");
+        assert_eq!(status.auth(), Some(quip_types::ProviderAuth::Subscription));
+        // The API's filters don't apply: Codex drives every catalog model.
+        assert_eq!(
+            ids(&resolution),
+            ["codex/gpt-5.5", "codex/gpt-chat-only", "codex/gpt-lite"]
+        );
+        let row = &resolution.model("codex/gpt-lite").unwrap().row;
+        let external = row.external.as_ref().unwrap();
+        assert_eq!(external.endpoint_label, "Codex pipe");
+        assert!(!external.untested && external.via.is_none());
+        assert_eq!(external.billing, Billing::Unknown);
+        // The pure catalog holds exactly the listed models.
+        let catalogs: Vec<_> = std::fs::read_dir(state.join("codex-pipe/catalog"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(catalogs.len(), 1);
+        let pure: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(catalogs[0].path()).unwrap()).unwrap();
+        assert_eq!(pure["models"].as_array().unwrap().len(), 3);
+
+        // Every route carries the notice until a client has it: a route
+        // whose preview nobody fetched, such as a summary's or an unwatched
+        // agent's, leaves it for the next one.
+        let first = route(&providers, &environment, &resolution, "codex/gpt-5.5");
+        assert_eq!(first.notices.len(), 1);
+        assert!(
+            first.notices[0].contains("ChatGPT plan"),
+            "{:?}",
+            first.notices
+        );
+        assert!(matches!(first.provider, ModelProvider::CodexPipe(_)));
+        assert_eq!(first.permit.available_permits(), 2);
+        let again = route(&providers, &environment, &resolution, "codex/gpt-chat-only");
+        assert_eq!(again.notices, first.notices);
+        assert!(Arc::ptr_eq(&first.permit, &again.permit));
+        assert!(!state.join(super::super::notices::NOTICES_FILE).exists());
+        // Another notice text a client was handed records nothing.
+        providers.notices_delivered(&["Quip is using the Codex pipe.".into()]);
+        assert_eq!(
+            route(&providers, &environment, &resolution, "codex/gpt-5.5").notices,
+            first.notices
+        );
+        // Once a client has it, no route carries it again, nor does
+        // another daemon over the same state.
+        providers.notices_delivered(&first.notices);
+        assert!(
+            route(&providers, &environment, &resolution, "codex/gpt-5.5")
+                .notices
+                .is_empty()
+        );
+        let other = piped(&state, Some(DaemonPresence::Running), Some(chatgpt("plus")));
+        let resolution = other.codex(&environment, &enabled(ProviderEnabled::Auto), 0);
+        assert!(
+            route(&other, &environment, &resolution, "codex/gpt-5.5")
+                .notices
+                .is_empty()
+        );
+    }
+
+    /// The sweep at the Quip daemon's start (CP §14.2) looks at the home
+    /// its own environment names, runs only when the pipe may be used and
+    /// leases there name leftovers, and keeps a lease whose release
+    /// failed. No daemon answers under the temporary home, so the sweep
+    /// fails before any connect.
+    #[tokio::test]
+    async fn the_start_sweep_releases_only_leftovers_of_the_daemons_own_home() {
+        use crate::settings::CodexTransportSetting as Transport;
+        use sha2::Digest;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let state = root.path().join("state");
+        let providers = ExternalProviders::with_state(&state);
+        let env = EnvView::from_vars([("CODEX_HOME", home.to_str().unwrap())]);
+        let settings = |change: &dyn Fn(&mut ProvidersSettings)| {
+            let mut settings = enabled(ProviderEnabled::Auto);
+            change(&mut settings);
+            settings
+        };
+        let auto = settings(&|_| {});
+        // No leases: nothing to sweep.
+        assert!(providers.sweep_at_start(&auto, &env).is_none());
+
+        // A lease whose owner is gone, as a crashed Quip leaves it.
+        let leases = state.join("codex-pipe/leases");
+        std::fs::create_dir_all(&leases).unwrap();
+        let canonical = std::fs::canonicalize(&home).unwrap();
+        let digest = sha2::Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+        let key: String = digest[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let lease = leases.join("thread-1.json");
+        std::fs::write(
+            &lease,
+            serde_json::json!({
+                "version": 1, "codex_home_key": key, "socket": "/nonexistent.sock",
+                "thread_id": "thread-1", "turn_id": null, "owner": "gone", "quip_pid": 1,
+                "quip_started_at": "2026-12-11T00:00:00Z", "connection_epoch": 1,
+                "created_at": "2026-12-11T00:00:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Not while the pipe can't be used, nor for another home.
+        for off in [
+            settings(&|settings| settings.codex.enabled = ProviderEnabled::Off),
+            settings(&|settings| settings.codex.pipe.enabled = false),
+            settings(&|settings| settings.codex.transport = Transport::Direct),
+            settings(&|settings| settings.codex.profile = Some("work".into())),
+        ] {
+            assert!(providers.sweep_at_start(&off, &env).is_none());
+        }
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let other = EnvView::from_vars([("CODEX_HOME", elsewhere.to_str().unwrap())]);
+        assert!(providers.sweep_at_start(&auto, &other).is_none());
+
+        // The daemon's own home: the sweep runs, finds no daemon, and keeps
+        // the lease for the next one.
+        let sweep = providers.sweep_at_start(&auto, &env).expect("a sweep");
+        assert!(matches!(
+            sweep.await.unwrap(),
+            Err(PipeError::DaemonNotRunning)
+        ));
+        assert!(lease.exists());
+    }
+
+    /// Quip's `[providers.codex] profile` names a Codex profile layer the
+    /// daemon's threads can't take, so the pipe isn't used for it: EP's
+    /// guidance with the profile's sentence, or `codex.pipe_profile` when
+    /// forced, and nothing reads the login.
+    #[test]
+    fn a_quip_profile_keeps_the_codex_login_off_the_pipe() {
+        use crate::settings::CodexTransportSetting as Transport;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let environment = configured(root.path(), "model = \"gpt-5.5\"\n", &chatgpt_catalog());
+        std::fs::write(
+            root.path().join("codex/work.config.toml"),
+            "model_provider = \"corp\"\n[model_providers.corp]\nname = \"Corp\"\n\
+             base_url = \"https://corp.example.com/v1\"\nrequires_openai_auth = true\n",
+        )
+        .unwrap();
+        // A login the pipe would read as ChatGPT if it were asked.
+        let providers = piped(&state, Some(DaemonPresence::Running), Some(chatgpt("plus")));
+        let mut settings = enabled(ProviderEnabled::On);
+        settings.codex.profile = Some("work".into());
+        let status = providers.codex(&environment, &settings, 0).status();
+        assert_eq!(status.state, ProviderState::Unavailable, "{status:?}");
+        assert_eq!(status.code, "codex.needs_codex_login");
+        assert!(
+            status
+                .guidance
+                .ends_with("remove profile to let Quip use your Codex login through the pipe."),
+            "{}",
+            status.guidance
+        );
+        assert!(status.transport.is_none());
+        settings.codex.transport = Transport::CodexPipe;
+        let status = providers.codex(&environment, &settings, 1).status();
+        assert_eq!(
+            (status.state, status.code.as_str()),
+            (ProviderState::Unavailable, "codex.pipe_profile")
+        );
+        // Without the profile the same login takes the pipe.
+        settings.codex.transport = Transport::Auto;
+        settings.codex.profile = None;
+        let status = providers.codex(&environment, &settings, 2).status();
+        assert_eq!(status.state, ProviderState::Ready, "{status:?}");
+        assert_eq!(status.transport.unwrap().kind, "chatgpt");
+    }
+
+    /// Chats whose `PATH`s differ share their home's pipe, so its session
+    /// threads and its thread cap, however often they resolve again; each
+    /// route carries its own chat's `PATH` for calibration.
+    #[test]
+    fn chats_with_different_paths_share_one_pipe_and_calibrate_on_their_own_path() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let config = "model = \"gpt-5.5\"\n";
+        let one = configured_on(root.path(), config, &chatgpt_catalog(), "/nonexistent");
+        let two = configured_on(root.path(), config, &chatgpt_catalog(), "/other/bin");
+        let providers = piped(&state, Some(DaemonPresence::Running), Some(chatgpt("plus")));
+        let settings = enabled(ProviderEnabled::Auto);
+        let pipe_of = |environment: &ChatEnvironment, generation| {
+            let resolution = providers.codex(environment, &settings, generation);
+            let route = route(&providers, environment, &resolution, "codex/gpt-5.5");
+            let ModelProvider::CodexPipe(provider) = &route.provider else {
+                panic!("not the pipe");
+            };
+            (
+                Arc::clone(provider.pipe()),
+                provider.settings().codex_path.clone(),
+            )
+        };
+        let (first, path) = pipe_of(&one, 0);
+        assert_eq!(path.as_deref(), Some("/nonexistent".as_ref()));
+        let (other, path) = pipe_of(&two, 0);
+        assert_eq!(path.as_deref(), Some("/other/bin".as_ref()));
+        assert!(Arc::ptr_eq(&first, &other));
+        // A new resolution of the first chat, as after the cache's TTL,
+        // still finds the same pipe.
+        let (again, _) = pipe_of(&one, 1);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(first.options().codex_path, None);
+    }
+
+    #[test]
+    fn an_api_key_login_bills_per_token_lists_the_api_models_and_takes_four_permits() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let environment = configured(root.path(), "model = \"gpt-5.5\"\n", &chatgpt_catalog());
+        let providers = piped(&state, Some(DaemonPresence::Running), Some(api_key()));
+        let mut settings = enabled(ProviderEnabled::Auto);
+        let resolution = providers.codex(&environment, &settings, 0);
+        assert_eq!(ids(&resolution), ["codex/gpt-5.5", "codex/gpt-lite"]);
+        let status = resolution.status();
+        assert_eq!(status.transport.as_ref().unwrap().kind, "api_key_login");
+        assert_eq!(status.auth(), Some(quip_types::ProviderAuth::ApiKey));
+        let row = &resolution.model("codex/gpt-5.5").unwrap().row;
+        assert_eq!(row.external.as_ref().unwrap().billing, Billing::Metered);
+        let route_ = route(&providers, &environment, &resolution, "codex/gpt-5.5");
+        assert_eq!(route_.permit.available_permits(), 4);
+        assert!(route_.notices[0].contains("billed to the owner"));
+        providers.notices_delivered(&route_.notices);
+        // max_concurrent sets the permits whatever the login.
+        settings.codex.pipe.max_concurrent = 3;
+        let resolution = providers.codex(&environment, &settings, 1);
+        let route_ = route(&providers, &environment, &resolution, "codex/gpt-5.5");
+        assert_eq!(route_.permit.available_permits(), 3);
+        assert!(route_.notices.is_empty());
+    }
+
+    /// The selection matrix at the daemon (CP §3.1): verdict x transport x
+    /// `pipe.enabled` x daemon presence, under `auto` and `on`.
+    #[test]
+    fn the_transport_follows_the_verdict_the_settings_and_the_daemon() {
+        use crate::settings::CodexTransportSetting as Transport;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let bare = configured(root.path(), "model = \"gpt-5.5\"\n", &chatgpt_catalog());
+        let gateway = configured(&root.path().join("gw"), GATEWAY, &[gpt("gpt-5.5", 272_000)]);
+        const UNTRUSTED: &str = "the daemon directory's mode is not 0700";
+        let mut generation = 0;
+        for presence in [
+            DaemonPresence::Running,
+            DaemonPresence::NotRunning,
+            DaemonPresence::Untrusted(UNTRUSTED.into()),
+        ] {
+            for transport in [Transport::Auto, Transport::Direct, Transport::CodexPipe] {
+                for pipe_enabled in [true, false] {
+                    for on in [false, true] {
+                        generation += 1;
+                        let providers = piped(&state, Some(presence.clone()), Some(chatgpt("pro")));
+                        let mut settings = enabled(if on {
+                            ProviderEnabled::On
+                        } else {
+                            ProviderEnabled::Auto
+                        });
+                        settings.codex.transport = transport;
+                        settings.codex.pipe.enabled = pipe_enabled;
+                        let case = format!("{presence:?} {transport:?} {pipe_enabled} on={on}");
+                        let forced = transport == Transport::CodexPipe;
+                        // Hidden under auto, unusable under on.
+                        let unconfigured = if on {
+                            ProviderState::Unavailable
+                        } else {
+                            ProviderState::Disabled
+                        };
+                        let blocked = |presence: &DaemonPresence| match presence {
+                            DaemonPresence::Running => (ProviderState::Ready, ""),
+                            DaemonPresence::NotRunning => {
+                                (unconfigured, "codex.pipe_daemon_not_running")
+                            }
+                            DaemonPresence::Untrusted(_) => {
+                                (ProviderState::Unavailable, "codex.pipe_socket_untrusted")
+                            }
+                        };
+
+                        // Codex's own login, which the pipe reads as ChatGPT.
+                        let expected = if transport == Transport::Direct {
+                            (unconfigured, "codex.needs_codex_login")
+                        } else if !pipe_enabled {
+                            if forced {
+                                (ProviderState::Unavailable, "codex.pipe_off")
+                            } else {
+                                (unconfigured, "codex.needs_codex_login")
+                            }
+                        } else if presence == DaemonPresence::NotRunning && !forced {
+                            (unconfigured, "codex.needs_codex_login")
+                        } else {
+                            blocked(&presence)
+                        };
+                        let status = providers.codex(&bare, &settings, generation).status();
+                        assert_eq!((status.state, status.code.as_str()), expected, "{case}");
+                        match expected.0 {
+                            ProviderState::Ready => {
+                                assert_eq!(status.transport.unwrap().kind, "chatgpt", "{case}");
+                            }
+                            _ => assert!(status.transport.is_none(), "{case}"),
+                        }
+                        if expected.1 == "codex.pipe_socket_untrusted" {
+                            assert!(status.guidance.contains(UNTRUSTED), "{case}");
+                        }
+                        let hinted = transport == Transport::Auto && !pipe_enabled;
+                        assert_eq!(
+                            status
+                                .guidance
+                                .contains("set `[providers.codex.pipe] enabled = true`"),
+                            hinted,
+                            "{case}: {}",
+                            status.guidance
+                        );
+
+                        // A gateway with a bearer goes direct unless forced.
+                        let expected = if !forced {
+                            (ProviderState::Ready, "")
+                        } else if !pipe_enabled {
+                            (ProviderState::Unavailable, "codex.pipe_off")
+                        } else {
+                            blocked(&presence)
+                        };
+                        let status = providers.codex(&gateway, &settings, generation).status();
+                        assert_eq!((status.state, status.code.as_str()), expected, "{case}");
+                        if expected.0 == ProviderState::Ready {
+                            let piped = status.transport.map(|transport| transport.kind);
+                            if forced {
+                                assert_eq!(status.endpoint, "Codex pipe", "{case}");
+                                assert_eq!(piped.as_deref(), Some("forced"), "{case}");
+                            } else {
+                                assert_eq!(status.endpoint, "127.0.0.1", "{case}");
+                                assert_eq!(piped, None, "{case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_still_to_read_lists_without_connecting_and_a_failed_read_names_the_daemon() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let environment = configured(root.path(), "model = \"gpt-5.5\"\n", &chatgpt_catalog());
+        // The socket looks there, but nothing answers under the temporary
+        // home: the read fails before any connect.
+        let providers = piped(&state, Some(DaemonPresence::Running), None);
+        let settings = enabled(ProviderEnabled::On);
+        // Listed as a ChatGPT login lists them, without reading the login,
+        // so without the notice; nothing routes until it is read.
+        let waiting = providers.codex(&environment, &settings, 0);
+        let status = waiting.status();
+        assert_eq!(status.state, ProviderState::Ready, "{status:?}");
+        assert_eq!(status.auth(), None);
+        let transport = status.transport.unwrap();
+        assert_eq!(transport.kind, "codex_login");
+        assert_eq!(
+            transport.login,
+            "Codex's own login, read at the first request"
+        );
+        assert_eq!(
+            ids(&waiting),
+            ["codex/gpt-5.5", "codex/gpt-chat-only", "codex/gpt-lite"]
+        );
+        assert!(waiting.pending_login().is_some());
+        let model = waiting.model("codex/gpt-5.5").unwrap();
+        let Routing::Blocked(reason) = providers.route_codex(
+            &environment,
+            SessionId::new(),
+            &waiting,
+            model,
+            &ChatModelPreferences::default(),
+            ContextOverrides::default(),
+        ) else {
+            panic!("a login still to read routes nothing");
+        };
+        assert!(
+            reason.starts_with("provider_unavailable: codex.needs_codex_login."),
+            "{reason}"
+        );
+        providers.prepare_codex(&environment, &settings, 0).await;
+        let failed = providers.codex(&environment, &settings, 0);
+        let status = failed.status();
+        assert_eq!(status.code, "codex.pipe_daemon_not_running", "{status:?}");
+        assert!(failed.pending_login().is_none());
+        // Under auto a daemon that isn't running hides Codex.
+        let auto = providers.codex(&environment, &enabled(ProviderEnabled::Auto), 1);
+        assert!(auto.is_disabled());
+    }
+
+    #[test]
+    fn a_login_the_pipe_reads_as_signed_out_or_elsewhere_keeps_eps_guidance() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let environment = configured(root.path(), "", &chatgpt_catalog());
+        let signed_out = piped(
+            &state,
+            Some(DaemonPresence::Running),
+            Some(Login::Read(None)),
+        );
+        let status = signed_out
+            .codex(&environment, &enabled(ProviderEnabled::On), 0)
+            .status();
+        assert_eq!(status.code, "codex.not_logged_in");
+        assert!(status.transport.is_none());
+        let bedrock = piped(
+            &state,
+            Some(DaemonPresence::Running),
+            Some(Login::Read(Some(AccountSummary {
+                kind: AccountKind::AmazonBedrock,
+                plan_type: None,
+            }))),
+        );
+        let status = bedrock
+            .codex(&environment, &enabled(ProviderEnabled::On), 0)
+            .status();
+        assert_eq!(status.code, "codex.cloud_provider");
+        assert_eq!(status.state, ProviderState::Unavailable);
+    }
+
     /// A `codex` file on the returned `PATH`, which nothing runs: the
     /// spawners under test answer for it.
+    /// A listing never waits long for a slow `codex`: with `codex
+    /// --version` still running after [`super::super::profile::RESOLVE_WAIT`],
+    /// Codex shows the short checking state (hidden under `auto`) and the
+    /// next look resolves again; a request for a Codex model waits for the
+    /// answer.
+    #[test]
+    fn a_slow_codex_leaves_a_listing_checking_and_a_request_waits() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let program = bin.join("codex");
+        std::fs::write(
+            &program,
+            "#!/bin/sh
+sleep 2
+echo 'codex-cli 0.177.3'
+",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = root.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.toml"), GATEWAY).unwrap();
+        let environment = ChatEnvironment::stored(
+            EnvironmentId::new(),
+            root.path().to_owned(),
+            [
+                ("CODEX_HOME", home.to_str().unwrap()),
+                ("PATH", &format!("{}:/usr/bin:/bin", bin.to_str().unwrap())),
+                ("GATEWAY_KEY", BEARER),
+            ]
+            .into_iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect(),
+        );
+        let providers = ExternalProviders::default();
+        let started = Instant::now();
+        let listed = providers.codex(&environment, &enabled(ProviderEnabled::Auto), 0);
+        assert!(started.elapsed() < Duration::from_millis(1_800));
+        assert!(listed.pending);
+        assert!(listed.is_disabled());
+        assert!(listed.status().is_checking());
+        // Under `on` it is a short state, not a failure.
+        let on = providers.codex(&environment, &enabled(ProviderEnabled::On), 1);
+        assert_eq!(on.status().state, ProviderState::Unavailable);
+        assert!(on.status().is_checking());
+        assert!(started.elapsed() < Duration::from_millis(2_800));
+        // A request waits for the answer, which is final.
+        let settled =
+            providers.codex_within(&environment, &enabled(ProviderEnabled::Auto), 0, None);
+        assert!(!settled.pending);
+        assert!(!settled.status().is_checking(), "{:?}", settled.status());
+    }
+
     fn fake_codex(root: &Path) -> (PathBuf, EnvView) {
         let bin = root.join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -1110,6 +2383,47 @@ mod tests {
             }
             assert_eq!(counting.runs(), 1, "{answer:?}");
         }
+    }
+
+    /// A bounded spawner leaves a slow query running on its own thread and
+    /// says so; the run's answer is there for the next call, without a
+    /// second run.
+    #[test]
+    fn a_bounded_query_goes_on_without_a_slow_answer_and_finds_it_later() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, env) = fake_codex(root.path());
+        let counting = Arc::new(Counting {
+            delay: Duration::from_millis(400),
+            ..Counting::new(Ok(output()))
+        });
+        let statics = CodexStatics::default();
+        let started = Instant::now();
+        let bounded = CachingSpawner::bounded(
+            Arc::clone(&counting) as super::super::profile::SharedSpawner,
+            &statics,
+            Some(Duration::from_millis(50)),
+        );
+        assert_eq!(
+            bounded.run(CliQuery::CodexVersion, &env),
+            Err(SpawnError::TimedOut)
+        );
+        assert!(bounded.pending());
+        assert!(started.elapsed() < Duration::from_millis(300));
+        // An unbounded call waits for the same run.
+        let waiting = CachingSpawner::bounded(
+            Arc::clone(&counting) as super::super::profile::SharedSpawner,
+            &statics,
+            None,
+        );
+        assert_eq!(waiting.run(CliQuery::CodexVersion, &env), Ok(output()));
+        assert!(!waiting.pending());
+        let later = CachingSpawner::bounded(
+            Arc::clone(&counting) as super::super::profile::SharedSpawner,
+            &statics,
+            Some(Duration::ZERO),
+        );
+        assert_eq!(later.run(CliQuery::CodexVersion, &env), Ok(output()));
+        assert_eq!(counting.runs(), 1);
     }
 
     #[test]

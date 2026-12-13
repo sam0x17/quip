@@ -1,37 +1,31 @@
 use crate::asset_download::{self, ModelFetch, ProgressDisplay};
 use clap::{Args, Subcommand, builder::PossibleValuesParser};
-#[cfg(target_os = "linux")]
-pub(crate) use quip_models::catalog::linux_download_manifest as platform_manifest;
-#[cfg(not(target_os = "linux"))]
-pub(crate) use quip_models::catalog::mac_download_manifest as platform_manifest;
 use quip_models::catalog::{
     CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, PinnedArtifact, catalog_entry,
 };
 use quip_models::download::{DownloadCancellation, DownloadError};
-#[cfg(target_os = "linux")]
-pub(crate) use quip_runtime::engine::llama_weights as platform_weights;
-#[cfg(not(target_os = "linux"))]
-pub(crate) use quip_runtime::engine::omlx as platform_weights;
-use quip_runtime::settings::{Settings, SettingsError, SettingsStore};
+pub(crate) use quip_runtime::models::storage::existing_location;
+use quip_runtime::models::storage::{self, model_destination};
+pub(crate) use quip_runtime::models::storage::{platform_manifest, platform_weights};
+use quip_runtime::{
+    RuntimePaths,
+    settings::{Settings, SettingsError, SettingsStore},
+};
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
+mod inventory;
+pub(crate) mod jobs;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod settings_transfer;
+pub(crate) use inventory::{Host, ModelState, Platform, inventory};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use settings_transfer::{Stage, stage_settings_model};
 
 pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
-    if cfg!(target_os = "linux") {
-        match entry.variant {
-            quip_models::catalog::ModelVariant::Abliterated => "Qwen4 35B A3B Uncensored (Q3_K_M)",
-            quip_models::catalog::ModelVariant::Standard => "Qwen4 35B A3B Standard (Q3_K_M)",
-        }
-    } else {
-        entry.name
-    }
+    storage::model_name(entry)
 }
 
 /// The catalog pin of `entry` on this platform. Pirate Face is asked for its
@@ -50,24 +44,112 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(crate) enum ModelAction {
     /// Download a pinned model for this platform into its private storage directory.
     Download(ModelDownload),
+    /// List the curated models installed on this host, where they are, whether their files match
+    /// their verification receipt, and any unfinished install job.
+    List(ModelListing),
+    /// List the curated models for this platform that are not installed, with their size, any
+    /// unfinished install job and its progress, and the command that downloads each.
+    Available(ModelListing),
+    /// Install a curated model through the Quip service, which keeps downloading when this command
+    /// stops. Without a running service the model downloads in this terminal.
+    Install(ModelInstall),
+    /// List the Quip service's model install jobs, newest first, with their state and next step.
+    Jobs(ModelListing),
+    /// Stop a model install job. Its downloaded files are kept for the next install.
+    Cancel(ModelJobTarget),
+    /// Pause a model install job: it keeps its downloaded files, lets the next job download, and
+    /// stays paused, also when the Quip service restarts, until quip model resume.
+    Pause(ModelJobTarget),
+    /// Continue a paused model install job from its downloaded files.
+    Resume(ModelJobTarget),
+}
+
+impl ModelAction {
+    /// Whether the command works with the Quip service's model jobs, and so
+    /// needs the state directory as well as the config directory.
+    pub(crate) fn uses_service(&self) -> bool {
+        matches!(
+            self,
+            Self::Install(_) | Self::Jobs(_) | Self::Cancel(_) | Self::Pause(_) | Self::Resume(_)
+        )
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct ModelInstall {
+    /// Curated model to install, such as qwen4-standard; quip model available lists them.
+    model: String,
+    /// Save an override directory for this model before the service installs it there.
+    #[arg(long, value_name = "DIRECTORY")]
+    destination: Option<PathBuf>,
+    /// Start the job and return at once instead of following it.
+    #[arg(long)]
+    detach: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct ModelJobTarget {
+    /// The job: its ID, a unique start or end of its ID, or a model with an unfinished job.
+    job: String,
+}
+
+#[derive(Args)]
+pub(crate) struct ModelListing {
+    /// Print one JSON object instead of a table.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
 pub(crate) struct ModelDownload {
     /// Model variant to download. Defaults to qwen4-abliterated.
-    #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
+    #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
     model: Option<String>,
     /// Select the model by name instead of the positional argument.
     #[arg(long = "model", value_name = "MODEL", conflicts_with = "model",
-          value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
+          value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
     model_flag: Option<String>,
     /// Save and use an override directory for this model.
     #[arg(long, value_name = "DIRECTORY")]
     destination: Option<PathBuf>,
 }
 
-pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
-    let ModelAction::Download(args) = action;
+/// Run a model command that works without the service. `service` names the
+/// directories of the Quip service, which `download` asks which job holds
+/// the model's lock when it cannot take it, and `list` and `available` ask
+/// for its install jobs.
+pub(crate) async fn run(
+    config: &Path,
+    service: Option<&RuntimePaths>,
+    action: &ModelAction,
+) -> Result<()> {
+    let args = match action {
+        ModelAction::Download(args) => args,
+        ModelAction::Install(_)
+        | ModelAction::Jobs(_)
+        | ModelAction::Cancel(_)
+        | ModelAction::Pause(_)
+        | ModelAction::Resume(_) => unreachable!("model jobs need the state directory"),
+        ModelAction::List(listing) | ModelAction::Available(listing) => {
+            // The service's jobs when it answers, its records otherwise.
+            let jobs = match service {
+                Some(paths) => jobs::listing_jobs(paths).await,
+                None => inventory::ServiceJobs::default(),
+            };
+            let inventory = inventory(config, &Host::current()).with_jobs(jobs);
+            let output = io::stdout().lock();
+            let written = if matches!(action, ModelAction::List(_)) {
+                inventory.write_list(listing.json, output)
+            } else {
+                inventory.write_available(listing.json, output)
+            };
+            // A reader that hangs up early, such as `head`, is not an error.
+            return match written {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                result => Ok(result?),
+            };
+        }
+    };
     let id = args
         .model
         .as_deref()
@@ -75,17 +157,23 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
         .unwrap_or(DEFAULT_MODEL_ID);
     let model = catalog_entry(id).ok_or("unknown model variant")?;
     let manifest = platform_manifest(model)?;
+    if let Some(notice) = inventory::download_notice(Platform::current()) {
+        eprintln!("{notice}");
+    }
     let config = absolute(config)?;
     let store = SettingsStore::open(&config)?;
     let _download_lock = match store.lock_model_download(model.id) {
         Ok(lock) => lock,
         Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
-            return Err(DownloadError::Busy.into());
+            return Err(jobs::lock_holder(service, model).await.into());
         }
         Err(error) => return Err(error.into()),
     };
     let (destination, settings) = destination(&store, &config, model, args.destination.as_deref())?;
-    if platform_weights::verified_model_path(&config, model.id, &destination).is_err() {
+    // A stale receipt downloads again. So does reviewed remote code that no
+    // longer hashes to its pins under a receipt that still matches, a change
+    // that kept the files' identities; either way the download repairs it.
+    if platform_weights::ready_model_path(&config, model.id, &destination).is_err() {
         let fetch = ModelFetch::for_settings(&settings, model, &manifest, &destination);
         let token = DownloadCancellation::new();
         let operation = async {
@@ -120,7 +208,8 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
 /// The directory `model` downloads into, and the settings it was chosen
 /// under: the settings file as it is when the download starts, with any
 /// override saved into it, or the defaults without one. The download follows
-/// these settings, `pirate_face_fallback` included.
+/// these settings, `pirate_face_fallback` included. The daemon's install jobs
+/// choose theirs with the same function.
 fn destination(
     store: &SettingsStore,
     config: &Path,
@@ -128,48 +217,48 @@ fn destination(
     override_path: Option<&Path>,
 ) -> Result<(PathBuf, Settings)> {
     let override_path = override_path.map(absolute).transpose()?;
-    // An unrelated settings edit may win the first write. Re-read its fields
-    // and validate the destination against the new snapshot before saving.
-    for _ in 0..4 {
-        let snapshot = match store.load() {
-            Ok(snapshot) => Some(snapshot),
-            Err(SettingsError::Missing) => None,
-            Err(error) => return Err(error.into()),
-        };
-        let mut settings = snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.settings.clone())
-            .unwrap_or_default();
-        let selected = match &override_path {
-            Some(path) => path.clone(),
-            None => settings.model_storage.destination(config, model.id)?,
-        };
-        check_model_destination(&settings, config, model.id, &selected)?;
+    Ok(model_destination(
+        store,
+        config,
+        model,
+        override_path.as_deref(),
+    )?)
+}
 
-        let selected = match platform_weights::verified_model_path(config, model.id, &selected) {
-            Ok(verified) => verified,
-            Err(_) => asset_download::prepare_destination(&selected)?,
-        };
-        if override_path.is_none()
-            || settings.model_storage.locations.get(model.id) == Some(&selected)
-        {
-            return Ok((selected, settings));
-        }
-        settings
-            .model_storage
-            .locations
-            .insert(model.id.into(), selected.clone());
-        let result = match snapshot {
-            Some(snapshot) => store.update(&snapshot.stamp, settings),
-            None => store.initialize(settings),
-        };
-        match result {
-            Ok(saved) => return Ok((selected, saved.settings)),
-            Err(SettingsError::AlreadyExists | SettingsError::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
+/// Save `destination` as `model`'s location for `quip model install`,
+/// under the model's lock, as `quip model download --destination` saves
+/// it. The service never writes the settings, so its job takes the saved
+/// location when it runs. A location saved already is left as it is, so
+/// naming it again follows a running job instead of waiting for its lock.
+pub(crate) async fn save_location(
+    paths: &RuntimePaths,
+    model: &CatalogEntry,
+    destination: &Path,
+) -> Result<()> {
+    let config = absolute(&paths.config)?;
+    let store = SettingsStore::open(&config)?;
+    let saved = match store.load() {
+        Ok(snapshot) => Some(snapshot.settings),
+        Err(SettingsError::Missing) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(settings) = &saved
+        && let Ok(current) = settings.model_storage.destination(&config, model.id)
+        && let (Ok(current), Ok(wanted)) =
+            (existing_location(&current), existing_location(destination))
+        && current == wanted
+    {
+        return Ok(());
     }
-    Err(SettingsError::Conflict.into())
+    let _lock = match store.lock_model_download(model.id) {
+        Ok(lock) => lock,
+        Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(jobs::lock_holder(Some(paths), model).await.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    model_destination(&store, &config, model, Some(destination))?;
+    Ok(())
 }
 
 /// Verify `model` in `directory`, which the progress line names as `shown`.
@@ -212,15 +301,12 @@ pub(crate) fn check_model_destination(
     model: &str,
     destination: &Path,
 ) -> Result<()> {
-    let selected_location = existing_location(destination)?;
-    for other in MODEL_CATALOG.iter().filter(|entry| entry.id != model) {
-        let other_path = existing_location(&settings.model_storage.destination(config, other.id)?)?;
-        if selected_location.starts_with(&other_path) || other_path.starts_with(&selected_location)
-        {
-            return Err(format!("model destination overlaps the location for {}", other.id).into());
-        }
-    }
-    Ok(())
+    Ok(storage::check_model_destination(
+        settings,
+        config,
+        model,
+        destination,
+    )?)
 }
 
 fn absolute(path: &Path) -> io::Result<PathBuf> {
@@ -234,26 +320,6 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
         Ok(path.to_owned())
     } else {
         Ok(std::env::current_dir()?.join(path))
-    }
-}
-
-fn existing_location(path: &Path) -> io::Result<PathBuf> {
-    let mut existing = path;
-    let mut missing = Vec::new();
-    loop {
-        match fs::canonicalize(existing) {
-            Ok(mut canonical) => {
-                canonical.extend(missing.into_iter().rev());
-                return Ok(canonical);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                missing.push(existing.file_name().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "unusable model directory path")
-                })?);
-                existing = existing.parent().ok_or(error)?;
-            }
-            Err(error) => return Err(error),
-        }
     }
 }
 
@@ -342,6 +408,41 @@ mod tests {
         } else {
             assert_eq!(*platform_source(model), model.mac_artifact);
         }
+    }
+
+    /// `quip model install --destination` saves the location itself,
+    /// under the model's lock, before it asks the service, which never
+    /// writes the settings. Naming the saved location again needs no lock,
+    /// so it follows a running job; another one waits for nobody and says
+    /// who holds the lock.
+    #[tokio::test]
+    async fn an_install_saves_its_location_first_and_a_saved_one_needs_no_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let paths = RuntimePaths::new(home.join("state"), home.join(".quip")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+        let wanted = home.join("models here");
+        save_location(&paths, model, &wanted).await.unwrap();
+        assert!(wanted.is_dir());
+        let saved = store.load().unwrap().settings;
+        assert_eq!(saved.model_storage.locations.get(model.id), Some(&wanted));
+
+        // A running job holds the lock.
+        let held = store.lock_model_download(model.id).unwrap();
+        save_location(&paths, model, &wanted).await.unwrap();
+        let elsewhere = home.join("elsewhere");
+        let error = save_location(&paths, model, &elsewhere).await.unwrap_err();
+        let exit = error.downcast_ref::<crate::exit::CliExit>().unwrap();
+        assert_eq!(exit.code(), crate::exit::ExitCode::Blocked);
+        assert!(
+            exit.to_string()
+                .starts_with("Another Quip process is downloading "),
+            "{exit}"
+        );
+        assert!(!elsewhere.exists());
+        assert!(store.load().unwrap().settings == saved, "nothing is saved");
+        drop(held);
     }
 
     #[test]

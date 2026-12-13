@@ -144,3 +144,74 @@ async fn continuing_where_no_saved_chat_exists_starts_a_saved_chat_there() {
     drop(client);
     daemon.stop().await;
 }
+
+/// The chat's own saved tool selection, as the daemon reads it.
+async fn saved_tools(client: &mut Client, session_id: SessionId) -> ToolFlagRecord {
+    let ServerResult::ChatTools(state) =
+        ask(client, ClientAction::GetChatTools { session_id }).await
+    else {
+        panic!("expected the chat's tool selection");
+    };
+    state.record
+}
+
+/// An existing chat opened without tool flags keeps its saved selection,
+/// and one opened with them takes theirs in its place, as print mode's
+/// chat does, with the name the flags give the chat the process starts with.
+#[tokio::test]
+async fn an_existing_chat_keeps_its_saved_tools_without_tool_flags_and_takes_theirs_with_them() {
+    let fixture = Fixture::new();
+    let (_listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let chat = fixture.session(&mut client, "saved tools").await;
+    let saved = ToolFlags {
+        tools: Some(vec!["read".into()]),
+        ..ToolFlags::default()
+    };
+    let expected_revision = saved_tools(&mut client, chat.id).await.revision;
+    ask(
+        &mut client,
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::SetChatTools {
+            session_id: chat.id,
+            expected_revision,
+            flags: saved.clone(),
+        }))),
+    )
+    .await;
+    let selected = saved_tools(&mut client, chat.id).await;
+    assert_eq!(selected.flags, saved);
+
+    let options = fixture.options(
+        RpcSelection::Existing(chat.id),
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (host, ready) = fixture.rpc(options, 64 * 1024).await;
+    assert_eq!(ready["session"]["id"], chat.id.to_string());
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    assert_eq!(
+        saved_tools(&mut client, chat.id).await,
+        selected,
+        "without tool flags the saved selection stays as it was"
+    );
+
+    let flags = ToolFlags {
+        exclude: vec!["bash".into()],
+        ..ToolFlags::default()
+    };
+    let setup = PreparedSetup {
+        tools: Some(flags.clone()),
+        name: Some("renamed by flag".into()),
+        ..PreparedSetup::default()
+    };
+    let options = fixture.options(RpcSelection::Existing(chat.id), setup, RpcTuning::default());
+    let (host, ready) = fixture.rpc(options, 64 * 1024).await;
+    assert_eq!(ready["session"]["id"], chat.id.to_string());
+    assert_eq!(ready["session"]["name"], "renamed by flag");
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    let replaced = saved_tools(&mut client, chat.id).await;
+    assert_eq!(replaced.flags, flags);
+    assert!(replaced.revision > selected.revision, "{replaced:?}");
+    drop(client);
+    daemon.stop().await;
+}

@@ -1,0 +1,3659 @@
+{
+  "schema": "quip-perf-report/1",
+  "id": "2026-12-11T05-00-06Z-mac-m5max-128g-63e3211",
+  "mode": "full",
+  "qualified": false,
+  "unqualified_reasons": [
+    "power: battery (AC power required)",
+    "memory pressure: warn",
+    "rss.idle_fresh: CPU outside the measured processes: 2.43 cores, limit 0.5",
+    "rss.idle_fresh: memory pressure: warn",
+    "attach.resume_direct: CPU outside the measured processes: 1.94 cores, limit 0.5",
+    "attach.resume_direct: memory pressure: warn",
+    "attach.resume_regular: CPU outside the measured processes: 1.55 cores, limit 0.5",
+    "attach.resume_regular: memory pressure: warn",
+    "keystroke.idle_full_window: CPU outside the measured processes: 2.90 cores, limit 0.5",
+    "keystroke.idle_full_window: memory pressure: warn",
+    "keystroke.idle_burst: CPU outside the measured processes: 3.50 cores, limit 0.5",
+    "keystroke.idle_burst: memory pressure: warn",
+    "keystroke.large_draft: CPU outside the measured processes: 7.04 cores, limit 0.5",
+    "keystroke.large_draft: memory pressure: warn",
+    "keystroke.transcript_search: CPU outside the measured processes: 17.91 cores, limit 0.5",
+    "keystroke.transcript_search: memory pressure: warn",
+    "keystroke.regular_mode_idle_full_window: CPU outside the measured processes: 9.88 cores, limit 0.5",
+    "keystroke.regular_mode_idle_full_window: memory pressure: warn",
+    "keystroke.streaming_text: CPU outside the measured processes: 16.22 cores, limit 0.5",
+    "keystroke.streaming_text: memory pressure: warn",
+    "keystroke.streaming_tools: CPU outside the measured processes: 9.74 cores, limit 0.5",
+    "keystroke.streaming_tools: memory pressure: warn",
+    "keystroke.regular_mode_streaming_tools: CPU outside the measured processes: 8.08 cores, limit 0.5",
+    "keystroke.regular_mode_streaming_tools: memory pressure: warn",
+    "rss.idle_after_activity: CPU outside the measured processes: 5.12 cores, limit 0.5",
+    "rss.idle_after_activity: memory pressure: warn",
+    "mail.wake_claim: CPU outside the measured processes: 4.45 cores, limit 0.5",
+    "mail.wake_claim: memory pressure: warn",
+    "attach.continue: CPU outside the measured processes: 6.76 cores, limit 0.5",
+    "attach.continue: memory pressure: warn",
+    "attach.in_tui_switch: CPU outside the measured processes: 7.01 cores, limit 0.5",
+    "attach.in_tui_switch: memory pressure: warn",
+    "attach.continue_deep: CPU outside the measured processes: 12.96 cores, limit 0.5",
+    "attach.continue_deep: memory pressure: warn",
+    "attach.picker_open: CPU outside the measured processes: 8.23 cores, limit 0.5",
+    "attach.picker_open: memory pressure: warn",
+    "attach.picker_select: CPU outside the measured processes: 6.96 cores, limit 0.5",
+    "attach.picker_select: memory pressure: warn",
+    "keystroke.picker_search: CPU outside the measured processes: 1.94 cores, limit 0.5",
+    "keystroke.picker_search: memory pressure: warn"
+  ],
+  "command": [
+    "quip-perf",
+    "run",
+    "--mode",
+    "full",
+    "--quip-bin",
+    "target/release/quip",
+    "--profile-id",
+    "mac-m5max-128g",
+    "--out",
+    ".local/perf"
+  ],
+  "build": {
+    "git_commit": "63e32114693b338cd77bd6b966412d4c92060f45",
+    "git_dirty": false,
+    "cargo_lock_sha256": "fa39a6227278c546ce5c0b31634465fa675ff0540d19f0ce2a5bbcc2d279cd2b",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "target": "aarch64-apple-darwin",
+    "cargo_profile": "release",
+    "profile_settings": {
+      "lto": "thin",
+      "codegen-units": 1,
+      "strip": true,
+      "opt-level": 3,
+      "debug": false
+    },
+    "rustflags": "",
+    "profile_hash": "sha256:07ded0f00d83c8d3715d74116e5611832a2e80e4d5e40e4856c0ccf3fb73fb9d",
+    "quip_binary_sha256": "cb934936f80878eb029cc06271d2ed6414c2788936cca1a75c520b0973d2fea3",
+    "quip_features_digest": "sha256:5f9d7bec2eb8d971e52284cb17b40e1c13a60eebf371dc1e8a65b3d37ad81595",
+    "quip_build_identity": null,
+    "harness_binary_sha256": "568ad8e9b37c806418c8c7a51b6d25ffd891b9a1bdf08df6e6358a72a1a31f78"
+  },
+  "hardware": {
+    "profile_id": "mac-m5max-128g",
+    "host_fingerprint": "sha256:ed26d46c295e28167dd7ad7d9387c4eb1fe376a037f4b87cbe3f88caead28243",
+    "os": "macOS 27.2.1",
+    "kernel": "Darwin 27.2.0",
+    "cpu": "Apple M5 Max",
+    "cores_physical": 18,
+    "cores_performance": 12,
+    "memory_bytes": 137438953472,
+    "storage": "APFS internal SSD",
+    "power": "battery",
+    "thermal": "nominal",
+    "low_power_mode": false,
+    "virtualized": false,
+    "gpu": null,
+    "gpu_driver": null,
+    "cpu_governor": null,
+    "cpuset": null
+  },
+  "environment": {
+    "pty": {
+      "cols": 120,
+      "rows": 40,
+      "term": "xterm-256color",
+      "terminal_replies": "dark",
+      "keys": {
+        "backspace": "0x7f",
+        "detach": "0x04",
+        "escape": "csi-u",
+        "search_toggle": "csi-u"
+      }
+    },
+    "tui_mode": "fullscreen+regular",
+    "daemon": "foreground-isolated",
+    "backend": {
+      "kind": "fake-sse",
+      "rate_tok_s": 100,
+      "ttft_ms": 200,
+      "context_tokens": 1048576
+    },
+    "fixtures": [
+      {
+        "profile": "long",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "cbac74c7c471637e8fd32a8078e1d0adae97bc0f5edafd8c141cca061209029d",
+        "nominal_tokens": 1000000,
+        "nodes": 827
+      },
+      {
+        "profile": "host@20",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "bd1cfe145ece7bd3873f1c9a844b2c20eda5f9286cf262acf009fa9c97b3ae1b",
+        "nominal_tokens": 1000000,
+        "nodes": 1259
+      },
+      {
+        "profile": "host-heavy",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "4778ffa3b301b3f8260a0d4dd4be524e58760eb675579a2579914a9fb30c0d69",
+        "nominal_tokens": 1000000,
+        "nodes": 99656
+      },
+      {
+        "profile": "medium",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "2d638fc1a5b33d9bc16b4f367b3ce236d990f9d17120e26386dd11b714334f1c",
+        "nominal_tokens": 250000,
+        "nodes": 425
+      },
+      {
+        "profile": "xl",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "3ff78d79074ebedd452d5c53c859a1deef9b18a2f375f0e66de06ca05924758c",
+        "nominal_tokens": 10000000,
+        "nodes": 5012
+      },
+      {
+        "profile": "long-active",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "cf965cc3d5d14c62f46ea712feba7083af6b6140a7d01726046c768679a21d29",
+        "nominal_tokens": 900000,
+        "nodes": 657
+      }
+    ],
+    "neighbors": {
+      "engines": [],
+      "other_cpu_cores": null,
+      "memory_pressure": null
+    }
+  },
+  "budgets": {
+    "attach_warm_p95_ms": 500,
+    "keystroke_p95_ms": 50,
+    "frame_p95_ms": 50,
+    "idle_footprint_mib": 150
+  },
+  "results": [
+    {
+      "id": "pty.exec_calibration",
+      "unit": "ms",
+      "n": 5,
+      "timeouts": 0,
+      "p50": 5.659417,
+      "p95": 5.824,
+      "p99": 5.824,
+      "max": 5.824,
+      "mean": 5.526475,
+      "stddev": 0.28576,
+      "ci95": [
+        5.171663,
+        5.881287
+      ],
+      "mad": 0.164583,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "rss.idle_fresh",
+      "unit": "MiB",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 14.422813,
+      "p95": 14.594688,
+      "p99": 14.594688,
+      "max": 14.594688,
+      "mean": 14.434272,
+      "stddev": 0.054889,
+      "ci95": [
+        14.413776,
+        14.454767
+      ],
+      "mad": 0.0,
+      "budget": 150.0,
+      "status": "unqualified",
+      "breakdown": {
+        "max_mib": 14.594688,
+        "output_bytes": 0.0,
+        "output_chunks": 0.0
+      }
+    },
+    {
+      "id": "cpu.idle",
+      "unit": "%",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 0.920884,
+      "p95": 1.277762,
+      "p99": 1.386447,
+      "max": 1.386447,
+      "mean": 0.916429,
+      "stddev": 0.282898,
+      "ci95": [
+        0.810794,
+        1.022063
+      ],
+      "mad": 0.214538,
+      "budget": null,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.rss.idle_fresh",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.resume_direct",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 54.167938,
+      "p95": 61.985791,
+      "p99": 63.013583,
+      "max": 63.013583,
+      "mean": 53.198571,
+      "stddev": 7.323709,
+      "ci95": [
+        50.463892,
+        55.933249
+      ],
+      "mad": 5.529854,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 19.120583,
+        "settled_ms": 54.389313
+      }
+    },
+    {
+      "id": "check.attach.resume_direct",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.resume_regular",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 60.939542,
+      "p95": 65.240542,
+      "p99": 65.964916,
+      "max": 65.964916,
+      "mean": 57.700158,
+      "stddev": 6.625425,
+      "ci95": [
+        55.22622,
+        60.174097
+      ],
+      "mad": 3.01575,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 22.49225,
+        "settled_ms": 60.946687
+      }
+    },
+    {
+      "id": "check.attach.resume_regular",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.idle_full_window",
+      "unit": "ms",
+      "n": 500,
+      "timeouts": 0,
+      "p50": 0.555396,
+      "p95": 1.281792,
+      "p99": 5.9835,
+      "max": 11.360667,
+      "mean": 0.766543,
+      "stddev": 1.024309,
+      "ci95": [
+        0.676541,
+        0.856544
+      ],
+      "mad": 0.22148,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.idle_full_window",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.idle_burst",
+      "unit": "ms",
+      "n": 500,
+      "timeouts": 0,
+      "p50": 0.581542,
+      "p95": 11.106916,
+      "p99": 26.319541,
+      "max": 34.569542,
+      "mean": 1.878735,
+      "stddev": 4.755571,
+      "ci95": [
+        1.460885,
+        2.296585
+      ],
+      "mad": 0.231792,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.idle_burst",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.large_draft",
+      "unit": "ms",
+      "n": 200,
+      "timeouts": 0,
+      "p50": 0.508813,
+      "p95": 8.250958,
+      "p99": 15.083708,
+      "max": 19.046541,
+      "mean": 1.546529,
+      "stddev": 2.847576,
+      "ci95": [
+        1.149468,
+        1.943591
+      ],
+      "mad": 0.160771,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.large_draft",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.transcript_search",
+      "unit": "ms",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 0.806979,
+      "p95": 6.465125,
+      "p99": 23.897625,
+      "max": 31.102875,
+      "mean": 2.262316,
+      "stddev": 4.269225,
+      "ci95": [
+        1.415209,
+        3.109423
+      ],
+      "mad": 0.252167,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.transcript_search",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.regular_mode_idle_full_window",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 0.375042,
+      "p95": 7.834625,
+      "p99": 16.051542,
+      "max": 31.59375,
+      "mean": 1.366956,
+      "stddev": 3.395327,
+      "ci95": [
+        0.981184,
+        1.752728
+      ],
+      "mad": 0.049917,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.regular_mode_idle_full_window",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "narrow.attach.resume_direct",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 52.914458,
+      "p95": 96.3415,
+      "p99": 185.435417,
+      "max": 185.435417,
+      "mean": 57.618762,
+      "stddev": 28.38623,
+      "ci95": [
+        47.019324,
+        68.218201
+      ],
+      "mad": 7.290709,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "first_frame_ms": 16.546104,
+        "settled_ms": 54.625854
+      }
+    },
+    {
+      "id": "check.narrow.attach.resume_direct",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "narrow.keystroke.idle_full_window",
+      "unit": "ms",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 0.735626,
+      "p95": 10.701125,
+      "p99": 15.0015,
+      "max": 32.201458,
+      "mean": 3.017664,
+      "stddev": 4.689069,
+      "ci95": [
+        2.087251,
+        3.948077
+      ],
+      "mad": 0.394,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "check.narrow.keystroke.idle_full_window",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.streaming_text",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 16.757021,
+      "p95": 37.455208,
+      "p99": 60.170208,
+      "max": 71.8285,
+      "mean": 18.962958,
+      "stddev": 12.618953,
+      "ci95": [
+        17.529212,
+        20.396704
+      ],
+      "mad": 9.361334,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.streaming_text",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.streaming_tools",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 16.907188,
+      "p95": 32.642416,
+      "p99": 33.800875,
+      "max": 39.6725,
+      "mean": 16.919891,
+      "stddev": 10.139357,
+      "ci95": [
+        15.767872,
+        18.071909
+      ],
+      "mad": 8.927292,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.streaming_tools",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.regular_mode_streaming_tools",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 18.214063,
+      "p95": 40.954208,
+      "p99": 64.213917,
+      "max": 219.434834,
+      "mean": 19.614029,
+      "stddev": 17.296468,
+      "ci95": [
+        17.648831,
+        21.579227
+      ],
+      "mad": 9.383772,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.regular_mode_streaming_tools",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "rss.idle_after_activity",
+      "unit": "MiB",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 21.165024,
+      "p95": 21.344711,
+      "p99": 21.438461,
+      "max": 21.438461,
+      "mean": 21.122836,
+      "stddev": 0.133494,
+      "ci95": [
+        21.07299,
+        21.172683
+      ],
+      "mad": 0.132813,
+      "budget": 150.0,
+      "status": "unqualified",
+      "breakdown": {
+        "max_mib": 21.438461,
+        "output_bytes": 0.0,
+        "output_chunks": 0.0
+      }
+    },
+    {
+      "id": "check.rss.idle_after_activity",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "mail.wake_claim",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 2.641937,
+      "p95": 2.877834,
+      "p99": 8.810333,
+      "max": 8.810333,
+      "mean": 2.839994,
+      "stddev": 1.153246,
+      "ci95": [
+        2.409371,
+        3.270617
+      ],
+      "mad": 0.068834,
+      "budget": 200.0,
+      "status": "info",
+      "breakdown": {
+        "send_ms": 0.525834
+      }
+    },
+    {
+      "id": "check.mail.wake_claim",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.continue",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 53.464875,
+      "p95": 63.798916,
+      "p99": 65.29125,
+      "max": 65.29125,
+      "mean": 53.515172,
+      "stddev": 6.875407,
+      "ci95": [
+        50.94789,
+        56.082454
+      ],
+      "mad": 6.919687,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 17.086063,
+        "settled_ms": 53.480313
+      }
+    },
+    {
+      "id": "check.attach.continue",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.in_tui_switch",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 33.90273,
+      "p95": 39.945208,
+      "p99": 76.928167,
+      "max": 76.928167,
+      "mean": 34.895153,
+      "stddev": 8.345811,
+      "ci95": [
+        31.778821,
+        38.011485
+      ],
+      "mad": 0.971292,
+      "budget": 500.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.attach.in_tui_switch",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.continue_deep",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 47.301125,
+      "p95": 96.283875,
+      "p99": 148.946625,
+      "max": 148.946625,
+      "mean": 54.025361,
+      "stddev": 20.56345,
+      "ci95": [
+        46.346954,
+        61.703768
+      ],
+      "mad": 1.552626,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 11.815042,
+        "settled_ms": 47.7135
+      }
+    },
+    {
+      "id": "check.attach.continue_deep",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.picker_open",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 1730.225417,
+      "p95": 2914.296375,
+      "p99": 3707.812667,
+      "max": 3707.812667,
+      "mean": 1828.417515,
+      "stddev": 477.593783,
+      "ci95": [
+        1650.083651,
+        2006.75138
+      ],
+      "mad": 266.53527,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 11.479376,
+        "settled_ms": 1730.250188
+      }
+    },
+    {
+      "id": "check.attach.picker_open",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "attach.picker_select",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 33.873938,
+      "p95": 34.714375,
+      "p99": 34.824291,
+      "max": 34.824291,
+      "mean": 34.012362,
+      "stddev": 0.507616,
+      "ci95": [
+        33.822818,
+        34.201907
+      ],
+      "mad": 0.379333,
+      "budget": 500.0,
+      "status": "unqualified",
+      "breakdown": {
+        "first_frame_ms": 13.779896,
+        "settled_ms": 223.167334
+      }
+    },
+    {
+      "id": "check.attach.picker_select",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.picker_search",
+      "unit": "ms",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1.440188,
+      "p95": 1.849083,
+      "p99": 1.962375,
+      "max": 3.148958,
+      "mean": 1.395183,
+      "stddev": 0.398692,
+      "ci95": [
+        1.316074,
+        1.474292
+      ],
+      "mad": 0.201938,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.picker_search",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "alloc.attach_client_peak.medium",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 1816026.0,
+      "p95": 1816026.0,
+      "p99": 1816026.0,
+      "max": 1816026.0,
+      "mean": 1816026.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 74122.0,
+        "nodes": 100.0,
+        "retained_bytes": 649129.0,
+        "total_bytes": 6384256.0,
+        "window_ms": 14.86
+      }
+    },
+    {
+      "id": "alloc.attach_client_total.medium",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 6384256.0,
+      "p95": 6384256.0,
+      "p99": 6384256.0,
+      "max": 6384256.0,
+      "mean": 6384256.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "alloc.render_scaling.append.medium",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2498072.0,
+      "p95": 2498072.0,
+      "p99": 2498072.0,
+      "max": 2498072.0,
+      "mean": 2498072.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 2.0,
+        "node_bytes": 86647.0,
+        "nodes": 100.0,
+        "retained_bytes": 241515.0,
+        "total_bytes": 8989842.0,
+        "window_ms": 250.489
+      }
+    },
+    {
+      "id": "alloc.render_scaling.resize.medium",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2071537.0,
+      "p95": 2071537.0,
+      "p99": 2071537.0,
+      "max": 2071537.0,
+      "mean": 2071537.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": -1214.0,
+        "total_bytes": 5693168.0,
+        "window_ms": 1.338
+      }
+    },
+    {
+      "id": "alloc.render_scaling.preview.medium",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2618666.0,
+      "p95": 2618666.0,
+      "p99": 2618666.0,
+      "max": 2618666.0,
+      "mean": 2618666.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 2000.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 33105.0,
+        "total_bytes": 5075892182.0,
+        "window_ms": 1243.216
+      }
+    },
+    {
+      "id": "alloc.tree_open_peak.medium",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 1893292.0,
+      "p95": 1893292.0,
+      "p99": 1893292.0,
+      "max": 1893292.0,
+      "mean": 1893292.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 64763.0,
+        "total_bytes": 825495.0,
+        "window_ms": 85.269
+      }
+    },
+    {
+      "id": "alloc.picker_open_peak.medium",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 869745.0,
+      "p95": 869745.0,
+      "p99": 869745.0,
+      "max": 869745.0,
+      "mean": 869745.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 17661.0,
+        "total_bytes": 55366.0,
+        "window_ms": 17.314
+      }
+    },
+    {
+      "id": "alloc.load_context_peak.medium",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2473677.0,
+      "p95": 2473677.0,
+      "p99": 2473677.0,
+      "max": 2473677.0,
+      "mean": 2473677.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 0.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 740758.0,
+        "total_bytes": 6733104.0,
+        "window_ms": 16.68
+      }
+    },
+    {
+      "id": "alloc.attach_client_peak.long",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 1816014.0,
+      "p95": 1816014.0,
+      "p99": 1816014.0,
+      "max": 1816014.0,
+      "mean": 1816014.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 2864602.0,
+      "status": "pass",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 74122.0,
+        "nodes": 100.0,
+        "retained_bytes": 649117.0,
+        "total_bytes": 6383974.0,
+        "window_ms": 13.542
+      }
+    },
+    {
+      "id": "alloc.attach_client_total.long",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 6383974.0,
+      "p95": 6383974.0,
+      "p99": 6383974.0,
+      "max": 6383974.0,
+      "mean": 6383974.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "alloc.attach_client_total_ratio.long",
+      "unit": "ratio",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.999956,
+      "p95": 0.999956,
+      "p99": 0.999956,
+      "max": 0.999956,
+      "mean": 0.999956,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 1.1,
+      "status": "pass"
+    },
+    {
+      "id": "alloc.render_scaling.append.long",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2498060.0,
+      "p95": 2498060.0,
+      "p99": 2498060.0,
+      "max": 2498060.0,
+      "mean": 2498060.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 3546648.0,
+      "status": "pass",
+      "breakdown": {
+        "frames": 2.0,
+        "node_bytes": 86647.0,
+        "nodes": 100.0,
+        "retained_bytes": 241132.0,
+        "total_bytes": 8990444.0,
+        "window_ms": 249.466
+      }
+    },
+    {
+      "id": "alloc.render_scaling.resize.long",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2071908.0,
+      "p95": 2071908.0,
+      "p99": 2071908.0,
+      "max": 2071908.0,
+      "mean": 2071908.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 3120113.0,
+      "status": "pass",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": -1214.0,
+        "total_bytes": 5692904.0,
+        "window_ms": 4.592
+      }
+    },
+    {
+      "id": "alloc.render_scaling.preview.long",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2618322.0,
+      "p95": 2618322.0,
+      "p99": 2618322.0,
+      "max": 2618322.0,
+      "mean": 2618322.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 3667242.0,
+      "status": "pass",
+      "breakdown": {
+        "frames": 2000.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 33105.0,
+        "total_bytes": 5075364182.0,
+        "window_ms": 1211.891
+      }
+    },
+    {
+      "id": "alloc.tree_open_peak.long",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 1893280.0,
+      "p95": 1893280.0,
+      "p99": 1893280.0,
+      "max": 1893280.0,
+      "mean": 1893280.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 64636.0,
+        "total_bytes": 823251.0,
+        "window_ms": 128.698
+      }
+    },
+    {
+      "id": "alloc.picker_open_peak.long",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 869741.0,
+      "p95": 869741.0,
+      "p99": 869741.0,
+      "max": 869741.0,
+      "mean": 869741.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 17657.0,
+        "total_bytes": 55358.0,
+        "window_ms": 47.905
+      }
+    },
+    {
+      "id": "alloc.export_html_peak.long",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 1270427.0,
+      "p95": 1270427.0,
+      "p99": 1270427.0,
+      "max": 1270427.0,
+      "mean": 1270427.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 0.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 210.0,
+        "total_bytes": 142753770.0,
+        "window_ms": 553.055
+      }
+    },
+    {
+      "id": "alloc.load_context_peak.long",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2652274.0,
+      "p95": 2652274.0,
+      "p99": 2652274.0,
+      "max": 2652274.0,
+      "mean": 2652274.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 0.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 572387.0,
+        "total_bytes": 11021965.0,
+        "window_ms": 28.043
+      }
+    },
+    {
+      "id": "alloc.attach_client_peak.xl",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 1816002.0,
+      "p95": 1816002.0,
+      "p99": 1816002.0,
+      "max": 1816002.0,
+      "mean": 1816002.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 2864602.0,
+      "status": "pass",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 74122.0,
+        "nodes": 100.0,
+        "retained_bytes": 649105.0,
+        "total_bytes": 6383823.0,
+        "window_ms": 13.33
+      }
+    },
+    {
+      "id": "alloc.attach_client_total.xl",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 6383823.0,
+      "p95": 6383823.0,
+      "p99": 6383823.0,
+      "max": 6383823.0,
+      "mean": 6383823.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "alloc.attach_client_total_ratio.xl",
+      "unit": "ratio",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.999932,
+      "p95": 0.999932,
+      "p99": 0.999932,
+      "max": 0.999932,
+      "mean": 0.999932,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 1.1,
+      "status": "pass"
+    },
+    {
+      "id": "alloc.render_scaling.append.xl",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2498048.0,
+      "p95": 2498048.0,
+      "p99": 2498048.0,
+      "max": 2498048.0,
+      "mean": 2498048.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 3546648.0,
+      "status": "pass",
+      "breakdown": {
+        "frames": 2.0,
+        "node_bytes": 86647.0,
+        "nodes": 100.0,
+        "retained_bytes": 241507.0,
+        "total_bytes": 9171599.0,
+        "window_ms": 244.31
+      }
+    },
+    {
+      "id": "alloc.render_scaling.resize.xl",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2071896.0,
+      "p95": 2071896.0,
+      "p99": 2071896.0,
+      "max": 2071896.0,
+      "mean": 2071896.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 3120113.0,
+      "status": "pass",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": -1214.0,
+        "total_bytes": 5776976.0,
+        "window_ms": 5.368
+      }
+    },
+    {
+      "id": "alloc.render_scaling.preview.xl",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2618650.0,
+      "p95": 2618650.0,
+      "p99": 2618650.0,
+      "max": 2618650.0,
+      "mean": 2618650.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 3667242.0,
+      "status": "pass",
+      "breakdown": {
+        "frames": 2000.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 33105.0,
+        "total_bytes": 5076529959.0,
+        "window_ms": 1206.631
+      }
+    },
+    {
+      "id": "alloc.tree_open_peak.xl",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 1931712.0,
+      "p95": 1931712.0,
+      "p99": 1931712.0,
+      "max": 1931712.0,
+      "mean": 1931712.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 65267.0,
+        "total_bytes": 898457.0,
+        "window_ms": 458.159
+      }
+    },
+    {
+      "id": "alloc.picker_open_peak.xl",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 870441.0,
+      "p95": 870441.0,
+      "p99": 870441.0,
+      "max": 870441.0,
+      "mean": 870441.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 1.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 18357.0,
+        "total_bytes": 60676.0,
+        "window_ms": 399.635
+      }
+    },
+    {
+      "id": "alloc.load_context_peak.xl",
+      "unit": "bytes",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 2830440.0,
+      "p95": 2830440.0,
+      "p99": 2830440.0,
+      "max": 2830440.0,
+      "mean": 2830440.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": null,
+      "status": "info",
+      "breakdown": {
+        "frames": 0.0,
+        "node_bytes": 0.0,
+        "nodes": 0.0,
+        "retained_bytes": 862800.0,
+        "total_bytes": 11776558.0,
+        "window_ms": 26.129
+      }
+    },
+    {
+      "id": "check.alloc",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "frame.build",
+      "unit": "ms",
+      "n": 535,
+      "timeouts": 0,
+      "p50": 0.54,
+      "p95": 28.239,
+      "p99": 34.697,
+      "max": 68.848,
+      "mean": 4.833905,
+      "stddev": 9.63972,
+      "ci95": [
+        4.015212,
+        5.652598
+      ],
+      "mad": 0.234,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.424,
+        "draw_ms_p50": 0.061,
+        "over_16ms_pct": 14.392523
+      }
+    },
+    {
+      "id": "frame.build.key",
+      "unit": "ms",
+      "n": 393,
+      "timeouts": 0,
+      "p50": 0.358,
+      "p95": 27.35,
+      "p99": 34.697,
+      "max": 68.848,
+      "mean": 4.926216,
+      "stddev": 9.721337,
+      "ci95": [
+        3.962119,
+        5.890313
+      ],
+      "mad": 0.068,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.26,
+        "draw_ms_p50": 0.04,
+        "over_16ms_pct": 14.503817
+      }
+    },
+    {
+      "id": "frame.build.resize",
+      "unit": "ms",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 0.523,
+      "p95": 0.581,
+      "p99": 0.581,
+      "max": 0.581,
+      "mean": 0.539333,
+      "stddev": 0.036364,
+      "ci95": [
+        0.448999,
+        0.629667
+      ],
+      "mad": 0.009,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.218,
+        "draw_ms_p50": 0.058,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.tick",
+      "unit": "ms",
+      "n": 113,
+      "timeouts": 0,
+      "p50": 0.586,
+      "p95": 0.782,
+      "p99": 0.82,
+      "max": 0.908,
+      "mean": 0.574239,
+      "stddev": 0.131059,
+      "ci95": [
+        0.549811,
+        0.598667
+      ],
+      "mad": 0.065,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.517,
+        "draw_ms_p50": 0.071,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.update",
+      "unit": "ms",
+      "n": 26,
+      "timeouts": 0,
+      "p50": 22.267,
+      "p95": 35.12,
+      "p99": 35.845,
+      "max": 35.845,
+      "mean": 22.447269,
+      "stddev": 9.795594,
+      "ci95": [
+        18.490817,
+        26.403721
+      ],
+      "mad": 9.12,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.5485,
+        "draw_ms_p50": 0.1265,
+        "over_16ms_pct": 76.923077
+      }
+    },
+    {
+      "id": "ipc.attach_requests",
+      "unit": "requests",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 9.0,
+      "p95": 9.0,
+      "p99": 9.0,
+      "max": 9.0,
+      "mean": 9.0,
+      "stddev": 0.0,
+      "ci95": [
+        9.0,
+        9.0
+      ],
+      "mad": 0.0,
+      "budget": 16.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 9.0,
+        "medium": 9.0,
+        "xl": 9.0
+      }
+    },
+    {
+      "id": "ipc.attach_response_bytes",
+      "unit": "bytes",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 76848.0,
+      "p95": 76852.0,
+      "p99": 76852.0,
+      "max": 76852.0,
+      "mean": 76848.333333,
+      "stddev": 3.511885,
+      "ci95": [
+        76839.609233,
+        76857.057434
+      ],
+      "mad": 3.0,
+      "budget": 2621440.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 76848.0,
+        "medium": 76852.0,
+        "xl": 76845.0
+      }
+    },
+    {
+      "id": "ipc.attach_independence",
+      "unit": "bytes",
+      "n": 2,
+      "timeouts": 0,
+      "p50": 0.5,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "mean": 0.5,
+      "stddev": 0.707107,
+      "ci95": [
+        -5.8531,
+        6.8531
+      ],
+      "mad": 0.5,
+      "budget": 1024.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 0.0,
+        "xl": 1.0
+      }
+    },
+    {
+      "id": "ipc.record_independence",
+      "unit": "bytes",
+      "n": 2,
+      "timeouts": 0,
+      "p50": 0.5,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "mean": 0.5,
+      "stddev": 0.707107,
+      "ci95": [
+        -5.8531,
+        6.8531
+      ],
+      "mad": 0.5,
+      "budget": 65536.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 0.0,
+        "xl": 1.0
+      }
+    },
+    {
+      "id": "timing.residual_pct",
+      "unit": "%",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.055694,
+      "p95": 0.055694,
+      "p99": 0.055694,
+      "max": 0.055694,
+      "mean": 0.055694,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 5.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "timing.generate_agreement",
+      "unit": "ratio",
+      "n": 9,
+      "timeouts": 0,
+      "p50": 0.03704,
+      "p95": 0.047916,
+      "p99": 0.047916,
+      "max": 0.047916,
+      "mean": 0.034477,
+      "stddev": 0.009219,
+      "ci95": [
+        0.02739,
+        0.041563
+      ],
+      "mad": 0.007013,
+      "budget": 1.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.trace.timing",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "check.trace.idle_frames",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "check.trace",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "micro.ipc/attach_sequence",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1703508.423077,
+      "p95": 4878416.0,
+      "p99": 5208450.0,
+      "max": 5877299.242424,
+      "mean": 2124205.811831,
+      "stddev": 1161016.614779,
+      "ci95": [
+        1904982.592073,
+        2358680.602328
+      ],
+      "mad": 433629.093567,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/poll_load/16_tuis",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 4601708.318182,
+      "p95": 5296405.272727,
+      "p99": 5624276.454545,
+      "max": 5877352.272727,
+      "mean": 4751186.738182,
+      "stddev": 291649.478487,
+      "ci95": [
+        4696795.135864,
+        4809768.991659
+      ],
+      "mad": 79547.31677,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 16
+      }
+    },
+    {
+      "id": "micro.ipc/poll_load/16_tuis_working",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 5222354.166667,
+      "p95": 6335814.888889,
+      "p99": 6983384.222222,
+      "max": 7055046.333333,
+      "mean": 5371203.656667,
+      "stddev": 468205.43369,
+      "ci95": [
+        5282581.128583,
+        5465454.818972
+      ],
+      "mad": 227495.329294,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 16
+      }
+    },
+    {
+      "id": "micro.ipc/poll_load/1_tuis",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 580893.639201,
+      "p95": 1092824.885135,
+      "p99": 1412183.189655,
+      "max": 2277072.183099,
+      "mean": 650361.066577,
+      "stddev": 244567.812365,
+      "ci95": [
+        607287.419108,
+        702328.978361
+      ],
+      "mad": 59100.366196,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/poll_load/1_tuis_working",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 444981.25,
+      "p95": 599918.0,
+      "p99": 692805.54902,
+      "max": 731450.25,
+      "mean": 459786.277115,
+      "stddev": 58717.255061,
+      "ci95": [
+        449279.817315,
+        472070.503569
+      ],
+      "mad": 16827.606696,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/poll_load/4_tuis",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1654715.61634,
+      "p95": 2746344.466667,
+      "p99": 3050615.666667,
+      "max": 8023261.928571,
+      "mean": 1768111.868691,
+      "stddev": 758455.592502,
+      "ci95": [
+        1643417.579193,
+        1935416.805023
+      ],
+      "mad": 233694.026294,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4
+      }
+    },
+    {
+      "id": "micro.ipc/poll_load/4_tuis_working",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1396859.95572,
+      "p95": 1763003.968254,
+      "p99": 1948566.086207,
+      "max": 2128463.933333,
+      "mean": 1462120.011154,
+      "stddev": 167389.582911,
+      "ci95": [
+        1430616.16145,
+        1495609.375419
+      ],
+      "mad": 89572.094041,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4
+      }
+    },
+    {
+      "id": "micro.ipc/poll_load_daemon_cpu/16_tuis",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 5600401.454545,
+      "p95": 6256708.363636,
+      "p99": 6383545.454545,
+      "max": 6468473.545455,
+      "mean": 5670668.640909,
+      "stddev": 311394.466078,
+      "ci95": [
+        5611286.642477,
+        5732729.613909
+      ],
+      "mad": 200558.678258,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 16
+      }
+    },
+    {
+      "id": "micro.ipc/poll_load_daemon_cpu/1_tuis",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 378390.856985,
+      "p95": 411458.333333,
+      "p99": 475366.856322,
+      "max": 500268.444444,
+      "mean": 384065.838027,
+      "stddev": 20507.068718,
+      "ci95": [
+        380382.703384,
+        388376.485788
+      ],
+      "mad": 7139.709103,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/poll_load_daemon_cpu/4_tuis",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1479569.082386,
+      "p95": 1735072.404762,
+      "p99": 1834337.545455,
+      "max": 1948368.76,
+      "mean": 1520435.32363,
+      "stddev": 112044.51802,
+      "ci95": [
+        1499188.603081,
+        1542849.928211
+      ],
+      "mad": 49887.14539,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4
+      }
+    },
+    {
+      "id": "micro.ipc/read_branch_page_2mib",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 915074.012414,
+      "p95": 1298130.034483,
+      "p99": 1851282.633333,
+      "max": 1994479.2,
+      "mean": 948152.05942,
+      "stddev": 220878.980016,
+      "ci95": [
+        907651.917143,
+        993293.929616
+      ],
+      "mad": 59890.921719,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 74223
+      }
+    },
+    {
+      "id": "micro.ipc/rtt/display_profile/1",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 10585.037731,
+      "p95": 22909.170899,
+      "p99": 25003.600309,
+      "max": 25165.95614,
+      "mean": 13209.091906,
+      "stddev": 5965.215238,
+      "ci95": [
+        12068.64471,
+        14391.323388
+      ],
+      "mad": 3029.924467,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/rtt/display_profile/16",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 4647.203981,
+      "p95": 5329.275943,
+      "p99": 6723.149492,
+      "max": 7027.795537,
+      "mean": 4728.443658,
+      "stddev": 450.568548,
+      "ci95": [
+        4647.31526,
+        4822.672786
+      ],
+      "mad": 183.275142,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/rtt/display_profile/4",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 4323.155094,
+      "p95": 9543.244087,
+      "p99": 10043.339082,
+      "max": 16897.883945,
+      "mean": 5206.143025,
+      "stddev": 2026.811208,
+      "ci95": [
+        4838.736422,
+        5627.692744
+      ],
+      "mad": 306.06639,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/rtt/get_session/1",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 33139.648575,
+      "p95": 42913.897507,
+      "p99": 44201.165597,
+      "max": 44894.294737,
+      "mean": 33993.666783,
+      "stddev": 5390.165718,
+      "ci95": [
+        32953.917353,
+        35053.34556
+      ],
+      "mad": 4279.109324,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/rtt/get_session/16",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 7284.02792,
+      "p95": 14778.694059,
+      "p99": 21816.189236,
+      "max": 40876.74055,
+      "mean": 8386.449295,
+      "stddev": 4478.968197,
+      "ci95": [
+        7616.190924,
+        9351.583331
+      ],
+      "mad": 1162.598828,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/rtt/get_session/4",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 9759.930263,
+      "p95": 15492.576359,
+      "p99": 18444.008959,
+      "max": 21518.878719,
+      "mean": 10649.285613,
+      "stddev": 2775.204968,
+      "ci95": [
+        10125.134355,
+        11209.114568
+      ],
+      "mad": 1586.720018,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.ipc/transfer_chunk_1mib",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 3032455.153846,
+      "p95": 4252451.923077,
+      "p99": 4607137.769231,
+      "max": 4611474.384615,
+      "mean": 3224380.253846,
+      "stddev": 609015.56762,
+      "ci95": [
+        3108324.53225,
+        3344547.884615
+      ],
+      "mad": 390750.031524,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 1048576
+      }
+    },
+    {
+      "id": "micro.mail/daemon_send_rtt",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 235232.370189,
+      "p95": 326532.52439,
+      "p99": 372413.688776,
+      "max": 378875.419192,
+      "mean": 247196.58869,
+      "stddev": 54410.667815,
+      "ci95": [
+        236682.115169,
+        257896.282614
+      ],
+      "mad": 43071.699529,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.mail/store_read_consume",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 984962.436314,
+      "p95": 1216443.685185,
+      "p99": 1271517.0,
+      "max": 1284125.0,
+      "mean": 1001991.11496,
+      "stddev": 98956.773599,
+      "ci95": [
+        983293.425088,
+        1021632.776069
+      ],
+      "mad": 64905.530379,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1000
+      }
+    },
+    {
+      "id": "micro.mail/store_send/1kib",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 149287.211299,
+      "p95": 451826.20614,
+      "p99": 835558.067376,
+      "max": 918955.792683,
+      "mean": 191716.35445,
+      "stddev": 134956.895059,
+      "ci95": [
+        168121.146186,
+        220390.890932
+      ],
+      "mad": 4965.894971,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.projection/context_costs/images_12",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 209708.919961,
+      "p95": 226694.067797,
+      "p99": 237391.791176,
+      "max": 277207.103704,
+      "mean": 212529.627174,
+      "stddev": 9207.649889,
+      "ci95": [
+        210926.945431,
+        214507.444151
+      ],
+      "mad": 2313.173889,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4
+      }
+    },
+    {
+      "id": "micro.projection/load_context/long-active",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 6136494.8125,
+      "p95": 6782588.5,
+      "p99": 7718599.0,
+      "max": 7933406.25,
+      "mean": 6249162.3475,
+      "stddev": 310872.33438,
+      "ci95": [
+        6192792.667719,
+        6313701.795844
+      ],
+      "mad": 76101.561149,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 635
+      }
+    },
+    {
+      "id": "micro.projection/load_context/medium",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 2010524.998776,
+      "p95": 2437535.807018,
+      "p99": 2617765.625,
+      "max": 2650677.272727,
+      "mean": 2070137.277784,
+      "stddev": 166244.594478,
+      "ci95": [
+        2038854.250826,
+        2103864.766882
+      ],
+      "mad": 62542.491479,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 374
+      }
+    },
+    {
+      "id": "micro.projection/load_context_repeat/10_steps",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 60617500.0,
+      "p95": 62466000.0,
+      "p99": 63328041.0,
+      "max": 63737542.0,
+      "mean": 60758932.9,
+      "stddev": 970080.487928,
+      "ci95": [
+        60574685.075,
+        60951703.345
+      ],
+      "mad": 546978.990289,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 6350
+      }
+    },
+    {
+      "id": "micro.projection/project_native/long-active",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 389754.181818,
+      "p95": 452038.120567,
+      "p99": 561879.858333,
+      "max": 730226.190476,
+      "mean": 401278.926998,
+      "stddev": 43802.73607,
+      "ci95": [
+        393874.252456,
+        410777.028686
+      ],
+      "mad": 9402.24148,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 646
+      }
+    },
+    {
+      "id": "micro.projection/read_branch_walk/long",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 5178227.1,
+      "p95": 5537083.3,
+      "p99": 5819050.0,
+      "max": 6459583.3,
+      "mean": 5231817.0,
+      "stddev": 198247.37372,
+      "ci95": [
+        5195800.95815,
+        5272980.34535
+      ],
+      "mad": 85816.698476,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 818
+      }
+    },
+    {
+      "id": "micro.projection/request_body/long-active",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 2379891.113636,
+      "p95": 2470977.272727,
+      "p99": 3066193.181818,
+      "max": 3967787.863636,
+      "mean": 2410796.003636,
+      "stddev": 175720.279248,
+      "ci95": [
+        2384715.428795,
+        2450947.797341
+      ],
+      "mad": 17372.18151,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 4677235
+      }
+    },
+    {
+      "id": "micro.search/native_grep/synthetic_repo_20k_files",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 472366604.0,
+      "p95": 911509500.0,
+      "p99": 1101932750.0,
+      "max": 1113027208.0,
+      "mean": 504704880.4,
+      "stddev": 141589634.752849,
+      "ci95": [
+        479355298.98575,
+        534564330.92425
+      ],
+      "mad": 32869936.916442,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 20000
+      }
+    },
+    {
+      "id": "micro.search/picker_filter/4096",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1512751.718293,
+      "p95": 1585617.454545,
+      "p99": 1659657.238095,
+      "max": 1727713.235294,
+      "mean": 1516726.201423,
+      "stddev": 44591.898847,
+      "ci95": [
+        1508242.316646,
+        1525717.16631
+      ],
+      "mad": 19457.189043,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4096
+      }
+    },
+    {
+      "id": "micro.search/transcript_index/build/120",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1147275.369396,
+      "p95": 1304480.46875,
+      "p99": 1349733.974359,
+      "max": 1354592.064516,
+      "mean": 1173152.142815,
+      "stddev": 62752.594737,
+      "ci95": [
+        1161290.581004,
+        1185814.389269
+      ],
+      "mad": 17737.69474,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4096
+      }
+    },
+    {
+      "id": "micro.search/transcript_index/build/200",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1203477.109211,
+      "p95": 1281656.933333,
+      "p99": 1316980.516129,
+      "max": 1377859.011628,
+      "mean": 1216158.747747,
+      "stddev": 39015.667325,
+      "ci95": [
+        1208710.111532,
+        1223997.160634
+      ],
+      "mad": 19399.019195,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4096
+      }
+    },
+    {
+      "id": "micro.search/transcript_index/build/80",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1032788.213539,
+      "p95": 1060466.666667,
+      "p99": 1069956.027778,
+      "max": 1074559.9375,
+      "mean": 1034765.257183,
+      "stddev": 13326.05709,
+      "ci95": [
+        1032226.677549,
+        1037397.47739
+      ],
+      "mad": 7580.631711,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4096
+      }
+    },
+    {
+      "id": "micro.search/transcript_index/search/120",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 247592.795789,
+      "p95": 266827.027027,
+      "p99": 274929.2,
+      "max": 277076.129167,
+      "mean": 249578.821722,
+      "stddev": 8221.960351,
+      "ci95": [
+        248041.525826,
+        251239.745438
+      ],
+      "mad": 3813.886454,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4096
+      }
+    },
+    {
+      "id": "micro.search/transcript_index/search/200",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 259671.806342,
+      "p95": 280772.566667,
+      "p99": 292904.411765,
+      "max": 293906.25,
+      "mean": 262449.079504,
+      "stddev": 11052.796991,
+      "ci95": [
+        260326.548129,
+        264659.07582
+      ],
+      "mad": 5922.624009,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4096
+      }
+    },
+    {
+      "id": "micro.search/transcript_index/search/80",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 218365.7425,
+      "p95": 231678.823529,
+      "p99": 250403.218182,
+      "max": 256518.952941,
+      "mean": 219903.691153,
+      "stddev": 7769.693625,
+      "ci95": [
+        218468.49764,
+        221486.82671
+      ],
+      "mad": 3433.260265,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 4096
+      }
+    },
+    {
+      "id": "micro.search/tree_filter/20k",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 3309483.09375,
+      "p95": 3341664.0625,
+      "p99": 3355458.3125,
+      "max": 3360471.375,
+      "mean": 3308488.593125,
+      "stddev": 21160.371716,
+      "ci95": [
+        3304376.841813,
+        3312629.041172
+      ],
+      "mad": 15388.030977,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 20000
+      }
+    },
+    {
+      "id": "micro.store/append_node",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 147398.803571,
+      "p95": 169174.107143,
+      "p99": 177861.540373,
+      "max": 196021.857143,
+      "mean": 149083.561298,
+      "stddev": 11486.471605,
+      "ci95": [
+        146909.163502,
+        151369.365934
+      ],
+      "mad": 7163.109447,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.store/read_session_tree/long_deep_page",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 3743017.821429,
+      "p95": 3925747.0,
+      "p99": 4114693.428571,
+      "max": 4212964.285714,
+      "mean": 3761565.627143,
+      "stddev": 103503.542594,
+      "ci95": [
+        3742071.959554,
+        3782419.893054
+      ],
+      "mad": 70105.677327,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 27
+      }
+    },
+    {
+      "id": "micro.store/session_card/long",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 2062573.791667,
+      "p95": 2318111.083333,
+      "p99": 2392555.541667,
+      "max": 2404270.833333,
+      "mean": 2084091.666667,
+      "stddev": 96506.05795,
+      "ci95": [
+        2065861.071729,
+        2103509.644615
+      ],
+      "mad": 43446.207562,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.store/session_card/small",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 383983.395941,
+      "p95": 424566.091954,
+      "p99": 477535.906504,
+      "max": 534823.386831,
+      "mean": 390053.701828,
+      "stddev": 22465.618904,
+      "ci95": [
+        386102.900971,
+        394869.018773
+      ],
+      "mad": 6873.512265,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.store/session_stats/long",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 5508043.75,
+      "p95": 5819358.3,
+      "p99": 6047862.5,
+      "max": 6280979.2,
+      "mean": 5560531.786,
+      "stddev": 150096.875159,
+      "ci95": [
+        5532385.111225,
+        5590850.696725
+      ],
+      "mad": 86218.748469,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.stream/assemble/tool_fragments",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 11254041.75,
+      "p95": 13099312.5,
+      "p99": 13293271.0,
+      "max": 13786395.75,
+      "mean": 11488144.7925,
+      "stddev": 709747.006607,
+      "ci95": [
+        11354057.069375,
+        11630551.37075
+      ],
+      "mad": 321354.244295,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 16370
+      }
+    },
+    {
+      "id": "micro.stream/provider_e2e",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 14039958.5,
+      "p95": 16010513.666667,
+      "p99": 18528361.333333,
+      "max": 33135014.0,
+      "mean": 14470823.626667,
+      "stddev": 2107009.511008,
+      "ci95": [
+        14145756.92575,
+        14950120.59075
+      ],
+      "mad": 358673.326966,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 2048
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/reasoning/1",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 3634644.392857,
+      "p95": 3684026.785714,
+      "p99": 3687202.357143,
+      "max": 3693395.857143,
+      "mean": 3606885.176429,
+      "stddev": 78597.581698,
+      "ci95": [
+        3591183.154875,
+        3621801.223161
+      ],
+      "mad": 40654.67785,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 1491319
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/reasoning/1024",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1884791.973748,
+      "p95": 1920751.952941,
+      "p99": 1930986.291139,
+      "max": 1941297.642857,
+      "mean": 1848839.396987,
+      "stddev": 75033.256749,
+      "ci95": [
+        1833777.345408,
+        1863185.359487
+      ],
+      "mad": 18573.567588,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 1491319
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/reasoning/16384",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1828665.2896,
+      "p95": 1999654.15,
+      "p99": 2167377.717391,
+      "max": 2444105.868852,
+      "mean": 1844048.489864,
+      "stddev": 124270.20869,
+      "ci95": [
+        1820413.425278,
+        1868841.977748
+      ],
+      "mad": 86673.976636,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 1491319
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/reasoning/64",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1961092.308735,
+      "p95": 2020204.166667,
+      "p99": 2023158.3,
+      "max": 2041458.0,
+      "mean": 1948482.017469,
+      "stddev": 67650.945088,
+      "ci95": [
+        1935117.256763,
+        1961407.174407
+      ],
+      "mad": 42634.346438,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 1491319
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/text/1",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 3264611.96875,
+      "p95": 3345901.0,
+      "p99": 3349455.75,
+      "max": 3364666.6875,
+      "mean": 3257227.445,
+      "stddev": 68379.333898,
+      "ci95": [
+        3243522.051719,
+        3270368.520031
+      ],
+      "mad": 41656.24926,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 1327479
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/text/1024",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1712830.831829,
+      "p95": 1785541.615385,
+      "p99": 1790260.5,
+      "max": 1807419.369565,
+      "mean": 1711386.277913,
+      "stddev": 57295.752631,
+      "ci95": [
+        1700053.285354,
+        1722374.208778
+      ],
+      "mad": 42314.06529,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 1327479
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/text/16384",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1698516.984127,
+      "p95": 1771272.727273,
+      "p99": 1784409.833333,
+      "max": 1813209.0,
+      "mean": 1697630.636761,
+      "stddev": 60532.829731,
+      "ci95": [
+        1685638.373648,
+        1709265.661576
+      ],
+      "mad": 54793.627815,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 1327479
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/text/64",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1791020.602837,
+      "p95": 1867234.0,
+      "p99": 1891850.274725,
+      "max": 1896525.391304,
+      "mean": 1779004.531625,
+      "stddev": 75011.227936,
+      "ci95": [
+        1763945.287473,
+        1793300.565372
+      ],
+      "mad": 45394.075752,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 1327479
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/tool_args_1mib/1",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 6721268.25,
+      "p95": 6935447.875,
+      "p99": 6953395.875,
+      "max": 6992364.625,
+      "mean": 6687903.90625,
+      "stddev": 196578.710547,
+      "ci95": [
+        6649215.953156,
+        6725892.11025
+      ],
+      "mad": 146020.872408,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 2999150
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/tool_args_1mib/1024",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 3250388.03125,
+      "p95": 7255143.25,
+      "p99": 9595372.375,
+      "max": 11888666.625,
+      "mean": 4001277.913125,
+      "stddev": 1534043.642254,
+      "ci95": [
+        3721166.503234,
+        4321329.900109
+      ],
+      "mad": 141080.747495,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 2999150
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/tool_args_1mib/16384",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 3948033.8125,
+      "p95": 9872125.0,
+      "p99": 15392411.5,
+      "max": 18367177.125,
+      "mean": 4998173.8475,
+      "stddev": 2502742.406353,
+      "ci95": [
+        4545782.568875,
+        5520103.562656
+      ],
+      "mad": 566856.677436,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 2999150
+      }
+    },
+    {
+      "id": "micro.stream/sse_decode/tool_args_1mib/64",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 3889621.807692,
+      "p95": 8446483.923077,
+      "p99": 12992375.0,
+      "max": 13295019.230769,
+      "mean": 4881226.791538,
+      "stddev": 2043547.431996,
+      "ci95": [
+        4502893.134769,
+        5302613.790327
+      ],
+      "mad": 375225.993338,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "bytes",
+        "per_iteration": 2999150
+      }
+    },
+    {
+      "id": "micro.tui/attach_replace/100_nodes",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 8476261.928571,
+      "p95": 10148762.0,
+      "p99": 11568660.714286,
+      "max": 11949988.142857,
+      "mean": 8707485.717143,
+      "stddev": 864070.746632,
+      "ci95": [
+        8544567.598321,
+        8882563.921786
+      ],
+      "mad": 494604.134076,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 100
+      }
+    },
+    {
+      "id": "micro.tui/editor/type_at_end_1mib",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 276794.609608,
+      "p95": 284405.703947,
+      "p99": 301464.89726,
+      "max": 345837.803571,
+      "mean": 278372.226556,
+      "stddev": 8101.677271,
+      "ci95": [
+        277059.70578,
+        280179.032983
+      ],
+      "mad": 2160.985449,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.tui/frame/append_commit",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1835429.877358,
+      "p95": 2136719.594595,
+      "p99": 2217138.157895,
+      "max": 2445916.0,
+      "mean": 1823703.466165,
+      "stddev": 209631.253868,
+      "ci95": [
+        1782378.457118,
+        1864095.650154
+      ],
+      "mad": 89414.46185,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.tui/frame/idle_key",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 173154.147876,
+      "p95": 177759.069444,
+      "p99": 178656.655039,
+      "max": 182646.986111,
+      "mean": 173620.153373,
+      "stddev": 2250.558557,
+      "ci95": [
+        173193.810934,
+        174065.335194
+      ],
+      "mad": 1374.527084,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.tui/frame/preview_stream",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 322916.146622,
+      "p95": 460894.230769,
+      "p99": 542207.37931,
+      "max": 544736.888889,
+      "mean": 341376.246238,
+      "stddev": 61819.408531,
+      "ci95": [
+        329625.404005,
+        353747.005134
+      ],
+      "mad": 18621.002731,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.tui/frame/resize",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1016870.243908,
+      "p95": 1073430.169014,
+      "p99": 1264154.216495,
+      "max": 1499262.755102,
+      "mean": 1027709.592677,
+      "stddev": 59591.69463,
+      "ci95": [
+        1017904.827997,
+        1040803.058972
+      ],
+      "mad": 14209.749748,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    },
+    {
+      "id": "micro.tui/inline_document/compare",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 110951.077066,
+      "p95": 115742.0,
+      "p99": 118761.569444,
+      "max": 124872.960452,
+      "mean": 111221.534439,
+      "stddev": 2689.612236,
+      "ci95": [
+        110719.952572,
+        111771.299615
+      ],
+      "mad": 1379.863784,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    }
+  ],
+  "ipc": {
+    "attach.long": {
+      "requests_before_attach_done": 9,
+      "bytes": 76848,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 598,
+          "record_bytes": 454
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 115,
+          "record_bytes": 454
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 273,
+          "record_bytes": 166
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 834,
+          "record_bytes": 454
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 210,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 114,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 213,
+          "record_bytes": 1816
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 116,
+          "record_bytes": 166
+        },
+        "get_session": {
+          "requests": 8,
+          "max_response_bytes": 562,
+          "record_bytes": 454
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 222,
+          "record_bytes": 454
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 151,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74329,
+          "record_bytes": 74288
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        }
+      }
+    },
+    "attach.medium": {
+      "requests_before_attach_done": 9,
+      "bytes": 76852,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 602,
+          "record_bytes": 458
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 115,
+          "record_bytes": 458
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 273,
+          "record_bytes": 166
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 834,
+          "record_bytes": 458
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 210,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 114,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 213,
+          "record_bytes": 1832
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 116,
+          "record_bytes": 166
+        },
+        "get_session": {
+          "requests": 8,
+          "max_response_bytes": 566,
+          "record_bytes": 458
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 222,
+          "record_bytes": 458
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 151,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74329,
+          "record_bytes": 74288
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        }
+      }
+    },
+    "attach.xl": {
+      "requests_before_attach_done": 9,
+      "bytes": 76845,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 594,
+          "record_bytes": 450
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 115,
+          "record_bytes": 450
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 274,
+          "record_bytes": 167
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 834,
+          "record_bytes": 450
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 210,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 114,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 213,
+          "record_bytes": 1800
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 116,
+          "record_bytes": 167
+        },
+        "get_session": {
+          "requests": 8,
+          "max_response_bytes": 558,
+          "record_bytes": 450
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 222,
+          "record_bytes": 450
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 151,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74329,
+          "record_bytes": 74289
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        }
+      }
+    }
+  },
+  "resources": {
+    "idle_fresh": {
+      "daemon": {
+        "footprint": 7209464,
+        "rss": 22413312,
+        "pss": null,
+        "anon": null,
+        "file": null
+      },
+      "tui": {
+        "footprint": 7913952,
+        "rss": 18808832,
+        "pss": null,
+        "anon": null,
+        "file": null
+      },
+      "gated_total_mib": 14.422813,
+      "excluded": []
+    },
+    "idle_after_activity": {
+      "daemon": {
+        "footprint": 13206032,
+        "rss": 34406400,
+        "pss": null,
+        "anon": null,
+        "file": null
+      },
+      "tui": {
+        "footprint": 8798688,
+        "rss": 21069824,
+        "pss": null,
+        "anon": null,
+        "file": null
+      },
+      "gated_total_mib": 21.165024,
+      "excluded": []
+    },
+    "attach_peak": 7897568,
+    "idle_cpu_pct": {
+      "daemon": 0.795168,
+      "tui": 0.121034
+    }
+  },
+  "timings": [
+    {
+      "scenario": "turn.long-active",
+      "wall_ms": 16788.173,
+      "harness_ms": {
+        "commit": 14.04,
+        "context_costs": 1.376,
+        "load_context": 219.9,
+        "prepare_request": 15.164,
+        "preview": 1.321,
+        "request_send": 28.167,
+        "tool_dispatch": 6.046,
+        "tool_settle": 6.346
+      },
+      "backend_ms": {
+        "count_tokens": 125.624,
+        "generate": 16103.418
+      },
+      "stream_cpu_ms": 21.028,
+      "queue_ms": {
+        "admission": 0.37
+      },
+      "retry_ms": {},
+      "tool_ms": {
+        "tool_execute": 257.051
+      },
+      "residual_pct": 0.055694
+    }
+  ],
+  "live": null,
+  "regressions": [],
+  "notes": "Timing: backend `generate` time runs from a request's start to the end of its stream, less the executor's own time serializing and writing the request (`request_send`) and updating its preview (`preview`), which are harness. It still holds the executor reading, decoding and assembling the stream (`stream_cpu`, shown beside the categories) and any wait between writing the request and its arrival at the backend."
+}

@@ -580,3 +580,50 @@ async fn recovering_before_drain_discards_a_changed_candidate_without_stopping_t
     assert!(ownership::read_update(layout).unwrap().is_none());
     assert!(fixture.daemon.state.lock().unwrap().actions.is_empty());
 }
+
+/// Clients read the service's records while no daemon answers
+/// (`crate::daemon_state`), as JSON values: these are the records the
+/// service writes at each step of an update.
+#[tokio::test]
+async fn clients_read_each_step_of_an_update_from_the_service_records() {
+    use crate::daemon_state::{DaemonTransition, daemon_transition};
+    let fixture = Fixture::new(true).await;
+    let paths = &fixture.manager.spec.paths;
+    let layout = &fixture.daemon.layout;
+    assert_eq!(daemon_transition(paths), DaemonTransition::Starting);
+
+    let update = fixture.pending_update();
+    ownership::save_update(layout, &update).unwrap();
+    assert_eq!(
+        daemon_transition(paths),
+        DaemonTransition::Updating { revision: None }
+    );
+    let digest = ownership::hash(CANDIDATE);
+    fs::write(
+        paths.config.join(format!("source-update-{digest}.rev")),
+        "1e0240e8bf3d5156d7f26d8d4d7cbfc599012a06\n",
+    )
+    .unwrap();
+    assert_eq!(
+        daemon_transition(paths),
+        DaemonTransition::Updating {
+            revision: Some("1e0240e8".into())
+        }
+    );
+    ownership::remove_update(layout).unwrap();
+
+    let mut manifest = fixture.manifest();
+    for pending in ["stopping", "committing_stop", "starting"] {
+        manifest.pending = Some(pending.into());
+        ownership::save(layout, &manifest).unwrap();
+        assert_eq!(
+            daemon_transition(paths),
+            DaemonTransition::Restarting,
+            "{pending}"
+        );
+    }
+    manifest.pending = None;
+    ownership::save(layout, &manifest).unwrap();
+    fixture.manager.stop(false).await.unwrap();
+    assert_eq!(daemon_transition(paths), DaemonTransition::Stopped);
+}

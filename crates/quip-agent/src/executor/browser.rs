@@ -3,12 +3,14 @@ use quip_tools::{
     extension::TOOL_PREFIX as EXTENSION_TOOL_PREFIX,
     native::{Cancellation, browser::LIGHTPANDA_TOOL_PREFIX},
 };
-use quip_types::{AgentPermissions, SystemPatch, ToolDefinition};
+use quip_types::{
+    AgentPermissions, SessionId, SystemPatch, ToolDefinition, ToolFamily, ToolFilter,
+};
 use serde_json::Value;
 
 pub type ExternalToolFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-const MCP_TOOL_PREFIX: &str = "mcp__";
+pub(super) const MCP_TOOL_PREFIX: &str = "mcp__";
 
 /// Daemon-owned external tools and their current dispatch policy for one chat.
 pub trait ExternalTools: Send + Sync {
@@ -35,6 +37,15 @@ pub trait ExternalTools: Send + Sync {
     /// default always has tools and never changes.
     fn revision(&self) -> Option<u64> {
         Some(0)
+    }
+
+    /// What the servers whose tools the last [`ExternalTools::definitions`]
+    /// returned said about using them, as server name and text in name
+    /// order. Only servers the user configured give any; the executor puts
+    /// them in the system prompt's MCP instructions section. The default
+    /// has none.
+    fn instructions(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
 }
 
@@ -70,45 +81,75 @@ fn family(name: &str) -> Option<&'static str> {
 
 impl Executor {
     /// This chat's external tool adapters, each with a name prefix that
-    /// [`Executor::tool_permitted`] checks for its whole family.
-    fn external_families(&self) -> impl Iterator<Item = (&Arc<dyn ExternalTools>, &'static str)> {
+    /// [`Executor::tool_permitted`] checks for its whole family, and the
+    /// family a tool selection names.
+    fn external_families(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<dyn ExternalTools>, &'static str, ToolFamily)> {
         [
-            (&self.browser, LIGHTPANDA_TOOL_PREFIX),
-            (&self.mcp, MCP_TOOL_PREFIX),
-            (&self.extensions, EXTENSION_TOOL_PREFIX),
+            (&self.browser, LIGHTPANDA_TOOL_PREFIX, ToolFamily::Browser),
+            (&self.mcp, MCP_TOOL_PREFIX, ToolFamily::Mcp),
+            (
+                &self.extensions,
+                EXTENSION_TOOL_PREFIX,
+                ToolFamily::Extension,
+            ),
         ]
         .into_iter()
-        .filter_map(|(tools, prefix)| tools.as_ref().map(|tools| (tools, prefix)))
+        .filter_map(|(tools, prefix, family)| tools.as_ref().map(|tools| (tools, prefix, family)))
+    }
+
+    /// Whether `permissions` allow a family and `filter` may select some of
+    /// its tools, so its tools are worth discovering.
+    fn family_enabled(
+        &self,
+        (prefix, family): (&str, ToolFamily),
+        permissions: Option<AgentPermissions>,
+        filter: &ToolFilter,
+    ) -> bool {
+        self.tool_permitted(prefix, permissions) && filter.may_enable_family(family)
     }
 
     /// The revision of each external family, in [`Executor::external_families`]
     /// order, read before its tools are discovered.
     pub(super) fn external_revisions(&self) -> Vec<Option<u64>> {
         self.external_families()
-            .map(|(tools, _)| tools.revision())
+            .map(|(tools, _, _)| tools.revision())
             .collect()
     }
 
-    /// Whether the external tools `latest` allows may include some not
-    /// discovered under `previous`, when the families had the revisions
-    /// `seen`: a family with tools is newly permitted, or a permitted family
-    /// that still has tools changed its revision. Discovering them can start
-    /// the family's processes. A family switched off has nothing to discover;
-    /// [`Executor::switched_off_patch`] removes its tools.
-    pub(super) fn external_tools_changed(
+    /// Whether the external tools `latest` and the session's current tool
+    /// selection allow may include some not discovered under `previous`,
+    /// when the families had the revisions `seen`: a family with tools is
+    /// newly permitted or selected, or an enabled family that still has
+    /// tools changed its revision. Discovering them can start the family's
+    /// processes. A family switched off has nothing to discover;
+    /// [`Executor::switched_off_patch`] removes its tools. A selection that
+    /// cannot be read counts as a change, so the loop top reads it again and
+    /// stops the run there.
+    pub(super) async fn external_tools_changed(
         &self,
-        previous: Option<AgentPermissions>,
+        session: SessionId,
+        (previous, previous_filter): (Option<AgentPermissions>, &ToolFilter),
         latest: Option<AgentPermissions>,
         seen: &[Option<u64>],
     ) -> bool {
+        if self.external_families().next().is_none() {
+            return false;
+        }
+        let Ok(filter) = self.current_tool_filter(session).await else {
+            return true;
+        };
         self.external_families()
             .zip(seen)
-            .any(|((tools, prefix), seen)| {
-                if !self.tool_permitted(prefix, latest) {
+            .any(|((tools, prefix, family), seen)| {
+                if !self.family_enabled((prefix, family), latest, &filter) {
                     return false;
                 }
                 let revision = tools.revision();
-                revision.is_some() && (revision != *seen || !self.tool_permitted(prefix, previous))
+                revision.is_some()
+                    && (revision != *seen
+                        || !self.family_enabled((prefix, family), previous, previous_filter))
             })
     }
 
@@ -125,36 +166,51 @@ impl Executor {
         let existing = &projection.system.tools;
         let off: Vec<_> = self
             .external_families()
-            .filter(|(tools, prefix)| {
+            .filter(|(tools, prefix, _)| {
                 self.tool_permitted(prefix, latest)
                     && existing
                         .iter()
                         .any(|tool| family(&tool.name) == Some(*prefix))
                     && tools.revision().is_none()
             })
-            .map(|(_, prefix)| prefix)
+            .map(|(_, prefix, _)| prefix)
             .collect();
         let tools_removed: Vec<_> = existing
             .iter()
             .filter(|tool| family(&tool.name).is_some_and(|prefix| off.contains(&prefix)))
             .map(|tool| tool.name.clone())
             .collect();
-        (!tools_removed.is_empty()).then(|| SystemPatch {
+        let mut patch = SystemPatch {
             tools_removed,
             ..SystemPatch::default()
-        })
+        };
+        if off.contains(&MCP_TOOL_PREFIX) {
+            self.remove_mcp_instructions(projection, &mut patch);
+        }
+        (patch != SystemPatch::default()).then_some(patch)
     }
 
+    /// Discovers the tools of each family `permissions` allow and `filter`
+    /// may select, keeping those both enable, and patches the context's
+    /// external tools to match. A family neither can enable is not asked, so
+    /// its servers or processes do not start.
     pub(super) async fn external_tools_patch(
         &self,
         projection: &NativeProjection,
         cancellation: &Cancellation,
         permissions: Option<AgentPermissions>,
+        filter: &ToolFilter,
     ) -> Option<SystemPatch> {
         let mut definitions = Vec::new();
-        for (tools, prefix) in self.external_families() {
-            if self.tool_permitted(prefix, permissions) {
-                definitions.extend(tools.definitions(cancellation).await);
+        for (tools, prefix, family) in self.external_families() {
+            if self.family_enabled((prefix, family), permissions, filter) {
+                definitions.extend(
+                    tools
+                        .definitions(cancellation)
+                        .await
+                        .into_iter()
+                        .filter(|tool| self.tool_enabled(&tool.name, permissions, filter)),
+                );
             }
         }
         let existing = &projection.system.tools;
@@ -166,18 +222,19 @@ impl Executor {
             })
             .map(|tool| tool.name.clone())
             .collect();
-        let tools_added: Vec<_> = definitions
+        let mut patch = SystemPatch {
+            tools_removed,
+            ..SystemPatch::default()
+        };
+        // The servers that just offered the chat tools give their
+        // instructions with them; a chat without any keeps its prompt as it
+        // was.
+        self.mcp_instructions_patch(projection, &mut patch, &definitions);
+        patch.tools_added = definitions
             .into_iter()
             .filter(|tool| !existing.contains(tool))
             .collect();
-        if tools_removed.is_empty() && tools_added.is_empty() {
-            return None;
-        }
-        Some(SystemPatch {
-            tools_removed,
-            tools_added,
-            ..SystemPatch::default()
-        })
+        (patch != SystemPatch::default()).then_some(patch)
     }
 
     pub(super) async fn external_tool_call(

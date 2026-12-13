@@ -12,7 +12,7 @@ use crate::{
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use quip_types::{
     ContentBlock, ConversationNode, Message, NodeId, NodePayload, PromptTemplateInfo,
-    ResourceInventory, Role, Run, RunState, TokenUsage, TurnPreview,
+    ResourceInventory, Role, Run, RunState, TerminalPreferences, TokenUsage, TurnPreview,
 };
 use ratatui::style::{Color, Style};
 use std::{
@@ -161,6 +161,8 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
         usage: TokenUsage::default(),
         truncated: false,
         settings_keys: Default::default(),
+        notices: Vec::new(),
+        wait: None,
         text_offset: Default::default(),
         thinking_offset: Default::default(),
     };
@@ -238,6 +240,8 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
         usage: TokenUsage::default(),
         truncated: false,
         settings_keys: Default::default(),
+        notices: Vec::new(),
+        wait: None,
         text_offset: Default::default(),
         thinking_offset: Default::default(),
     }));
@@ -479,10 +483,15 @@ async fn a_reload_applies_in_order_once_both_halves_arrive_and_keeps_ctrl_o() {
     assert!(warning < status);
     // The box is gone and the editor is back.
     assert!(!rows.iter().any(|row| row.contains("Reloading keybindings")));
-    // The daemon's models are read again, and the chat's MCP servers
-    // connect again for the attention report.
+    // The daemon's models are read again, the chat's MCP servers connect
+    // again for the attention report, and the folder's trust is read for
+    // resources waiting for review.
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: crate::network::trust::Read::Reloaded }) if session_id == id
+    ));
     assert!(rx.try_recv().is_err());
 }
 
@@ -503,6 +512,7 @@ async fn reload_succeeds(
     finished(app, tx).await;
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(_))));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(_))));
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadTrust { .. })));
 }
 
 /// The daemon's live settings add their warnings after a successful reload:
@@ -741,7 +751,7 @@ async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
     let id = app.session.as_ref().unwrap().id;
     let (tx, mut rx) = mpsc::channel(4);
     app.open_settings();
-    // "Automatic Quip updates", two rows above the last one, changes the
+    // "Automatic model retry", two rows above the last one, changes the
     // draft; "Save and apply changes" below it saves the draft.
     for _ in 0..64 {
         app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
@@ -803,6 +813,12 @@ async fn apply_saved_settings_reloads_as_reload_does() {
     );
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    // As after /reload, the folder's trust is read for resources waiting
+    // for review.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: crate::network::trust::Read::Reloaded }) if session_id == id
+    ));
     assert!(rx.try_recv().is_err());
 
     // While a response streams, the panel's message is followed by the
@@ -1143,6 +1159,149 @@ fn a_reload_applies_the_keybindings_and_themes_before_its_status() {
 }
 
 #[test]
+fn a_reload_applies_the_saved_terminal_table_before_the_theme() {
+    use crate::terminal_caps::{Detector, Environment, ImageProtocol, TerminalCapabilities};
+    use quip_types::AutoBool;
+    let config = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = themed_chat(config.path());
+    app.detect_terminal(Detector::new(
+        Environment::of(&[("KITTY_WINDOW_ID", "1")]),
+        || panic!("tmux is asked only inside tmux"),
+    ));
+    app.apply_theme();
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0x00, 0xff, 0x88)));
+
+    // The saved table is read with the settings, and kept when they cannot
+    // be read.
+    assert_eq!(
+        client_load(config.path(), Some(&saved("mint"))).ui,
+        Some(UiPreferences::default())
+    );
+    assert_eq!(client_load(config.path(), Some(&Unreadable)).ui, None);
+    assert_eq!(client_load(config.path(), None).ui, None);
+
+    let mut client = client_load(config.path(), Some(&saved("mint")));
+    let terminal = TerminalPreferences {
+        hyperlinks: AutoBool::Off,
+        true_color: AutoBool::Off,
+        ..TerminalPreferences::default()
+    };
+    client.ui = Some(UiPreferences {
+        terminal,
+        ..UiPreferences::default()
+    });
+    reload_with(&mut app, &tx, client);
+    // Nothing changes before the daemon answers.
+    assert!(app.capabilities.true_color);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    assert_eq!(app.preferences.ui.terminal, terminal);
+    assert_eq!(
+        app.capabilities,
+        TerminalCapabilities {
+            images: Some(ImageProtocol::Kitty),
+            true_color: false,
+            hyperlinks: false,
+        }
+    );
+    // The theme is drawn from the 256-color palette.
+    assert!(
+        matches!(role("accent").fg, Some(Color::Indexed(_))),
+        "{:?}",
+        role("accent").fg
+    );
+
+    // Settings that cannot be read keep the table in use.
+    let client = client_load(config.path(), Some(&Unreadable));
+    reload_with(&mut app, &tx, client);
+    answer(&mut app);
+    assert!(app.poll_reload(&tx));
+    assert_eq!(app.preferences.ui.terminal, terminal);
+    assert!(!app.capabilities.true_color);
+}
+
+#[test]
+fn a_reload_reads_ui_again_but_keeps_the_layout_and_the_header() {
+    use quip_types::{DoubleEscapeAction, QuietStartup, TreeFilterMode, TuiMode};
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = themed_chat(config.path());
+    let id = app.session.as_ref().unwrap().id;
+    let fullscreen = app.fullscreen;
+    let quiet = app.preferences.quiet_startup;
+    let inventory = ResourceInventory {
+        skills: vec![quip_types::SkillInfo {
+            name: "fix-slop".into(),
+            description: "Use fix-slop".into(),
+            path: "/skills/fix-slop/SKILL.md".into(),
+            scope: quip_types::ResourceScope::User,
+            package: None,
+            model_invocable: true,
+        }],
+        ..Default::default()
+    };
+    let mut reload = |app: &mut App, ui: Option<UiPreferences>| {
+        while rx.try_recv().is_ok() {}
+        let mut client = client_load(config.path(), Some(&saved("mint")));
+        client.ui = ui;
+        app.editor.clear();
+        app.input.menu.close();
+        reload_with(app, &tx, client);
+        app.update(Update::Reloaded {
+            session_id: id,
+            result: reloaded(inventory.clone(), McpReload::Restarted),
+        });
+        assert!(app.poll_reload(&tx));
+    };
+    reload(&mut app, Some(UiPreferences::default()));
+    assert_eq!(
+        menu_rows(&mut app, "/skill:"),
+        ["→ skill:fix-slop  [u] Use fix-slop"]
+    );
+    // Five commands and the menu's position line.
+    assert_eq!(menu_rows(&mut app, "/").len(), 6);
+
+    // A file saved elsewhere applies at the next reload, as the reference
+    // agent's reload applies its settings again: the menu's skills and rows,
+    // the editor padding, copy on select, the double-Escape action and the
+    // tree filter. The layout and the startup header stay as they started.
+    let saved_ui = UiPreferences {
+        tui_mode: TuiMode::Regular,
+        double_escape_action: DoubleEscapeAction::Fork,
+        tree_filter_mode: TreeFilterMode::UserOnly,
+        quiet_startup: QuietStartup::On,
+        editor_padding_x: 3,
+        autocomplete_max_visible: 3,
+        skill_commands: false,
+        copy_on_select: false,
+        ..UiPreferences::default()
+    };
+    reload(&mut app, Some(saved_ui));
+    assert_eq!(app.preferences.ui, saved_ui);
+    assert_eq!(app.editor_columns(80).padding, 3);
+    assert_eq!(app.input.menu.max_visible.rows(), 3);
+    assert!(menu_rows(&mut app, "/skill:").is_empty());
+    assert_eq!(menu_rows(&mut app, "/").len(), 4);
+    assert_eq!(app.fullscreen, fullscreen);
+    assert_eq!(app.preferences.quiet_startup, quiet);
+
+    // Settings that cannot be read keep the table in use, and saved defaults
+    // apply again.
+    reload(&mut app, None);
+    assert_eq!(app.preferences.ui, saved_ui);
+    assert!(menu_rows(&mut app, "/skill:").is_empty());
+    reload(&mut app, Some(UiPreferences::default()));
+    assert_eq!(app.preferences.ui, UiPreferences::default());
+    assert_eq!(app.editor_columns(80).padding, 0);
+    assert_eq!(app.input.menu.max_visible.rows(), 5);
+    assert_eq!(
+        menu_rows(&mut app, "/skill:"),
+        ["→ skill:fix-slop  [u] Use fix-slop"]
+    );
+}
+
+#[test]
 fn a_reload_keeps_use_theme_and_the_setting_when_settings_cannot_be_read() {
     let config = tempfile::tempdir().unwrap();
     let (tx, _rx) = mpsc::channel(8);
@@ -1265,8 +1424,8 @@ fn a_terminal_read_that_stopped_changes_nothing_of_the_terminal_s() {
     assert!(!app.query_colors);
 }
 
-/// The listing's rows from `[Theme conflicts]` on, for theme files loaded
-/// from `root` with `--theme` paths `cli`.
+/// The expanded listing's rows from `[Theme conflicts]` on, for theme files
+/// loaded from `root` with `--theme` paths `cli`.
 fn theme_conflicts(root: &Path, cli: &[PathBuf]) -> Vec<String> {
     let options = Presentation {
         theme_paths: cli.to_vec(),
@@ -1275,6 +1434,7 @@ fn theme_conflicts(root: &Path, cli: &[PathBuf]) -> Vec<String> {
     let load = client_load_with(root, None, &options, &[]);
     let mut app = attached();
     app.client_resources = load.resources;
+    app.startup_expanded = true;
     let rows = text(app.loaded_resources(200));
     let start = rows
         .iter()
@@ -1374,6 +1534,10 @@ fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
     reload_with(&mut app, &tx, client);
     answer(&mut app);
     assert!(app.poll_reload(&tx));
+    let count = " 1 problem loading themes · ctrl+o for details";
+    let rows = text(app.loaded_resources(200));
+    assert!(rows.iter().any(|row| row == count), "{rows:#?}");
+    app.startup_expanded = true;
     let rows = text(app.loaded_resources(200));
     let section = rows
         .iter()
@@ -1381,15 +1545,18 @@ fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
         .unwrap_or_else(|| panic!("{rows:#?}"));
     assert!(rows[section + 1].ends_with("themes/broken.json"));
 
-    // Once the file is fixed, the section goes.
+    // Once the file is fixed, the section and its count go.
     std::fs::remove_file(config.path().join("themes/broken.json")).unwrap();
     let client = client_load(config.path(), None);
     reload_with(&mut app, &tx, client);
     answer(&mut app);
     assert!(app.poll_reload(&tx));
-    assert!(
-        !text(app.loaded_resources(200))
-            .iter()
-            .any(|row| row == "[Theme conflicts]")
-    );
+    for expanded in [true, false] {
+        app.startup_expanded = expanded;
+        assert!(
+            !text(app.loaded_resources(200))
+                .iter()
+                .any(|row| row == "[Theme conflicts]" || row == count)
+        );
+    }
 }

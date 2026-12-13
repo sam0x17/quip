@@ -6,12 +6,14 @@ mod events;
 mod extensions;
 mod jobs;
 mod models;
+mod prompt;
 mod read;
 mod session;
 mod transfers;
 
 pub(crate) use extensions::CommandList;
 pub(crate) use jobs::Jobs;
+pub(crate) use prompt::{Turns, stop};
 
 use super::{
     Shared,
@@ -74,7 +76,7 @@ impl From<Data> for Answer {
 /// The lane of a command this build serves.
 pub(crate) fn lane(command: &str) -> Option<Lane> {
     Some(match command {
-        "hello" | "ping" | "cancel" | "subscribe" | "abort_bash" => Lane::Control,
+        "hello" | "ping" | "cancel" | "subscribe" | "abort" | "abort_bash" => Lane::Control,
         "get_state"
         | "get_events"
         | "get_available_models"
@@ -101,10 +103,13 @@ pub(crate) fn lane(command: &str) -> Option<Lane> {
         | "set_thinking_level"
         | "cycle_thinking_level"
         | "set_context_tokens"
+        | "prompt"
         | "steer"
-        | "follow_up" => Lane::Mutation,
+        | "follow_up"
+        | "clear_queue"
+        | "resume_run" => Lane::Mutation,
         "export_html" | "export_jsonl" => Lane::Job,
-        "compact" | "bash" | "prompt" => Lane::Background,
+        "compact" | "bash" => Lane::Background,
         _ => return None,
     })
 }
@@ -121,7 +126,8 @@ pub(crate) struct Request<'a> {
 /// Runs a command [`lane`] accepted. A command that changes the chat calls
 /// [`Ticket::submit`] before it sends its durable command, after which
 /// `cancel` no longer stops it. A background job does the same before it
-/// starts the job, then gives up its `slot` in the order of the changes.
+/// starts the job, then gives up its `slot` in the order of the changes, and
+/// `abort` before it asks for anything.
 pub(crate) async fn run(
     shared: &Arc<Shared>,
     request: Request<'_>,
@@ -152,8 +158,11 @@ pub(crate) async fn run(
         }
         "compact" => return jobs::compact(shared, ticket, slot, record).await,
         "bash" => return jobs::bash(shared, request, slot, record).await,
-        "prompt" => return extensions::prompt(shared, slot, record).await,
-        "steer" | "follow_up" => extensions::queue(shared, slot, command, record).await?,
+        "prompt" => return prompt::prompt(shared, ticket, slot, record).await,
+        "steer" | "follow_up" => return prompt::queue(shared, ticket, command, record).await,
+        "clear_queue" => return prompt::clear_queue(shared, ticket).await,
+        "resume_run" => return prompt::resume_run(shared, ticket).await,
+        "abort" => return prompt::abort(shared, ticket).await,
         _ => read(shared, command, record).await?,
     };
     Ok(data.into())

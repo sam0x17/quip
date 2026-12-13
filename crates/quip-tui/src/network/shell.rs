@@ -114,6 +114,17 @@ impl Worker {
                 self.shell_problem("The daemon has no receipt for this shell command. Check its effects before running it again.".into()).await;
                 return Ok(());
             }
+            // A daemon that drains to stop, as for an update, ran nothing:
+            // the command ends with what the service is doing.
+            Err(error)
+                if starting
+                    && matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
+                    && self.is_outage(&error) =>
+            {
+                let message = self.away(&error).await.unwrap_or_default();
+                self.shell_problem(message).await;
+                return Ok(());
+            }
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if starting || error.code != ErrorCode::Busy =>
             {

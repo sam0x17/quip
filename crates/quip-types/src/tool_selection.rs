@@ -23,7 +23,13 @@ pub const BUILTIN_TOOL_NAMES: [&str; 7] = ["read", "bash", "edit", "write", "gre
 pub const LOAD_SKILL_TOOL: &str = "load_skill";
 /// Never disabled for a child chat, so a child can always reach its parent.
 /// A chat that may spawn keeps them too, so it can answer its children.
-pub const CHANNEL_TOOLS: &[&str] = &["agent_send", "agent_wait", "agent_list", "agent_result"];
+pub const CHANNEL_TOOLS: &[&str] = &[
+    "agent_send",
+    "agent_wait",
+    "agent_list",
+    "agent_result",
+    "agent_mail_read",
+];
 /// The most entries one tool list may hold.
 pub const MAX_TOOL_ENTRIES: usize = 256;
 /// The longest tool list entry, in bytes.
@@ -273,20 +279,27 @@ pub fn tool_list_error(entries: &[String]) -> Option<String> {
         })
 }
 
-fn validate_entries(field: &str, entries: &[String]) -> Result<(), String> {
+/// What makes a tool list invalid, whatever its field.
+#[derive(Clone, Copy)]
+enum EntryProblem {
+    TooMany,
+    Malformed,
+    Padded,
+}
+
+// The settings texts in `ToolSettings::validate` spell these limits out.
+const _: () = assert!(MAX_TOOL_ENTRIES == 256 && MAX_TOOL_ENTRY_BYTES == 256);
+
+fn entry_problem(entries: &[String]) -> Option<EntryProblem> {
     if entries.len() > MAX_TOOL_ENTRIES {
-        return Err(format!(
-            "{field} holds more than {MAX_TOOL_ENTRIES} entries"
-        ));
+        return Some(EntryProblem::TooMany);
     }
     if entries.iter().any(|entry| {
         entry.is_empty()
             || entry.len() > MAX_TOOL_ENTRY_BYTES
             || entry.chars().any(char::is_control)
     }) {
-        return Err(format!(
-            "{field} entries must be nonempty single lines of at most {MAX_TOOL_ENTRY_BYTES} bytes"
-        ));
+        return Some(EntryProblem::Malformed);
     }
     // A padded name matches nothing, so a padded exclusion would leave its
     // tool enabled. Command-line lists are already trimmed by
@@ -295,22 +308,50 @@ fn validate_entries(field: &str, entries: &[String]) -> Result<(), String> {
         .iter()
         .any(|entry| entry.trim_matches(is_js_whitespace) != entry)
     {
-        return Err(format!(
-            "{field} entries must not start or end with whitespace"
-        ));
+        return Some(EntryProblem::Padded);
     }
-    Ok(())
+    None
+}
+
+fn validate_entries(field: &str, entries: &[String]) -> Result<(), String> {
+    match entry_problem(entries) {
+        None => Ok(()),
+        Some(EntryProblem::TooMany) => Err(format!(
+            "{field} holds more than {MAX_TOOL_ENTRIES} entries"
+        )),
+        Some(EntryProblem::Malformed) => Err(format!(
+            "{field} entries must be nonempty single lines of at most {MAX_TOOL_ENTRY_BYTES} bytes"
+        )),
+        Some(EntryProblem::Padded) => Err(format!(
+            "{field} entries must not start or end with whitespace"
+        )),
+    }
 }
 
 impl ToolFlags {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_as("tools", "exclude")
+    }
+
+    /// [`Self::validate`] with each problem named by the command-line flag
+    /// that gave the list, as the user typed it: `tools_flag` is `--tools`
+    /// or `-t`, and `exclude_flag` is `--exclude-tools` or `-xt`. A `--tools`
+    /// problem starts with the flag as typed, so `-t read,+grep` is refused
+    /// as `-t: tool names cannot be mixed with +name or -name entries`; a
+    /// malformed `--exclude-tools` list is refused as, for example,
+    /// `--exclude-tools holds more than 256 entries`.
+    pub fn validate_flags(&self, tools_flag: &str, exclude_flag: &str) -> Result<(), String> {
+        self.validate_as(tools_flag, exclude_flag)
+    }
+
+    fn validate_as(&self, tools_name: &str, exclude_name: &str) -> Result<(), String> {
         if let Some(tools) = &self.tools {
-            validate_entries("tools", tools)?;
+            validate_entries(tools_name, tools)?;
             if let Some(error) = tool_list_error(tools) {
-                return Err(format!("tools: {error}"));
+                return Err(format!("{tools_name}: {error}"));
             }
         }
-        validate_entries("exclude", &self.exclude)
+        validate_entries(exclude_name, &self.exclude)
     }
 
     /// Default flags leave every tool to the settings and the ancestors.
@@ -372,9 +413,21 @@ fn shell_word(value: &str) -> String {
 }
 
 impl ToolSettings {
-    pub fn validate(&self) -> Result<(), String> {
+    /// Checks the table as the settings file holds it. The text names keys,
+    /// never a value.
+    pub fn validate(&self) -> Result<(), &'static str> {
         if let Some(default) = &self.default {
-            validate_entries("tools.default", default)?;
+            if let Some(problem) = entry_problem(default) {
+                return Err(match problem {
+                    EntryProblem::TooMany => "tools.default holds more than 256 entries",
+                    EntryProblem::Malformed => {
+                        "tools.default entries must be nonempty single lines of at most 256 bytes"
+                    }
+                    EntryProblem::Padded => {
+                        "tools.default entries must not start or end with whitespace"
+                    }
+                });
+            }
             let built_in = |entry: &String| {
                 let name = entry
                     .strip_prefix('+')
@@ -383,18 +436,32 @@ impl ToolSettings {
                 BUILTIN_TOOL_NAMES.contains(&name)
             };
             if !default.iter().all(built_in) {
-                return Err(DEFAULT_NAMES_BUILT_IN.to_owned());
+                return Err(DEFAULT_NAMES_BUILT_IN);
             }
         }
-        validate_entries("tools.exclude", &self.exclude)
+        match entry_problem(&self.exclude) {
+            None => Ok(()),
+            Some(EntryProblem::TooMany) => Err("tools.exclude holds more than 256 entries"),
+            Some(EntryProblem::Malformed) => {
+                Err("tools.exclude entries must be nonempty single lines of at most 256 bytes")
+            }
+            Some(EntryProblem::Padded) => {
+                Err("tools.exclude entries must not start or end with whitespace")
+            }
+        }
     }
 
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
 
-    /// The upstream `resolveDefaultTools` over Quip's built-in tools.
-    fn default_tools(&self) -> Vec<String> {
+    /// The built-in tools a root chat's selection starts from, in order:
+    /// every built-in tool without `default`; otherwise its plain names, or
+    /// every built-in tool when it has only `+name`/`-name` entries, with
+    /// those entries then applied in order. Names outside the built-in tools
+    /// are kept as they come, so a list that settings validation would
+    /// refuse resolves as the command line's `--tools` defaults do.
+    pub fn default_tools(&self) -> Vec<String> {
         let built_in = || BUILTIN_TOOL_NAMES.map(str::to_owned).to_vec();
         let Some(entries) = &self.default else {
             return built_in();
@@ -639,6 +706,7 @@ mod tests {
         "agent_interrupt",
         "agent_follow_up",
         "agent_result",
+        "agent_mail_read",
         "git_integrate",
         "git_worktree",
         "propose_plan",
@@ -647,7 +715,13 @@ mod tests {
         "ext__hello__greet",
     ];
     const BUILT_IN: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
-    const CHANNEL: &[&str] = &["agent_list", "agent_send", "agent_wait", "agent_result"];
+    const CHANNEL: &[&str] = &[
+        "agent_list",
+        "agent_send",
+        "agent_wait",
+        "agent_result",
+        "agent_mail_read",
+    ];
     const EXTENSION_CLASS: &[&str] = &[
         "agent_spawn",
         "agent_list",
@@ -656,6 +730,7 @@ mod tests {
         "agent_interrupt",
         "agent_follow_up",
         "agent_result",
+        "agent_mail_read",
         "git_integrate",
         "git_worktree",
         "propose_plan",
@@ -888,6 +963,7 @@ mod tests {
                     "agent_send",
                     "agent_wait",
                     "agent_result",
+                    "agent_mail_read",
                 ]),
             ),
             // With --no-builtin-tools they add built-ins back.
@@ -941,6 +1017,7 @@ mod tests {
                     "agent_interrupt",
                     "agent_follow_up",
                     "agent_result",
+                    "agent_mail_read",
                 ]),
             ),
             // Excluding spawn alone leaves the channel tools selected.
@@ -1145,7 +1222,8 @@ mod tests {
                 "agent_list",
                 "agent_send",
                 "agent_wait",
-                "agent_result"
+                "agent_result",
+                "agent_mail_read"
             ])
         );
         assert_eq!(filter.chain(), chain.as_slice());
@@ -1252,7 +1330,8 @@ mod tests {
                 "agent_list",
                 "agent_send",
                 "agent_wait",
-                "agent_result"
+                "agent_result",
+                "agent_mail_read"
             ])
         );
         // Settings exclusions cannot cut a child off from its parent.
@@ -1510,6 +1589,72 @@ mod tests {
         assert!(!cli(&["--no-mcp"]).is_default());
     }
 
+    /// The command line names each problem by the flag that gave the list,
+    /// as typed.
+    #[test]
+    fn flag_problems_name_the_flag_as_typed() {
+        let problem = |flags: ToolFlags| {
+            assert!(flags.validate().is_err());
+            let short = flags.validate_flags("-t", "-xt").unwrap_err();
+            let long = flags
+                .validate_flags("--tools", "--exclude-tools")
+                .unwrap_err();
+            assert_eq!(
+                short,
+                long.replace("--tools", "-t")
+                    .replace("--exclude-tools", "-xt")
+            );
+            long
+        };
+        assert_eq!(
+            ToolFlags {
+                tools: Some(strings(&["+gr*p"])),
+                ..ToolFlags::default()
+            }
+            .validate_flags("-t", "-xt"),
+            Err("-t: +name and -name entries take exact tool names, not patterns: +gr*p".into())
+        );
+        assert_eq!(
+            problem(ToolFlags {
+                tools: Some(strings(&["read", "-bash"])),
+                ..ToolFlags::default()
+            }),
+            "--tools: tool names cannot be mixed with +name or -name entries"
+        );
+        assert_eq!(
+            problem(ToolFlags {
+                tools: Some(strings(&["-ba*"])),
+                ..ToolFlags::default()
+            }),
+            "--tools: +name and -name entries take exact tool names, not patterns: -ba*"
+        );
+        assert_eq!(
+            problem(ToolFlags {
+                tools: Some(vec!["a\u{7}".into()]),
+                ..ToolFlags::default()
+            }),
+            "--tools entries must be nonempty single lines of at most 256 bytes"
+        );
+        assert_eq!(
+            problem(ToolFlags {
+                exclude: vec!["x".into(); 257],
+                ..ToolFlags::default()
+            }),
+            "--exclude-tools holds more than 256 entries"
+        );
+        assert_eq!(
+            problem(ToolFlags {
+                exclude: vec!["x".repeat(257)],
+                ..ToolFlags::default()
+            }),
+            "--exclude-tools entries must be nonempty single lines of at most 256 bytes"
+        );
+        assert_eq!(
+            cli(&["-t", "+grep", "-xt", "mcp__*", "-nt", "--no-mcp"]).validate_flags("-t", "-xt"),
+            Ok(())
+        );
+    }
+
     #[test]
     fn settings_default_names_only_built_in_tools() {
         assert_eq!(ToolSettings::default().validate(), Ok(()));
@@ -1568,6 +1713,57 @@ mod tests {
             settings.validate().unwrap_err(),
             "tools.default entries must not start or end with whitespace"
         );
+    }
+
+    /// The settings table's fixed texts say what the command line's texts
+    /// say for the same lists, under the settings key.
+    #[test]
+    fn settings_texts_match_the_list_texts_for_each_key() {
+        let lists: [Vec<String>; 4] = [
+            vec!["read".into(); 257],
+            vec![String::new()],
+            vec!["\u{1b}[2J".into()],
+            strings(&["read", " bash"]),
+        ];
+        for list in lists {
+            let default = ToolSettings {
+                default: Some(list.clone()),
+                exclude: Vec::new(),
+            };
+            assert_eq!(
+                default.validate().unwrap_err(),
+                validate_entries("tools.default", &list).unwrap_err()
+            );
+            let exclude = ToolSettings {
+                default: None,
+                exclude: list.clone(),
+            };
+            assert_eq!(
+                exclude.validate().unwrap_err(),
+                validate_entries("tools.exclude", &list).unwrap_err()
+            );
+        }
+    }
+
+    #[test]
+    fn default_tools_resolve_the_settings_list() {
+        let resolved = |default: Option<&[&str]>| {
+            ToolSettings {
+                default: default.map(strings),
+                exclude: Vec::new(),
+            }
+            .default_tools()
+        };
+        assert_eq!(resolved(None), BUILTIN_TOOL_NAMES);
+        assert_eq!(resolved(Some(&[])), Vec::<String>::new());
+        assert_eq!(resolved(Some(&["grep", "read"])), ["grep", "read"]);
+        assert_eq!(resolved(Some(&["read", "+grep", "-read"])), ["grep"]);
+        assert_eq!(
+            resolved(Some(&["-bash", "+bash"])),
+            ["read", "edit", "write", "grep", "find", "ls", "bash"]
+        );
+        // A plain name outside the built-in tools still replaces them.
+        assert_eq!(resolved(Some(&["mcp__x", "+read"])), ["mcp__x", "read"]);
     }
 
     #[test]

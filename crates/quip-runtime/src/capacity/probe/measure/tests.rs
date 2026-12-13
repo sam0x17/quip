@@ -3860,6 +3860,7 @@ fn crash_recovery_of_an_applying_run_keeps_a_launched_candidate_or_restores() {
         automatic: true,
         reason: "measured".into(),
         gpus: Vec::new(),
+        models: Vec::new(),
     };
 
     // Production launched with the candidate after the run's last record.

@@ -191,6 +191,16 @@ pub fn verified_model_path(
     verified_weights(config, model, weights).map(|verified| verified.directory)
 }
 
+/// [`verified_model_path`]: llama.cpp runs no repository code, so a
+/// verified directory is ready to serve.
+pub fn ready_model_path(
+    config: &Path,
+    model: &str,
+    weights: &Path,
+) -> Result<PathBuf, LlamaWeightsError> {
+    verified_model_path(config, model, weights)
+}
+
 /// One quantization tier of a catalog model's GGUF weights and the pinned
 /// files that hold it. Each downloadable tier has its own files, so the
 /// engine launches and the capacity profile digests the files of the tier
@@ -274,8 +284,9 @@ fn model_manifest(
 /// Stand sparse files of the pinned sizes in for `model`'s GGUF weights in
 /// `weights` and record their verification receipt under `config` without
 /// hashing them, as setup would after a download.
-#[cfg(test)]
-pub(crate) fn sparse_verified_fixture(config: &Path, model: &str, weights: &Path) {
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub fn sparse_verified_fixture(config: &Path, model: &str, weights: &Path) {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let (pin, manifest, _) = model_manifest(model).unwrap();
     std::fs::DirBuilder::new()
@@ -634,7 +645,7 @@ mod tests {
     #[test]
     fn the_catalog_pins_match_their_golden_layouts() {
         for entry in quip_models::catalog::MODEL_CATALOG {
-            let files = linux_model_files(&entry);
+            let files = linux_model_files(entry);
             assert!(files.weights_bytes.gpu_resident > files.weights_bytes.mtp);
             let pinned = files.weights_bytes.layer_layout.unwrap();
             let layout = GgufLayout {

@@ -33,6 +33,15 @@ fn managed(permissions: AgentPermissions) -> Settings {
     settings
 }
 
+/// [`managed`] on Linux's managed llama.cpp, whose model still changes
+/// only at a daemon start.
+fn managed_llama(permissions: AgentPermissions) -> Settings {
+    Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+        ..managed(permissions)
+    }
+}
+
 fn external(model: &str, endpoint: String) -> Settings {
     Settings {
         execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
@@ -92,7 +101,7 @@ async fn permissions_and_a_model_on_a_busy_managed_daemon_save_the_permissions_a
     let paths = paths(root.path());
     let store = SettingsStore::open(&paths.config).unwrap();
     let initial = store
-        .initialize(managed(AgentPermissions::RESEARCH))
+        .initialize(managed_llama(AgentPermissions::RESEARCH))
         .unwrap();
     let (session, mut edited) = session(&paths);
     edited.agents.permissions = AgentPermissions::FULL;
@@ -156,6 +165,52 @@ async fn permissions_and_a_model_on_a_busy_managed_daemon_save_the_permissions_a
     );
 }
 
+/// A default model saved on managed oMLX applies at the next turn (design
+/// section 7.5): it is saved live, with the permissions, and nothing calls
+/// the rest, so no service restarts. Managed oMLX runs on Apple silicon
+/// only.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test]
+async fn a_managed_omlx_default_model_saves_live_without_a_restart() {
+    for (permissions, message) in [
+        (
+            AgentPermissions::RESEARCH,
+            "Settings saved. New turns use them. A chat without a model of its own moves to the \
+             new default once the engine serves it; a chat that chose a model keeps it.",
+        ),
+        (
+            AgentPermissions::FULL,
+            "Settings saved. Agent permissions apply at the next tool call; new turns use the \
+             other changes. A chat without a model of its own moves to the new default once the \
+             engine serves it; a chat that chose a model keeps it.",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store
+            .initialize(managed(AgentPermissions::RESEARCH))
+            .unwrap();
+        let (session, mut edited) = session(&paths);
+        edited.agents.permissions = permissions;
+        edited.model_alias = Some("qwen4-standard".into());
+        let seen = Seen::default();
+        let applied = save_scripted(&session, &edited, &seen, Err(Unapplied::Busy))
+            .await
+            .unwrap();
+        assert_eq!(applied.message, message);
+        assert!(applied.retry.is_none());
+        assert!(seen.lock().unwrap().is_empty(), "no rest, so no restart");
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.settings.execution.managed_model(),
+            Some("qwen4-standard")
+        );
+        assert_eq!(saved.settings.agents.permissions, permissions);
+        assert_eq!(saved.settings.revision, initial.settings.revision + 1);
+    }
+}
+
 /// A service that refuses to stop its daemon, as one with running work
 /// does. It checks the revision it is asked to replace as the service's
 /// own activation does before it stops anything. Only the tests of the
@@ -214,6 +269,21 @@ impl super::machine::Machine for BusyService {
     }
 }
 
+/// A change that waits for a restart on this platform's managed engine:
+/// the model on managed llama.cpp, the idle timeout on managed oMLX, whose
+/// model applies at the next turn.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn restart_edit(draft: &mut Draft) {
+    if cfg!(target_os = "linux") {
+        draft.model_alias = Some("qwen4-standard".into());
+    } else {
+        draft.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 60;
+    }
+}
+
 /// T17 through the managed save: the live write comes first, the managed
 /// save then checks and activates exactly the revision it left, and a
 /// service that refuses to stop leaves it in place for the retry.
@@ -248,7 +318,7 @@ async fn a_busy_managed_service_keeps_the_permissions_and_retries_the_model_on_t
         ..opened
     });
     edited.agents.permissions = NO_SHELL;
-    edited.model_alias = Some("qwen4-standard".into());
+    restart_edit(&mut edited);
 
     let applied = Arc::clone(&session)
         .save(Some(edited.clone()))
@@ -256,7 +326,14 @@ async fn a_busy_managed_service_keeps_the_permissions_and_retries_the_model_on_t
         .unwrap();
     assert_eq!(
         applied.message,
-        "Agent permissions applied. The model change was not applied because the daemon is busy. Retry Save and apply after the current work finishes."
+        format!(
+            "Agent permissions applied. {} not applied because the daemon is busy. Retry Save and apply after the current work finishes.",
+            if cfg!(target_os = "linux") {
+                "The model change was"
+            } else {
+                "The other changes were"
+            }
+        )
     );
     let saved = store.load().unwrap();
     assert_eq!(saved.settings.agents.permissions, NO_SHELL);
@@ -270,7 +347,7 @@ async fn a_busy_managed_service_keeps_the_permissions_and_retries_the_model_on_t
         };
         assert_eq!(*expected, saved.stamp, "the revision the live write left");
         assert_eq!(desired.agents.permissions, NO_SHELL);
-        assert_eq!(desired.execution.managed_model(), Some("qwen4-standard"));
+        assert!(draft(desired) == edited, "the edited draft");
     }
 
     // The retry activates only the model, over the same revision, and
@@ -325,8 +402,20 @@ async fn permissions_apply_while_a_model_download_holds_the_model_change() {
 
     let mut panel = SettingsSource.open(&paths).unwrap();
     panel.draft.agents.permissions = NO_SHELL;
-    panel.draft.model_alias = Some("qwen4-standard".into());
-    let _download = store.lock_model_download("qwen4-standard").unwrap();
+    restart_edit(&mut panel.draft);
+    let model = initial
+        .settings
+        .execution
+        .managed_model()
+        .unwrap()
+        .to_owned();
+    let _download = store
+        .lock_model_download(if cfg!(target_os = "linux") {
+            "qwen4-standard"
+        } else {
+            &model
+        })
+        .unwrap();
     let applied = panel.session.save(Some(panel.draft)).await.unwrap();
     assert_eq!(
         applied.message,
@@ -347,7 +436,7 @@ async fn permissions_apply_while_a_model_download_holds_the_model_change() {
 async fn combined_saves_name_what_applied_and_what_waits() {
     type Edit = fn(&mut Draft);
     let model: Edit = |draft| draft.model_alias = Some("qwen4-standard".into());
-    let cases: [(Edit, Result<Rest, Unapplied>, &str, bool); 10] = [
+    let cases: [(Edit, Result<Rest, Unapplied>, &str, bool); 11] = [
         (
             model,
             Ok(Rest::ForegroundRestart),
@@ -398,6 +487,15 @@ async fn combined_saves_name_what_applied_and_what_waits() {
         (
             |draft| {
                 draft.model_alias = Some("qwen4-standard".into());
+                draft.auto_retry = false;
+            },
+            Err(Unapplied::Busy),
+            "Agent permissions and retry setting applied. The model change was not applied because the daemon is busy. Retry Save and apply after the current work finishes.",
+            true,
+        ),
+        (
+            |draft| {
+                draft.model_alias = Some("qwen4-standard".into());
                 draft.agents.max_depth = 5u16.try_into().unwrap();
             },
             Ok(Rest::ForegroundRestart),
@@ -431,7 +529,7 @@ async fn combined_saves_name_what_applied_and_what_waits() {
         let paths = paths(root.path());
         let store = SettingsStore::open(&paths.config).unwrap();
         let initial = store
-            .initialize(managed(AgentPermissions::RESEARCH))
+            .initialize(managed_llama(AgentPermissions::RESEARCH))
             .unwrap();
         let (session, mut edited) = session(&paths);
         edited.agents.permissions = AgentPermissions::FULL;
@@ -452,7 +550,7 @@ async fn combined_saves_name_what_applied_and_what_waits() {
 #[tokio::test]
 async fn live_saves_say_when_the_permissions_apply() {
     type Edit = fn(&mut Draft);
-    let cases: [(AgentPermissions, Edit, &str); 9] = [
+    let cases: [(AgentPermissions, Edit, &str); 11] = [
         (
             AgentPermissions::RESEARCH,
             |draft| draft.agents.permissions = AgentPermissions::FULL,
@@ -508,6 +606,19 @@ async fn live_saves_say_when_the_permissions_apply() {
         ),
         (
             AgentPermissions::FULL,
+            |draft| draft.auto_retry = false,
+            "Retry setting saved.",
+        ),
+        (
+            AgentPermissions::FULL,
+            |draft| {
+                draft.auto_retry = false;
+                draft.auto_update = false;
+            },
+            "Settings saved.",
+        ),
+        (
+            AgentPermissions::FULL,
             |draft| {
                 draft.appearance.expand_tool_output = true;
                 draft.auto_update = false;
@@ -531,6 +642,30 @@ async fn live_saves_say_when_the_permissions_apply() {
         assert_eq!(saved.agents, panel.draft.agents);
         assert_eq!(saved.system_prompt, panel.draft.system_prompt);
     }
+}
+
+/// A save of only the retry checkbox writes `[retry]` at once and never
+/// reaches the restart that a managed engine's other settings need.
+#[tokio::test]
+async fn a_retry_save_on_a_managed_engine_restarts_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = paths(root.path());
+    let store = SettingsStore::open(&paths.config).unwrap();
+    let initial = store.initialize(managed(AgentPermissions::FULL)).unwrap();
+    let (session, mut edited) = session(&paths);
+    assert!(edited.auto_retry);
+    edited.auto_retry = false;
+    let seen = Seen::default();
+    let applied = save_scripted(&session, &edited, &seen, Err(Unapplied::Busy))
+        .await
+        .unwrap();
+    assert_eq!(applied.message, "Retry setting saved.");
+    assert!(applied.retry.is_none());
+    assert!(seen.lock().unwrap().is_empty(), "the rest ran");
+    let saved = store.load().unwrap();
+    assert!(!saved.settings.retry.enabled);
+    assert_eq!(saved.settings.execution, initial.settings.execution);
+    assert_eq!(saved.settings.revision, initial.settings.revision + 1);
 }
 
 /// A permission save keeps a change another writer saved since the editor
@@ -571,17 +706,23 @@ async fn a_permission_save_keeps_changes_saved_elsewhere_since_the_editor_opened
 /// permissions are saved, and a daemon reads them at its next check.
 #[tokio::test]
 async fn a_combined_save_without_a_daemon_saves_the_permissions_and_names_the_rest() {
-    for managed_backend in [false, true] {
+    #[derive(PartialEq)]
+    enum Backend {
+        External,
+        Llama,
+        Omlx,
+    }
+    for backend in [Backend::External, Backend::Llama, Backend::Omlx] {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let paths = paths(root.path());
         let store = SettingsStore::open(&paths.config).unwrap();
-        let mut initial = if managed_backend {
-            managed(AgentPermissions::RESEARCH)
-        } else {
-            external(
+        let mut initial = match backend {
+            Backend::Llama => managed_llama(AgentPermissions::RESEARCH),
+            Backend::Omlx => managed(AgentPermissions::RESEARCH),
+            Backend::External => external(
                 "fixture-qwen",
                 "http://127.0.0.1:9/v1/chat/completions".into(),
-            )
+            ),
         };
         initial.agents.permissions = AgentPermissions::RESEARCH;
         store.initialize(initial).unwrap();
@@ -595,7 +736,10 @@ async fn a_combined_save_without_a_daemon_saves_the_permissions_and_names_the_re
             SettingsSource.agent_permissions(&paths),
             Some(AgentPermissions::FULL)
         );
-        if managed_backend {
+        // Managed oMLX runs on Apple silicon only; elsewhere its model waits
+        // with the rest, which cannot activate it, as llama.cpp's here.
+        let omlx_here = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        if backend == Backend::Llama || backend == Backend::Omlx && !omlx_here {
             assert!(
                 applied
                     .message
@@ -605,6 +749,18 @@ async fn a_combined_save_without_a_daemon_saves_the_permissions_and_names_the_re
             );
             assert!(applied.retry.unwrap() == draft(&saved));
             assert_ne!(saved.execution.managed_model(), Some("qwen4-standard"));
+        } else if backend == Backend::Omlx {
+            // The next daemon reads the default model when it starts, and a
+            // running one at its next turn.
+            assert_eq!(
+                applied.message,
+                "Settings saved. Agent permissions apply at the next tool call; new turns use the \
+                 other changes. A chat without a model of its own moves to the new default once \
+                 the engine serves it; a chat that chose a model keeps it."
+            );
+            assert!(applied.retry.is_none());
+            assert_eq!(saved.execution.managed_model(), Some("qwen4-standard"));
+            assert_eq!(saved.revision, 1, "one live write");
         } else {
             assert!(
                 applied
@@ -737,6 +893,89 @@ async fn an_older_daemon_takes_the_permissions_now_and_the_prompt_at_a_restart()
     assert_eq!(saved.agents.permissions, AgentPermissions::FULL);
     assert_eq!(saved.system_prompt, "Bundled prompt edit.");
     assert_eq!(saved.revision, 2, "the permissions, then the prompt");
+    daemon.stop().await;
+}
+
+/// The Default project trust row's saves reach a running daemon at its
+/// next trust read, with no restart: a folder that no decision covers asks
+/// about its MCP server under Ask, starts it without asking under Always
+/// trust, and neither asks nor starts it under Never trust.
+#[tokio::test]
+async fn the_trust_fallback_row_applies_at_the_daemons_next_trust_read() {
+    use quip_types::{
+        BranchId, Command, CommandRequest, CommandResult, ProjectTrustView, SessionId,
+        TrustPromptReason,
+    };
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = paths(root.path());
+    let store = SettingsStore::open(&paths.config).unwrap();
+    store.initialize(Settings::default()).unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(project.join(".quip")).unwrap();
+    std::fs::write(
+        project.join(".quip/mcp.json"),
+        r#"{"mcpServers":{"notes":{"command":"/bin/sh","args":["server.sh"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(project.join("server.sh"), "exit 0\n").unwrap();
+    let project = std::fs::canonicalize(project).unwrap();
+    let daemon = Daemon::start(&paths, &store, Daemon::FOREGROUND).await;
+    let mut client = Client::connect(&paths).await.unwrap();
+    let created = ask(
+        &mut client,
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: project.to_str().unwrap().into(),
+            name: "trust fallback".into(),
+            environment: None,
+            tools: None,
+        }))),
+    )
+    .await;
+    let CommandResult::Session(session) = created.result else {
+        panic!("expected a session");
+    };
+    let mut read = async || -> ProjectTrustView {
+        let action = ClientAction::GetProjectTrust {
+            session_id: session.id,
+        };
+        match bounded(client.request(action)).await.unwrap() {
+            ServerResult::ProjectTrust(view) => *view,
+            other => panic!("expected project trust, got {other:?}"),
+        }
+    };
+    let view = read().await;
+    assert_eq!(view.prompt, Some(TrustPromptReason::FirstSeen));
+    assert!(!view.resources[0].admitted);
+
+    let path = "default_project_trust";
+    SettingsSource
+        .replace_preference(&paths, path, Some("ask"), Some("always"))
+        .await
+        .unwrap();
+    let view = read().await;
+    assert_eq!(view.policy, quip_types::DefaultProjectTrust::Always);
+    assert_eq!(view.prompt, None);
+    assert!(view.effective_trusted && view.resources[0].admitted);
+
+    SettingsSource
+        .replace_preference(&paths, path, Some("always"), Some("never"))
+        .await
+        .unwrap();
+    let view = read().await;
+    assert_eq!(view.prompt, None);
+    assert!(!view.effective_trusted && !view.resources[0].admitted);
+
+    SettingsSource
+        .replace_preference(&paths, path, Some("never"), Some("ask"))
+        .await
+        .unwrap();
+    assert_eq!(read().await.prompt, Some(TrustPromptReason::FirstSeen));
+    // Reading trust saves nothing.
+    assert!(!paths.state.join("trust/projects.json").exists());
+    drop(client);
     daemon.stop().await;
 }
 
@@ -1005,6 +1244,7 @@ async fn begin_turn(client: &mut Client, paths: &RuntimePaths, root: &Path, text
             cwd: cwd.to_str().unwrap().into(),
             name: "live permissions".into(),
             environment: Some(environment),
+            tools: None,
         }))),
     )
     .await;

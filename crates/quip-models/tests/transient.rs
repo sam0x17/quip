@@ -358,7 +358,7 @@ async fn http_errors_carry_their_status_cause_and_retry_after() {
             "",
             r#"{"error":{"message":"Request aborted after memory pressure drops."}}"#,
             ErrorKind::MemoryAdmission,
-            None,
+            Some(TransientCause::Memory),
             None,
         ),
         (

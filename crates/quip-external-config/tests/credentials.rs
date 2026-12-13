@@ -1519,16 +1519,16 @@ fn secrets_render_as_redacted_and_have_no_display_clone_or_serialize() {
 
 fn auth(name: &str) -> AuthStatus {
     let text = match name {
-        "claude-ai" => include_str!("../../../fixtures/claude-2.1.340/auth-status/claude-ai.json"),
+        "claude-ai" => include_str!("../../../fixtures/claude-2.1.341/auth-status/claude-ai.json"),
         "login-managed-key" => {
-            include_str!("../../../fixtures/claude-2.1.340/auth-status/login-managed-key.json")
+            include_str!("../../../fixtures/claude-2.1.341/auth-status/login-managed-key.json")
         }
-        "none" => include_str!("../../../fixtures/claude-2.1.340/auth-status/none.json"),
+        "none" => include_str!("../../../fixtures/claude-2.1.341/auth-status/none.json"),
         "api-key-helper" => {
-            include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-helper.json")
+            include_str!("../../../fixtures/claude-2.1.341/auth-status/api-key-helper.json")
         }
         "auth-token" => {
-            include_str!("../../../fixtures/claude-2.1.340/auth-status/auth-token.json")
+            include_str!("../../../fixtures/claude-2.1.341/auth-status/auth-token.json")
         }
         _ => unreachable!(),
     };
@@ -1697,6 +1697,64 @@ fn values_only_in_user_settings_are_named_for_the_session() {
         ],
     );
     assert!(resolved.user_settings.is_empty());
+
+    // A forced session for the helper of user settings: Claude Code runs it
+    // only with user setting sources, so the session loads them. Without
+    // them it would fall back to another login, such as a claude.ai one.
+    let tree = Tree::new();
+    tree.file(USER, r#"{"apiKeyHelper":"/opt/bin/user-key"}"#);
+    let (_, resolved) = run(&tree, &[]);
+    assert_eq!(resolved.login_kind(), LoginKind::Direct);
+    assert_eq!(resolved.user_settings, ["apiKeyHelper"]);
+    loads(
+        choose(
+            resolved.login_kind(),
+            &forced,
+            resolved.session_user_settings(),
+        ),
+        "apiKeyHelper",
+    );
+    // The helper comes after a credential variable of the env block, which
+    // fills the other slot, and before the endpoint.
+    tree.file(
+        USER,
+        &serde_json::json!({
+            "apiKeyHelper": "/opt/bin/user-key",
+            "env": {
+                "ANTHROPIC_API_KEY": key.as_str(),
+                "ANTHROPIC_BASE_URL": "https://gateway.example",
+            },
+        })
+        .to_string(),
+    );
+    let (config, resolved) = run(&tree, &[]);
+    assert_eq!(
+        resolved.user_settings,
+        ["ANTHROPIC_API_KEY", "apiKeyHelper", "ANTHROPIC_BASE_URL"]
+    );
+    key.assert_absent("the resolution", rendered(&config, &resolved));
+    // The managed layer's helper loads whatever the setting sources, and a
+    // helper that fills no slot isn't Claude Code's credential either.
+    let tree = Tree::new();
+    tree.file(USER, r#"{"apiKeyHelper":"/opt/bin/user-key"}"#)
+        .file(MANAGED, r#"{"apiKeyHelper":"/opt/bin/managed-key"}"#);
+    let (_, resolved) = run(&tree, &[]);
+    assert_eq!(resolved.login_kind(), LoginKind::Direct);
+    assert_eq!(resolved.session_user_settings(), None);
+    assert!(matches!(
+        choose(resolved.login_kind(), &forced, None),
+        TransportChoice::Session(plan) if plan.setting_sources == SettingSources::None
+    ));
+    let tree = Tree::new();
+    tree.file(USER, r#"{"apiKeyHelper":"/opt/bin/user-key"}"#);
+    let (_, resolved) = run(
+        &tree,
+        &[
+            ("ANTHROPIC_API_KEY", key.as_str()),
+            ("ANTHROPIC_AUTH_TOKEN", token.as_str()),
+        ],
+    );
+    assert_eq!(resolved.session_user_settings(), None);
 
     // Nothing in user settings: the session keeps the user's sources.
     let (config, resolved) = run(&Tree::new(), &[("ANTHROPIC_API_KEY", key.as_str())]);

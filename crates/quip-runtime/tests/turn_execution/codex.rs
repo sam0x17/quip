@@ -185,6 +185,20 @@ async fn codex_models_are_listed_per_chat_and_route_to_the_gateway_directly() {
     assert_eq!(body["store"], false);
     assert_eq!(body["prompt_cache_key"], configured.id.to_string());
     assert!(body.get("max_output_tokens").is_none());
+    // Quip's `read` has a top-level oneOf, folded as for the Messages API.
+    let tools = body["tools"].as_array().expect("the chat's tools");
+    for tool in tools {
+        for key in ["oneOf", "anyOf", "allOf"] {
+            assert!(tool["parameters"].get(key).is_none(), "{tool}");
+        }
+    }
+    let read = tools.iter().find(|tool| tool["name"] == "read").unwrap();
+    assert!(
+        read["description"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Input constraint: Provide parameters for")),
+        "{read}"
+    );
     let nodes = history(&mut client, configured.active_branch).await;
     let journaled = serde_json::to_string(&nodes).unwrap();
     assert!(journaled.contains("Hello from Codex."));

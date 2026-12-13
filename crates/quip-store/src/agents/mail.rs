@@ -737,7 +737,7 @@ fn validate_attachments(blobs: &BlobStore, attachments: &[BlobRef]) -> Result<()
     Ok(())
 }
 
-fn lookup(c: &Connection, id: MailId) -> Result<Option<AcceptedMail>> {
+pub(super) fn lookup(c: &Connection, id: MailId) -> Result<Option<AcceptedMail>> {
     if !schema_available(c)? {
         return Ok(None);
     }

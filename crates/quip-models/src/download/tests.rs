@@ -1022,3 +1022,99 @@ fn the_default_policy_backs_off_one_then_four_seconds() {
         );
     }
 }
+
+/// `present_bytes` counts final files of their pinned length and the bytes
+/// a partial slot holds, without hashing, locking or creating anything.
+#[test]
+fn present_bytes_counts_final_files_and_partial_slots() {
+    let root = private_directory();
+    let destination = root.path().join("model");
+    let manifest = manifest(&[
+        (
+            "config.json",
+            "https://example.com/config.json",
+            b"{\"a\":1}",
+        ),
+        (
+            "weights/model.bin",
+            "https://example.com/model.bin",
+            b"0123456789",
+        ),
+        (
+            "tokenizer.json",
+            "https://example.com/tokenizer.json",
+            b"tokens",
+        ),
+    ]);
+    // Nothing there yet, and nothing created by asking.
+    assert_eq!(manifest.present_bytes(&destination).unwrap(), 0);
+    assert!(!destination.exists());
+
+    fs::create_dir(&destination).unwrap();
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(destination.join("config.json"), b"{\"a\":1}").unwrap();
+    // A final file of another length counts nothing.
+    fs::write(destination.join("tokenizer.json"), b"tok").unwrap();
+    let weights = &manifest.artifacts()[1];
+    let cache = Arc::new(Cache::open(&destination).unwrap());
+    let partial = cache
+        .clone()
+        .prepare(weights, "fixture-revision", &DownloadCancellation::new())
+        .unwrap()
+        .expect("the weights are missing");
+    partial
+        .restart(Some("\"etag\"".into()))
+        .unwrap()
+        .append(b"01234")
+        .unwrap()
+        .flush()
+        .unwrap();
+    assert_eq!(manifest.present_bytes(&destination).unwrap(), 7 + 5);
+    drop(cache);
+
+    // Every file in place counts its pinned size.
+    fs::create_dir_all(destination.join("weights")).unwrap();
+    fs::write(destination.join("weights/model.bin"), b"0123456789").unwrap();
+    fs::write(destination.join("tokenizer.json"), b"tokens").unwrap();
+    assert_eq!(
+        manifest.present_bytes(&destination).unwrap(),
+        manifest.total_bytes()
+    );
+}
+
+/// An HTTP part is written in order, so its length counts, even where the
+/// file system reports its blocks late; a part the swarm claimed is written
+/// at piece offsets, so only its allocated blocks count.
+#[test]
+fn present_bytes_counts_an_http_part_by_length_and_a_swarm_part_by_blocks() {
+    let root = private_directory();
+    let destination = root.path().join("model");
+    let manifest = manifest(&[(
+        "weights.bin",
+        "https://example.com/weights.bin",
+        &[7; 64 * 1024],
+    )]);
+    let artifact = &manifest.artifacts()[0];
+    let staging = destination.join(cache::STAGING_DIR);
+    fs::create_dir_all(&staging).unwrap();
+    let key = cache::path_key(&artifact.path);
+    // A sparse part: its length is set, but no block holds data.
+    fs::File::create(staging.join(format!("{key}.part")))
+        .unwrap()
+        .set_len(48 * 1024)
+        .unwrap();
+    let record = |identity: &str| {
+        fs::write(
+            staging.join(format!("{key}.json")),
+            serde_json::json!({ "identity": identity, "etag": "\"etag\"" }).to_string(),
+        )
+        .unwrap();
+    };
+    record("an HTTP slot's identity");
+    assert_eq!(manifest.present_bytes(&destination).unwrap(), 48 * 1024);
+    // No sidecar is no swarm claim either.
+    fs::remove_file(staging.join(format!("{key}.json"))).unwrap();
+    assert_eq!(manifest.present_bytes(&destination).unwrap(), 48 * 1024);
+    record(&cache::swarm_identity(artifact));
+    assert!(manifest.present_bytes(&destination).unwrap() < 48 * 1024);
+}

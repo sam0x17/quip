@@ -33,6 +33,22 @@ struct Sandbox {
     root: tempfile::TempDir,
 }
 
+/// Runs a fake CLI the sandbox just wrote, again after a short wait while
+/// Linux reports it busy. Another test's fork can hold the script's write
+/// descriptor until that child execs, so a script written moments before can
+/// fail with `ExecutableFileBusy`, as the crate's own spawner allows for.
+fn retrying_busy<T>(mut run: impl FnMut() -> std::io::Result<T>) -> T {
+    for attempt in 1..=20u64 {
+        match run() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    run().unwrap()
+}
+
 impl Sandbox {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -143,7 +159,7 @@ fn every_spawn_gets_a_fresh_deleted_empty_home() {
     let sandbox = Sandbox::new();
     let spawner = sandbox.spawner();
     let env = sandbox.env();
-    assert_eq!(claude_version(&spawner, &env).as_deref(), Some("2.1.340"));
+    assert_eq!(claude_version(&spawner, &env).as_deref(), Some("2.1.341"));
     assert_eq!(codex_version(&spawner, &env).as_deref(), Some("0.175.0"));
     assert_eq!(codex_version(&spawner, &env).as_deref(), Some("0.175.0"));
     let catalog = spawner.run(CliQuery::CodexBundledModels, &env).unwrap();
@@ -314,15 +330,13 @@ fn the_fakes_refuse_other_invocations_and_non_empty_homes() {
     let home = sandbox.root.path().join("busy-home");
     std::fs::create_dir(&home).unwrap();
     let run = |program: &str, variable: &str, home: &Path, arguments: &[&str]| {
-        Command::new(sandbox.root.path().join("bin").join(program))
+        let mut command = Command::new(sandbox.root.path().join("bin").join(program));
+        command
             .args(arguments)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env(variable, home)
-            .output()
-            .unwrap()
-            .status
-            .code()
+            .env(variable, home);
+        retrying_busy(|| command.output()).status.code()
     };
     assert_eq!(
         run("claude", "CLAUDE_CONFIG_DIR", &home, &["--version"]),
@@ -394,7 +408,7 @@ fn the_rules_match_the_tested_cli_versions() {
     assert!(
         FAKE_CODEX.contains(&format!(
             "FAKE_CODEX_VERSION:-{}}}",
-            quip_external_config::codex::TESTED_CODEX_VERSION
+            quip_external_config::codex::FIXTURE_CODEX_VERSION
         )),
         "fixtures/fake-cli/codex reports another version; review the Codex rules"
     );
@@ -444,7 +458,7 @@ fn the_fake_claude_answers_auth_status_from_fixtures_only() {
         for (name, value) in extra {
             command.env(name, value);
         }
-        command.output().unwrap()
+        retrying_busy(|| command.output())
     };
     let output = run(
         &["auth", "status", "--json"],
@@ -505,13 +519,13 @@ fn the_fake_claude_answers_auth_status_from_fixtures_only() {
         &["setup-token"],
         &["--version", "--debug"],
     ] {
-        let status = Command::new(sandbox.root.path().join("bin/claude"))
+        let mut command = Command::new(sandbox.root.path().join("bin/claude"));
+        command
             .args(arguments)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("CLAUDE_CONFIG_DIR", &empty)
-            .status()
-            .unwrap();
+            .env("CLAUDE_CONFIG_DIR", &empty);
+        let status = retrying_busy(|| command.status());
         assert_eq!(status.code(), Some(97), "{arguments:?}");
     }
     let logged = sandbox.invocations();
@@ -538,49 +552,49 @@ fn the_auth_status_fixtures_parse_as_json_with_a_login_state() {
     }
 }
 
-const AUTH_NONE: &str = include_str!("../../../fixtures/claude-2.1.340/auth-status/none.json");
+const AUTH_NONE: &str = include_str!("../../../fixtures/claude-2.1.341/auth-status/none.json");
 
 const AUTH_FIXTURES: [(&str, &str); 11] = [
     ("none", AUTH_NONE),
     (
         "api-key",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/api-key.json"),
     ),
     (
         "auth-token",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/auth-token.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/auth-token.json"),
     ),
     (
         "api-key-and-auth-token",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-and-auth-token.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/api-key-and-auth-token.json"),
     ),
     (
         "setup-token",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/setup-token.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/setup-token.json"),
     ),
     (
         "api-key-helper",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-helper.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/api-key-helper.json"),
     ),
     (
         "bedrock",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/bedrock.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/bedrock.json"),
     ),
     (
         "anthropic-aws",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/anthropic-aws.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/anthropic-aws.json"),
     ),
     (
         "claude-ai",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/claude-ai.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/claude-ai.json"),
     ),
     (
         "login-managed-key",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/login-managed-key.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/login-managed-key.json"),
     ),
     (
         "force-login-console",
-        include_str!("../../../fixtures/claude-2.1.340/auth-status/force-login-console.json"),
+        include_str!("../../../fixtures/claude-2.1.341/auth-status/force-login-console.json"),
     ),
 ];
 

@@ -159,10 +159,11 @@ pub(in crate::agents) fn reset_chatter(c: &Connection, a: SessionId, b: SessionI
 
 /// Whether `mail`, with the status `event` it reports, counts toward
 /// update-only exchanges: an update, or a status that reports neither an
-/// outcome nor a stop, that the user did not write. A child's completion,
-/// failure or cancellation, a pause by Quip and mail that will not be read
-/// need their recipient's attention, so the limit never holds them back. See
-/// `chatter_mail!`, which must agree.
+/// outcome nor a stop, that neither the user nor a sender outside Quip
+/// wrote. A child's completion, failure or cancellation, a pause by Quip,
+/// after an unknown outcome or because its chat could not run, and mail
+/// that will not be read need their recipient's attention, so the limit
+/// never holds them back. See `chatter_mail!`, which must agree.
 fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEvent>) -> bool {
     let attention = matches!(
         event,
@@ -173,7 +174,7 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                 | MailEvent::Undelivered { .. }
                 | MailEvent::Held { .. }
                 | MailEvent::Paused {
-                    cause: PauseCause::System
+                    cause: PauseCause::System | PauseCause::Environment
                 }
                 | MailEvent::WaitTimedOut { .. }
                 | MailEvent::Cycle { .. }
@@ -182,7 +183,10 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                 | MailEvent::JobLost { .. }
         )
     );
+    // Mail from outside Quip is from no agent on an edge: reading it is not
+    // an update-only exchange between parent and child.
     match mail.kind {
+        _ if origin == AgentMailOrigin::External => false,
         MailKind::Update => origin != AgentMailOrigin::User,
         MailKind::Status => origin != AgentMailOrigin::User && !attention,
         _ => false,
@@ -432,6 +436,23 @@ pub(in crate::agents) fn decide(
             format!("Sent. It starts no turn by itself; {name} reads it at its next turn."),
         ));
     }
+    // gent-host: mail from outside Quip waits for a turn that can reply
+    // through the service that delivered it, which a one-turn answer run
+    // cannot do.
+    if context.origin == AgentMailOrigin::External
+        && let Some(reason) = answers::external_hold(
+            c,
+            mail.to,
+            agent.as_ref(),
+            live.as_ref(),
+            policy.paused_root,
+        )?
+    {
+        return Ok(held(
+            reason,
+            format!("{subject} reads it at its next full turn."),
+        ));
+    }
     // Whether a one-turn answer run reads it: the recipient is paused,
     // finished, fenced by a paused chat above it, a root the user paused with
     // one-turn answers on, or a root whose goal is blocked.
@@ -533,6 +554,12 @@ pub(in crate::agents) fn decide(
             }
         }
         Some(agent) => match agent.state {
+            // It reads mail once its chat can run again and it resumes.
+            AgentState::Paused if agent.paused_by() == Some(PauseCause::Environment) => {
+                return Ok(queued(format!(
+                    "{subject} is paused until its working directory and environment snapshot can be used, and reads this when it resumes."
+                )));
+            }
             AgentState::Paused
                 if agent.paused_by() != Some(PauseCause::Ancestor)
                     || answers::paused_ancestor(c, agent.id)?.is_some() =>
@@ -687,6 +714,7 @@ mod tests {
                 PauseCause::Parent,
                 PauseCause::Ancestor,
                 PauseCause::System,
+                PauseCause::Environment,
             ]
             .map(|cause| Some(MailEvent::Paused { cause })),
         );
@@ -704,6 +732,7 @@ mod tests {
                     AgentMailOrigin::User,
                     AgentMailOrigin::Agent,
                     AgentMailOrigin::System,
+                    AgentMailOrigin::External,
                 ] {
                     let mail = AgentMail {
                         id,
@@ -739,6 +768,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 16 * 6 * 3);
+        assert_eq!(checked, 17 * 6 * 4);
     }
 }

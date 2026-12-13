@@ -1,9 +1,14 @@
 #[cfg(test)]
 mod agent_mail_tests;
 mod attachments;
+#[cfg(feature = "bench")]
+pub mod bench;
+#[cfg(test)]
+mod chat_flags_tests;
 mod collate;
 mod compaction;
 pub(crate) mod completion;
+mod connection;
 mod debug;
 mod delete;
 mod dialog;
@@ -11,11 +16,17 @@ mod directory;
 mod environment;
 mod extensions;
 mod focus;
+mod frame_trace;
+mod git;
 #[cfg(test)]
 mod golden;
+mod images;
 mod input;
+mod interrupt;
 mod keys;
-mod listing;
+#[cfg(test)]
+mod links_tests;
+pub(crate) mod listing;
 mod login;
 mod mcp;
 mod models;
@@ -24,17 +35,22 @@ mod permissions;
 mod picker;
 mod preferences;
 mod probe;
-mod reload;
+pub(crate) mod reload;
 pub(crate) mod render;
 mod retry;
+mod schedule;
 mod scroll;
 mod search;
 mod selection;
 mod service;
 mod settings;
 mod shell;
+mod steps;
+mod supersede;
+mod totals;
 mod transfer;
 mod tree;
+mod trust;
 
 use crate::{
     Launch, LaunchMode, TerminalMode, TuiError, agents,
@@ -45,6 +61,7 @@ use crate::{
     palette::Probe,
     presentation,
     terminal::TerminalGuard,
+    terminal_caps::{self, TerminalCapabilities},
     theme::{
         controller::{self, ThemeController},
         registry::Registry,
@@ -52,6 +69,7 @@ use crate::{
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use frame_trace::Cause;
 use futures_util::StreamExt;
 use quip_runtime::{RuntimePaths, prompt::UserPrompt};
 use quip_types::*;
@@ -78,18 +96,16 @@ pub(crate) async fn run(
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     presentation: crate::Presentation,
 ) -> Result<(), TuiError> {
-    let mut client = tokio::time::timeout(
-        Duration::from_secs(2),
-        quip_runtime::Client::connect(&paths),
-    )
+    // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
+    let _trace = quip_runtime::perf_trace::start("tui");
+    // An update or restart of the user service leaves no daemon for a
+    // while; the chat waits for the next one, saying what it waits for,
+    // before the terminal changes.
+    let mut client = quip_runtime::daemon_state::connect_waiting(&paths, |state| {
+        eprintln!("quip: {}…", state.label());
+    })
     .await
-    .map_err(|_| {
-        TuiError::Unreachable(
-            "daemon connection timed out; start quip daemon run --endpoint URL in another terminal"
-                .into(),
-        )
-    })?
-    .map_err(|error| network::binding::daemon_unavailable(&paths, error))?;
+    .map_err(|error| network::binding::launch_unavailable(&paths, *error))?;
     let profile = match tokio::time::timeout(
         Duration::from_millis(250),
         client.request(ClientAction::GetDisplayProfile),
@@ -108,7 +124,7 @@ pub(crate) async fn run(
             ..
         }
     );
-    let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
+    let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None, .. });
     // Read the settings before the terminal changes: `[ui].tui_mode` picks
     // the layout when the command line names none.
     let startup_settings = settings_source.as_deref().map(|source| source.open(&paths));
@@ -172,6 +188,7 @@ pub(crate) async fn run(
     if let Some(snapshot) = startup_settings {
         app.apply_startup_settings(snapshot);
     }
+    app.refresh_security();
     app.theme = ThemeController::new(
         registry,
         setting,
@@ -180,13 +197,15 @@ pub(crate) async fn run(
     );
     // `/reload` reads the theme files again with the same flags.
     app.presentation = presentation;
+    // What the terminal can show, from its environment and `[ui.terminal]`, before the first
+    // frame and the first theme. tmux is not asked here: only links depend on its answer, and
+    // `App::capabilities` asks it when they are first needed.
+    app.detect_terminal(terminal_caps::Detector::current());
+    app.measure_cells();
     let mut probe = Probe::query();
-    app.truecolor = probe.truecolor();
-    app.theme.set_truecolor(app.truecolor);
     app.apply_theme();
     let mut events = EventStream::new();
-    let mut draw = tokio::time::interval(Duration::from_millis(33));
-    draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut schedule = schedule::Schedule::default();
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
@@ -197,32 +216,44 @@ pub(crate) async fn run(
     let mut settings_watch = tokio::time::interval(Duration::from_secs(1));
     settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
+    let mut frames = frame_trace::Frames::new(quip_runtime::perf_trace::get());
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
         let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
         if app.logo_visible && app.logo_frame != frame {
+            frames.receive(Cause::Logo, dirty);
             app.logo_frame = frame;
             dirty = true;
         }
         let pointer_deadline = app.pointer_deadline();
+        let tick_at = schedule.deadline(
+            dirty,
+            app.ticking(&probe),
+            Instant::now(),
+            schedule::input_ready,
+        );
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
             _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
+                frames.receive(Cause::Tick, dirty);
                 dirty |= app.poll_pointer(Instant::now());
             }
             _ = interrupts.recv() => break,
             _ = suspends.recv() => app.input.suspend = true,
             insert_single = app.input.menu.wait_for_paths(&app.editor.text()[..app.editor.cursor()]) => {
+                frames.receive(Cause::Update, dirty);
                 if insert_single {
                     app.complete_selection();
                 }
                 dirty = true;
             }
             _ = input::Input::wait_for_close_hint(app.input.close_hint_until) => {
+                frames.receive(Cause::Tick, dirty);
                 app.input.close_hint_until = None;
                 dirty = true;
             }
             result = async { paste_read.as_mut().expect("active paste").future.as_mut().await }, if paste_read.is_some() => {
+                frames.receive(Cause::Paste, dirty);
                 let read = paste_read.take().expect("completed paste");
                 if app.session.as_ref().is_some_and(|s| s.id == read.target) {
                     match result {
@@ -261,22 +292,27 @@ pub(crate) async fn run(
             }
             reloaded = async { theme_read.as_mut().expect("a theme read").await }, if theme_read.is_some() => {
                 theme_read = None;
+                frames.receive(Cause::Settings, dirty);
                 if let Ok(reloaded) = reloaded {
                     dirty |= app.theme_file_changed(reloaded);
                 }
             }
             _ = settings_watch.tick(), if app.screen == Screen::Chat && !app.switching => {
+                frames.receive(Cause::Settings, dirty);
                 dirty |= app.watch_permissions();
             }
             event = events.next() => match event {
                 Some(Ok(event)) => {
                     let mut exit = false;
                     probe.filter(event, |event| {
+                        frames.receive(Cause::of(&event), dirty);
+                        schedule.receive(&event);
                         let (quit, redraw) = app.event(event, &actions);
                         exit |= quit;
                         dirty |= redraw;
                     });
                     if exit { break; }
+                    frames.receive(Cause::Palette, dirty);
                     dirty |= app.take_palette(&mut probe);
                 }
                 Some(Err(error)) => return Err(error.into()),
@@ -284,50 +320,48 @@ pub(crate) async fn run(
             },
             update = update_rx.recv() => match update {
                 Some(update) => {
+                    frames.receive(Cause::Update, dirty);
                     if matches!(update, Update::Attached { .. }) && layout != terminal_mode {
                         terminal.activate_fullscreen()?;
                         layout = terminal_mode;
                         app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
-                    app.update(update);
-                    app.apply_requested_chat_model(&actions);
-                    app.send_probe_requests(&actions);
-                    app.send_mcp_reconnects(&actions);
-                    app.apply_login(&actions);
-                    app.poll_prefetch();
-                    app.sync_patches(&actions);
-                    app.read_image_dimensions(&actions);
+                    app.worker_update(update, &actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
+            _ = schedule::until(tick_at), if tick_at.is_some() => {
+                schedule.ticked(Instant::now());
                 let mut exit = false;
                 probe.tick(|event| {
+                    frames.receive(Cause::of(&event), dirty);
                     let (quit, redraw) = app.event(event, &actions);
                     exit |= quit;
                     dirty |= redraw;
                 });
                 if exit { break; }
+                frames.receive(Cause::Palette, dirty);
                 dirty |= app.take_palette(&mut probe);
-                dirty |= app.poll_settings(&actions);
-                dirty |= app.poll_reload(&actions);
-                dirty |= app.poll_flash();
-                dirty |= app.poll_prefetch();
-                if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
+                app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
+                    schedule.drew(Instant::now());
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
-                        let lines = app.inline_document(size.width, size.height);
-                        let length = lines.len();
-                        let on_screen = terminal.draw_inline(size.width, size.height, lines)?;
-                        app.inline_drawn(size.width, length - on_screen);
+                        frames.draw_inline(app, size, dirty, |lines, links, images| {
+                            terminal.draw_inline_linked(size.width, size.height, lines, links, images)
+                        })
                     } else {
-                        terminal.terminal.draw(|frame| app.draw(frame))?;
+                        // Images go on after the text, in the frame's synchronized update.
+                        use std::io::Write as _;
+                        Ok(terminal.draw_synchronized(|terminal| {
+                            frames.draw(terminal, app, dirty)?;
+                            terminal
+                                .backend_mut()
+                                .write_all(app.take_image_commands().as_bytes())
+                        })?)
                     }
-                    // What is on screen decides which patches come first.
-                    app.sync_patches(&actions);
-                    dirty = false;
-                }
+                })?;
+                dirty = false;
             },
         }
         dirty |= app.sync_theme_preview();
@@ -345,6 +379,8 @@ pub(crate) async fn run(
                 && !app.input.suspend
                 && let Some(event) = app.attachments.next_event()
             {
+                frames.receive(Cause::of(&event), dirty);
+                schedule.receive(&event);
                 let (exit, changed) = app.event(event, &actions);
                 if exit {
                     break 'ui;
@@ -355,6 +391,7 @@ pub(crate) async fn run(
         if let Some(paste) = app.attachments.paste.take()
             && let Some(session) = &app.session
         {
+            frames.receive(Cause::Paste, dirty);
             app.attachments.reading = true;
             app.status = "Reading attachment…".into();
             paste_read = Some(attachments::Read::start(session.id, paste));
@@ -368,6 +405,7 @@ pub(crate) async fn run(
             terminal = TerminalGuard::enter(layout)?;
             events = EventStream::new();
             dirty = true;
+            frames.resumed();
         }
         if std::mem::take(&mut app.input.edit_external) {
             match app.prepare_external_editor() {
@@ -393,16 +431,24 @@ pub(crate) async fn run(
                 Err(error) => app.notice(error),
             }
             dirty = true;
+            frames.resumed();
         }
-        dirty |= app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)?;
+        if app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)? {
+            dirty = true;
+            frames.resumed();
+        }
     }
     app.finish_preference_writes(&actions).await;
+    if layout == TerminalMode::Fullscreen {
+        app.release_images();
+    }
     let size = terminal.terminal.size()?;
-    terminal.finish(
-        size.width,
-        size.height,
-        app.exit_document(size.width, size.height),
-    )
+    // Leaving fullscreen prints every row afresh, with the images the client holds, as the
+    // reference agent does.
+    let mut lines = app.exit_document(size.width, size.height);
+    let images = app.inline_images(&mut lines);
+    let links = app.composed_links();
+    terminal.finish(size.width, size.height, lines, links, images)
 }
 
 /// Sleep until `deadline`, or forever without one.
@@ -522,6 +568,8 @@ struct App {
     /// A command refused for a missing directory, sent again once the
     /// chat chosen for it is shown.
     directory_resend: Option<directory::Resend>,
+    /// Project trust: the question, `/trust` and the chat's latest view.
+    trust: trust::Trust,
     editor: Editor,
     transcript: Transcript,
     /// The history page the transcript was built from, oldest first. `/debug` writes it.
@@ -530,15 +578,25 @@ struct App {
     branch: Option<Branch>,
     run: Option<Run>,
     goal: Option<GoalCard>,
+    /// Whether the worker reported the goal card since the chat was shown.
+    goal_loaded: bool,
     agent: Option<AgentCard>,
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
+    /// The provider notices already shown for a run attempt (CP §3.4).
+    preview_notices: (Option<RunLease>, Vec<String>),
     /// Why the run's model dispatch waits for the GPU.
     gpu_wait: Option<String>,
-    /// The conservative context ceiling and reason this process last
-    /// announced, so each is said once.
-    conservative_context: Option<(u64, String)>,
+    /// When the attached run's current wait began.
+    wait_seen: connection::WaitSeen,
+    /// The daemon stopped answering, and what its service is doing.
+    connection: Option<network::ConnectionView>,
+    /// The footer's note on the user service's update queue.
+    service_notice: Option<String>,
+    /// The conservative context ceiling this process last announced, or
+    /// found as it attached the chat, so each is said once.
+    conservative_context: Option<u64>,
     /// Capacity, the `/probe` modal, its footer segment and the banner.
     probe: probe::Probe,
     rows: Vec<PickerRow>,
@@ -548,17 +606,22 @@ struct App {
     pending: bool,
     input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     restoring_inputs: bool,
+    /// Escape's pause, followed until the turn's queue is back in the editor.
+    pause_restore: Option<interrupt::Restore>,
     /// The fullscreen transcript viewport.
     scroll: scroll::Scroll,
     thinking: bool,
     tools: bool,
+    /// Whether the startup header and the listing below it are expanded.
+    /// Ctrl+O sets it with the tool output, but it starts collapsed whatever
+    /// `expand_tool_output` says, so the header stays on screen at startup.
+    startup_expanded: bool,
     older: bool,
     drafts: HashMap<SessionId, String>,
     switching: bool,
     model: Option<String>,
     usage: Option<TokenUsage>,
-    totals: TokenUsage,
-    usage_tail: Option<NodeId>,
+    totals: totals::Totals,
     profile: Option<DisplayProfile>,
     resources: ResourceInventory,
     /// This chat's extension commands, without names reserved by built-ins.
@@ -579,6 +642,8 @@ struct App {
     picker_collapsed: HashSet<SessionId>,
     picker_sort: PickerSort,
     launch_cwd: PathBuf,
+    /// The home directory, which a tool's `~` path names in its link.
+    home: Option<String>,
     picker_rename: Option<(Session, String)>,
     /// The picker row awaiting a delete confirmation, and whether it is ephemeral.
     picker_delete: Option<(Session, bool)>,
@@ -589,7 +654,7 @@ struct App {
     started: Instant,
     /// The clock drawing and the retry countdown read.
     clock: render::Clock,
-    /// The retry-end error, until the History that may hold the run's last attempt.
+    /// The retry-end or blocked-run error, until the History that may hold the run's last attempt.
     retry_end: Option<retry::RetryEnd>,
     /// When the call the run is executing was first seen executing, as
     /// `clock.since(started)`.
@@ -622,8 +687,15 @@ struct App {
     printed: focus::Printed,
     /// The fullscreen mouse selection over the transcript.
     selection: selection::Selection,
+    /// The target of the link under the left press in progress, which opens if the press
+    /// ends as a click.
+    pressed_link: Option<std::sync::Arc<str>>,
     /// Fullscreen flashes at the top right, oldest first.
     flashes: Vec<selection::Flash>,
+    /// A fullscreen press in the prompt editor and the clicks before it.
+    composer_pointer: selection::ComposerPointer,
+    /// The selection copy the worker is writing, and the last copy's error.
+    copying: selection::Copying,
     /// The pending copy of the last reply came from Ctrl+X in fullscreen,
     /// which is confirmed with a flash.
     copy_flash: bool,
@@ -634,8 +706,14 @@ struct App {
     /// Opening a chat clears the transcript's notices, so these are shown after that, ahead of
     /// the chat's history, where upstream shows them after its own picker.
     held_errors: Vec<String>,
-    /// Whether the terminal renders 24-bit color.
-    truecolor: bool,
+    /// What the terminal can show: inline images, OSC 8 links and 24-bit color. Inside tmux,
+    /// links here stay off until `App::capabilities` has asked tmux, so read them through it.
+    capabilities: TerminalCapabilities,
+    /// Tool-result images the client read and what the terminal holds of them.
+    images: images::Images,
+    /// Resolves `capabilities` again when `[ui.terminal]` changes. `run` sets it; without it,
+    /// as in tests, the capabilities stay as they are.
+    detector: Option<terminal_caps::Detector>,
     /// This run's theme flags, which `/reload` reads the theme files with again.
     presentation: crate::Presentation,
     /// The saved `theme_paths` the themes in use were loaded from, which `/reload` loads again
@@ -682,6 +760,7 @@ impl Default for App {
             directory_startup: false,
             launch_end: None,
             directory_resend: None,
+            trust: trust::Trust::default(),
             editor: Editor::new(),
             transcript: {
                 let mut transcript = Transcript::new();
@@ -695,10 +774,15 @@ impl Default for App {
             branch: None,
             run: None,
             goal: None,
+            goal_loaded: false,
             agent: None,
             mailbox: None,
             preview: None,
+            preview_notices: (None, Vec::new()),
             gpu_wait: None,
+            wait_seen: connection::WaitSeen::default(),
+            connection: None,
+            service_notice: None,
             conservative_context: None,
             probe: probe::Probe::default(),
             rows: Vec::new(),
@@ -708,16 +792,17 @@ impl Default for App {
             pending: false,
             input_queue: None,
             restoring_inputs: false,
+            pause_restore: None,
             scroll: scroll::Scroll::default(),
             thinking: !quip_types::Appearance::default().hide_thinking,
             tools: quip_types::Appearance::default().expand_tool_output,
+            startup_expanded: false,
             older: false,
             drafts: HashMap::new(),
             switching: false,
             model: None,
             usage: None,
-            totals: TokenUsage::default(),
-            usage_tail: None,
+            totals: Default::default(),
             profile: None,
             resources: ResourceInventory::default(),
             extension_commands: Vec::new(),
@@ -734,6 +819,7 @@ impl Default for App {
             launch_cwd: std::env::current_dir()
                 .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
                 .unwrap_or_default(),
+            home: std::env::var("HOME").ok().filter(|home| !home.is_empty()),
             picker_rename: None,
             picker_delete: None,
             picker_notice: None,
@@ -756,11 +842,16 @@ impl Default for App {
             focus: None,
             printed: Default::default(),
             selection: selection::Selection::default(),
+            pressed_link: None,
             flashes: Vec::new(),
+            composer_pointer: Default::default(),
+            copying: Default::default(),
             copy_flash: false,
             theme: ThemeController::default(),
             held_errors: Vec::new(),
-            truecolor: false,
+            capabilities: TerminalCapabilities::default(),
+            images: images::Images::default(),
+            detector: None,
             presentation: crate::Presentation::default(),
             theme_paths: Vec::new(),
             query_colors: false,
@@ -827,6 +918,16 @@ impl App {
 
     fn update_theme(&mut self) {
         self.transcript.set_theme(TranscriptTheme::current());
+    }
+
+    /// Reads `[security]` so its notice toggles apply from the next prompt,
+    /// as the runtime applies them from the next model request.
+    fn refresh_security(&mut self) {
+        if let (Some(source), Some(paths)) = (&self.settings_source, &self.paths)
+            && let Some(security) = source.security(paths)
+        {
+            self.transcript.set_security(security);
+        }
     }
 
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
@@ -938,6 +1039,7 @@ impl App {
             self.update_theme();
         }
         if outcome.close {
+            self.refresh_security();
             let message = safe_text(&outcome.message);
             // "Apply saved settings / reload resources" reloads as `/reload`
             // does; any other save reads the chat's resources again quietly.
@@ -1019,7 +1121,10 @@ impl App {
         source.agent_permissions(paths)
     }
 
-    fn prepare_external_editor(&self) -> Result<external_editor::Edit, String> {
+    fn prepare_external_editor(&mut self) -> Result<external_editor::Edit, String> {
+        if let Some(edit) = self.take_prompt_edit() {
+            return Ok(edit);
+        }
         if self.session.is_none() || self.switching {
             return Err("Wait for the chat to open before launching an external editor.".into());
         }
@@ -1040,6 +1145,9 @@ impl App {
     }
 
     fn external_editor_limit(&self) -> usize {
+        if self.edits_prompt() {
+            return settings::PROMPT_READ_LIMIT;
+        }
         if self
             .tree
             .as_ref()
@@ -1053,6 +1161,9 @@ impl App {
     }
 
     fn finish_external_edit(&mut self, result: Result<String, external_editor::Error>) {
+        if self.edits_prompt() {
+            return self.finish_prompt_edit(result);
+        }
         let result = result.map_err(|error| error.to_string()).and_then(|text| {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             let text = text
@@ -1117,7 +1228,7 @@ impl App {
                 if self.restoring_inputs {
                     return (false, had_hint);
                 }
-                if self.directory_prompt.is_some() {
+                if self.directory_prompt.is_some() || self.trust_open() {
                     // The selector ignores pasted text.
                     return (false, had_hint);
                 }
@@ -1144,6 +1255,8 @@ impl App {
                     }
                 } else if self.login.dialog.is_some() && self.screen != Screen::Picker {
                     self.paste_login_search(&text);
+                } else if self.models.installs.screen.is_some() && self.screen != Screen::Picker {
+                    // The install screens take no text.
                 } else if self.models.modal.is_some() && self.screen != Screen::Picker {
                     self.paste_model_search(&text);
                 } else if self.permissions.selector.is_some() && self.screen != Screen::Picker {
@@ -1186,6 +1299,7 @@ impl App {
             }
             Event::Resize(width, height) => {
                 self.note_size(width, height);
+                self.measure_cells();
                 (false, true)
             }
             Event::FocusLost => (false, self.focus_lost()),
@@ -1199,6 +1313,9 @@ impl App {
     fn before_terminal_stop(&mut self) {
         self.search = None;
         self.reset_pointer();
+        if self.fullscreen {
+            self.release_images();
+        }
     }
 
     /// Settings modal clicks and wheel, then the jump button, mouse selection
@@ -1232,6 +1349,9 @@ impl App {
             self.scroll.scroll_to_end();
             return true;
         }
+        if let Some(redraw) = self.composer_mouse(mouse, actions) {
+            return redraw;
+        }
         if let Some(redraw) = self.select_mouse(mouse, actions) {
             return redraw;
         }
@@ -1246,14 +1366,31 @@ impl App {
     /// Show one more level of the transcript item at a fullscreen cell: a
     /// row opens into its boxes, and a settled tool box, thinking run, or
     /// skill, compaction or branch-summary card toggles as the upstream click does.
-    /// Returns whether one was there.
+    /// A row of the startup listing, collapsed or expanded, expands or
+    /// collapses it as Ctrl+O does. Returns whether one was there.
     fn click(&mut self, column: u16, row: u16) -> bool {
         let clickable = self.view.width - u16::from(self.view.scrollbar);
         if self.screen != Screen::Chat || !self.fullscreen || column >= clickable {
             return false;
         }
         let row = self.view.shown.start + usize::from(row);
-        if row >= self.view.shown.end || !self.view.transcript.contains(&row) {
+        if row >= self.view.shown.end {
+            return false;
+        }
+        if self.view.listing.contains(&row) {
+            // The rows as this frame drew them, so a blank row between the
+            // expanded sections, or after the collapsed rows, is not one.
+            let text = self.view.document.get(row).is_some_and(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| !span.content.trim().is_empty())
+            });
+            if text {
+                self.toggle_tool_output();
+            }
+            return text;
+        }
+        if !self.view.transcript.contains(&row) {
             return false;
         }
         self.transcript
@@ -1331,15 +1468,15 @@ impl App {
                 self.models = models::Controls::default();
                 self.login = login::Login::default();
                 self.usage = None;
-                self.totals = TokenUsage::default();
-                self.usage_tail = None;
-                self.git_branch = git_branch(Path::new(session.effective_cwd()));
+                self.totals.restart();
+                self.git_branch = git::branch(Path::new(session.effective_cwd()));
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
                 self.branch = Some(branch);
                 self.run = run;
                 self.input_queue = None;
                 self.goal = None;
+                self.goal_loaded = false;
                 self.agent = None;
                 self.mailbox = None;
                 self.transcript.set_agent_names(&names);
@@ -1383,8 +1520,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|current| current.id != branch.id)
                     {
-                        self.usage_tail = None;
-                        self.totals = TokenUsage::default();
+                        self.totals.restart();
                         self.usage = None;
                         self.model = None;
                     }
@@ -1396,8 +1532,12 @@ impl App {
                 });
                 self.branch = Some(branch);
                 self.transcript.set_agent_names(&names);
-                self.transcript.replace(&nodes);
-                self.place_retry_end(&nodes, older);
+                if live {
+                    self.transcript.follow(&self.nodes, &nodes);
+                } else {
+                    self.transcript.replace(&nodes);
+                }
+                self.observe_history(&nodes, older);
                 self.replace_tool_summaries(summaries);
                 self.nodes = nodes;
                 self.older = older;
@@ -1479,6 +1619,7 @@ impl App {
                 self.forget_deleted_chat(&session, &notice);
             }
             Update::Branch(branch) => self.branch = Some(branch),
+            Update::Totals { session_id, usage } => self.totals.chat(session_id, usage),
             Update::ToolSummaries(summaries) => {
                 for summary in summaries {
                     self.tool_summaries.insert(summary.call_id.clone(), summary);
@@ -1518,7 +1659,7 @@ impl App {
             } => {
                 match self.probe.update(status, generation, requested) {
                     Some(probe::Said::Notice(message))
-                        if self.probe.modal.is_none() && self.models.modal.is_none() =>
+                        if self.probe.modal.is_none() && !self.models.shown() =>
                     {
                         self.notice(safe_text(&message));
                     }
@@ -1530,14 +1671,19 @@ impl App {
                 self.models.probing = self.probe.running().is_some();
                 self.models.memory = self.probe.memory();
             }
+            Update::ModelJobs(update) => self.model_jobs_update(update),
             Update::Preview(preview) => {
-                if self.run.as_ref().is_some_and(|run| {
-                    run.lease() == preview.lease
-                        && matches!(run.state, RunState::Running | RunState::Waiting)
-                }) {
+                let Some(run) = self.run.as_ref().filter(|run| run.lease() == preview.lease) else {
+                    return;
+                };
+                let running = matches!(run.state, RunState::Running | RunState::Waiting);
+                self.run_notices(preview.lease, &preview.notices);
+                if running {
+                    self.note_wait(&preview);
                     self.preview = Some(preview);
                 }
             }
+            Update::EndedRunNotices { lease, notices } => self.run_notices(lease, &notices),
             Update::ActiveEphemeral(active) => {
                 if self.screen == Screen::Picker {
                     let selected = self
@@ -1577,6 +1723,11 @@ impl App {
                 }
             }
             Update::Reloaded { session_id, result } => self.reload_answered(session_id, result),
+            update @ (Update::TrustQuestion { .. }
+            | Update::TrustAnswered(_)
+            | Update::TrustDialog { .. }
+            | Update::TrustSaved { .. }
+            | Update::Trust { .. }) => self.trust_update(update),
             Update::McpSession { session_id, update } => self.mcp_update(session_id, update),
             Update::ExtensionCommands { session_id, result } => {
                 if self
@@ -1672,7 +1823,7 @@ impl App {
                 // Ctrl+X in fullscreen confirms with a flash; `/copy`, the
                 // tree and every failure keep the transcript notice.
                 if std::mem::take(&mut self.copy_flash) && copied {
-                    self.screen_flash("Copied!", selection::FLASH_DURATION);
+                    self.screen_flash(selection::COPIED, selection::FLASH_DURATION);
                 } else {
                     self.notice(safe_text(&message));
                 }
@@ -1732,6 +1883,9 @@ impl App {
                     }
                 }
             }
+            Update::RestoredAfterPause { branch_id, items } => {
+                self.restore_after_pause(branch_id, items);
+            }
             Update::GoalNotice(message) | Update::AgentNotice(message) => {
                 self.pending = false;
                 self.status.clear();
@@ -1745,6 +1899,7 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     self.goal = goal.clone();
+                    self.goal_loaded = true;
                 }
                 if let Some(row) = self
                     .rows
@@ -1809,6 +1964,8 @@ impl App {
                 }
             }
             Update::Status(status) => self.status = safe_text(&status),
+            Update::Connection(view) => self.connection = view,
+            Update::ServiceNotice(notice) => self.service_notice = notice,
             Update::SkillLoadFailed(message) => self.transcript.add_error(message),
             Update::Transferred(message) => {
                 self.pending = false;
@@ -1826,12 +1983,20 @@ impl App {
                 self.ask_import_directory(recorded, fallback);
             }
             Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
+            Update::ImageFetched(sha256, protocol, outcome) => {
+                self.image_fetched(sha256, protocol, outcome)
+            }
             Update::Copied(result) => self.copied(result),
+            Update::LinkFailed(error) => self.link_failed(error),
             Update::DirectoryMissing(question) => self.ask_directory(question),
             Update::DirectoryFailed { message, startup } => {
                 self.directory_failed(message, startup);
             }
             Update::StatusNotice(message) => self.directory_notice(message),
+            Update::Warning(message) => self.transcript.add_warning(message),
+            Update::ChatFlagsFailed(message) => {
+                self.transcript.add_error(format!("Error: {message}"));
+            }
             Update::Environment(report) => self.show_environment(*report),
             Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
         }
@@ -1923,8 +2088,7 @@ impl App {
             self.models = models::Controls::default();
             self.model = None;
             self.usage = None;
-            self.totals = TokenUsage::default();
-            self.usage_tail = None;
+            self.totals = Default::default();
             self.resources = ResourceInventory::default();
             self.input.menu.set_inventory(&self.resources);
             self.extension_commands.clear();
@@ -1996,7 +2160,7 @@ impl App {
             // Another client continued the chat in another directory, or a
             // refresh moved it: the footer's branch follows where it runs.
             if current.effective_cwd() != session.effective_cwd() {
-                self.git_branch = git_branch(Path::new(session.effective_cwd()));
+                self.git_branch = git::branch(Path::new(session.effective_cwd()));
             }
             self.session = Some(session);
         }
@@ -2012,25 +2176,7 @@ impl App {
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
-        let start = self
-            .usage_tail
-            .and_then(|tail| nodes.iter().position(|node| node.id == tail))
-            .map_or(0, |index| index + 1);
-        for node in &nodes[start..] {
-            let usage = match &node.payload {
-                NodePayload::Message(message) => message.usage.as_ref(),
-                NodePayload::InterruptedAssistant { usage, .. } => usage.as_ref(),
-                NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage)) => Some(usage),
-                _ => None,
-            };
-            if let Some(usage) = usage {
-                self.totals.input = self.totals.input.saturating_add(usage.input);
-                self.totals.output = self.totals.output.saturating_add(usage.output);
-                self.totals.cache_read = self.totals.cache_read.saturating_add(usage.cache_read);
-                self.totals.cache_write = self.totals.cache_write.saturating_add(usage.cache_write);
-            }
-        }
-        self.usage_tail = nodes.last().map(|node| node.id).or(self.usage_tail);
+        self.totals.read(nodes);
         for node in nodes.iter().rev() {
             if let NodePayload::Message(message) = &node.payload
                 && message.role == Role::Assistant
@@ -2176,6 +2322,7 @@ impl App {
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }
+        self.refresh_security();
         let text = self.editor.text().to_owned();
         if text.trim().is_empty() {
             return false;
@@ -2215,30 +2362,11 @@ impl App {
             return false;
         }
         let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
-        let action = if let Some(run) = &self.run
-            && self.agent.is_none()
-            && !run.state.is_terminal()
-        {
-            if !self.is_working() || run.pause_requested {
-                self.status =
-                    "Use /run-resume to continue the unfinished turn. Your draft is preserved."
-                        .into();
+        let action = match self.prompt_action(session, branch, kind, text.clone(), files) {
+            Ok(action) => action,
+            Err(status) => {
+                self.status = status.into();
                 return false;
-            }
-            Action::QueueInput {
-                session_id: session.id,
-                branch_id: branch.id,
-                lease: run.lease(),
-                kind,
-                text: text.clone(),
-                attachments: files,
-            }
-        } else {
-            Action::Submit {
-                session,
-                branch,
-                text: text.clone(),
-                attachments: files,
             }
         };
         let queueing = matches!(action, Action::QueueInput { .. });
@@ -2274,6 +2402,7 @@ impl App {
             session_id: session.id,
             branch_id: branch.id,
             max_bytes: MAX_INPUT_BYTES.saturating_sub(occupied),
+            after_pause: false,
         };
         if self.send(actions, action) {
             self.pending = true;
@@ -2364,6 +2493,11 @@ impl App {
                 }
             }
             "/settings" => self.open_settings(),
+            "/trust" => {
+                if !self.open_trust(actions) {
+                    return false;
+                }
+            }
             "/probe" => {
                 self.settings = None;
                 self.models.modal = None;
@@ -2374,7 +2508,13 @@ impl App {
                 }
                 self.send_probe_requests(actions);
             }
-            "/model" => self.request_chat_model(actions, models::Request::Model(argument.into())),
+            "/model" if argument == "install" || argument.starts_with("install ") => {
+                self.model_install_command(argument["install".len()..].trim(), actions);
+            }
+            "/model" => {
+                self.request_chat_model(actions, models::Request::Model(argument.into()));
+                self.send_install_requests(actions);
+            }
             "/effort" => self.request_chat_model(actions, models::Request::Effort(argument.into())),
             "/thinking" => {
                 self.request_chat_model(actions, models::Request::Thinking(argument.into()))
@@ -2477,7 +2617,7 @@ impl App {
                     return false;
                 }
             },
-            "/pause" => self.pause(actions),
+            "/pause" => self.interrupt(actions),
             "/run-resume" => {
                 if let Some(run) = self.run.clone().filter(|run| {
                     matches!(
@@ -2590,18 +2730,6 @@ impl App {
     }
 }
 
-fn git_branch(cwd: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
 /// The path argument: a quoted path up to its closing quote, or the first
 /// whitespace-separated word. An unclosed quote yields no path.
 fn path_argument(argument: &str) -> Option<String> {
@@ -2642,7 +2770,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
-        let error = crate::run(paths, crate::LaunchMode::Resume { session: None })
+        let mode = crate::LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        };
+        let error = crate::run(paths, mode)
             .await
             .expect_err("no daemon is running");
         assert!(matches!(error, TuiError::Unreachable(_)), "{error}");
@@ -2783,61 +2915,111 @@ mod tests {
         });
     }
 
+    /// The conservative ceiling notice, as the transcript draws it at
+    /// `width` columns.
+    pub(super) fn ceiling_notice(app: &mut App, width: u16) -> Vec<String> {
+        let rows: Vec<String> = app
+            .transcript
+            .rows(width)
+            .iter()
+            .map(|row| row.to_string().trim_end().to_owned())
+            .collect();
+        let Some(start) = rows
+            .iter()
+            .rposition(|row| row.starts_with(" Context ceiling: "))
+        else {
+            return Vec::new();
+        };
+        rows[start..]
+            .iter()
+            .take_while(|row| !row.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// Make `state` the unmeasured host's conservative 262,144 tokens,
+    /// below the 1,048,576 configured.
+    pub(super) fn conservative(state: &mut ChatModelState) {
+        state.context_limit = 262_144;
+        state.display.context_tokens = 262_144;
+        state.context_choices = vec![16_384, 32_768, 65_536, 131_072, 262_144];
+        state.context_reason =
+            "conservative automatic limit; not measured on this host; configured 1,048,576".into();
+        state.context_conservative = true;
+    }
+
     /// A daemon at an unmeasured host's conservative ceiling is announced
-    /// once, with the compaction it causes and `quip probe`, including one
+    /// once, with the compaction it causes and `/probe`, including one
     /// that an automatic update relaunched below the previous limit; a
-    /// measured or configured ceiling is not.
+    /// measured or configured ceiling is not, nor a new reason for the same
+    /// ceiling. The notice takes one row at 120 columns and two at 80, and
+    /// `/model` still says why the daemon chose the ceiling.
     #[test]
     fn a_conservative_context_ceiling_is_announced_once_per_ceiling() {
-        let announced = |app: &mut App| -> Vec<String> {
+        let announced = |app: &mut App| -> usize {
             app.transcript
                 .rows(2_000)
                 .iter()
-                .map(ToString::to_string)
-                .filter(|row| row.contains("conservative default"))
-                .collect()
+                .filter(|row| row.to_string().contains("Context ceiling: "))
+                .count()
         };
         let mut app = attached();
         let mut state = model_state(&app);
         // The daemon before the update ran the configured limit.
         chat_model_update(&mut app, &state, None);
-        assert!(announced(&mut app).is_empty());
+        assert_eq!(announced(&mut app), 0);
 
         // The relaunched daemon runs the fallback; refreshes repeat it.
-        let conservative = |state: &mut ChatModelState| {
-            state.context_limit = 262_144;
-            state.display.context_tokens = 262_144;
-            state.context_choices = vec![16_384, 32_768, 65_536, 131_072, 262_144];
-            state.context_reason =
-                "conservative automatic limit; not measured on this host; configured 1,048,576"
-                    .into();
-            state.context_conservative = true;
-        };
         conservative(&mut state);
         chat_model_update(&mut app, &state, None);
         chat_model_update(&mut app, &state, None);
-        let shown = announced(&mut app);
-        assert_eq!(shown.len(), 1, "{shown:?}");
-        assert!(
-            shown[0].contains(
-                "Context ceiling: 262,144 tokens, a conservative default until `quip probe` \
-                 measures this hardware (conservative automatic limit; not measured on this \
-                 host; configured 1,048,576). A chat longer than 262,144 tokens compacts at its \
-                 next turn, which replaces older messages with a summary. Run `quip probe` in a \
-                 terminal"
-            ),
-            "{}",
-            shown[0]
+        assert_eq!(announced(&mut app), 1);
+        assert_eq!(
+            ceiling_notice(&mut app, 120),
+            [
+                " Context ceiling: 262,144 tokens, a conservative default until /probe measures \
+                 it. A longer chat compacts next turn."
+            ]
         );
+        assert_eq!(
+            ceiling_notice(&mut app, 80),
+            [
+                " Context ceiling: 262,144 tokens, a conservative default until /probe measures",
+                " it. A longer chat compacts next turn.",
+            ]
+        );
+        // The daemon's reason, which the notice leaves out, is in `/model`.
+        let (actions, _messages) = mpsc::channel(8);
+        app.command("/model", &actions);
+        let panel = panel_text(&app, 120)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            panel.contains(
+                "Effective ceiling 262,144 tokens (conservative automatic limit; not measured on \
+                 this host; configured 1,048,576)."
+            ),
+            "{panel}"
+        );
+        app.models.modal = None;
+        // A new reason for the same ceiling, which the notice does not name,
+        // is not said again.
+        state.context_reason =
+            "conservative automatic limit; the saved measurement is unusable; configured \
+             1,048,576"
+                .into();
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(announced(&mut app), 1);
 
         // A measurement ends it, and a later fallback is announced again.
         state.context_conservative = false;
         state.context_reason = "measured on 2026-12-09; configured 1,048,576".into();
         chat_model_update(&mut app, &state, None);
-        assert_eq!(announced(&mut app).len(), 1);
+        assert_eq!(announced(&mut app), 1);
         conservative(&mut state);
         chat_model_update(&mut app, &state, None);
-        assert_eq!(announced(&mut app).len(), 2);
+        assert_eq!(announced(&mut app), 2);
     }
 
     #[test]
@@ -3175,6 +3357,7 @@ mod tests {
                 layer: "user settings env".into(),
             }],
             endpoint: "llm-gateway.example.com".into(),
+            transport: None,
         });
         state
     }
@@ -3383,6 +3566,7 @@ mod tests {
             guidance: String::new(),
             credentials: Vec::new(),
             endpoint: "127.0.0.1".into(),
+            transport: None,
         });
         chat_model_update(&mut app, &state, None);
         let (actions, mut messages) = mpsc::channel(4);
@@ -3408,6 +3592,46 @@ mod tests {
         );
     }
 
+    /// Through the Codex pipe, `/model`'s detail line names Codex's own
+    /// login and, once Codex reported it, the plan usage the model draws on.
+    #[test]
+    fn a_codex_pipe_row_names_codexs_login_and_plan_usage_on_its_detail_line() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        let mut row = codex_row("gpt-5.5", "GPT-5.5", false);
+        if let Some(external) = row.external.as_mut() {
+            external.endpoint_label = "Codex pipe".into();
+            external.via = None;
+        }
+        state.models.push(row);
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Codex,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: Vec::new(),
+            endpoint: "Codex pipe".into(),
+            transport: Some(quip_types::ProviderTransport {
+                transport: "codex-pipe".into(),
+                kind: "chatgpt".into(),
+                login: "ChatGPT login (plus)".into(),
+                plan_usage: Some(quip_types::PlanUsage {
+                    primary_percent: Some(12),
+                    secondary_percent: Some(40),
+                }),
+            }),
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, _messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 140);
+        let expected = "Model Name: GPT-5.5 via Codex pipe, ChatGPT login (plus), plan 12%/40%.";
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+    }
+
     #[test]
     fn an_unusable_provider_shows_one_dim_status_line_and_no_rows() {
         let mut app = attached();
@@ -3421,6 +3645,7 @@ mod tests {
                 .into(),
             credentials: Vec::new(),
             endpoint: String::new(),
+            transport: None,
         });
         chat_model_update(&mut app, &state, None);
         let (actions, _messages) = mpsc::channel(4);
@@ -3435,6 +3660,78 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    /// While Quip is still asking `claude` which login it uses, `/model`
+    /// says so in one muted line, with no advice to run a check, and lists
+    /// no Claude row; a gateway route names the claude CLI session once.
+    #[test]
+    fn a_provider_still_checking_shows_a_short_state_and_a_gateway_route_its_session() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Unavailable,
+            code: "claude.checking_login".into(),
+            guidance: "Quip is still asking Claude Code which login it uses; its models are \
+                       listed once it answers."
+                .into(),
+            credentials: Vec::new(),
+            endpoint: String::new(),
+            transport: None,
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, _messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        let text = panel_text(&app, 200);
+        assert!(text.contains("  Claude • checking login…"), "{text}");
+        assert!(!text.contains("unavailable"), "{text}");
+        assert!(!text.contains("quip provider check"), "{text}");
+
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.models.push(quip_types::ChatModel {
+            id: "claude/claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            provider: "Claude".into(),
+            external: Some(quip_types::ExternalModelInfo {
+                provider_id: ExternalProviderId::Claude,
+                wire_model: "claude-opus-5-5".into(),
+                api_window: 200_000,
+                efforts: Vec::new(),
+                default_effort: None,
+                image_tier: None,
+                billing: quip_types::Billing::Unknown,
+                endpoint_label: "gw.example".into(),
+                via: None,
+                untested: false,
+            }),
+            ..Default::default()
+        });
+        state.providers.push(ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: Vec::new(),
+            endpoint: "gw.example".into(),
+            transport: Some(quip_types::ProviderTransport {
+                transport: "claude-session".into(),
+                kind: "gateway_refused".into(),
+                login: "claude CLI session (gateway refuses direct requests)".into(),
+                plan_usage: None,
+            }),
+        });
+        chat_model_update(&mut app, &state, None);
+        let (actions, _messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        }
+        let text = panel_text(&app, 200);
+        let expected = "via gw.example, claude CLI session (gateway refuses direct requests).";
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        assert_eq!(text.matches("gw.example").count(), 1, "{text}");
     }
 
     #[test]
@@ -4262,6 +4559,22 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_over_an_editor_selection_replaces_it_and_pads_from_its_edges() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.editor.set_text("see this file now").unwrap();
+        // Selecting `this file` leaves spaces on both sides, so the label needs none.
+        app.editor.select(4, 13);
+        let file = quip_runtime::prompt::Attachment::text("a.txt".into(), "contents".into());
+        assert!(app.finish_paste(id, attachments::Pasted::Files("a.txt".into(), vec![file])));
+        assert_eq!(app.editor.text(), "see a.txt now");
+        // Text replaces a selection too.
+        app.editor.select(4, 9);
+        assert!(app.finish_paste(id, attachments::Pasted::Text("b.txt".into())));
+        assert_eq!(app.editor.text(), "see b.txt now");
+    }
+
+    #[test]
     fn attached_path_at_the_start_of_the_draft_can_match_a_command_name() {
         let mut app = attached();
         let id = app.session.as_ref().unwrap().id;
@@ -4626,6 +4939,9 @@ mod tests {
             .join("\n");
         assert!(table.contains("Keyboard Shortcuts") && table.contains("Slash commands"));
         assert!(!table.contains("Fullscreen") && !table.contains("Search transcript"));
+        // The upstream wording for Ctrl+X, which copies a fullscreen selection
+        // while copy on select is off.
+        assert!(table.contains("Copy selection or last assistant message"));
         let alt_o = if cfg!(target_os = "macos") {
             "Option+O"
         } else {
@@ -4652,6 +4968,11 @@ mod tests {
                 assert!(table.contains("Inspect items"));
                 assert!(table.contains("Fullscreen") && table.contains("Search transcript"));
                 assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
+                // A click on the startup listing toggles it, as Ctrl+O does.
+                assert!(table.contains("listing, expand or collapse it as Ctrl+O does"));
+                // A click opens a link before anything else.
+                assert!(table.contains("Open the link under it, or show more of one item"));
+                assert!(table.contains("copy it on release, unless copy on select is off"));
             }
             assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
         }
@@ -4869,8 +5190,8 @@ mod tests {
             names: Default::default(),
         });
         let mut probe = fixtures::probe(app.theme.reports().clone());
-        app.truecolor = probe.truecolor();
-        app.theme.set_truecolor(app.truecolor);
+        app.capabilities.true_color = true;
+        app.theme.set_truecolor(true);
         app.apply_theme();
         let fallback = cell_style(&mut app, 60, 20, "Prompt about opal");
         assert_eq!(fallback.bg, Some(ratatui::style::Color::Reset));
@@ -4933,7 +5254,7 @@ mod tests {
             no_themes: false,
         });
         app.theme = ThemeController::new(themes, setting.map(str::to_owned), None, None);
-        app.truecolor = true;
+        app.capabilities.true_color = true;
         app.theme.set_truecolor(true);
         app.apply_theme();
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -5296,6 +5617,35 @@ mod tests {
         assert!(!app.pending);
         app.key(key(KeyCode::Char('z'), KeyModifiers::NONE), &tx);
         assert_eq!(app.editor.text(), "z");
+    }
+
+    #[test]
+    fn questions_and_dialogs_take_keys_before_transcript_search() {
+        // Env-robustness 4.5: an open question or dialog owns Escape, so
+        // search cannot open over it and take Escape away.
+        for dialog in ["/import saved.jsonl", "/rename", "/delete"] {
+            let mut app = attached();
+            app.fullscreen = true;
+            let (tx, mut rx) = mpsc::channel(4);
+            app.command(dialog, &tx);
+            let open = |app: &App| {
+                app.import_prompt.is_some()
+                    || app.rename_dialog.is_some()
+                    || app.delete_dialog.is_some()
+            };
+            assert!(open(&app), "{dialog}");
+            app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+            assert!(app.search.is_none(), "{dialog}");
+            assert!(open(&app), "{dialog}");
+            app.event(Event::Paste("pasted".into()), &tx);
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+            assert!(!open(&app), "{dialog}");
+            assert!(rx.try_recv().is_err(), "{dialog}");
+            assert!(app.editor.is_empty(), "{dialog}");
+            // With the dialog gone, the same key opens search again.
+            app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+            assert!(app.search.is_some(), "{dialog}");
+        }
     }
 
     #[test]
@@ -5865,9 +6215,11 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: Some("invalid TOML at line 3".into()),
+            wait: None,
         });
         redraw(&mut app, &mut terminal);
         assert!(
@@ -5911,9 +6263,11 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         };
         app.preview = Some(preview.clone());
         redraw(&mut app, &mut terminal);
@@ -6075,6 +6429,100 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_notice_enters_the_transcript_once_per_run_attempt() {
+        let mut app = attached();
+        let run = running(&app);
+        app.run = Some(run.clone());
+        for revision in [1, 2] {
+            app.update(Update::Preview(TurnPreview {
+                lease: run.lease(),
+                stream_id: "stream".into(),
+                revision,
+                phase: TurnPhase::Generating,
+                text: String::new(),
+                thinking: String::new(),
+                tools: Vec::new(),
+                usage: TokenUsage::default(),
+                truncated: false,
+                notices: vec!["Quip is using your Codex login through the Codex pipe.".into()],
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
+                wait: None,
+            }));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let text = screen(&terminal).join("\n");
+        assert_eq!(text.matches("Quip is using").count(), 1, "{text}");
+    }
+
+    /// A run that ended before its preview arrived still shows the
+    /// preview's provider notice, which the daemon now counts as shown,
+    /// but not the stale stream; another run's preview shows neither.
+    #[test]
+    fn a_provider_notice_shows_even_when_its_run_ended_first() {
+        let mut app = attached();
+        let mut run = running(&app);
+        run.state = RunState::Completed;
+        app.run = Some(run.clone());
+        let preview = |lease| TurnPreview {
+            lease,
+            stream_id: "stream".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: "stale".into(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+            notices: vec!["Quip is using your Codex login through the Codex pipe.".into()],
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+            wait: None,
+        };
+        app.update(Update::Preview(preview(RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        })));
+        app.update(Update::Preview(preview(run.lease())));
+        assert!(app.preview.is_none());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let text = screen(&terminal).join("\n");
+        assert_eq!(text.matches("Quip is using").count(), 1, "{text}");
+        assert!(!text.contains("stale"), "{text}");
+    }
+
+    /// The notices of a run that ended between two polls, which the
+    /// network loop fetches from the run's last preview, go in the
+    /// transcript once, though the run is gone.
+    #[test]
+    fn an_ended_runs_notices_show_once_without_the_run() {
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Run(None));
+        let notice = "Claude gateway 127.0.0.1 refuses Quip's direct requests; using the claude CLI session instead.";
+        for _ in 0..2 {
+            app.update(Update::EndedRunNotices {
+                lease: run.lease(),
+                notices: vec![notice.into()],
+            });
+        }
+        assert!(app.preview.is_none());
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let text = screen(&terminal).join("\n");
+        assert_eq!(
+            text.matches("refuses Quip's direct requests").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
     fn completed_run_rejects_stale_transient_preview() {
         let mut app = attached();
         let mut run = running(&app);
@@ -6090,9 +6538,11 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         }));
         assert!(app.preview.is_none());
     }
@@ -6214,9 +6664,11 @@ mod tests {
             tools: vec![call("backend-1", "make build")],
             usage: TokenUsage::default(),
             truncated: false,
+            notices: Vec::new(),
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            wait: None,
         };
         let count = |app: &mut App, terminal: &mut Terminal<TestBackend>, text: &str| {
             redraw(app, terminal);

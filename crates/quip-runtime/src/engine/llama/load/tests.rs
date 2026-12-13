@@ -1521,6 +1521,7 @@ fn measured_health(measured: Option<u64>) -> Arc<HealthMonitor> {
             automatic: false,
             reason: "fixture".into(),
             gpus: Vec::new(),
+            models: Vec::new(),
         },
         measured,
     );

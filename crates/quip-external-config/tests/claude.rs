@@ -189,7 +189,7 @@ fn wrong_types(errors: &[quip_external_config::ConfigError]) -> Vec<&str> {
 #[test]
 fn layers_are_applied_or_dropped_as_claude_code_does() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../fixtures/claude-2.1.340/settings-layers.json"
+        "../../../fixtures/claude-2.1.341/settings-layers.json"
     ))
     .unwrap();
     assert_eq!(fixture["claude_code"], TESTED_CLAUDE_VERSION);
@@ -221,6 +221,39 @@ fn layers_are_applied_or_dropped_as_claude_code_does() {
     assert!(parsed.problems.is_empty(), "{:?}", parsed.problems);
     let parsed = settings::parse(br#"{"model":"m","model":null}"#, &file);
     assert!(parsed.is_err());
+}
+
+/// What a Claude-session step's overlay keeps from the user's settings (CT
+/// §3.4, §14.3): the effective `cleanupPeriodDays`, managed first, and the
+/// plugins user settings enable; and whether managed settings define hooks
+/// (CT §5.6). Wrong types read as unset, never as an error.
+#[test]
+fn the_cleanup_period_and_enabled_plugins_are_read_for_the_session_overlay() {
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        r#"{"cleanupPeriodDays":365,"enabledPlugins":{"formatter@market":true,"linter@market":false,"odd":"yes"}}"#,
+    )
+    .file(
+        MANAGED,
+        r#"{"cleanupPeriodDays":90,"enabledPlugins":{"managed@market":true},"hooks":{"Stop":[]}}"#,
+    );
+    let (_, settings) = load(&tree, &[]);
+    assert!(settings.managed_hooks());
+    assert_eq!(settings.cleanup_period_days(), Some(90));
+    assert_eq!(settings.enabled_plugins(), ["formatter@market".to_owned()]);
+    assert!(settings.errors.is_empty(), "{:?}", settings.errors);
+
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        r#"{"cleanupPeriodDays":"soon","enabledPlugins":["formatter@market"]}"#,
+    );
+    let (_, settings) = load(&tree, &[]);
+    assert!(!settings.managed_hooks());
+    assert_eq!(settings.cleanup_period_days(), None);
+    assert!(settings.enabled_plugins().is_empty());
+    assert!(settings.errors.is_empty(), "{:?}", settings.errors);
 }
 
 #[test]
@@ -306,7 +339,7 @@ fn unread_managed_sources_get_a_notice() {
 /// `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` in the shell bars settings files
 /// from the provider, credential and model-name variables and
 /// `apiKeyHelper`, but not from `model` or the window knobs. Set only in
-/// settings, it does nothing (fixtures/claude-2.1.340/managed-by-host.json).
+/// settings, it does nothing (fixtures/claude-2.1.341/managed-by-host.json).
 #[test]
 fn managed_by_host_keeps_settings_from_choosing_the_provider() {
     let tree = Tree::new();

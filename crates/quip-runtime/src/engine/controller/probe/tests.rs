@@ -16,9 +16,13 @@ use crate::{
     engine::{
         controller::{INHIBITED, INTENT_FILE},
         omlx::{ManagedOmlxPlan, tests::mock_python},
+        residency::SWITCH_MAX_WAIT,
     },
     server::{ServeOptions, serve_with_options},
-    settings::{CapacitySettings, ManagedOmlxSettings, filesystem::Directory},
+    settings::{
+        CapacitySettings, ExecutionSettings, ManagedOmlxSettings, Settings, SettingsBaseline,
+        SettingsStore, filesystem::Directory,
+    },
 };
 use quip_types::*;
 use serde_json::{Value, json};
@@ -85,6 +89,12 @@ struct Harness {
     /// `[capacity] auto_probe`, and the idle window the daemon waits.
     auto_probe: AutoProbe,
     auto_probe_idle: Option<Duration>,
+    /// The daemon reads the saved settings, as a service does.
+    live_settings: bool,
+    /// How long busy chats may keep the engine from draining once a request
+    /// waits for an inventory swap, instead of two minutes. The swap still
+    /// waits two minutes for the requests in flight.
+    swap_wait: Option<Duration>,
     daemon: Option<Daemon>,
 }
 
@@ -139,6 +149,8 @@ impl Harness {
             host: m5_max,
             auto_probe: AutoProbe::Prompt,
             auto_probe_idle: None,
+            live_settings: false,
+            swap_wait: None,
             daemon: None,
         }
     }
@@ -209,6 +221,16 @@ impl Harness {
                     ),
                     probe_script: Some(self.script.clone()),
                     auto_probe_idle: self.auto_probe_idle,
+                    swap_wait: self.swap_wait,
+                    settings: self.live_settings.then(|| {
+                        let store = SettingsStore::open(&self.paths.config).unwrap();
+                        let captured = store.load().ok();
+                        let effective = captured
+                            .as_ref()
+                            .map(|snapshot| snapshot.settings.clone())
+                            .unwrap_or_default();
+                        SettingsBaseline::new(store, captured, effective)
+                    }),
                     ..ServeOptions::default()
                 };
                 let paths = self.paths.clone();
@@ -319,6 +341,7 @@ impl Harness {
                 cwd: self.cwd.to_str().unwrap().into(),
                 name: "probe fixture".into(),
                 environment: Some(environment),
+                tools: None,
             }))),
         )
         .await
@@ -2189,5 +2212,333 @@ async fn a_changed_host_count_or_backend_falls_back_until_an_idle_daemon_measure
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
     assert_eq!(chat_limit(&mut client, &session).await, 458_752);
     assert_eq!(harness.receipt().unwrap().context_tokens, 458_752);
+    harness.stop().await;
+}
+
+async fn chat_model_catalog(client: &mut Client) -> ChatModelCatalog {
+    let Ok(ServerResult::ChatModelCatalog(catalog)) =
+        ask(client, ClientAction::ListChatModels).await
+    else {
+        panic!("expected the chat model catalog");
+    };
+    catalog
+}
+
+/// A model `quip model download` installs in a terminal while the engine
+/// runs, outside the daemon, is listed from a later listing of the chat
+/// models, with the default unchanged (design section 7.3), so a chat can
+/// pick it in `/model`.
+#[tokio::test]
+async fn a_model_installed_in_a_terminal_is_listed_from_a_later_listing() {
+    let mut harness = Harness::new(None);
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    Harness::plan_in(&harness.paths, &harness.python, None, false).install("qwen4-standard");
+    let catalog = bounded(async {
+        loop {
+            let catalog = chat_model_catalog(&mut client).await;
+            if catalog.models.len() == 2 {
+                return catalog;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(catalog.models[1].id, "qwen4-standard");
+    assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
+    let Ok(ServerResult::ChatModels(state)) = ask(
+        &mut client,
+        ClientAction::GetChatModels {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat's models");
+    };
+    assert!(
+        state
+            .models
+            .iter()
+            .any(|model| model.id == "qwen4-standard")
+    );
+    harness.stop().await;
+}
+
+/// With a turn in flight on the loaded model, a model installed in a
+/// terminal, and another chat's turn waiting for it, the inventory swap
+/// starts once that turn has waited the harness's `swap_wait`, and waits
+/// for the turn in flight for [`SWITCH_MAX_WAIT`]. Returns, once the swap
+/// holds the engine, the model server's side of the request in flight and
+/// both turns' runs.
+async fn draining_swap(
+    harness: &mut Harness,
+    client: &mut Client,
+    upstream: &Upstream,
+) -> (TcpStream, Run, Run) {
+    let session = harness.session(client).await;
+    let other = harness.session(client).await;
+    let running = turn_run(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(begin_turn(&session))),
+        )
+        .await,
+    );
+    let (stream, _) = upstream.chat().await;
+    Harness::plan_in(&harness.paths, &harness.python, None, false).install("qwen4-standard");
+    bounded(async {
+        while chat_model_catalog(client).await.models.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let Ok(ServerResult::ChatModels(state)) = ask(
+        client,
+        ClientAction::GetChatModels {
+            session_id: other.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat's models");
+    };
+    let picked = ask(
+        client,
+        ClientAction::SetChatModels(ChatModelUpdate {
+            session_id: other.id,
+            expected_revision: state.preferences.revision,
+            change: ChatModelChange::Model("qwen4-standard".into()),
+        }),
+    )
+    .await;
+    assert!(picked.is_ok(), "{picked:?}");
+    let waiting = turn_run(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(begin_turn(&other))),
+        )
+        .await,
+    );
+    // That turn says it waits for its model to load (design section 7.3).
+    bounded(async {
+        loop {
+            let Ok(ServerResult::TurnPreview(preview)) = ask(
+                client,
+                ClientAction::GetTurnPreview {
+                    run_id: waiting.id,
+                    after: None,
+                },
+            )
+            .await
+            else {
+                panic!("expected a turn preview");
+            };
+            if preview.is_some_and(|preview| {
+                preview.phase == TurnPhase::WaitingForModel && preview.wait == Some(TurnWait::Model)
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    // The swap runs as the engine's transition, which answers busy.
+    bounded(async {
+        while engine(client, EngineCommand::Status).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    (stream, running, waiting)
+}
+
+/// `quip engine stop` while an inventory swap waits for a turn in flight
+/// ends the swap at once, not at its bound, and then runs: the engine
+/// stops, inhibited, and no generation launches (design section 7.9).
+#[tokio::test]
+async fn an_engine_stop_ends_a_swap_that_waits_for_a_turn_in_flight() {
+    let mut harness = Harness::new(None);
+    harness.swap_wait = Some(Duration::from_secs(3));
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let launched = harness.generations();
+    let (_stream, running, waiting) = draining_swap(&mut harness, &mut client, &upstream).await;
+    let started = std::time::Instant::now();
+    let stopped = engine(&mut client, EngineCommand::Stop { force: true })
+        .await
+        .unwrap();
+    // The swap would wait two minutes for the turn in flight before the
+    // stop ran.
+    assert!(
+        started.elapsed() < SWITCH_MAX_WAIT / 2,
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(stopped.inhibited);
+    assert_eq!(stopped.process_id, None);
+    assert_eq!(harness.generations(), launched);
+    for run in [running, waiting] {
+        assert_eq!(settled(&mut client, run.id).await.state, RunState::Blocked);
+    }
+    harness.stop().await;
+}
+
+/// A daemon stop while an inventory swap waits for a turn in flight ends
+/// the swap before the daemon cancels that turn, so the engine stops
+/// without launching a generation first.
+#[tokio::test]
+async fn a_daemon_stop_ends_a_swap_without_launching_a_generation() {
+    let mut harness = Harness::new(None);
+    harness.swap_wait = Some(Duration::from_secs(3));
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let launched = harness.generations();
+    let (_stream, _, _) = draining_swap(&mut harness, &mut client, &upstream).await;
+    drop(client);
+    harness.stop().await;
+    assert_eq!(harness.generations(), launched);
+}
+
+/// `quip restart` while an inventory swap waits for a turn in flight: the
+/// forced lifecycle stop ends the swap at once, so the stop is prepared
+/// instead of refused as busy, and the daemon exits without launching a
+/// generation.
+#[tokio::test]
+async fn a_lifecycle_stop_ends_a_swap_without_launching_a_generation() {
+    let mut harness = Harness::new(None);
+    harness.swap_wait = Some(Duration::from_secs(3));
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let launched = harness.generations();
+    let (_stream, _, _) = draining_swap(&mut harness, &mut client, &upstream).await;
+    let status = crate::lifecycle::lifecycle_status(&mut client)
+        .await
+        .unwrap();
+    let ticket = ShutdownTicket::new(&status, true);
+    let started = std::time::Instant::now();
+    // The swap would wait two minutes for the turn in flight, longer than
+    // the daemon waits for it to end before it refuses the stop as busy.
+    let mut status = crate::lifecycle::prepare_shutdown(&mut client, &ticket)
+        .await
+        .unwrap();
+    // The forced stop cancels the turns, as a service manager's client
+    // waits for.
+    while status.operation.as_ref().unwrap().phase == ShutdownPhase::Draining {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        status = crate::lifecycle::lifecycle_status(&mut client)
+            .await
+            .unwrap();
+    }
+    assert!(
+        started.elapsed() < SWITCH_MAX_WAIT / 2,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(status.operation.unwrap().phase, ShutdownPhase::Prepared);
+    crate::lifecycle::commit_shutdown(&mut client, &ticket)
+        .await
+        .unwrap();
+    let daemon = harness.daemon.take().unwrap();
+    bounded(daemon.task).await.unwrap().unwrap();
+    assert_eq!(harness.generations(), launched);
+}
+
+/// A default model saved while the engine runs, installed after it
+/// launched, becomes the default without a daemon or engine restart
+/// command (design sections 7.3 and 7.5): the daemon reads the saved
+/// default at once, reads the installed models again since it does not list
+/// it, and with no model loaded swaps to a generation that serves both.
+#[tokio::test]
+async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_restart() {
+    let mut harness = Harness::new(None);
+    harness.initialize().await;
+    // The configured model's own ceiling, below the other's.
+    harness.measure(1, 131_072);
+    let store = SettingsStore::open(&harness.paths.config).unwrap();
+    let python = harness.python.join("python");
+    let omlx = |model: &str| Settings {
+        execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings {
+            model: model.into(),
+            ..ManagedOmlxSettings::new(python.clone())
+        }),
+        ..Settings::default()
+    };
+    let first = store.initialize(omlx("qwen4-abliterated")).unwrap();
+    harness.live_settings = true;
+    let mut client = harness.start().await;
+    let catalog = chat_model_catalog(&mut client).await;
+    let ids = |catalog: &ChatModelCatalog| {
+        catalog
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&catalog), ["qwen4-abliterated"]);
+    assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
+    let launched = harness.newest_generation();
+    assert_eq!(staged(&launched).0, 1);
+
+    // `quip model download` in a terminal installs a second model, and the
+    // default changes to it.
+    Harness::plan_in(&harness.paths, &harness.python, None, false).install("qwen4-standard");
+    store.update(&first.stamp, omlx("qwen4-standard")).unwrap();
+    let catalog = bounded(async {
+        loop {
+            let catalog = chat_model_catalog(&mut client).await;
+            if catalog.default_model.as_deref() == Some("qwen4-standard") {
+                return catalog;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(ids(&catalog), ["qwen4-abliterated", "qwen4-standard"]);
+    let status = bounded(async {
+        loop {
+            // The status is busy while the swap runs.
+            if harness.newest_generation() != launched
+                && let Ok(status) = engine(&mut client, EngineCommand::Status).await
+                && status.process_id.is_some()
+            {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(!status.inhibited);
+    assert_eq!(staged(&harness.newest_generation()).0, 2);
+    // A new terminal's footer names the new default, as a chat on it does,
+    // at that model's ceiling.
+    let catalog = chat_model_catalog(&mut client).await;
+    let row = catalog
+        .models
+        .iter()
+        .find(|model| model.id == "qwen4-standard")
+        .unwrap();
+    let Ok(ServerResult::DisplayProfile(Some(profile))) =
+        ask(&mut client, ClientAction::GetDisplayProfile).await
+    else {
+        panic!("expected the display profile");
+    };
+    assert_eq!(
+        (profile.model.as_str(), profile.context_tokens),
+        ("qwen4-standard", row.context_tokens)
+    );
+    assert!(row.context_tokens > 131_072);
+    let policy = profile.context_policy.unwrap();
+    assert!(policy.trigger_tokens > 131_072, "{policy:?}");
+    // The daemon applied the change without a restart.
+    let Ok(ServerResult::Lifecycle(lifecycle)) = ask(
+        &mut client,
+        ClientAction::Lifecycle(LifecycleCommand::Inspect),
+    )
+    .await
+    else {
+        panic!("expected the lifecycle status");
+    };
+    assert!(lifecycle.settings.unwrap().restart_pending.is_empty());
     harness.stop().await;
 }

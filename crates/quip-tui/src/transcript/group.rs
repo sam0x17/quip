@@ -13,7 +13,7 @@
 
 use super::{
     AgentNames, Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Place, Region, Rows,
-    Section, ToolPreview, Transcript, TranscriptTheme, agent, compact,
+    Section, ToolPreview, Transcript, TranscriptTheme, TurnNotices, agent, compact,
     tool::{BoxState, render_tool},
 };
 use quip_types::{Collapse, JobId, NodeId, SessionId, ToolSummary};
@@ -95,6 +95,11 @@ pub(super) enum Piece {
     /// A label between entries for a turn that agent mail started or a
     /// one-turn answer run. Like notices, it is drawn on every assembly.
     Label(String),
+    /// The display-only security notices after an entry's calls: a
+    /// high-risk call in a turn that has read data, and a result that looks
+    /// like instructions aimed at the agent. Folding never hides them. Like
+    /// notices, they are drawn on every assembly.
+    Security(Vec<String>),
     /// Where the calls of the last message that have not settled go while
     /// a run is live, with the spawns before them that wait for their
     /// launch tree. They are drawn on every frame, not here (design 3.6).
@@ -120,7 +125,7 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. } => first(calls),
             Self::Mail { node, item, .. } => Some(Key::Mail(*node, *item)),
-            Self::Notices(..) | Self::Label(_) | Self::Live { .. } => None,
+            Self::Notices(..) | Self::Label(_) | Self::Security(_) | Self::Live { .. } => None,
         }
     }
 
@@ -134,7 +139,7 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. }
             | Self::Live { calls, .. } => calls.as_slice(),
-            Self::Notices(..) | Self::Label(_) => return false,
+            Self::Notices(..) | Self::Label(_) | Self::Security(_) => return false,
         };
         calls.iter().any(|call| {
             nodes.contains(&call.node) || call.result.is_some_and(|result| nodes.contains(&result))
@@ -328,6 +333,7 @@ impl CallView<'_> {
 /// first row.
 pub(super) struct Rendered {
     rows: Vec<Line<'static>>,
+    sources: Vec<crate::row_source::RowSource>,
     marks: Vec<usize>,
     regions: Vec<Region>,
     /// Rows were dropped from its front to keep it within `MAX_ROWS`.
@@ -354,6 +360,7 @@ impl Rows {
                 })
                 .collect(),
             rows: self.rows.into_iter().collect(),
+            sources: self.sources.into_iter().collect(),
             omitted: self.omitted,
         }
     }
@@ -361,8 +368,8 @@ impl Rows {
     /// Append an item drawn on its own.
     fn extend_rendered(&mut self, rendered: &Rendered) {
         let base = self.pushed;
-        for row in &rendered.rows {
-            self.push(row.clone());
+        for (row, source) in rendered.rows.iter().zip(&rendered.sources) {
+            self.push_with(row.clone(), source.clone());
         }
         self.omitted |= rendered.omitted;
         self.marks
@@ -380,6 +387,8 @@ impl Rows {
 pub(super) struct Cache {
     width: u16,
     theme: Option<TranscriptTheme>,
+    links: super::Links,
+    images: super::ImageDisplay,
     pieces: HashMap<Key, (Piece, Rendered)>,
     /// The pieces of the last `rows` call, in order. They are the window's
     /// pieces until something changes, which clears `cached_width`.
@@ -826,9 +835,19 @@ impl Transcript {
             after_row: false,
         };
         let mut turns = super::Turns::new(self.earlier_history);
+        let mut turn = TurnNotices {
+            tainted: self.earlier_history,
+            ..TurnNotices::default()
+        };
         for (entry_index, entry) in self.entries.iter().enumerate() {
             for label in turns.before(&entry.turn) {
                 grouping.push(Piece::Label(label));
+            }
+            if matches!(entry.turn, super::TurnMark::User) {
+                turn = TurnNotices {
+                    request: entry.request_text(),
+                    ..TurnNotices::default()
+                };
             }
             if !consumed.contains(&entry_index) {
                 if matches!(
@@ -866,6 +885,18 @@ impl Transcript {
                         absorb: false,
                         levels: entry.levels(&display),
                     });
+                }
+                let security = self.security_notices(
+                    entry,
+                    |section| {
+                        results
+                            .get(&(entry_index, section))
+                            .map(|&index| &self.entries[index])
+                    },
+                    &mut turn,
+                );
+                if !security.is_empty() {
+                    grouping.push(Piece::Security(security));
                 }
             }
             if let Some(label) = turns.after(&entry.turn) {
@@ -1020,10 +1051,16 @@ impl Transcript {
     /// more than `MAX_ROWS` rows: `rows` would drop every row of the pieces
     /// before those, so they are neither drawn nor kept.
     pub(super) fn assemble(&mut self, pieces: &[Piece], width: u16, rows: &mut Rows) {
-        if self.cache.width != width || self.cache.theme != Some(self.theme) {
+        if self.cache.width != width
+            || self.cache.theme != Some(self.theme)
+            || self.cache.links != self.links
+            || self.cache.images != self.images.display
+        {
             self.cache.pieces.clear();
             self.cache.width = width;
             self.cache.theme = Some(self.theme);
+            self.cache.links = self.links.clone();
+            self.cache.images = self.images.display;
         }
         let index = self.entry_index();
         let mut cache = std::mem::take(&mut self.cache.pieces);
@@ -1043,7 +1080,7 @@ impl Transcript {
             }
             let rendered = match piece.key() {
                 None => {
-                    let mut notices = Rows::new(self.theme);
+                    let mut notices = self.new_rows();
                     match piece {
                         Piece::Notices(after, place) => {
                             self.render_notices(&mut notices, width, |notice| {
@@ -1051,6 +1088,9 @@ impl Transcript {
                             });
                         }
                         Piece::Label(text) => super::turn_label(&mut notices, text, width),
+                        Piece::Security(texts) => {
+                            Transcript::render_security(&mut notices, width, texts);
+                        }
                         _ => {}
                     }
                     notices.into_rendered()
@@ -1121,7 +1161,9 @@ impl Transcript {
                     })
                     .is_some_and(|mail| mail.from().is_some_and(|from| agents.contains(&from)));
             }
-            Piece::Entry { .. } | Piece::Notices(..) | Piece::Label(_) => return false,
+            Piece::Entry { .. } | Piece::Notices(..) | Piece::Label(_) | Piece::Security(_) => {
+                return false;
+            }
         };
         calls
             .iter()
@@ -1156,7 +1198,7 @@ impl Transcript {
     }
 
     fn render_piece(&self, piece: &Piece, width: u16, index: &HashMap<NodeId, usize>) -> Rendered {
-        let mut rows = Rows::new(self.theme);
+        let mut rows = self.new_rows();
         let display = self.display();
         match piece {
             Piece::Entry { node, absorb, .. } => {
@@ -1197,13 +1239,20 @@ impl Transcript {
                     Piece::Agent { .. } => agent::rows(&mut rows, width, &views),
                     _ => compact::activity(&mut rows, width, &views),
                 }
+                let end = rows.pushed;
+                // A folded call's images show below its row, as below its box.
+                if matches!(piece, Piece::Activity { .. }) {
+                    for view in &views {
+                        super::tool::render_images(&mut rows, width, view.result);
+                    }
+                }
                 // A click opens the row, or closes the group it heads.
                 if let Some(first) = calls.first() {
                     let item = Item::Row {
                         node: first.node,
                         section: first.section,
                     };
-                    rows.region(start..rows.pushed, false, item, *open);
+                    rows.region(start..end, false, item, *open);
                 }
             }
             Piece::Mail {
@@ -1239,7 +1288,7 @@ impl Transcript {
                     }
                 }
             }
-            Piece::Notices(..) | Piece::Label(_) | Piece::Live { .. } => {}
+            Piece::Notices(..) | Piece::Label(_) | Piece::Security(_) | Piece::Live { .. } => {}
         }
         rows.into_rendered()
     }
@@ -1329,7 +1378,7 @@ impl Transcript {
             .chain(calls.iter().filter_map(|call| call.result))
             .filter_map(position)
             .collect();
-        let mut rows = Rows::new(self.theme);
+        let mut rows = self.new_rows();
         let (mut spaced, mut ends_with_row) = (*spaced, false);
         let mut starts = Vec::new();
         for call in calls {
@@ -1365,6 +1414,7 @@ impl Transcript {
             regions: rendered.regions,
             ends_with_row,
             calls: starts,
+            sources: rendered.sources,
         };
         (rendered.rows, overlay)
     }

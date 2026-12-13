@@ -688,6 +688,13 @@ pub fn check_foreign_entries(
             entries.len() as u64,
             checkpoint.system_checkpoint.clone(),
         )?;
+        // An import writes no schema step, so its checkpoint holds the
+        // system prompt as text.
+        if crate::commands::section_blobs(&payload).next().is_some() {
+            return Err(invalid(
+                "the import's checkpoint must hold its system sections as text",
+            ));
+        }
         if validate_record_size_within(&payload, MAX_FOREIGN_PAYLOAD_BYTES).is_err() {
             return Err(invalid(
                 "the import's checkpoint is larger than one journal record holds",

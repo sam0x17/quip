@@ -36,6 +36,7 @@ while IFS= read -r line; do
       *'"type":"cancel"'*)
         printf '{{"type":"error","id":%s,"code":"cancelled","message":"stopped"}}\n' "$id";;
       *'"type":"run_command"'*)
+        printf '%s\n' "$line" >> commands
         case "$mode" in
           undeclared) printf '{{"type":"command_result","id":%s,"output":"","panel":{{"panel":"secret","lines":["x"]}}}}\n' "$id";;
           *) printf '{{"type":"command_result","id":%s,"output":"shown","panel":{{"panel":"summary","lines":["one","two"]}}}}\n' "$id";;
@@ -118,7 +119,7 @@ async fn starts_lazily_dispatches_and_shuts_down_with_a_clean_environment() {
         ContentBlock::Text { text, .. } if text == "first line\n\tsecond line"
     ));
     let reply = session
-        .run_command("show", "", &cancellation)
+        .run_command("show", "", &cancellation, || true)
         .await
         .unwrap();
     assert_eq!(
@@ -126,7 +127,9 @@ async fn starts_lazily_dispatches_and_shuts_down_with_a_clean_environment() {
         Some(PanelOutput::new("summary", ["one", "two"]))
     );
     assert!(matches!(
-        session.run_command("missing", "", &cancellation).await,
+        session
+            .run_command("missing", "", &cancellation, || true)
+            .await,
         Err(ExtensionHostError::NotAdvertised(_))
     ));
     assert!(matches!(
@@ -173,6 +176,68 @@ async fn refusal_happens_before_startup_or_dispatch() {
         Err(ExtensionHostError::NotDispatched)
     ));
     assert_eq!(calls(directory.path()), 0);
+}
+
+/// A command checks access before it starts a process and again before it
+/// is written, so one that starts a new process after the last exited,
+/// while access is withdrawn, never reaches it.
+#[tokio::test]
+async fn a_command_rechecks_access_after_starting_a_process_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let cancellation = Cancellation::new();
+    let mut session = session(directory.path(), "ok", Duration::from_secs(5));
+    let commands = || {
+        fs::read_to_string(directory.path().join("commands"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert!(matches!(
+        session
+            .run_command("show", "", &cancellation, || false)
+            .await,
+        Err(ExtensionHostError::Disabled)
+    ));
+    assert!(pids(directory.path()).is_empty());
+
+    // The process exits while idle; the next command starts another, and
+    // access withdrawn while it starts refuses the command.
+    session.start(&cancellation).await.unwrap();
+    let first = pids(directory.path())[0];
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(first).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while session.is_running() {
+        assert!(std::time::Instant::now() < deadline, "the process exited");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let checks = std::cell::Cell::new(0);
+    let refused = session
+        .run_command("show", "", &cancellation, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(ExtensionHostError::Disabled)),
+        "{refused:?}"
+    );
+    assert_eq!(checks.get(), 2);
+    assert_eq!(pids(directory.path()).len(), 2, "a new process started");
+    assert_eq!(commands(), 0);
+
+    // With access, the new process runs it.
+    let reply = session
+        .run_command("show", "", &cancellation, || true)
+        .await
+        .unwrap();
+    assert_eq!(reply.output, "shown");
+    assert_eq!(commands(), 1);
+    assert_eq!(pids(directory.path()).len(), 2);
+    session.shutdown().await;
 }
 
 #[tokio::test]
@@ -279,7 +344,7 @@ async fn undeclared_panels_and_bad_handshakes_are_rejected() {
     let cancellation = Cancellation::new();
     let mut session = session(directory.path(), "undeclared", Duration::from_secs(5));
     let error = session
-        .run_command("show", "", &cancellation)
+        .run_command("show", "", &cancellation, || true)
         .await
         .unwrap_err();
     assert!(
@@ -335,6 +400,25 @@ fn write_extension(path: &Path, mode: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Starts an extension whose script the test just wrote, again after a short
+/// wait while Linux reports it busy. Another test's fork can hold the
+/// script's write descriptor until that child execs, so a script written
+/// moments before can fail to start with `ExecutableFileBusy`.
+async fn start_written(session: &mut ExtensionSession, cancellation: &Cancellation) {
+    for attempt in 1..=20u64 {
+        match session.start(cancellation).await {
+            Err(ExtensionHostError::Spawn(std::io::ErrorKind::ExecutableFileBusy)) => {
+                tokio::time::sleep(Duration::from_millis(10 * attempt)).await;
+            }
+            started => {
+                started.unwrap();
+                return;
+            }
+        }
+    }
+    session.start(cancellation).await.unwrap();
+}
+
 fn checked_launch(directory: &Path, executable: &Path, verify: Vec<LaunchFile>) -> ExtensionLaunch {
     ExtensionLaunch {
         executable: executable.to_path_buf(),
@@ -388,6 +472,8 @@ async fn a_changed_executable_is_refused_before_it_starts() {
     // the file again.
     let current = LaunchFile::digest(&executable, 1 << 20).unwrap();
     let mut session = ExtensionSession::new("fake", launch(vec![current])).unwrap();
+    start_written(&mut session, &cancellation).await;
+    // Starting a running extension again returns its description.
     assert_eq!(
         session.start(&cancellation).await.unwrap().definitions[0].name,
         "ext__fake__echo"
@@ -437,7 +523,7 @@ async fn an_executable_symlink_pointed_elsewhere_is_refused_before_it_starts() {
 
     let mut session =
         ExtensionSession::new("fake", checked_launch(&directory, &executable, verify)).unwrap();
-    session.start(&cancellation).await.unwrap();
+    start_written(&mut session, &cancellation).await;
     assert_eq!(pids(&directory).len(), 1);
     session.shutdown().await;
 

@@ -233,6 +233,47 @@ fn project_layers_apply_from_the_root_marker_down_when_trusted() {
 }
 
 #[test]
+fn mcp_server_names_and_otel_come_from_base_layers_only() {
+    let secret = "quip-sentinel-mcp-token-0001";
+    let tree = Tree::new();
+    tree.dir("/work/repo/.git")
+        .file(
+            "/etc/codex/config.toml",
+            "[mcp_servers.system-docs]\ncommand = \"docs\"\n",
+        )
+        .file(
+            USER,
+            &format!(
+                "[projects.\"/work/repo\"]\ntrust_level = \"trusted\"\n\
+                 [mcp_servers.github]\ncommand = \"gh\"\nenv = {{ TOKEN = \"{secret}\" }}\n\
+                 [mcp_servers.\"files.local\"]\nurl = \"http://127.0.0.1:9\"\n\
+                 [otel]\nlog_user_prompt = true\n"
+            ),
+        )
+        .file(
+            "/work/repo/.codex/config.toml",
+            "[mcp_servers.project-only]\ncommand = \"x\"\n[otel]\n",
+        );
+    let (_, config) = view_in(&tree, "/work/repo");
+    assert!(config.trusted);
+    assert_eq!(
+        config.mcp_server_names(),
+        ["files.local", "github", "system-docs"]
+    );
+    assert_eq!(
+        config.otel_layer().map(|file| file.as_str()),
+        Some("~/.codex/config.toml")
+    );
+    assert!(!format!("{config:?}").contains(secret));
+    // A value of another type is skipped, not refused.
+    let tree = Tree::new();
+    tree.file(USER, "mcp_servers = \"x\"\notel = 1\n");
+    let (_, config) = view_in(&tree, "/work");
+    assert!(config.mcp_server_names().is_empty() && config.otel_layer().is_none());
+    assert_eq!(config.refusal, None);
+}
+
+#[test]
 fn untrusted_project_layers_are_ignored_with_a_notice() {
     let tree = Tree::new();
     tree.dir("/work/repo/.git")

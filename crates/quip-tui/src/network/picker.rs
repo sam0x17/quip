@@ -2,7 +2,10 @@ use super::{Update, Worker, connect, exchange};
 use crate::TuiError;
 use quip_runtime::RuntimeError;
 use quip_types::*;
-use std::{cmp::Reverse, collections::HashMap};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 
 const SESSION_LIMIT: usize = 4096;
 
@@ -56,6 +59,16 @@ impl PickerRow {
             message_count: 0,
             coordination: PickerCoordination::default(),
         }
+    }
+
+    fn show_card(&mut self, card: SessionCard) {
+        self.run = card.active_run;
+        self.goal = card.goal;
+        self.shell = card.shell;
+        self.first_prompt = card.first_prompt;
+        self.message_count = card.message_count;
+        self.coordination.agent = card.agent;
+        self.coordination.mail = card.mail;
     }
 
     pub(crate) fn rank(&self) -> u8 {
@@ -119,6 +132,8 @@ impl Worker {
     pub(super) async fn picker(&mut self) -> Result<(), TuiError> {
         let mut client = connect(&self.paths).await?;
         let mut rows = HashMap::<SessionId, PickerRow>::new();
+        // Persistent chats newest first, the order their cards are read in.
+        let mut listed = Vec::new();
         let mut before = None;
         loop {
             let ServerResult::Sessions(sessions) = exchange(
@@ -137,8 +152,10 @@ impl Worker {
                 id: session.id,
             });
             for session in sessions.into_iter().filter(|session| !session.archived) {
-                rows.entry(session.id)
-                    .or_insert_with(|| PickerRow::new(session));
+                rows.entry(session.id).or_insert_with(|| {
+                    listed.push(session.id);
+                    PickerRow::new(session)
+                });
                 if rows.len() == SESSION_LIMIT {
                     break;
                 }
@@ -157,9 +174,13 @@ impl Worker {
             row.ephemeral = true;
             rows.insert(row.session.id, row);
         }
+        let carded = read_cards(&mut client, &mut rows, listed).await?;
         let mut expired = Vec::new();
         let mut cards = true;
         for row in rows.values_mut() {
+            if carded.contains(&row.session.id) {
+                continue;
+            }
             if cards || row.ephemeral {
                 match exchange(
                     &mut client,
@@ -170,13 +191,7 @@ impl Worker {
                 .await
                 {
                     Ok(ServerResult::SessionCard(card)) => {
-                        row.run = card.active_run;
-                        row.goal = card.goal;
-                        row.shell = card.shell;
-                        row.first_prompt = card.first_prompt;
-                        row.message_count = card.message_count;
-                        row.coordination.agent = card.agent;
-                        row.coordination.mail = card.mail;
+                        row.show_card(card);
                         continue;
                     }
                     Err(TuiError::Runtime(RuntimeError::Remote(error)))
@@ -185,7 +200,9 @@ impl Worker {
                         expired.push(row.session.id);
                         continue;
                     }
-                    Err(error) if row.ephemeral => return Err(error),
+                    // Only a refusal leaves the connection to the reads of
+                    // runs that follow; a reply that never came closed it.
+                    Err(error) if row.ephemeral || !refused(&error) => return Err(error),
                     _ => cards = false,
                 }
             }
@@ -222,6 +239,57 @@ impl Worker {
         self.emit(Update::Picker(rows)).await;
         Ok(())
     }
+}
+
+/// Reads the cards of the persistent chats in `listed`, in that order, up to
+/// [`MAX_SESSION_CARDS`] in one request, and returns the chats it read. A
+/// chat the daemon no longer holds keeps no card. Once the daemon refuses a
+/// request, or its reply is not a card list or reads nothing, the chats not
+/// yet read are left to `GetSessionCard`, one request each, as an older
+/// picker read them all. A request that gets no reply in time, loses its
+/// connection or finds the daemon stopping fails the picker, as a failed
+/// read of the chat list does, since its connection is gone or the daemon
+/// takes no more requests.
+async fn read_cards(
+    client: &mut quip_runtime::Client,
+    rows: &mut HashMap<SessionId, PickerRow>,
+    mut listed: Vec<SessionId>,
+) -> Result<HashSet<SessionId>, TuiError> {
+    listed.retain(|id| rows.get(id).is_some_and(|row| !row.ephemeral));
+    let mut carded = HashSet::new();
+    while !listed.is_empty() {
+        let ids: Vec<_> = listed
+            .drain(..listed.len().min(MAX_SESSION_CARDS))
+            .collect();
+        let (cards, more) =
+            match exchange(client, ClientAction::ListSessionCards { ids: ids.clone() }).await {
+                Ok(ServerResult::SessionCards { cards, more }) => (cards, more),
+                Ok(_) => break,
+                Err(error) if refused(&error) => break,
+                Err(error) => return Err(error),
+            };
+        let later: HashSet<_> = more.into_iter().collect();
+        let (deferred, read): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| later.contains(id));
+        // A reply holds at least its first card, so one that leaves every
+        // chat for later would never end.
+        if read.is_empty() {
+            break;
+        }
+        for entry in cards {
+            if let Some(row) = rows.get_mut(&entry.session_id) {
+                row.show_card(entry.card);
+            }
+        }
+        carded.extend(read);
+        listed.splice(0..0, deferred);
+    }
+    Ok(carded)
+}
+
+/// Whether the daemon answered `error` and still takes requests on the
+/// connection: a refusal, but not that of a daemon draining to stop.
+fn refused(error: &TuiError) -> bool {
+    matches!(error, TuiError::Runtime(RuntimeError::Remote(error)) if !is_shutdown_refusal(error))
 }
 
 fn summarize_agents(rows: &mut HashMap<SessionId, PickerRow>) {

@@ -21,8 +21,8 @@ use quip_external_session::{
     claude::{
         self,
         write::{
-            AssistantBlock, Entry, Entrypoint, SessionHeader, StopReason, ToolResultContent,
-            UserBlock, derived_identity, render,
+            AssistantBlock, Entry, Entrypoint, SessionHeader, SingleText, StopReason,
+            ToolResultContent, UserBlock, derived_identity, render,
         },
     },
     fs::{Created, create_new},
@@ -1220,6 +1220,7 @@ fn structured_session(root: &Root) -> PathBuf {
         version: Some("2.1.340".to_owned()),
         git_branch: None,
         entrypoint: Entrypoint::Cli,
+        single_text: SingleText::String,
         title: Some("Gate structured session".to_owned()),
         started_at_ms: 1_764_583_200_000,
         ids,

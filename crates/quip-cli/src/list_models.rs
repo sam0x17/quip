@@ -9,7 +9,9 @@ use quip_runtime::{
     model_select::{NO_MODELS, locale_compare},
     settings::{SettingsError, SettingsStore},
 };
-use quip_types::{ChatModel, ClientAction, ReasoningLevel, ServerResult, fuzzy::fuzzy_filter};
+use quip_types::{
+    ChatModel, ChatModelCatalog, ClientAction, ReasoningLevel, ServerResult, fuzzy::fuzzy_filter,
+};
 use std::{
     io::{self, Write},
     time::Duration,
@@ -42,17 +44,23 @@ pub async fn run(paths: &RuntimePaths, setup: &ChatSetup, search: Option<&str>, 
     // Claude's and Codex's rows are what a chat started here would list
     // (EP §6.1).
     let claude = provider_cli::flags_claude(paths);
-    let models = provider_cli::with_claude(models, claude.as_ref());
     let codex = provider_cli::flags_codex(paths);
-    let models = provider_cli::with_codex(models, codex.as_ref());
+    let catalog = provider_cli::with_providers(
+        ChatModelCatalog {
+            models,
+            default_model: None,
+        },
+        claude.as_ref(),
+        codex.as_ref(),
+    );
     let setup = ChatSetup {
         models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
         ..setup.clone()
     };
-    let (_, resolved) = chat_setup::resolve(&setup, &models);
+    let (_, resolved) = chat_setup::resolve(&setup, &catalog);
     warnings.extend(resolved);
     diagnostics::print(&warnings);
-    let table = render(models, search);
+    let table = render(catalog.models, search);
     // A reader that hangs up early, such as `head`, is not an error.
     let _ = if print_mode {
         io::stderr().lock().write_all(table.as_bytes())
@@ -94,7 +102,7 @@ async fn daemon_models(paths: &RuntimePaths) -> Result<Option<Vec<ChatModel>>, S
 fn settings_models(paths: &RuntimePaths) -> (Vec<ChatModel>, Option<Diagnostic>) {
     let catalog = SettingsStore::open(&paths.config)
         .and_then(|store| store.load())
-        .and_then(|snapshot| snapshot.settings.chat_model_catalog(&paths.state));
+        .and_then(|snapshot| snapshot.settings.chat_model_catalog(paths));
     match catalog {
         Ok(catalog) => (catalog.models, None),
         Err(SettingsError::Missing) => (Vec::new(), None),

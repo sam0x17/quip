@@ -261,12 +261,32 @@ pub(super) fn completion(assessment: &str, checks: &[&str]) -> String {
 
 #[tokio::test]
 async fn session_card_prefers_the_active_goal_then_the_latest_finished_goal() {
+    /// The card's goal, which the picker's request for many cards reads the
+    /// same way.
     async fn card(client: &mut Client, session_id: SessionId) -> Option<GoalCard> {
         let ServerResult::SessionCard(card) =
             ask(client, ClientAction::GetSessionCard { session_id }).await
         else {
             panic!("expected session card");
         };
+        let ServerResult::SessionCards { cards, more } = ask(
+            client,
+            ClientAction::ListSessionCards {
+                ids: vec![session_id],
+            },
+        )
+        .await
+        else {
+            panic!("expected session cards");
+        };
+        assert!(more.is_empty());
+        assert_eq!(
+            cards,
+            [SessionCardEntry {
+                session_id,
+                card: card.clone()
+            }]
+        );
         card.goal
     }
 
@@ -378,5 +398,245 @@ async fn a_file_change_keeps_work_moving_and_requires_a_real_verification_receip
     .await;
     let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
     assert_eq!(waiting.work_items[0].consecutive_unchanged, 1);
+    daemon.stop().await;
+}
+
+/// Answers a model request with an error status and an OpenAI-style error
+/// body.
+async fn refuse(stream: &mut TcpStream, status: &str, kind: &str, message: &str) {
+    let body = json!({"error": {"message": message, "type": kind}}).to_string();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    bounded(stream.write_all(response.as_bytes()))
+        .await
+        .unwrap();
+    bounded(stream.shutdown()).await.unwrap();
+}
+
+pub(super) async fn unavailable(stream: &mut TcpStream) {
+    refuse(
+        stream,
+        "503 Service Unavailable",
+        "server_error",
+        "The server is busy; try again shortly.",
+    )
+    .await;
+}
+
+/// With retries off, a backend that keeps answering 503 costs a goal one
+/// request per attempt: each failed attempt is an attempt without progress
+/// under the goal's 1 s and 5 s backoff, and the third blocks the goal with
+/// the failure in its reason, not at once as a dependency.
+#[tokio::test]
+async fn a_goal_whose_model_keeps_failing_transiently_backs_off_then_blocks() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+
+    for unchanged in 1..=2 {
+        let (mut call, _) = request(&listener).await;
+        unavailable(&mut call).await;
+        let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+        assert!(waiting.reason.as_deref().unwrap().contains("Backoff"));
+        let item = &waiting.work_items[0];
+        assert_eq!(item.consecutive_unchanged, unchanged);
+        assert!(item.eligible_at.is_some());
+        let failure = item.last_failure.as_deref().unwrap();
+        assert!(failure.contains("try again shortly"), "{failure}");
+    }
+    let (mut call, _) = request(&listener).await;
+    unavailable(&mut call).await;
+    let blocked = await_status(&mut client, session.id, goal, GoalStatusKind::Blocked).await;
+    assert_eq!(blocked.work_items[0].consecutive_unchanged, 3);
+    let reason = blocked.reason.unwrap();
+    assert!(reason.contains("NoProgress"), "{reason}");
+    assert!(reason.contains("; last model failure: "), "{reason}");
+    assert!(reason.contains("try again shortly"), "{reason}");
+
+    // The run keeps the typed record of its final transient failure.
+    let runs = ask(
+        &mut client,
+        ClientAction::ListRuns {
+            session_id: Some(session.id),
+            after: None,
+            limit: 8,
+        },
+    )
+    .await;
+    let ServerResult::Runs(runs) = runs else {
+        panic!("expected runs");
+    };
+    assert_eq!(runs.len(), 1, "every attempt resumes the one goal run");
+    let retry = runs[0].model_retry.clone().unwrap();
+    assert_eq!(
+        retry.status,
+        ModelRetryStatus::Failed {
+            final_transient: true
+        }
+    );
+    assert_eq!(retry.attempt, 0);
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err(),
+        "a blocked goal sends no fourth request"
+    );
+    daemon.stop().await;
+}
+
+/// A file the attempt wrote before its model request failed is progress:
+/// the streak and the last failure start again, and the goal goes on at
+/// once.
+#[tokio::test]
+async fn a_file_write_before_a_transient_failure_resets_the_goal_streak() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+
+    let (mut call, _) = request(&listener).await;
+    unavailable(&mut call).await;
+    let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 1);
+    assert!(waiting.work_items[0].last_failure.is_some());
+
+    let (mut call, _) = request(&listener).await;
+    reply(
+        &mut call,
+        &tool(
+            "write-fixture",
+            "write",
+            json!({"path": "summary.txt", "content": "The result was 42."}),
+        ),
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    unavailable(&mut call).await;
+
+    let (mut followup, _) = request(&listener).await;
+    let continued = view(&mut client, session.id, goal).await;
+    assert_eq!(continued.record.checkpoint.status, GoalStatusKind::Running);
+    assert_eq!(continued.work_items[0].consecutive_unchanged, 0);
+    assert_eq!(continued.work_items[0].last_failure, None);
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("summary.txt")).unwrap(),
+        "The result was 42."
+    );
+    unavailable(&mut followup).await;
+    let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 1);
+    daemon.stop().await;
+}
+
+/// A refused credential is not transient: the goal blocks on it at once
+/// after one request, as before, and charges nothing.
+#[tokio::test]
+async fn a_refused_credential_still_blocks_the_goal_at_once() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+
+    let (mut call, _) = request(&listener).await;
+    refuse(
+        &mut call,
+        "401 Unauthorized",
+        "invalid_request_error",
+        "Incorrect API key provided.",
+    )
+    .await;
+    let blocked = await_status(&mut client, session.id, goal, GoalStatusKind::Blocked).await;
+    let reason = blocked.reason.unwrap();
+    assert!(reason.contains("Dependency"), "{reason}");
+    assert!(!reason.contains("last model failure"), "{reason}");
+    assert_eq!(blocked.work_items[0].consecutive_unchanged, 0);
+    assert_eq!(blocked.work_items[0].last_failure, None);
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    daemon.stop().await;
+}
+
+/// With retries on, the retries inside a goal attempt are not attempts: a
+/// backend that keeps answering 503 costs each attempt one request and two
+/// retries, so the goal makes nine requests, under its 1 s and 5 s backoff
+/// between attempts, before it blocks with the last failure and how often
+/// it was retried.
+#[tokio::test]
+async fn with_retries_on_a_goal_whose_model_keeps_failing_makes_nine_requests() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = retry::start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+
+    for unchanged in 1..=3 {
+        for _ in 0..3 {
+            let (mut call, _) = request(&listener).await;
+            unavailable(&mut call).await;
+        }
+        let status = if unchanged < 3 {
+            GoalStatusKind::Waiting
+        } else {
+            GoalStatusKind::Blocked
+        };
+        let view = await_status(&mut client, session.id, goal, status).await;
+        let item = &view.work_items[0];
+        assert_eq!(item.consecutive_unchanged, unchanged);
+        let failure = item.last_failure.as_deref().unwrap();
+        assert!(failure.contains("try again shortly"), "{failure}");
+        assert!(failure.ends_with(" (after 2 retries)"), "{failure}");
+        if status == GoalStatusKind::Blocked {
+            let reason = view.reason.unwrap();
+            assert!(reason.contains("NoProgress"), "{reason}");
+            assert!(reason.contains("(after 2 retries)"), "{reason}");
+        }
+    }
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err(),
+        "a blocked goal sends no tenth request"
+    );
+    daemon.stop().await;
+}
+
+/// A retry that succeeds inside a goal attempt leaves no trace in the
+/// goal's accounting: the attempt counts once, by what its answer did, and
+/// carries no model failure.
+#[tokio::test]
+async fn a_retry_that_succeeds_inside_a_goal_attempt_is_not_an_attempt() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = retry::start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+
+    let (mut call, _) = request(&listener).await;
+    unavailable(&mut call).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "All done.").await;
+    let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    let item = &waiting.work_items[0];
+    assert_eq!(item.consecutive_unchanged, 1);
+    assert_eq!(item.last_failure, None);
     daemon.stop().await;
 }

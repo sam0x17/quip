@@ -1,10 +1,10 @@
 use crate::{
-    BlobStore, GOAL_STATE_MEDIA_TYPE, LegacyImportRequest, PreparedImport, Store, StoreError,
-    schema,
+    BlobStore, GOAL_STATE_MEDIA_TYPE, LegacyImportRequest, PreparedImport, Result, Store,
+    StoreError, schema,
 };
 use quip_types::{
-    BlobRef, BranchId, Command, CommandId, CommandRequest, GoalCheckpoint, GoalId, GoalSlot,
-    GoalStatusKind, SessionId,
+    BlobRef, BranchId, Command, CommandId, CommandRequest, CompactionRequest, GoalCheckpoint,
+    GoalId, GoalSlot, GoalStatusKind, Message, NodeId, NodePayload, Role, SessionId, SystemPatch,
 };
 use rusqlite::Connection;
 use std::{
@@ -311,6 +311,7 @@ fn create_session() -> (SessionId, CommandRequest) {
         cwd: "/tmp".into(),
         name: "WAL receipt".into(),
         environment: None,
+        tools: None,
     });
     (id, request)
 }
@@ -404,4 +405,95 @@ fn a_refused_change_of_an_import_record_is_reported_in_quips_words() {
             .unwrap_err(),
     );
     assert_eq!(error.to_string(), "database error: no such table: missing");
+}
+
+fn section_blob(blobs: &BlobStore, text: &str) -> BlobRef {
+    blobs
+        .put(
+            text.as_bytes(),
+            quip_types::SECTION_MEDIA_TYPE,
+            quip_types::MAX_SECTION_BLOB_BYTES as u64,
+        )
+        .unwrap()
+}
+
+fn append(store: &mut Store, session: SessionId, payload: NodePayload, now: u64) -> Result<()> {
+    let session = store.get_session(session).unwrap();
+    let branch = store.get_branch(session.active_branch).unwrap();
+    store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: session.id,
+                branch_id: branch.id,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload,
+                lease: None,
+                consume_mail: None,
+            }),
+            now,
+        )
+        .map(|_| ())
+}
+
+/// A compaction checkpoint that keeps a blob section's reference takes the
+/// step as a system patch does.
+#[test]
+fn a_checkpoint_with_a_blob_section_takes_the_system_blobs_step() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.path().join("journal.sqlite3");
+    let blobs = BlobStore::open(directory.path().join("blobs")).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    let (session, request) = create_session();
+    store.execute(&request, 1).unwrap();
+    append(
+        &mut store,
+        session,
+        NodePayload::Message(Message::text(Role::User, "history")),
+        2,
+    )
+    .unwrap();
+    let before = version(&store.connection);
+    let request = CompactionRequest {
+        id: CommandId::new(),
+        session_id: session,
+        expected_revision: 0,
+        expected_context_revision: 1,
+        summary_node_id: NodeId::new(),
+        instructions: None,
+    };
+    store.prepare_compaction(&request).unwrap();
+    let checkpoint = NodePayload::Compaction {
+        summary: "So far".into(),
+        first_kept: None,
+        source_revision: 1,
+        system_checkpoint: SystemPatch {
+            sections: vec![(
+                "rules".into(),
+                Some(quip_types::SectionText::Blob {
+                    blob: section_blob(&blobs, "large rules"),
+                }),
+            )],
+            ..SystemPatch::default()
+        },
+        controller_notes: None,
+    };
+    assert!(matches!(
+        store
+            .commit_compaction(&request, Some(checkpoint), 3)
+            .unwrap(),
+        quip_types::CompactionStatus::Completed(_)
+    ));
+    assert_eq!(
+        version(&store.connection),
+        schema::SYSTEM_BLOBS_SCHEMA_VERSION
+    );
+    assert!(
+        backups(directory.path())[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!("journal.sqlite3.pre-v{before}-"))
+    );
 }

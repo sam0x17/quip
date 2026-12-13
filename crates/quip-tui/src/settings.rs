@@ -41,6 +41,9 @@ pub struct Draft {
     pub thinking_default: Option<quip_types::ThinkingLevel>,
     /// `[goals]`: whether goals resume after a daemon restart.
     pub goals: quip_types::GoalPreferences,
+    /// `[retry] enabled`: whether a run retries a model request that failed
+    /// transiently. The retry counts and delays stay in the settings file.
+    pub auto_retry: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,6 +129,132 @@ pub struct InstanceRow {
 pub struct ModelSummary {
     pub id: &'static str,
     pub name: &'static str,
+    /// Its files are installed and verified, so the managed engine can
+    /// serve it. The Model row marks the others "Install it from /model".
+    pub installed: bool,
+}
+
+/// The curated models `/model` lists beside the daemon's own, from
+/// [`Source::model_catalog`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelCatalog {
+    /// Quip manages the inference engine, or none is set up yet: every
+    /// curated model offered on this platform.
+    Managed(CuratedModels),
+    /// The saved settings name an inference server Quip does not manage,
+    /// which serves its own models.
+    ExternalEndpoint,
+}
+
+/// The curated models for this platform, in catalog order, and how one
+/// becomes the model every chat uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CuratedModels {
+    pub models: Vec<CatalogModel>,
+    pub switch: ModelSwitch,
+}
+
+/// How a curated model becomes the model every chat uses, which depends on
+/// the engine the saved settings choose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelSwitch {
+    /// Choosing a downloaded model in `/settings` on the Model row switches
+    /// to it, as llama.cpp on Linux does; `/settings` refuses files that are
+    /// not verified.
+    Settings,
+    /// Choosing an installed model in `/settings` on the Model row makes it
+    /// every chat's default from its next turn, without a restart, as
+    /// managed oMLX on Apple Silicon does. `/settings` offers only installed
+    /// models; `/model` installs the others.
+    SettingsNextTurn,
+    /// No managed engine is set up, or an inference server Quip does not
+    /// manage is: each model's [`CatalogModel::setup`] command sets up the
+    /// managed engine with it.
+    Setup,
+    /// The settings could not be read, so no model's state is known.
+    UnreadableSettings {
+        /// Short and terminal-safe, such as `settings.toml is invalid`.
+        reason: String,
+        /// The command that says what to fix, such as `quip doctor`.
+        doctor: String,
+    },
+}
+
+/// One curated model for this platform and whether its files are on this
+/// host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogModel {
+    /// The catalog ID `quip model download` takes, such as `qwen4-standard`.
+    pub id: String,
+    /// Such as `Qwen4 35B A3B Standard (8-bit)`.
+    pub name: String,
+    /// The platform download's size, such as `62.1 GB`.
+    pub size: String,
+    pub state: CatalogModelState,
+    /// The command that downloads and verifies it, such as
+    /// `quip model download qwen4-standard`, with `--config-dir` when the
+    /// chat's config directory is not the default one.
+    pub download: String,
+    /// The command that sets up the managed engine with it, such as
+    /// `quip setup --model qwen4-standard`.
+    pub setup: String,
+    /// What `/model`'s install confirmation shows of it.
+    pub install: InstallFacts,
+}
+
+/// What `/model`'s install confirmation shows of a curated model, read with
+/// its state from the catalog, the settings and the file system.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstallFacts {
+    /// The Hugging Face repository its files come from.
+    pub repository: String,
+    /// The pinned commit of that repository.
+    pub revision: String,
+    /// Every file of the platform's download.
+    pub total_bytes: u64,
+    /// The bytes already at the destination, which an install keeps:
+    /// verified files and partial ones. `None` when they could not be
+    /// counted.
+    pub present_bytes: Option<u64>,
+    /// Where the files go: the model's saved location. `None` when the
+    /// settings that say so cannot be read.
+    pub destination: Option<PathBuf>,
+    /// The bytes free on the file system that holds the destination, or
+    /// its nearest existing parent. `None` when they could not be read.
+    pub free_bytes: Option<u64>,
+    /// The bytes the Quip service keeps free there beyond what a download
+    /// writes.
+    pub margin_bytes: u64,
+    /// The model's license, when the catalog names one.
+    pub license: Option<String>,
+    /// The quantization the platform downloads, where it offers only one,
+    /// as Linux offers `Q3_K_M`.
+    pub quantization: Option<String>,
+    /// The saved settings run this model, so it is every chat's default.
+    pub configured: bool,
+}
+
+/// Where a curated model's files stand, as `quip model download` and the
+/// daemon judge them: from the verification receipt and the files' metadata,
+/// never by hashing them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogModelState {
+    /// The files match their verification receipt.
+    Installed,
+    /// No file of the model is in its directory yet.
+    NotDownloaded,
+    /// A download stopped part way: the bytes present, such as `12.3 GB`.
+    Partial(String),
+    /// Every file is present at its pinned size, but no receipt matches
+    /// them, as after a restore from a backup: verifying them needs no
+    /// download.
+    Unverified,
+    /// Its directory has nothing yet, but the earlier install has its files,
+    /// which `/settings` and `quip setup` verify and reuse.
+    EarlierInstall,
+    /// Its directory or the settings could not be read: a short reason,
+    /// such as `permission denied`.
+    Unknown(String),
 }
 
 /// What `quip probe --instances-only` decides for the saved settings
@@ -151,6 +280,12 @@ pub trait Source: Send + Sync {
 
     fn external_editor(&self, _paths: &RuntimePaths) -> Result<Option<String>, String> {
         Ok(None)
+    }
+
+    /// `[security]` as settings.toml has it now; `None` when it cannot be
+    /// read, which keeps the transcript's current choice.
+    fn security(&self, _paths: &RuntimePaths) -> Option<quip_types::SecurityPreferences> {
+        None
     }
 
     /// The source revision of the running Quip build, when its installation
@@ -213,6 +348,15 @@ pub trait Source: Send + Sync {
         _enabled: bool,
     ) -> Result<Revision, String> {
         Err("Global settings are unavailable.".into())
+    }
+
+    /// The curated models for `/model`'s Installed and Available sections,
+    /// or `None` when this host offers none, such as on a platform without a
+    /// managed engine. It reads receipts and file metadata only and never
+    /// fails: what it cannot read is a model's state. Blocking: call it off
+    /// the UI thread.
+    fn model_catalog(&self, _paths: &RuntimePaths) -> Option<ModelCatalog> {
+        None
     }
 
     /// The agent permissions the saved settings allow now, as the daemon
@@ -399,6 +543,9 @@ pub struct Preferences {
     pub images: quip_types::ImagePreferences,
     pub context: quip_types::ContextPreferences,
     pub thinking: quip_types::ThinkingPreferences,
+    /// The fallback for a folder no trust decision covers, which `/settings`
+    /// shows and saves; the daemon reads it at each trust check.
+    pub default_project_trust: quip_types::DefaultProjectTrust,
 }
 
 pub trait Session: Send + Sync {

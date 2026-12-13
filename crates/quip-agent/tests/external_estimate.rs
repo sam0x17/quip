@@ -15,17 +15,15 @@ fn projection(messages: Vec<Message>) -> NativeProjection {
         sources: Vec::new(),
         messages,
         checkpoint_summary: None,
-        system: SystemState {
-            content: "You are Quip.".into(),
-            sections: Vec::new(),
-            tools: Vec::new(),
-        },
+        system: SystemState::new("You are Quip.", Vec::new(), Vec::new()),
         tool_groups: Vec::new(),
         issues: Vec::new(),
         unread_mail: None,
         excerpted_mail: None,
         import_notices: Vec::new(),
         import_ends: Vec::new(),
+        provenance: Vec::new(),
+        mail_bodies: Default::default(),
     }
 }
 

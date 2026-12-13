@@ -14,8 +14,17 @@
 //! it may be either a user or an assistant entry.
 //!
 //! Interchange exports use only text blocks. The structured blocks (tool
-//! calls and results, signed thinking, images) are here so a model transport
-//! that resumes a temporary session can use the same writer.
+//! calls and results, signed thinking, images), the attachment lines that
+//! may open a session and [`SingleText::Block`] are here so a model
+//! transport that resumes a temporary session can use the same writer.
+//!
+//! A text block that is empty or only whitespace is refused wherever it
+//! would be written, inside a tool result too: Claude Code drops such blocks
+//! or rewrites the message, so the file and the request built from it would
+//! disagree. A tool result's one text written as a string may be empty,
+//! which Claude Code sends unchanged. An assistant entry that holds only
+//! thinking is refused for the same reason: Claude Code drops the turn and
+//! merges the user entries around it.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -35,6 +44,8 @@ pub struct SessionHeader {
     pub version: Option<String>,
     pub git_branch: Option<String>,
     pub entrypoint: Entrypoint,
+    /// How a user entry or tool result holding one text is written.
+    pub single_text: SingleText,
     /// Written as a `custom-title` line.
     pub title: Option<String>,
     /// Milliseconds after the Unix epoch. Chain line `n` (from 1) is stamped
@@ -58,6 +69,21 @@ impl Entrypoint {
             Self::SdkCli => "sdk-cli",
         }
     }
+}
+
+/// How a user entry, or a tool result, that holds exactly one text is
+/// written. Any other content is a block list either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SingleText {
+    /// As a JSON string, the way Claude Code records a typed prompt.
+    #[default]
+    String,
+    /// As a list holding one text block, so every user message and every
+    /// tool result is a block list. Claude Code sends content as the file
+    /// holds it, so a transport whose requests carry block lists needs this
+    /// for a resumed request to match the one that first carried the
+    /// message.
+    Block,
 }
 
 /// Where line uuids and message ids come from.
@@ -93,6 +119,51 @@ pub enum Entry {
     CompactSummary {
         text: String,
     },
+    /// A `type:"attachment"` line. Attachments may only open a session,
+    /// before its first message, and so never come with a compact pair.
+    Attachment(AttachmentLine),
+}
+
+/// An attachment line. Claude Code joins the rendered text of the
+/// attachment lines that open a session into one system message after the
+/// first user message, and compares each object with what it would compute
+/// itself, adding a notice of the change when they differ.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentLine {
+    /// The `attachment` object, written as given. It must be a JSON object;
+    /// the writer reads nothing in it.
+    pub object: Value,
+    /// Written as `rendered: [{"content": …}]` with `renderedRole:
+    /// "system"`. It must say something: an empty `<system-reminder>`
+    /// wrapper moves into the first user message, and a blank one turns that
+    /// message into a block list.
+    pub rendered: String,
+}
+
+const REMINDER_OPEN: &str = "<system-reminder>";
+const REMINDER_CLOSE: &str = "</system-reminder>";
+
+impl AttachmentLine {
+    /// An attachment whose rendered content is `text` in Claude Code's
+    /// `<system-reminder>` wrapper, the way Claude Code writes its own.
+    pub fn reminder(object: Value, text: &str) -> Self {
+        Self {
+            object,
+            rendered: format!("{REMINDER_OPEN}\n{text}\n{REMINDER_CLOSE}"),
+        }
+    }
+
+    /// Empty, only whitespace, or a `<system-reminder>` wrapper holding
+    /// only whitespace.
+    fn says_nothing(&self) -> bool {
+        let trimmed = self.rendered.trim();
+        trimmed
+            .strip_prefix(REMINDER_OPEN)
+            .and_then(|rest| rest.strip_suffix(REMINDER_CLOSE))
+            .unwrap_or(trimmed)
+            .trim()
+            .is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,7 +273,10 @@ pub struct RenderedSession {
     pub leaf_uuid: Uuid,
     /// Lines written, the title line included.
     pub lines: usize,
-    /// Each entry's line uuid, in entry order.
+    /// Each entry's line uuid, one per entry in entry order, attachments
+    /// included. With two or more entries, `entry_uuids[len - 2]` names the
+    /// line before the last, where `--resume-session-at` cuts a session
+    /// whose last entry is also sent as the next request.
     pub entry_uuids: Vec<Uuid>,
 }
 
@@ -227,10 +301,19 @@ pub enum WriteError {
     NotAlternating { entry: usize },
     /// An entry with no blocks.
     EmptyEntry { entry: usize },
-    /// A text block, or a summary, that is empty or only whitespace.
+    /// An assistant entry with no text or tool call, only thinking or
+    /// redacted thinking. Claude Code drops such a turn and merges its
+    /// neighbours.
+    ThinkingOnly { entry: usize },
+    /// A text block, or a summary, that is empty or only whitespace. For a
+    /// text inside a tool result, `block` is the tool result's index.
     EmptyText { entry: usize, block: usize },
     /// An image with no data.
     EmptyImage { entry: usize, block: usize },
+    /// A thinking block with an empty signature, or redacted thinking with
+    /// no data. The API can't verify it, and on that error Claude Code
+    /// strips every thinking block and sends the request again unseen.
+    UnsignedThinking { entry: usize, block: usize },
     /// An id that does not match `^[A-Za-z0-9_-]{1,128}$`.
     BadId { entry: usize, block: usize },
     /// A tool call id used twice in the session.
@@ -246,6 +329,12 @@ pub enum WriteError {
     ResultWithoutCall { entry: usize, block: usize },
     /// A result after a text or image block of the same entry.
     ResultNotLeading { entry: usize, block: usize },
+    /// An attachment after a message or a compact line.
+    MisplacedAttachment { entry: usize },
+    /// An attachment whose rendered text says nothing.
+    EmptyAttachment { entry: usize },
+    /// An attachment whose object is not a JSON object.
+    AttachmentNotObject { entry: usize },
 }
 
 impl fmt::Display for WriteError {
@@ -281,12 +370,20 @@ impl fmt::Display for WriteError {
                 )
             }
             Self::EmptyEntry { entry } => write!(f, "entry {entry}: no content blocks"),
+            Self::ThinkingOnly { entry } => write!(
+                f,
+                "entry {entry}: an assistant entry needs a text or a tool call, not only thinking"
+            ),
             Self::EmptyText { entry, block } => {
                 write!(f, "entry {entry}, block {block}: empty text")
             }
             Self::EmptyImage { entry, block } => {
                 write!(f, "entry {entry}, block {block}: empty image data")
             }
+            Self::UnsignedThinking { entry, block } => write!(
+                f,
+                "entry {entry}, block {block}: thinking needs its signature, redacted thinking its data"
+            ),
             Self::BadId { entry, block } => write!(
                 f,
                 "entry {entry}, block {block}: an id must be 1 to 128 letters, digits, '_' or '-'"
@@ -318,6 +415,16 @@ impl fmt::Display for WriteError {
                 f,
                 "entry {entry}, block {block}: tool results must come before other blocks"
             ),
+            Self::MisplacedAttachment { entry } => write!(
+                f,
+                "entry {entry}: attachments can only come before the first message"
+            ),
+            Self::EmptyAttachment { entry } => {
+                write!(f, "entry {entry}: an attachment has no rendered text")
+            }
+            Self::AttachmentNotObject { entry } => {
+                write!(f, "entry {entry}: an attachment must be a JSON object")
+            }
         }
     }
 }
@@ -398,6 +505,9 @@ pub fn render(header: &SessionHeader, entries: &[Entry]) -> Result<RenderedSessi
             compact_metadata: None,
             is_compact_summary: None,
             is_visible_in_transcript_only: None,
+            attachment: None,
+            rendered: None,
+            rendered_role: None,
             uuid: &uuid_text,
             parent_uuid: parent_text.as_deref(),
             session_id: &session_id,
@@ -433,8 +543,16 @@ pub fn render(header: &SessionHeader, entries: &[Entry]) -> Result<RenderedSessi
             Entry::User(blocks) => {
                 line.message = Some(Message::User {
                     role: "user",
-                    content: user_content(blocks),
+                    content: user_content(blocks, header.single_text),
                 });
+            }
+            Entry::Attachment(attachment) => {
+                line.kind = "attachment";
+                line.attachment = Some(&attachment.object);
+                line.rendered = Some([RenderedPart {
+                    content: &attachment.rendered,
+                }]);
+                line.rendered_role = Some("system");
             }
             Entry::Assistant {
                 message_id,
@@ -474,7 +592,24 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
     if header.cwd.is_empty() || !header.cwd.starts_with('/') {
         return Err(WriteError::CwdNotAbsolute);
     }
-    let mut start = 0;
+    // Attachments open the session; one anywhere else is refused below.
+    let attachments = entries
+        .iter()
+        .take_while(|entry| matches!(entry, Entry::Attachment(_)))
+        .count();
+    for (entry, item) in entries[..attachments].iter().enumerate() {
+        let Entry::Attachment(attachment) = item else {
+            unreachable!()
+        };
+        if !attachment.object.is_object() {
+            return Err(WriteError::AttachmentNotObject { entry });
+        }
+        if attachment.says_nothing() {
+            return Err(WriteError::EmptyAttachment { entry });
+        }
+    }
+    let mut start = attachments;
+    let mut compacted = false;
     if let Some(Entry::CompactBoundary { .. }) = entries.first() {
         match entries.get(1) {
             Some(Entry::CompactSummary { text }) => {
@@ -485,12 +620,14 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
             _ => return Err(WriteError::BoundaryWithoutSummary { entry: 0 }),
         }
         start = 2;
+        compacted = true;
     }
     let mut previous_user = None::<bool>;
     let mut seen_calls: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut open_calls: Option<(usize, Vec<(usize, &str)>)> = None;
     for (entry, item) in entries.iter().enumerate().skip(start) {
         let user = match item {
+            Entry::Attachment(_) => return Err(WriteError::MisplacedAttachment { entry }),
             Entry::CompactBoundary { .. } => return Err(WriteError::MisplacedBoundary { entry }),
             Entry::CompactSummary { .. } => {
                 return Err(WriteError::SummaryWithoutBoundary { entry });
@@ -501,7 +638,7 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
         match previous_user {
             // The compact summary is user content, so a session that opens
             // with the compact pair may continue with either role.
-            None if !user && start == 0 => {
+            None if !user && !compacted => {
                 return Err(WriteError::FirstMessageNotUser { entry });
             }
             Some(previous) if previous == user => {
@@ -550,9 +687,16 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
                                 return Err(WriteError::ResultWithoutCall { entry, block });
                             }
                             answered += 1;
+                            // One text written as a string is not a block.
+                            let as_blocks =
+                                content.len() > 1 || header.single_text == SingleText::Block;
                             for part in content {
                                 match part {
-                                    ToolResultContent::Text(_) => {}
+                                    ToolResultContent::Text(text) => {
+                                        if as_blocks && text.trim().is_empty() {
+                                            return Err(WriteError::EmptyText { entry, block });
+                                        }
+                                    }
                                     ToolResultContent::Image { base64, .. } => {
                                         if base64.is_empty() {
                                             return Err(WriteError::EmptyImage { entry, block });
@@ -591,8 +735,16 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
                                 return Err(WriteError::EmptyText { entry, block });
                             }
                         }
-                        AssistantBlock::Thinking { .. }
-                        | AssistantBlock::RedactedThinking { .. } => {}
+                        AssistantBlock::Thinking { signature, .. } => {
+                            if signature.is_empty() {
+                                return Err(WriteError::UnsignedThinking { entry, block });
+                            }
+                        }
+                        AssistantBlock::RedactedThinking { data } => {
+                            if data.is_empty() {
+                                return Err(WriteError::UnsignedThinking { entry, block });
+                            }
+                        }
                         AssistantBlock::ToolUse { id, name, input } => {
                             if !is_valid_id(id) {
                                 return Err(WriteError::BadId { entry, block });
@@ -610,11 +762,22 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
                         }
                     }
                 }
+                let answers = content.iter().any(|block| {
+                    matches!(
+                        block,
+                        AssistantBlock::Text(_) | AssistantBlock::ToolUse { .. }
+                    )
+                });
+                if !answers {
+                    return Err(WriteError::ThinkingOnly { entry });
+                }
                 if !open.is_empty() {
                     open_calls = Some((entry, open));
                 }
             }
-            Entry::CompactBoundary { .. } | Entry::CompactSummary { .. } => unreachable!(),
+            Entry::CompactBoundary { .. } | Entry::CompactSummary { .. } | Entry::Attachment(_) => {
+                unreachable!()
+            }
         }
     }
     if let Some((entry, open)) = open_calls {
@@ -729,6 +892,12 @@ struct ChainLine<'a> {
     is_compact_summary: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     is_visible_in_transcript_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendered: Option<[RenderedPart<'a>; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendered_role: Option<&'static str>,
     uuid: &'a str,
     parent_uuid: Option<&'a str>,
     session_id: &'a str,
@@ -743,6 +912,11 @@ struct ChainLine<'a> {
     is_sidechain: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<Message<'a>>,
+}
+
+#[derive(Serialize)]
+struct RenderedPart<'a> {
+    content: &'a str,
 }
 
 #[derive(Serialize)]
@@ -832,8 +1006,10 @@ fn image(media_type: ImageMediaType, base64: &str) -> BlockJson<'_> {
     }
 }
 
-fn user_content(blocks: &[UserBlock]) -> UserContent<'_> {
-    if let [UserBlock::Text(text)] = blocks {
+fn user_content(blocks: &[UserBlock], single_text: SingleText) -> UserContent<'_> {
+    if single_text == SingleText::String
+        && let [UserBlock::Text(text)] = blocks
+    {
         return UserContent::Text(text);
     }
     UserContent::Blocks(
@@ -849,7 +1025,9 @@ fn user_content(blocks: &[UserBlock]) -> UserContent<'_> {
                 } => BlockJson::ToolResult {
                     tool_use_id,
                     content: match content.as_slice() {
-                        [ToolResultContent::Text(text)] => ResultJson::Text(text),
+                        [ToolResultContent::Text(text)] if single_text == SingleText::String => {
+                            ResultJson::Text(text)
+                        }
                         parts => ResultJson::Blocks(
                             parts
                                 .iter()

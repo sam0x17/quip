@@ -312,6 +312,7 @@ async fn chat(fixture: &Fixture, client: &mut Client) -> Chat {
             cwd: fixture.work.to_str().unwrap().into(),
             name: format!("Export check {SENTINEL}"),
             environment: Some(environment),
+            tools: None,
         },
     )
     .await
@@ -398,7 +399,7 @@ async fn claude_exports_write_a_new_session_once_and_retries_write_nothing() {
         panic!("expected a Claude target");
     };
     // The fake CLI answered from an empty home; nothing else was run.
-    assert_eq!(version.as_deref(), Some("2.1.340"));
+    assert_eq!(version.as_deref(), Some("2.1.341"));
     assert_eq!(*git_branch, None);
     assert_eq!(*model, None);
     let runs = fixture.invocations();
@@ -470,7 +471,7 @@ async fn claude_exports_write_a_new_session_once_and_retries_write_nothing() {
         Some(prepared.external_session_id.as_str())
     );
     assert_eq!(transcript.cwd.as_deref(), fixture.work.to_str());
-    assert_eq!(transcript.version.as_deref(), Some("2.1.340"));
+    assert_eq!(transcript.version.as_deref(), Some("2.1.341"));
     assert_eq!(
         transcript.title.as_deref(),
         Some("Quip: Export check <redacted:ANTHROPIC_API_KEY>")
@@ -713,6 +714,7 @@ async fn unnamed_chat(
             cwd: fixture.work.to_str().unwrap().into(),
             name: String::new(),
             environment: Some(environment),
+            tools: None,
         },
     )
     .await
@@ -895,6 +897,7 @@ async fn small_targets_ephemeral_chats_and_empty_chats_are_refused() {
             cwd: fixture.work.to_str().unwrap().into(),
             name: "Empty".into(),
             environment: None,
+            tools: None,
         },
     )
     .await

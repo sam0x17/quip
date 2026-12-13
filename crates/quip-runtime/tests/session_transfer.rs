@@ -194,6 +194,7 @@ async fn chat_with_secret_environment(fixture: &Fixture, client: &mut Client) ->
             cwd: fixture.work().to_str().unwrap().into(),
             name: "Secret check".into(),
             environment: Some(environment),
+            tools: None,
         },
     )
     .await

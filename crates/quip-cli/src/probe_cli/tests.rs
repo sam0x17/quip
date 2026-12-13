@@ -962,3 +962,117 @@ async fn partial_offload_is_for_llama_and_its_result_says_how_to_use_it() {
          settings edit`; replies at that depth are slower."
     );
 }
+
+fn keys(value: &serde_json::Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn probe_plan_reports_the_supplied_host_without_a_daemon_or_engine() {
+    use quip_runtime::capacity::host::{LinuxFacts, MacFacts, PlatformFacts};
+    for (os, arch, platform, backend) in [
+        (
+            "linux",
+            "x86_64",
+            PlatformFacts::Linux(LinuxFacts::default()),
+            "llama.cpp",
+        ),
+        (
+            "macos",
+            "aarch64",
+            PlatformFacts::Mac(MacFacts {
+                chip: Some("Apple M5 Max".into()),
+                os_version: Some("26.0".into()),
+                memory_bytes: Some(128 << 30),
+                ..Default::default()
+            }),
+            "omlx",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths {
+            state: root.path().join("state"),
+            config: root.path().join("config"),
+        };
+        let host = HostFacts {
+            os: os.into(),
+            arch: arch.into(),
+            platform,
+        };
+        let plan = build_plan_on(
+            &paths,
+            &Settings::default(),
+            &host,
+            &NvidiaSmi::new(root.path().join("missing-driver")),
+        );
+        let text = plan.render();
+        for section in [
+            "Capacity plan (no daemon or engine was started)\n",
+            "\nHost\n  operating system: ",
+            "\nEligibility\n",
+            "\nCapacity receipt\n  No capacity measurement for this host and profile.\n",
+            "\nPins\n  Context: automatic\n",
+            "\nPredicted decision\n",
+            "\nFallback without a matching receipt: ",
+            "\nDuration: ",
+        ] {
+            assert!(text.contains(section), "{section:?} missing from:\n{text}");
+        }
+
+        let plan = serde_json::to_value(plan).unwrap();
+        assert_eq!(
+            keys(&plan),
+            [
+                "backend",
+                "duration",
+                "eligibility",
+                "fallback",
+                "host",
+                "model",
+                "notes",
+                "pins",
+                "prediction",
+                "profile",
+                "receipt",
+                "schema"
+            ]
+        );
+        assert_eq!(plan["schema"], "quip-probe-plan-v1");
+        assert_eq!(plan["host"]["os"], os);
+        assert_eq!(plan["host"]["arch"], arch);
+        // Only the first 8 digits of the fingerprint, and facts as people read
+        // them.
+        let fingerprint = plan["host"]["fingerprint"].as_str().unwrap();
+        assert!(
+            fingerprint.starts_with("sha256:") && fingerprint.ends_with('…'),
+            "{fingerprint}"
+        );
+        assert_eq!(fingerprint.chars().count(), "sha256:".len() + 8 + 1);
+        let facts = plan["host"]["facts"].as_array().unwrap();
+        assert!(facts.len() >= 2);
+        assert_eq!(facts[0]["label"], "operating system");
+        assert_eq!(facts[0]["value"], os);
+        assert_eq!(
+            keys(&plan["eligibility"]),
+            ["eligible", "gpu", "notices", "unmet"]
+        );
+        assert_eq!(plan["receipt"]["state"], "missing");
+        assert!(plan["prediction"]["instances"].as_u64().is_some());
+        assert!(plan["prediction"]["quantizations"].is_array());
+        assert!(plan["duration"]["disruption"].as_str().is_some());
+        assert_eq!(plan["backend"], backend);
+        assert_eq!(plan["profile"], "setup");
+        if os == "linux" {
+            assert_eq!(plan["eligibility"]["eligible"], false);
+            assert!(plan["prediction"]["error"].is_string());
+        }
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    }
+}

@@ -329,6 +329,45 @@ pub enum QueuedInputKind {
     FollowUp,
 }
 
+/// How one delivery point takes queued input. It only ever takes one kind:
+/// queued steering first, and follow-ups only where the run would end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueDelivery {
+    pub steering: QueueMode,
+    pub follow_up: QueueMode,
+    /// The most bytes of text an [`QueueMode::All`] delivery appends: the
+    /// longest run of queued inputs, oldest first, whose texts and attached
+    /// text files fit, and always at least the first one, however long. An
+    /// input with an image goes alone. The rest stay queued for the next
+    /// delivery point.
+    pub max_batch_bytes: u64,
+}
+
+impl QueueDelivery {
+    pub fn new(modes: QueueModes, max_batch_bytes: u64) -> Self {
+        Self {
+            steering: modes.steering,
+            follow_up: modes.follow_up,
+            max_batch_bytes,
+        }
+    }
+
+    /// The mode for one kind of queued input.
+    pub fn mode(&self, kind: QueuedInputKind) -> QueueMode {
+        match kind {
+            QueuedInputKind::Steering => self.steering,
+            QueuedInputKind::FollowUp => self.follow_up,
+        }
+    }
+}
+
+impl Default for QueueDelivery {
+    /// One input at a time, as Quip delivered queued input before the modes.
+    fn default() -> Self {
+        Self::new(QueueModes::default(), u64::MAX)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedInput {
     pub id: NodeId,
@@ -410,6 +449,10 @@ pub enum Event {
     SessionCreated(Session),
     ChatModelsChanged {
         preferences: ChatModelPreferences,
+    },
+    /// The chat's saved tool flags changed.
+    ChatToolsChanged {
+        record: ToolFlagRecord,
     },
     SessionRenamed {
         name: String,

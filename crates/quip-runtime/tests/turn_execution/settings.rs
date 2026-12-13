@@ -74,7 +74,7 @@ async fn saved_prompt_and_skills_apply_at_the_next_turn_without_a_restart() {
         4096,
     )
     .unwrap();
-    config.custom_system_prompt = saved.system_prompt.clone();
+    config.custom_system_prompt = saved.system_prompt.as_str().into();
     config.skill_settings = saved.skills.skill_settings();
     let (daemon, mut client) = fixture
         .start_options(ServeOptions {
@@ -250,11 +250,11 @@ async fn context_choices_follow_a_saved_reserve() {
     let fixed = |prompt: &str| {
         let mut tools = quip_tools::native::NativeTools::new().definitions();
         tools.extend(coordinated_tool_definitions());
-        let system = SystemState {
-            content: config.base_system_prompt.clone(),
-            sections: vec![("custom".into(), prompt.into())],
+        let system = SystemState::new(
+            config.base_system_prompt.clone(),
+            vec![("custom".into(), prompt.into())],
             tools,
-        };
+        );
         FixedContextCosts::from_system(&system, 0, 0).total()
     };
     // About 22,500 tokens, two for every five bytes of the prompt. A
@@ -312,8 +312,11 @@ async fn a_daemon_without_a_settings_baseline_reports_no_live_settings() {
     daemon.stop().await;
 }
 
+/// Whether `request` asks for a summary, whose system prompt ends with the
+/// data clause under the default `[security]` settings.
 fn summarizes(request: &Value) -> bool {
-    system(request) == quip_agent::compaction::SUMMARY_SYSTEM
+    use quip_agent::compaction::{SUMMARY_DATA_CLAUSE, SUMMARY_SYSTEM};
+    system(request) == format!("{SUMMARY_SYSTEM}{SUMMARY_DATA_CLAUSE}")
 }
 
 fn answer(text: &str) -> String {
@@ -902,8 +905,11 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
         models: ModelChoice {
             model: Some(model.into()),
             thinking: None,
+            scope: None,
         },
         name: None,
+        tools: None,
+        approve: None,
     };
     let shown = |state: &ChatModelState| {
         (
@@ -918,6 +924,8 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
         session.id,
         &launch("primary"),
         true,
+        chat_setup::ChatOrigin::Existing,
+        &mut Vec::new(),
     ))
     .await
     .unwrap();
@@ -934,6 +942,8 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
         session.id,
         &launch("alternate"),
         true,
+        chat_setup::ChatOrigin::Existing,
+        &mut Vec::new(),
     ))
     .await
     .unwrap();

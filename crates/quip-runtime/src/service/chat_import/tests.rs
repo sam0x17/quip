@@ -32,6 +32,7 @@ impl LegacyChats {
                     name: "Existing Quip journal".into(),
                     cwd: home.to_str().unwrap().into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )

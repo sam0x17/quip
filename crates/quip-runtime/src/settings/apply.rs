@@ -55,10 +55,15 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("appearance", ApplyClass::Client),
     ("theme_paths", ApplyClass::Client),
     ("lightpanda", ApplyClass::Immediate),
+    // Every tool call and the tool list of every model request read it.
+    ("tools", ApplyClass::Immediate),
     // The longest entry wins, so the rest of `[agents]` keeps its own class.
     ("agents.permissions", ApplyClass::Immediate),
     // A project-trust read takes it from the file each time.
     ("default_project_trust", ApplyClass::Immediate),
+    // Read before each model request, also one that waited for an
+    // inference slot, and before each tool dispatch.
+    ("security", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
@@ -89,8 +94,25 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("ui", ApplyClass::Client),
     // Runs read it before each model request.
     ("images", ApplyClass::NextUse),
+    // A run reads it at each failed model request.
+    ("retry", ApplyClass::NextUse),
+    // A run reads them at each point where it takes queued input, also
+    // within a turn.
+    ("steering_mode", ApplyClass::NextUse),
+    ("follow_up_mode", ApplyClass::NextUse),
     // Quip has no image resizer, so nothing reads it.
     ("images.auto_resize", ApplyClass::Unused),
+];
+
+/// Rows that apply only while the execution settings before and after a
+/// change use one mode, named as `[execution] mode` names it. Each replaces
+/// the class `APPLY_CLASSES` gives its path and the keys below it.
+pub const MODE_CLASSES: &[(&str, &str, ApplyClass)] = &[
+    // A managed oMLX engine serves every installed model, so chats without a
+    // model of their own take a new default at their next turn. Managed
+    // llama.cpp serves one model and an external endpoint lists its models
+    // when the daemon starts, so both keep `execution`'s class.
+    ("managed_omlx", "execution.model", ApplyClass::NextTurn),
 ];
 
 /// The table entry for `path`, if one covers it.
@@ -105,9 +127,34 @@ fn explicit_class(path: &[String]) -> Option<ApplyClass> {
         .map(|(_, class)| *class)
 }
 
-/// The class of a settings path given as keys.
+/// The class of a settings path given as keys, whatever the execution mode.
 pub fn class_of(path: &[String]) -> ApplyClass {
     explicit_class(path).unwrap_or(ApplyClass::DaemonStart)
+}
+
+/// The class of a settings path given as keys, when the execution settings
+/// on both sides of the change use `mode`: a row of [`MODE_CLASSES`] for
+/// that mode that covers the path, else [`class_of`]'s.
+pub fn class_in(path: &[String], mode: Option<&str>) -> ApplyClass {
+    let covers = |prefix: &str| {
+        let prefix: Vec<&str> = prefix.split('.').collect();
+        prefix.len() <= path.len() && prefix.iter().zip(path).all(|(key, part)| key == part)
+    };
+    mode.and_then(|mode| {
+        MODE_CLASSES
+            .iter()
+            .filter(|(row, prefix, _)| *row == mode && covers(prefix))
+            .max_by_key(|(_, prefix, _)| prefix.split('.').count())
+            .map(|(_, _, class)| *class)
+    })
+    .unwrap_or_else(|| class_of(path))
+}
+
+/// The execution mode both settings use, as `[execution] mode` names it,
+/// or `None` when a change moves to another mode.
+fn shared_mode(before: &Settings, after: &Settings) -> Option<&'static str> {
+    let (before, after) = (before.execution.mode(), after.execution.mode());
+    (before == after).then_some(before)
 }
 
 /// One changed leaf. `path` is a dotted TOML key, quoted where needed.
@@ -145,18 +192,24 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         model_storage: _,
         mcp: _,
         extensions: _,
+        tools: _,
         context: _,
         thinking: _,
         goals: _,
         ui: _,
         images: _,
+        retry: _,
+        steering_mode: _,
+        follow_up_mode: _,
         providers: _,
+        security: _,
         lightpanda: _,
         lightpanda_executable: _,
         lightpanda_idle_timeout_seconds: _,
         pirate_face_fallback: _,
         default_project_trust: _,
     } = after;
+    let mode = shared_mode(before, after);
     let before = settings_for_merge(before)?;
     let after = settings_for_merge(after)?;
     let mut changes = Vec::new();
@@ -164,7 +217,12 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         &mut Vec::new(),
         Some(before.as_item()),
         Some(after.as_item()),
-        &mut changes,
+        &mut |path| {
+            changes.push(SettingsChange {
+                path: render(path),
+                class: class_in(path, mode),
+            });
+        },
     );
     Ok(changes)
 }
@@ -201,7 +259,7 @@ fn diff(
     path: &mut Vec<String>,
     before: Option<&Item>,
     after: Option<&Item>,
-    changes: &mut Vec<SettingsChange>,
+    record: &mut impl FnMut(&[String]),
 ) {
     let tables = (
         before.map(Item::as_table_like),
@@ -210,7 +268,7 @@ fn diff(
     let (before_table, after_table) = match tables {
         (Some(None), _) | (_, Some(None)) => {
             if before.map(rendered) != after.map(rendered) {
-                record(path, changes);
+                record(path);
             }
             return;
         }
@@ -232,17 +290,10 @@ fn diff(
             path,
             before_table.and_then(|table| table.get(key)),
             after_table.and_then(|table| table.get(key)),
-            changes,
+            record,
         );
         path.pop();
     }
-}
-
-fn record(path: &[String], changes: &mut Vec<SettingsChange>) {
-    changes.push(SettingsChange {
-        path: render(path),
-        class: class_of(path),
-    });
 }
 
 /// Whether two dotted keys name the same setting, however each quotes its
@@ -448,6 +499,8 @@ lightpanda_executable = "/bin/lightpanda"
 lightpanda_idle_timeout_seconds = 120
 pirate_face_fallback = false
 default_project_trust = "never"
+steering_mode = "all"
+follow_up_mode = "all"
 "#,
         ) + r#"
 [appearance]
@@ -478,12 +531,20 @@ qwen4-standard = "/models/qwen"
 [mcp.servers.tools]
 transport = "streamable_http"
 url = "http://127.0.0.1:1/mcp"
+connection_scope = "chat"
 
 [extensions.example]
 command = "/bin/true"
 
+[tools]
+default = ["read", "grep"]
+exclude = ["mcp__github__*"]
+
 [providers.claude]
-enabled = "auto"
+enabled = "off"
+
+[security]
+untrusted_content = "prompt"
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
         settings.execution = crate::settings::ExecutionSettings::ExternalQwen(Default::default());
@@ -528,7 +589,9 @@ enabled = "auto"
         ("appearance", ApplyClass::Client),
         ("theme_paths", ApplyClass::Client),
         ("lightpanda", ApplyClass::Immediate),
+        ("tools", ApplyClass::Immediate),
         ("default_project_trust", ApplyClass::Immediate),
+        ("security", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
@@ -547,6 +610,9 @@ enabled = "auto"
         ("goals", ApplyClass::NextUse),
         ("ui", ApplyClass::Client),
         ("images", ApplyClass::NextUse),
+        ("retry", ApplyClass::NextUse),
+        ("steering_mode", ApplyClass::NextUse),
+        ("follow_up_mode", ApplyClass::NextUse),
     ];
 
     /// Keys inside a field that have a row of their own, with the class
@@ -633,9 +699,15 @@ enabled = "auto"
             class_of(&path("mcp.servers.x.enabled")),
             ApplyClass::NextUse
         );
+        assert_eq!(
+            class_of(&path("mcp.servers.x.connection_scope")),
+            ApplyClass::NextUse
+        );
         assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Client);
         assert_eq!(class_of(&path("images.block_images")), ApplyClass::NextUse);
         assert_eq!(class_of(&path("images.auto_resize")), ApplyClass::Unused);
+        assert_eq!(class_of(&path("steering_mode")), ApplyClass::NextUse);
+        assert_eq!(class_of(&path("follow_up_mode")), ApplyClass::NextUse);
         assert_eq!(
             class_of(&path("context.reserve_tokens")),
             ApplyClass::NextTurn
@@ -720,6 +792,62 @@ enabled = "auto"
         assert!(restart_pending(&before, &after).unwrap().is_empty());
     }
 
+    /// The slash menu's skill switch and copy on select are the terminal's,
+    /// under the `ui` row.
+    #[test]
+    fn the_menus_skill_switch_and_copy_on_select_apply_in_the_terminal() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.ui.skill_commands = false;
+        after.ui.copy_on_select = false;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("ui.skill_commands", ApplyClass::Client),
+                ("ui.copy_on_select", ApplyClass::Client),
+            ]
+        );
+        assert_eq!(activation(&found), "client");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+    }
+
+    /// The terminal applies its capability overrides and how it draws
+    /// inline images.
+    #[test]
+    fn terminal_overrides_and_the_image_keys_apply_in_the_terminal() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.ui.terminal.hyperlinks = quip_types::AutoBool::On;
+        after.ui.terminal.true_color = quip_types::AutoBool::Off;
+        after.ui.terminal.images = quip_types::ImageProtocolPreference::Kitty;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("ui.terminal.images", ApplyClass::Client),
+                ("ui.terminal.hyperlinks", ApplyClass::Client),
+                ("ui.terminal.true_color", ApplyClass::Client),
+            ]
+        );
+        assert_eq!(activation(&found), "client");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+
+        let mut after = before.clone();
+        after.ui.terminal.show_images = false;
+        after.ui.terminal.image_width_cells = 80;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("ui.terminal.show_images", ApplyClass::Client),
+                ("ui.terminal.image_width_cells", ApplyClass::Client),
+            ]
+        );
+        assert_eq!(activation(&found), "client");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+    }
+
     #[test]
     fn a_prompt_change_applies_at_the_next_turn_and_execution_at_the_next_start() {
         let before = Settings::default();
@@ -747,6 +875,108 @@ enabled = "auto"
         );
         assert!(changes(&after, &after).unwrap().is_empty());
         assert_eq!(activation(&[]), "none");
+    }
+
+    /// A managed oMLX engine serves every installed model, so its default
+    /// model applies at the next turn. Managed llama.cpp and an external
+    /// endpoint still read it at startup, as does a change of mode, and the
+    /// rest of a managed oMLX `[execution]` keeps its class.
+    #[test]
+    fn the_default_model_applies_at_the_next_turn_only_on_managed_omlx() {
+        use crate::settings::{
+            ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
+        };
+        let path = |text: &str| -> Vec<String> { text.split('.').map(str::to_owned).collect() };
+        assert_eq!(
+            class_in(&path("execution.model"), Some("managed_omlx")),
+            ApplyClass::NextTurn
+        );
+        for mode in [None, Some("managed_llama_cpp"), Some("external_qwen")] {
+            assert_eq!(
+                class_in(&path("execution.model"), mode),
+                ApplyClass::DaemonStart,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            class_in(&path("execution.instances"), Some("managed_omlx")),
+            ApplyClass::DaemonStart
+        );
+        assert_eq!(
+            class_in(&path("system_prompt"), Some("managed_omlx")),
+            ApplyClass::NextTurn
+        );
+        assert_eq!(class_of(&path("execution.model")), ApplyClass::DaemonStart);
+
+        let omlx = |model: &str, instances: Option<u32>| {
+            let mut managed = ManagedOmlxSettings::new("/venv/bin/python".into());
+            managed.model = model.into();
+            managed.instances = instances.and_then(std::num::NonZeroU32::new);
+            Settings {
+                execution: ExecutionSettings::ManagedOmlx(managed),
+                ..Settings::default()
+            }
+        };
+        let before = omlx("qwen4-abliterated", None);
+        let after = omlx("qwen4-standard", None);
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(paths(&found), [("execution.model", ApplyClass::NextTurn)]);
+        assert_eq!(activation(&found), "next_turn");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+        assert!(applies_live(&found[0], true));
+        assert!(!applies_live(&found[0], false));
+        // The instance count still waits for the daemon to start.
+        let both = omlx("qwen4-standard", Some(2));
+        assert_eq!(
+            restart_pending(&before, &both).unwrap(),
+            ["execution.instances"]
+        );
+
+        let llama = |model: &str| Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+                model: model.into(),
+                ..ManagedLlamaSettings::default()
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(
+            restart_pending(&llama("qwen4-abliterated"), &llama("qwen4-standard")).unwrap(),
+            ["execution.model"]
+        );
+        let external = |model: &str| Settings {
+            execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                model: model.into(),
+                ..ExternalQwenSettings::default()
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(
+            restart_pending(&external("local-qwen4"), &external("other")).unwrap(),
+            ["execution.model"]
+        );
+        // Moving to managed oMLX restarts, the model with the rest.
+        let moved = changes(&external("local-qwen4"), &after).unwrap();
+        assert!(
+            moved
+                .iter()
+                .all(|change| change.class == ApplyClass::DaemonStart)
+        );
+        assert!(moved.iter().any(|change| change.path == "execution.model"));
+    }
+
+    #[test]
+    fn a_tools_change_applies_at_the_next_check_without_a_restart() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.tools.exclude = vec!["bash".into()];
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(paths(&found), [("tools.exclude", ApplyClass::Immediate)]);
+        assert_eq!(activation(&found), "immediate");
+        assert!(applies_live(&found[0], false));
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+        // Back to the defaults, the table is left out again: one change.
+        let found = changes(&after, &before).unwrap();
+        assert_eq!(paths(&found), [("tools.exclude", ApplyClass::Immediate)]);
     }
 
     /// The entries match whole keys, so `agents.permissions` covers its

@@ -39,6 +39,7 @@ impl Fixture {
                     cwd: "/tmp".into(),
                     name: "Goal fixture".into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )
@@ -636,4 +637,49 @@ fn deleting_a_chat_inside_a_goal_operation_takes_the_deletion_schema_step() {
             .any(|name| name.starts_with(&format!("journal.sqlite3.pre-v{before}-"))),
         "{backups:?}"
     );
+}
+
+/// A goal's paused turn is not replaced by a new user turn: the goal's own
+/// controls resume it.
+#[test]
+fn a_goals_paused_turn_is_not_replaced_by_a_new_turn() {
+    let mut fixture = Fixture::new();
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let attempt = fixture.claim(goal, 3);
+    let CommandResult::Run(paused) = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SetRunState {
+                lease: attempt.lease,
+                state: RunState::Paused,
+                reason: Some("user requested pause".into()),
+            }),
+            4,
+        )
+        .unwrap()
+        .result
+    else {
+        panic!("expected the paused run");
+    };
+    let before = fixture.store.last_event_sequence().unwrap();
+    let replace = CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: fixture.session,
+        branch_id: fixture.branch,
+        expected_revision: fixture
+            .store
+            .get_branch(fixture.branch)
+            .unwrap()
+            .context_revision,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, "Something else"),
+        supersede: Some(paused.lease()),
+    });
+    let refused = fixture.store.execute(&replace, 5);
+    assert!(
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("a goal's turn")),
+        "{refused:?}"
+    );
+    assert_eq!(fixture.store.last_event_sequence().unwrap(), before);
+    assert_eq!(fixture.store.get_run(paused.id).unwrap(), paused);
 }

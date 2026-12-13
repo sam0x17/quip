@@ -115,6 +115,7 @@ fn chat_with_an_unknown_effect(state: &Path, cwd: &Path) -> (Session, Run, ToolI
             cwd: cwd.to_string_lossy().into_owned(),
             name: "reconcile".into(),
             environment: None,
+            tools: None,
         },
     ) else {
         panic!("expected a session");
@@ -230,6 +231,7 @@ fn chat_with_a_job(state: &Path, cwd: &Path, process: ProcessIdentity) -> (Sessi
             cwd: cwd.to_string_lossy().into_owned(),
             name: "jobs".into(),
             environment: None,
+            tools: None,
         },
     ) else {
         panic!("expected a session");

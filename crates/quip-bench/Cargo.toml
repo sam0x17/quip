@@ -1,0 +1,84 @@
+[package]
+name = "quip-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Performance harness and synthetic fixtures for Quip"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+# Keeps `cargo bench -p quip-bench` from passing criterion's flags to libtest.
+[lib]
+bench = false
+
+[[bin]]
+name = "quip-perf"
+path = "src/bin/quip-perf.rs"
+bench = false
+
+# Criterion's own main; `cargo test` runs each case once at test scale.
+[[bench]]
+name = "micro"
+path = "src/benches/micro.rs"
+harness = false
+
+[dependencies]
+quip-types.workspace = true
+quip-store.workspace = true
+# Image limits, stored image dimensions and the compaction trigger.
+quip-agent.workspace = true
+# The image token profile an external endpoint is charged, and the
+# provider's stream and request stages the microbenchmarks time (bench).
+quip-models = { workspace = true, features = ["bench"] }
+# Environment snapshots for sessions that run turns, through the public store,
+# the capacity host fingerprint that matches hardware profiles and the earlier
+# install's directories and variables the guard protects (server), and the
+# daemon's journal worker for admission and benchmarks (bench).
+quip-runtime = { workspace = true, features = ["client", "server", "bench"] }
+# The OpenAI stream builders the provider fakes share, and the PTY harness
+# and screen model the terminal scenarios run on (pty). A harness may depend
+# on the other harness by path of any kind; neither is ever packaged.
+quip-test-support = { path = "../quip-test-support", features = ["pty"] }
+# The headless terminal client the allocation probes and the tui and search
+# microbenchmarks drive (bench).
+quip-tui = { workspace = true, features = ["bench"] }
+# The allocation probes' counting allocator (performance design 4.8): MIT OR
+# Apache-2.0, no dependencies, edition 2018.
+cap = { version = "0.1.2", features = ["stats"] }
+# The model's grep tool, which the search microbenchmarks run on a synthetic
+# repository.
+quip-tools = { workspace = true, features = ["native"] }
+# The per-key fixture lock.
+fs2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# Linux clock ticks, to read process CPU time from /proc; signals to stop
+# the daemons and terminals that scenarios start.
+rustix = { workspace = true, features = ["fs", "param", "process"] }
+# Fixtures build in a temporary directory beside their final one, and
+# reports are written through one.
+tempfile.workspace = true
+# Report IDs carry the UTC time a run started.
+time.workspace = true
+# The fake backend runs on quip-test-support's Tokio server.
+tokio.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Process footprint, CPU time and children.
+libproc = "0.15.0"
+# Memory pressure and the timebase, read without starting a process.
+sysctl = "0.7.1"
+
+[dev-dependencies]
+# The microbenchmark runner (performance design 4.1): Apache-2.0 OR MIT, Rust
+# 1.86, without its plots, Rayon or CSV output.
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "async_tokio"] }

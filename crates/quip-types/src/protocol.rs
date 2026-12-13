@@ -11,6 +11,13 @@ pub use resources::*;
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_QUERY_ITEMS: u32 = 1000;
+/// The bytes of records one page of a query returns, the newest record always
+/// included. Queries may return fewer rows than the requested item count.
+/// Continue from the last returned cursor; no row is skipped when a byte
+/// boundary is reached. A client that keeps a branch's newest page in step
+/// with the daemon's, as the terminal does with `ReadBranchAfter`, bounds it
+/// with the same value.
+pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BLOB_CHUNK_BYTES: u32 = 64 * 1024;
 pub const MAX_STORED_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Per-image upload bound leaves room for base64 and the IPC envelope.
@@ -801,6 +808,77 @@ pub enum ClientAction {
     /// Start, watch or cancel a capacity probe. Daemons from before it
     /// answer `invalid_request`.
     Capacity(Box<CapacityCommand>),
+    // external-providers
+    /// The phase of the run's newest preview, for a client that does not
+    /// show the preview. Unlike [`ClientAction::GetTurnPreview`] it hands
+    /// no preview over, so the preview's one-time notices stay due for the
+    /// client that shows them.
+    GetTurnPhase {
+        run_id: RunId,
+    },
+    // cli-flags
+    /// A chat's saved tool selection and its ancestors', as the daemon
+    /// reads them at the chat's next check. A journal read: a daemon without
+    /// a model answers it, and a connection bound to an ephemeral chat reads
+    /// that chat's journal. Change the selection with `SetChatTools`.
+    GetChatTools {
+        session_id: SessionId,
+    },
+    /// The persistent chat a command line names by its ID or the start of
+    /// it, as `--session` and `--fork` do: the chat with this ID, deleted or
+    /// not, else the most recently updated chat that is not deleted and
+    /// whose ID starts with it, a root chat before a sub-agent's, then one
+    /// stored in `cwd`. Case does not matter. An ephemeral chat is never
+    /// found, and a connection bound to one is refused, as for the other
+    /// operations that need a persistent chat. A journal read that a daemon
+    /// without a model answers.
+    ResolveSession {
+        reference: String,
+        cwd: String,
+    },
+    // gent-host
+    /// Hand one message from outside Quip to one chat as external waking
+    /// mail (`quip deliver`). Additive, so no protocol bump: a daemon from
+    /// before it cannot read the request and answers `InvalidRequest` with a
+    /// restart hint. Answers [`ServerResult::ExternalMail`].
+    DeliverExternalMail(Box<ExternalMailRequest>),
+    // model-install
+    /// Install curated models as daemon jobs, and list, watch or cancel
+    /// them. Daemons from before it answer `invalid_request`, which a client
+    /// shows as [`crate::models::older_service_state`].
+    Models(Box<ModelCommand>),
+    // performance
+    /// The nodes after `after` on the branch's current path, newest first,
+    /// in [`ServerResult::Nodes`], bounded as [`ClientAction::ReadBranch`]
+    /// pages are. When they fit, the last is the child of `after`; when they
+    /// do not, the reply is the branch's newest page, as `ReadBranch` without
+    /// a cursor reads it. `after` at the head reads nothing. A node that is
+    /// not on the current path answers [`ErrorCode::Conflict`]; read the
+    /// branch again with `ReadBranch`. Protocol 12 added it.
+    ReadBranchAfter {
+        branch_id: BranchId,
+        after: NodeId,
+        limit: u32,
+    },
+    /// The cards of up to [`MAX_SESSION_CARDS`] chats in one request, each
+    /// as [`ClientAction::GetSessionCard`] reads it, in
+    /// [`ServerResult::SessionCards`] in the order asked. The connection's
+    /// journal answers, so an ephemeral chat's card still comes from
+    /// `GetSessionCard`. The daemon reads each card in a journal job of its
+    /// own, so other requests run between them. Protocol 12 added it.
+    ListSessionCards {
+        ids: Vec<SessionId>,
+    },
+    /// The chat `quip continue` opens in `cwd`, in
+    /// [`ServerResult::SessionMatch`]: the most recently updated chat stored
+    /// there that is neither deleted nor a sub-agent's, found in one journal
+    /// read instead of a walk through every newer chat. Directories are
+    /// compared by their components, so `cwd` should be canonical, as stored
+    /// directories are. It names persistent chats only, so a connection
+    /// bound to an ephemeral chat is refused. Protocol 12 added it.
+    LatestSessionAt {
+        cwd: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -920,6 +998,29 @@ pub enum ServerResult {
     ResourcesReloaded(Box<ResourceReload>),
     // auto-probe
     Capacity(Box<CapacityStatus>),
+    // external-providers
+    /// `None` when the daemon holds no preview of the run.
+    TurnPhase(Option<TurnPhase>),
+    // cli-flags
+    ChatTools(ChatToolsState),
+    /// The chat a [`ClientAction::ResolveSession`] reference or a
+    /// [`ClientAction::LatestSessionAt`] directory names, if any.
+    SessionMatch(Option<Session>),
+    // gent-host
+    /// The receipt of [`ClientAction::DeliverExternalMail`], or its refusal.
+    ExternalMail(Box<ExternalMailOutcome>),
+    // model-install
+    Models(Box<ModelReply>),
+    // performance
+    /// The cards [`ClientAction::ListSessionCards`] asked for, in the order
+    /// asked. `more` lists the asked chats left out to keep the cards within
+    /// [`MAX_PAGE_BYTES`] of JSON, or once the request has read cards for a
+    /// quarter of a second, the first card always included; ask for them
+    /// again. A chat the journal does not hold is in neither.
+    SessionCards {
+        cards: Vec<SessionCardEntry>,
+        more: Vec<SessionId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1076,3 +1177,34 @@ pub enum EnvironmentProblem {
 // env-robustness
 mod environments;
 pub use environments::*;
+
+// cli-flags: `ClientAction::GetChatTools`.
+
+/// A chat's saved tool selection, with what caps it from above.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatToolsState {
+    pub session_id: SessionId,
+    /// The chat's own selection and its revision, which `SetChatTools`
+    /// expects. A chat that never saved one has default flags at revision 0.
+    pub record: ToolFlagRecord,
+    /// Each ancestor's saved flags, the parent first and the root last, or
+    /// `None` for an ancestor without a selection. Empty for a root chat.
+    /// Every one of them caps the chat, as do the `[tools]` settings.
+    pub ancestors: Vec<Option<ToolFlags>>,
+}
+
+// gent-host
+mod external_mail;
+pub use external_mail::*;
+
+// performance: `ClientAction::ListSessionCards`.
+
+/// The most chats one [`ClientAction::ListSessionCards`] names.
+pub const MAX_SESSION_CARDS: usize = 100;
+
+/// One chat's card in [`ServerResult::SessionCards`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCardEntry {
+    pub session_id: SessionId,
+    pub card: SessionCard,
+}

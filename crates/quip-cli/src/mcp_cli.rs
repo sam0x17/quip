@@ -12,7 +12,7 @@ pub(crate) enum McpAction {
     List,
     /// Show daemon connections and the latest error, if any.
     Status {
-        /// Show one configured server.
+        /// Show the servers of one name: the global one and each project's.
         name: Option<String>,
     },
     /// Enable a configured server.
@@ -58,12 +58,17 @@ async fn status(paths: &RuntimePaths, name: Option<&str>) -> Result<Value> {
         return Err("daemon returned the wrong MCP status response".into());
     };
     match name {
+        // A project server can share its name with the global server and
+        // with other projects' servers, so every row of the name is shown.
         Some(name) => {
-            let server = servers
+            let servers: Vec<_> = servers
                 .into_iter()
-                .find(|server| server.name == name)
-                .ok_or("unknown MCP server")?;
-            Ok(serde_json::to_value(server)?)
+                .filter(|server| server.name == name)
+                .collect();
+            if servers.is_empty() {
+                return Err("unknown MCP server".into());
+            }
+            Ok(serde_json::to_value(servers)?)
         }
         None => Ok(serde_json::to_value(servers)?),
     }

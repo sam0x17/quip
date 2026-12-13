@@ -93,7 +93,9 @@ impl Worker {
             {
                 Ok(ServerResult::ExtensionCommands(list)) => Ok(list),
                 Ok(_) => Err("unexpected extension command list".to_owned()),
-                Err(error) => Err(error.to_string()),
+                Err(error) => {
+                    Err(away_from_tui(&paths, &error).unwrap_or_else(|| error.to_string()))
+                }
             };
             let update = match listing {
                 Listing::Opened(_) => Update::ExtensionCommands { session_id, result },
@@ -119,14 +121,21 @@ impl Worker {
                 self.extensions.running = Some((session_id, command.clone()));
                 self.extensions.runs.spawn(async move {
                     let refused = Refused::Extension(request.clone());
-                    let result = match self::request(
+                    let reply = self::request(
                         &paths,
                         session_id,
                         private,
                         ClientAction::RunExtensionCommand(Box::new(request)),
                     )
-                    .await
-                    {
+                    .await;
+                    // While the daemon is away the command says what the
+                    // service does; a draining daemon ran nothing.
+                    let away = reply
+                        .as_ref()
+                        .err()
+                        .and_then(|error| away_from_tui(&paths, error));
+                    let result = match reply {
+                        Err(_) if away.is_some() => Err(away.unwrap_or_default()),
                         Ok(ServerResult::ExtensionCommand(outcome)) => Ok(*outcome),
                         Ok(_) => Err("unexpected extension command response".to_owned()),
                         Err(TuiError::Runtime(RuntimeError::Remote(error))) => {

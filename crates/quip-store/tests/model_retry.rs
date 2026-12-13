@@ -33,6 +33,7 @@ fn fixture() -> (tempfile::TempDir, Store, Run) {
                 cwd: "/tmp".into(),
                 name: "retry".into(),
                 environment: None,
+                tools: None,
             }),
             10,
         )

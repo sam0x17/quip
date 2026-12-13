@@ -30,6 +30,7 @@ fn models() -> Vec<ChatModel> {
         context: None,
         display_id: None,
         external: None,
+        local: None,
     }]
 }
 
@@ -641,6 +642,95 @@ fn records_without_an_entry_type_are_quip_custom_entries() {
             expected
         );
     }
+}
+
+/// External mail (gent-host) keeps its origin and sender in the
+/// `quip.agent_mail` entry, so JSONL readers never take it for the user.
+#[test]
+fn external_mail_entries_name_their_sender() {
+    use quip_types::{
+        AgentInboxItem, AgentMail, AgentMailContext, AgentMailOrigin, ExternalMail, MailId,
+        MailItem, MailKind,
+    };
+    let models = models();
+    let bodies = Bodies::references();
+    let mut shaper = Shaper::new(&models, &bodies);
+    let chat: SessionId = "44444444-4444-4444-8444-444444444444".parse().unwrap();
+    let id: MailId = "55555555-5555-4555-8555-555555555555".parse().unwrap();
+    let message = "66666666-6666-4666-8666-666666666666";
+    let mut context = AgentMailContext::new(id, id, AgentMailOrigin::External);
+    context.external = Some(ExternalMail {
+        label: "gent:alice".into(),
+        message_id: message.parse().unwrap(),
+        expects_reply: true,
+    });
+    let entry = shaper.entry(&node(NodePayload::AgentMail {
+        items: vec![AgentInboxItem::new(
+            MailItem {
+                sequence: 1,
+                mail: AgentMail {
+                    id,
+                    from: chat,
+                    to: chat,
+                    reply_to: None,
+                    kind: MailKind::Update,
+                    body: "Deployed.".into(),
+                    attachments: Vec::new(),
+                },
+            },
+            Some(context),
+        )],
+        framing: None,
+        envelope: None,
+    }));
+    assert_eq!(entry["type"], "custom");
+    assert_eq!(entry["customType"], "quip.agent_mail");
+    let item = &entry["data"]["items"][0];
+    assert_eq!(item["item"]["mail"]["body"], "Deployed.");
+    assert_eq!(item["context"]["origin"], "external");
+    assert_eq!(
+        item["context"]["external"],
+        json!({"label": "gent:alice", "message_id": message, "expects_reply": true})
+    );
+}
+
+#[test]
+fn a_blob_section_is_its_text_inline_or_its_reference() {
+    let rules = blob("bb", 5, quip_types::SECTION_MEDIA_TYPE);
+    let patch = SystemPatch {
+        sections: vec![(
+            "custom_prompt".into(),
+            Some(SectionText::Blob {
+                blob: rules.clone(),
+            }),
+        )],
+        ..SystemPatch::default()
+    };
+    let checkpoint = NodePayload::Compaction {
+        summary: "s".into(),
+        first_kept: None,
+        source_revision: 1,
+        system_checkpoint: patch.clone(),
+        controller_notes: None,
+    };
+    for payload in [NodePayload::SystemPatch(patch.clone()), checkpoint] {
+        assert_eq!(section_blobs(&payload).collect::<Vec<_>>(), [&rules]);
+    }
+    let models = models();
+    let references = Bodies::references();
+    let mut shaper = Shaper::new(&models, &references);
+    assert_eq!(
+        shaper.entry(&node(NodePayload::SystemPatch(patch.clone())))["message"]["sections"],
+        json!({"custom_prompt": {"blob": {
+            "sha256": "bb", "bytes": 5, "mimeType": "text/plain; charset=utf-8"
+        }}})
+    );
+    let inline = Bodies::inline([("bb".to_owned(), b"rules".to_vec())].into());
+    let mut shaper = Shaper::new(&models, &inline);
+    assert_eq!(
+        shaper.entry(&node(NodePayload::SystemPatch(patch)))["message"]["sections"],
+        json!({"custom_prompt": "rules"})
+    );
 }
 
 #[test]

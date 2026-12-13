@@ -23,6 +23,7 @@ fn chat(store: &mut Store, parent: Option<SessionId>) -> UserShellScope {
             environment: None,
             name: "test".into(),
             cwd: "/tmp".into(),
+            tools: None,
         },
     );
     scope

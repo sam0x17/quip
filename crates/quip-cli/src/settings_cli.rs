@@ -3,8 +3,12 @@ use clap::{Args, Subcommand};
 use quip_runtime::{
     AppliedState, ApplyClass, Client, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
+    capacity::host::HostFacts,
     lifecycle_status,
-    settings::apply::{APPLY_CLASSES, activation, changes},
+    settings::{
+        PromptTooLarge,
+        apply::{APPLY_CLASSES, activation, changes},
+    },
 };
 use quip_tui::settings::PermissionsProblem;
 use quip_types::{AgentPermissions, LifecycleStatus};
@@ -116,6 +120,71 @@ fn check_set(settings: &Settings, path: &str, value: Option<&str>) -> Result<()>
     Ok(())
 }
 
+/// On managed oMLX a new default model applies at the next turn, so a save
+/// refuses one that is not installed, as `/settings` does: the daemon would
+/// keep chats on the model it serves, and the engine would not start with
+/// it. `host` is asked only when the default changes, and the check reads
+/// only receipts and file metadata.
+fn check_default_model(
+    config: &std::path::Path,
+    before: &Settings,
+    after: &Settings,
+    host: impl FnOnce() -> crate::model_cli::Host,
+) -> Result<()> {
+    use crate::model_cli::{ModelState, Platform};
+    use quip_runtime::ExecutionSettings::ManagedOmlx;
+    let (ManagedOmlx(old), ManagedOmlx(new)) = (&before.execution, &after.execution) else {
+        return Ok(());
+    };
+    if old.model == new.model {
+        return Ok(());
+    }
+    let host = host();
+    if host.platform != Some(Platform::MacMlx) {
+        return Ok(());
+    }
+    let inventory = crate::model_cli::inventory(config, &host);
+    let Some(model) = inventory
+        .models
+        .iter()
+        .find(|model| model.entry.id == new.model)
+    else {
+        return Ok(());
+    };
+    match model.state {
+        // Files that could not be checked may be installed.
+        ModelState::Installed | ModelState::Unknown(_) => Ok(()),
+        _ => Err(format!(
+            "{} is not installed, so the engine cannot serve it; install it with `{}`, then \
+             save the change again. The settings were not changed.",
+            new.model,
+            inventory.download_command(model.entry)
+        )
+        .into()),
+    }
+}
+
+/// [`check_default_model`] for a whole document. One that does not parse is
+/// left to the store, which says what is wrong with it.
+fn check_document_model(config: &std::path::Path, before: &Settings, document: &str) -> Result<()> {
+    match Settings::from_toml(document) {
+        Ok(after) => check_default_model(config, before, &after, model_host),
+        Err(_) => Ok(()),
+    }
+}
+
+/// The host a new default model is checked on: this build's platform. The
+/// earlier install does not count, since `/model` installs from it too.
+fn model_host() -> crate::model_cli::Host {
+    crate::model_cli::Host {
+        platform: crate::model_cli::Platform::current(),
+        legacy: None,
+        default_config: RuntimePaths::from_environment()
+            .ok()
+            .map(|paths| paths.config),
+    }
+}
+
 #[derive(Args)]
 pub struct Initialize {
     /// Read the initial TOML document from stdin.
@@ -181,7 +250,7 @@ pub struct Update {
 }
 
 pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
-    run_with(paths, action, gpus::HostGpus::system).await
+    run_with(paths, action, HostFacts::detect, gpus::HostGpus::system).await
 }
 
 /// [`run`], with `host_gpus` reading this host's GPUs for `quip settings
@@ -189,7 +258,8 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
 async fn run_with(
     paths: RuntimePaths,
     action: SettingsAction,
-    host_gpus: fn(&RuntimePaths, &Settings) -> gpus::HostGpus,
+    read_host: fn() -> HostFacts,
+    host_gpus: fn(&RuntimePaths, &Settings, &HostFacts) -> gpus::HostGpus,
 ) -> Result<()> {
     let store = SettingsStore::open(&paths.config)?;
     match action {
@@ -211,9 +281,14 @@ async fn run_with(
                         "settings": status.settings,
                     })
                 });
+                // A row for one execution mode names it.
+                use quip_runtime::settings::apply::MODE_CLASSES;
                 let classes: Vec<_> = APPLY_CLASSES
                     .iter()
                     .map(|(path, class)| serde_json::json!({"path": path, "class": class}))
+                    .chain(MODE_CLASSES.iter().map(|(mode, path, class)| {
+                        serde_json::json!({"path": path, "class": class, "mode": mode})
+                    }))
                     .collect();
                 write_json(serde_json::json!({
                     "desired_stamp": snapshot.stamp,
@@ -232,11 +307,11 @@ async fn run_with(
             let expected = options.expected.check(&current.stamp)?;
             let updated = if options.system_prompt_stdin {
                 let mut settings = current.settings.clone();
-                settings.system_prompt =
-                    read_text(tokio::io::stdin(), MAX_SYSTEM_PROMPT_BYTES, "system prompt").await?;
+                settings.system_prompt = read_prompt(tokio::io::stdin()).await?;
                 store.update(&expected, settings)?
             } else {
                 let document = read_document(options.file).await?;
+                check_document_model(&paths.config, &current.settings, &document)?;
                 store.update_document(&expected, &document)?
             };
             receipt(&paths, &current.settings, &updated).await?;
@@ -247,9 +322,10 @@ async fn run_with(
             let value = (!options.unset)
                 .then_some(options.value.as_deref())
                 .flatten();
+            let host = std::cell::LazyCell::new(read_host);
             let prepared = if options.path == "capacity.gpus" {
                 gpus::prepare(&current.settings, value, || {
-                    host_gpus(&paths, &current.settings)
+                    host_gpus(&paths, &current.settings, &host)
                 })?
             } else {
                 check_set(&current.settings, &options.path, value)?;
@@ -258,12 +334,22 @@ async fn run_with(
                     ..gpus::Prepared::default()
                 }
             };
+            if options.path == "execution.model" {
+                let mut after = current.settings.clone();
+                if let quip_runtime::ExecutionSettings::ManagedOmlx(managed) = &mut after.execution
+                {
+                    managed.model = value
+                        .unwrap_or(quip_models::catalog::DEFAULT_MODEL_ID)
+                        .to_owned();
+                }
+                check_default_model(&paths.config, &current.settings, &after, model_host)?;
+            }
             let updated = store.set(&expected, &options.path, prepared.value.as_deref())?;
             let mut receipt = receipt_json(&paths, &current.settings, &updated).await?;
             let mut notes: Vec<String> = prepared
                 .engine
                 .iter()
-                .map(|engine| gpus::engine_note(&paths, &updated.settings, engine))
+                .map(|engine| gpus::engine_note(&paths, &updated.settings, engine, &host))
                 .collect();
             notes.extend(prepared.notes);
             if !notes.is_empty() {
@@ -306,6 +392,7 @@ async fn run_with(
             } else {
                 edit_document(&current.toml, options.editor).await?
             };
+            check_document_model(&paths.config, &current.settings, &document)?;
             receipt(
                 &paths,
                 &current.settings,
@@ -539,6 +626,26 @@ async fn read_document(path: Option<PathBuf>) -> Result<String> {
     }
 }
 
+/// Reads a custom prompt. One over [`MAX_SYSTEM_PROMPT_BYTES`] is refused
+/// by its size, counted up to the settings document's own limit, beyond
+/// which no prompt could be saved anyway.
+async fn read_prompt(reader: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_SETTINGS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_SYSTEM_PROMPT_BYTES {
+        return Err(PromptTooLarge {
+            bytes: bytes.len().min(MAX_SETTINGS_BYTES),
+            more: bytes.len() > MAX_SETTINGS_BYTES,
+        }
+        .into());
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| "system prompt must be UTF-8; settings were not changed".into())
+}
+
 async fn read_text(
     reader: impl tokio::io::AsyncRead + Unpin,
     limit: usize,
@@ -742,6 +849,76 @@ mod tests {
         );
         assert!(check_set(&mac, "capacity.allow_partial_offload", Some("false")).is_ok());
         assert!(check_set(&mac, "capacity.allow_partial_offload", None).is_ok());
+    }
+
+    /// On managed oMLX a new default model must be installed: the check
+    /// refuses another one with the command that installs it, and leaves an
+    /// unchanged model, another engine and another platform alone.
+    #[test]
+    fn a_new_default_model_on_managed_omlx_must_be_installed() {
+        use crate::model_cli::{Host, Platform};
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().canonicalize().unwrap().join("config");
+        let omlx = |model: &str| {
+            let mut managed = quip_runtime::ManagedOmlxSettings::new("/fixture/python".into());
+            managed.model = model.into();
+            Settings {
+                execution: quip_runtime::ExecutionSettings::ManagedOmlx(managed),
+                ..Settings::default()
+            }
+        };
+        let before = omlx("qwen4-abliterated");
+        SettingsStore::open(&config)
+            .unwrap()
+            .initialize(before.clone())
+            .unwrap();
+        let after = omlx("qwen4-standard");
+        let host = |platform, default_config: Option<&std::path::Path>| Host {
+            platform: Some(platform),
+            legacy: None,
+            default_config: default_config.map(ToOwned::to_owned),
+        };
+
+        let refused = check_default_model(&config, &before, &after, || {
+            host(Platform::MacMlx, Some(&config))
+        })
+        .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "qwen4-standard is not installed, so the engine cannot serve it; install it with \
+             `quip model download qwen4-standard`, then save the change again. The settings \
+             were not changed."
+        );
+        // A config directory other than a bare `quip`'s is named.
+        let refused =
+            check_default_model(&config, &before, &after, || host(Platform::MacMlx, None))
+                .unwrap_err();
+        let named = format!(
+            "`quip model download qwen4-standard --config-dir {}`",
+            config.display()
+        );
+        assert!(refused.to_string().contains(&named), "{refused}");
+
+        check_default_model(&config, &before, &before, || unreachable!()).unwrap();
+        let llama = Settings {
+            execution: quip_runtime::ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        };
+        check_default_model(&config, &llama, &after, || unreachable!()).unwrap();
+        check_default_model(&config, &before, &after, || {
+            host(Platform::LinuxGguf, Some(&config))
+        })
+        .unwrap();
+
+        quip_runtime::engine::omlx::sparse_verified_fixture(
+            &config,
+            "qwen4-standard",
+            &config.join("models").join("qwen4-standard"),
+        );
+        check_default_model(&config, &before, &after, || {
+            host(Platform::MacMlx, Some(&config))
+        })
+        .unwrap();
     }
 
     #[tokio::test]
@@ -980,5 +1157,40 @@ mod tests {
             "#!/bin/sh\nprintf '# partial\\n' > \"$2\"\nexit 7\n",
         );
         assert!(edit_document("# original\n", Some(command)).await.is_err());
+    }
+
+    /// `quip settings set system_prompt` saves a prompt of exactly the limit
+    /// and refuses one byte more by its size, leaving the file as it was. No
+    /// operating system passes an argument this long to a new process, so
+    /// the command runs in this one.
+    #[tokio::test]
+    async fn settings_set_takes_a_prompt_of_the_limit_and_refuses_one_byte_more() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let set = |value: &str| {
+            SettingsAction::Set(SetSetting {
+                path: "system_prompt".into(),
+                value: Some(value.into()),
+                unset: false,
+                expected: Expected::default(),
+            })
+        };
+        let rule = "Keep each change small. ";
+        let mut prompt = rule.repeat(MAX_SYSTEM_PROMPT_BYTES / rule.len());
+        prompt.push_str(&"x".repeat(MAX_SYSTEM_PROMPT_BYTES - prompt.len()));
+        run(paths.clone(), set(&prompt)).await.unwrap();
+        let saved = store.load().unwrap();
+        assert!(saved.settings.system_prompt == prompt);
+
+        prompt.push('x');
+        let refused = run(paths.clone(), set(&prompt)).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "The custom prompt is 1,048,577 bytes; the limit is 1,048,576 bytes (1 MiB)."
+        );
+        let unchanged = store.load().unwrap();
+        assert_eq!(unchanged.stamp, saved.stamp);
+        assert!(unchanged.toml == saved.toml);
     }
 }

@@ -52,6 +52,10 @@ static PREFERENCE_QUEUE: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<
     std::sync::Mutex::new(None);
 
 impl Source for SettingsSource {
+    fn model_catalog(&self, paths: &RuntimePaths) -> Option<quip_tui::settings::ModelCatalog> {
+        crate::model_cli::inventory(&paths.config, &crate::model_cli::Host::current()).catalog()
+    }
+
     fn instances_only(&self, paths: &RuntimePaths) -> Option<Result<InstancesCheck, String>> {
         Some(
             crate::probe_cli::instances_decision(paths)
@@ -145,6 +149,15 @@ impl Source for SettingsSource {
         }
     }
 
+    fn security(&self, paths: &RuntimePaths) -> Option<quip_types::SecurityPreferences> {
+        let store = SettingsStore::open(&paths.config).ok()?;
+        match store.load() {
+            Ok(snapshot) => Some(snapshot.settings.security),
+            Err(SettingsError::Missing) => Some(quip_types::SecurityPreferences::default()),
+            Err(_) => None,
+        }
+    }
+
     fn set_mcp_enabled(
         &self,
         paths: &RuntimePaths,
@@ -183,11 +196,23 @@ impl Source for SettingsSource {
         {
             managed.instances = count;
         }
+        // The managed engine serves only the models whose files are
+        // installed and verified; `/model` installs the others.
+        let host = crate::model_cli::Host {
+            platform: crate::model_cli::Platform::current(),
+            legacy: None,
+            default_config: None,
+        };
+        let inventory = crate::model_cli::inventory(&paths.config, &host);
         let models = MODEL_CATALOG
             .iter()
             .map(|entry| ModelSummary {
                 id: entry.id,
                 name: crate::model_cli::model_name(entry),
+                installed: inventory.models.iter().any(|model| {
+                    model.entry.id == entry.id
+                        && model.state == crate::model_cli::ModelState::Installed
+                }),
             })
             .collect();
         let preferences = Preferences {
@@ -195,6 +220,7 @@ impl Source for SettingsSource {
             images: original.images,
             context: original.context,
             thinking: original.thinking.clone(),
+            default_project_trust: original.default_project_trust,
         };
         let overview = overview(&original);
         Ok(Snapshot {
@@ -447,6 +473,7 @@ fn draft(settings: &Settings) -> Draft {
         context: settings.context,
         thinking_default: settings.thinking.default,
         goals: settings.goals,
+        auto_retry: settings.retry.enabled,
     }
 }
 
@@ -747,6 +774,7 @@ impl EditSession {
         };
         settings.thinking.default = draft.thinking_default;
         settings.goals = draft.goals;
+        settings.retry.enabled = draft.auto_retry;
         settings.validate().map_err(|error| error.to_string())?;
         Ok(settings)
     }
@@ -836,6 +864,22 @@ impl EditSession {
         .map_err(|_| "Daemon connection timed out.".to_owned())?
         .map_err(|error| error.to_string())?;
         Ok(inspected.is_none_or(|status| status.settings.is_some()))
+    }
+
+    /// Whether the running daemon lists `path` as waiting for a restart
+    /// after a live save, as one from before `path` applied without a
+    /// restart does. Without a daemon that answers, nothing waits for one.
+    async fn daemon_restarts_for(&self, path: &str) -> bool {
+        let inspected = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut client = Client::connect(&self.paths).await.ok()?;
+            lifecycle_status(&mut client).await.ok()
+        })
+        .await;
+        inspected.ok().flatten().is_some_and(|status| {
+            status
+                .settings
+                .is_some_and(|live| live.restart_pending.iter().any(|pending| pending == path))
+        })
     }
 }
 
@@ -1732,6 +1776,70 @@ mod tests {
         assert_eq!(cleared.settings.ui.editor_padding_x, 3);
     }
 
+    /// The Default project trust row of `/settings` saves the top-level
+    /// `default_project_trust` over the value it showed and keeps the file's
+    /// comments; Ask, the default, removes the line. A draft saved after the
+    /// row keeps its value, and another client's change is refused.
+    #[tokio::test]
+    async fn the_trust_fallback_row_saves_a_top_level_key_that_ask_removes() {
+        use quip_types::DefaultProjectTrust::{Always, Ask, Never};
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let annotated = format!("# Keep this note\n{}", initial.toml);
+        store.update_document(&initial.stamp, &annotated).unwrap();
+        let panel = SettingsSource.open(&paths).unwrap();
+        assert_eq!(panel.preferences.default_project_trust, Ask);
+        let path = "default_project_trust";
+
+        for (expected, value, policy) in [("ask", "always", Always), ("always", "never", Never)] {
+            SettingsSource
+                .replace_preference(&paths, path, Some(expected), Some(value))
+                .await
+                .unwrap();
+            panel.session.note_preference(path);
+            let saved = store.load().unwrap();
+            assert_eq!(saved.settings.default_project_trust, policy);
+            assert!(
+                saved.toml.starts_with("# Keep this note\n"),
+                "{}",
+                saved.toml
+            );
+            assert!(
+                saved
+                    .toml
+                    .contains(&format!("\ndefault_project_trust = \"{value}\"\n")),
+                "{}",
+                saved.toml
+            );
+        }
+        let mut draft = panel.draft.clone();
+        draft.system_prompt = "Keep the prompt".into();
+        panel.session.clone().save(Some(draft)).await.unwrap();
+        let saved = store.load().unwrap().settings;
+        assert_eq!(saved.default_project_trust, Never);
+        assert_eq!(saved.system_prompt, "Keep the prompt");
+
+        let before = store.load().unwrap();
+        assert_eq!(
+            SettingsSource
+                .replace_preference(&paths, path, Some("always"), Some("ask"))
+                .await,
+            Err(PreferenceRefusal::Changed)
+        );
+        assert_eq!(store.load().unwrap().stamp, before.stamp);
+        SettingsSource
+            .replace_preference(&paths, path, Some("never"), Some("ask"))
+            .await
+            .unwrap();
+        let cleared = store.load().unwrap();
+        assert_eq!(cleared.settings.default_project_trust, Ask);
+        assert!(!cleared.toml.contains(path), "{}", cleared.toml);
+        assert!(cleared.toml.starts_with("# Keep this note\n"));
+    }
+
     /// The check and the write read the same revision: a save of the key
     /// between them makes the write read again and find the change.
     #[test]
@@ -1844,6 +1952,7 @@ mod tests {
             .thinking
             .models
             .insert("qwen3.5".into(), "low".into());
+        settings.default_project_trust = quip_types::DefaultProjectTrust::Never;
         let saved = store.initialize(settings).unwrap().settings;
         let preferences = SettingsSource.open(&paths).unwrap().preferences;
         assert_eq!(
@@ -1853,9 +1962,14 @@ mod tests {
                 images: saved.images,
                 context: saved.context,
                 thinking: saved.thinking,
+                default_project_trust: saved.default_project_trust,
             }
         );
         assert_eq!(preferences.ui.tree_filter_mode, TreeFilterMode::UserOnly);
+        assert_eq!(
+            preferences.default_project_trust,
+            quip_types::DefaultProjectTrust::Never
+        );
 
         std::fs::write(
             paths.config.join("settings.toml"),
@@ -2128,6 +2242,80 @@ url = "https://example.invalid/mcp"
             }
         }
         assert!(SettingsSource.open(&paths).unwrap().draft.auto_update);
+    }
+
+    /// Automatic model retry edits `[retry] enabled` alone: turning it off
+    /// writes the table with that key, turning it back on removes the
+    /// emptied table, and the other retry keys and settings stay.
+    #[tokio::test]
+    async fn automatic_model_retry_saves_retry_enabled_and_removes_the_emptied_table() {
+        use quip_runtime::RetrySettings;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store
+            .initialize(Settings {
+                system_prompt: "Keep the prompt".into(),
+                execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new(
+                    root.path().join("python"),
+                )),
+                ..Settings::default()
+            })
+            .unwrap();
+        assert!(!initial.toml.contains("retry"));
+        let annotated = format!("# Keep this note\n{}", initial.toml);
+        store.update_document(&initial.stamp, &annotated).unwrap();
+
+        let toggle = |enabled: bool| {
+            let paths = paths.clone();
+            async move {
+                let mut panel = SettingsSource.open(&paths).unwrap();
+                assert_eq!(panel.draft.auto_retry, !enabled);
+                panel.draft.auto_retry = enabled;
+                let applied = panel.session.save(Some(panel.draft)).await.unwrap();
+                assert_eq!(applied.message, "Retry setting saved.");
+                assert!(applied.retry.is_none());
+            }
+        };
+        toggle(false).await;
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.settings.retry,
+            RetrySettings {
+                enabled: false,
+                ..RetrySettings::default()
+            }
+        );
+        assert!(
+            saved.toml.ends_with("\n[retry]\nenabled = false\n"),
+            "{}",
+            saved.toml
+        );
+        assert!(saved.toml.contains("# Keep this note"));
+        assert_eq!(saved.settings.system_prompt, initial.settings.system_prompt);
+        assert_eq!(saved.settings.execution, initial.settings.execution);
+
+        toggle(true).await;
+        let saved = store.load().unwrap();
+        assert!(saved.settings.retry.is_default());
+        assert!(!saved.toml.contains("retry"), "{}", saved.toml);
+        assert!(saved.toml.contains("# Keep this note"));
+
+        // The counts and delays are not on the panel, and a save keeps them.
+        let mut edited = saved.settings.clone();
+        edited.retry.max_retries = 5;
+        store.update(&saved.stamp, edited).unwrap();
+        toggle(false).await;
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.settings.retry,
+            RetrySettings {
+                enabled: false,
+                max_retries: 5,
+                ..RetrySettings::default()
+            }
+        );
     }
 
     #[tokio::test]

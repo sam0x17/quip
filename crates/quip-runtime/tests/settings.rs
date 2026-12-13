@@ -1,8 +1,9 @@
 #![cfg(feature = "server")]
 
 use quip_runtime::{
-    AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, MAX_SETTINGS_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings, SettingsError, SettingsStore,
+    AuthReference, CredentialMode, ExecutionConfig, ExecutionSettings, ExternalQwenSettings,
+    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, RetryPolicy, RetrySettings,
+    Settings, SettingsError, SettingsStore,
 };
 use quip_types::{CommandId, DaemonIdentity};
 use std::{
@@ -780,9 +781,37 @@ fn byte_limits_reject_oversized_updates_without_losing_the_previous_document() {
         MAX_SYSTEM_PROMPT_BYTES
     );
     settings.system_prompt.push('x');
+    let refused = store.update(&maximum.stamp, settings.clone()).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            SettingsError::PromptTooLarge(quip_runtime::settings::PromptTooLarge {
+                bytes,
+                more: false,
+            }) if bytes == MAX_SYSTEM_PROMPT_BYTES + 1
+        ),
+        "{refused}"
+    );
+    assert!(refused.to_string().starts_with(&format!(
+        "The custom prompt is {} bytes; the limit is ",
+        quip_runtime::capacity::grouped(MAX_SYSTEM_PROMPT_BYTES as u64 + 1)
+    )));
+    // A single-key write is refused the same way.
+    let refused = store
+        .set(
+            &maximum.stamp,
+            "system_prompt",
+            Some(&settings.system_prompt),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(refused, SettingsError::PromptTooLarge(_)),
+        "{refused}"
+    );
+    settings.system_prompt = "short\0prompt".into();
     assert!(matches!(
         store.update(&maximum.stamp, settings),
-        Err(SettingsError::Invalid(_))
+        Err(SettingsError::Invalid("custom prompt contains NUL"))
     ));
     let oversized_document = format!("{}\n#{}", maximum.toml, "x".repeat(MAX_SETTINGS_BYTES));
     assert!(matches!(
@@ -1325,7 +1354,7 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     assert_eq!(execution.max_active_runs, 7);
     assert!(!execution.policy.replay_thinking);
     assert!(!execution.request_options.replay_thinking);
-    assert_eq!(execution.custom_system_prompt, settings.system_prompt);
+    assert_eq!(*execution.custom_system_prompt, *settings.system_prompt);
     assert!(
         !execution
             .base_system_prompt
@@ -1366,6 +1395,46 @@ fn execution_blocks_images_as_its_startup_settings_say() {
     assert!(blocks(&settings));
 }
 
+/// A daemon started from saved settings retries as their `[retry]` says,
+/// and live settings read it again at each failure. A configuration built
+/// without settings, as an embedder or a test builds one, retries nothing.
+#[test]
+fn execution_retries_as_its_startup_settings_say() {
+    let retry = |settings: &Settings| {
+        settings
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Service)
+            .unwrap()
+            .unwrap()
+            .retry
+    };
+    let mut settings = external(None);
+    assert_eq!(retry(&settings), RetryPolicy::BASELINE);
+    settings.retry = RetrySettings {
+        enabled: false,
+        max_retries: 4,
+        base_delay_ms: 500,
+        max_delay_ms: 3_000,
+    };
+    assert_eq!(
+        retry(&settings),
+        RetryPolicy {
+            enabled: false,
+            max_retries: 4,
+            base_delay_ms: 500,
+            max_delay_ms: 3_000,
+        }
+    );
+    let plain = ExecutionConfig::qwen(
+        "http://127.0.0.1:9/v1/chat/completions",
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(plain.retry, RetryPolicy::DISABLED);
+}
+
 #[test]
 fn built_in_skills_are_on_by_default_and_written_only_when_turned_off() {
     let defaults = Settings::default().to_toml().unwrap();
@@ -1391,7 +1460,7 @@ fn a_private_credential_file_builds_execution_without_serializing_its_secret() {
             .execution_config(std::env::current_exe().unwrap(), mode)
             .unwrap()
             .unwrap();
-        assert_eq!(execution.custom_system_prompt, settings.system_prompt);
+        assert_eq!(*execution.custom_system_prompt, *settings.system_prompt);
     }
     assert!(!settings.to_toml().unwrap().contains(secret));
     assert!(!format!("{settings:?}").contains(secret));

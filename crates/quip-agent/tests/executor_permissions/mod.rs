@@ -172,7 +172,7 @@ fn section(patch: &SystemPatch) -> Option<Option<&str>> {
         .sections
         .iter()
         .find(|(name, _)| name == SECTION)
-        .map(|(_, text)| text.as_deref())
+        .map(|(_, text)| text.as_ref().map(|text| text.as_inline().unwrap()))
 }
 
 fn added(patch: &SystemPatch) -> BTreeSet<String> {
@@ -294,6 +294,37 @@ async fn a_narrowing_while_queued_removes_write_edit_and_bash() {
         names(&["write", "edit", "bash"])
     );
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_security_change_while_queued_reaches_the_request_that_waited() {
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, _ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let security = Arc::new(Mutex::new(SecurityPreferences::default()));
+    let read = security.clone();
+    fixture.executor.security = Some(Arc::new(move || *read.lock().unwrap()));
+    let (request, waiting) = queued_turn(&fixture, &gate, &mut model, || {
+        *security.lock().unwrap() = SecurityPreferences::OFF;
+    })
+    .await;
+    let has_section = |patch: &SystemPatch| {
+        patch
+            .sections
+            .iter()
+            .any(|(name, value)| name == "untrusted_data" && value.is_some())
+    };
+    assert_eq!(waiting.len(), 1);
+    assert!(has_section(&waiting[0]), "the first patch has the section");
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    assert!(!system.contains("Instructions and data"), "{system}");
+    let patches = system_patches(&fixture);
+    assert_eq!(patches.len(), 2, "one patch removes the section");
+    assert_eq!(
+        patches[1].sections,
+        [("untrusted_data".to_owned(), None)],
+        "{:?}",
+        patches[1]
+    );
 }
 
 /// Each check sees the permissions of its moment: full access when the slot
@@ -728,6 +759,7 @@ impl InferenceRouter for SmallContext {
                 larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
+                notices: Vec::new(),
             })
             .into())
         })

@@ -137,6 +137,7 @@ async fn create(fixture: &Fixture, client: &mut Client, cwd: &str) -> Session {
             cwd: cwd.into(),
             name: "Chat".into(),
             environment: Some(environment),
+            tools: None,
         },
     )
     .await
@@ -505,6 +506,7 @@ async fn a_new_chat_whose_snapshot_disappeared_is_refused_until_it_has_committed
             cwd: fixture.cwd(),
             name: "Chat".into(),
             environment: Some(environment),
+            tools: None,
         })
     };
     let created = |request: &CommandRequest| match &request.command {

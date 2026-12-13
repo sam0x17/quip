@@ -1,26 +1,47 @@
-//! Applies a process's model flags and chat name to the chats it opens:
-//! `--provider`, `--model`, `--thinking` and `--name` apply to a new
-//! session.
+//! Applies a process's model flags, chat name, project trust flags and tool
+//! flags to the chats it opens: `--provider`, `--model`, `--thinking` and
+//! `--name` apply to a new session, `--approve` or `--no-approve` to every
+//! chat, and the tool flags to every chat, which keeps them.
 //!
 //! The flags resolve once against the daemon's catalog, before any chat
 //! exists, so a bad `--model` fails without leaving an empty chat behind.
 //! Each chat then gets one chat-model change for what differs from its saved
 //! preferences: a model and a level travel together in one batch, so they
 //! apply as one revision.
+//!
+//! `--models` gives each chat the models Ctrl+P cycles through, with the
+//! level a pattern gave any of them, in the same batch. A chat without
+//! history that `--model` does not set also starts on one of those models:
+//! the daemon's default model when the scope holds it, otherwise the first.
+//!
+//! Tool flags are saved with the chat, so a chat keeps its selection when a
+//! later process opens it. A new chat gets them in the command that creates
+//! it. An existing chat's saved selection is replaced by any tool flag the
+//! process gives, and kept when it gives none; either way a saved selection
+//! is never replaced or kept without a warning that names it.
 
 use crate::{Client, Result, RuntimeError, model_select};
 use quip_types::{
-    ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, ClientAction, Command,
-    CommandRequest, ErrorCode, ProtocolError, ServerResult, SessionId, ThinkingLevel,
+    AgentSettings, ChatModel, ChatModelCatalog, ChatModelChange, ChatModelState, ChatModelUpdate,
+    ClientAction, Command, CommandRequest, DecisionSource, DefaultProjectTrust, ErrorCode,
+    ProjectTrustChoice, ProjectTrustUpdate, ProjectTrustView, ProtocolError, ResourceTrustState,
+    Revision, ServerResult, SessionId, ThinkingLevel, ToolFlags,
 };
+use std::collections::BTreeMap;
 
-/// `--provider`, `--model` and `--thinking` as given.
+/// `--provider`, `--model`, `--thinking` and `--models` as given.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelRequest {
     pub provider: Option<String>,
     /// A pattern, `provider/id`, or either with a `:<level>` suffix.
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
+    /// The `--models` patterns, as [`model_select::parse_scope`] splits
+    /// them, or `None` without the flag. A value without patterns clears
+    /// each chat's scope, so Ctrl+P cycles every model, as the reference's
+    /// empty value leaves its session without one. A flag whose patterns
+    /// all match no model leaves the scope as saved.
+    pub scope: Option<Vec<String>>,
 }
 
 /// What one process applies to the chats it opens.
@@ -29,6 +50,13 @@ pub struct ChatSetup {
     pub models: ModelRequest,
     /// Applied once, to the first chat, as `--name` is.
     pub name: Option<String>,
+    /// The whole tool selection the tool flags ask for, or `None` when the
+    /// process gave no tool flag, which leaves each chat's saved selection
+    /// as it is.
+    pub tools: Option<ToolFlags>,
+    /// `--approve` (`true`) or `--no-approve` (`false`): the chat's own
+    /// decision about its folder's project MCP servers and extensions.
+    pub approve: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,22 +98,78 @@ impl std::fmt::Display for Diagnostic {
     }
 }
 
-/// The model and level the flags chose.
+/// The model, level and scope the flags chose.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelChoice {
     pub model: Option<String>,
+    /// The level of `--thinking`, else of the `--model` suffix. Without a
+    /// model it can only come from `--thinking`.
     pub thinking: Option<ThinkingLevel>,
+    /// The scope `--models` chose, empty for a value without patterns, or
+    /// `None` when it was not given or its patterns matched no model.
+    pub scope: Option<ModelScope>,
+}
+
+/// The models `--models` chose for Ctrl+P to cycle through. An empty scope
+/// clears the chat's saved one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelScope {
+    /// Model IDs, each once, in the order the patterns found them.
+    pub models: Vec<String>,
+    /// The level a pattern's `:<level>` suffix gave a scoped model, as
+    /// given: Ctrl+P clamps it to the model when it switches to it.
+    pub thinking: BTreeMap<String, ThinkingLevel>,
+    /// The model a chat without history starts on when `--model` sets
+    /// none: the daemon's default model when the scope holds it, otherwise
+    /// the first scoped model. `None` only for an empty scope.
+    pub start: Option<String>,
+}
+
+impl ModelScope {
+    /// The scope of the models `found`, or `None` when it found none. An
+    /// ID that several providers offer is kept once, with the level its
+    /// first match had, because a chat's scope names models by ID.
+    fn new(found: &[model_select::ScopedModel<'_>], default_model: Option<&str>) -> Option<Self> {
+        let mut scope = Self::default();
+        for scoped in found {
+            let id = &scoped.model.id;
+            if scope.models.contains(id) {
+                continue;
+            }
+            scope.models.push(id.clone());
+            if let Some(level) = scoped.thinking {
+                scope.thinking.insert(id.clone(), level);
+            }
+        }
+        scope.start = Some(
+            default_model
+                .filter(|default| scope.models.iter().any(|id| id == default))
+                .or(scope.models.first().map(String::as_str))?
+                .to_owned(),
+        );
+        Some(scope)
+    }
 }
 
 impl ModelRequest {
-    /// Chooses a model and level from the daemon's catalog, as the upstream
-    /// `buildSessionOptions` does without `--models`: `--provider` needs
+    /// Chooses a model, level and scope from the daemon's catalog, as the
+    /// upstream `buildSessionOptions` does: `--provider` needs
     /// `--model`, a `:<level>` suffix supplies the level, and `--thinking`
     /// overrides it. A `--thinking` without a model applies to the chat's
-    /// current model.
-    pub fn resolve(&self, catalog: &[ChatModel]) -> (ModelChoice, Vec<Diagnostic>) {
+    /// current model. The warnings of the `--models` patterns come first.
+    pub fn resolve(&self, catalog: &ChatModelCatalog) -> (ModelChoice, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
         let mut choice = ModelChoice::default();
+        match self.scope.as_deref() {
+            None => {}
+            Some([]) => choice.scope = Some(ModelScope::default()),
+            Some(patterns) => {
+                let found = model_select::resolve_scope(patterns, &catalog.models);
+                diagnostics.extend(found.warnings.into_iter().map(Diagnostic::warning));
+                choice.scope = ModelScope::new(&found.models, catalog.default_model.as_deref());
+            }
+        }
+        let catalog = &catalog.models[..];
         let model = self.model.as_deref().filter(|model| !model.is_empty());
         if let Some(provider) = self
             .provider
@@ -114,48 +198,71 @@ impl ModelRequest {
         (choice, diagnostics)
     }
 
-    fn names_a_model(&self) -> bool {
+    fn needs_catalog(&self) -> bool {
         self.model.as_deref().is_some_and(|model| !model.is_empty())
+            || self
+                .scope
+                .as_deref()
+                .is_some_and(|patterns| !patterns.is_empty())
     }
 }
 
 impl ChatSetup {
     /// Whether resolving the setup needs the daemon's catalog, which it does
-    /// only when `--model` names a model.
+    /// only when `--model` names a model or `--models` gives a pattern.
     pub fn needs_catalog(&self) -> bool {
-        self.models.names_a_model()
+        self.models.needs_catalog()
     }
 }
 
 impl ModelChoice {
     /// The change that gives a chat this choice, or `None` when its saved
-    /// preferences already match. The level is clamped to the chosen model,
-    /// or to the chat's current one without a choice; a
-    /// model without levels takes none. A model change carries the level
-    /// even when the chat has it, because a model switch without one takes
-    /// the saved level for the new model. Without a chosen level a switch
-    /// to a local model carries the chat's own, as a resumed session keeps
-    /// its level when `--model` gives none; a chat without one follows the
-    /// saved levels. A switch to a Claude or Codex model carries no level the
-    /// flags did not choose, so the chat uses its own effort when the model
-    /// offers it, else the one `[thinking.models]` saves, else the model's
-    /// default, as after `/model`.
-    pub fn change(&self, state: &ChatModelState) -> Option<ChatModelChange> {
+    /// preferences already match. `empty` says the chat has no history yet,
+    /// so a scope without `--model` chooses its model: the scope's start,
+    /// with the level its pattern gave unless `--thinking` gives one. An
+    /// empty scope clears the chat's scope and its levels and chooses no
+    /// model. The level is clamped to the chosen model, or to the chat's
+    /// current one without a choice; a model without levels takes none. A
+    /// model change carries the level even when the chat has it, because a
+    /// model switch without one takes the saved level for the new model.
+    /// Without a chosen level a switch to a local model carries the chat's
+    /// own, as a resumed session keeps its level when `--model` gives none;
+    /// a chat without one follows the saved levels. A switch to a Claude or
+    /// Codex model carries no level the flags did not choose, so the chat
+    /// uses its own effort when the model offers it, else the one
+    /// `[thinking.models]` saves, else the model's default, as after
+    /// `/model`. The scope and its levels go first in the batch, so the
+    /// daemon checks the levels against the scope the batch leaves.
+    pub fn change(&self, state: &ChatModelState, empty: bool) -> Option<ChatModelChange> {
         let mut changes = Vec::new();
-        if let Some(id) = &self.model
-            && state.preferences.model.as_ref() != Some(id)
-        {
+        let mut chosen = self.model.as_ref();
+        let mut thinking = self.thinking;
+        if let Some(scope) = &self.scope {
+            if state.preferences.scoped_models != scope.models {
+                changes.push(ChatModelChange::Scope(scope.models.clone()));
+            }
+            if state.preferences.scoped_thinking != scope.thinking {
+                changes.push(ChatModelChange::ScopedThinking(scope.thinking.clone()));
+            }
+            if let Some(start) = &scope.start
+                && chosen.is_none()
+                && empty
+            {
+                chosen = Some(start);
+                thinking = thinking.or_else(|| scope.thinking.get(start).copied());
+            }
+        }
+        let switching = chosen.is_some_and(|id| state.preferences.model.as_ref() != Some(id));
+        if let Some(id) = chosen.filter(|_| switching) {
             changes.push(ChatModelChange::Model(id.clone()));
         }
-        let switching = !changes.is_empty();
-        let id = self.model.as_deref().unwrap_or(&state.display.model);
+        let id = chosen.map_or(state.display.model.as_str(), String::as_str);
         let model = state.models.iter().find(|candidate| candidate.id == id);
         let own = state
             .preferences
             .thinking
             .filter(|_| switching && model.is_some_and(|model| model.external.is_none()));
-        if let Some(change) = self
-            .thinking
+        if let Some(change) = thinking
             .or(own.map(ThinkingLevel::from))
             .and_then(|level| thinking_change(level, model, state, switching))
         {
@@ -208,11 +315,27 @@ fn effort_level(effort: &str) -> Option<ThinkingLevel> {
 pub struct PreparedSetup {
     pub models: ModelChoice,
     pub name: Option<String>,
+    /// As in [`ChatSetup::tools`], validated.
+    pub tools: Option<ToolFlags>,
+    /// As [`ChatSetup::approve`].
+    pub approve: Option<bool>,
+}
+
+/// How the chat a setup is applied to was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatOrigin {
+    /// This process created the chat, with the setup's tool flags in the
+    /// command that created it, so its selection needs no check or write.
+    Created,
+    /// The chat existed before: a resumed or continued chat, or one the
+    /// process created without the setup's tool flags.
+    Existing,
 }
 
 /// Resolves the setup, reading the daemon's catalog only when `--model`
-/// names a model. The caller reports the diagnostics and stops on an error
-/// before opening a chat.
+/// names a model or `--models` gives a pattern. The caller reports the
+/// diagnostics and stops on an error before opening a chat. Tool flags are
+/// checked here, without the daemon.
 pub async fn prepare(
     client: &mut Client,
     setup: &ChatSetup,
@@ -220,51 +343,434 @@ pub async fn prepare(
     let catalog = if setup.needs_catalog() {
         catalog(client).await?
     } else {
-        Vec::new()
+        ChatModelCatalog::default()
     };
     Ok(resolve(setup, &catalog))
 }
 
-/// The daemon-wide catalog `--model` resolves against.
-pub async fn catalog(client: &mut Client) -> Result<Vec<ChatModel>> {
+/// The daemon-wide catalog `--model` and `--models` resolve against, with
+/// the daemon's default model, where a scope that holds it starts.
+pub async fn catalog(client: &mut Client) -> Result<ChatModelCatalog> {
     let ServerResult::ChatModelCatalog(catalog) =
         client.request(ClientAction::ListChatModels).await?
     else {
         return Err(unexpected("catalog"));
     };
-    Ok(catalog.models)
+    Ok(catalog)
 }
 
 /// [`prepare`] against a catalog the caller already has, such as the one
-/// `--list-models` prints, or none when [`ChatSetup::needs_catalog`] is
-/// false.
-pub fn resolve(setup: &ChatSetup, catalog: &[ChatModel]) -> (PreparedSetup, Vec<Diagnostic>) {
-    let (models, diagnostics) = setup.models.resolve(catalog);
+/// `--list-models` prints, or an empty one when
+/// [`ChatSetup::needs_catalog`] is false.
+pub fn resolve(setup: &ChatSetup, catalog: &ChatModelCatalog) -> (PreparedSetup, Vec<Diagnostic>) {
+    let (models, mut diagnostics) = setup.models.resolve(catalog);
+    if let Some(Err(problem)) = setup.tools.as_ref().map(ToolFlags::validate) {
+        diagnostics.push(Diagnostic::error(problem));
+    }
     (
         PreparedSetup {
             models,
             name: setup.name.clone(),
+            tools: setup.tools.clone(),
+            approve: setup.approve,
         },
         diagnostics,
     )
 }
 
-/// Applies a prepared setup to one chat. `first` marks the chat the process
-/// opened first, which alone gets the name. Each write is retried once when
-/// another client changed the chat in between.
+/// Applies a prepared setup to one chat. `apply_name` gives the chat the
+/// setup's name. Only the chat the process opened first gets it, and only
+/// when that chat already existed: one the process created got the name in
+/// the command that created it, and naming it again could undo a rename
+/// another client made since. Each write is retried once when another
+/// client changed the chat in between.
+///
+/// The warnings to show go to `warnings` as each step makes them, so a
+/// later step that fails, or a caller's timeout that drops this future,
+/// never loses the warning for a change already made: the caller shows
+/// them with the error.
+///
+/// The tool selection comes first, so the chat is never left with wider
+/// tools than the process asked for when a later step fails. An existing
+/// chat's selection is replaced by the setup's, with a warning when the
+/// chat had a different one saved, and without tool flags it is kept, with a
+/// warning when it restricts the chat.
 pub async fn apply(
     client: &mut Client,
     session_id: SessionId,
     setup: &PreparedSetup,
-    first: bool,
+    apply_name: bool,
+    origin: ChatOrigin,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<()> {
+    apply_tool_flags(client, session_id, setup, origin, warnings).await?;
+    apply_model_and_name(client, session_id, setup, apply_name).await
+}
+
+/// The first step of [`apply`]: an existing chat gets the setup's tool
+/// selection, or keeps its own without tool flags, and the warning that
+/// change or that saved selection calls for goes to `warnings`. A chat the
+/// process created with the selection needs nothing. A caller that must not
+/// show a chat whose selection the flags did not set runs this step on its
+/// own first, and [`apply_model_and_name`] after it.
+pub async fn apply_tool_flags(
+    client: &mut Client,
+    session_id: SessionId,
+    setup: &PreparedSetup,
+    origin: ChatOrigin,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<()> {
+    if origin == ChatOrigin::Existing {
+        apply_tools(client, session_id, setup.tools.as_ref(), warnings).await?;
+    }
+    Ok(())
+}
+
+/// The steps of [`apply`] after the tool selection: the model, level and
+/// scope as one revision, then, when `apply_name` is set, the name, as
+/// [`apply`] describes, then the chat's own project trust decision that
+/// `--approve` or `--no-approve` asks for.
+pub async fn apply_model_and_name(
+    client: &mut Client,
+    session_id: SessionId,
+    setup: &PreparedSetup,
+    apply_name: bool,
 ) -> Result<()> {
     if setup.models != ModelChoice::default() {
         apply_models(client, session_id, &setup.models).await?;
     }
-    if first && let Some(name) = &setup.name {
+    if apply_name && let Some(name) = &setup.name {
         rename(client, session_id, name).await?;
     }
+    if let Some(trusted) = setup.approve {
+        apply_trust(client, session_id, trusted).await?;
+    }
     Ok(())
+}
+
+/// Gives an existing chat the selection `tools` asks for, or keeps its own
+/// without tool flags, and adds the warning that change or that saved
+/// selection calls for to `warnings`.
+///
+/// The warning for a replaced selection goes to `warnings` before the
+/// change is sent, and comes out again only when the daemon refuses it. A
+/// change whose reply never comes, because the connection dropped or the
+/// caller gave up waiting, may have been made, and a caller that tries
+/// again then finds the new selection saved and nothing left to replace.
+async fn apply_tools(
+    client: &mut Client,
+    session_id: SessionId,
+    tools: Option<&ToolFlags>,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<()> {
+    let mut retried = false;
+    loop {
+        let record = match client
+            .request(ClientAction::GetChatTools { session_id })
+            .await
+        {
+            Ok(ServerResult::ChatTools(state)) if state.session_id == session_id => state.record,
+            Ok(_) => return Err(unexpected("tool selection")),
+            Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Internal => {
+                return unreadable_tools(client, session_id, tools, error, warnings).await;
+            }
+            Err(error) => return Err(error),
+        };
+        let saved = &record.flags;
+        let Some(flags) = tools else {
+            if !saved.is_default() {
+                warnings.push(kept_tools_warning(session_id, saved));
+            }
+            return Ok(());
+        };
+        if saved == flags {
+            return Ok(());
+        }
+        let command = CommandRequest::new(Command::SetChatTools {
+            session_id,
+            expected_revision: record.revision,
+            flags: flags.clone(),
+        });
+        let warned = !saved.is_default();
+        if warned {
+            warnings.push(replaced_tools_warning(saved, flags));
+        }
+        let result = client
+            .request(ClientAction::Execute(Box::new(command)))
+            .await;
+        // A refusal made no change, so it replaced nothing.
+        if warned && matches!(result, Err(RuntimeError::Remote(_))) {
+            warnings.pop();
+        }
+        match result {
+            Err(error) if !retried && conflict(&error) => retried = true,
+            result => return result.map(drop),
+        }
+    }
+}
+
+/// Gives the chat its own trust decision for the folder and resources the
+/// daemon shows now: "this session only" with `--approve`, so the folder's
+/// current MCP servers and extensions start in this chat alone, or "do not
+/// trust (this session only)" with `--no-approve`. It is sent again for each
+/// chat the process opens, so a resumed chat approves what its folder holds
+/// now. A child chat follows its root chat and is left as it is, and a
+/// decision that would change nothing is not sent ([`grant_decides`]).
+async fn apply_trust(client: &mut Client, session_id: SessionId, trusted: bool) -> Result<()> {
+    let mut retried = false;
+    loop {
+        let view = read_trust(client, session_id).await?;
+        if view.child_of.is_some() || !grant_decides(&view, trusted) {
+            return Ok(());
+        }
+        let update = ClientAction::SetProjectTrust(Box::new(ProjectTrustUpdate {
+            session_id,
+            choice: if trusted {
+                ProjectTrustChoice::TrustSession
+            } else {
+                ProjectTrustChoice::UntrustSession
+            },
+            root: view.root,
+            expected_manifest_digest: view.manifest_digest,
+        }));
+        match client.request(update).await {
+            // The folder or its resources changed after the read.
+            Err(error) if !retried && conflict(&error) => retried = true,
+            result => return result.map(drop),
+        }
+    }
+}
+
+/// Handles an existing chat whose tool selection the daemon cannot read,
+/// because the chat's own saved selection or an ancestor's cannot be
+/// decoded, as one a later build saved with a field this one does not know
+/// can be. The chat's turns stay blocked until that selection is cleared.
+///
+/// Flags that select every tool clear the chat's own unreadable selection,
+/// as `quip session tools --reset` does, with a warning that it was
+/// replaced. Otherwise the message names the chat whose selection to clear:
+/// without tool flags it is a warning, and the rest of the setup still
+/// applies; with tool flags it is the error, because the flags cannot apply
+/// to a selection that cannot be read.
+async fn unreadable_tools(
+    client: &mut Client,
+    session_id: SessionId,
+    tools: Option<&ToolFlags>,
+    error: ProtocolError,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<()> {
+    // When every read above the chat succeeds, the chat's own selection is
+    // the one at fault. A walk that fails leaves the chat to blame.
+    let owner = unreadable_ancestor(client, session_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(session_id);
+    if owner == session_id && tools.is_some_and(ToolFlags::is_default) {
+        // Default flags clear a selection the store cannot decode whatever
+        // revision they expect. No record holds this one, so a readable
+        // selection, which the flags must not replace unread, conflicts.
+        let command = CommandRequest::new(Command::SetChatTools {
+            session_id,
+            expected_revision: Revision::MAX,
+            flags: ToolFlags::default(),
+        });
+        match client
+            .request(ClientAction::Execute(Box::new(command)))
+            .await
+        {
+            Ok(_) => {
+                warnings.push(Diagnostic::warning(format!(
+                    "Saved tool selection for this chat replaced: a selection this build cannot read \u{2192} {}",
+                    ToolFlags::default().describe()
+                )));
+                return Ok(());
+            }
+            Err(error) if conflict(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let message = unreadable_tools_message(session_id, owner, &error.message);
+    if tools.is_none() {
+        warnings.push(Diagnostic::warning(capitalized(&message)));
+        return Ok(());
+    }
+    // `error.code` keeps the daemon's reason; a remote error leaves the
+    // connection usable for the rest of the client's work.
+    Err(RuntimeError::Remote(ProtocolError { message, ..error }))
+}
+
+/// What to tell the user about the chat `session_id`, whose tool selection
+/// cannot be read because `owner`'s cannot, which may be the chat itself:
+/// `problem`, the daemon's reason, and the command that clears it.
+pub fn unreadable_tools_message(session_id: SessionId, owner: SessionId, problem: &str) -> String {
+    if owner == session_id {
+        format!(
+            "this chat's tool selection cannot be read: {problem}. \
+             Clear it with quip session tools {owner} --reset."
+        )
+    } else {
+        format!(
+            "the tool selection of chat {owner}, above this one, cannot be read: {problem}. \
+             Clear it with quip session tools {owner} --reset."
+        )
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// The highest ancestor of `session_id` whose tool selection the daemon
+/// cannot read, if any. A chat's selection cannot be read when its own saved
+/// selection or any above it cannot be decoded, so the last failing read on
+/// the way up names the chat whose selection to clear.
+pub async fn unreadable_ancestor(
+    client: &mut Client,
+    session_id: SessionId,
+) -> Result<Option<SessionId>> {
+    let mut found = None;
+    let mut next = parent(client, session_id).await?;
+    // A chat sits at most this many levels below its root.
+    for _ in 0..AgentSettings::MAX_DEPTH {
+        let Some(ancestor) = next else { break };
+        match client
+            .request(ClientAction::GetChatTools {
+                session_id: ancestor,
+            })
+            .await
+        {
+            Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Internal => {
+                found = Some(ancestor);
+            }
+            // A readable ancestor has nothing unreadable above it, and one
+            // the daemon refuses for another reason ends the search.
+            Ok(ServerResult::ChatTools(state)) if state.session_id == ancestor => break,
+            Err(RuntimeError::Remote(_)) => break,
+            Ok(_) => return Err(unexpected("tool selection")),
+            Err(error) => return Err(error),
+        }
+        next = parent(client, ancestor).await?;
+    }
+    Ok(found)
+}
+
+async fn parent(client: &mut Client, session_id: SessionId) -> Result<Option<SessionId>> {
+    match client
+        .request(ClientAction::GetSession { session_id })
+        .await?
+    {
+        ServerResult::Session(session) if session.id == session_id => Ok(session.parent_id),
+        _ => Err(unexpected("session")),
+    }
+}
+
+/// The warning for an existing chat whose different saved selection the
+/// tool flags replaced.
+pub fn replaced_tools_warning(saved: &ToolFlags, flags: &ToolFlags) -> Diagnostic {
+    Diagnostic::warning(format!(
+        "Saved tool selection for this chat replaced: {} \u{2192} {}",
+        saved.describe(),
+        flags.describe()
+    ))
+}
+
+/// The warning for an existing chat opened without tool flags that keeps a
+/// selection restricting it.
+pub fn kept_tools_warning(session_id: SessionId, saved: &ToolFlags) -> Diagnostic {
+    Diagnostic::warning(format!(
+        "This chat keeps its saved tool selection: {}. Run quip session tools {session_id} --reset to clear it.",
+        saved.describe()
+    ))
+}
+
+/// Whether the chat's own decision, trusted when `trusted`, can change what
+/// starts in the chat `view` shows. A persistent chat keeps a trusted
+/// decision until the chat is deleted, and the store holds at most 512
+/// chat decisions, so saving one that decides
+/// nothing, once per run of a command in a loop, would fill the store or
+/// push out the untrusted decisions that do decide something. Unless it
+/// replaces the chat's decision of the other kind, it is not saved when:
+///
+/// - the folder defines no valid resource and `default_project_trust` is
+///   not `always`, so nothing starts with or without it; or
+/// - with `--no-approve`, a saved decision or the chat's own already keeps
+///   the folder untrusted. A later decision replaces either alike; only
+///   removing that decision would leave the folder to be decided again.
+///
+/// A resource added to the folder later then follows the folder's decision
+/// and the policy, as in a chat opened without the flag: it starts only if a
+/// saved decision approved exactly that resource, or the policy becomes
+/// `always`.
+fn grant_decides(view: &ProjectTrustView, trusted: bool) -> bool {
+    if view.session_grant == Some(!trusted) {
+        return true;
+    }
+    let none_valid = view.omitted_resources == 0
+        && view
+            .resources
+            .iter()
+            .all(|resource| matches!(resource.state, ResourceTrustState::Invalid { .. }));
+    if none_valid && view.policy != DefaultProjectTrust::Always {
+        return false;
+    }
+    let kept_untrusted = !view.folder.trusted
+        && !matches!(
+            view.folder.source,
+            DecisionSource::Policy | DecisionSource::Undecided
+        );
+    trusted || !kept_untrusted
+}
+
+async fn read_trust(client: &mut Client, session_id: SessionId) -> Result<ProjectTrustView> {
+    match client
+        .request(ClientAction::GetProjectTrust { session_id })
+        .await?
+    {
+        ServerResult::ProjectTrust(view) => Ok(*view),
+        _ => Err(unexpected("project trust")),
+    }
+}
+
+/// What print mode says when a folder that is not trusted defines project
+/// resources that could start.
+pub const UNTRUSTED_NOTICE: &str = "Project MCP servers and extensions are ignored because this project is not trusted. Use --approve or quip trust allow.";
+
+/// What print mode says when a trusted folder's resources are new or changed
+/// since the decision.
+pub const CHANGED_NOTICE: &str = "Project resources changed since they were trusted; new or changed MCP servers and extensions are ignored. Run quip trust status.";
+
+/// The notice for a chat whose folder defines valid project resources that
+/// do not start, or `None` when every valid one starts. An invalid resource
+/// can never start, so it needs no decision.
+pub fn trust_notice(view: &ProjectTrustView) -> Option<&'static str> {
+    let ignored = view.resources.iter().any(|resource| {
+        !resource.admitted && !matches!(resource.state, ResourceTrustState::Invalid { .. })
+    });
+    match (ignored, view.effective_trusted) {
+        (false, _) => None,
+        (true, false) => Some(UNTRUSTED_NOTICE),
+        (true, true) => Some(CHANGED_NOTICE),
+    }
+}
+
+/// Reads the chat's project trust for [`trust_notice`]. A daemon that does
+/// not serve project trust refuses the read, and then nothing is said. A
+/// daemon that drains to stop refuses it too; that refusal is returned, so
+/// that the caller can read the notice from the daemon that starts next.
+pub async fn read_trust_notice(
+    client: &mut Client,
+    session_id: SessionId,
+) -> Result<Option<&'static str>> {
+    match read_trust(client, session_id).await {
+        Ok(view) => Ok(trust_notice(&view)),
+        Err(error) if crate::daemon_state::is_draining(&error) => Err(error),
+        Err(RuntimeError::Remote(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn apply_models(
@@ -272,6 +778,14 @@ async fn apply_models(
     session_id: SessionId,
     choice: &ModelChoice,
 ) -> Result<()> {
+    // Only a scope with a start and no `--model` asks whether the chat has
+    // history.
+    let empty = choice.model.is_none()
+        && choice
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.start.is_some())
+        && !has_history(client, session_id).await?;
     let mut retried = false;
     loop {
         let ServerResult::ChatModels(state) = client
@@ -280,7 +794,7 @@ async fn apply_models(
         else {
             return Err(unexpected("chat model"));
         };
-        let Some(change) = choice.change(&state) else {
+        let Some(change) = choice.change(&state, empty) else {
             return Ok(());
         };
         let update = ClientAction::SetChatModels(ChatModelUpdate {
@@ -292,6 +806,24 @@ async fn apply_models(
             Err(error) if !retried && conflict(&error) => retried = true,
             result => return result.map(drop),
         }
+    }
+}
+
+/// Whether the chat's active branch holds any history.
+async fn has_history(client: &mut Client, session_id: SessionId) -> Result<bool> {
+    let ServerResult::Session(session) = client
+        .request(ClientAction::GetSession { session_id })
+        .await?
+    else {
+        return Err(unexpected("session"));
+    };
+    let branch_id = session.active_branch;
+    match client
+        .request(ClientAction::GetBranch { branch_id })
+        .await?
+    {
+        ServerResult::Branch(branch) if branch.id == branch_id => Ok(branch.head.is_some()),
+        _ => Err(unexpected("branch")),
     }
 }
 
@@ -339,7 +871,208 @@ fn unexpected(what: &str) -> RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_types::{ChatModelPreferences, DisplayProfile, ReasoningLevel};
+    use quip_types::{
+        ChangedPart, ChatModelPreferences, DisplayProfile, FolderDecision, ProjectResourceInfo,
+        ProjectResourceKind, ReasoningLevel,
+    };
+
+    #[test]
+    fn print_mode_names_valid_resources_that_will_not_start() {
+        let resource = |state, admitted| ProjectResourceInfo {
+            id: "mcp/notes".into(),
+            kind: ProjectResourceKind::McpStdio,
+            name: "notes".into(),
+            source: ".quip/mcp.json".into(),
+            summary: "./server.sh".into(),
+            state,
+            admitted,
+        };
+        let view = |effective_trusted, resources| ProjectTrustView {
+            session_id: SessionId::new(),
+            root: "/work".into(),
+            parent: Some("/".into()),
+            saved: None,
+            session_grant: None,
+            folder: FolderDecision {
+                trusted: effective_trusted,
+                source: DecisionSource::Policy,
+            },
+            effective_trusted,
+            child_of: None,
+            policy: DefaultProjectTrust::Ask,
+            prompt: None,
+            manifest_digest: "sha256:0".into(),
+            resources,
+            omitted_resources: 0,
+            diagnostics: Vec::new(),
+            store_problem: None,
+        };
+        let invalid = || {
+            resource(
+                ResourceTrustState::Invalid {
+                    reason: "no such file".into(),
+                },
+                false,
+            )
+        };
+        // Nothing to start, or everything valid starts.
+        assert_eq!(trust_notice(&view(false, Vec::new())), None);
+        assert_eq!(trust_notice(&view(false, vec![invalid()])), None);
+        assert_eq!(
+            trust_notice(&view(
+                true,
+                vec![resource(ResourceTrustState::Approved, true), invalid()]
+            )),
+            None
+        );
+        // `default_project_trust = "always"` starts new resources.
+        assert_eq!(
+            trust_notice(&view(true, vec![resource(ResourceTrustState::New, true)])),
+            None
+        );
+        assert_eq!(
+            trust_notice(&view(false, vec![resource(ResourceTrustState::New, false)])),
+            Some(UNTRUSTED_NOTICE)
+        );
+        assert_eq!(
+            trust_notice(&view(
+                false,
+                vec![resource(ResourceTrustState::Disabled, false)]
+            )),
+            Some(UNTRUSTED_NOTICE)
+        );
+        assert_eq!(
+            trust_notice(&view(
+                true,
+                vec![
+                    resource(ResourceTrustState::Approved, true),
+                    resource(
+                        ResourceTrustState::Changed {
+                            parts: vec![ChangedPart::Definition]
+                        },
+                        false
+                    ),
+                ]
+            )),
+            Some(CHANGED_NOTICE)
+        );
+    }
+
+    #[test]
+    fn a_chat_decision_that_changes_nothing_is_not_saved() {
+        let resource = |state| ProjectResourceInfo {
+            id: "mcp/notes".into(),
+            kind: ProjectResourceKind::McpStdio,
+            name: "notes".into(),
+            source: ".quip/mcp.json".into(),
+            summary: "./server.sh".into(),
+            state,
+            admitted: false,
+        };
+        let invalid = || {
+            resource(ResourceTrustState::Invalid {
+                reason: "no such file".into(),
+            })
+        };
+        let view = |source, trusted, resources| ProjectTrustView {
+            session_id: SessionId::new(),
+            root: "/work".into(),
+            parent: Some("/".into()),
+            saved: None,
+            session_grant: None,
+            folder: FolderDecision { trusted, source },
+            effective_trusted: trusted,
+            child_of: None,
+            policy: DefaultProjectTrust::Ask,
+            prompt: None,
+            manifest_digest: "sha256:0".into(),
+            resources,
+            omitted_resources: 0,
+            diagnostics: Vec::new(),
+            store_problem: None,
+        };
+        let undecided = |resources| view(DecisionSource::Undecided, false, resources);
+        let denied = |resources| {
+            view(
+                DecisionSource::Record {
+                    path: "/work".into(),
+                },
+                false,
+                resources,
+            )
+        };
+        let decides =
+            |view: &ProjectTrustView| (grant_decides(view, true), grant_decides(view, false));
+
+        // No valid resource: nothing starts either way.
+        assert_eq!(decides(&undecided(Vec::new())), (false, false));
+        assert_eq!(decides(&undecided(vec![invalid()])), (false, false));
+        assert_eq!(decides(&denied(vec![invalid()])), (false, false));
+        let trusted_above = view(
+            DecisionSource::Inherited { path: "/".into() },
+            true,
+            Vec::new(),
+        );
+        assert_eq!(decides(&trusted_above), (false, false));
+        // Valid resources past the 64 the view lists may start.
+        let omitted = ProjectTrustView {
+            omitted_resources: 1,
+            ..undecided(vec![invalid()])
+        };
+        assert_eq!(decides(&omitted), (true, true));
+        // `always` starts resources the folder gains later.
+        let always = ProjectTrustView {
+            policy: DefaultProjectTrust::Always,
+            ..undecided(Vec::new())
+        };
+        assert_eq!(decides(&always), (true, true));
+        // The chat's decision of the other kind is replaced.
+        let approved = ProjectTrustView {
+            session_grant: Some(true),
+            ..undecided(Vec::new())
+        };
+        assert_eq!(decides(&approved), (false, true));
+        let refused = ProjectTrustView {
+            session_grant: Some(false),
+            ..undecided(Vec::new())
+        };
+        assert_eq!(decides(&refused), (true, false));
+
+        // Valid resources: --approve always decides, and --no-approve
+        // unless a saved decision or the chat's own keeps the folder
+        // untrusted.
+        let new = || vec![resource(ResourceTrustState::New)];
+        assert_eq!(decides(&undecided(new())), (true, true));
+        let never = ProjectTrustView {
+            policy: DefaultProjectTrust::Never,
+            ..view(DecisionSource::Policy, false, new())
+        };
+        assert_eq!(decides(&never), (true, true));
+        assert_eq!(
+            decides(&view(DecisionSource::Policy, true, new())),
+            (true, true)
+        );
+        let ancestor = DecisionSource::Inherited { path: "/".into() };
+        assert_eq!(decides(&view(ancestor.clone(), true, new())), (true, true));
+        assert_eq!(decides(&view(ancestor, false, new())), (true, false));
+        assert_eq!(
+            decides(&denied(vec![resource(ResourceTrustState::Disabled)])),
+            (true, false)
+        );
+        let own = ProjectTrustView {
+            session_grant: Some(false),
+            ..view(DecisionSource::Grant, false, new())
+        };
+        assert_eq!(decides(&own), (true, false));
+        // A trusted grant that a newer untrusted record replaced is
+        // replaced in turn, so that removing the record cannot bring it
+        // back.
+        let replaced = ProjectTrustView {
+            session_grant: Some(true),
+            ..denied(new())
+        };
+        assert_eq!(decides(&replaced), (true, true));
+    }
 
     fn model(provider: &str, id: &str, levels: &[ReasoningLevel]) -> ChatModel {
         ChatModel {
@@ -453,9 +1186,10 @@ mod tests {
         let choice = ModelChoice {
             model: Some("claude/opus".into()),
             thinking: Some(ThinkingLevel::Off),
+            scope: None,
         };
         assert_eq!(
-            choice.change(&chat),
+            choice.change(&chat, false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("claude/opus".into()),
                 ChatModelChange::Effort(Some("low".into())),
@@ -472,12 +1206,16 @@ mod tests {
             provider: provider.map(Into::into),
             model: model.map(Into::into),
             thinking: thinking.map(|level| ThinkingLevel::parse(level).unwrap()),
+            scope: None,
         }
     }
 
     #[test]
     fn thinking_flags_beat_the_suffix_and_errors_use_the_upstream_text() {
-        let catalog = catalog();
+        let catalog = ChatModelCatalog {
+            models: catalog(),
+            default_model: None,
+        };
         let resolve =
             |provider, model, thinking| request(provider, model, thinking).resolve(&catalog);
         assert_eq!(
@@ -486,6 +1224,7 @@ mod tests {
                 ModelChoice {
                     model: Some("qwen4-standard".into()),
                     thinking: Some(ThinkingLevel::Low),
+                    scope: None,
                 },
                 Vec::new()
             )
@@ -500,6 +1239,7 @@ mod tests {
             ModelChoice {
                 model: None,
                 thinking: Some(ThinkingLevel::Medium),
+                scope: None,
             }
         );
         let (choice, diagnostics) = resolve(Some("omlx"), None, None);
@@ -524,7 +1264,9 @@ mod tests {
             "Unknown provider \"claude\". Use --list-models to see available providers/models."
         );
         assert_eq!(
-            request(None, Some("qwen"), None).resolve(&[]).1,
+            request(None, Some("qwen"), None)
+                .resolve(&ChatModelCatalog::default())
+                .1,
             [Diagnostic::error(model_select::NO_MODELS)]
         );
         // An empty --model chooses nothing.
@@ -545,21 +1287,25 @@ mod tests {
         let choice = |model: Option<&str>, thinking: Option<ThinkingLevel>| ModelChoice {
             model: model.map(Into::into),
             thinking,
+            scope: None,
         };
-        assert_eq!(choice(None, None).change(&state(saved.clone())), None);
+        assert_eq!(
+            choice(None, None).change(&state(saved.clone()), false),
+            None
+        );
         // `medium` clamps up to `high`, which the chat already has.
         assert_eq!(
             choice(Some("qwen4-standard"), Some(ThinkingLevel::Medium))
-                .change(&state(saved.clone())),
+                .change(&state(saved.clone()), false),
             None
         );
         assert_eq!(
-            choice(None, Some(ThinkingLevel::Max)).change(&state(saved.clone())),
+            choice(None, Some(ThinkingLevel::Max)).change(&state(saved.clone()), false),
             Some(ChatModelChange::Thinking(ReasoningLevel::Xhigh))
         );
         assert_eq!(
             choice(Some("qwen4-abliterated"), Some(ThinkingLevel::Minimal))
-                .change(&state(saved.clone())),
+                .change(&state(saved.clone()), false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-abliterated".into()),
                 ChatModelChange::Thinking(ReasoningLevel::Low),
@@ -567,18 +1313,18 @@ mod tests {
         );
         // A model without levels takes none.
         assert_eq!(
-            choice(Some("plain"), Some(ThinkingLevel::High)).change(&state(saved.clone())),
+            choice(Some("plain"), Some(ThinkingLevel::High)).change(&state(saved.clone()), false),
             Some(ChatModelChange::Model("plain".into()))
         );
         // The level is clamped to the chosen model, not the chat's current
         // one: `low` exists on qwen4-standard, but plain takes no level.
         assert_eq!(
-            choice(Some("plain"), Some(ThinkingLevel::Low)).change(&state(saved.clone())),
+            choice(Some("plain"), Some(ThinkingLevel::Low)).change(&state(saved.clone()), false),
             Some(ChatModelChange::Model("plain".into()))
         );
         // `max` would be `xhigh` on qwen4-standard but is `off` on off-only.
         assert_eq!(
-            choice(Some("off-only"), Some(ThinkingLevel::Max)).change(&state(saved.clone())),
+            choice(Some("off-only"), Some(ThinkingLevel::Max)).change(&state(saved.clone()), false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("off-only".into()),
                 ChatModelChange::Thinking(ReasoningLevel::Off),
@@ -594,7 +1340,7 @@ mod tests {
         };
         assert_eq!(
             choice(Some("qwen4-standard"), Some(ThinkingLevel::High))
-                .change(&state(off_only.clone())),
+                .change(&state(off_only.clone()), false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-standard".into()),
                 ChatModelChange::Thinking(ReasoningLevel::High),
@@ -602,14 +1348,14 @@ mod tests {
         );
         // Without a chosen model, the chat's current one decides.
         assert_eq!(
-            choice(None, Some(ThinkingLevel::High)).change(&state(off_only)),
+            choice(None, Some(ThinkingLevel::High)).change(&state(off_only), false),
             None
         );
         // A model switch carries the level the chat already has, so a level
         // saved for the new model does not replace it.
         assert_eq!(
             choice(Some("qwen4-abliterated"), Some(ThinkingLevel::High))
-                .change(&state(saved.clone())),
+                .change(&state(saved.clone()), false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-abliterated".into()),
                 ChatModelChange::Thinking(ReasoningLevel::High),
@@ -618,10 +1364,256 @@ mod tests {
         // A chat following the daemon default still saves an explicit choice.
         assert_eq!(
             choice(Some("qwen4-abliterated"), Some(ThinkingLevel::High))
-                .change(&state(ChatModelPreferences::default())),
+                .change(&state(ChatModelPreferences::default()), false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-abliterated".into()),
                 ChatModelChange::Thinking(ReasoningLevel::High),
+            ]))
+        );
+    }
+
+    fn strings(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+    /// Resolves `--models` alone over `models`, with the warnings as
+    /// printed.
+    fn scoped(
+        models: Vec<ChatModel>,
+        patterns: &[&str],
+        default_model: Option<&str>,
+    ) -> (Option<ModelScope>, Vec<String>) {
+        let request = ModelRequest {
+            scope: Some(strings(patterns)),
+            ..ModelRequest::default()
+        };
+        let catalog = ChatModelCatalog {
+            models,
+            default_model: default_model.map(Into::into),
+        };
+        let (choice, diagnostics) = request.resolve(&catalog);
+        assert_eq!(choice.model, None);
+        (
+            choice.scope,
+            diagnostics.iter().map(ToString::to_string).collect(),
+        )
+    }
+
+    #[test]
+    fn a_scope_keeps_each_model_once_and_starts_on_the_default_model_it_holds() {
+        let (scope, warnings) = scoped(
+            catalog(),
+            &["standard:low", "qwen4*", "nosuch", "plain:max"],
+            Some("qwen4-abliterated"),
+        );
+        assert_eq!(warnings, ["Warning: No models match pattern \"nosuch\""]);
+        assert_eq!(
+            scope,
+            Some(ModelScope {
+                models: strings(&["qwen4-standard", "qwen4-abliterated", "plain"]),
+                thinking: BTreeMap::from([
+                    ("qwen4-standard".into(), ThinkingLevel::Low),
+                    ("plain".into(), ThinkingLevel::Max),
+                ]),
+                start: Some("qwen4-abliterated".into()),
+            })
+        );
+        // Without the default model in scope, the first scoped model.
+        let (scope, _) = scoped(catalog(), &["plain", "standard"], Some("qwen4-abliterated"));
+        assert_eq!(scope.unwrap().start.as_deref(), Some("plain"));
+        let (scope, _) = scoped(catalog(), &["off-only"], None);
+        assert_eq!(scope.unwrap().start.as_deref(), Some("off-only"));
+        // Patterns that match nothing leave the saved scope alone.
+        let (scope, warnings) = scoped(catalog(), &["nosuch*"], Some("plain"));
+        assert_eq!(scope, None);
+        assert_eq!(warnings, ["Warning: No models match pattern \"nosuch*\""]);
+        // A flag without patterns gives an empty scope, which clears it.
+        assert_eq!(
+            scoped(catalog(), &[], None),
+            (Some(ModelScope::default()), Vec::new())
+        );
+        // One ID on two providers is scoped once, with its level.
+        let (scope, warnings) = scoped(
+            vec![
+                model("oMLX", "qwen4-standard", &QWEN),
+                model("llama.cpp", "qwen4-standard", &QWEN),
+            ],
+            &["qwen4-standard:high"],
+            None,
+        );
+        assert_eq!(
+            warnings,
+            [
+                "Warning: Pattern \"qwen4-standard:high\" matches several providers: llama.cpp, oMLX. Use provider/id to choose one."
+            ]
+        );
+        assert_eq!(
+            scope,
+            Some(ModelScope {
+                models: strings(&["qwen4-standard"]),
+                thinking: BTreeMap::from([("qwen4-standard".into(), ThinkingLevel::High)]),
+                start: Some("qwen4-standard".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn the_scope_warnings_come_before_the_model_flags_diagnostics() {
+        let request = ModelRequest {
+            provider: Some("omlx".into()),
+            scope: Some(strings(&["nosuch"])),
+            ..ModelRequest::default()
+        };
+        let catalog = ChatModelCatalog {
+            models: catalog(),
+            default_model: None,
+        };
+        assert_eq!(
+            request
+                .resolve(&catalog)
+                .1
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "Warning: No models match pattern \"nosuch\"",
+                "Error: --provider requires --model (for example: --provider omlx --model <pattern>)",
+            ]
+        );
+        let setup = ChatSetup {
+            models: ModelRequest {
+                scope: Some(Vec::new()),
+                ..ModelRequest::default()
+            },
+            ..ChatSetup::default()
+        };
+        assert!(!setup.needs_catalog());
+        let setup = ChatSetup {
+            models: ModelRequest {
+                scope: Some(strings(&["a"])),
+                ..ModelRequest::default()
+            },
+            ..ChatSetup::default()
+        };
+        assert!(setup.needs_catalog());
+    }
+
+    #[test]
+    fn a_scope_starts_only_a_chat_without_history_on_its_model() {
+        use ChatModelChange::*;
+        let scope = ModelScope {
+            models: strings(&["qwen4-standard", "plain"]),
+            thinking: BTreeMap::from([("qwen4-standard".into(), ThinkingLevel::Medium)]),
+            start: Some("qwen4-standard".into()),
+        };
+        let choice = ModelChoice {
+            scope: Some(scope.clone()),
+            ..ModelChoice::default()
+        };
+        let saved = ChatModelPreferences {
+            revision: 2,
+            thinking: Some(ReasoningLevel::Low),
+            ..ChatModelPreferences::default()
+        };
+        let set_scope = || {
+            vec![
+                Scope(scope.models.clone()),
+                ScopedThinking(scope.thinking.clone()),
+            ]
+        };
+        // The start's level, `medium`, clamps up to `high`.
+        assert_eq!(
+            choice.change(&state(saved.clone()), true),
+            Some(Batch(
+                [
+                    set_scope(),
+                    vec![
+                        Model("qwen4-standard".into()),
+                        Thinking(ReasoningLevel::High)
+                    ]
+                ]
+                .concat()
+            ))
+        );
+        // A chat with history keeps its model and level.
+        assert_eq!(
+            choice.change(&state(saved.clone()), false),
+            Some(Batch(set_scope()))
+        );
+        // --thinking beats the start's level.
+        let thinking = ModelChoice {
+            thinking: Some(ThinkingLevel::Off),
+            ..choice.clone()
+        };
+        assert_eq!(
+            thinking.change(&state(saved.clone()), true),
+            Some(Batch(
+                [
+                    set_scope(),
+                    vec![
+                        Model("qwen4-standard".into()),
+                        Thinking(ReasoningLevel::Off)
+                    ]
+                ]
+                .concat()
+            ))
+        );
+        // --model beats the start, and the start's level does not follow it.
+        let model = ModelChoice {
+            model: Some("plain".into()),
+            ..choice.clone()
+        };
+        assert_eq!(
+            model.change(&state(saved.clone()), true),
+            Some(Batch([set_scope(), vec![Model("plain".into())]].concat()))
+        );
+        // What the chat already has is not sent again.
+        let repeated = ChatModelPreferences {
+            revision: 3,
+            model: Some("qwen4-standard".into()),
+            thinking: Some(ReasoningLevel::High),
+            scoped_models: scope.models.clone(),
+            scoped_thinking: scope.thinking.clone(),
+            ..ChatModelPreferences::default()
+        };
+        assert_eq!(choice.change(&state(repeated.clone()), true), None);
+        // A scope without levels clears the levels saved with the same models.
+        let without_levels = ModelChoice {
+            scope: Some(ModelScope {
+                thinking: BTreeMap::new(),
+                ..scope.clone()
+            }),
+            ..ModelChoice::default()
+        };
+        assert_eq!(
+            without_levels.change(&state(repeated.clone()), false),
+            Some(ScopedThinking(BTreeMap::new()))
+        );
+        // An empty scope clears the scope and its levels, and leaves even a
+        // chat without history on its model and level; `--thinking` still
+        // applies.
+        let cleared = ModelChoice {
+            scope: Some(ModelScope::default()),
+            ..ModelChoice::default()
+        };
+        assert_eq!(
+            cleared.change(&state(repeated.clone()), true),
+            Some(Batch(vec![
+                Scope(Vec::new()),
+                ScopedThinking(BTreeMap::new())
+            ]))
+        );
+        assert_eq!(cleared.change(&state(saved.clone()), true), None);
+        let cleared_with_level = ModelChoice {
+            thinking: Some(ReasoningLevel::Xhigh.into()),
+            ..cleared
+        };
+        assert_eq!(
+            cleared_with_level.change(&state(repeated), true),
+            Some(Batch(vec![
+                Scope(Vec::new()),
+                ScopedThinking(BTreeMap::new()),
+                Thinking(ReasoningLevel::Xhigh)
             ]))
         );
     }
@@ -634,6 +1626,7 @@ mod tests {
         let choice = |model: &str| ModelChoice {
             model: Some(model.into()),
             thinking: None,
+            scope: None,
         };
         let own = |model: Option<&str>, level| ChatModelPreferences {
             revision: 3,
@@ -643,15 +1636,17 @@ mod tests {
         };
         // The chat follows the daemon default, which is the named model.
         assert_eq!(
-            choice("qwen4-abliterated").change(&state(own(None, ReasoningLevel::Xhigh))),
+            choice("qwen4-abliterated").change(&state(own(None, ReasoningLevel::Xhigh)), false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-abliterated".into()),
                 ChatModelChange::Thinking(ReasoningLevel::Xhigh),
             ]))
         );
         assert_eq!(
-            choice("qwen4-standard")
-                .change(&state(own(Some("qwen4-abliterated"), ReasoningLevel::Low))),
+            choice("qwen4-standard").change(
+                &state(own(Some("qwen4-abliterated"), ReasoningLevel::Low)),
+                false
+            ),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-standard".into()),
                 ChatModelChange::Thinking(ReasoningLevel::Low),
@@ -659,25 +1654,27 @@ mod tests {
         );
         // Clamped to the model's levels; a model without levels takes none.
         assert_eq!(
-            choice("off-only").change(&state(own(None, ReasoningLevel::Xhigh))),
+            choice("off-only").change(&state(own(None, ReasoningLevel::Xhigh)), false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("off-only".into()),
                 ChatModelChange::Thinking(ReasoningLevel::Off),
             ]))
         );
         assert_eq!(
-            choice("plain").change(&state(own(None, ReasoningLevel::Xhigh))),
+            choice("plain").change(&state(own(None, ReasoningLevel::Xhigh)), false),
             Some(ChatModelChange::Model("plain".into()))
         );
         // Without a switch nothing changes, and a chat without its own level
         // follows the saved levels for the new model.
         assert_eq!(
-            choice("qwen4-standard")
-                .change(&state(own(Some("qwen4-standard"), ReasoningLevel::Xhigh))),
+            choice("qwen4-standard").change(
+                &state(own(Some("qwen4-standard"), ReasoningLevel::Xhigh)),
+                false
+            ),
             None
         );
         assert_eq!(
-            choice("qwen4-standard").change(&state(ChatModelPreferences::default())),
+            choice("qwen4-standard").change(&state(ChatModelPreferences::default()), false),
             Some(ChatModelChange::Model("qwen4-standard".into()))
         );
     }
@@ -703,9 +1700,10 @@ mod tests {
                 let choice = ModelChoice {
                     model: Some(model.into()),
                     thinking: None,
+                    scope: None,
                 };
                 assert_eq!(
-                    choice.change(&chat),
+                    choice.change(&chat, false),
                     Some(ChatModelChange::Model(model.into())),
                     "{model} from {level:?}"
                 );
@@ -714,9 +1712,10 @@ mod tests {
             let choice = ModelChoice {
                 model: Some("claude/opus".into()),
                 thinking: Some(ThinkingLevel::High),
+                scope: None,
             };
             assert_eq!(
-                choice.change(&chat),
+                choice.change(&chat, false),
                 Some(ChatModelChange::Batch(vec![
                     ChatModelChange::Model("claude/opus".into()),
                     ChatModelChange::Effort(Some("high".into())),

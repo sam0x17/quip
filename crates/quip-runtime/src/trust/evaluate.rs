@@ -10,8 +10,8 @@ use super::{
     identity::IdentityCache,
     scan::scan_directory,
     store::{
-        ApprovedEntry, ApprovedManifest, ChatPresence, DecidedBy, Decider, Grant, Record, Snapshot,
-        StoreFile, TrustError, TrustStore, grant,
+        ApprovedEntry, ApprovedManifest, Change, ChatPresence, DecidedBy, Decider, Eviction, Grant,
+        Record, Snapshot, StoreFile, TrustError, TrustStore, grant,
     },
 };
 use quip_types::{
@@ -608,12 +608,16 @@ pub enum ChoiceOutcome {
 /// - Trust (this session only): the chat's grant with its current resources.
 /// - Do not trust: the folder's record, untrusted.
 /// - Do not trust (this session only): the chat's grant, untrusted.
+///
+/// `eviction` is what the write may evict to stay within the store's limits
+/// ([`TrustStore::update`]).
 pub fn apply_choice(
     store: &TrustStore,
     chat: &ChoiceChat<'_>,
     update: &ProjectTrustUpdate,
     decider: Decider,
     chats: &dyn Fn(SessionId) -> ChatPresence,
+    eviction: Eviction,
 ) -> Result<ChoiceOutcome, TrustError> {
     if update.session_id != chat.session_id {
         return Err(TrustError::OtherChat);
@@ -651,7 +655,7 @@ pub fn apply_choice(
             crate::now_ms(),
         )));
     }
-    store.update(chats, |change| {
+    store.update(chats, eviction, |change| {
         check()?;
         let manifest = || Some(ApprovedManifest::of(chat.scan));
         match update.choice {
@@ -659,16 +663,7 @@ pub fn apply_choice(
                 change.set_record(&root, true, decider.into(), manifest());
             }
             ProjectTrustChoice::TrustParent => {
-                let parent =
-                    parent_text(&root).ok_or_else(|| TrustError::NoParent(root.clone()))?;
-                let file = change.file();
-                let kept = file
-                    .records
-                    .get(&parent)
-                    .filter(|record| record.trusted && file.applies(&parent, record))
-                    .and_then(|record| record.approved.clone());
-                change.set_record(&parent, true, decider.into(), kept);
-                change.set_record(&root, true, DecidedBy::Parent(parent), manifest());
+                trust_parent(change, &root, decider, ApprovedManifest::of(chat.scan))?;
             }
             ProjectTrustChoice::Untrust => {
                 change.set_record(&root, false, decider.into(), None);
@@ -690,6 +685,169 @@ pub fn apply_choice(
         Ok(ChoiceOutcome::Saved {
             revision: change.revision(),
         })
+    })
+}
+
+/// Saves Trust parent folder for the folder `root`: the parent's record,
+/// trusted, keeping the resources a trusted record of the parent that
+/// applies already approved, and the folder's record following the parent
+/// with `manifest`. Returns the parent.
+fn trust_parent(
+    change: &mut Change<'_>,
+    root: &str,
+    decider: Decider,
+    manifest: ApprovedManifest,
+) -> Result<String, TrustError> {
+    let parent = parent_text(root).ok_or_else(|| TrustError::NoParent(root.to_owned()))?;
+    let file = change.file();
+    let kept = file
+        .records
+        .get(&parent)
+        .filter(|record| record.trusted && file.applies(&parent, record))
+        .and_then(|record| record.approved.clone());
+    change.set_record(&parent, true, decider.into(), kept);
+    change.set_record(
+        root,
+        true,
+        DecidedBy::Parent(parent.clone()),
+        Some(manifest),
+    );
+    Ok(parent)
+}
+
+/// A decision `quip trust` saves for a folder, with no chat.
+#[derive(Clone, Copy, Debug)]
+pub enum FolderChoice<'a> {
+    /// Trust the folder `scan` found with its current resources, or with
+    /// `parent` choose Trust parent folder for it. The choice is a
+    /// `Conflict` unless the scan found the folder `expected_root` with the
+    /// manifest `expected_manifest_digest`, the folder and resources the
+    /// user reviewed: another folder with the same resources has the same
+    /// digest, and the parent trusted is always `expected_root`'s.
+    Allow {
+        scan: &'a ProjectScan,
+        parent: bool,
+        expected_root: &'a str,
+        expected_manifest_digest: &'a str,
+    },
+    /// Save the discovery root `root`, or with `parent` its parent folder,
+    /// as not trusted.
+    Deny { root: &'a str, parent: bool },
+    /// Remove the record saved for the discovery root `root`, or with
+    /// `parent` the nearest explicit record above it.
+    Revoke { root: &'a str, parent: bool },
+}
+
+/// What a [`FolderChoice`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderOutcome {
+    /// The records it saved, by folder: one, or for Trust parent folder the
+    /// parent's and then the folder's.
+    pub saved: Vec<(String, Record)>,
+    /// The record it removed, by folder.
+    pub removed: Option<(String, Record)>,
+    /// The store revision it wrote.
+    pub revision: u64,
+    /// How many records that follow a trusted parent folder applied before
+    /// the choice and no longer do.
+    pub derived_stopped: usize,
+}
+
+/// Applies a [`FolderChoice`] under the store lock. Decisions for a folder
+/// are newer than every grant, so they apply to its chats at once, as a
+/// choice saved in the terminal does. An approval of more than 64 resources
+/// is refused, and revoking a record that does not exist is
+/// [`TrustError::NoDecision`]. `eviction` is what the write may evict to
+/// stay within the store's limits ([`TrustStore::update`]).
+pub fn save_folder_choice(
+    store: &TrustStore,
+    choice: FolderChoice<'_>,
+    decider: Decider,
+    chats: &dyn Fn(SessionId) -> ChatPresence,
+    eviction: Eviction,
+) -> Result<FolderOutcome, TrustError> {
+    store.update(chats, eviction, |change| {
+        let before = change.file().clone();
+        let mut saved = Vec::new();
+        let mut removed = None;
+        match choice {
+            FolderChoice::Allow {
+                scan,
+                parent,
+                expected_root,
+                expected_manifest_digest,
+            } => {
+                let root = root_text(scan);
+                if root != expected_root || expected_manifest_digest != scan.manifest_digest {
+                    return Err(TrustError::Conflict);
+                }
+                if scan.truncated {
+                    return Err(TrustError::TooMany);
+                }
+                let manifest = ApprovedManifest::of(scan);
+                if parent {
+                    saved.push(trust_parent(change, &root, decider, manifest)?);
+                } else {
+                    change.set_record(&root, true, decider.into(), Some(manifest));
+                }
+                saved.push(root);
+            }
+            FolderChoice::Deny { root, parent } => {
+                let path = if parent {
+                    parent_text(root).ok_or_else(|| TrustError::NoParent(root.to_owned()))?
+                } else {
+                    root.to_owned()
+                };
+                change.set_record(&path, false, decider.into(), None);
+                saved.push(path);
+            }
+            FolderChoice::Revoke { root, parent } => {
+                let path = if parent {
+                    change
+                        .file()
+                        .nearest_explicit_ancestor(root)
+                        .map(|(path, _)| path.to_owned())
+                        .ok_or_else(|| TrustError::NoDecision(format!("a folder above {root}")))?
+                } else {
+                    root.to_owned()
+                };
+                let record = change
+                    .remove_record(&path)
+                    .ok_or_else(|| TrustError::NoDecision(path.clone()))?;
+                removed = Some((path, record));
+            }
+        }
+        let saved = saved
+            .into_iter()
+            .map(|path| {
+                let record = change.file().records[&path].clone();
+                (path, record)
+            })
+            .collect();
+        Ok(FolderOutcome {
+            saved,
+            removed,
+            revision: change.revision(),
+            derived_stopped: before.derived_stopped(change.file()),
+        })
+    })
+}
+
+/// Removes a persistent chat's grant under the store lock, returning it and
+/// the store revision written; a chat without one is
+/// [`TrustError::NoDecision`]. The chat then follows its folder's decision.
+/// The write only removes, so it never has to evict, and it keeps every
+/// other grant without reading the policy.
+pub fn revoke_grant(
+    store: &TrustStore,
+    session_id: SessionId,
+    chats: &dyn Fn(SessionId) -> ChatPresence,
+) -> Result<(Grant, u64), TrustError> {
+    store.update(chats, Eviction::KeepGrants, |change| {
+        let grant = change
+            .remove_grant(session_id)
+            .ok_or_else(|| TrustError::NoDecision(format!("chat {session_id}")))?;
+        Ok((grant, change.revision()))
     })
 }
 
@@ -717,16 +875,21 @@ pub enum BaselineOutcome {
 /// Records the resources of a new chat's folder as approved, in a baseline
 /// record, when an explicitly trusted parent folder governs it, so that
 /// resources an agent writes later stay pending. It writes only for a root
-/// chat with no runs, no grant for the folder and no applicable record of
-/// the folder's own, whose nearest explicit record above is trusted, and
-/// whose manifest is neither empty nor truncated. The conditions are checked
-/// again under the store lock, `has_runs` included. It never runs for a
-/// fork, clone, transfer, import, attach, reload or model request.
+/// chat whose agent has prepared no tool call, which `has_acted` reports,
+/// with no grant for the folder and no applicable record of the folder's
+/// own, whose nearest explicit record above is trusted, and whose manifest
+/// is neither empty nor truncated. A run alone does not count, so a first
+/// turn that waits for the baseline does not prevent it. The conditions are
+/// checked again under the store lock, `has_acted` included. It never runs
+/// for a fork, clone, transfer, import, attach, reload or model request.
+/// `eviction` is what the write may evict to stay within the store's limits
+/// ([`TrustStore::update`]).
 pub fn baseline_new_chat(
     store: &TrustStore,
     chat: &BaselineChat<'_>,
-    has_runs: &dyn Fn() -> bool,
+    has_acted: &dyn Fn() -> bool,
     chats: &dyn Fn(SessionId) -> ChatPresence,
+    eviction: Eviction,
 ) -> Result<BaselineOutcome, TrustError> {
     let root = root_text(chat.scan);
     let applies = |grant: &Grant| grant.root == root;
@@ -734,7 +897,7 @@ pub fn baseline_new_chat(
         || chat.ephemeral_grant.is_some_and(applies)
         || chat.scan.truncated
         || chat.scan.manifest().next().is_none()
-        || has_runs()
+        || has_acted()
     {
         return Ok(BaselineOutcome::Skipped);
     }
@@ -750,11 +913,11 @@ pub fn baseline_new_chat(
     if eligible(&store.snapshot().file).is_none() {
         return Ok(BaselineOutcome::Skipped);
     }
-    store.update(chats, |change| {
+    store.update(chats, eviction, |change| {
         let Some(parent) = eligible(change.file()) else {
             return Ok(BaselineOutcome::Skipped);
         };
-        if has_runs() {
+        if has_acted() {
             return Ok(BaselineOutcome::Skipped);
         }
         change.set_record(
@@ -767,9 +930,9 @@ pub fn baseline_new_chat(
     })
 }
 
-/// The diagnostic a chat's view shows when its baseline failed. The
-/// resources stay pending.
-pub fn baseline_diagnostic(error: &TrustError) -> String {
+/// The diagnostic a chat's view shows when its baseline failed, such as
+/// with a [`TrustError`] or a [`ScanError`]. The resources stay pending.
+pub fn baseline_diagnostic(error: &dyn std::fmt::Display) -> String {
     format!("could not record the parent folder baseline: {error}")
 }
 

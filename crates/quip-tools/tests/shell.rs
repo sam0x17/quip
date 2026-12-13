@@ -976,23 +976,59 @@ async fn shell_display_counts_every_output_line_beyond_the_displayed_tail() {
     assert_eq!(silent.structured_content["display"], json!({"lines": 0}));
 }
 
+/// Records what a call's command printed, for a job host that waits for it.
+#[derive(Default)]
+struct Printed(std::sync::Mutex<Vec<u8>>);
+
+impl ProcessObserver for Printed {
+    fn spawned(&self, _: ProcessIdentity) -> ObserverFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn output(&self, bytes: &[u8]) {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+    }
+}
+
 /// Wants every call back once it may detach, and keeps or gives back what
 /// it is offered.
 struct TestJobs {
     after: Duration,
     refuse: bool,
+    /// Wanted only once the call printed this, as captured output.
+    printed: Option<(Arc<Printed>, &'static str)>,
     offered: std::sync::atomic::AtomicUsize,
     adopted: std::sync::Mutex<Vec<quip_tools::BackgroundJob>>,
 }
 
 impl TestJobs {
     fn new(after: Duration, refuse: bool) -> Arc<Self> {
+        Self::waiting(after, refuse, None)
+    }
+
+    fn waiting(
+        after: Duration,
+        refuse: bool,
+        printed: Option<(Arc<Printed>, &'static str)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             after,
             refuse,
+            printed,
             offered: Default::default(),
             adopted: Default::default(),
         })
+    }
+
+    /// Wants the call of `fixture` back once it may detach and it printed
+    /// `text`. A call detaches at a fixed time after it began, which on a
+    /// busy machine can pass before its command has printed anything.
+    fn once_printed(fixture: &mut Fixture, after: Duration, text: &'static str) -> Arc<Self> {
+        let printed = Arc::new(Printed::default());
+        fixture.context.process_observer = printed.clone();
+        let jobs = Self::waiting(after, false, Some((printed, text)));
+        fixture.context.jobs = Some(jobs.clone());
+        jobs
     }
 
     fn take(&self) -> quip_tools::BackgroundJob {
@@ -1006,7 +1042,15 @@ impl quip_tools::JobHost for TestJobs {
     }
 
     fn wanted(&self) -> quip_tools::JobFuture<'_, ()> {
-        Box::pin(async {})
+        Box::pin(async {
+            // The observer hears output only once it is captured, so the
+            // call detaches with it in its output so far.
+            if let Some((printed, text)) = &self.printed {
+                while !String::from_utf8_lossy(&printed.0.lock().unwrap()).contains(text) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        })
     }
 
     fn adopt(
@@ -1031,9 +1075,7 @@ impl quip_tools::JobHost for TestJobs {
 async fn a_spooled_job_reports_its_end_and_keeps_writing_when_released() {
     use quip_tools::process::{Liveness, kill_group, liveness};
     let mut fixture = Fixture::new();
-    // Late enough that the first output comes before the spool.
-    let jobs = TestJobs::new(Duration::from_millis(400), false);
-    fixture.context.jobs = Some(jobs.clone());
+    let jobs = TestJobs::once_printed(&mut fixture, Duration::from_millis(100), "started\n");
     let gate = fifo(&fixture);
     let command = format!(
         "printf 'started\\n'; read line < '{}'; printf 'oops\\n' >&2; printf 'done\\n'; exit 3",
@@ -1166,8 +1208,7 @@ fn fifo(fixture: &Fixture) -> std::path::PathBuf {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_call_detaches_and_its_job_reports_the_exit() {
     let mut fixture = Fixture::new();
-    let jobs = TestJobs::new(Duration::from_millis(100), false);
-    fixture.context.jobs = Some(jobs.clone());
+    let jobs = TestJobs::once_printed(&mut fixture, Duration::from_millis(100), "started\n");
     let gate = fifo(&fixture);
     let command = format!(
         "printf 'started\\n'; read line < '{}'; printf 'done\\n'; exit 3",

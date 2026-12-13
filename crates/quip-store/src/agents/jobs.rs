@@ -140,7 +140,10 @@ impl Store {
 
     /// Whether mail that needs a reply waits unread for the session: a
     /// question, a redirect, or anything the user sent, other than a quiet
-    /// note. It makes a long `bash` call of the session detach.
+    /// note. It makes a long `bash` call of the session detach. Mail from
+    /// outside Quip never does, even when it expects a reply: a remote
+    /// sender must not be able to push a chat's commands into the
+    /// background by sending messages.
     pub fn reply_needed_mail(&self, session_id: SessionId) -> Result<bool> {
         if !schema_available(&self.connection)? {
             return Ok(false);

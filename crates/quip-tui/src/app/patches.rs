@@ -217,7 +217,15 @@ impl App {
     fn apply_change(&mut self, change: Change) {
         match change {
             Change::Tools(tools) => {
+                // Expanded before a chat has messages, the fullscreen view
+                // shows the header and the listing from their first row,
+                // not the end of the listing.
+                if tools && !self.startup_expanded && self.fullscreen && self.transcript.is_empty()
+                {
+                    self.scroll.hold_start();
+                }
                 self.tools = tools;
+                self.startup_expanded = tools;
                 self.transcript.set_visibility(self.thinking, self.tools);
                 let state = if self.tools { "expanded" } else { "collapsed" };
                 self.transcript

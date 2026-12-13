@@ -100,6 +100,7 @@ fn clamped(name: &str, offered: &[ReasoningLevel]) -> Result<Option<ReasoningLev
             thinking: Some(name.parse().map_err(|error: InvalidThinkingLevel| {
                 RpcError::invalid_request(error.to_string())
             })?),
+            scope: None,
         };
     Ok(wanted.thinking.and_then(|level| level.clamp(offered)))
 }
@@ -146,6 +147,7 @@ fn cycle_choice(state: &ChatModelState, next: &ChatModel) -> ModelChoice {
             .get(&next.id)
             .copied()
             .or(carried),
+        scope: None,
     }
 }
 
@@ -225,7 +227,7 @@ pub(super) async fn cycle_model(
         let models = cycled(state);
         Ok(next_model(&models, &state.display.model).map(|next| {
             cycle_choice(state, next)
-                .change(state)
+                .change(state, false)
                 // The daemon already selects the next model, as when the
                 // saved model is one it no longer routes.
                 .unwrap_or(ChatModelChange::Model(next.id.clone()))
@@ -433,7 +435,7 @@ mod tests {
         let next = chat.models[1].clone();
         // The chat's level carries over, clamped up to the nearest offered.
         assert_eq!(
-            cycle_choice(&chat, &next).change(&chat),
+            cycle_choice(&chat, &next).change(&chat, false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("b".into()),
                 ChatModelChange::Thinking(Xhigh),
@@ -442,7 +444,7 @@ mod tests {
         chat.preferences.scoped_models = vec!["a".into(), "b".into()];
         chat.preferences.scoped_thinking = BTreeMap::from([("b".into(), "off".parse().unwrap())]);
         assert_eq!(
-            cycle_choice(&chat, &next).change(&chat),
+            cycle_choice(&chat, &next).change(&chat, false),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("b".into()),
                 ChatModelChange::Thinking(Off),

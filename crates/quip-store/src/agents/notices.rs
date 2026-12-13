@@ -215,6 +215,16 @@ fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Re
         MailEvent::Paused {
             cause: PauseCause::User,
         } => format!("{name} was paused by the user. It does no work until the user resumes it."),
+        MailEvent::Paused {
+            cause: PauseCause::Environment,
+        } => {
+            let reason = find_agent(c, from)?
+                .and_then(|agent| agent.reason)
+                .unwrap_or_else(|| "its chat cannot run".into());
+            format!(
+                "{name} is paused ({reason}). It resumes on its own once its working directory and environment snapshot can be used."
+            )
+        }
         MailEvent::Paused { .. } => {
             let reason = find_agent(c, from)?
                 .and_then(|agent| agent.reason)
@@ -399,7 +409,8 @@ pub(in crate::agents) fn transition(
                 send(MailEvent::Paused { cause }, "paused")
             }
             // A parent knows about the pause it asked for, and a pause above
-            // the parent pauses the parent too.
+            // the parent pauses the parent too. A pause because the chat
+            // could not run is reported where it is made, with its fix.
             _ => Ok(()),
         },
         AgentState::Pending if actor == AgentActor::User => {
@@ -410,6 +421,88 @@ pub(in crate::agents) fn transition(
     }
 }
 
+/// Tell `agent`'s parent that Quip paused it because its chat cannot run:
+/// `problem`, how to fix it, and that it resumes on its own after the fix.
+/// The fix in the root chat is named only when it reaches the agent: a
+/// directory chosen there moves descendants that share the root's stored
+/// directory, and the root asks for one only when its own directory is the
+/// missing one; `/env refresh` there rebinds descendants that share the
+/// root's snapshot. The notice takes the agent's revision as its key, so a
+/// pause repeated for the same problem sends nothing new and each change of
+/// problem sends one. It names a path or a problem kind, never a variable or
+/// value.
+pub(in crate::agents) fn environment_paused(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    agent: &AgentRecord,
+    problem: &BindingProblem,
+    now: TimestampMs,
+) -> Result<()> {
+    let name = session_label(c, agent.id)?;
+    let id = agent.id;
+    let chat = session(c, id)?;
+    let root = session(c, chat.root_id)?;
+    let body = match problem {
+        BindingProblem::MissingDirectory { path } => {
+            let root_fix = if chat.cwd == root.cwd && root.effective_cwd() == path {
+                ", or resume the root chat in the TUI and choose a directory"
+            } else {
+                ""
+            };
+            format!(
+                "{name} is paused: its working directory {path} does not exist. Run `quip session refresh-env {id} --cwd DIR`{root_fix}; it resumes on its own after the fix."
+            )
+        }
+        BindingProblem::Environment(problem) => {
+            let terminal = if *problem == EnvironmentProblem::InvalidShell {
+                " from a terminal with a valid SHELL"
+            } else {
+                ""
+            };
+            let phrase = problem_phrase(*problem);
+            if chat.environment == root.environment {
+                format!(
+                    "{name} is paused: {phrase}. Run /env refresh in the root chat in the TUI, or `quip session refresh-env {id}`{terminal}; it resumes on its own after the fix."
+                )
+            } else {
+                format!(
+                    "{name} is paused: {phrase}. Run `quip session refresh-env {id}`{terminal}; it resumes on its own after the fix."
+                )
+            }
+        }
+    };
+    send_notice(
+        c,
+        limits,
+        cap,
+        (agent.id, agent.parent_id),
+        MailEvent::Paused {
+            cause: PauseCause::Environment,
+        },
+        &format!("paused:{}", agent.revision),
+        body,
+        now,
+    )
+    .map(drop)
+}
+
+/// What is wrong with an agent's snapshot, as a clause about the agent.
+fn problem_phrase(problem: EnvironmentProblem) -> &'static str {
+    match problem {
+        EnvironmentProblem::NotBound => "its chat has no captured environment",
+        EnvironmentProblem::Missing => "its environment snapshot is missing",
+        EnvironmentProblem::Unreadable => "its environment snapshot cannot be read",
+        EnvironmentProblem::Invalid => {
+            "its environment snapshot is not a snapshot this build can read"
+        }
+        EnvironmentProblem::InvalidShell => {
+            "its environment snapshot's SHELL is not an existing absolute file"
+        }
+        EnvironmentProblem::Unknown => "its environment snapshot cannot be used",
+    }
+}
+
 /// Who ended an agent's pause, for the note that tells it so.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::agents) enum Resumer {
@@ -417,6 +510,8 @@ pub(in crate::agents) enum Resumer {
     Parent,
     /// No chat above it is paused any longer.
     Ancestor,
+    /// Its chat can run again after a pause because it could not.
+    Environment,
     /// A resume whose own note an answer run read, or did not get.
     Unknown,
 }
@@ -444,6 +539,9 @@ pub(in crate::agents) fn resumed(
         Resumer::Parent => "Your parent resumed you. Continue your assignment.",
         Resumer::Ancestor => {
             "The chat above you was resumed, so you are resumed too. Continue your assignment."
+        }
+        Resumer::Environment => {
+            "Your working directory and environment snapshot can be used again, so you are resumed. Continue your assignment."
         }
         Resumer::Unknown => "Your pause ended. Continue your assignment.",
     };

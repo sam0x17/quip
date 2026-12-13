@@ -8,7 +8,10 @@ use super::{App, Screen};
 use crate::{
     agents,
     goal::{card_status, status_label},
+    links::{self, RowLinks},
     palette::{editor_border, logo, role},
+    row_source::RowSource,
+    terminal::RowImage,
     transcript::{Live, safe_text, wrap_preview},
 };
 use quip_types::{QueuedInputKind, RunState, SessionShellActivity, TurnPhase};
@@ -31,6 +34,16 @@ use unicode_width::UnicodeWidthStr;
 /// a scrolled fullscreen view is not following new output.
 const JUMP_TO_LATEST: &str = " ↓ Jump to latest message · Ctrl+End ";
 
+/// The streaming reply's rows: its prompt mark, each call's ID with the first of its rows,
+/// and where each row's text comes from.
+#[derive(Default)]
+struct Preview {
+    lines: Vec<Line<'static>>,
+    mark: Option<usize>,
+    calls: Vec<(String, usize)>,
+    sources: Vec<RowSource>,
+}
+
 struct Surface {
     document: Vec<Line<'static>>,
     /// Document rows where a user prompt or tool-free reply starts.
@@ -48,6 +61,10 @@ pub(super) struct TranscriptView {
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
     /// The document rows that hold the transcript.
     pub transcript: std::ops::Range<usize>,
+    /// The document rows of the loaded-resources listing below the startup
+    /// header, collapsed or expanded, its blank rows included. A click on
+    /// one of them that holds text expands or collapses it, as Ctrl+O does.
+    pub listing: std::ops::Range<usize>,
     /// The document rows on screen.
     pub shown: std::ops::Range<usize>,
     /// The fullscreen frame's width, which the transcript was drawn at.
@@ -61,6 +78,15 @@ pub(super) struct TranscriptView {
     pub area: Rect,
     /// Every document row of the frame, which mouse selections read.
     pub document: Vec<Line<'static>>,
+    /// Where the text of each document row comes from, which mouse selections copy.
+    pub sources: Vec<RowSource>,
+    /// Where the frame drew the editor's text, which mouse clicks move the cursor in.
+    pub composer: Option<super::selection::ComposerArea>,
+    /// The editor's text rows in the dock the surface built, before the frame placed them:
+    /// the first dock row and how many follow.
+    composer_dock: Option<(u16, u16)>,
+    /// The frame drew the editor taking keys: no dialog, picker or focus replaced it.
+    pub editor_keys: bool,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -135,9 +161,50 @@ impl App {
         self.view.jump_button = None;
         self.view.shown = top.min(rows)..(top + height).min(rows);
         (self.view.width, self.view.scrollbar) = (area.width, scrollbar);
+        // The selection remembers its text on the document it was made on, then finds it in
+        // the new one.
+        self.selection.hold(&super::selection::Rows::new(
+            &self.view.document,
+            usize::from(self.view.area.width),
+        ));
         self.view.area = Rect::new(area.x, area.y, area.width, document_height);
         self.view.document = std::mem::take(&mut surface.document);
+        self.selection.follow(&super::selection::Rows::new(
+            &self.view.document,
+            usize::from(area.width),
+        ));
+        // A dialog, the picker or the focus that replaced the editor ends its selection.
+        if !self.view.editor_keys {
+            self.editor.clear_selection();
+            self.composer_pointer.release();
+        }
         render_rows(frame, area, 0, document);
+        // The cells of links, as drawn before overlays draw over some of them.
+        let linked = links::link_cells(
+            frame.buffer_mut(),
+            Rect::new(
+                area.x,
+                area.y,
+                area.width - u16::from(scrollbar),
+                document_height,
+            ),
+            self.view
+                .sources
+                .iter()
+                .skip(top)
+                .map(|source| source.links.as_deref()),
+        );
+        // Images take the cells the transcript reserved, before overlays draw over any.
+        self.find_images(
+            frame.buffer_mut(),
+            Rect::new(
+                area.x,
+                area.y,
+                area.width - u16::from(scrollbar),
+                document_height,
+            ),
+            top,
+        );
         // Upstream highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
         if let Some(search) = &self.search
@@ -155,21 +222,73 @@ impl App {
         if dock_height > 0 {
             let dock_y = area.y + document_height;
             render_rows(frame, area, document_height, surface.dock.split_off(from));
+            // The cursor is a reversed cell, or an underlined one beside an editor selection,
+            // which is reversed itself.
+            let selecting = self
+                .view
+                .composer
+                .as_ref()
+                .is_some_and(|composer| !composer.selected.is_empty());
+            let cursor = if selecting {
+                Modifier::UNDERLINED
+            } else {
+                Modifier::REVERSED
+            };
             if let Some((column, row)) = surface.cursor
                 && usize::from(row) >= from
             {
                 let column = area.x + column.min(area.width - 1);
                 let row = dock_y + row - from as u16;
                 if let Some(cell) = frame.buffer_mut().cell_mut((column, row)) {
-                    cell.modifier.insert(Modifier::REVERSED);
+                    cell.modifier.insert(cursor);
                 }
             }
+            self.place_composer(frame.buffer_mut(), dock_y, from as u16);
+        } else {
+            self.view.composer = None;
         }
         if let Some(search) = &mut self.search {
             search.draw(frame);
         }
         self.draw_selection(frame.buffer_mut(), top);
         self.draw_flashes(frame.buffer_mut(), area);
+        // Links wrap what the overlays left of them.
+        links::wrap_runs(frame.buffer_mut(), &linked);
+        let covered = self
+            .search
+            .as_ref()
+            .and_then(|_| super::search::overlay_rect(area));
+        self.place_images(frame.buffer_mut(), (area.width, area.height), covered);
+    }
+
+    /// Place the editor's text on screen, now that the dock starts at screen row `dock_y` with
+    /// its row `from`, and reverse the cells of its mouse selection. Rows cut off the top of
+    /// the dock take no clicks.
+    fn place_composer(&mut self, buffer: &mut ratatui::buffer::Buffer, dock_y: u16, from: u16) {
+        let (Some((row, rows)), Some(composer)) =
+            (self.view.composer_dock.take(), self.view.composer.as_mut())
+        else {
+            self.view.composer = None;
+            return;
+        };
+        let area = buffer.area;
+        let hidden = from.saturating_sub(row);
+        if hidden > 0 || rows == 0 {
+            // A partly hidden editor is too short for its rows to map to the view.
+            self.view.composer = None;
+            return;
+        }
+        let x = area.x + composer.text_x.min(area.width.saturating_sub(1));
+        composer.text_x = x;
+        composer.area = Rect::new(area.x, dock_y + row - from, area.width, rows);
+        for (line, cells) in &composer.selected {
+            let y = composer.area.y + line;
+            for column in cells.clone() {
+                if let Some(cell) = buffer.cell_mut((x + column, y)) {
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+            }
+        }
     }
 
     /// The `height` document rows from `top`, with a scrollbar in the last
@@ -214,6 +333,18 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
+        self.view.composer = None;
+        self.view.composer_dock = None;
+        self.view.editor_keys = false;
+        // Before any chat is shown, the trust question is the whole screen.
+        if self.trust_startup() {
+            return Surface {
+                document: Vec::new(),
+                prompts: Vec::new(),
+                dock: self.trust_startup_rows(width),
+                cursor: None,
+            };
+        }
         if self.startup_surface() {
             return Surface {
                 document: Vec::new(),
@@ -233,6 +364,18 @@ impl App {
             };
         }
 
+        // The trust dialogs take the editor's place before any other dock.
+        if let Some(rows) = self.trust_rows(width) {
+            let mut dock = vec![Line::raw("")];
+            dock.extend(rows);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some(target) = &self.delete_dialog {
             let mut dock = vec![Line::raw(""), rule(width, role("border")), Line::raw("")];
             dock.extend(
@@ -305,10 +448,7 @@ impl App {
         }
         let open_chat = self.session.as_ref().map(|session| super::probe::OpenChat {
             name: &session.name,
-            used: self
-                .usage
-                .as_ref()
-                .map_or(0, |usage| prompt_tokens(usage) + usage.output),
+            used: self.context_used(),
             ceiling: self
                 .models
                 .state()
@@ -319,6 +459,24 @@ impl App {
             self.probe
                 .rows(width, height.saturating_sub(5), self.spinner(), open_chat)
         {
+            let border = role("border");
+            let mut dock = vec![Line::raw(""), rule(width, border)];
+            dock.extend(
+                body.into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.push(rule(width, border));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
+        // An install screen draws over `/model`, which shows again when it
+        // closes.
+        if let Some(body) = self.install_rows(width, height.saturating_sub(5)) {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(
@@ -401,7 +559,8 @@ impl App {
             .max(5)
             .min(height.saturating_sub(5).max(1));
         let columns = self.editor_columns(width);
-        let view = columns.view(&self.editor, max_visible_lines);
+        let mut view = columns.view(&self.editor, max_visible_lines);
+        let lines_count = view.lines.len() as u16;
         let working = self
             .run
             .as_ref()
@@ -410,9 +569,13 @@ impl App {
         // The upstream status indicator: manual compaction, a retry's backoff, then
         // automatic compaction or plain work.
         let progress = self
-            .compaction
-            .as_ref()
-            .map(|state| ("accent", Cow::Borrowed(state.progress())))
+            .connection_progress()
+            .map(|(spinner, message)| (spinner, Cow::Owned(message)))
+            .or_else(|| {
+                self.compaction
+                    .as_ref()
+                    .map(|state| ("accent", Cow::Borrowed(state.progress())))
+            })
             .or_else(|| {
                 self.retry_progress()
                     .map(|message| ("warning", Cow::Owned(message)))
@@ -437,7 +600,10 @@ impl App {
                             preview.settings_keys.as_deref().unwrap_or_default()
                         )),
                     ),
-                    _ => ("accent", Cow::Borrowed("Working")),
+                    _ => match self.wait_progress() {
+                        Some(message) => ("accent", Cow::Owned(message)),
+                        None => ("accent", Cow::Borrowed("Working")),
+                    },
                 })
             });
         if let Some((spinner, message)) = progress {
@@ -477,7 +643,7 @@ impl App {
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
         dock.extend(
-            view.lines
+            std::mem::take(&mut view.lines)
                 .into_iter()
                 .map(|line| columns.indent(Line::raw(line))),
         );
@@ -488,12 +654,23 @@ impl App {
                 .map(|line| columns.indent(line)),
         );
 
-        // Keys go to the focused item, not the editor.
+        // Keys go to the focused item, not the editor, and so do clicks.
         let cursor = self.focus.is_none().then_some((
             view.cursor.0.saturating_add(columns.padding),
             view.cursor.1.saturating_add(editor_row),
         ));
-        dock.extend(self.footer(width));
+        if self.focus.is_none() {
+            self.view.editor_keys = true;
+            self.view.composer = Some(super::selection::ComposerArea {
+                area: Rect::new(0, 0, width, 0),
+                text_x: columns.padding,
+                size: (columns.layout, max_visible_lines, columns.cursor_column()),
+                selected: view.selected,
+            });
+            self.view.composer_dock = Some((editor_row, lines_count));
+        }
+        // No dock modal is open, so the footer shows a running model job.
+        dock.extend(self.footer_with_jobs(width, true));
         Surface {
             document,
             prompts,
@@ -505,12 +682,26 @@ impl App {
     fn document(&mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
         let mut lines = header(
             width,
-            self.tools,
+            self.startup_expanded,
             self.logo_frame,
             self.preferences.quiet_startup,
         );
+        let listing = lines.len();
         lines.extend_from_slice(self.loaded_resources(width));
+        self.follow_image_protocol();
+        self.transcript.set_image_display(self.image_display());
         let offset = lines.len();
+        self.view.listing = listing..offset;
+        // Inside tmux, whether it forwards links is asked once the chat shows something that may
+        // link, not before the first frame.
+        let hyperlinks = if self.transcript.is_empty() && self.preview.is_none() {
+            self.capabilities.hyperlinks
+        } else {
+            self.capabilities().hyperlinks
+        };
+        let cwd = self.session.as_ref().map(|session| session.effective_cwd());
+        self.transcript
+            .set_links(hyperlinks, cwd, self.home.as_deref());
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
         self.transcript.set_live(self.is_working() && !self.older);
@@ -552,6 +743,16 @@ impl App {
         let shift = overlay.len();
         lines.extend(overlay);
         lines.extend_from_slice(&rows[at..]);
+        // Rows without a source of their own, such as the header's, are copied as they are
+        // drawn.
+        let mut sources = std::mem::take(&mut self.view.sources);
+        sources.clear();
+        sources.resize(offset, RowSource::default());
+        let transcript = self.transcript.row_sources();
+        sources.extend_from_slice(&transcript[..at.min(transcript.len())]);
+        sources.extend_from_slice(self.transcript.live_row_sources());
+        sources.resize(offset + at + shift, RowSource::default());
+        sources.extend_from_slice(&transcript[at.min(transcript.len())..]);
         self.view.transcript = offset..lines.len();
         self.view.width = width;
         let mut drawn: HashMap<String, (usize, Duration)> = self
@@ -567,7 +768,14 @@ impl App {
             .map(|&row| row + offset + if row >= at { shift } else { 0 })
             .collect();
         if !self.older {
-            let (preview, mark, calls) = self.preview_rows(width, &live);
+            let Preview {
+                lines: preview,
+                mark,
+                calls,
+                sources: preview_sources,
+            } = self.preview_rows(width, &live);
+            sources.resize(lines.len(), RowSource::default());
+            sources.extend(preview_sources);
             prompts.extend(mark.map(|row| row + lines.len()));
             drawn.extend(
                 calls
@@ -576,10 +784,12 @@ impl App {
             );
             lines.extend(preview);
             for shell in &self.shells {
-                lines.extend(
+                let (rows, shell_sources) =
                     self.transcript
-                        .shell_preview_rows(shell, self.spinner(), width),
-                );
+                        .shell_preview_sourced(shell, self.spinner(), width);
+                sources.resize(lines.len(), RowSource::default());
+                sources.extend(shell_sources);
+                lines.extend(rows);
             }
         }
         // The picker draws the status under its list; the transcript behind
@@ -641,7 +851,17 @@ impl App {
         }
         self.live_drawn = drawn;
         self.draw_focus(&mut lines, offset);
+        sources.resize(lines.len(), RowSource::default());
+        self.view.sources = sources;
         (lines, prompts)
+    }
+
+    /// The context the chat's last saved request used, its prompt and
+    /// reply, or 0 before any.
+    pub(super) fn context_used(&self) -> u64 {
+        self.usage
+            .as_ref()
+            .map_or(0, |usage| prompt_tokens(usage) + usage.output)
     }
 
     /// Whether the logo is on screen when the first row shown is
@@ -649,7 +869,7 @@ impl App {
     /// mode animates it only while all of it is on screen: a frame that
     /// changed a row in scrollback would take a full reprint.
     fn logo_in_view(&self, width: u16, first_visible: usize) -> bool {
-        let limit = match (self.fullscreen, wide_logo(width, self.tools)) {
+        let limit = match (self.fullscreen, wide_logo(width, self.startup_expanded)) {
             (true, true) => 5,
             (true, false) => 3,
             (false, _) => 1,
@@ -657,7 +877,7 @@ impl App {
         self.screen == Screen::Chat
             && self.preferences.quiet_startup != quip_types::QuietStartup::On
             && self.settings.is_none()
-            && self.models.modal.is_none()
+            && !self.models.shown()
             && self.probe.modal.is_none()
             && self.permissions.selector.is_none()
             && self.tree.is_none()
@@ -666,6 +886,7 @@ impl App {
             && !self.mcp.is_open()
             && self.login.dialog.is_none()
             && self.directory_prompt.is_none()
+            && !self.trust_open()
             && width >= 7
             && first_visible < limit
     }
@@ -688,12 +909,29 @@ impl App {
         // the terminal's scrollback, could change it.
         if !self.logo_visible && self.logo_frame != 0 && top_on_screen {
             self.logo_frame = 0;
-            let rows = header(width, self.tools, 0, self.preferences.quiet_startup);
+            let rows = header(
+                width,
+                self.startup_expanded,
+                0,
+                self.preferences.quiet_startup,
+            );
             for (line, row) in surface.document.iter_mut().zip(rows) {
                 *line = row;
             }
         }
         compose(self.dock_only(), surface)
+    }
+
+    /// The regular-mode frame for a `width` x `height` terminal: [`App::inline_document`], with the
+    /// links and images on its first rows.
+    pub(super) fn inline_frame(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> (Vec<Line<'static>>, Vec<RowLinks>, Vec<Option<RowImage>>) {
+        let mut document = self.inline_document(width, height);
+        let images = self.inline_images(&mut document);
+        (document, self.composed_links(), images)
     }
 
     /// Every row at this size, as the upstream `render(width)` returns them: the document, then the
@@ -704,10 +942,31 @@ impl App {
         compose(self.dock_only(), surface)
     }
 
-    /// Whether the surface is its dock alone: the standalone picker, or the
-    /// startup surface of a missing directory's question.
-    fn dock_only(&self) -> bool {
-        (self.screen == Screen::Picker && self.session.is_none()) || self.startup_surface()
+    /// The links on the first rows [`App::composed_lines`] or [`App::inline_document`] returned:
+    /// the document's, as the surface just drew them. The dock under it has none.
+    pub(super) fn composed_links(&self) -> Vec<RowLinks> {
+        if self.dock_only() {
+            return Vec::new();
+        }
+        let linked = self
+            .view
+            .sources
+            .iter()
+            .rposition(|source| source.links.is_some())
+            .map_or(0, |last| last + 1);
+        self.view.sources[..linked]
+            .iter()
+            .map(|source| source.links.clone())
+            .collect()
+    }
+
+    /// Whether the surface is its dock alone: the standalone picker, the
+    /// startup surface of a missing directory's question, or the trust
+    /// question before any chat is shown.
+    pub(super) fn dock_only(&self) -> bool {
+        (self.screen == Screen::Picker && self.session.is_none())
+            || self.startup_surface()
+            || self.trust_startup()
     }
 
     /// Record that the terminal shows the regular-mode document from row
@@ -748,6 +1007,7 @@ impl App {
             return Vec::new();
         }
         self.input.close_hint_until = None;
+        self.lay_out_images_for_exit();
         let mut surface = self.surface(width, height);
         if !self.fullscreen {
             // Rows in scrollback keep the highlight they were printed with.
@@ -763,7 +1023,15 @@ impl App {
         lines
     }
 
+    /// The footer under a dock modal, which leaves out the running model
+    /// job's segment: the modal is what the user looks at.
     fn footer(&self, width: u16) -> [Line<'static>; 2] {
+        self.footer_with_jobs(width, false)
+    }
+
+    /// The footer, with `jobs` the `models` segment of a running model
+    /// install job on the path line.
+    fn footer_with_jobs(&self, width: u16, jobs: bool) -> [Line<'static>; 2] {
         let width = usize::from(width);
         let mut cwd = self.session.as_ref().map_or_else(
             || short_path(&self.launch_cwd.to_string_lossy()),
@@ -788,21 +1056,30 @@ impl App {
         {
             cwd.push_str(&format!(" • waiting for GPU: {wait}"));
         }
+        if let Some(model) = self.loading_model() {
+            cwd.push_str(&format!(" • loading {model}"));
+        }
         if let Some(probe) = self.probe.footer() {
             cwd.push_str(&format!(" • {probe}"));
         }
+        if jobs && let Some(models) = self.model_jobs_footer() {
+            cwd.push_str(&format!(" • {models}"));
+        }
+        if let Some(notice) = &self.service_notice {
+            cwd.push_str(&format!(" • {notice}"));
+        }
 
         let mut parts = Vec::new();
-        if self.totals.input > 0 {
-            parts.push(format!("↑{}", format_tokens(self.totals.input)));
+        let totals = self
+            .totals
+            .shown(self.session.as_ref().map(|session| session.id));
+        if totals.input > 0 {
+            parts.push(format!("↑{}", format_tokens(totals.input)));
         }
-        if self.totals.output > 0 {
-            parts.push(format!("↓{}", format_tokens(self.totals.output)));
+        if totals.output > 0 {
+            parts.push(format!("↓{}", format_tokens(totals.output)));
         }
-        for (prefix, count) in [
-            ("R", self.totals.cache_read),
-            ("W", self.totals.cache_write),
-        ] {
+        for (prefix, count) in [("R", totals.cache_read), ("W", totals.cache_write)] {
             if count > 0 {
                 parts.push(format!("{prefix}{}", format_tokens(count)));
             }
@@ -813,7 +1090,7 @@ impl App {
             .filter(|preview| preview.usage.input > 0)
             .map(|preview| &preview.usage)
             .or(self.usage.as_ref());
-        if (self.totals.cache_read > 0 || self.totals.cache_write > 0)
+        if (totals.cache_read > 0 || totals.cache_write > 0)
             && let Some(usage) = latest
         {
             let prompt = prompt_tokens(usage);
@@ -928,20 +1205,16 @@ impl App {
     /// each call drawn, with the first of its rows. The notices that arrived
     /// while it streamed follow its text and the tool calls it showed then,
     /// also once it stopped until it is saved.
-    fn preview_rows(
-        &self,
-        width: u16,
-        live: &Live<'_>,
-    ) -> (Vec<Line<'static>>, Option<usize>, Vec<(String, usize)>) {
+    fn preview_rows(&self, width: u16, live: &Live<'_>) -> Preview {
         let Some(preview) = &self.preview else {
-            return (
-                self.transcript.streaming_notice_rows(width, ..),
-                None,
-                Vec::new(),
-            );
+            return Preview {
+                lines: self.transcript.streaming_notice_rows(width, ..),
+                ..Preview::default()
+            };
         };
         let mut lines = Vec::new();
         let mut calls = Vec::new();
+        let mut sources = Vec::new();
         // Every generation starts by clearing the preview, and only a
         // generating stream holds text no window row shows yet. In any other
         // phase the text, thinking and calls are left over from a generation
@@ -957,7 +1230,7 @@ impl App {
                 .filter(|tool| !self.transcript.shows_call(&tool.call_id))
             {
                 let spaced = !self.transcript.ends_with_row();
-                let (rows, _) = self.transcript.tool_preview_rows(
+                let (rows, row_sources, _) = self.transcript.tool_preview_rows(
                     &tool.name,
                     &tool.arguments,
                     width,
@@ -967,9 +1240,16 @@ impl App {
                 );
                 calls.push((tool.call_id.clone(), usize::from(spaced)));
                 lines.extend(rows);
+                sources = row_sources;
             }
             lines.extend(self.transcript.streaming_notice_rows(width, ..));
-            return (lines, None, calls);
+            sources.resize(lines.len(), RowSource::default());
+            return Preview {
+                lines,
+                calls,
+                sources,
+                ..Preview::default()
+            };
         }
         if preview.truncated {
             lines.push(Line::styled(
@@ -978,12 +1258,15 @@ impl App {
             ));
         }
         let first = lines.len();
-        lines.extend(self.transcript.assistant_preview_rows(
+        let (reply, reply_sources) = self.transcript.assistant_preview_rows(
             &preview.text,
             &preview.thinking,
             self.thinking,
             width,
-        ));
+        );
+        sources.resize(first, RowSource::default());
+        sources.extend(reply_sources);
+        lines.extend(reply);
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
         let mut spaced = !lines.is_empty() || !self.transcript.ends_with_row();
         for (call, tool) in preview.tools.iter().enumerate() {
@@ -992,7 +1275,7 @@ impl App {
                 lines.extend(notices);
                 spaced = true;
             }
-            let (rows, row) = self.transcript.tool_preview_rows(
+            let (rows, row_sources, row) = self.transcript.tool_preview_rows(
                 &tool.name,
                 &tool.arguments,
                 width,
@@ -1001,6 +1284,8 @@ impl App {
                 &tool.call_id,
             );
             calls.push((tool.call_id.clone(), lines.len() + usize::from(spaced)));
+            sources.resize(lines.len(), RowSource::default());
+            sources.extend(row_sources);
             lines.extend(rows);
             spaced = !row;
         }
@@ -1008,7 +1293,13 @@ impl App {
             self.transcript
                 .streaming_notice_rows(width, preview.tools.len()..),
         );
-        (lines, mark, calls)
+        sources.resize(lines.len(), RowSource::default());
+        Preview {
+            lines,
+            mark,
+            calls,
+            sources,
+        }
     }
 
     fn picker(&mut self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {
@@ -1510,16 +1801,14 @@ fn header(
             ]));
         }
     } else {
-        for (index, (key, text)) in [
+        let hints: [(&str, &str); HINTS] = [
             ("escape", "interrupt"),
             ("ctrl+c/ctrl+d", "clear/exit"),
             ("/", "commands"),
             ("!", "bash"),
             ("ctrl+o", "more"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        for (index, (key, text)) in hints.into_iter().enumerate() {
             if index != 0 {
                 first.push(Span::styled(" · ", role("muted")));
             }
@@ -1539,14 +1828,33 @@ fn header(
     }
     lines.push(Line::raw(""));
     add_header_logo(&mut lines, width, expanded, frame);
+    if !expanded {
+        // Hints that do not fit beside the logo are left out, the last
+        // first, rather than cut off; the first always shows.
+        let row = &mut lines[2];
+        let mut shown = HINTS;
+        while shown > 1 && row.width() > usize::from(width) {
+            row.spans.truncate(row.spans.len() - 3);
+            shown -= 1;
+        }
+    }
+    // The intro wraps at its spaces, as the reference agent's `Text` does.
     lines.extend(
-        wrap_preview(intro, width.saturating_sub(1))
-            .into_iter()
-            .map(|line| pad_line(line, role("dim"))),
+        super::listing::wrap(
+            &[Span::raw(intro)],
+            usize::from(width.saturating_sub(1).max(1)),
+            Style::default(),
+        )
+        .into_iter()
+        .map(|line| pad_line(line, role("dim"))),
     );
     lines.push(Line::raw(""));
     lines
 }
+
+/// The collapsed header's key hints: a key and its text, after a dot
+/// unless it is the first.
+const HINTS: usize = 5;
 
 fn wide_logo(width: u16, expanded: bool) -> bool {
     width >= 96 || (expanded && width >= 64)
@@ -1714,6 +2022,52 @@ mod header_tests {
         }
     }
 
+    /// On a narrow screen the intro wraps at its spaces, and the hints that
+    /// do not fit beside the logo are left out whole, the last first.
+    #[test]
+    fn a_narrow_header_wraps_its_intro_at_spaces_and_drops_whole_hints() {
+        let shown = |width| rows(&header(width, false, 0, QuietStartup::Off));
+        let narrow = shown(80);
+        assert!(
+            narrow.iter().any(|row| row
+                == " ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash"),
+            "{narrow:#?}"
+        );
+        let intro = narrow
+            .iter()
+            .position(|row| row.starts_with(" Quip can explain"))
+            .unwrap();
+        assert_eq!(
+            narrow[intro..intro + 2],
+            [
+                " Quip can explain its own features and look up its docs. Ask it how to use or",
+                " extend Quip.",
+            ]
+        );
+        for width in [20, 40, 60, 80, 100, 120] {
+            let lines = header(width, false, 0, QuietStartup::Off);
+            // The hint row never runs past the screen while a hint can go.
+            assert!(
+                lines[2].width() <= usize::from(width) || width < 40,
+                "{width}"
+            );
+            let text: String = rows(&lines).join("\n");
+            for word in ["Quip", "features", "extend"] {
+                assert!(text.contains(word), "{width}: {text}");
+            }
+        }
+        assert!(
+            shown(120)
+                .iter()
+                .any(|row| row.ends_with("! bash · ctrl+o more"))
+        );
+        assert!(
+            shown(20)
+                .iter()
+                .any(|row| row.ends_with("escape interrupt"))
+        );
+    }
+
     #[test]
     fn quiet_startup_trims_the_header_or_drops_it() {
         let off = quiet_rows(QuietStartup::Off, false);
@@ -1748,13 +2102,13 @@ mod header_tests {
     }
 
     #[test]
-    fn a_quiet_startup_lists_only_the_diagnostics_below_the_header_without_ctrl_o() {
+    fn a_quiet_startup_lists_only_the_diagnostics_below_the_header() {
         let mut app = crate::app::tests::attached();
         app.status.clear();
         app.resources = resources();
         app.extension_issues = vec!["Extension broken: extension could not start".into()];
         // A full startup lists the resources too, below the header.
-        app.tools = true;
+        app.startup_expanded = true;
         let header_rows = quiet_rows(QuietStartup::Off, true);
         let (document, _) = app.document(100);
         let listed = rows(&document[header_rows.len()..]);
@@ -1766,7 +2120,15 @@ mod header_tests {
         ] {
             assert!(listed.iter().any(|row| row == label), "{label} {listed:?}");
         }
-        let diagnostics = [
+        // Collapsed, each diagnostic section is a row of counts, the last
+        // naming the key that expands them; expanded, it shows in full. An
+        // older daemon's warnings, like these, may be about templates too.
+        let collapsed = [
+            " 1 problem loading extensions",
+            " 1 problem loading prompts, context files or settings · ctrl+o for details",
+            "",
+        ];
+        let expanded_diagnostics = [
             "[Extension issues]",
             "  Extension broken: extension could not start",
             "",
@@ -1777,18 +2139,35 @@ mod header_tests {
         for quiet in [QuietStartup::Header, QuietStartup::On] {
             app.preferences.quiet_startup = quiet;
             for expanded in [false, true] {
-                app.tools = expanded;
+                app.startup_expanded = expanded;
                 let header_rows = quiet_rows(quiet, expanded);
                 let (document, _) = app.document(100);
                 let shown = rows(&document);
                 assert_eq!(shown[..header_rows.len()], header_rows[..], "{quiet:?}");
+                let diagnostics: &[&str] = if expanded {
+                    &expanded_diagnostics
+                } else {
+                    &collapsed
+                };
                 assert_eq!(
                     shown[header_rows.len()..],
-                    diagnostics,
+                    *diagnostics,
                     "{quiet:?} {expanded}"
                 );
             }
         }
+        // Without a quiet startup the count of what loaded comes first.
+        app.preferences.quiet_startup = QuietStartup::Off;
+        app.startup_expanded = false;
+        let header_rows = quiet_rows(QuietStartup::Off, false);
+        let (document, _) = app.document(100);
+        assert_eq!(
+            rows(&document)[header_rows.len()..],
+            [" Loaded 1 prompt, 1 context file"]
+                .into_iter()
+                .chain(collapsed)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

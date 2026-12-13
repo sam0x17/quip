@@ -225,29 +225,32 @@ impl Executor {
 
     /// The discovery snapshot is fixed for this turn. Only metadata enters the
     /// system prompt; instruction bodies arrive through explicit tool results.
+    /// `load_skill` and the skills section come and go together: both need
+    /// file reads in `permissions`, and `filter` to select `load_skill`,
+    /// which it does with `read` or `bash` unless told otherwise.
     pub(super) fn skill_index_patch(
         &self,
         projection: &NativeProjection,
         patch: &mut SystemPatch,
         permissions: Option<AgentPermissions>,
+        filter: &ToolFilter,
     ) -> Result<(), ExecutorError> {
         let catalog = self
             .skill_catalog
             .as_ref()
-            .filter(|_| self.tool_permitted("load_skill", permissions));
+            .filter(|_| self.tool_enabled(LOAD_SKILL_TOOL, permissions, filter));
         let index = catalog
             .map(|catalog| catalog.prompt_index())
             .transpose()
             .map_err(|error| ExecutorError::Invariant(error.to_string()))?
             .filter(|index| !index.is_empty());
-        let previous = projection
+        if !projection
             .system
-            .sections
-            .iter()
-            .find(|(name, _)| name == SKILLS_SECTION)
-            .map(|(_, value)| value);
-        if previous != index.as_ref() {
-            patch.sections.push((SKILLS_SECTION.into(), index));
+            .section_matches(SKILLS_SECTION, index.as_deref())
+        {
+            patch
+                .sections
+                .push((SKILLS_SECTION.into(), index.map(SectionText::from)));
         }
         let existing = projection
             .system
@@ -262,7 +265,7 @@ impl Executor {
         } else if existing.is_some() {
             patch.tools_removed.push("load_skill".into());
         }
-        if serialized_size(patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
+        if !store_within_record_limit(patch, &self.blobs)? {
             return Err(ExecutorError::Invariant("skill metadata exceeds the journal record limit; reduce the discovery index budget".into()));
         }
         Ok(())

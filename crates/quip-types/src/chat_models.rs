@@ -242,6 +242,38 @@ pub struct ChatModel {
     /// Set for a model that a Claude or Codex endpoint serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<ExternalModelInfo>,
+    /// Set for a model the daemon's managed engine serves: where its
+    /// context ceiling comes from and whether the engine has it loaded.
+    /// `None` from older daemons and for every other model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalModelInfo>,
+}
+
+/// What a row of the managed engine's model knows about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalModelInfo {
+    /// Where the model's context ceiling comes from.
+    pub receipt: LocalReceipt,
+    /// The engine has the model loaded, or is loading it, so a request on
+    /// it starts without a load. The engine loads one model at a time, and
+    /// a model loads at its first request.
+    pub resident: bool,
+}
+
+/// Where a managed model's context ceiling comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalReceipt {
+    /// A capacity measurement of the model on this host.
+    Measured,
+    /// No measurement applies: the configured ceiling, or the conservative
+    /// fallback of an automatic one, until a probe measures the model.
+    #[default]
+    Fallback,
+    /// A source from a later daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ChatModel {
@@ -302,6 +334,16 @@ impl ExternalProviderId {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
         }
+    }
+
+    /// The provider whose reserved prefix begins `model`, a model id as a
+    /// reply records it, such as `claude/claude-opus-5-5`.
+    pub fn of_model(model: &str) -> Option<Self> {
+        [Self::Claude, Self::Codex].into_iter().find(|provider| {
+            model
+                .strip_prefix(provider.key())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 }
 
@@ -426,9 +468,80 @@ pub struct ProviderStatus {
     /// The credential headers a ready provider fills.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credentials: Vec<CredentialSlot>,
-    /// A ready endpoint's host, never its path or query.
+    /// A ready endpoint's host, never its path or query; `Codex pipe` for a
+    /// provider served through the user's Codex daemon.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub endpoint: String,
+    /// Set when the provider's requests go through a transport other than
+    /// its API, or would but can't (CP §3): which, with what login, and the
+    /// plan usage it reported. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<ProviderTransport>,
+}
+
+/// The reason codes of a provider status made while a CLI query was still
+/// running: `claude.checking_login` (`claude auth status`),
+/// `claude.checking_cli` (`claude --version`) and `codex.checking_cli`
+/// (`codex --version` or its bundled catalog). They are short states, not
+/// failures: the next listing has the answer. Under `auto` the provider is
+/// [`ProviderState::Disabled`] meanwhile, under `on` it is
+/// [`ProviderState::Unavailable`].
+pub const CHECKING_CODES: [&str; 3] = [
+    "claude.checking_login",
+    "claude.checking_cli",
+    "codex.checking_cli",
+];
+
+impl ProviderStatus {
+    /// Whether the status is a short state while a CLI query runs
+    /// ([`CHECKING_CODES`]).
+    pub fn is_checking(&self) -> bool {
+        CHECKING_CODES.contains(&self.code.as_str())
+    }
+}
+
+/// How a provider's requests travel when not straight to its API, as labels
+/// (CP §3.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderTransport {
+    /// `codex-pipe` or `claude-session`.
+    pub transport: String,
+    /// The login kind. For `codex-pipe`: `chatgpt`, `api_key_login`,
+    /// `token_login` or `forced`. For `claude-session`: the Claude-session
+    /// login kind, such as `subscription` or `setup_token`, or
+    /// `gateway_refused` when a custom endpoint refuses Quip's direct
+    /// requests and its chats go through the claude CLI session instead.
+    pub kind: String,
+    /// The login as a label, such as `ChatGPT login (plus)`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub login: String,
+    /// The plan's usage windows, once the provider reported them (CP
+    /// §11.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_usage: Option<PlanUsage>,
+}
+
+/// A plan's usage windows, in percent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanUsage {
+    /// The short window's, such as five hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_percent: Option<u8>,
+    /// The long window's, such as a week.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_percent: Option<u8>,
+}
+
+impl PlanUsage {
+    /// The text `/login` and `/model` add after the login: `plan 12%/40%`,
+    /// `plan 12%`, or `None` without a figure.
+    pub fn label(&self) -> Option<String> {
+        match (self.primary_percent, self.secondary_percent) {
+            (Some(primary), Some(secondary)) => Some(format!("plan {primary}%/{secondary}%")),
+            (Some(percent), None) | (None, Some(percent)) => Some(format!("plan {percent}%")),
+            (None, None) => None,
+        }
+    }
 }
 
 impl ProviderStatus {
@@ -455,6 +568,14 @@ impl ProviderStatus {
     /// that needs none, nothing configured, or a reason about something
     /// else.
     pub fn auth(&self) -> Option<ProviderAuth> {
+        // Through the Codex pipe the login is Codex's own.
+        if let Some(transport) = &self.transport {
+            match transport.kind.as_str() {
+                "chatgpt" | "token_login" => return Some(ProviderAuth::Subscription),
+                "api_key_login" => return Some(ProviderAuth::ApiKey),
+                _ => {}
+            }
+        }
         if self.state == ProviderState::Ready {
             if self.credentials.is_empty() {
                 return None;
@@ -722,6 +843,39 @@ pub const MAX_CHAT_MODEL_BATCH: usize = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claude and Codex replies, named with their provider's prefix, keep
+    /// the cached part of the prompt apart from their input; a local
+    /// model's input holds it.
+    #[test]
+    fn a_replys_model_says_whether_its_input_holds_the_cache() {
+        use crate::TokenUsage;
+        assert_eq!(
+            ExternalProviderId::of_model("claude/claude-opus-5-5"),
+            Some(ExternalProviderId::Claude)
+        );
+        assert_eq!(
+            ExternalProviderId::of_model("codex/gpt-5.5"),
+            Some(ExternalProviderId::Codex)
+        );
+        for local in ["claude-opus-5-5", "claudette/x", "codex", "local-qwen4", ""] {
+            assert_eq!(ExternalProviderId::of_model(local), None, "{local}");
+        }
+        assert!(TokenUsage::cache_apart_for(Some("claude/claude-opus-5-5")));
+        assert!(!TokenUsage::cache_apart_for(Some("local-qwen4")));
+        assert!(!TokenUsage::cache_apart_for(None));
+        let usage = |input, cache_read, cache_write| TokenUsage {
+            input,
+            output: 41,
+            cache_read,
+            cache_write,
+        };
+        assert_eq!(usage(14, 4_096, 322).prompt(true), 4_432);
+        assert_eq!(usage(5_200, 4_096, 0).prompt(false), 5_200);
+        // A stream cut short can report the cache before the prompt.
+        assert_eq!(usage(0, 50, 0).prompt(false), 50);
+        assert_eq!(usage(u64::MAX, 1, 0).prompt(true), u64::MAX);
+    }
 
     #[test]
     fn preferences_and_state_accept_records_written_before_context_ceilings() {
@@ -1000,9 +1154,10 @@ mod tests {
         assert_eq!(older.display_id, None);
         assert_eq!(older.context, None);
         assert_eq!(older.external, None);
+        assert_eq!(older.local, None);
         assert_eq!(older.label(), "local-qwen4");
         let local = serde_json::to_value(&older).unwrap();
-        for key in ["display_id", "context", "external"] {
+        for key in ["display_id", "context", "external", "local"] {
             assert!(local.get(key).is_none(), "{key} in {local}");
         }
 
@@ -1036,6 +1191,7 @@ mod tests {
                 via: None,
                 untested: false,
             }),
+            local: None,
         };
         assert_eq!(claude.label(), "claude-opus-5-5");
         let wire = serde_json::to_value(&claude).unwrap();
@@ -1058,6 +1214,86 @@ mod tests {
         assert_eq!(decoded.context_tokens, 1_000_000);
         assert!(decoded.images);
         assert_eq!(serde_json::from_value::<ChatModel>(wire).unwrap(), claude);
+    }
+
+    #[test]
+    fn a_managed_model_says_where_its_ceiling_comes_from_and_whether_it_is_loaded() {
+        let model = ChatModel {
+            id: "qwen4-standard".into(),
+            provider: "oMLX".into(),
+            context_tokens: 262_144,
+            local: Some(LocalModelInfo {
+                receipt: LocalReceipt::Measured,
+                resident: true,
+            }),
+            ..ChatModel::default()
+        };
+        let wire = serde_json::to_value(&model).unwrap();
+        assert_eq!(
+            wire["local"],
+            serde_json::json!({"receipt": "measured", "resident": true})
+        );
+        assert_eq!(serde_json::from_value::<ChatModel>(wire).unwrap(), model);
+        let fallback = serde_json::to_value(LocalModelInfo::default()).unwrap();
+        assert_eq!(
+            fallback,
+            serde_json::json!({"receipt": "fallback", "resident": false})
+        );
+        // A later daemon's source and fields still read.
+        let later: LocalModelInfo = serde_json::from_value(serde_json::json!({
+            "receipt": "derived",
+            "resident": false,
+            "shared_with": "qwen4-abliterated",
+        }))
+        .unwrap();
+        assert_eq!(later.receipt, LocalReceipt::Unknown);
+        assert_eq!(
+            serde_json::from_value::<LocalModelInfo>(serde_json::json!({})).unwrap(),
+            LocalModelInfo::default()
+        );
+        // A client from before the field, whose `ChatModel` had every other
+        // field and accepted unknown ones, reads the row as it always did.
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct BeforeLocal {
+            id: String,
+            name: String,
+            provider: String,
+            thinking_levels: Vec<ReasoningLevel>,
+            #[serde(default)]
+            context_tokens: u64,
+            #[serde(default)]
+            output_tokens: u32,
+            #[serde(default)]
+            images: bool,
+            #[serde(default)]
+            display_id: Option<String>,
+            #[serde(default)]
+            context: Option<ModelContext>,
+            #[serde(default)]
+            external: Option<ExternalModelInfo>,
+        }
+        let wire = serde_json::to_value(&model).unwrap();
+        assert!(wire.get("local").is_some());
+        assert_eq!(
+            serde_json::from_value::<BeforeLocal>(wire).unwrap(),
+            BeforeLocal {
+                id: "qwen4-standard".into(),
+                name: String::new(),
+                provider: "oMLX".into(),
+                thinking_levels: Vec::new(),
+                context_tokens: 262_144,
+                output_tokens: 0,
+                images: false,
+                display_id: None,
+                context: None,
+                external: None,
+            }
+        );
+        // A row from a later daemon, with a field this one does not know,
+        // still reads.
+        let mut later = serde_json::to_value(&model).unwrap();
+        later["shared_with"] = "qwen4-abliterated".into();
+        assert_eq!(serde_json::from_value::<ChatModel>(later).unwrap(), model);
     }
 
     #[test]
@@ -1142,6 +1378,7 @@ mod tests {
                 layer: "user settings env".into(),
             }],
             endpoint: "gateway.example".into(),
+            transport: None,
         };
         let wire = serde_json::to_value(&status).unwrap();
         assert_eq!(
@@ -1191,6 +1428,7 @@ mod tests {
                 })
                 .collect(),
             endpoint: String::new(),
+            transport: None,
         };
         use ExternalProviderId::{Claude, Codex};
         use ProviderState::{Disabled, Ready, Unavailable};

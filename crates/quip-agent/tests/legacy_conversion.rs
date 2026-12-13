@@ -81,7 +81,7 @@ fn prepared_nodes_reproduce_all_sixteen_replay_cases() {
             let expected = &case["expected"];
             let case_name = case["name"].as_str().unwrap();
             assert_eq!(
-                native.system.render_prompt(),
+                native.system.prompt_text().unwrap(),
                 expected["current_system_prompt"],
                 "{name}:{case_name}"
             );

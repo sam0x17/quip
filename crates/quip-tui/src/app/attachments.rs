@@ -236,7 +236,9 @@ impl App {
     pub(super) fn finish_paste(&mut self, id: SessionId, pasted: Pasted) -> bool {
         let (label, files) = match pasted {
             Pasted::Text(text) => {
-                if self.editor.text().len().saturating_add(text.len())
+                // The paste replaces any selection.
+                let selected = self.editor.selection().map_or(0, |range| range.len());
+                if (self.editor.text().len() - selected).saturating_add(text.len())
                     > crate::editor::MAX_INPUT_BYTES
                 {
                     self.status = "Clipboard text exceeds available editor space.".into();
@@ -248,7 +250,10 @@ impl App {
             Pasted::Files(label, files) => (label, files),
         };
         let editor = self.editor.text();
-        let (before, after) = editor.split_at(self.editor.cursor());
+        // The labels replace any selection, so the text around it decides their spaces.
+        let cursor = self.editor.cursor();
+        let replaced = self.editor.selection().unwrap_or(cursor..cursor);
+        let (before, after) = (&editor[..replaced.start], &editor[replaced.end..]);
         let leading = before.chars().last().is_some_and(|ch| !ch.is_whitespace());
         let trailing = after.chars().next().is_some_and(|ch| !ch.is_whitespace());
         let insert = format!(
@@ -256,7 +261,9 @@ impl App {
             if leading { " " } else { "" },
             if trailing { " " } else { "" }
         );
-        if editor.len().saturating_add(insert.len()) > crate::editor::MAX_INPUT_BYTES {
+        if (editor.len() - replaced.len()).saturating_add(insert.len())
+            > crate::editor::MAX_INPUT_BYTES
+        {
             self.status = "Attachments exceed available editor space.".into();
             return false;
         }

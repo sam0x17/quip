@@ -37,6 +37,11 @@ pub(crate) async fn write_frame(
     writer: &mut (impl AsyncWrite + Unpin),
     value: &impl serde::Serialize,
 ) -> Result<()> {
+    write_encoded(writer, &encode_frame(value)?).await
+}
+
+/// `value` as one frame, newline included, within the frame limit.
+pub(crate) fn encode_frame(value: &impl serde::Serialize) -> Result<Vec<u8>> {
     let mut output = CappedBuffer {
         bytes: Vec::new(),
         exceeded: false,
@@ -47,7 +52,15 @@ pub(crate) async fn write_frame(
     }
     serialized?;
     output.bytes.push(b'\n');
-    writer.write_all(&output.bytes).await?;
+    Ok(output.bytes)
+}
+
+/// Writes a frame from [`encode_frame`].
+pub(crate) async fn write_encoded(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &[u8],
+) -> Result<()> {
+    writer.write_all(frame).await?;
     writer.flush().await?;
     Ok(())
 }

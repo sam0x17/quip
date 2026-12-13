@@ -8,7 +8,7 @@
 //! answers with its receipt. A snapshot is never deleted while the outcome is
 //! unknown; `quip env purge` removes what is left.
 
-use crate::exit::{CliExit, ExitCode};
+use crate::exit::{CliExit, ExitCode, refusal};
 use clap::Args;
 use quip_runtime::{Client, EnvironmentStore, NameDiff, RuntimeError, RuntimePaths};
 use quip_types::*;
@@ -234,24 +234,11 @@ fn definite(error: &ProtocolError, unanswered: bool) -> bool {
     }
 }
 
-/// A daemon refusal as this command exits with it: 7 for an unknown chat,
-/// 3 for any other refusal.
-fn refusal(error: ProtocolError) -> Box<dyn Error> {
-    let code = match error.code {
-        ErrorCode::NotFound => ExitCode::NotFound,
-        ErrorCode::InvalidRequest | ErrorCode::Conflict | ErrorCode::VersionMismatch => {
-            ExitCode::Blocked
-        }
-        ErrorCode::Busy | ErrorCode::Internal => ExitCode::Error,
-    };
-    CliExit::new(code, error.message).into()
-}
-
 /// What a refresh would change, by variable name, from this process's
 /// environment. A chat without a readable snapshot reports why, and every
 /// name a refresh would capture as added.
 fn dry_run(store: &EnvironmentStore, session: &Session) -> serde_json::Value {
-    let current: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let current = EnvironmentStore::current_variables();
     let compared = match session.environment {
         None => Err(EnvironmentProblem::NotBound),
         Some(id) => store

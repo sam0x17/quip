@@ -12,10 +12,12 @@ mod tables;
 pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
-pub use mcp::{McpServerSettings, McpSettings};
+pub use mcp::{McpConnectionScope, McpServerSettings, McpSettings};
 pub use providers::{
-    CacheTtlSetting, ClaudeProviderSettings, CodexProviderSettings, MINIMUM_CLAUDE_CONTEXT,
-    ProviderEnabled, ProvidersSettings, ReasoningSummarySetting, ThinkingDisplaySetting,
+    CacheTtlSetting, ClaudeProviderSettings, ClaudeSessionAudit, ClaudeSessionEnabled,
+    ClaudeSessionSettings, ClaudeSettingSources, ClaudeTransportSetting, CodexPipeSettings,
+    CodexProviderSettings, CodexTransportSetting, MINIMUM_CLAUDE_CONTEXT, ProviderEnabled,
+    ProvidersSettings, ReasoningSummarySetting, ServiceTierSetting, ThinkingDisplaySetting,
 };
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
@@ -25,7 +27,9 @@ pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, Agen
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
+    ContextPreferences, GoalPreferences, ImagePreferences, MAX_SYSTEM_PROMPT_BYTES, PromptTooLarge,
+    QueueMode, QueueModes, SecurityPreferences, ThinkingPreferences, ToolSettings, UiPreferences,
+    UntrustedContent,
 };
 use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -46,11 +50,6 @@ pub const APPLIED_RECORD_VERSION: u32 = 1;
 /// The earlier install's configuration limit: eight times its 1 MiB prompt limit, which
 /// leaves room for TOML escaping of a long prompt.
 pub const MAX_SETTINGS_BYTES: usize = 8 * 1024 * 1024;
-/// Interim preview ceiling; larger custom prompts are rejected before saving.
-// Interim preview limit. TODO: restore the earlier install's 1 MiB prompt capacity with
-// blob-backed system sections that preserve compaction and replay before
-// settings migration is complete. Oversized imports must fail, never truncate.
-pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
 const DEFAULT_LIGHTPANDA_IDLE_SECONDS: u64 = 60;
 
 pub type SettingsResult<T> = Result<T, SettingsError>;
@@ -72,6 +71,12 @@ pub enum SettingsError {
         "invalid settings: `{0}` is not a setting this build knows; remove it or use the Quip build that added it"
     )]
     UnknownSetting(String),
+    /// A required key's name, such as an MCP stdio server's `cwd`.
+    #[error("invalid settings: `{0}` is required but missing")]
+    MissingSetting(String),
+    /// A custom prompt over [`MAX_SYSTEM_PROMPT_BYTES`], named by its size.
+    #[error(transparent)]
+    PromptTooLarge(#[from] PromptTooLarge),
     #[error("model credential: {0}")]
     Credential(&'static str),
     #[error("managed llama.cpp: {0}")]
@@ -117,6 +122,10 @@ pub struct Settings {
     pub mcp: McpSettings,
     #[serde(default, skip_serializing_if = "ExtensionsSettings::is_empty")]
     pub extensions: ExtensionsSettings,
+    /// The tools every chat starts from and those no chat may use, read at
+    /// each tool check.
+    #[serde(default, skip_serializing_if = "ToolSettings::is_default")]
+    pub tools: ToolSettings,
     #[serde(default, skip_serializing_if = "ContextPreferences::is_default")]
     pub context: ContextPreferences,
     #[serde(default, skip_serializing_if = "ThinkingPreferences::is_default")]
@@ -127,9 +136,26 @@ pub struct Settings {
     pub ui: UiPreferences,
     #[serde(default, skip_serializing_if = "ImagePreferences::is_default")]
     pub images: ImagePreferences,
+    /// `[retry]`: the automatic retry of a model request that failed
+    /// transiently. A run reads it again at each failed request.
+    #[serde(default, skip_serializing_if = "RetrySettings::is_default")]
+    pub retry: RetrySettings,
+    /// How queued steering messages reach a running turn: `one-at-a-time`
+    /// (the default, never written) or `all`. A run reads it at each point
+    /// where it takes queued input: after each tool group and where the turn
+    /// would end.
+    #[serde(default, skip_serializing_if = "QueueMode::is_default")]
+    pub steering_mode: QueueMode,
+    /// How queued follow-ups reach a turn where it would end, as
+    /// `steering_mode` says for steering.
+    #[serde(default, skip_serializing_if = "QueueMode::is_default")]
+    pub follow_up_mode: QueueMode,
     /// `[providers]`: external providers whose models chats can use.
     #[serde(default, skip_serializing_if = "ProvidersSettings::is_default")]
     pub providers: ProvidersSettings,
+    /// Prompt-injection defenses; written only when not the default.
+    #[serde(default, skip_serializing_if = "SecurityPreferences::is_default")]
+    pub security: SecurityPreferences,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,12 +198,17 @@ impl Default for Settings {
             model_storage: ModelStorage::default(),
             mcp: McpSettings::default(),
             extensions: ExtensionsSettings::default(),
+            tools: ToolSettings::default(),
             context: ContextPreferences::default(),
             thinking: ThinkingPreferences::default(),
             goals: GoalPreferences::default(),
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
+            retry: RetrySettings::default(),
+            steering_mode: QueueMode::default(),
+            follow_up_mode: QueueMode::default(),
             providers: ProvidersSettings::default(),
+            security: SecurityPreferences::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
@@ -231,6 +262,103 @@ impl CapacitySettings {
     }
 }
 
+/// `[retry]`: whether and how a run retries a model request that failed
+/// transiently, such as a dropped connection or a 503 while the engine
+/// reloads. Each failed request may be retried `max_retries` times, after
+/// `base_delay_ms`, then twice as long each time up to `max_delay_ms`. A
+/// server's `Retry-After` raises a delay up to that cap, and one above the
+/// cap ends the retries. The defaults, which are never written, are two
+/// retries after 2 and 4 seconds. A run reads the table again at each
+/// failure, so a save applies at the next failure without a restart.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetrySettings {
+    #[serde(skip_serializing_if = "RetrySettings::is_default_enabled")]
+    pub enabled: bool,
+    /// Retries per failed request, at most [`quip_types::MAX_MODEL_RETRIES`].
+    #[serde(skip_serializing_if = "RetrySettings::is_default_max_retries")]
+    pub max_retries: u32,
+    /// The first backoff, from 100 ms to one minute.
+    #[serde(skip_serializing_if = "RetrySettings::is_default_base_delay")]
+    pub base_delay_ms: u64,
+    /// The longest backoff, from `base_delay_ms` to ten minutes.
+    #[serde(skip_serializing_if = "RetrySettings::is_default_max_delay")]
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetrySettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl RetrySettings {
+    const DEFAULT: Self = Self {
+        enabled: quip_agent::executor::RetryPolicy::BASELINE.enabled,
+        max_retries: quip_agent::executor::RetryPolicy::BASELINE.max_retries,
+        base_delay_ms: quip_agent::executor::RetryPolicy::BASELINE.base_delay_ms,
+        max_delay_ms: quip_agent::executor::RetryPolicy::BASELINE.max_delay_ms,
+    };
+    /// The shortest first backoff the table accepts.
+    pub const MIN_BASE_DELAY_MS: u64 = 100;
+    /// The longest first backoff the table accepts.
+    pub const MAX_BASE_DELAY_MS: u64 = 60_000;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::DEFAULT
+    }
+
+    fn is_default_enabled(value: &bool) -> bool {
+        *value == Self::DEFAULT.enabled
+    }
+
+    fn is_default_max_retries(value: &u32) -> bool {
+        *value == Self::DEFAULT.max_retries
+    }
+
+    fn is_default_base_delay(value: &u64) -> bool {
+        *value == Self::DEFAULT.base_delay_ms
+    }
+
+    fn is_default_max_delay(value: &u64) -> bool {
+        *value == Self::DEFAULT.max_delay_ms
+    }
+
+    /// The policy a run applies at its next failure.
+    pub fn policy(&self) -> quip_agent::executor::RetryPolicy {
+        quip_agent::executor::RetryPolicy {
+            enabled: self.enabled,
+            max_retries: self.max_retries,
+            base_delay_ms: self.base_delay_ms,
+            max_delay_ms: self.max_delay_ms,
+        }
+    }
+
+    /// The messages name keys and bounds, never the saved value.
+    pub(crate) fn validate(&self) -> SettingsResult<()> {
+        const _: () = assert!(
+            quip_types::MAX_MODEL_RETRIES == 10 && quip_types::MAX_RETRY_DELAY_MS == 600_000,
+            "the retry messages below state these bounds"
+        );
+        if self.max_retries > quip_types::MAX_MODEL_RETRIES {
+            return Err(SettingsError::Invalid(
+                "retry.max_retries must be at most 10",
+            ));
+        }
+        if !(Self::MIN_BASE_DELAY_MS..=Self::MAX_BASE_DELAY_MS).contains(&self.base_delay_ms) {
+            return Err(SettingsError::Invalid(
+                "retry.base_delay_ms must be between 100 and 60000",
+            ));
+        }
+        if !(self.base_delay_ms..=quip_types::MAX_RETRY_DELAY_MS).contains(&self.max_delay_ms) {
+            return Err(SettingsError::Invalid(
+                "retry.max_delay_ms must be at least retry.base_delay_ms and at most 600000",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn appearance_is_default(appearance: &Appearance) -> bool {
     *appearance == Appearance::default()
 }
@@ -238,13 +366,37 @@ fn appearance_is_default(appearance: &Appearance) -> bool {
 /// The key named by a deserializer's unknown-field message. Other messages can
 /// quote values, which may be secrets, so only a plain key name is returned.
 fn unknown_setting(message: &str) -> Option<String> {
-    let name = message.strip_prefix("unknown field `")?.split('`').next()?;
+    named_field(message, "unknown field `")
+}
+
+/// The key a deserializer error says is missing: a name, never a value.
+fn missing_setting(message: &str) -> Option<String> {
+    named_field(message, "missing field `")
+}
+
+fn named_field(message: &str, prefix: &str) -> Option<String> {
+    let name = message.strip_prefix(prefix)?.split('`').next()?;
     (!name.is_empty()
         && name.len() <= 64
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
     .then(|| name.to_owned())
+}
+
+/// The error for a document the deserializer refused: the unknown or
+/// missing key it names, or else a general one.
+fn decode_error(message: &str) -> SettingsError {
+    if let Some(name) = unknown_setting(message) {
+        return SettingsError::UnknownSetting(name);
+    }
+    if let Some(name) = missing_setting(message) {
+        return SettingsError::MissingSetting(name);
+    }
+    if let Some(refusal) = crate::capacity::host::choice::refusal(message) {
+        return SettingsError::Invalid(refusal);
+    }
+    SettingsError::Invalid("unknown fields or invalid field types")
 }
 
 fn enabled_by_default() -> bool {
@@ -553,6 +705,11 @@ fn is_false(value: &bool) -> bool {
 pub struct ExternalQwenSettings {
     pub endpoint: String,
     pub tokenizer_endpoint: Option<String>,
+    /// The wire format: `"openai"` (the default) or `"llama_cpp"`, which
+    /// sends the managed llama.cpp backend's reasoning fields so an external
+    /// llama.cpp server sees the requests Quip ships on Linux.
+    #[serde(skip_serializing_if = "ExternalProtocol::is_openai")]
+    pub protocol: ExternalProtocol,
     pub model: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub additional_models: Vec<String>,
@@ -569,6 +726,7 @@ impl Default for ExternalQwenSettings {
         Self {
             endpoint: "http://127.0.0.1:8000/v1/chat/completions".into(),
             tokenizer_endpoint: None,
+            protocol: ExternalProtocol::OpenAi,
             model: "local-qwen4".into(),
             additional_models: Vec::new(),
             context_tokens: 1_048_576,
@@ -578,6 +736,22 @@ impl Default for ExternalQwenSettings {
             max_active_runs: 64,
             replay_thinking: true,
         }
+    }
+}
+
+/// The wire format of an external Qwen endpoint.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ExternalProtocol {
+    #[default]
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "llama_cpp")]
+    LlamaCpp,
+}
+
+impl ExternalProtocol {
+    fn is_openai(&self) -> bool {
+        *self == Self::OpenAi
     }
 }
 
@@ -684,8 +858,9 @@ pub struct SkillPreferences {
     /// Written only when off.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub project: bool,
-    /// The skills shipped with Quip (`conversation-transfer`). Written only
-    /// when turned off, so older releases still read the file.
+    /// The skills shipped with Quip (`conversation-transfer` and
+    /// `theme-authoring`). Written only when turned off, so older releases
+    /// still read the file.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub builtin: bool,
     pub additional_dirs: Vec<PathBuf>,
@@ -772,6 +947,14 @@ impl AppliedSettings {
 }
 
 impl Settings {
+    /// `steering_mode` and `follow_up_mode`.
+    pub fn queue_modes(&self) -> QueueModes {
+        QueueModes {
+            steering: self.steering_mode,
+            follow_up: self.follow_up_mode,
+        }
+    }
+
     pub fn from_toml(document: &str) -> SettingsResult<Self> {
         if document.len() > MAX_SETTINGS_BYTES {
             return Err(SettingsError::Invalid("document exceeds the byte limit"));
@@ -789,17 +972,8 @@ impl Settings {
         if version != SETTINGS_SCHEMA_VERSION {
             return Err(SettingsError::UnsupportedVersion(version));
         }
-        let settings: Self = toml_edit::de::from_str(document).map_err(|error| {
-            unknown_setting(error.message())
-                .map(SettingsError::UnknownSetting)
-                .or_else(|| {
-                    crate::capacity::host::choice::refusal(error.message())
-                        .map(SettingsError::Invalid)
-                })
-                .unwrap_or(SettingsError::Invalid(
-                    "unknown fields or invalid field types",
-                ))
-        })?;
+        let settings: Self =
+            toml_edit::de::from_str(document).map_err(|error| decode_error(error.message()))?;
         settings.validate()?;
         Ok(settings)
     }
@@ -826,10 +1000,9 @@ impl Settings {
                 "revision exceeds the supported range",
             ));
         }
-        if self.system_prompt.len() > MAX_SYSTEM_PROMPT_BYTES || self.system_prompt.contains('\0') {
-            return Err(SettingsError::Invalid(
-                "custom prompt exceeds its limit or contains NUL",
-            ));
+        PromptTooLarge::check(&self.system_prompt)?;
+        if self.system_prompt.contains('\0') {
+            return Err(SettingsError::Invalid("custom prompt contains NUL"));
         }
         if self
             .external_editor
@@ -863,9 +1036,11 @@ impl Settings {
         self.capacity.validate()?;
         self.mcp.validate()?;
         self.extensions.validate()?;
+        self.tools.validate().map_err(SettingsError::Invalid)?;
         self.context.validate().map_err(SettingsError::Invalid)?;
         self.thinking.validate().map_err(SettingsError::Invalid)?;
         self.ui.validate().map_err(SettingsError::Invalid)?;
+        self.retry.validate()?;
         self.providers.validate()?;
         if !self.agents.valid() {
             return Err(SettingsError::Invalid(
@@ -1019,34 +1194,51 @@ impl Settings {
 
     /// The models a daemon started from these settings lists, for a client
     /// that finds no daemon. Nothing starts and no credential is resolved. A
-    /// capacity receipt in `state_dir` lowers the ceilings as it does when
-    /// the daemon starts or, for a managed engine, when it next launches. A daemon started with endpoint options instead of
-    /// saved settings lists its own models.
+    /// capacity receipt in the state directory lowers the ceilings as it
+    /// does when the daemon starts or, for a managed engine, when it next
+    /// launches. Managed oMLX lists every model installed under the config
+    /// directory, as its next launch serves them. A daemon started with
+    /// endpoint options instead of saved settings lists its own models.
     pub fn chat_model_catalog(
         &self,
-        state_dir: &Path,
+        paths: &crate::RuntimePaths,
+    ) -> SettingsResult<quip_types::ChatModelCatalog> {
+        self.chat_model_catalog_on(paths, &crate::capacity::host::HostFacts::detect())
+    }
+
+    /// Read the catalog and its cached GPU selection from one host snapshot.
+    pub(crate) fn chat_model_catalog_on(
+        &self,
+        paths: &crate::RuntimePaths,
+        host: &crate::capacity::host::HostFacts,
     ) -> SettingsResult<quip_types::ChatModelCatalog> {
         self.validate()?;
+        let state_dir = paths.state.as_path();
+        let target = || {
+            let gpus = crate::capacity::host::GpuFacts::cached_for(self, state_dir, host);
+            crate::capacity::CapacityTarget::for_settings_on(self, host, &gpus)
+        };
         let backend = match &self.execution {
             ExecutionSettings::JournalOnly => return Ok(Default::default()),
-            ExecutionSettings::ExternalQwen(external) => {
-                BackendModels::external(external, &crate::capacity::host::HostFacts::detect())
+            ExecutionSettings::ExternalQwen(external) => BackendModels::external(external, host),
+            ExecutionSettings::ManagedOmlx(managed) => {
+                let entry = catalog_entry(&managed.model)
+                    .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?;
+                let others = crate::engine::omlx::installed_models(self, &paths.config, entry.id);
+                BackendModels::omlx(entry)
+                    .launching(target())
+                    .serving(others.into_iter().map(|model| {
+                        let target =
+                            crate::capacity::CapacityTarget::omlx_other(managed, model, host);
+                        (model.to_owned(), target)
+                    }))
             }
-            ExecutionSettings::ManagedOmlx(managed) => BackendModels::omlx(
-                catalog_entry(&managed.model)
-                    .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?,
-            )
-            .launching(crate::capacity::CapacityTarget::for_settings(
-                self, state_dir,
-            )),
             ExecutionSettings::ManagedLlamaCpp(managed) => BackendModels::llama(
                 managed,
                 catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown Linux model"))?,
             )
-            .launching(crate::capacity::CapacityTarget::for_settings(
-                self, state_dir,
-            )),
+            .launching(target()),
         };
         backend
             .catalog(state_dir)
@@ -1058,8 +1250,10 @@ impl Settings {
         config: &mut ExecutionConfig,
         replay_thinking: bool,
     ) {
-        config.custom_system_prompt = self.system_prompt.clone();
+        config.custom_system_prompt = self.system_prompt.as_str().into();
+        config.security = self.security;
         config.agents = self.agents;
+        config.tools = self.tools.clone();
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;
@@ -1068,6 +1262,7 @@ impl Settings {
         config.policy = config.policy.with_overrides(self.context.into());
         config.thinking = self.thinking.clone();
         config.request_options.block_images = self.images.block_images;
+        config.retry = self.retry.policy();
         config.skill_settings = self.skills.skill_settings();
         config.providers = self.providers.clone();
         config.lightpanda =
@@ -1163,6 +1358,16 @@ impl fmt::Debug for Settings {
     }
 }
 impl ExecutionSettings {
+    /// The mode as `[execution] mode` names it, such as `managed_omlx`.
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Self::JournalOnly => "journal_only",
+            Self::ExternalQwen(_) => "external_qwen",
+            Self::ManagedOmlx(_) => "managed_omlx",
+            Self::ManagedLlamaCpp(_) => "managed_llama_cpp",
+        }
+    }
+
     pub fn managed_model(&self) -> Option<&str> {
         match self {
             Self::ManagedOmlx(managed) => Some(&managed.model),

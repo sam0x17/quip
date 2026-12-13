@@ -15,6 +15,11 @@ use std::{io::Read, path::Path};
 pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// Theme names longer than this fail validation (Quip's bound; upstream has none).
 pub(crate) const MAX_NAME_BYTES: usize = 1024;
+/// The keys a theme document may have.
+pub(crate) const ROOT_KEYS: [&str; 6] =
+    ["$schema", "name", "appearance", "vars", "colors", "export"];
+/// The keys `export` may have.
+pub(crate) const EXPORT_KEYS: [&str; 3] = ["pageBg", "cardBg", "infoBg"];
 
 /// A theme file after validation, variable resolution and fallbacks.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,11 +190,11 @@ impl Errors {
 /// `anyOf` branch collects into its own list; if every branch fails, their errors are copied in
 /// order, followed by the `anyOf` error.
 mod schema {
-    use super::{Errors, MAX_NAME_BYTES, Message, Value, js_entries};
+    use super::{
+        EXPORT_KEYS as EXPORT, Errors, MAX_NAME_BYTES, Message, ROOT_KEYS as ROOT, Value,
+        js_entries,
+    };
     use crate::theme::tokens::TOKENS;
-
-    const ROOT: [&str; 6] = ["$schema", "name", "appearance", "vars", "colors", "export"];
-    const EXPORT: [&str; 3] = ["pageBg", "cardBg", "infoBg"];
 
     pub(super) fn root(errors: &mut Errors, value: &Value) {
         let Some(map) = object(errors, "", value) else {

@@ -116,10 +116,17 @@ impl Executor {
                     continue;
                 }
             };
+            let filter = match self.current_tool_filter(loaded.branch.session_id).await {
+                Ok(filter) => filter,
+                Err(ExecutorError::Invariant(reason)) => {
+                    return self.block(lease, reason).await.map(Err);
+                }
+                Err(error) => return Err(error),
+            };
             // Discovery can start processes, so it runs here, without the
             // slot, as at the loop top.
             let patch = self
-                .external_tools_patch(&loaded.projection, cancellation, permissions)
+                .external_tools_patch(&loaded.projection, cancellation, permissions, &filter)
                 .await;
             if cancellation.is_cancelled() {
                 return self
@@ -170,7 +177,7 @@ impl Executor {
             _ = wait_for_engine_revoke(revoked) => {
                 return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Err);
             }
-            slot = admission.acquire() => slot
+            slot = waits::queued(progress, admission) => slot
                 .map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
         };
         if let Some(gate) = gate {
@@ -185,7 +192,7 @@ impl Executor {
                 _ = wait_for_engine_revoke(revoked) => {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Err);
                 }
-                result = gate.check_dispatch() => result,
+                result = waits::named(progress, TurnWait::Model, gate.check_dispatch()) => result,
             };
             if let Err(reason) = dispatch {
                 return self.block(lease, reason).await.map(Err);

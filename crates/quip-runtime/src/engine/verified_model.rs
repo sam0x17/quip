@@ -214,7 +214,7 @@ pub(super) fn check_verified_contents(
 
 /// Record a receipt from the files' identities without hashing their
 /// contents, for tests whose sparse files stand in for pinned weights.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(super) fn record_identities_for_test(
     config: &Path,
     weights: &Path,
@@ -237,6 +237,25 @@ pub(super) fn verified_model_path(
     let source = ModelDirectory::open(weights, pin, manifest)?;
     source.check_receipt(&config_directory(config)?)?;
     Ok(source.canonical)
+}
+
+/// Whether `config` holds a receipt for the model directory at `weights`,
+/// current or stale: the model was verified there once.
+pub(super) fn has_receipt(
+    config: &Path,
+    weights: &Path,
+    pin: ModelPin,
+    manifest: &ArtifactManifest,
+) -> bool {
+    let Ok(source) = ModelDirectory::open(weights, pin, manifest) else {
+        return false;
+    };
+    config_directory(config).is_ok_and(|config| {
+        matches!(
+            config.read(&source.receipt_name(), MAX_RECEIPT_BYTES),
+            Ok(Some(_))
+        )
+    })
 }
 
 fn config_directory(config: &Path) -> Result<Directory, ModelVerificationError> {
@@ -754,6 +773,37 @@ mod tests {
         symlink(target, &artifact).unwrap();
         assert!(source.check_receipt(&config).is_err());
         assert!(source.record(&config).is_err());
+    }
+
+    /// A receipt that went stale still shows the model was verified in that
+    /// directory; a directory never verified, or another one, has none.
+    #[test]
+    fn a_stale_receipt_still_shows_the_model_was_verified_there() {
+        let root = tempfile::tempdir().unwrap();
+        let (config_path, weights, manifest) = fixture(root.path());
+        let recorded = || has_receipt(&config_path, &weights, mac_pin(), &manifest);
+        assert!(!recorded());
+        let config = config_directory(&config_path).unwrap();
+        let source = ModelDirectory::open(&weights, mac_pin(), &manifest).unwrap();
+        source.record(&config).unwrap();
+        assert!(recorded());
+
+        fs::write(weights.join("config.json"), b"pinned bytez").unwrap();
+        assert!(source.check_receipt(&config).is_err());
+        assert!(recorded());
+
+        let elsewhere = root.path().join("elsewhere");
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&elsewhere)
+            .unwrap();
+        assert!(!has_receipt(&config_path, &elsewhere, mac_pin(), &manifest));
+        assert!(!has_receipt(
+            &config_path,
+            &root.path().join("missing"),
+            mac_pin(),
+            &manifest
+        ));
     }
 
     #[test]

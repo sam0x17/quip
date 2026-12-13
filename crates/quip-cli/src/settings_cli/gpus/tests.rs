@@ -117,7 +117,10 @@ fn every_input_form_saves_full_uuids() {
         gpu_1.value.as_deref(),
         Some(format!("[\"{F3A}\"]").as_str())
     );
-    assert_eq!(gpu_1.engine.as_deref(), Some("GPU 1 (GPU-f3a81c52…)"));
+    assert_eq!(
+        gpu_1.engine.as_ref().map(|choice| choice.label.as_str()),
+        Some("GPU 1 (GPU-f3a81c52…)")
+    );
     assert!(gpu_1.notes.is_empty());
 
     let both = prepared("1, 0", two).unwrap();
@@ -126,7 +129,7 @@ fn every_input_form_saves_full_uuids() {
         Some(format!("[\"{E97}\", \"{F3A}\"]").as_str())
     );
     assert_eq!(
-        both.engine.as_deref(),
+        both.engine.as_ref().map(|choice| choice.label.as_str()),
         Some("GPU 0 (GPU-e97ced9a…) and GPU 1 (GPU-f3a81c52…)")
     );
     assert_eq!(
@@ -164,7 +167,10 @@ fn every_input_form_saves_full_uuids() {
         listed.notes,
         ["GPU-0b3c56a1… is not listed by the NVIDIA driver; it is used when it appears."]
     );
-    assert_eq!(listed.engine.as_deref(), Some("GPU 1 (GPU-f3a81c52…)"));
+    assert_eq!(
+        listed.engine.as_ref().map(|choice| choice.label.as_str()),
+        Some("GPU 1 (GPU-f3a81c52…)")
+    );
 }
 
 /// Each refusal names what is wrong, and a choice must keep at least one
@@ -314,7 +320,26 @@ fn an_unreadable_inventory_saves_full_uuids_with_a_note() {
     );
 }
 
-fn fake_host(_: &RuntimePaths, _: &Settings) -> HostGpus {
+fn fake_host() -> HostFacts {
+    use quip_runtime::capacity::host::{LinuxFacts, PlatformFacts, linux::KernelGpu};
+    HostFacts {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        platform: PlatformFacts::Linux(LinuxFacts {
+            driver: Some("595.91.07".into()),
+            gpus: [E97, F3A]
+                .into_iter()
+                .map(|uuid| KernelGpu {
+                    model: "NVIDIA GeForce RTX 4090".into(),
+                    uuid: Some(uuid.into()),
+                })
+                .collect(),
+            ..Default::default()
+        }),
+    }
+}
+
+fn fake_gpus(_: &RuntimePaths, _: &Settings, _: &HostFacts) -> HostGpus {
     two()
 }
 
@@ -334,7 +359,7 @@ async fn settings_set_saves_the_chosen_uuids_and_all_removes_them() {
             expected: super::super::Expected::default(),
         })
     };
-    super::super::run_with(paths.clone(), set("1"), fake_host)
+    super::super::run_with(paths.clone(), set("1"), fake_host, fake_gpus)
         .await
         .unwrap();
     let saved = store.load().unwrap();
@@ -344,7 +369,7 @@ async fn settings_set_saves_the_chosen_uuids_and_all_removes_them() {
         "{}",
         saved.toml
     );
-    let refused = super::super::run_with(paths.clone(), set("7"), fake_host)
+    let refused = super::super::run_with(paths.clone(), set("7"), fake_host, fake_gpus)
         .await
         .unwrap_err();
     assert_eq!(
@@ -352,25 +377,30 @@ async fn settings_set_saves_the_chosen_uuids_and_all_removes_them() {
         "capacity.gpus: no GPU has index 7; this host lists GPU 0 and GPU 1"
     );
 
-    let note = engine_note(&paths, &saved.settings, "GPU 1 (GPU-f3a81c52…)");
+    let host = fake_host();
+    let engine = prepared("1", two).unwrap().engine.unwrap();
+    assert_eq!(engine.gpus.known().unwrap().used, [F3A]);
+    let note = engine_note(&paths, &saved.settings, &engine, &host);
     assert_eq!(
         note,
         "capacity.gpus: the engine uses GPU 1 (GPU-f3a81c52…) from its next start or quip \
          engine restart; until a probe measures this choice the context is 32,768 tokens."
     );
-    let target = CapacityTarget::for_installation(&saved.settings, &paths).unwrap();
+    let target =
+        CapacityTarget::for_installation_on(&saved.settings, &paths.config, &host, &engine.gpus)
+            .unwrap();
     write_receipt(
         &paths.state,
         &CapacityReceipt::new(target.profile, 184_320, 1, "fixture probe"),
     )
     .unwrap();
     assert_eq!(
-        engine_note(&paths, &saved.settings, "GPU 1 (GPU-f3a81c52…)"),
+        engine_note(&paths, &saved.settings, &engine, &host),
         "capacity.gpus: the engine uses GPU 1 (GPU-f3a81c52…) from its next start or quip \
          engine restart."
     );
 
-    super::super::run_with(paths.clone(), set("all"), fake_host)
+    super::super::run_with(paths.clone(), set("all"), fake_host, fake_gpus)
         .await
         .unwrap();
     // Apart from its revision, the file reads as it did.

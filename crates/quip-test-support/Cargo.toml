@@ -1,0 +1,53 @@
+[package]
+name = "quip-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Fake servers, failure injection and fixtures for Quip tests (not published)"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+# Starts a program in a new session whose controlling terminal is its standard
+# input, for the PTY harness. Other packages reach it through fixture_bin.
+[[bin]]
+name = "quip-pty-exec"
+path = "src/bin/pty_exec.rs"
+
+[features]
+# Base features depend on no Quip crate other than quip-types, so the TUI can
+# use them as a development dependency without crossing its dependency
+# boundary. tests/self_check/manifest.rs enforces this.
+default = []
+# The screen model and harness for terminal programs under a
+# pseudo-terminal (src/pty.rs).
+pty = ["dep:vt100"]
+
+[dependencies]
+# Without fault-injection: a consumer that injects faults enables it in its own
+# development dependencies, so ordinary builds never contain fault points.
+quip-types.workspace = true
+base64 = "0.22.1"
+rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+# The PTY harness's screen model: MIT, Rust 1.85, depends on itoa,
+# unicode-width and vte without default features.
+vt100 = { version = "0.18.1", optional = true }
+
+[dev-dependencies]
+# The provider self-tests drive the fakes with Quip's own streaming client.
+quip-models.workspace = true
+# The extension self-tests decode the fake's frames with the protocol's codec.
+quip-tools = { workspace = true, features = ["sdk"] }
+# The fault self-tests stop and kill real processes at fault points.
+quip-types = { workspace = true, features = ["fault-injection"] }

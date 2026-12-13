@@ -5,7 +5,9 @@
 use super::{App, Screen};
 use crate::{
     keymap::{KeyId, Platform},
+    links::RowLinks,
     terminal::line_to_ansi,
+    terminal_caps::TerminalCapabilities,
     transcript::safe_text,
 };
 use crossterm::event::KeyEvent;
@@ -59,6 +61,8 @@ struct Report<'a> {
     /// Every composed row at the terminal's width: the transcript, then the editor and footer.
     /// The log cuts each one at that width, as drawing does.
     lines: &'a [Line<'static>],
+    /// The links on the first of `lines`, which the log records as drawing writes them.
+    links: &'a [RowLinks],
     /// The history page the client holds, oldest first.
     messages: &'a [ConversationNode],
     /// The attached chat is ephemeral, so its rows and messages are left out of the file.
@@ -74,12 +78,15 @@ struct Client {
     fullscreen: bool,
     term: Option<String>,
     term_program: Option<String>,
-    truecolor: bool,
+    /// What the terminal can show, as detected and overridden.
+    capabilities: TerminalCapabilities,
     session: Option<SessionId>,
     branch: Option<BranchId>,
     run: Option<(RunId, RunState)>,
     /// The transcript's first visible row in fullscreen.
     scroll: usize,
+    /// Why the last selection copy failed, if it did.
+    copy_error: Option<String>,
 }
 
 /// Write the log: the upstream three parts byte for byte, then Quip's client state. The file ends with a
@@ -103,7 +110,8 @@ fn write_limited(out: &mut impl Write, report: &Report<'_>, limit: usize) -> io:
     for (index, line) in report.lines.iter().enumerate() {
         // Rows are recorded as drawn, cut at the terminal's width, so none is wider than the
         // terminal, as the upstream rows never are.
-        let (text, columns) = line_to_ansi(line, width);
+        let links = report.links.get(index).and_then(Option::as_deref);
+        let (text, columns) = line_to_ansi(line, width, links);
         let text: &str = if private_rows { OMITTED } else { &text };
         writeln!(out, "[{index}] (w={columns}) {}", json(text))?;
     }
@@ -141,13 +149,14 @@ fn write_limited(out: &mut impl Write, report: &Report<'_>, limit: usize) -> io:
             "regular"
         },
     )?;
-    // Inline images and OSC 8 links are not drawn yet.
     writeln!(
         out,
-        "term: TERM={} TERM_PROGRAM={}  capabilities: images=none hyperlinks=false truecolor={}",
+        "term: TERM={} TERM_PROGRAM={}  capabilities: images={} hyperlinks={} truecolor={}",
         variable(client.term.as_deref()),
         variable(client.term_program.as_deref()),
-        client.truecolor,
+        client.capabilities.images_name(),
+        client.capabilities.hyperlinks,
+        client.capabilities.true_color,
     )?;
     writeln!(
         out,
@@ -161,6 +170,9 @@ fn write_limited(out: &mut impl Write, report: &Report<'_>, limit: usize) -> io:
         client.scroll,
         report.ephemeral,
     )?;
+    if let Some(error) = &client.copy_error {
+        writeln!(out, "last copy error: {}", json(error))?;
+    }
     out.flush()
 }
 
@@ -202,10 +214,13 @@ impl App {
             .filter(|(width, _)| *width > 0)
             .unwrap_or((80, 24));
         let lines = self.composed_lines(width, height);
+        let links = self.composed_links();
+        let capabilities = self.capabilities();
         let report = Report {
             at: OffsetDateTime::now_utc(),
             size: (width, height),
             lines: &lines,
+            links: &links,
             messages: &self.nodes,
             ephemeral: self.ephemeral,
             lists_ephemeral: self.picker_names_ephemeral(),
@@ -213,11 +228,12 @@ impl App {
                 fullscreen: self.fullscreen,
                 term: environment("TERM"),
                 term_program: environment("TERM_PROGRAM"),
-                truecolor: self.truecolor,
+                capabilities,
                 session: self.session.as_ref().map(|session| session.id),
                 branch: self.branch.as_ref().map(|branch| branch.id),
                 run: self.run.as_ref().map(|run| (run.id, run.state)),
                 scroll: self.scroll.top(),
+                copy_error: self.copying.last_error.clone(),
             },
         };
         match save(&state, &report) {

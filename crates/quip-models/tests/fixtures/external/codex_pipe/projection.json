@@ -1,0 +1,182 @@
+{
+  "base_instructions": "You are Quip.",
+  "tools": [
+    {
+      "type": "namespace",
+      "name": "quip",
+      "description": "Quip tools",
+      "tools": [
+        {
+          "type": "function",
+          "name": "write",
+          "description": "The write tool.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ]
+          }
+        },
+        {
+          "type": "function",
+          "name": "read",
+          "description": "The read tool.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "carries_seals": true,
+  "items": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Look at these."
+        },
+        {
+          "type": "input_image",
+          "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAPklEQVR4AQEzAMz/AChQeP8oUHj/KFB4/yhQeP8AKFB4/yhQeP8oUHj/KFB4/wAoUHj/KFB4/yhQeP8oUHj/P/EXNSvJTRsAAAAASUVORK5CYII=",
+          "detail": "original"
+        },
+        {
+          "type": "input_image",
+          "image_url": "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==",
+          "detail": "original"
+        },
+        {
+          "type": "input_image",
+          "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAC7gAAAAKCAYAAAAkEBP9AAACn0lEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1a8++q0/2Vx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddV/L4Krrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq67670dw1VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVV//0Irrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666r8fwVVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV/33I7jqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qr/fgRXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV13134/gqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqr/vsRXHXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111X8/gquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrvrvxz8CRhICBss66PAAAAAASUVORK5CYII=",
+          "detail": "original"
+        }
+      ]
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_golden_1",
+      "summary": [
+        {
+          "type": "summary_text",
+          "text": "Planned."
+        }
+      ],
+      "encrypted_content": "gAAAA-golden-rs_golden_1"
+    },
+    {
+      "type": "message",
+      "id": "msg_golden_1",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "See the docs.",
+          "annotations": [
+            {
+              "type": "url_citation",
+              "start_index": 8,
+              "end_index": 12,
+              "url": "https://docs.invalid/",
+              "title": "Docs"
+            }
+          ]
+        }
+      ],
+      "phase": "commentary"
+    },
+    {
+      "type": "function_call",
+      "id": "fc_golden_1",
+      "status": "completed",
+      "call_id": "call_golden_1",
+      "name": "read",
+      "arguments": "{\"path\": \"a.txt\",  \"n\": 1}",
+      "namespace": "quip"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_golden_1",
+      "output": "contents of a.txt"
+    },
+    {
+      "type": "message",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "The user stepped away."
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "See the docs."
+        }
+      ],
+      "phase": "final_answer"
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "And now?"
+        }
+      ]
+    },
+    {
+      "type": "function_call",
+      "call_id": "toolu_01GoldenImported",
+      "name": "write",
+      "arguments": "{\"n\":2}",
+      "namespace": "quip"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "toolu_01GoldenImported",
+      "output": [
+        {
+          "type": "input_text",
+          "text": "written"
+        },
+        {
+          "type": "input_image",
+          "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/AChQeP8oUHj/AChQeP8oUHj/QFQHvXS6LicAAAAASUVORK5CYII=",
+          "detail": "original"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Go on."
+        }
+      ]
+    }
+  ]
+}

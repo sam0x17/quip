@@ -3,8 +3,9 @@
 //! Provider clones share one [`EndpointMemory`], and the runtime can share
 //! one per endpoint key across providers (EP §5.6.1, §15 Q1): whether
 //! requests need `?beta=true`, whether `count_tokens` answers, the Models
-//! API's listing for ten minutes, and whether the endpoint sent a
-//! subscription signal not yet shown.
+//! API's listing for ten minutes, whether the endpoint sent a
+//! subscription signal not yet shown, and whether it has served a response
+//! stream, after which its 503 is an outage, never a refusal.
 
 use super::discovery::DiscoveredModel;
 pub use crate::wire::seals::SealMemory;
@@ -49,6 +50,7 @@ struct State {
     models: Option<(Instant, Listing)>,
     subscription_seen: bool,
     subscription_shown: bool,
+    answered: bool,
 }
 
 /// One endpoint's memory.
@@ -106,6 +108,16 @@ impl EndpointMemory {
 
     pub(crate) fn set_models(&self, models: Listing) {
         self.state().models = Some((Instant::now(), models));
+    }
+
+    /// Whether the endpoint has answered a Messages request with a
+    /// response stream since the daemon started.
+    pub fn has_answered(&self) -> bool {
+        self.state().answered
+    }
+
+    pub(crate) fn note_answered(&self) {
+        self.state().answered = true;
     }
 
     pub(crate) fn note_subscription(&self) {

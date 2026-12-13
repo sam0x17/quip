@@ -176,6 +176,11 @@ pub struct WorkRetry {
     /// Consecutive mail-started attempts without progress.
     #[serde(default, skip_serializing_if = "is_zero")]
     mail_unchanged: u8,
+    /// The model failure that ended the latest attempt without progress, at
+    /// most [`MAX_RETRY_ERROR_BYTES`](quip_types::MAX_RETRY_ERROR_BYTES).
+    /// An older Quip ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_failure: Option<String>,
 }
 
 fn is_zero(value: &u8) -> bool {
@@ -204,6 +209,12 @@ impl WorkRetry {
         self.mail_unchanged
     }
 
+    /// The model failure that ended the latest attempt without progress, or
+    /// `None` when that attempt ended without one.
+    pub fn last_failure(&self) -> Option<&str> {
+        self.last_failure.as_deref()
+    }
+
     fn reset(&mut self, reason: WorkReset) {
         *self = Self {
             last_reset: Some(reason),
@@ -211,9 +222,12 @@ impl WorkRetry {
         };
     }
 
-    /// An attempt without progress. A mail-started one is charged only from
-    /// the fourth such attempt in a row; any other attempt ends that run.
-    fn unchanged_attempt(&mut self, mail: bool, now: TimestampMs) {
+    /// An attempt without progress, which `failure` ended when it was a
+    /// model failure. A mail-started one is charged only from the fourth
+    /// such attempt in a row; any other attempt ends that run. Either way
+    /// the record keeps what ended it.
+    fn unchanged_attempt(&mut self, mail: bool, failure: Option<&str>, now: TimestampMs) {
+        self.last_failure = failure.map(quip_types::bound_retry_error);
         if mail {
             self.mail_unchanged = self.mail_unchanged.saturating_add(1);
             if self.mail_unchanged < 4 {
@@ -279,6 +293,13 @@ pub struct BlockAssessment {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttemptDirective {
     Continue,
+    /// The attempt's model request failed with a transient error after any
+    /// retries the policy allowed. It settles as [`Self::Continue`], so it
+    /// counts as an attempt without progress unless progress was made, and
+    /// the item keeps `error` as its last failure. Never persisted.
+    TransientFailure {
+        error: String,
+    },
     Wait(WaitReason),
     ObserveBlocked(BlockReason),
     ProposeBlocked {

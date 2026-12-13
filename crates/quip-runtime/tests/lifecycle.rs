@@ -58,6 +58,7 @@ impl Fixture {
             cwd: self.paths.state.to_str().unwrap().into(),
             name: "lifecycle fixture".into(),
             environment: None,
+            tools: None,
         }
     }
 

@@ -2,6 +2,18 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The daemon's `Busy` answer to `ResumeRun`, or to a `BeginTurn` whose
+/// `supersede` names a later epoch than the run's executor, while that
+/// executor is still finishing. Nothing was accepted, and the same command
+/// is accepted once the executor has finished.
+pub const EXECUTOR_FINISHING: &str =
+    "previous executor is still finishing; retry the same command ID";
+
+/// Why the daemon refuses `TakeQueuedInputs` with `InvalidRequest` when the
+/// branch's queued messages, joined by blank lines, are longer than
+/// `max_bytes`. Nothing was taken: the queue stays as it was.
+pub const QUEUED_INPUTS_TOO_LARGE: &str = "the queued messages exceed the remaining editor space";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub id: CommandId,
@@ -27,6 +39,10 @@ pub enum Command {
         cwd: String,
         name: String,
         environment: Option<EnvironmentId>,
+        /// The chat's tool flags, saved with it at revision 0. Absent or
+        /// default flags save nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<ToolFlags>,
     },
     RenameSession {
         session_id: SessionId,
@@ -45,6 +61,17 @@ pub enum Command {
     UnarchiveSession {
         session_id: SessionId,
         expected_revision: Revision,
+    },
+    /// Replace a chat's saved tool flags, which cap the tools it and its
+    /// descendants may use. `expected_revision` is the revision of the
+    /// chat's tool flag record, not its metadata revision. Default flags
+    /// also clear a record the daemon cannot decode, whatever
+    /// `expected_revision` is, since a client cannot read that record's
+    /// revision.
+    SetChatTools {
+        session_id: SessionId,
+        expected_revision: Revision,
+        flags: ToolFlags,
     },
     AppendNode {
         session_id: SessionId,
@@ -148,8 +175,10 @@ pub enum Command {
         user_node_id: NodeId,
         message: Message,
         /// Cancel this paused or interrupted one-off run and start the turn
-        /// in its place, as after an abort. Refused until the store
-        /// implements it.
+        /// in its place, as a turn starts after an abort. The daemon answers
+        /// Busy with [`EXECUTOR_FINISHING`] while the run's executor is still
+        /// finishing, and Conflict at once when the lease is no later than
+        /// that executor's, as after the run was resumed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supersede: Option<RunLease>,
     },
@@ -159,6 +188,8 @@ pub enum Command {
         lease: RunLease,
         input: QueuedInput,
     },
+    /// Take every input queued on the branch, all or none: refused with
+    /// [`QUEUED_INPUTS_TOO_LARGE`] when they would not fit `max_bytes`.
     TakeQueuedInputs {
         session_id: SessionId,
         branch_id: BranchId,
@@ -300,4 +331,6 @@ pub enum CommandResult {
         descendants: Vec<SessionId>,
         live_run: bool,
     },
+    /// The chat's tool flag record after `SetChatTools`.
+    ChatTools(ToolFlagRecord),
 }

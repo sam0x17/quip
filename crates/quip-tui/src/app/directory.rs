@@ -313,8 +313,8 @@ impl App {
     }
 
     /// Sends the editor's text as the prompt it was before the refusal,
-    /// queued if the chat shown has a turn running by now, as `submit` does
-    /// once it knows the text is a prompt.
+    /// queued if the chat shown has a turn running by now, or in place of
+    /// one paused there, as `submit` does once it knows the text is a prompt.
     fn resend_prompt(&mut self, actions: &mpsc::Sender<Action>) {
         let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
             return;
@@ -326,29 +326,18 @@ impl App {
         let text = self.editor.text().to_owned();
         let files = self.attachments.selected(session.id, &text);
         let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
-        let action = match &self.run {
-            Some(run) if self.agent.is_none() && !run.state.is_terminal() => {
-                if !self.is_working() || run.pause_requested {
-                    self.status =
-                        "Use /run-resume to continue the unfinished turn. Your draft is preserved."
-                            .into();
-                    return;
-                }
-                Action::QueueInput {
-                    session_id: session.id,
-                    branch_id: branch.id,
-                    lease: run.lease(),
-                    kind: QueuedInputKind::Steering,
-                    text: text.clone(),
-                    attachments: files,
-                }
+        let action = match self.prompt_action(
+            session,
+            branch,
+            QueuedInputKind::Steering,
+            text.clone(),
+            files,
+        ) {
+            Ok(action) => action,
+            Err(status) => {
+                self.status = status.into();
+                return;
             }
-            _ => Action::Submit {
-                session,
-                branch,
-                text: text.clone(),
-                attachments: files,
-            },
         };
         let queueing = matches!(action, Action::QueueInput { .. });
         if self.send(actions, action) {

@@ -171,11 +171,15 @@ fn mail_entries(content: &str) -> Vec<(Value, String)> {
     let record: Value = serde_json::from_str(json).unwrap();
     assert_eq!(record["format"], 3, "{content}");
     // Each message is its numbered header, how to reply, then its body
-    // indented by three spaces.
+    // indented by three spaces. An agent's body is data, wrapped in
+    // `<untrusted-ID source="mail">` delimiters on lines of their own.
     let mut entries: Vec<Vec<&str>> = Vec::new();
     for line in text.lines() {
         if line.starts_with("You owe answers to:") {
             break;
+        }
+        if line.starts_with("<untrusted-") || line.starts_with("</untrusted-") {
+            continue;
         }
         let numbered = line
             .split_once(". ")
@@ -2100,7 +2104,7 @@ async fn answer_read_during_a_continuation_starts_no_second_turn() {
     say(&mut call, RESULT).await;
     // The parent then reads the question. The child does not run again.
     let mut again = Vec::new();
-    while let Ok((mut call, body)) = timeout(Duration::from_millis(500), request(&listener)).await {
+    while let Some((mut call, body)) = request_within(&listener, Duration::from_millis(500)).await {
         if from_child(&body) {
             again.push(body["messages"].as_array().unwrap().last().cloned());
             say(&mut call, "Answered myself again.").await;
@@ -3056,6 +3060,9 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
 
 #[path = "answers.rs"]
 mod answers;
+
+#[path = "external_replies.rs"]
+mod external_replies;
 
 #[path = "jobs.rs"]
 mod jobs;

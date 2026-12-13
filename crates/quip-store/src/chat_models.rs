@@ -122,6 +122,7 @@ mod tests {
                     cwd: "/project".into(),
                     name: "Older preferences".into(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )

@@ -13,9 +13,12 @@
 //! client asked for them. A record larger than the record limit is written
 //! without its content and followed by `resync {reason: "record_omitted"}`.
 //!
-//! A lost daemon connection writes `connection_state {state: "lost"}`; the
-//! pump connects again with backoff and continues from its cursor, writing
-//! `connection_state {state: "restored"}`, and `resync {reason:
+//! A lost daemon connection writes `connection_state {state: "lost"}`, with
+//! `daemon` naming what the daemon's user service is doing when its records
+//! say (`updating`, `restarting`, `starting` or `stopped`), and again each
+//! time that changes. The pump connects again with backoff and continues
+//! from its cursor, writing `connection_state {state: "restored"}`, and
+//! `resync {reason:
 //! "reconnected"}` when a reply was streaming. An ephemeral chat gone with
 //! its daemon writes `resync {reason: "session_lost"}` and stops the stream
 //! until another chat is bound. A daemon that comes back speaking another
@@ -28,6 +31,10 @@
 //! `compact` tells the pump when the compaction it runs starts and ends
 //! without a checkpoint, so the stream writes its records with reason
 //! `manual`.
+//!
+//! The pump publishes each run state it translates, with the event that
+//! brought it, so `abort` can wait until the run it paused stops working
+//! and its records are queued without holding a daemon connection.
 
 mod translate;
 
@@ -40,13 +47,13 @@ use super::{
     pool::Pool,
     session_unavailable, unexpected,
 };
-use crate::Client;
+use crate::{Client, daemon_state::daemon_transition};
 use quip_types::{
-    ClientAction, Event, EventSequence, EventWait, PreviewCursor, PreviewWatch, RunId,
+    ClientAction, Event, EventSequence, EventWait, PreviewCursor, PreviewWatch, RunId, RunState,
     ServerResult,
     rpc::{
-        ConnectionState, RPC_EVENT_PAGE_LIMIT, RPC_EVENT_WAIT_MS, Resync, ResyncReason, RpcError,
-        RpcErrorCode, RpcEvent, RpcSession,
+        ConnectionState, DaemonActivity, RPC_EVENT_PAGE_LIMIT, RPC_EVENT_WAIT_MS, Resync,
+        ResyncReason, RpcError, RpcErrorCode, RpcEvent, RpcSession,
     },
 };
 use serde_json::{Value, json};
@@ -146,10 +153,23 @@ enum Control {
     },
 }
 
+/// The last run state the stream translated for the bound chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RunSeen {
+    /// The binding whose chat it belongs to.
+    pub generation: u64,
+    /// The journal event that brought it, or the binding's cursor when the
+    /// stream has translated no run change of the chat since it was bound.
+    pub seq: EventSequence,
+    /// The run and its state.
+    pub run: Option<(RunId, RunState)>,
+}
+
 /// The handle commands reach the pump through.
 pub(crate) struct EventStream {
     control: mpsc::Sender<Control>,
     failed: watch::Receiver<bool>,
+    runs: watch::Receiver<RunSeen>,
 }
 
 impl EventStream {
@@ -162,6 +182,11 @@ impl EventStream {
     ) -> (Self, JoinHandle<()>) {
         let (control, controls) = mpsc::channel(8);
         let (failing, failed) = watch::channel(false);
+        let (seen, runs) = watch::channel(RunSeen {
+            generation: pool.binding.generation,
+            seq: cursor,
+            run: None,
+        });
         let pump = Pump {
             generation: pool.binding.generation,
             pool,
@@ -169,16 +194,23 @@ impl EventStream {
             tuning,
             controls,
             failing,
+            seen,
             subscription: Subscription::default(),
             cursor,
             translator: None,
             connection: None,
+            activity: (None, None),
             watch: None,
             lost: false,
             parked: None,
             manual: ManualCompaction::default(),
         };
-        (Self { control, failed }, tokio::spawn(pump.run()))
+        let stream = Self {
+            control,
+            failed,
+            runs,
+        };
+        (stream, tokio::spawn(pump.run()))
     }
 
     /// A handle with no pump, for tests of the command loop.
@@ -186,7 +218,18 @@ impl EventStream {
     pub fn idle() -> Self {
         let (control, _) = mpsc::channel(1);
         let (_, failed) = watch::channel(false);
-        Self { control, failed }
+        let (_, runs) = watch::channel(RunSeen::default());
+        Self {
+            control,
+            failed,
+            runs,
+        }
+    }
+
+    /// The run states the stream translates, newest first: each change
+    /// replaces the last.
+    pub fn runs(&self) -> watch::Receiver<RunSeen> {
+        self.runs.clone()
     }
 
     /// Applies `change`, and with `after`, a journal cursor of the
@@ -311,6 +354,8 @@ struct Pump {
     tuning: RpcTuning,
     controls: mpsc::Receiver<Control>,
     failing: watch::Sender<bool>,
+    /// The last run state translated.
+    seen: watch::Sender<RunSeen>,
     subscription: Subscription,
     /// The journal cursor every event of the chat up to which is
     /// translated, at most the chat's head.
@@ -321,6 +366,9 @@ struct Pump {
     watch: Option<Watch>,
     /// `connection_state {state: "lost"}` was written without a restore.
     lost: bool,
+    /// What the daemon's user service was doing, as the last lost record
+    /// said: a change writes another.
+    activity: (Option<DaemonActivity>, Option<String>),
     /// Why the stream stopped, until another chat is bound.
     parked: Option<RpcError>,
     /// The compactions this process runs, until the translator is made.
@@ -402,12 +450,19 @@ impl Pump {
         }
     }
 
+    /// Writes `connection_state {state: "lost"}` with what the daemon's
+    /// user service is doing, once, and again each time that changes.
     async fn lose(&mut self) {
-        if !self.lost {
+        let activity = daemon_transition(&self.pool.paths).rpc_activity();
+        if !self.lost || activity != self.activity {
             self.lost = true;
+            self.activity.clone_from(&activity);
+            let (daemon, revision) = activity;
             self.quip(RpcEvent::ConnectionState {
                 state: ConnectionState::Lost,
                 daemon_pid: None,
+                daemon,
+                revision,
             })
             .await;
         }
@@ -500,6 +555,11 @@ impl Pump {
         .await;
         self.quip(RpcEvent::SessionBound { session }).await;
         self.output.mark(Mark::new(self.generation, self.cursor));
+        self.seen.send_replace(RunSeen {
+            generation: self.generation,
+            seq: self.cursor,
+            run: None,
+        });
     }
 
     /// Opens the connection when there is none, and reads the chat's state
@@ -513,9 +573,12 @@ impl Pump {
             });
             if self.lost {
                 self.lost = false;
+                self.activity = (None, None);
                 self.quip(RpcEvent::ConnectionState {
                     state: ConnectionState::Restored,
                     daemon_pid: Some(daemon_pid),
+                    daemon: None,
+                    revision: None,
                 })
                 .await;
                 if self.translator.as_ref().is_some_and(Translator::streaming) {
@@ -647,6 +710,15 @@ impl Pump {
                 .event(event, hydrated);
             self.emit(out).await;
             self.cursor = event.sequence;
+            if let Event::RunChanged(run) = &event.event
+                && run.session_id == self.pool.binding.session_id
+            {
+                self.seen.send_replace(RunSeen {
+                    generation: self.generation,
+                    seq: event.sequence,
+                    run: Some((run.id, run.state)),
+                });
+            }
         }
         let reached = events.last().map_or(self.cursor, |event| event.sequence);
         // The cursor stays within the chat's journal, so every cursor the

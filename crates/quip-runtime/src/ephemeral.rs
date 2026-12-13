@@ -26,6 +26,9 @@ pub(crate) struct EphemeralChat {
     pub previews: LivePreviews,
     pub summaries: crate::execution::SummaryHistory,
     pub environment: Vec<(OsString, OsString)>,
+    /// The chat's project trust grant, "this session only": kept in memory
+    /// and gone with the chat.
+    pub trust_grant: crate::trust::GrantCell,
     active: AtomicUsize,
 }
 
@@ -53,6 +56,7 @@ impl EphemeralChat {
             previews: LivePreviews::default(),
             summaries: Default::default(),
             environment,
+            trust_grant: Default::default(),
             active: AtomicUsize::new(0),
         })
     }
@@ -158,6 +162,7 @@ impl EphemeralChats {
             previews: LivePreviews::default(),
             summaries: Default::default(),
             environment,
+            trust_grant: Default::default(),
             active: AtomicUsize::new(0),
         });
         chats.insert(id, Arc::downgrade(&chat));

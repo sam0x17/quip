@@ -7,7 +7,7 @@ use base64::Engine as _;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture image";
 
-fn delta(value: Value, finish: Value) -> String {
+pub(super) fn delta(value: Value, finish: Value) -> String {
     format!(
         "data: {}\n\n",
         json!({"choices":[{"index":0,"delta":value,"finish_reason":finish}]})
@@ -15,7 +15,7 @@ fn delta(value: Value, finish: Value) -> String {
 }
 
 /// Starts a streamed answer whose body arrives in chunks.
-async fn chunked(stream: &mut TcpStream, body: &str) {
+pub(super) async fn chunked(stream: &mut TcpStream, body: &str) {
     bounded(stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")).await.unwrap();
     chunk(stream, body).await;
 }
@@ -27,7 +27,7 @@ async fn chunk(stream: &mut TcpStream, body: &str) {
 }
 
 /// Ends a chunked answer with `text` and its stop.
-async fn finish(stream: &mut TcpStream, text: &str) {
+pub(super) async fn finish(stream: &mut TcpStream, text: &str) {
     chunk(
         stream,
         &(delta(json!({"content": text}), json!("stop")) + "data: [DONE]\n\n"),
@@ -140,7 +140,7 @@ fn settled(record: &Value) -> bool {
 }
 
 /// Each record's type, with a message update's event type after a colon.
-fn kinds(records: &[Value]) -> Vec<String> {
+pub(super) fn kinds(records: &[Value]) -> Vec<String> {
     records
         .iter()
         .map(|record| {
@@ -437,18 +437,47 @@ async fn a_daemon_restart_mid_stream_loses_and_restores_the_connection_without_l
         record["assistantMessageEvent"]["type"] == "text_delta"
     })
     .await;
+    // The user service says it is restarting the daemon, as `quip restart`
+    // does while the old daemon stops.
+    let service = fixture.paths.config.join("service");
+    std::fs::create_dir_all(&service).unwrap();
+    let owner = |pending: &str| {
+        json!({
+            "current": {"installed": true, "enabled": true, "inhibited": false},
+            "pending": pending,
+        })
+        .to_string()
+    };
+    std::fs::write(service.join("owner.json"), owner("stopping")).unwrap();
     drop(client);
     daemon.stop().await;
     drop(stream);
     let (lost, _) = until(&mut host, |record| record["type"] == "connection_state").await;
     assert_eq!(
         lost.last().unwrap(),
-        &json!({"type": "connection_state", "state": "lost"})
+        &json!({"type": "connection_state", "state": "lost", "daemon": "restarting"})
     );
     records.extend(lost);
+    // The update that follows is written as it begins.
+    std::fs::write(
+        service.join("update.json"),
+        json!({"candidate": {"executable": service.join("bin/digest/quip")}}).to_string(),
+    )
+    .unwrap();
+    let (updating, _) = until(&mut host, |record| record["type"] == "connection_state").await;
+    assert_eq!(
+        updating.last().unwrap(),
+        &json!({"type": "connection_state", "state": "lost", "daemon": "updating"})
+    );
+    records.extend(updating);
 
+    // The update keeps its record until the new daemon answers, so the
+    // stream reconnects without a record in between. Removed before the
+    // daemon listened, the records would leave a moment with no service
+    // activity, which a retry reports as another `lost`.
     let (daemon, mut client) = fixture.start(&endpoint, None).await;
     let (back, _) = until(&mut host, settled).await;
+    std::fs::remove_dir_all(&service).unwrap();
     let sessions = session_events(&back);
     assert_eq!(
         sessions[..2],

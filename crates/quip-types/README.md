@@ -39,6 +39,13 @@ countdown from its `eligible_at` timestamp. Unknown causes and statuses from a
 newer Quip decode as `Unknown`, and older records without these fields load
 unchanged.
 
+A `SystemPatch` section is `SectionText`: text, which serializes as a plain
+string as before, or `{"blob": ...}`, a reference to a blob that holds a
+section longer than `MAX_INLINE_SECTION_BYTES` (64 KiB) as
+`SECTION_MEDIA_TYPE` text of at most `MAX_SECTION_BLOB_BYTES` (4 MiB). Records
+without such a section keep their bytes. Session pages carry the new form, so
+it is part of local protocol 12.
+
 The public `image` module's `read_image_dimensions` reads an image's stored
 width and height from its PNG, JPEG, GIF or WebP header without decoding it,
 as `ImageDimensions`. Vision token estimates in `quip-models` and the terminal
@@ -125,7 +132,30 @@ checks; the reply is a `ProviderCheckReport` of provenance fields and check
 lines, all labels. Protocol 9 added the action, along with
 `ChatModelChange::Effort`, the effort choice of a Claude or Codex model, so a
 daemon from before them answers both with a version mismatch, as it answers
-every request from a protocol 9 client.
+every request from a protocol 9 or later client. Protocol 10 added
+`TurnPreview::notices`, the one-time notices of the Claude and Codex
+transports, which the daemon counts as shown once it has written an answer
+that hands a client the preview; `ClientAction::GetTurnPhase`, a run's phase
+for a client that shows no preview, which leaves the notices due; and
+`ProviderStatus::transport`. Protocol 11 added saved tool selections
+(`SetChatTools`, `CreateSession.tools` and `GetChatTools`),
+`ResolveSession`, the `Environment` pause cause and `BeginTurn.supersede`, so
+a daemon from before them answers with a version mismatch. Protocol 12,
+which also carries the blob form of a `SystemPatch` section described above,
+added `ClientAction::ReadBranchAfter`, the nodes after one a client already
+shows on a branch's current path, newest first and bounded as `ReadBranch`
+pages are, or `Conflict` when that node is no longer on the path; a terminal
+reads the page again with `ReadBranch` then. It also added
+`ClientAction::ListSessionCards`, the cards of up to `MAX_SESSION_CARDS`
+(100) chats in one request, each as `GetSessionCard` reads it, in the order
+asked, within `MAX_PAGE_BYTES` of JSON and a quarter of a second of reading:
+`ServerResult::SessionCards` names the chats left out after either bound in
+`more`, and leaves out chats the journal does not hold. The daemon reads
+each card in a journal job of its own, so other requests run between them.
+And it added `ClientAction::LatestSessionAt`, the chat `quip continue` opens:
+the most recently updated chat stored in a directory that is neither deleted
+nor a sub-agent's, in `ServerResult::SessionMatch`, with directories compared
+by their components.
 
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
 lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,
@@ -165,7 +195,12 @@ its ancestors. Each ancestor's selection is a ceiling for its descendants, and
 settings exclusions apply to every chat. A child always keeps the agent tools
 that reach its parent, and `load_skill` follows `read` and `bash`. Names match
 as follows: an entry is an exact name, or a pattern in which `*` matches any run
-of characters.
+of characters. `ClientAction::GetChatTools` answers with a `ChatToolsState`:
+the chat's own `ToolFlagRecord`, whose revision `SetChatTools` expects, and the
+saved flags of each ancestor, the parent first and `None` for one without a
+selection. `ClientAction::ResolveSession` names a persistent chat by its ID or
+the start of it, as a command line does, and answers with
+`ServerResult::SessionMatch`, `None` when no chat matches.
 
 `Session::binding` records the revision, time and source of a chat's
 environment snapshot. After "Continue in", it also holds a `cwd_override`

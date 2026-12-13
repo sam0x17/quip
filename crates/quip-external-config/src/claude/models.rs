@@ -1,16 +1,16 @@
 //! Claude model selection, aliases, `availableModels` and the fallback
 //! table.
 //!
-//! The alias table matched Claude Code 2.1.340. A test pins it to
-//! [`TESTED_CLAUDE_VERSION`], so changing the fake CLI's version forces a
-//! review of the table.
+//! The alias table matched Claude Code 2.1.340 and resolves identically on
+//! 2.1.341. A test pins it to [`TESTED_CLAUDE_VERSION`], so changing the
+//! fake CLI's version forces a review of the table.
 
 use super::env::{ClaudeEnv, EnvSource};
 use super::settings::{ClaudeLayerKind, ClaudeSettings};
 use crate::{Notice, guidance};
 
 /// The Claude Code version the alias and window tables were checked against.
-pub const TESTED_CLAUDE_VERSION: &str = "2.1.340";
+pub const TESTED_CLAUDE_VERSION: &str = "2.1.341";
 
 /// First-party aliases, used when `ANTHROPIC_DEFAULT_<ALIAS>_MODEL` is unset.
 pub const ALIASES: [(&str, &str); 5] = [

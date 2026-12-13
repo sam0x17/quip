@@ -2,6 +2,7 @@
 //! `Warning: <msg>` in yellow on stderr, one per line. Any error ends the
 //! process with exit code 1 before a chat opens or the terminal changes.
 
+use crate::argv::Refused;
 use quip_runtime::chat_setup::{Diagnostic, DiagnosticKind};
 use std::{
     error::Error,
@@ -45,6 +46,117 @@ pub fn report(diagnostics: Vec<Diagnostic>) -> Result<(), CliDiagnostics> {
     }
     print(&diagnostics);
     Ok(())
+}
+
+/// Warnings the terminal shows itself, after the first chat it shows.
+/// Those it was not handed with [`Deferred::take`], because the process
+/// stopped before the terminal started, print on stderr when this is
+/// dropped, before the error that stopped it. A caller that ends the process
+/// with [`std::process::exit`] drops this first. Once handed over, a
+/// warning shows only with a chat: a terminal that exits before it shows
+/// one, as when the startup picker is cancelled, shows none, as the
+/// reference reports its diagnostics only once it has a session.
+#[derive(Debug)]
+pub struct Deferred(Vec<Diagnostic>);
+
+impl Deferred {
+    /// The warnings' texts, for the terminal to show.
+    pub fn take(mut self) -> Vec<String> {
+        std::mem::take(&mut self.0)
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect()
+    }
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        print(&self.0);
+    }
+}
+
+/// As [`report`], but the warnings wait in a [`Deferred`] instead of
+/// printing now.
+pub fn defer(diagnostics: Vec<Diagnostic>) -> Result<Deferred, CliDiagnostics> {
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.kind == DiagnosticKind::Error)
+    {
+        return Err(CliDiagnostics(diagnostics));
+    }
+    Ok(Deferred(diagnostics))
+}
+
+/// The diagnostics of a chat command line from which clap refused the
+/// options in `refused`, as the reference CLI reports such options, after
+/// the chat flags' own diagnostics in `flags`.
+///
+/// A short option the command does not define, or one without its value,
+/// gives `Unknown option: -x` each time, the latter as typed, as in
+/// `Unknown option: -xt` or `Unknown option: -pt`. `-n` or `--name` without
+/// its value gives
+/// `--name requires a value`, and `--tui-mode` without a value or with
+/// another gives its own error. These follow `flags`. Long options the
+/// command does not define, or that lack their value, give one error that
+/// names each once, `Unknown option: --a` or `Unknown options: --a, --b`,
+/// last, and only when nothing before it is an error, as the reference
+/// checks them only once the rest of the command line passed.
+pub fn with_refused(flags: Vec<Diagnostic>, refused: Vec<Refused>) -> Vec<Diagnostic> {
+    with_refused_then(flags, refused, Vec::new)
+}
+
+/// As [`with_refused`], with the diagnostics `later` gives between the
+/// refused options and the long ones, and only when nothing before them is
+/// an error, as the reference CLI checks `--fork` against the other ways to
+/// choose a chat only once it parsed the command line without an error.
+pub fn with_refused_then(
+    mut flags: Vec<Diagnostic>,
+    refused: Vec<Refused>,
+    later: impl FnOnce() -> Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    let mut long = Vec::new();
+    for option in refused {
+        let message = match option {
+            Refused::MissingValue(flag) if flag == "--name" || flag == "-n" => {
+                "--name requires a value".to_owned()
+            }
+            Refused::MissingValue(flag) if flag == "--tui-mode" => {
+                "--tui-mode requires regular or fullscreen".to_owned()
+            }
+            Refused::InvalidValue { flag, value } if flag == "--tui-mode" => {
+                format!("Invalid TUI mode \"{value}\". Valid values: regular, fullscreen")
+            }
+            Refused::InvalidValue { flag, value } => {
+                format!("Invalid value \"{value}\" for {flag}")
+            }
+            Refused::Unknown(flag) | Refused::MissingValue(flag) => {
+                if flag.starts_with("--") {
+                    if !long.contains(&flag) {
+                        long.push(flag);
+                    }
+                    continue;
+                }
+                format!("Unknown option: {flag}")
+            }
+        };
+        flags.push(Diagnostic::error(message));
+    }
+    let stopped = |flags: &[Diagnostic]| {
+        flags
+            .iter()
+            .any(|diagnostic| diagnostic.kind == DiagnosticKind::Error)
+    };
+    if !stopped(&flags) {
+        flags.extend(later());
+    }
+    if !stopped(&flags) && !long.is_empty() {
+        let plural = if long.len() == 1 { "" } else { "s" };
+        flags.push(Diagnostic::error(format!(
+            "Unknown option{plural}: {}",
+            long.join(", ")
+        )));
+    }
+    flags
 }
 
 /// Writes each diagnostic to stderr, colored when stderr is
@@ -159,6 +271,94 @@ mod tests {
         assert!(report(vec![Diagnostic::warning("w")]).is_ok());
         let stopped = report(vec![Diagnostic::warning("w"), Diagnostic::error("e")]).unwrap_err();
         assert_eq!(stopped.to_string(), "Warning: w\nError: e");
+    }
+
+    fn texts(diagnostics: Vec<Diagnostic>) -> Vec<String> {
+        diagnostics.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn refused_options_read_as_the_reference_reports_them() {
+        let unknown = |flag: &str| Refused::Unknown(flag.into());
+        let missing = |flag: &str| Refused::MissingValue(flag.into());
+        assert_eq!(
+            texts(with_refused(Vec::new(), vec![unknown("--foo")])),
+            ["Error: Unknown option: --foo"]
+        );
+        // Long options together, each once, after the other errors' check.
+        assert_eq!(
+            texts(with_refused(
+                vec![Diagnostic::warning("w")],
+                vec![unknown("--foo"), missing("--model"), unknown("--foo")],
+            )),
+            ["Warning: w", "Error: Unknown options: --foo, --model"]
+        );
+        // Short options each, in order, and then no long ones.
+        assert_eq!(
+            texts(with_refused(
+                Vec::new(),
+                vec![
+                    unknown("-x"),
+                    unknown("--foo"),
+                    missing("-t"),
+                    unknown("-x"),
+                    missing("-xt"),
+                    missing("-pn"),
+                ],
+            )),
+            [
+                "Error: Unknown option: -x",
+                "Error: Unknown option: -t",
+                "Error: Unknown option: -x",
+                "Error: Unknown option: -xt",
+                "Error: Unknown option: -pn",
+            ]
+        );
+        // A short one after another error too.
+        assert_eq!(
+            texts(with_refused(
+                vec![Diagnostic::error("-t: bad")],
+                vec![missing("-xt"), missing("--exclude-tools")],
+            )),
+            ["Error: -t: bad", "Error: Unknown option: -xt"]
+        );
+        assert_eq!(
+            texts(with_refused(
+                vec![Diagnostic::error("--tools: bad")],
+                vec![unknown("--foo")],
+            )),
+            ["Error: --tools: bad"]
+        );
+        assert_eq!(
+            texts(with_refused(
+                Vec::new(),
+                vec![
+                    missing("--name"),
+                    missing("-n"),
+                    missing("--tui-mode"),
+                    Refused::InvalidValue {
+                        flag: "--tui-mode".into(),
+                        value: "wide".into(),
+                    },
+                ],
+            )),
+            [
+                "Error: --name requires a value",
+                "Error: --name requires a value",
+                "Error: --tui-mode requires regular or fullscreen",
+                "Error: Invalid TUI mode \"wide\". Valid values: regular, fullscreen",
+            ]
+        );
+        assert!(with_refused(Vec::new(), Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn deferred_warnings_wait_for_the_terminal_and_an_error_still_stops() {
+        let deferred = defer(vec![Diagnostic::warning("w"), Diagnostic::warning("v")]).unwrap();
+        assert_eq!(deferred.take(), ["w", "v"]);
+        let stopped = defer(vec![Diagnostic::warning("w"), Diagnostic::error("e")]).unwrap_err();
+        assert_eq!(stopped.to_string(), "Warning: w\nError: e");
+        assert!(defer(Vec::new()).unwrap().take().is_empty());
     }
 
     #[test]

@@ -217,6 +217,26 @@ fn the_selector_follows_the_thinking_selector_rows() {
     assert!(host.writes.lock().unwrap().is_empty());
 }
 
+/// The search ranks the rows as the slash menu ranks commands: each word,
+/// or each part between slashes, must match, best first.
+#[test]
+fn the_search_ranks_rows_with_the_slash_menu_matcher() {
+    let host = Host::new(AgentPermissions::FULL);
+    let mut app = with_host(&host);
+    let (actions, _messages) = mpsc::channel(4);
+    app.command("/permissions", &actions);
+    let labels = |app: &App| -> Vec<String> {
+        let selector = app.permissions.selector.as_ref().unwrap();
+        selector
+            .items()
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    };
+    app.paste_permissions_search("read/shell");
+    assert_eq!(labels(&app), ["read-only", "no-shell", "full"]);
+}
+
 /// T25: `/permissions full` writes at once and reports it like a thinking
 /// level; `/permissions no-shell` adds what the narrowing means.
 #[tokio::test]

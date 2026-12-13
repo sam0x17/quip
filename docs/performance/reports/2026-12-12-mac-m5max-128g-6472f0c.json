@@ -1,0 +1,981 @@
+{
+  "schema": "quip-perf-report/1",
+  "id": "2026-12-12T22-14-18Z-mac-m5max-128g-6472f0c",
+  "mode": "full",
+  "qualified": false,
+  "unqualified_reasons": [
+    "memory pressure: warn",
+    "only keystroke.streaming_tools, keystroke.regular_mode_streaming_tools, keystroke.streaming_text, trace ran (--only)",
+    "keystroke.streaming_text: CPU outside the measured processes: 1.51 cores, limit 0.5",
+    "keystroke.streaming_text: memory pressure: warn",
+    "keystroke.streaming_tools: CPU outside the measured processes: 3.42 cores, limit 0.5",
+    "keystroke.streaming_tools: memory pressure: warn",
+    "keystroke.regular_mode_streaming_tools: CPU outside the measured processes: 8.14 cores, limit 0.5",
+    "keystroke.regular_mode_streaming_tools: memory pressure: warn"
+  ],
+  "command": [
+    "quip-perf",
+    "run",
+    "--mode",
+    "full",
+    "--quip-bin",
+    "/tmp/quip-w2-infra-pf13/quip-after",
+    "--profile-id",
+    "mac-m5max-128g",
+    "--only",
+    "keystroke.streaming_tools,keystroke.regular_mode_streaming_tools,keystroke.streaming_text,trace",
+    "--fixture-cache",
+    "~/workspace/quip/.local/w2-infra/.local/perf/fixtures",
+    "--out",
+    "/tmp/quip-w2-infra-pf13/runs"
+  ],
+  "build": {
+    "git_commit": "6472f0c78a815e4f683add5782b1a4e0cf9479b1",
+    "git_dirty": false,
+    "cargo_lock_sha256": "0e945317c75290926e857e66e7b4362eadb0e740ef5efb4855773c38f31b5105",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "target": "aarch64-apple-darwin",
+    "cargo_profile": "release",
+    "profile_settings": {
+      "lto": "thin",
+      "codegen-units": 1,
+      "strip": true,
+      "opt-level": 3,
+      "debug": false
+    },
+    "rustflags": "",
+    "profile_hash": "sha256:07ded0f00d83c8d3715d74116e5611832a2e80e4d5e40e4856c0ccf3fb73fb9d",
+    "quip_binary_sha256": "4c8bed7cd7283c683daf697609c6805801be357f86588c6ab279b1a6ca00bd42",
+    "quip_features_digest": "sha256:89d3099406ae3dfa12aa1573bfa3d1bd86d24273c20273e595e7be20b51797c4",
+    "quip_build_identity": null,
+    "harness_binary_sha256": "885f432e7c4e133189f323aab35e450d35bb05d275577f9a0d0d374cfd9bf2c3"
+  },
+  "hardware": {
+    "profile_id": "mac-m5max-128g",
+    "host_fingerprint": "sha256:326ec2a64fcb4111931a44c0f545a577c61422b69111ada4dbeb5b006ba3f29f",
+    "os": "macOS 27.2.1",
+    "kernel": "Darwin 27.2.0",
+    "cpu": "Apple M5 Max",
+    "cores_physical": 18,
+    "cores_performance": 12,
+    "memory_bytes": 137438953472,
+    "storage": "APFS internal SSD",
+    "power": "ac",
+    "thermal": "nominal",
+    "low_power_mode": false,
+    "virtualized": false,
+    "gpu": null,
+    "gpu_driver": null,
+    "cpu_governor": null,
+    "cpuset": null
+  },
+  "environment": {
+    "pty": {
+      "cols": 120,
+      "rows": 40,
+      "term": "xterm-256color",
+      "terminal_replies": "dark",
+      "keys": {
+        "backspace": "0x7f",
+        "detach": "0x04",
+        "escape": "csi-u",
+        "search_toggle": "csi-u"
+      }
+    },
+    "tui_mode": "fullscreen+regular",
+    "daemon": "foreground-isolated",
+    "backend": {
+      "kind": "fake-sse",
+      "rate_tok_s": 100,
+      "ttft_ms": 200,
+      "context_tokens": 1048576
+    },
+    "fixtures": [
+      {
+        "profile": "long",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "cbac74c7c471637e8fd32a8078e1d0adae97bc0f5edafd8c141cca061209029d",
+        "nominal_tokens": 1000000,
+        "nodes": 827
+      },
+      {
+        "profile": "medium",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "2d638fc1a5b33d9bc16b4f367b3ce236d990f9d17120e26386dd11b714334f1c",
+        "nominal_tokens": 250000,
+        "nodes": 425
+      },
+      {
+        "profile": "xl",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "3ff78d79074ebedd452d5c53c859a1deef9b18a2f375f0e66de06ca05924758c",
+        "nominal_tokens": 10000000,
+        "nodes": 5012
+      },
+      {
+        "profile": "long-active",
+        "seed": 1,
+        "synth_version": 3,
+        "digest": "cf965cc3d5d14c62f46ea712feba7083af6b6140a7d01726046c768679a21d29",
+        "nominal_tokens": 900000,
+        "nodes": 657
+      }
+    ],
+    "neighbors": {
+      "engines": [],
+      "other_cpu_cores": null,
+      "memory_pressure": null
+    }
+  },
+  "budgets": {
+    "attach_warm_p95_ms": 500,
+    "keystroke_p95_ms": 50,
+    "frame_p95_ms": 50,
+    "idle_footprint_mib": 150
+  },
+  "results": [
+    {
+      "id": "pty.exec_calibration",
+      "unit": "ms",
+      "n": 5,
+      "timeouts": 0,
+      "p50": 4.537792,
+      "p95": 4.873875,
+      "p99": 4.873875,
+      "max": 4.873875,
+      "mean": 4.633883,
+      "stddev": 0.202015,
+      "ci95": [
+        4.383053,
+        4.884714
+      ],
+      "mad": 0.13275,
+      "budget": null,
+      "status": "info"
+    },
+    {
+      "id": "keystroke.streaming_text",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 0.873771,
+      "p95": 1.524083,
+      "p99": 1.936042,
+      "max": 2.875416,
+      "mean": 0.895253,
+      "stddev": 0.369511,
+      "ci95": [
+        0.853269,
+        0.937236
+      ],
+      "mad": 0.218603,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.streaming_text",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.streaming_tools",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 0.612625,
+      "p95": 1.029,
+      "p99": 1.554875,
+      "max": 8.098334,
+      "mean": 0.620821,
+      "stddev": 0.498643,
+      "ci95": [
+        0.564166,
+        0.677476
+      ],
+      "mad": 0.148688,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.streaming_tools",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "keystroke.regular_mode_streaming_tools",
+      "unit": "ms",
+      "n": 300,
+      "timeouts": 0,
+      "p50": 0.331563,
+      "p95": 0.474,
+      "p99": 1.750333,
+      "max": 2.151792,
+      "mean": 0.35706,
+      "stddev": 0.19618,
+      "ci95": [
+        0.33477,
+        0.37935
+      ],
+      "mad": 0.032916,
+      "budget": 50.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.keystroke.regular_mode_streaming_tools",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "frame.build",
+      "unit": "ms",
+      "n": 521,
+      "timeouts": 0,
+      "p50": 0.408,
+      "p95": 4.001,
+      "p99": 17.15,
+      "max": 27.77,
+      "mean": 1.108071,
+      "stddev": 3.051877,
+      "ci95": [
+        0.845402,
+        1.37074
+      ],
+      "mad": 0.073,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.31,
+        "draw_ms_p50": 0.044,
+        "over_16ms_pct": 1.535509
+      }
+    },
+    {
+      "id": "frame.build.key",
+      "unit": "ms",
+      "n": 405,
+      "timeouts": 0,
+      "p50": 0.407,
+      "p95": 1.704,
+      "p99": 8.045,
+      "max": 14.07,
+      "mean": 0.701711,
+      "stddev": 1.445247,
+      "ci95": [
+        0.560534,
+        0.842889
+      ],
+      "mad": 0.079,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.305,
+        "draw_ms_p50": 0.044,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.resize",
+      "unit": "ms",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 0.537,
+      "p95": 0.702,
+      "p99": 0.702,
+      "max": 0.702,
+      "mean": 0.591,
+      "stddev": 0.096141,
+      "ci95": [
+        0.352171,
+        0.829829
+      ],
+      "mad": 0.003,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.233,
+        "draw_ms_p50": 0.058,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.tick",
+      "unit": "ms",
+      "n": 83,
+      "timeouts": 0,
+      "p50": 0.378,
+      "p95": 0.485,
+      "p99": 2.675,
+      "max": 2.675,
+      "mean": 0.419241,
+      "stddev": 0.260444,
+      "ci95": [
+        0.362371,
+        0.476111
+      ],
+      "mad": 0.045,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.333,
+        "draw_ms_p50": 0.045,
+        "over_16ms_pct": 0.0
+      }
+    },
+    {
+      "id": "frame.build.update",
+      "unit": "ms",
+      "n": 30,
+      "timeouts": 0,
+      "p50": 4.246,
+      "p95": 21.956,
+      "p99": 27.77,
+      "max": 27.77,
+      "mean": 8.5514,
+      "stddev": 8.758578,
+      "ci95": [
+        5.280941,
+        11.821859
+      ],
+      "mad": 4.0625,
+      "budget": 50.0,
+      "status": "unqualified",
+      "breakdown": {
+        "build_ms_p50": 0.376,
+        "draw_ms_p50": 0.095,
+        "over_16ms_pct": 26.666667
+      }
+    },
+    {
+      "id": "ipc.attach_requests",
+      "unit": "requests",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 15.0,
+      "p95": 15.0,
+      "p99": 15.0,
+      "max": 15.0,
+      "mean": 15.0,
+      "stddev": 0.0,
+      "ci95": [
+        15.0,
+        15.0
+      ],
+      "mad": 0.0,
+      "budget": 16.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 15.0,
+        "medium": 15.0,
+        "xl": 15.0
+      }
+    },
+    {
+      "id": "ipc.attach_response_bytes",
+      "unit": "bytes",
+      "n": 3,
+      "timeouts": 0,
+      "p50": 81014.0,
+      "p95": 81023.0,
+      "p99": 81023.0,
+      "max": 81023.0,
+      "mean": 81015.333333,
+      "stddev": 7.094599,
+      "ci95": [
+        80997.709179,
+        81032.957488
+      ],
+      "mad": 5.0,
+      "budget": 2621440.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 81014.0,
+        "medium": 81023.0,
+        "xl": 81009.0
+      }
+    },
+    {
+      "id": "ipc.attach_independence",
+      "unit": "bytes",
+      "n": 2,
+      "timeouts": 0,
+      "p50": 6.0,
+      "p95": 9.0,
+      "p99": 9.0,
+      "max": 9.0,
+      "mean": 6.0,
+      "stddev": 4.242641,
+      "ci95": [
+        -32.1186,
+        44.1186
+      ],
+      "mad": 3.0,
+      "budget": 1024.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 3.0,
+        "xl": 9.0
+      }
+    },
+    {
+      "id": "ipc.record_independence",
+      "unit": "bytes",
+      "n": 2,
+      "timeouts": 0,
+      "p50": 0.5,
+      "p95": 1.0,
+      "p99": 1.0,
+      "max": 1.0,
+      "mean": 0.5,
+      "stddev": 0.707107,
+      "ci95": [
+        -5.8531,
+        6.8531
+      ],
+      "mad": 0.5,
+      "budget": 65536.0,
+      "status": "pass",
+      "breakdown": {
+        "long": 0.0,
+        "xl": 1.0
+      }
+    },
+    {
+      "id": "timing.residual_pct",
+      "unit": "%",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.150845,
+      "p95": 0.150845,
+      "p99": 0.150845,
+      "max": 0.150845,
+      "mean": 0.150845,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 5.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "timing.generate_agreement",
+      "unit": "ratio",
+      "n": 9,
+      "timeouts": 0,
+      "p50": 0.03574,
+      "p95": 0.126611,
+      "p99": 0.126611,
+      "max": 0.126611,
+      "mean": 0.051804,
+      "stddev": 0.036341,
+      "ci95": [
+        0.02387,
+        0.079738
+      ],
+      "mad": 0.007161,
+      "budget": 1.0,
+      "status": "unqualified"
+    },
+    {
+      "id": "check.trace.timing",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "check.trace.idle_frames",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "check.trace",
+      "unit": "count",
+      "n": 1,
+      "timeouts": 0,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "max": 0.0,
+      "mean": 0.0,
+      "stddev": null,
+      "ci95": null,
+      "mad": 0.0,
+      "budget": 0.0,
+      "status": "pass"
+    },
+    {
+      "id": "micro.tui/attach_replace/100_nodes",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 1220072.140179,
+      "p95": 1255663.574074,
+      "p99": 1331552.272727,
+      "max": 1515670.125,
+      "mean": 1224732.536779,
+      "stddev": 37280.516536,
+      "ci95": [
+        1218449.873527,
+        1232871.17523
+      ],
+      "mad": 9141.942227,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 100
+      }
+    },
+    {
+      "id": "micro.tui/frame/append_commit",
+      "unit": "ns",
+      "n": 100,
+      "timeouts": 0,
+      "p50": 479848.243464,
+      "p95": 530541.666667,
+      "p99": 559064.72956,
+      "max": 727847.333333,
+      "mean": 484604.348101,
+      "stddev": 44762.884407,
+      "ci95": [
+        475993.158857,
+        493536.413349
+      ],
+      "mad": 20539.290201,
+      "budget": null,
+      "status": "unqualified",
+      "throughput": {
+        "unit": "elements",
+        "per_iteration": 1
+      }
+    }
+  ],
+  "ipc": {
+    "attach.long": {
+      "requests_before_attach_done": 15,
+      "bytes": 81014,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 599,
+          "record_bytes": 454
+        },
+        "capacity": {
+          "requests": 1,
+          "max_response_bytes": 132,
+          "record_bytes": 0
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 116,
+          "record_bytes": 454
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 274,
+          "record_bytes": 166
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 1777,
+          "record_bytes": 908
+        },
+        "get_chat_tools": {
+          "requests": 1,
+          "max_response_bytes": 215,
+          "record_bytes": 0
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 349,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 214,
+          "record_bytes": 1816
+        },
+        "get_project_trust": {
+          "requests": 1,
+          "max_response_bytes": 714,
+          "record_bytes": 454
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 117,
+          "record_bytes": 166
+        },
+        "get_session": {
+          "requests": 9,
+          "max_response_bytes": 563,
+          "record_bytes": 454
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 1079,
+          "record_bytes": 454
+        },
+        "get_session_stats": {
+          "requests": 1,
+          "max_response_bytes": 307,
+          "record_bytes": 454
+        },
+        "get_tool_summaries": {
+          "requests": 1,
+          "max_response_bytes": 142,
+          "record_bytes": 0
+        },
+        "lifecycle": {
+          "requests": 1,
+          "max_response_bytes": 463,
+          "record_bytes": 0
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 152,
+          "record_bytes": 454
+        },
+        "mcp": {
+          "requests": 1,
+          "max_response_bytes": 280,
+          "record_bytes": 454
+        },
+        "models": {
+          "requests": 1,
+          "max_response_bytes": 173,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74330,
+          "record_bytes": 74288
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 116,
+          "record_bytes": 0
+        }
+      }
+    },
+    "attach.medium": {
+      "requests_before_attach_done": 15,
+      "bytes": 81023,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 603,
+          "record_bytes": 458
+        },
+        "capacity": {
+          "requests": 1,
+          "max_response_bytes": 132,
+          "record_bytes": 0
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 116,
+          "record_bytes": 458
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 274,
+          "record_bytes": 166
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 1777,
+          "record_bytes": 916
+        },
+        "get_chat_tools": {
+          "requests": 1,
+          "max_response_bytes": 215,
+          "record_bytes": 0
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 349,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 214,
+          "record_bytes": 1832
+        },
+        "get_project_trust": {
+          "requests": 1,
+          "max_response_bytes": 718,
+          "record_bytes": 458
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 117,
+          "record_bytes": 166
+        },
+        "get_session": {
+          "requests": 9,
+          "max_response_bytes": 567,
+          "record_bytes": 458
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 1079,
+          "record_bytes": 458
+        },
+        "get_session_stats": {
+          "requests": 1,
+          "max_response_bytes": 304,
+          "record_bytes": 458
+        },
+        "get_tool_summaries": {
+          "requests": 1,
+          "max_response_bytes": 142,
+          "record_bytes": 0
+        },
+        "lifecycle": {
+          "requests": 1,
+          "max_response_bytes": 463,
+          "record_bytes": 0
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 152,
+          "record_bytes": 458
+        },
+        "mcp": {
+          "requests": 1,
+          "max_response_bytes": 280,
+          "record_bytes": 458
+        },
+        "models": {
+          "requests": 1,
+          "max_response_bytes": 174,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74330,
+          "record_bytes": 74288
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 116,
+          "record_bytes": 0
+        }
+      }
+    },
+    "attach.xl": {
+      "requests_before_attach_done": 15,
+      "bytes": 81009,
+      "actions": {
+        "bind_session": {
+          "requests": 1,
+          "max_response_bytes": 595,
+          "record_bytes": 450
+        },
+        "capacity": {
+          "requests": 1,
+          "max_response_bytes": 132,
+          "record_bytes": 0
+        },
+        "get_active_run": {
+          "requests": 9,
+          "max_response_bytes": 116,
+          "record_bytes": 450
+        },
+        "get_branch": {
+          "requests": 9,
+          "max_response_bytes": 275,
+          "record_bytes": 167
+        },
+        "get_chat_models": {
+          "requests": 2,
+          "max_response_bytes": 1777,
+          "record_bytes": 900
+        },
+        "get_chat_tools": {
+          "requests": 1,
+          "max_response_bytes": 215,
+          "record_bytes": 0
+        },
+        "get_display_profile": {
+          "requests": 1,
+          "max_response_bytes": 349,
+          "record_bytes": 0
+        },
+        "get_goal_card": {
+          "requests": 1,
+          "max_response_bytes": 115,
+          "record_bytes": 0
+        },
+        "get_mailbox_summary": {
+          "requests": 8,
+          "max_response_bytes": 214,
+          "record_bytes": 1800
+        },
+        "get_project_trust": {
+          "requests": 1,
+          "max_response_bytes": 710,
+          "record_bytes": 450
+        },
+        "get_queued_inputs": {
+          "requests": 1,
+          "max_response_bytes": 117,
+          "record_bytes": 167
+        },
+        "get_session": {
+          "requests": 9,
+          "max_response_bytes": 559,
+          "record_bytes": 450
+        },
+        "get_session_resources": {
+          "requests": 1,
+          "max_response_bytes": 1079,
+          "record_bytes": 450
+        },
+        "get_session_stats": {
+          "requests": 1,
+          "max_response_bytes": 313,
+          "record_bytes": 450
+        },
+        "get_tool_summaries": {
+          "requests": 1,
+          "max_response_bytes": 142,
+          "record_bytes": 0
+        },
+        "lifecycle": {
+          "requests": 1,
+          "max_response_bytes": 463,
+          "record_bytes": 0
+        },
+        "list_extension_commands": {
+          "requests": 1,
+          "max_response_bytes": 152,
+          "record_bytes": 450
+        },
+        "mcp": {
+          "requests": 1,
+          "max_response_bytes": 280,
+          "record_bytes": 450
+        },
+        "models": {
+          "requests": 1,
+          "max_response_bytes": 173,
+          "record_bytes": 0
+        },
+        "read_branch": {
+          "requests": 1,
+          "max_response_bytes": 74330,
+          "record_bytes": 74289
+        },
+        "user_shell": {
+          "requests": 8,
+          "max_response_bytes": 116,
+          "record_bytes": 0
+        }
+      }
+    }
+  },
+  "resources": {
+    "idle_fresh": null,
+    "idle_after_activity": null,
+    "attach_peak": null,
+    "idle_cpu_pct": null
+  },
+  "timings": [
+    {
+      "scenario": "turn.long-active",
+      "wall_ms": 16831.158,
+      "harness_ms": {
+        "commit": 11.722,
+        "context_costs": 1.619,
+        "load_context": 181.911,
+        "prepare_request": 24.116,
+        "preview": 1.244,
+        "request_send": 27.526,
+        "tool_dispatch": 8.493,
+        "tool_settle": 12.113
+      },
+      "backend_ms": {
+        "count_tokens": 120.68,
+        "generate": 16113.084
+      },
+      "stream_cpu_ms": 20.484,
+      "queue_ms": {
+        "admission": 1.469
+      },
+      "retry_ms": {},
+      "tool_ms": {
+        "tool_execute": 301.792
+      },
+      "residual_pct": 0.150845
+    }
+  ],
+  "live": null,
+  "regressions": [],
+  "notes": "Timing: backend `generate` time runs from a request's start to the end of its stream, less the executor's own time serializing and writing the request (`request_send`) and updating its preview (`preview`), which are harness. It still holds the executor reading, decoding and assembling the stream (`stream_cpu`, shown beside the categories) and any wait between writing the request and its arrival at the backend."
+}

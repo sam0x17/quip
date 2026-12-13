@@ -5,17 +5,32 @@ impl Executor {
         &self,
         branch_id: BranchId,
     ) -> Result<LoadedContext, ExecutorError> {
-        load_context(self.journal.as_ref(), branch_id, &self.request_options).await
+        let mut span = perf::span(perf::Kind::LoadContext);
+        let mut loaded =
+            load_context(self.journal.as_ref(), branch_id, &self.request_options).await?;
+        span.items(loaded.projection.messages.len());
+        span.finish();
+        // A section whose blob is missing or corrupt stays unread and
+        // matches no desired text, so the run's system patch stores the
+        // text it holds again, or replaces the section without reading it.
+        // A blob that still cannot be stored or read blocks the run with
+        // the section's name and digest.
+        let _unreadable = loaded
+            .projection
+            .system
+            .resolve(&self.blobs, Some(&self.section_texts));
+        Ok(loaded)
     }
 
     pub(super) async fn command(
         &self,
         command: Command,
     ) -> Result<CommandExecution, ExecutorError> {
-        Ok(self
+        // The journal's future is boxed, so the closure holds only its box.
+        let execution = self
             .journal
-            .execute_with_disposition(CommandRequest::new(command))
-            .await?)
+            .execute_with_disposition(CommandRequest::new(command));
+        Ok(perf::timed(perf::Kind::Commit, || execution).await?)
     }
     pub(super) async fn append(
         &self,
@@ -33,12 +48,37 @@ impl Executor {
         payload: NodePayload,
         consume_mail: Option<MailConsumption>,
     ) -> Result<Branch, ExecutorError> {
+        self.append_node(lease, branch, NodeId::new(), payload, consume_mail)
+            .await
+    }
+
+    /// Appends `payload` as node `id`, consuming `consume_mail` with it. A
+    /// system section longer than
+    /// [`MAX_INLINE_SECTION_BYTES`](quip_types::MAX_INLINE_SECTION_BYTES),
+    /// in a system patch or a compaction checkpoint, is stored as a blob
+    /// first, so the record holds its reference.
+    pub(super) async fn append_node(
+        &self,
+        lease: RunLease,
+        branch: &Branch,
+        id: NodeId,
+        mut payload: NodePayload,
+        consume_mail: Option<MailConsumption>,
+    ) -> Result<Branch, ExecutorError> {
+        if let NodePayload::SystemPatch(patch)
+        | NodePayload::Compaction {
+            system_checkpoint: patch,
+            ..
+        } = &mut payload
+        {
+            crate::context::store_large_sections(patch, &self.blobs)?;
+        }
         let execution = self
             .command(Command::AppendNode {
                 session_id: branch.session_id,
                 branch_id: branch.id,
                 expected_revision: branch.context_revision,
-                id: NodeId::new(),
+                id,
                 payload,
                 lease: Some(lease),
                 consume_mail,
@@ -92,6 +132,8 @@ impl Executor {
 }
 
 /// Project the current checkpoint and retained history from a stable branch.
+/// System sections stored as blobs are not read; a caller that needs their
+/// text calls [`SystemState::resolve`](crate::context::SystemState::resolve).
 pub async fn load_context(
     journal: &dyn Journal,
     branch_id: BranchId,

@@ -41,8 +41,11 @@ impl Store {
             CompactionStatus::AlreadyCompacted
         } else if let Some(payload) = prepared {
             validate_checkpoint(&payload)?;
-            commands::apply(
+            // A request: a checkpoint holding a system section stored as a
+            // blob takes the system-blobs step.
+            commands::apply_request(
                 &tx,
+                self.path.as_deref(),
                 &Command::AppendNode {
                     session_id: request.session_id,
                     branch_id: branch.id,
@@ -176,6 +179,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     name: String::new(),
                     environment: None,
+                    tools: None,
                 }),
                 1,
             )

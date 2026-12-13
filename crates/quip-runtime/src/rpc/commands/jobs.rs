@@ -6,8 +6,9 @@
 //! a compaction every 250 ms, a shell every 100 ms. Once started, `cancel`
 //! asks the daemon to stop the job, and the command answers when the job
 //! has ended: `compact` fails `cancelled`, while `bash` succeeds with
-//! `cancelled: true`. A command dropped without `cancel`, as when the host
-//! leaves, leaves the job running.
+//! `cancelled: true`. `abort` stops the bound chat's compactions the same
+//! way. A command dropped without `cancel`, as when the host leaves, leaves
+//! the job running.
 //!
 //! Every request names its job, so one the daemon could not be reached
 //! for, or was too busy to take, is sent again: a poll until the daemon
@@ -53,20 +54,21 @@ const COMPACTION_POLL: Duration = Duration::from_millis(250);
 const SHELL_POLL: Duration = Duration::from_millis(100);
 /// The first wait before a request the daemon did not answer is sent again,
 /// doubled after each failure.
-const FIRST_RETRY: Duration = Duration::from_millis(100);
-const LAST_RETRY: Duration = Duration::from_secs(2);
+pub(super) const FIRST_RETRY: Duration = Duration::from_millis(100);
+pub(super) const LAST_RETRY: Duration = Duration::from_secs(2);
 /// Sends of a job's start, which holds up the changes read after it, and of
 /// a read once the job has ended.
-const ATTEMPTS: usize = 5;
+pub(super) const ATTEMPTS: usize = 5;
 /// How the daemon ends a `busy` refusal that the same request passes once
 /// its queue has room.
-const SAME_ID_PASSES: &str = "retry the same command ID";
+pub(super) const SAME_ID_PASSES: &str = "retry the same command ID";
 
-/// The jobs this process runs: the compactions `get_state` reports, and the
-/// shells `abort_bash` stops.
+/// The jobs this process runs: the compactions `get_state` reports and
+/// `abort` stops, and the shells `abort_bash` stops.
 #[derive(Default)]
 pub(crate) struct Jobs {
-    compactions: Mutex<HashMap<CommandId, SessionId>>,
+    /// Each compaction's chat and switch, which `abort` turns on.
+    compactions: Mutex<HashMap<CommandId, (SessionId, watch::Sender<bool>)>>,
     /// Each shell's switch, which `abort_bash` turns on.
     shells: Mutex<HashMap<CommandId, watch::Sender<bool>>>,
 }
@@ -78,7 +80,21 @@ impl Jobs {
             .lock()
             .expect("job lock")
             .values()
-            .any(|session| *session == session_id)
+            .any(|(session, _)| *session == session_id)
+    }
+
+    /// Asks every compaction of the chat this process runs to stop, and
+    /// returns how many there were.
+    pub fn abort_compactions(&self, session_id: SessionId) -> usize {
+        let compactions = self.compactions.lock().expect("job lock");
+        let mut aborted = 0;
+        for (session, switch) in compactions.values() {
+            if *session == session_id {
+                switch.send_replace(true);
+                aborted += 1;
+            }
+        }
+        aborted
     }
 
     /// Asks every shell this process runs to stop, and returns their IDs.
@@ -112,7 +128,7 @@ impl<V> Drop for Listed<'_, V> {
 
 /// How [`persist`] sends a request again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Resend {
+pub(super) enum Resend {
     /// A job's start, at most [`ATTEMPTS`] times: again while the daemon
     /// cannot be reached or answers that its queue is full. Any other
     /// `busy` refuses the job.
@@ -127,10 +143,10 @@ enum Resend {
 
 /// A request [`persist`] could not get answered.
 #[derive(Debug)]
-struct Unanswered {
-    error: RpcError,
+pub(super) struct Unanswered {
+    pub error: RpcError,
     /// A send may have reached the daemon, which then lost its answer.
-    maybe_sent: bool,
+    pub maybe_sent: bool,
 }
 
 impl From<Unanswered> for RpcError {
@@ -143,7 +159,7 @@ impl From<Unanswered> for RpcError {
 /// allows. Every action sent this way carries its job's ID, so a send that
 /// reached the daemon before the connection broke is answered the same way
 /// again, and one the daemon refused as busy did nothing.
-async fn persist(
+pub(super) async fn persist(
     pool: &Arc<Pool>,
     action: &ClientAction,
     resend: Resend,
@@ -197,7 +213,7 @@ fn settled(error: RpcError, note: &str) -> RpcError {
 
 /// The answer of a job's start that failed. A start the daemon may have run
 /// without its answer arriving is not retryable.
-fn unstarted(unanswered: Unanswered, note: &str) -> RpcError {
+pub(super) fn unstarted(unanswered: Unanswered, note: &str) -> RpcError {
     match unanswered {
         Unanswered {
             error,
@@ -265,7 +281,8 @@ pub(super) async fn compact(
         instructions,
     };
     ticket.submit()?;
-    let _listed = Listed::new(&shared.jobs.compactions, request.id, session_id);
+    let (switch, mut aborted) = watch::channel(false);
+    let _listed = Listed::new(&shared.jobs.compactions, request.id, (session_id, switch));
     let job = Compaction {
         shared,
         generation: pool.binding.generation,
@@ -291,6 +308,10 @@ pub(super) async fn compact(
         let next = tokio::select! {
             () = tokio::time::sleep(COMPACTION_POLL) => CompactionAction::Inspect,
             () = ticket.cancelled(), if !cancelling => {
+                cancelling = true;
+                CompactionAction::Cancel
+            }
+            () = turned_on(&mut aborted), if !cancelling => {
                 cancelling = true;
                 CompactionAction::Cancel
             }

@@ -105,6 +105,70 @@ pub struct ResourceCollision {
     pub loser_path: String,
 }
 
+/// The pathless warning a daemon adds at the end of a diagnostic list it
+/// shortened, because discovery capped the list or the inventory had to
+/// fit [`MAX_RESOURCE_INVENTORY_BYTES`]. It travels as an ordinary
+/// [`ResourceDiagnostic`], so a client that knows only the message still
+/// shows it, and [`OmissionNote::parse`] lets a client count it instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OmissionNote {
+    /// Loaded skills left out of `skills`, reported under `[Skill warnings]`.
+    Skills(usize),
+    /// Diagnostics left out of the list the note ends.
+    Warnings(usize),
+}
+
+impl OmissionNote {
+    const SKILL: (&'static str, &'static str) = (
+        "skill was left out of the listing.",
+        "skills were left out of the listing.",
+    );
+    const WARNING: (&'static str, &'static str) =
+        ("warning was left out.", "warnings were left out.");
+
+    /// The note as a warning without a path, such as `3 more warnings were
+    /// left out.`
+    pub fn diagnostic(self) -> ResourceDiagnostic {
+        let (count, (one, many)) = match self {
+            Self::Skills(count) => (count, Self::SKILL),
+            Self::Warnings(count) => (count, Self::WARNING),
+        };
+        let message = match count {
+            1 => format!("1 more {one}"),
+            count => format!("{count} more {many}"),
+        };
+        ResourceDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            path: None,
+            message,
+            collision: None,
+        }
+    }
+
+    /// The note `diagnostic` is, or `None` for any other diagnostic.
+    pub fn parse(diagnostic: &ResourceDiagnostic) -> Option<Self> {
+        if diagnostic.severity != DiagnosticSeverity::Warning
+            || diagnostic.path.is_some()
+            || diagnostic.collision.is_some()
+        {
+            return None;
+        }
+        let (count, rest) = diagnostic.message.split_once(" more ")?;
+        if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let count: usize = count.parse().ok()?;
+        let text = |(one, many): (&str, &str)| rest == if count == 1 { one } else { many };
+        if text(Self::SKILL) {
+            Some(Self::Skills(count))
+        } else if text(Self::WARNING) {
+            Some(Self::Warnings(count))
+        } else {
+            None
+        }
+    }
+}
+
 /// A native extension that may launch in the chat.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionInfo {

@@ -6,7 +6,7 @@
 //! Upstream has no permission UI, so nothing here appears unless the user asks
 //! for it or the permissions are restricted.
 
-use super::{App, completion::match_score, input::dialog_key};
+use super::{App, input::dialog_key};
 use crate::{
     editor::Editor,
     network::Action,
@@ -16,7 +16,9 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::RuntimePaths;
-use quip_types::{AgentFileAccess, AgentPermissions, Run, RunState, SessionId};
+use quip_types::{
+    AgentFileAccess, AgentPermissions, Run, RunState, SessionId, fuzzy::fuzzy_filter,
+};
 use ratatui::text::{Line, Span};
 use tokio::sync::{mpsc, oneshot};
 
@@ -105,10 +107,11 @@ impl Selector {
     }
 
     /// A first row describes saved permissions that match no preset; the
-    /// saved value has the check mark.
+    /// saved value has the check mark. The search keeps the rows it matches,
+    /// best first, ranked by the slash menu's fuzzy matcher.
     fn items(&self) -> Vec<Item> {
         let custom = self.saved.filter(|saved| saved.preset_name().is_none());
-        let mut items: Vec<_> = custom
+        let items: Vec<_> = custom
             .map(|saved| Item {
                 value: None,
                 label: "custom".into(),
@@ -139,16 +142,7 @@ impl Selector {
                 item
             })
             .collect();
-        let query = self.search.text().trim().to_lowercase();
-        if !query.is_empty() {
-            let mut matches: Vec<_> = items
-                .into_iter()
-                .filter_map(|item| match_score(&query, &item.search).map(|score| (score, item)))
-                .collect();
-            matches.sort_by_key(|(score, _)| *score);
-            items = matches.into_iter().map(|(_, item)| item).collect();
-        }
-        items
+        fuzzy_filter(items, self.search.text(), |item| item.search.clone())
     }
 
     fn key(&mut self, key: KeyEvent) -> Effect {

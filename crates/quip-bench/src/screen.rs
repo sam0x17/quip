@@ -1,0 +1,344 @@
+//! What Quip's terminal screen shows, as predicates for the PTY scenarios
+//! (performance design 4.6.2).
+//!
+//! The screen model, the terminal replies and the generic predicates are
+//! `quip_test_support::pty`'s; this module knows Quip's layout:
+//!
+//! - The editor sits between two rules, rows of `─` across the whole width.
+//!   The last two such rows on the screen bound it, in fullscreen and in
+//!   regular mode.
+//! - Quip hides the hardware cursor and draws its own as one cell in inverse
+//!   video, in the editor, in the transcript search box and in the picker's
+//!   query. An input is read from where its text starts to that cell.
+//! - Typed text is ASCII, so a string's width is its length.
+
+use quip_test_support::pty::{Predicate, inverse_cells, row_text, rows, vt100::Screen};
+
+/// The text Quip shows on attach while it connects; never a predicate's
+/// success.
+pub const CONNECTING: &str = "Connecting to daemon...";
+/// The progress row of an active turn.
+pub const WORKING: &str = "Working";
+/// The session picker's title.
+pub const PICKER_TITLE: &str = "Resume Session";
+/// The session tree's title.
+pub const TREE_TITLE: &str = "Session Tree";
+/// The `/session` panel's title.
+pub const SESSION_TITLE: &str = "Session Info";
+
+/// The rows that are rules: `─` in every column.
+pub fn rule_rows(screen: &Screen) -> Vec<u16> {
+    let (_, cols) = screen.size();
+    let cols = usize::from(cols.get());
+    rows(screen)
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.chars().count() == cols && row.chars().all(|c| c == '─'))
+        .map(|(index, _)| index as u16)
+        .collect()
+}
+
+/// The editor's rows, first and last, between the last two rules.
+pub fn editor_rows(screen: &Screen) -> Option<(u16, u16)> {
+    let rules = rule_rows(screen);
+    let [.., top, bottom] = rules.as_slice() else {
+        return None;
+    };
+    (bottom - top >= 2).then(|| (top + 1, bottom - 1))
+}
+
+/// The editor's cursor: the first inverse cell between its rules.
+pub fn editor_cursor(screen: &Screen) -> Option<(u16, u16)> {
+    let (first, last) = editor_rows(screen)?;
+    inverse_cells(screen)
+        .into_iter()
+        .find(|(row, _)| (first..=last).contains(row))
+}
+
+/// The cursor row's text in the editor and the cursor's column.
+pub fn editor_line(screen: &Screen) -> Option<(String, u16)> {
+    let (row, col) = editor_cursor(screen)?;
+    let (_, cols) = screen.size();
+    Some((row_text(screen, row, 0, cols.get()), col))
+}
+
+fn width(text: &str) -> u16 {
+    debug_assert!(text.is_ascii(), "typed text is ASCII");
+    u16::try_from(text.len()).unwrap_or(u16::MAX)
+}
+
+/// `marker` is on the screen.
+pub fn tail_visible(marker: &str) -> Predicate {
+    Predicate::contains(marker)
+}
+
+/// The editor is drawn between its rules.
+pub fn editor_border() -> Predicate {
+    Predicate::new("the editor between its rules", |screen| {
+        editor_rows(screen).is_some()
+    })
+}
+
+/// Attached to the chat whose last answer carries `marker`: the marker and
+/// the editor are on the screen.
+pub fn attached(marker: &str) -> Predicate {
+    Predicate::all([tail_visible(marker), editor_border()])
+}
+
+/// The cursor's row in the editor reads `text`, and the cursor follows it.
+/// A line shorter than the editor holds the whole draft, or the last line
+/// of a longer one.
+pub fn editor_text(text: &str) -> Predicate {
+    let text = text.to_owned();
+    let expected = text.trim_end().to_owned();
+    let column = width(&text);
+    Predicate::new(format!("the editor line reads {text:?}"), move |screen| {
+        editor_line(screen).is_some_and(|(line, col)| col == column && line == expected)
+    })
+}
+
+/// The editor line starts with `prefix` and the cursor is at or after its
+/// end: a burst's key has been drawn, perhaps with later ones.
+pub fn editor_prefix(prefix: &str) -> Predicate {
+    let prefix = prefix.to_owned();
+    let column = width(&prefix);
+    Predicate::new(
+        format!("the editor line starts {prefix:?}"),
+        move |screen| {
+            editor_line(screen).is_some_and(|(line, col)| {
+                let head = line.get(..prefix.len()).unwrap_or(&line);
+                col >= column && head.trim_end() == prefix.trim_end()
+            })
+        },
+    )
+}
+
+/// An input whose text starts at `anchor` (row, column) reads `text`, with
+/// the cursor right after it.
+pub fn input_text(anchor: (u16, u16), text: &str) -> Predicate {
+    let (row, start) = anchor;
+    let expected = text.trim_end().to_owned();
+    let length = width(text);
+    let cursor = (row, start + length);
+    Predicate::new(
+        format!("the input at {row}:{start} reads {text:?}"),
+        move |screen| {
+            screen
+                .cell(cursor.0, cursor.1)
+                .is_some_and(|cell| cell.inverse())
+                && row_text(screen, row, start, length) == expected
+        },
+    )
+}
+
+/// The first inverse cell in `rows` (a range of screen rows), where an
+/// input's cursor is.
+pub fn cursor_in(screen: &Screen, rows: std::ops::RangeInclusive<u16>) -> Option<(u16, u16)> {
+    inverse_cells(screen)
+        .into_iter()
+        .find(|(row, _)| rows.contains(row))
+}
+
+/// Some row starts with `text`, ignoring leading blanks.
+pub fn row_starting(text: &str) -> Predicate {
+    let text = text.to_owned();
+    Predicate::new(format!("a row starts {text:?}"), move |screen| {
+        rows(screen)
+            .iter()
+            .any(|row| row.trim_start().starts_with(&text))
+    })
+}
+
+/// The prefix of the picker's selected row.
+pub const PICKER_SELECTED: &str = "› ";
+/// What every fixture chat's name starts with.
+pub const FIXTURE_NAME: &str = "Synthetic ";
+
+/// The session picker lists `name`.
+pub fn picker_lists(name: &str) -> Predicate {
+    Predicate::all([Predicate::contains(PICKER_TITLE), Predicate::contains(name)])
+}
+
+/// The session picker has loaded: its first row, selected, is a fixture
+/// chat, the newest in the picker's order.
+pub fn picker_open() -> Predicate {
+    Predicate::all([
+        Predicate::contains(PICKER_TITLE),
+        row_starting(&format!("{PICKER_SELECTED}{FIXTURE_NAME}")),
+    ])
+}
+
+/// The session tree has its first page: its title and a selected row.
+pub fn tree_open() -> Predicate {
+    Predicate::all([
+        Predicate::contains(TREE_TITLE),
+        row_starting(PICKER_SELECTED),
+    ])
+}
+
+/// A turn is running: the progress row shows.
+pub fn working() -> Predicate {
+    Predicate::new("a turn is working", |screen| {
+        let Some((first, _)) = editor_rows(screen) else {
+            return false;
+        };
+        rows(screen)
+            .iter()
+            .take(usize::from(first))
+            .rev()
+            .take(4)
+            .any(|row| row.contains(WORKING))
+    })
+}
+
+/// The editor is empty, its cursor in the first column.
+pub fn editor_empty() -> Predicate {
+    editor_text("")
+}
+
+/// The screen shows anything but blanks and the connecting notice.
+pub fn drawn() -> Predicate {
+    Predicate::new("something is drawn", |screen| {
+        rows(screen)
+            .iter()
+            .any(|row| !row.trim().is_empty() && !row.contains(CONNECTING))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_test_support::pty::vt100;
+    use std::num::NonZeroU16;
+
+    fn parse(cols: u16, rows: u16, bytes: &[u8]) -> vt100::Parser {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(rows).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
+            0,
+        );
+        parser.process(bytes);
+        parser
+    }
+
+    /// A 20x10 screen like Quip's fullscreen chat: a transcript ending with
+    /// `marker`, a blank row, a rule, `editor` rows with the cursor after
+    /// `typed` on `cursor_row`, a rule and a footer.
+    fn chat(marker: &str, progress: bool, editor: &[&str], cursor: (usize, usize)) -> Vec<u8> {
+        let rule = "─".repeat(20);
+        let mut out = String::from("\x1b[?1049h\x1b[2J\x1b[H");
+        out.push_str(&format!("answer {marker}\r\n"));
+        if progress {
+            out.push_str("\x1b[4;1H⠋ Working\r\n");
+        }
+        out.push_str(&format!("\x1b[6;1H{rule}"));
+        for (index, line) in editor.iter().enumerate() {
+            out.push_str(&format!("\x1b[{};1H{line}", 7 + index));
+            if index == cursor.0 {
+                let column = cursor.1 + 1;
+                let under = line.chars().nth(cursor.1).unwrap_or(' ');
+                out.push_str(&format!(
+                    "\x1b[{};{column}H\x1b[7m{under}\x1b[27m",
+                    7 + index
+                ));
+            }
+        }
+        out.push_str(&format!("\x1b[{};1H{rule}", 7 + editor.len()));
+        out.push_str(&format!("\x1b[{};1H~/project  ctx 12%", 8 + editor.len()));
+        out.into_bytes()
+    }
+
+    #[test]
+    fn the_editor_is_found_between_the_last_two_rules() {
+        let parser = parse(20, 10, &chat("⟦m⟧", false, &["hello"], (0, 5)));
+        let screen = parser.screen();
+        assert_eq!(rule_rows(screen), [5, 7]);
+        assert_eq!(editor_rows(screen), Some((6, 6)));
+        assert_eq!(editor_cursor(screen), Some((6, 5)));
+        assert_eq!(editor_line(screen), Some(("hello".into(), 5)));
+        assert!(attached("⟦m⟧").holds(screen));
+        assert!(!attached("⟦other⟧").holds(screen));
+        assert!(editor_text("hello").holds(screen));
+        assert!(!editor_text("hell").holds(screen));
+        assert!(
+            !editor_text("hello ").holds(screen),
+            "the cursor is not after a space"
+        );
+        assert!(editor_prefix("hel").holds(screen));
+        assert!(editor_prefix("hello").holds(screen));
+        assert!(!editor_prefix("help").holds(screen));
+        assert!(!working().holds(screen));
+        assert!(drawn().holds(screen));
+
+        // A transcript rule above the editor does not count.
+        let mut bytes = b"\x1b[2;1H".to_vec();
+        bytes.extend("─".repeat(20).as_bytes());
+        let mut parser = parser;
+        parser.process(&bytes);
+        assert_eq!(editor_rows(parser.screen()), Some((6, 6)));
+        // A short rule is not a rule.
+        let parser = parse(20, 4, "──────────".as_bytes());
+        assert!(rule_rows(parser.screen()).is_empty());
+    }
+
+    #[test]
+    fn trailing_spaces_and_empty_drafts_are_read_through_the_cursor() {
+        let parser = parse(20, 10, &chat("⟦m⟧", false, &["ab  "], (0, 4)));
+        let screen = parser.screen();
+        assert!(editor_text("ab  ").holds(screen));
+        assert!(!editor_text("ab").holds(screen));
+        assert!(!editor_text("ab ").holds(screen));
+        // A prefix that ends in a space matches a longer draft.
+        let parser = parse(20, 10, &chat("⟦m⟧", false, &["ab cd"], (0, 5)));
+        assert!(editor_prefix("ab ").holds(parser.screen()));
+        assert!(!editor_prefix("ab  ").holds(parser.screen()));
+        let parser = parse(20, 10, &chat("⟦m⟧", false, &[""], (0, 0)));
+        assert!(editor_empty().holds(parser.screen()));
+        assert!(!editor_text("a").holds(parser.screen()));
+    }
+
+    #[test]
+    fn a_long_draft_is_read_on_the_cursor_line() {
+        let parser = parse(
+            20,
+            12,
+            &chat("⟦m⟧", true, &["xxxxxxxxxx", "xxxxxxxxxx", "tail"], (2, 4)),
+        );
+        let screen = parser.screen();
+        assert!(working().holds(screen));
+        assert_eq!(editor_rows(screen), Some((6, 8)));
+        assert!(editor_text("tail").holds(screen));
+        assert!(!editor_text("xxxxxxxxxx").holds(screen));
+    }
+
+    #[test]
+    fn an_input_is_read_from_its_anchor_to_its_cursor() {
+        // A search box at row 1: `│`, a prompt space, the query, the cursor.
+        let parser = parse(30, 4, "\x1b[2;10H│ quer\x1b[7m \x1b[27m 3/9 │".as_bytes());
+        let screen = parser.screen();
+        assert_eq!(cursor_in(screen, 0..=3), Some((1, 15)));
+        assert!(input_text((1, 11), "quer").holds(screen));
+        assert!(!input_text((1, 11), "que").holds(screen));
+        assert!(!input_text((1, 11), "query").holds(screen));
+        assert!(!input_text((2, 11), "quer").holds(screen));
+    }
+
+    #[test]
+    fn picker_and_row_predicates_read_titles_and_rows() {
+        let parser = parse(
+            40,
+            5,
+            "Resume Session\r\n› Synthetic host@20 chat\r\n  Synthetic chat 9".as_bytes(),
+        );
+        let screen = parser.screen();
+        assert!(picker_lists("Synthetic host@20 chat").holds(screen));
+        assert!(picker_open().holds(screen));
+        let parser = parse(40, 5, "Resume Session\r\n  Loading".as_bytes());
+        assert!(!picker_open().holds(parser.screen()));
+        assert!(!picker_lists("Synthetic chat 10").holds(screen));
+        assert!(row_starting("› Synthetic").holds(screen));
+        assert!(row_starting("Synthetic chat 9").holds(screen));
+        assert!(!row_starting("chat 9").holds(screen));
+        assert!(!drawn().holds(parse(40, 5, b"\x1b[2;3HConnecting to daemon...").screen()));
+    }
+}

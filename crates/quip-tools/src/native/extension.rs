@@ -285,12 +285,20 @@ impl ExtensionSession {
     }
 
     /// Runs a declared command and checks any panel against the manifest.
+    /// As for [`Self::call_tool`], `dispatch` is checked before startup and
+    /// again immediately before the request is written, so a process started
+    /// again for the command, after the last one exited, never receives it
+    /// once the caller's access check fails.
     pub async fn run_command(
         &mut self,
         command: &str,
         arguments: &str,
         cancellation: &Cancellation,
+        dispatch: impl Fn() -> bool,
     ) -> Result<CommandReply, ExtensionHostError> {
+        if !dispatch() {
+            return Err(ExtensionHostError::Disabled);
+        }
         if self
             .start(cancellation)
             .await?
@@ -308,6 +316,9 @@ impl ExtensionSession {
             command: command.to_owned(),
             arguments: arguments.to_owned(),
         };
+        if !dispatch() {
+            return Err(ExtensionHostError::Disabled);
+        }
         match self.exchange(id, &request, cancellation).await? {
             Response::CommandResult {
                 output,
@@ -442,22 +453,24 @@ impl ExtensionSession {
                     .map_err(|_| ExtensionHostError::Spawn(std::io::ErrorKind::Other))??,
             }
         }
-        let child = Command::new(&self.launch.executable)
-            .args(&self.launch.args)
-            .current_dir(&self.launch.cwd)
-            .env_clear()
-            .envs(
-                self.launch
-                    .environment
-                    .iter()
-                    .map(|(key, value)| (key, value)),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|error| ExtensionHostError::Spawn(error.kind()))?;
+        let child = super::spawning::exclusive(|| {
+            Command::new(&self.launch.executable)
+                .args(&self.launch.args)
+                .current_dir(&self.launch.cwd)
+                .env_clear()
+                .envs(
+                    self.launch
+                        .environment
+                        .iter()
+                        .map(|(key, value)| (key, value)),
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+        })
+        .map_err(|error| ExtensionHostError::Spawn(error.kind()))?;
         let mut process =
             OwnedProcess::new(child).map_err(|error| ExtensionHostError::Spawn(error.kind()))?;
         let (stdin, stdout) = process

@@ -650,6 +650,7 @@ mod tests {
             enabled,
             url: "https://catalog.example/mcp".into(),
             auth: Some(auth),
+            connection_scope: Default::default(),
         }
     }
 

@@ -127,7 +127,7 @@ pub async fn ask(offer: &Offer) -> Result<Choice, TuiError> {
             Vec::new()
         }
     };
-    terminal.finish(width, height, summary)?;
+    terminal.finish(width, height, summary, Vec::new(), Vec::new())?;
     Ok(choice)
 }
 
@@ -160,7 +160,7 @@ pub async fn pause() -> Result<bool, TuiError> {
     .await?;
     let (width, height) = size(&terminal)?;
     terminal.draw_inline(width, height, Vec::new())?;
-    terminal.finish(width, height, Vec::new())?;
+    terminal.finish(width, height, Vec::new(), Vec::new(), Vec::new())?;
     Ok(open)
 }
 

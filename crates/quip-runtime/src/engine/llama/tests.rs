@@ -167,6 +167,46 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
     }
 }
 
+/// The router may not reach the Hub or inherit the daemon's environment: it
+/// runs offline, with the environment cleared and a private home in its
+/// generation directory, as the remote-code boundary requires.
+#[test]
+fn the_router_runs_offline_in_a_private_home_without_the_daemon_environment() {
+    let root = private_temp();
+    let config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    assert!(ROUTER_ARGUMENTS.contains(&"--offline"));
+    let prepared = config
+        .prepare_blocking(Some(&device(unreadable_gpu())))
+        .unwrap();
+    let command = prepared.command.as_std();
+    assert!(command.get_args().any(|argument| argument == "--offline"));
+    let home = command
+        .get_envs()
+        .find(|(name, _)| *name == "HOME")
+        .and_then(|(_, value)| value)
+        .unwrap();
+    let generation = config.working_directory.canonicalize().unwrap();
+    assert_eq!(home, generation.as_os_str());
+    assert_eq!(command.get_current_dir(), Some(generation.as_path()));
+    // Nothing else from the daemon's environment reaches the router.
+    assert!(format!("{command:?}").contains(" && env -i "));
+    for (name, _) in command.get_envs() {
+        assert!(
+            [
+                "HOME",
+                "PATH",
+                "LLAMA_CACHE",
+                "LD_LIBRARY_PATH",
+                "LLAMA_ARG_API_KEY_FILE",
+                "CUDA_VISIBLE_DEVICES"
+            ]
+            .contains(&name.to_str().unwrap()),
+            "{name:?}"
+        );
+    }
+}
+
 /// The preset digest of the fixture, changed by `change`, staged in a fresh
 /// state directory.
 fn preset_digest(change: impl FnOnce(&mut LlamaConfig, &mut GpuSet)) -> String {

@@ -246,7 +246,7 @@ async fn a_32k_chat_with_browser_tools_runs_without_a_tokenizer() {
 async fn a_fixed_prompt_with_no_room_for_a_summary_is_refused_before_any_request() {
     let model = Model::start(None).await;
     let mut fixture = small_chat(&model);
-    fixture.executor.custom_system_prompt = "Keep this project rule in mind. ".repeat(1_900);
+    fixture.executor.custom_system_prompt = "Keep this project rule in mind. ".repeat(1_900).into();
     let outcome = run(&fixture).await;
     let TurnOutcome::Blocked { reason } = outcome else {
         panic!("expected a blocked turn, got {outcome:?}");
@@ -280,7 +280,7 @@ async fn a_fixed_prompt_with_no_room_for_a_summary_is_refused_before_any_request
 async fn the_engine_count_runs_a_chat_the_estimate_would_refuse() {
     let model = Model::start(Some(8)).await;
     let mut fixture = small_chat(&model);
-    fixture.executor.custom_system_prompt = "Keep this project rule in mind. ".repeat(1_900);
+    fixture.executor.custom_system_prompt = "Keep this project rule in mind. ".repeat(1_900).into();
     let outcome = run(&fixture).await;
     assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
     let requests = model.finish();

@@ -67,6 +67,10 @@ impl App {
         if !ctrl_c {
             self.input.close_hint_until = None;
         }
+        // A visible mouse selection takes its copy keys, Cmd+C among them, and Esc.
+        if self.selection_key(key, actions) {
+            return false;
+        }
         if other {
             return false;
         }
@@ -79,8 +83,11 @@ impl App {
             }
             return false;
         }
-        // The missing-directory question takes every other key before search
-        // and pause (env-robustness 4.5).
+        // The project trust dialogs, and the missing-directory question,
+        // take every other key before search and pause (env-robustness 4.5).
+        if self.trust_open() {
+            return self.trust_key(key, actions);
+        }
         if self.directory_prompt.is_some() {
             return self.directory_key(key, ctrl_c, actions);
         }
@@ -121,6 +128,16 @@ impl App {
                 super::probe::Effect::Close | super::probe::Effect::Hide => self.status.clear(),
                 super::probe::Effect::Stay => {}
             }
+            return false;
+        }
+        // An install screen draws over `/model` and takes its keys. Ctrl+C
+        // closes it, or keeps its job in the background, so a second one
+        // quits as from the editor.
+        if self.models.installs.screen.is_some() && !picker {
+            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+                return true;
+            }
+            self.install_key(key, actions);
             return false;
         }
         if self.models.modal.is_some() && !picker {
@@ -281,7 +298,7 @@ impl App {
         }
         let menu_was_active = self.input.menu.active();
         match key.code {
-            KeyCode::Esc if self.is_working() => self.pause(actions),
+            KeyCode::Esc if self.is_working() => self.interrupt(actions),
             KeyCode::Esc if self.running_shell().is_some() => self.cancel_shell(actions),
             KeyCode::Esc if self.extension_running.is_some() => {
                 self.cancel_extension_command(actions);
@@ -318,7 +335,9 @@ impl App {
                 );
             }
             KeyCode::Char('x') if control && !alt => {
-                self.copy_last_assistant(actions, self.fullscreen);
+                if !self.copy_selection_key(actions) {
+                    self.copy_last_assistant(actions, self.fullscreen);
+                }
             }
             KeyCode::Char('g') if control && !alt => {
                 self.input.menu.close();
@@ -447,22 +466,48 @@ impl App {
     }
 
     /// Ctrl+O, which the upstream agent's questions in a chat and its extension
-    /// selector pass on too.
+    /// selector pass on too, and in fullscreen a click on a startup listing
+    /// row. It expands or collapses the startup header and listing, and sets
+    /// the tool output to match, so with `expand_tool_output` on, the first
+    /// press expands the header and leaves the tool output expanded.
     pub(super) fn toggle_tool_output(&mut self) {
         // A second Ctrl+O while the first waits for patches leaves the
         // transcript as it is.
         match self.prefetch.as_ref().map(|prefetch| &prefetch.change) {
             Some(Change::Tools(_)) => self.prefetch = None,
-            _ => self.change_display(Change::Tools(!self.tools)),
+            _ => self.change_display(Change::Tools(!self.startup_expanded)),
         }
     }
 
     fn toggle_search(&mut self) {
         self.search = match self.search.take() {
             Some(_) => None,
-            None if self.transcript_visible() => Some(search::Search::default()),
+            None if self.transcript_visible() && !self.dialog_open() => {
+                Some(search::Search::default())
+            }
             None => None,
         };
+    }
+
+    /// Whether a question, a dialog, a modal or the tree is open. Each takes
+    /// Escape before transcript search (env-robustness 4.5), so search does
+    /// not open over it.
+    fn dialog_open(&self) -> bool {
+        self.trust_open()
+            || self.directory_prompt.is_some()
+            || self.import_prompt.is_some()
+            || self.login.dialog.is_some()
+            || self.probe.modal.is_some()
+            || self.mcp_shown()
+            || self.reload_shown()
+            || self.rename_dialog.is_some()
+            || self.delete_dialog.is_some()
+            || self.picker_delete.is_some()
+            || self.settings.is_some()
+            || self.models.modal.is_some()
+            || self.models.installs.screen.is_some()
+            || self.permissions.selector.is_some()
+            || self.tree.is_some()
     }
 
     /// While search is open, upstream routes navigation and viewport keys first and

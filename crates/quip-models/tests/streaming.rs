@@ -3,7 +3,7 @@ use quip_models::{
     MemoryRejection, ModelEvent, ModelProvider, OpenAiProvider, ProviderProfile, RequestMessage,
     StreamLimits, TokenCountExactness, ToolCall, UserContent, catalog::ReasoningLevel,
 };
-use quip_types::ToolDefinition;
+use quip_types::{ToolDefinition, TransientCause};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{
@@ -698,6 +698,7 @@ async fn count_response_limits_and_backend_errors_preserve_the_transport_contrac
     let (config, server) = fake_server_route(507, "application/json", vec![br#"{"detail":"Model does not fit under the memory ceiling; api-secret count-secret%2Fencoded count-secret/encoded"}"#.to_vec()], Some(OMLX_COUNT_PATH)).await;
     let error = provider(config).count_tokens(&request()).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::MemoryAdmission);
+    assert_eq!(error.transient, Some(TransientCause::Memory));
     for secret in [
         "api-secret",
         "count-secret%2Fencoded",

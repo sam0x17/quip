@@ -550,9 +550,11 @@ pub(super) fn run_count(app: &mut App) {
         }],
         usage: TokenUsage::default(),
         truncated: false,
+        notices: Vec::new(),
         text_offset: 0,
         thinking_offset: 0,
         settings_keys: None,
+        wait: None,
     }));
 }
 
@@ -683,9 +685,11 @@ fn queued(reads: usize) -> App {
         }],
         usage: TokenUsage::default(),
         truncated: false,
+        notices: Vec::new(),
         text_offset: 0,
         thinking_offset: 0,
         settings_keys: None,
+        wait: None,
     }));
     app
 }

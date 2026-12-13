@@ -43,9 +43,56 @@ pub enum TransientCause {
     /// executor waits at least [`OVERLOADED_RETRY_FLOOR_MS`] before retrying.
     /// A client older than this cause reads it as [`Self::Unknown`].
     Overloaded,
+    /// The engine had too little memory free to load or keep the model, as
+    /// oMLX's 507 says while other processes hold memory. That passes, and
+    /// a shorter prompt would not help, so the request waits and is sent
+    /// again instead of compacting. A client older than this cause reads it
+    /// as [`Self::Unknown`].
+    Memory,
     /// A cause written by a newer Quip.
     #[serde(other)]
     Unknown,
+}
+
+/// What a client says while a request waits out a
+/// [`TransientCause::Memory`] refusal: `Waiting for memory`, with the
+/// model's size and the memory the engine may use now when `error` gives
+/// them as oMLX words its refusal, "Model 'm' (60.68GB) does not fit under
+/// the dynamic memory ceiling (35.73GB)".
+pub fn memory_wait_label(error: &str) -> String {
+    let figures = error
+        .split_once(" does not fit under the ")
+        .and_then(|(model, rest)| {
+            let needed = model.rsplit_once('(')?.1.strip_suffix(')')?;
+            let free = rest.split_once('(')?.1.split_once(')')?.0;
+            Some((needed, free))
+        });
+    match figures {
+        Some((needed, free)) => {
+            format!("Waiting for memory: the model needs {needed}, and {free} is available")
+        }
+        None => "Waiting for memory".into(),
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn a_memory_wait_names_the_figures_omlx_gives() {
+        assert_eq!(
+            memory_wait_label(
+                "Model 'qwen4-abliterated-instance-1' (60.68GB) does not fit under the dynamic memory ceiling (35.73GB). Close other apps to free RAM (macOS and other apps leave oMLX 35.72GB of the 125.44GB static cap), or use a smaller model."
+            ),
+            "Waiting for memory: the model needs 60.68GB, and 35.73GB is available"
+        );
+        assert_eq!(
+            memory_wait_label("Model 'qwen' ran out of GPU memory while loading"),
+            "Waiting for memory"
+        );
+        assert_eq!(memory_wait_label(""), "Waiting for memory");
+    }
 }
 
 /// Automatic retry state for the run's pending model request.

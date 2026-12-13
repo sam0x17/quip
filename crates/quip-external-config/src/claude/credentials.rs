@@ -459,6 +459,18 @@ pub enum CredentialKind {
 }
 
 impl AuthPlan {
+    /// Whether a slot comes from the `apiKeyHelper` of user settings, which
+    /// Claude Code runs only when it loads them.
+    pub fn user_helper(&self) -> bool {
+        [&self.bearer, &self.api_key]
+            .into_iter()
+            .flatten()
+            .any(|slot| {
+                slot.origin.variable == HELPER_ORIGIN
+                    && slot.origin.source == EnvSource::UserSettings
+            })
+    }
+
     /// Moves the slots' commands onto `cache`'s shared entries.
     pub fn share(&mut self, cache: &command::CredentialCache) {
         for slot in [&mut self.bearer, &mut self.api_key].into_iter().flatten() {
@@ -726,8 +738,10 @@ pub struct ClaudeCredentials {
     pub verdict: Verdict,
     pub notices: Vec<Notice>,
     /// The [`CREDENTIAL_ENV_NAMES`] whose effective value comes from the env
-    /// block of user settings, set or removed there, whatever the verdict.
-    /// Names only.
+    /// block of user settings, set or removed there, whatever the verdict,
+    /// and [`HELPER_ORIGIN`] (`apiKeyHelper`) when a ready verdict's slot
+    /// comes from the helper of user settings: Claude Code runs it only
+    /// with user setting sources. Names only.
     pub user_settings: Vec<&'static str>,
     /// An Anthropic profile on disk (an `active_config` file or the
     /// default profile, without `ANTHROPIC_PROFILE` or federation), held
@@ -764,7 +778,9 @@ impl ClaudeCredentials {
     }
 
     /// The first of [`Self::user_settings`], which the transport rule reads:
-    /// a Claude-session transport loads user settings for it (CT §3.1).
+    /// a Claude-session transport loads user settings for it (CT §3.1), so
+    /// that Claude Code finds the same credential, helper, endpoint and
+    /// transport values as the user's `claude`.
     pub fn session_user_settings(&self) -> Option<&'static str> {
         self.user_settings.first().copied()
     }
@@ -887,13 +903,33 @@ pub fn resolve(config: &ClaudeConfig, snapshot: &EnvView, fs: &dyn Fs) -> Claude
         ),
         None => (verdict, None),
     };
+    let mut user_settings = user_settings_names(config, snapshot);
+    if let Verdict::Ready(endpoint) = &verdict
+        && endpoint.auth.user_helper()
+    {
+        // After the credential variables, which name the slots the helper
+        // leaves alone, and before the endpoint and transport ones.
+        let at = user_settings
+            .iter()
+            .take_while(|name| SLOT_ENV_NAMES.contains(name))
+            .count();
+        user_settings.insert(at, HELPER_ORIGIN);
+    }
     ClaudeCredentials {
         verdict,
         notices,
-        user_settings: user_settings_names(config, snapshot),
+        user_settings,
         profile,
     }
 }
+
+/// The credential variables, ahead of `apiKeyHelper` in
+/// [`ClaudeCredentials::user_settings`].
+const SLOT_ENV_NAMES: [&str; 3] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
 
 /// Where [`verdict`] chose a profile on disk: everything it decides from
 /// there on, the notices included, is that profile's.

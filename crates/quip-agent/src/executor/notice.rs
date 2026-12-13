@@ -42,6 +42,43 @@ fn ends_with_note(content: &[ContentBlock]) -> bool {
     matches!(content.last(), Some(ContentBlock::Text { text, .. }) if text.starts_with(NOTE_START))
 }
 
+/// Whether `edited`, a context edit's replacement for a tool result whose
+/// own content is `original`, is that content with a note appended, as a
+/// request's note is put in the tool result it answers. The note is then
+/// Quip's, not the tool's, and stays outside the result's data wrapper.
+pub(crate) fn appends_note(original: &[ContentBlock], edited: &[ContentBlock]) -> bool {
+    edited.len() == original.len() + 1
+        && edited.starts_with(original)
+        && matches!(edited.last(), Some(ContentBlock::Text { text, .. }) if is_note(text))
+}
+
+/// Whether `text` is exactly a note `Change::note` could write: what it
+/// starts with, then what is allowed now, what is no longer allowed or both,
+/// naming only listed capabilities.
+fn is_note(text: &str) -> bool {
+    let Some(mut rest) = text.strip_prefix(NOTE_START) else {
+        return false;
+    };
+    let mut changed = false;
+    for lead in [" Now allowed: ", " No longer allowed: "] {
+        let Some(after) = rest.strip_prefix(lead) else {
+            continue;
+        };
+        let Some((labels, tail)) = after.split_once('.') else {
+            return false;
+        };
+        if !labels
+            .split(", ")
+            .all(|label| LISTED.iter().any(|listed| listed.label() == label))
+        {
+            return false;
+        }
+        rest = tail;
+        changed = true;
+    }
+    changed && rest.is_empty()
+}
+
 /// The capabilities the section lists, in the order it lists them. Full
 /// access, which MCP and extension tools need, gets a sentence of its own.
 const LISTED: [AgentCapability; 5] = [
@@ -348,10 +385,9 @@ impl Executor {
     /// context without one, the tools it offers.
     fn told_by(&self, system: &SystemState) -> View {
         system
-            .sections
-            .iter()
-            .find(|(name, _)| name == SECTION)
-            .and_then(|(_, text)| self.read_section(text))
+            .section(SECTION)
+            .and_then(|value| system.text_of(value))
+            .and_then(|text| self.read_section(text))
             // A context without a section, or with one this build did not
             // write, says what is allowed by the tools it offers.
             .unwrap_or_else(|| self.offered(&system.tools))
@@ -567,12 +603,6 @@ impl Executor {
         patch: &mut SystemPatch,
         permissions: Option<AgentPermissions>,
     ) {
-        let previous = projection
-            .system
-            .sections
-            .iter()
-            .find(|(name, _)| name == SECTION)
-            .map(|(_, text)| text);
         let goal = patch
             .sections
             .iter()
@@ -589,8 +619,13 @@ impl Executor {
                 |(_, text)| text.is_some(),
             );
         let desired = self.section(permissions, goal);
-        if previous != desired.as_ref() {
-            patch.sections.push((SECTION.into(), desired));
+        if !projection
+            .system
+            .section_matches(SECTION, desired.as_deref())
+        {
+            patch
+                .sections
+                .push((SECTION.into(), desired.map(SectionText::from)));
         }
     }
 }

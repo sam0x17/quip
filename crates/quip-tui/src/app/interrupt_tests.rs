@@ -1,0 +1,342 @@
+//! Escape during a turn pauses it, then brings its queue back to the editor
+//! above the draft in a chat where the turn can start over, and Enter then
+//! sends the restored text in place of the stopped turn.
+
+use super::super::tests::{attached, key, running};
+use super::*;
+use crate::network::Update;
+use crossterm::event::{KeyCode, KeyModifiers};
+use quip_types::{
+    GoalCard, GoalStatusKind, NodeId, QueuedInputKind, QueuedInputPreview, Run, RunState,
+};
+
+const PAUSING: &str = "Requesting pause; waiting for tool cleanup.";
+
+/// A change to a working chat or its run.
+type Configure = dyn Fn(&mut App, &mut Run);
+
+fn queued(kind: QueuedInputKind, text: &str) -> QueuedInput {
+    QueuedInput {
+        id: NodeId::new(),
+        kind,
+        text: text.into(),
+        expanded: None,
+        attachments: Vec::new(),
+    }
+}
+
+/// The pending lines for one steering message and one follow-up.
+fn previews(app: &mut App) {
+    let branch = app.branch.as_ref().unwrap().id;
+    app.input_queue = Some((
+        branch,
+        vec![
+            QueuedInputPreview {
+                kind: QueuedInputKind::Steering,
+                preview: "steer one".into(),
+            },
+            QueuedInputPreview {
+                kind: QueuedInputKind::FollowUp,
+                preview: "follow two".into(),
+            },
+        ],
+    ));
+}
+
+/// An attached chat without a goal, as the worker reported, whose turn
+/// works with one steering message and one follow-up queued, as the pending
+/// lines show them.
+fn working() -> (App, Run) {
+    let mut app = attached();
+    let run = running(&app);
+    app.run = Some(run.clone());
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(Update::GoalCard {
+        session_id,
+        goal: None,
+    });
+    previews(&mut app);
+    (app, run)
+}
+
+fn escape(app: &mut App, actions: &mpsc::Sender<Action>) {
+    assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), actions));
+}
+
+/// The worker's answer to the pause: the run it paused, then `Accepted`,
+/// each followed by the run loop's call.
+fn pause_accepted(app: &mut App, run: &Run, actions: &mpsc::Sender<Action>) {
+    let mut paused = run.clone();
+    paused.pause_requested = true;
+    for update in [Update::Run(Some(paused)), Update::Accepted] {
+        app.update(update);
+        app.follow_pause(actions);
+    }
+}
+
+/// The worker's answer to the take after the pause.
+fn restored(app: &mut App, items: Vec<QueuedInput>, actions: &mpsc::Sender<Action>) {
+    let branch_id = app.branch.as_ref().unwrap().id;
+    app.update(Update::RestoredAfterPause { branch_id, items });
+    app.follow_pause(actions);
+}
+
+#[test]
+fn escape_pauses_first_then_puts_the_queue_above_the_draft_and_enter_starts_over() {
+    let (mut app, run) = working();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("draft λ").unwrap();
+    escape(&mut app, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+    assert_eq!(app.status, PAUSING);
+    // Nothing is taken before the daemon accepts the pause.
+    app.follow_pause(&tx);
+    assert!(rx.try_recv().is_err());
+
+    pause_accepted(&mut app, &run, &tx);
+    let session = app.session.as_ref().unwrap().id;
+    let branch = app.branch.as_ref().unwrap().id;
+    let Ok(Action::TakeQueuedInputs {
+        session_id,
+        branch_id,
+        max_bytes,
+        after_pause,
+    }) = rx.try_recv()
+    else {
+        panic!("expected the queue to be taken");
+    };
+    assert_eq!((session_id, branch_id), (session, branch));
+    assert_eq!(max_bytes, MAX_INPUT_BYTES - "draft λ".len() - 2);
+    assert!(after_pause);
+    assert!(app.pending && app.restoring_inputs);
+    assert!(rx.try_recv().is_err(), "the queue was asked for twice");
+
+    restored(
+        &mut app,
+        vec![
+            queued(QueuedInputKind::Steering, "steer one"),
+            queued(QueuedInputKind::FollowUp, "follow two"),
+        ],
+        &tx,
+    );
+    assert_eq!(app.editor.text(), "steer one\n\nfollow two\n\ndraft λ");
+    assert_eq!(app.status, "", "the restore shows no status");
+    assert!(!app.pending && !app.restoring_inputs);
+    assert!(app.input_queue.as_ref().unwrap().1.is_empty());
+    assert!(rx.try_recv().is_err());
+
+    // Once the turn stopped, Enter sends the restored text in its place.
+    let mut stopped = run.clone();
+    stopped.state = RunState::Paused;
+    stopped.pause_requested = true;
+    stopped.epoch += 1;
+    app.update(Update::Run(Some(stopped.clone())));
+    assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+    let Ok(Action::Submit {
+        text, supersede, ..
+    }) = rx.try_recv()
+    else {
+        panic!("expected a new turn");
+    };
+    assert_eq!(text, "steer one\n\nfollow two\n\ndraft λ");
+    assert_eq!(supersede, Some(stopped.lease()));
+}
+
+/// A draft of only whitespace gives way to the queue, which then has the
+/// whole editor, and an empty queue leaves the editor and status alone.
+#[test]
+fn a_blank_draft_gives_way_and_an_empty_queue_changes_nothing() {
+    let (mut app, run) = working();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("  \n ").unwrap();
+    escape(&mut app, &tx);
+    rx.try_recv().unwrap();
+    pause_accepted(&mut app, &run, &tx);
+    assert!(matches!(rx.try_recv(),
+        Ok(Action::TakeQueuedInputs { max_bytes, .. }) if max_bytes == MAX_INPUT_BYTES));
+    restored(
+        &mut app,
+        vec![queued(QueuedInputKind::FollowUp, "follow two")],
+        &tx,
+    );
+    assert_eq!(app.editor.text(), "follow two");
+
+    let (mut app, run) = working();
+    app.editor.set_text("draft").unwrap();
+    escape(&mut app, &tx);
+    rx.try_recv().unwrap();
+    pause_accepted(&mut app, &run, &tx);
+    rx.try_recv().unwrap();
+    app.status = "kept".into();
+    restored(&mut app, Vec::new(), &tx);
+    assert_eq!(app.editor.text(), "draft");
+    assert_eq!(app.status, "kept");
+    assert!(!app.pending && !app.restoring_inputs);
+}
+
+/// `/pause` pauses and restores as Escape does.
+#[test]
+fn slash_pause_restores_the_queue_too() {
+    let (mut app, run) = working();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("/pause").unwrap();
+    assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+    assert!(app.editor.is_empty());
+    pause_accepted(&mut app, &run, &tx);
+    assert!(matches!(rx.try_recv(),
+        Ok(Action::TakeQueuedInputs { max_bytes, after_pause: true, .. })
+            if max_bytes == MAX_INPUT_BYTES));
+    restored(
+        &mut app,
+        vec![queued(QueuedInputKind::Steering, "steer one")],
+        &tx,
+    );
+    assert_eq!(app.editor.text(), "steer one");
+}
+
+/// A goal's turn, a sub-agent's and one on another branch only pause: their
+/// queue stays for when they go on.
+#[test]
+fn turns_that_cannot_start_over_keep_their_queue() {
+    let configure: [&Configure; 3] = [
+        &|app, _| {
+            app.goal = Some(GoalCard {
+                objective: "ship it".into(),
+                status: GoalStatusKind::Running,
+                blocked_on: None,
+            });
+        },
+        &|app, _| app.session.as_mut().unwrap().parent_id = Some(SessionId::new()),
+        &|_, run| run.branch_id = BranchId::new(),
+    ];
+    for configure in configure {
+        let (mut app, mut run) = working();
+        configure(&mut app, &mut run);
+        app.run = Some(run.clone());
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.set_text("draft").unwrap();
+        escape(&mut app, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+        pause_accepted(&mut app, &run, &tx);
+        assert!(rx.try_recv().is_err(), "the queue was taken");
+        assert_eq!(app.editor.text(), "draft");
+        assert!(!app.input_queue.as_ref().unwrap().1.is_empty());
+    }
+}
+
+/// Until the worker reports the goal card after the chat was shown, as
+/// after a reattach of the same chat, a goal's turn looks like a one-off
+/// turn, so Escape only pauses and the goal keeps its queue.
+#[test]
+fn escape_before_the_goal_card_is_read_only_pauses() {
+    let (mut app, run) = working();
+    let session = app.session.clone().unwrap();
+    app.update(Update::GoalCard {
+        session_id: session.id,
+        goal: Some(GoalCard {
+            objective: "ship it".into(),
+            status: GoalStatusKind::Running,
+            blocked_on: None,
+        }),
+    });
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session),
+        branch: app.branch.clone().unwrap(),
+        nodes: Vec::new(),
+        run: Some(run.clone()),
+        summaries: Vec::new(),
+        names: Default::default(),
+    });
+    assert!(app.goal.is_none());
+    previews(&mut app);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("draft").unwrap();
+    escape(&mut app, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+    pause_accepted(&mut app, &run, &tx);
+    assert!(rx.try_recv().is_err(), "the queue was taken");
+    assert_eq!(app.editor.text(), "draft");
+    assert_eq!(app.input_queue.as_ref().unwrap().1.len(), 2);
+}
+
+/// A refused pause takes nothing, a queue too large for the editor stays
+/// queued with the worker's status, and a later Alt+Up keeps its own status.
+#[test]
+fn a_refusal_leaves_the_queue_queued() {
+    let (mut app, _) = working();
+    let (tx, mut rx) = mpsc::channel(4);
+    escape(&mut app, &tx);
+    rx.try_recv().unwrap();
+    app.update(Update::Error {
+        message: "the run already ended".into(),
+        draft: None,
+    });
+    app.follow_pause(&tx);
+    app.update(Update::Accepted);
+    app.follow_pause(&tx);
+    assert!(rx.try_recv().is_err(), "the queue was taken");
+
+    let (mut app, run) = working();
+    app.editor.set_text("draft").unwrap();
+    escape(&mut app, &tx);
+    rx.try_recv().unwrap();
+    pause_accepted(&mut app, &run, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::TakeQueuedInputs { .. })));
+    let too_large =
+        "Queued messages stay queued: the queued messages exceed the remaining editor space.";
+    app.update(Update::Error {
+        message: too_large.into(),
+        draft: None,
+    });
+    assert_eq!(app.status, too_large);
+    assert_eq!(app.editor.text(), "draft");
+    assert!(!app.pending && !app.restoring_inputs);
+    assert_eq!(app.input_queue.as_ref().unwrap().1.len(), 2);
+
+    assert!(!app.key(key(KeyCode::Up, KeyModifiers::ALT), &tx));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::TakeQueuedInputs {
+            after_pause: false,
+            ..
+        })
+    ));
+    app.update(Update::RestoredInputs(vec![queued(
+        QueuedInputKind::Steering,
+        "steer one",
+    )]));
+    app.follow_pause(&tx);
+    assert_eq!(app.status, "Restored 1 queued message to editor");
+    assert_eq!(app.editor.text(), "steer one\n\ndraft");
+}
+
+/// Escape while a command waits for its receipt, or a switch to another
+/// chat before the pause is accepted, takes nothing.
+#[test]
+fn a_pending_command_or_another_chat_takes_nothing() {
+    let (mut app, _) = working();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.pending = true;
+    escape(&mut app, &tx);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.status, "Waiting for the command receipt.");
+    assert!(app.pause_restore.is_none());
+
+    let (mut app, run) = working();
+    let other = attached();
+    escape(&mut app, &tx);
+    rx.try_recv().unwrap();
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(other.session.clone().unwrap()),
+        branch: other.branch.clone().unwrap(),
+        nodes: Vec::new(),
+        run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
+    });
+    pause_accepted(&mut app, &run, &tx);
+    assert!(rx.try_recv().is_err(), "the queue was taken");
+}

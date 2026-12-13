@@ -406,6 +406,11 @@ impl SettingsStore {
     pub(super) fn directory_modified(&self) -> SettingsResult<std::time::SystemTime> {
         self.directory(false)?.modified()
     }
+
+    /// The configuration directory as the store was opened with it.
+    pub(super) fn requested(&self) -> &Path {
+        &self.inner.requested
+    }
 }
 
 pub(crate) struct SettingsActivation {
@@ -554,14 +559,25 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
 /// gone, and keeps their comments at the end. A build without such a table
 /// refuses it even when it is empty. `along` limits this to the tables on
 /// that key path. A table the merge keeps, such as `[agents]` or `[skills]`,
-/// stays even when empty.
+/// stays even when empty, and so does an empty `[tools]`, `[retry]` or
+/// `[ui.terminal]` with a comment on it; one without a comment goes, as a
+/// build from before that table refuses it.
 fn without_empty_tables(
     document: String,
     along: Option<&[toml_edit::Key]>,
 ) -> SettingsResult<String> {
     let settings = Settings::from_toml(&document)?;
-    let written = settings_for_merge(&settings)?;
+    let mut written = settings_for_merge(&settings)?;
     let mut pruned = parse_document(&document)?;
+    for (path, default) in [
+        (&["tools"][..], settings.tools.is_default()),
+        (&["retry"][..], settings.retry.is_default()),
+        (&["ui", "terminal"][..], settings.ui.terminal.is_default()),
+    ] {
+        if default && !commented_table(pruned.as_table(), path) {
+            remove_table(written.as_table_mut(), path);
+        }
+    }
     let mut comments = String::new();
     drop_empty_tables(
         pruned.as_table_mut(),
@@ -615,6 +631,40 @@ fn drop_empty_tables(
     }
 }
 
+/// Whether `document` has the table at `path` with a comment on its header.
+fn commented_table(document: &dyn TableLike, path: &[&str]) -> bool {
+    let Some((name, parents)) = path.split_last() else {
+        return false;
+    };
+    let mut table = document;
+    for parent in parents {
+        match table.get(parent).and_then(Item::as_table_like) {
+            Some(child) => table = child,
+            None => return false,
+        }
+    }
+    table.get_key_value(name).is_some_and(|(key, item)| {
+        let mut comments = String::new();
+        keep_comments(key, item, &mut comments);
+        !comments.is_empty()
+    })
+}
+
+/// Removes the table at `path` from `document`, if it is there.
+fn remove_table(document: &mut dyn TableLike, path: &[&str]) {
+    let Some((name, parents)) = path.split_last() else {
+        return;
+    };
+    let mut table = document;
+    for parent in parents {
+        match table.get_mut(parent).and_then(Item::as_table_like_mut) {
+            Some(child) => table = child,
+            None => return,
+        }
+    }
+    table.remove(name);
+}
+
 /// Collects the comments on an entry about to be removed.
 fn keep_comments(key: &toml_edit::Key, item: &Item, comments: &mut String) {
     let decor = match item {
@@ -658,6 +708,7 @@ pub(super) fn settings_for_merge(settings: &Settings) -> SettingsResult<Document
     )?;
     insert_table(&mut document, &["mcp"], &settings.mcp)?;
     insert_table(&mut document, &["extensions"], &settings.extensions)?;
+    insert_table(&mut document, &["tools"], &settings.tools)?;
     insert_table(&mut document, &["context"], &settings.context)?;
     insert_table(&mut document, &["thinking"], &settings.thinking)?;
     insert_table(
@@ -667,7 +718,9 @@ pub(super) fn settings_for_merge(settings: &Settings) -> SettingsResult<Document
     )?;
     insert_table(&mut document, &["goals"], &settings.goals)?;
     insert_table(&mut document, &["ui"], &settings.ui)?;
+    insert_table(&mut document, &["ui", "terminal"], &settings.ui.terminal)?;
     insert_table(&mut document, &["images"], &settings.images)?;
+    insert_table(&mut document, &["retry"], &settings.retry)?;
     Ok(document)
 }
 

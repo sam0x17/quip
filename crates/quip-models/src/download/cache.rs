@@ -104,6 +104,82 @@ fn verify_source_directory(directory: &File) -> Result<(), DownloadError> {
     Ok(())
 }
 
+/// The name, without its extension, of an artifact path's partial slot and
+/// sidecar in the staging directory.
+pub(super) fn path_key(path: &str) -> String {
+    identity(&[b"quip-artifact-path-v1", path.as_bytes()])
+}
+
+/// See [`ArtifactManifest::present_bytes`]. Reads metadata and the small
+/// partial sidecars only, never following a symbolic link, and takes no
+/// lock, so a download running now may already have moved on.
+pub(super) fn present_bytes(destination: &Path, artifacts: &[Artifact]) -> io::Result<u64> {
+    let metadata = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
+        Ok(_) => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    };
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    }
+    let staging = destination.join(STAGING_DIR);
+    let mut bytes = 0_u64;
+    for artifact in artifacts {
+        let present = match metadata(&destination.join(&artifact.path))? {
+            Some(file) if file.len() == artifact.size => artifact.size,
+            _ => {
+                let key = path_key(&artifact.path);
+                metadata(&staging.join(format!("{key}.part")))?.map_or(0, |part| {
+                    // HTTP appends, so its part's length is its data. The
+                    // swarm writes pieces at their offsets, so its part's
+                    // length can run ahead of its data; its allocated
+                    // blocks cannot. Some file systems report blocks late,
+                    // so only a slot the swarm claimed is bounded by them.
+                    let swarm = read_sidecar(&staging.join(format!("{key}.json")))
+                        .is_some_and(|record| record.identity == swarm_identity(artifact));
+                    let len = if swarm {
+                        part.len().min(part.blocks().saturating_mul(512))
+                    } else {
+                        part.len()
+                    };
+                    len.min(artifact.size)
+                })
+            }
+        };
+        bytes = bytes.saturating_add(present);
+    }
+    Ok(bytes)
+}
+
+/// A partial slot's sidecar, or `None` when it is absent, unreadable, a
+/// link or not a record.
+fn read_sidecar(path: &Path) -> Option<PartialRecord> {
+    let flags = OPEN_FLAGS | OFlags::RDONLY;
+    let file = File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(METADATA_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > METADATA_LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// The staging directory of one destination, held under its exclusive lock.
 pub(crate) struct Cache {
     /// The destination as opened, for the few consumers that need a path.
@@ -246,7 +322,7 @@ impl Cache {
         }
         // Reuse one partial slot per destination, but bind its bytes to the
         // reviewed revision, exact URL, and pin. URLs never enter the sidecar.
-        let path_key = identity(&[b"quip-artifact-path-v1", artifact.path.as_bytes()]);
+        let path_key = path_key(&artifact.path);
         let expected_identity = identity(&[
             b"quip-artifact-partial-v1",
             revision.as_bytes(),
@@ -561,7 +637,7 @@ impl Cache {
         for component in directories.split('/').filter(|part| !part.is_empty()) {
             parent = directory(&parent, component)?;
         }
-        let path_key = identity(&[b"quip-artifact-path-v1", artifact.path.as_bytes()]);
+        let path_key = path_key(&artifact.path);
         let identity = swarm_identity(artifact);
         let part_name = format!("{path_key}.part");
         let record_name = format!("{path_key}.json");
@@ -583,8 +659,10 @@ impl Cache {
     }
 }
 
-#[cfg(feature = "mirror")]
-fn swarm_identity(artifact: &Artifact) -> String {
+/// The sidecar identity of a slot the swarm claimed. Without the `mirror`
+/// feature only [`present_bytes`] reads it, since another build's swarm may
+/// have left the slot.
+pub(super) fn swarm_identity(artifact: &Artifact) -> String {
     identity(&[
         b"quip-artifact-swarm-v1",
         artifact.path.as_bytes(),

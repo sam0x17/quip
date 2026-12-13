@@ -229,6 +229,14 @@ pub(crate) fn backend(
     if matches!(status, Some(401 | 403)) {
         return (ErrorKind::Authentication, None);
     }
+    // oMLX answers 507 when the model cannot load, or stay loaded, in the
+    // memory free now: other processes hold it, as a build does. That
+    // passes, and a shorter prompt would not help, so it is waited for. A
+    // prompt the memory guard refuses comes with another status and takes
+    // the capacity path.
+    if status == Some(507) && text.contains("memory") {
+        return (ErrorKind::MemoryAdmission, Some(TransientCause::Memory));
+    }
     if exact(MEMORY) {
         return (ErrorKind::MemoryAdmission, None);
     }
@@ -397,12 +405,21 @@ mod tests {
 
     #[test]
     fn capacity_and_quota_wording_are_never_transient() {
+        // Except oMLX's 507: the model does not fit in the memory free now,
+        // which waiting can change and compaction cannot.
         assert_eq!(
             omlx(
                 Some(507),
                 &message("Model 'qwen' does not fit under the memory ceiling")
             ),
-            (MemoryAdmission, None)
+            (MemoryAdmission, Some(Cause::Memory))
+        );
+        assert_eq!(
+            omlx(
+                Some(507),
+                &message("Model 'qwen' ran out of GPU memory while loading")
+            ),
+            (MemoryAdmission, Some(Cause::Memory))
         );
         assert_eq!(
             omlx(

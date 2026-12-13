@@ -81,15 +81,14 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
     let working = run
         .as_ref()
         .filter(|run| matches!(run.state, RunState::Running | RunState::Waiting));
+    // The phase alone: the preview's one-time notices stay due for the
+    // event stream, which shows them.
     let compacting = match working {
         Some(run) => matches!(
             lease
-                .request(ClientAction::GetTurnPreview {
-                    run_id: run.id,
-                    after: None,
-                })
+                .request(ClientAction::GetTurnPhase { run_id: run.id })
                 .await?,
-            ServerResult::TurnPreview(Some(preview)) if preview.phase == TurnPhase::Compacting
+            ServerResult::TurnPhase(Some(TurnPhase::Compacting))
         ),
         None => false,
     };
@@ -746,7 +745,12 @@ async fn entry_bodies(
                 nodes
                     .iter()
                     .flat_map(|node| shape::node_blocks(&node.payload))
-                    .filter_map(shape::inline_blobs),
+                    .filter_map(shape::inline_blobs)
+                    .chain(
+                        nodes
+                            .iter()
+                            .flat_map(|node| shape::section_blobs(&node.payload)),
+                    ),
                 MAX_RPC_OUTPUT_RECORD_BYTES as u64,
                 hint,
             )
