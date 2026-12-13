@@ -27,8 +27,9 @@
 //! another chat, rename, delete or export it, those that change its model,
 //! thinking level and context size, `compact`, `bash`, `abort_bash`,
 //! extension commands through `prompt`, and turns: `prompt`, `steer`,
-//! `follow_up`, `clear_queue` and `resume_run`. Any other command fails
-//! with `Unknown command: <type>`.
+//! `follow_up`, `clear_queue`, `resume_run` and `abort`. SIGINT aborts the
+//! turn as `abort` does. Any other command fails with
+//! `Unknown command: <type>`.
 
 mod commands;
 mod events;
@@ -156,7 +157,9 @@ impl Default for RpcTuning {
 /// A signal the caller forwards to a running [`serve_rpc`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RpcSignal {
-    /// SIGINT. This build does not abort turns yet, so it detaches.
+    /// SIGINT: stop what `abort` stops, without waiting for the turn to
+    /// pause, and keep serving. With nothing to stop, or a second SIGINT
+    /// within two seconds, the process exits as interrupted.
     Interrupt,
     /// SIGTERM or SIGHUP: stop as at the end of stdin, then exit with
     /// `exit_code`. A second signal exits at once.
@@ -244,6 +247,8 @@ pub(crate) struct Shared {
     pub context: Context,
     /// The compactions this process runs.
     pub jobs: commands::Jobs,
+    /// The turns this process starts, which `abort` waits for.
+    pub turns: commands::Turns,
     /// The bound chat's extension commands, as last listed.
     pub command_list: commands::CommandList,
     /// The generation of the newest binding.
@@ -301,6 +306,7 @@ impl Shared {
             tuning,
             context,
             jobs: commands::Jobs::default(),
+            turns: commands::Turns::default(),
             command_list: commands::CommandList::default(),
             generation,
         }
@@ -515,24 +521,68 @@ async fn probe(control: &mut Client) -> Result<(), RpcError> {
     }
 }
 
-/// What the first signal does.
+/// How soon a second SIGINT exits, whatever the first stopped.
+const SECOND_INTERRUPT: Duration = Duration::from_secs(2);
+
+/// What a signal does while commands are read.
 enum Signalled {
-    /// SIGINT: exit at once.
-    Exit(RpcExit),
+    /// SIGINT: abort the turn and keep serving, or exit.
+    Interrupt,
     /// SIGTERM or SIGHUP: stop reading and let the requests in flight answer.
     Stop(RpcExit),
 }
 
-/// Reads the first signal, or notes that no signal can come.
+/// Reads a signal, or notes that no signal can come.
 fn first_signal(signal: Option<RpcSignal>, signalled: &mut bool) -> Option<Signalled> {
     match signal {
-        Some(RpcSignal::Interrupt) => Some(Signalled::Exit(RpcExit::Interrupted)),
+        Some(RpcSignal::Interrupt) => Some(Signalled::Interrupt),
         Some(RpcSignal::Terminate { exit_code }) => {
             Some(Signalled::Stop(RpcExit::Terminated { exit_code }))
         }
         None => {
             *signalled = false;
             None
+        }
+    }
+}
+
+/// SIGINTs: each stops what `abort` stops in a task of its own, which
+/// tells whether it stopped anything. A second one soon after exits.
+#[derive(Default)]
+struct Interrupts {
+    tasks: JoinSet<bool>,
+    last: Option<std::time::Instant>,
+}
+
+impl Interrupts {
+    /// Starts stopping the turn, or returns the exit for a second SIGINT.
+    fn interrupt(&mut self, shared: &Arc<Shared>) -> Option<(RpcExit, bool)> {
+        if self
+            .last
+            .is_some_and(|last| last.elapsed() < SECOND_INTERRUPT)
+        {
+            return Some((RpcExit::Interrupted, false));
+        }
+        self.last = Some(std::time::Instant::now());
+        let shared = shared.clone();
+        self.tasks.spawn(async move {
+            // A stop that fails, as with the daemon gone, stops nothing.
+            commands::stop(&shared)
+                .await
+                .is_ok_and(|stopped| stopped.any)
+        });
+        None
+    }
+
+    /// Resolves when a stop ends with nothing stopped, which exits. Pending
+    /// while no stop is running.
+    async fn idle(&mut self) -> (RpcExit, bool) {
+        loop {
+            match self.tasks.join_next().await {
+                Some(Ok(true)) => {}
+                Some(_) => return (RpcExit::Interrupted, false),
+                None => std::future::pending::<()>().await,
+            }
         }
     }
 }
@@ -546,15 +596,20 @@ async fn serve(
     signals: &mut mpsc::Receiver<RpcSignal>,
 ) -> (RpcExit, bool) {
     let mut tasks = JoinSet::new();
+    let mut interrupts = Interrupts::default();
     let mut signalled = true;
     let stop = 'read: loop {
         let line = tokio::select! {
             biased;
             signal = signals.recv(), if signalled => match first_signal(signal, &mut signalled) {
-                Some(Signalled::Exit(exit)) => return (exit, false),
+                Some(Signalled::Interrupt) => match interrupts.interrupt(shared) {
+                    Some(exit) => return exit,
+                    None => continue,
+                },
                 Some(Signalled::Stop(exit)) => break exit,
                 None => continue,
             },
+            exit = interrupts.idle() => return exit,
             () = shared.output.closed() => return (RpcExit::OutputClosed, false),
             () = shared.events.failed() => return (RpcExit::DaemonIncompatible, true),
             Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
@@ -573,10 +628,15 @@ async fn serve(
             tokio::select! {
                 biased;
                 signal = signals.recv(), if signalled => match first_signal(signal, &mut signalled) {
-                    Some(Signalled::Exit(exit)) => return (exit, false),
+                    Some(Signalled::Interrupt) => {
+                        if let Some(exit) = interrupts.interrupt(shared) {
+                            return exit;
+                        }
+                    }
                     Some(Signalled::Stop(exit)) => break 'read exit,
                     None => {}
                 },
+                exit = interrupts.idle() => return exit,
                 () = shared.output.closed() => return (RpcExit::OutputClosed, false),
                 () = shared.events.failed() => return (RpcExit::DaemonIncompatible, true),
                 task = &mut accepting => {
@@ -648,7 +708,12 @@ async fn accept(
         shared.output.respond(response, None).await;
         return None;
     };
-    let ticket = match shared.requests.admit(id.as_deref(), lane) {
+    // Turn input is what `abort` cancels before it is sent.
+    let admitted = match command.as_str() {
+        "prompt" | "steer" | "follow_up" => shared.requests.admit_turn(id.as_deref(), lane),
+        _ => shared.requests.admit(id.as_deref(), lane),
+    };
+    let ticket = match admitted {
         Ok(ticket) => ticket,
         Err(error) => {
             let response = RpcResponse::failure(id, Some(command), error);

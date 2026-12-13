@@ -29,7 +29,7 @@ struct Subscribe {
 }
 
 /// The chat's journal head, read on the control connection.
-async fn session_head(pool: &Arc<Pool>) -> Result<EventSequence, RpcError> {
+pub(super) async fn session_head(pool: &Arc<Pool>) -> Result<EventSequence, RpcError> {
     let heads = ClientAction::WaitEvents {
         session_id: pool.binding.session_id,
         after: 0,

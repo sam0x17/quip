@@ -1,6 +1,8 @@
 //! Turns through the session RPC against a daemon in this process: a
-//! prompt's events before its answer, and queued messages reaching the turn
-//! in order.
+//! prompt's events before its answer, queued messages reaching the turn in
+//! order, `abort` during a reply and a prompt that starts over after it,
+//! SIGINT, and the queue kept by an abort, taken back by `clear_queue`, with
+//! the paused turn continued by `resume_run`.
 
 use super::events::{chunked, delta, finish, kinds};
 use super::*;
@@ -56,6 +58,13 @@ fn user_texts(body: &Value) -> Vec<String> {
                 .collect(),
         })
         .collect()
+}
+
+/// Whether the model endpoint stays without a request for a moment.
+async fn no_request(listener: &TcpListener) -> bool {
+    tokio::time::timeout(Duration::from_millis(400), listener.accept())
+        .await
+        .is_err()
 }
 
 #[tokio::test]
@@ -208,6 +217,173 @@ async fn steering_then_follow_up_messages_reach_the_working_turn_in_order() {
         user_texts(bodies.last().unwrap()),
         ["Start", "Also check tests", "One more", "Then summarize"],
         "{bodies:#?}"
+    );
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    daemon.stop().await;
+}
+
+/// Starts a turn whose reply streams its first words and stays open.
+async fn streaming(host: &mut Host, listener: &TcpListener, id: &str) -> (TcpStream, Value) {
+    host.send_all(&[json!({"id": id, "type": "prompt", "message": "Write a long story"})])
+        .await;
+    let (mut stream, _) = requested(listener).await;
+    chunked(&mut stream, &delta(json!({"content": "Once"}), Value::Null)).await;
+    let records = through(host, |record| {
+        record["assistantMessageEvent"]["type"] == "text_delta"
+    })
+    .await;
+    let started = records
+        .iter()
+        .find(|record| response(id)(record))
+        .expect("the prompt is answered before its reply streams")
+        .clone();
+    (stream, started)
+}
+
+#[tokio::test]
+async fn abort_pauses_the_turn_after_its_stop_is_written_and_a_prompt_starts_over() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let (_session, mut host) = saved_chat(&fixture, &mut client).await;
+    let (_stream, started) = streaming(&mut host, &listener, "story").await;
+    let run_id = data(&started)["runId"].clone();
+
+    host.send_all(&[json!({"id": "abort", "type": "abort"})])
+        .await;
+    let records = through(&mut host, response("abort")).await;
+    let aborted = records.last().unwrap();
+    assert_eq!(
+        data(aborted),
+        &json!({"runId": run_id, "state": "paused"}),
+        "{aborted}"
+    );
+    let kinds = kinds(&records);
+    let end = kinds.iter().position(|kind| kind == "agent_end").unwrap();
+    assert_eq!(kinds[end + 1], "agent_settled", "{records:#?}");
+    assert_eq!(records[end + 1]["aborted"], true);
+    assert!(
+        no_request(&listener).await,
+        "nothing more is sent to the model"
+    );
+    // Abort with nothing working answers at once.
+    let again = host.call(json!({"id": "again", "type": "abort"})).await;
+    assert_eq!(data(&again), &json!({}));
+
+    // A prompt now starts a new turn in place of the paused one.
+    host.send_all(&[json!({"id": "over", "type": "prompt", "message": "Start over"})])
+        .await;
+    let (mut stream, body) = requested(&listener).await;
+    assert_eq!(user_texts(&body).last().unwrap(), "Start over");
+    reply(&mut stream, "Fresh start").await;
+    let records = through(&mut host, settled).await;
+    let over = records
+        .iter()
+        .find(|record| response("over")(record))
+        .expect("the prompt is answered");
+    assert_eq!(data(over)["disposition"], "started", "{over}");
+    assert_ne!(data(over)["runId"], run_id);
+    let ServerResult::Run(old) = ask(
+        &mut client,
+        ClientAction::GetRun {
+            run_id: serde_json::from_value(run_id).unwrap(),
+        },
+    )
+    .await
+    else {
+        panic!("expected the run");
+    };
+    assert_eq!(
+        old.state,
+        RunState::Cancelled,
+        "the paused turn was replaced"
+    );
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn sigint_aborts_the_turn_and_the_process_keeps_serving() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let (_session, mut host) = saved_chat(&fixture, &mut client).await;
+    let (_stream, _) = streaming(&mut host, &listener, "story").await;
+
+    host.signals.send(RpcSignal::Interrupt).await.unwrap();
+    let records = through(&mut host, settled).await;
+    assert_eq!(records.last().unwrap()["aborted"], true, "{records:#?}");
+    let pong = host.call(json!({"id": "ping", "type": "ping"})).await;
+    assert_eq!(pong["success"], true);
+    let state = host.call(json!({"id": "state", "type": "get_state"})).await;
+    assert_eq!(data(&state)["runState"], "paused");
+    assert!(no_request(&listener).await);
+    // With nothing working, SIGINT exits.
+    assert_eq!(
+        host.signal(RpcSignal::Interrupt).await,
+        RpcExit::Interrupted
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn abort_keeps_the_queue_which_clear_queue_takes_and_resume_run_goes_on() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let (_session, mut host) = saved_chat(&fixture, &mut client).await;
+    let (_stream, started) = streaming(&mut host, &listener, "story").await;
+    let run_id = data(&started)["runId"].clone();
+    let (queued, _) = host
+        .call_among_events(json!({"id": "later", "type": "follow_up", "message": "Then stop"}))
+        .await;
+    assert_eq!(data(&queued)["disposition"], "queued");
+
+    host.send_all(&[json!({"id": "abort", "type": "abort"})])
+        .await;
+    let aborted = through(&mut host, response("abort")).await;
+    assert_eq!(data(aborted.last().unwrap())["state"], "paused");
+    // A paused turn takes no queued message.
+    let (steer, _) = host
+        .call_among_events(json!({"id": "steer", "type": "steer", "message": "Hurry"}))
+        .await;
+    assert_eq!(
+        failure(&steer, "not_running"),
+        "No turn is running; send prompt instead."
+    );
+    let (queue, _) = host
+        .call_among_events(json!({"id": "queue", "type": "get_queue"}))
+        .await;
+    assert_eq!(data(&queue)["followUp"], json!(["Then stop"]));
+    let (cleared, records) = host
+        .call_among_events(json!({"id": "clear", "type": "clear_queue"}))
+        .await;
+    assert_eq!(
+        data(&cleared),
+        &json!({"steering": [], "followUp": ["Then stop"]})
+    );
+    assert!(cleared["commandId"].is_string(), "{cleared}");
+    assert!(
+        records
+            .iter()
+            .any(|record| record["type"] == "queue_update"),
+        "{records:#?}"
+    );
+
+    let (resumed, _) = host
+        .call_among_events(json!({"id": "resume", "type": "resume_run"}))
+        .await;
+    assert_eq!(data(&resumed), &json!({"runId": run_id}));
+    let (mut stream, _) = requested(&listener).await;
+    reply(&mut stream, "The end.").await;
+    let records = through(&mut host, settled).await;
+    assert_eq!(records.last().unwrap()["aborted"], false, "{records:#?}");
+    let (again, _) = host
+        .call_among_events(json!({"id": "again", "type": "resume_run"}))
+        .await;
+    assert_eq!(
+        failure(&again, "not_running"),
+        "No unfinished turn to resume."
     );
     assert_eq!(host.close().await, RpcExit::InputClosed);
     daemon.stop().await;

@@ -1,10 +1,11 @@
-//! Turns: `prompt`, `steer`, `follow_up`, `clear_queue` and `resume_run`.
+//! Turns: `prompt`, `steer`, `follow_up`, `clear_queue`, `resume_run` and
+//! `abort`.
 //!
 //! A `prompt` that names no extension command starts a turn when the chat
 //! has none working, and while one works queues the message for it when the
 //! prompt says how (`streamingBehavior` `steer` or `followUp`), as `steer`
-//! and `follow_up` always do. Once a turn is paused, a prompt starts a new
-//! turn in place of it when the chat can start it over, as the terminal
+//! and `follow_up` always do. After `abort`, a prompt starts a new turn in
+//! place of the paused one when the chat can start it over, as the terminal
 //! interface's Enter does: a root chat's turn on the active branch that no
 //! unfinished goal holds. Any other unfinished turn goes on only with
 //! `resume_run`.
@@ -24,22 +25,34 @@
 //! turns as it may, is sent again for up to [`RpcTuning::request`], with a
 //! `notice` that says what it waits for.
 //!
-//! `clear_queue` takes back every message queued on the active branch.
+//! `abort` cancels the prompts and queued messages that have not sent their
+//! command, which answer `cancelled`, stops this process's compactions of
+//! the chat, waits for the starts already sent, then asks the working turn
+//! to pause. It then waits, holding no daemon connection, until the turn
+//! has stopped working and the event stream has written that change, and
+//! answers with the turn's state. `cancel` stops only that wait: the pause
+//! stays requested, and `abort` answers `cancelled` with `applied: true`.
+//! SIGINT stops the same without the wait. The queue is kept: its messages
+//! go to the turn that resumes or replaces the paused one, and
+//! `clear_queue` takes them back.
 //!
 //! [`RpcTuning::request`]: crate::rpc::RpcTuning::request
 
 use super::{
-    Answer, Data, Receipt, extensions, fields,
+    Answer, Data, Receipt,
+    events::session_head,
+    extensions, fields,
     jobs::{self, ATTEMPTS, FIRST_RETRY, LAST_RETRY, Resend, SAME_ID_PASSES, Unanswered},
 };
 use crate::{
     prompt::{Attachment, PromptUpload, UserPrompt},
     rpc::{
         Shared,
+        events::RunSeen,
         hydrate::chat,
         output::Mark,
         pool::Pool,
-        requests::{Slot, Ticket},
+        requests::{self, Slot, Ticket},
         unexpected,
     },
     turn::template_candidate,
@@ -47,14 +60,24 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_types::{
     Branch, BranchId, ClientAction, Command, CommandOutcome, CommandRequest, CommandResult,
-    EXECUTOR_FINISHING, GoalCard, MAX_STORED_TEXT_BYTES, NodeId, QueuedInput, QueuedInputKind, Run,
-    RunId, RunLease, RunState, ServerResult, Session,
+    EXECUTOR_FINISHING, EventSequence, GoalCard, MAX_STORED_TEXT_BYTES, NodeId, QueuedInput,
+    QueuedInputKind, Run, RunId, RunLease, RunState, ServerResult, Session,
     rpc::{NoticeLevel, RpcError, RpcErrorCode, RpcEvent},
     skill_block,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Arc, time::Instant};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{RwLock, watch};
+
+/// How often `abort` asks the daemon whether the turn it paused has
+/// stopped, in case the event stream cannot show it, as when the bound
+/// ephemeral chat is gone.
+const ABORT_POLL: Duration = Duration::from_secs(1);
 
 /// The answer to a prompt sent while a turn works without saying how to
 /// queue it, worded as the reference agent words it.
@@ -62,8 +85,8 @@ const STREAMING: &str = "Agent is already processing. Specify streamingBehavior 
 /// The answer to a prompt in a chat whose unfinished turn cannot be started
 /// over.
 const UNFINISHED: &str = "An unfinished turn is paused; send resume_run to continue it.";
-/// The answer while a turn asked to pause is still stopping.
-const PAUSING: &str = "The turn is still pausing; send the message again once it has stopped.";
+/// The answer while the turn `abort` paused is still stopping.
+const PAUSING: &str = "The turn is still pausing; send the message again once abort has answered.";
 const NOT_RUNNING: &str = "No turn is running; send prompt instead.";
 
 const START_UNCONFIRMED: &str =
@@ -74,6 +97,25 @@ const TAKE_UNCONFIRMED: &str =
     "the quip daemon may have emptied the queue; read get_queue before clearing it again";
 const RESUME_UNCONFIRMED: &str =
     "the quip daemon may have resumed the turn; read the chat before resuming again";
+
+/// The turns this process starts or resumes, which `abort` waits for.
+pub(crate) struct Turns {
+    /// Held shared by each start and resume while it sends its command, and
+    /// alone by `abort` while it finds the turn to pause, so it pauses a
+    /// turn being started too.
+    gate: RwLock<()>,
+    /// Counts `abort`s, which stop the starts the daemon holds back.
+    aborts: watch::Sender<u64>,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Self {
+            gate: RwLock::new(()),
+            aborts: watch::channel(0).0,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -208,7 +250,7 @@ pub(super) async fn prompt(
     record: Value,
 ) -> Result<Answer, RpcError> {
     let message: Message = fields("prompt", record)?;
-    if let Some(answer) = extensions::prompt(shared, slot, &message.message).await? {
+    if let Some(answer) = extensions::prompt(shared, ticket, slot, &message.message).await? {
         return Ok(answer);
     }
     let kind = message.streaming_behavior.map(Behavior::kind);
@@ -446,9 +488,12 @@ impl Sending<'_> {
             supersede,
         };
         let action = ClientAction::StartTurn(Box::new(CommandRequest::new(begin)));
-        self.ticket.submit()?;
-        let waiting = "Waiting for the paused turn to stop; the new turn starts next.";
-        let outcome = send(self.shared, self.pool, &action, waiting, START_UNCONFIRMED).await?;
+        let outcome = {
+            let _gate = self.shared.turns.gate.read().await;
+            self.ticket.submit()?;
+            let waiting = "Waiting for the paused turn to stop; the new turn starts next.";
+            send(self.shared, self.pool, &action, waiting, START_UNCONFIRMED).await?
+        };
         Ok(Answer {
             data: Data::Value(json!({"disposition": "started", "runId": run_id.to_string()})),
             receipt: Some(Receipt::of(&outcome)),
@@ -531,7 +576,8 @@ impl Sending<'_> {
 /// reached, a few times, and while it answers that the same command passes
 /// later, for up to [`RpcTuning::request`](crate::rpc::RpcTuning::request),
 /// with a `notice` for each reason it gives: `waiting` while the turn the
-/// command replaces or resumes stops. A refusal because the chat changed is
+/// command replaces or resumes stops. An `abort` stops that wait, since the
+/// daemon accepted nothing. A refusal because the chat changed is
 /// [`Attempt::Refused`].
 async fn send(
     shared: &Shared,
@@ -541,6 +587,7 @@ async fn send(
     unconfirmed: &str,
 ) -> Result<CommandOutcome, Attempt> {
     let deadline = Instant::now() + shared.tuning.request;
+    let mut aborts = shared.turns.aborts.subscribe();
     let mut wait = FIRST_RETRY;
     let mut unreachable = 0;
     let mut maybe_sent = false;
@@ -592,7 +639,10 @@ async fn send(
                 return Err(jobs::unstarted(unanswered, unconfirmed).into());
             }
         }
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            _ = aborts.changed(), if held => return Err(requests::cancelled().into()),
+        }
         wait = (wait * 2).min(LAST_RETRY);
     }
 }
@@ -660,16 +710,165 @@ pub(super) async fn resume_run(shared: &Arc<Shared>, ticket: &Ticket) -> Result<
         expected_epoch: run.epoch,
     };
     let action = ClientAction::ResumeTurn(Box::new(CommandRequest::new(resume)));
-    ticket.submit()?;
-    let waiting = "Waiting for the paused turn to stop; it resumes next.";
-    let outcome = match send(shared, &pool, &action, waiting, RESUME_UNCONFIRMED).await {
-        Ok(outcome) => outcome,
-        Err(Attempt::Refused(error) | Attempt::Failed(error)) => return Err(error),
+    let outcome = {
+        let _gate = shared.turns.gate.read().await;
+        ticket.submit()?;
+        let waiting = "Waiting for the paused turn to stop; it resumes next.";
+        match send(shared, &pool, &action, waiting, RESUME_UNCONFIRMED).await {
+            Ok(outcome) => outcome,
+            Err(Attempt::Refused(error) | Attempt::Failed(error)) => return Err(error),
+        }
     };
     Ok(Answer {
         data: Data::Value(json!({"runId": run.id.to_string()})),
         receipt: Some(Receipt::of(&outcome)),
         through: Some(Mark::new(pool.binding.generation, outcome.last_event)),
+    })
+}
+
+/// What `abort` and SIGINT stopped.
+pub(crate) struct Stopped {
+    /// Whether anything was stopped: a prompt or queued message, a
+    /// compaction or a turn.
+    pub any: bool,
+    /// The turn asked to pause.
+    turn: Option<Pausing>,
+}
+
+/// A turn asked to pause, and where the chat's journal was before it was
+/// read: any later change of the turn shows in the events after it.
+struct Pausing {
+    /// The connections of the chat the turn is in.
+    pool: Arc<Pool>,
+    run: RunId,
+    floor: EventSequence,
+}
+
+impl Pausing {
+    /// Whether the event stream has shown the turn stop working, or moved
+    /// on to another chat.
+    fn shown(&self, seen: &RunSeen) -> bool {
+        seen.generation != self.pool.binding.generation
+            || (seen.seq > self.floor
+                && seen
+                    .run
+                    .is_some_and(|(run, state)| run != self.run || !working(state)))
+    }
+
+    /// Waits until the turn has stopped working, and returns the event the
+    /// answer follows: the one the stream showed it in, or the chat's head
+    /// when the daemon said so first.
+    async fn stopped(&self, runs: &mut watch::Receiver<RunSeen>) -> Result<Mark, RpcError> {
+        let pool = &self.pool;
+        let generation = pool.binding.generation;
+        let mut streaming = true;
+        loop {
+            let seen = *runs.borrow_and_update();
+            if self.shown(&seen) {
+                return Ok(Mark::new(generation, seen.seq));
+            }
+            tokio::select! {
+                changed = runs.changed(), if streaming => streaming = changed.is_ok(),
+                () = tokio::time::sleep(ABORT_POLL) => {
+                    let run = active_run(pool).await?;
+                    if run.is_none_or(|run| run.id != self.run || !working(run.state)) {
+                        return Ok(Mark::new(generation, session_head(pool).await?));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn active_run(pool: &Arc<Pool>) -> Result<Option<Run>, RpcError> {
+    let session_id = pool.binding.session_id;
+    match pool
+        .control(ClientAction::GetActiveRun { session_id })
+        .await?
+    {
+        ServerResult::ActiveRun(run) => Ok(run),
+        _ => Err(unexpected("run")),
+    }
+}
+
+/// Stops what `abort` stops, without waiting for the turn: cancels the
+/// prompts and queued messages that have not sent their command, stops
+/// this process's compactions of the chat, waits for the starts and resumes
+/// being sent, and asks the working turn to pause.
+pub(crate) async fn stop(shared: &Arc<Shared>) -> Result<Stopped, RpcError> {
+    let cancelled = shared.requests.abort_turns();
+    let pool = shared.pool();
+    let compactions = shared.jobs.abort_compactions(pool.binding.session_id);
+    shared.turns.aborts.send_modify(|aborts| *aborts += 1);
+    pool.binding.check()?;
+    let gate = shared.turns.gate.write().await;
+    let floor = session_head(&pool).await?;
+    let run = active_run(&pool).await?.filter(|run| working(run.state));
+    if let Some(run) = &run
+        && !run.pause_requested
+    {
+        let pause = Command::RequestRunPause { lease: run.lease() };
+        let pause = ClientAction::CancelTurn(Box::new(CommandRequest::new(pause)));
+        match pool.control(pause).await {
+            Ok(_) => {}
+            // The turn ended, or was resumed or paused by another client,
+            // first: the wait below sees which.
+            Err(error) if error.code == RpcErrorCode::Conflict => {}
+            Err(error) => return Err(error),
+        }
+    }
+    drop(gate);
+    Ok(Stopped {
+        any: cancelled > 0 || compactions > 0 || run.is_some(),
+        turn: run.map(|run| Pausing {
+            pool,
+            run: run.id,
+            floor,
+        }),
+    })
+}
+
+/// `abort`: stops the turn, and answers once it has stopped working with
+/// its state, and the goal's when the chat has one.
+pub(super) async fn abort(shared: &Arc<Shared>, ticket: &Ticket) -> Result<Answer, RpcError> {
+    // What abort asks stays asked: from here on `cancel` stops only the
+    // wait, and abort answers that it did.
+    ticket.submit()?;
+    let mut runs = shared.events.runs();
+    let stopped = stop(shared).await?;
+    let Some(pausing) = stopped.turn else {
+        return Ok(Data::Value(json!({})).into());
+    };
+    let through = tokio::select! {
+        biased;
+        () = ticket.cancelled() => return Err(requests::cancelled().applied()),
+        through = pausing.stopped(&mut runs) => through?,
+    };
+    let pool = &pausing.pool;
+    let ServerResult::Run(run) = pool
+        .control(ClientAction::GetRun {
+            run_id: pausing.run,
+        })
+        .await?
+    else {
+        return Err(unexpected("run"));
+    };
+    let ServerResult::GoalCard(goal) = pool
+        .control(ClientAction::GetGoalCard {
+            session_id: run.session_id,
+        })
+        .await?
+    else {
+        return Err(unexpected("goal"));
+    };
+    let mut data = json!({"runId": run.id.to_string(), "state": run.state});
+    if let Some(goal) = goal {
+        data["goal"] = json!({"objective": goal.objective, "status": goal.status});
+    }
+    Ok(Answer {
+        data: Data::Value(data),
+        receipt: None,
+        through: Some(through),
     })
 }
 

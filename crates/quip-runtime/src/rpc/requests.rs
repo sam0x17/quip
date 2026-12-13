@@ -19,7 +19,12 @@
 //! A background job, as `compact` and `bash` are, takes its place in that
 //! order only for its start step and gives it up once the daemon runs the
 //! job, so later changes need not wait for the job to end. Once started,
-//! `cancel` asks the job itself to stop, and the job answers.
+//! `cancel` asks the job itself to stop, and the job answers. So does an
+//! `abort` once it has asked the turn to pause: `cancel` then stops only its
+//! wait, and it answers that the pause stays requested.
+//!
+//! `prompt`, `steer` and `follow_up` are admitted as turn input, which
+//! `abort` cancels as long as it has not sent its durable command.
 
 use quip_types::rpc::{MAX_RPC_IN_FLIGHT, RpcError, RpcErrorCode};
 use std::{
@@ -34,9 +39,9 @@ const REMEMBERED: usize = 1024;
 /// How a request runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
-    /// `hello`, `ping` and `cancel`: run at once and are not counted
-    /// against the in-flight limit. Cancelling one stops only its wait in
-    /// this process.
+    /// `hello`, `ping`, `cancel` and `abort`: run at once and are not
+    /// counted against the in-flight limit. Cancelling one stops only its
+    /// wait in this process.
     Control,
     /// Reads on a general daemon connection, once the changes read before
     /// them are answered. Cancelling one drops its daemon request, which
@@ -96,6 +101,8 @@ struct Entry {
     done: bool,
     /// A change sent its durable command to the daemon.
     submitted: bool,
+    /// Turn input, which `abort` cancels until it is submitted.
+    turn: bool,
 }
 
 #[derive(Default)]
@@ -124,6 +131,21 @@ pub(crate) struct Ticket {
 impl Requests {
     /// Admits a request, or fails with `duplicate_id` or `busy`.
     pub fn admit(self: &Arc<Self>, id: Option<&str>, lane: Lane) -> Result<Ticket, RpcError> {
+        self.enter(id, lane, false)
+    }
+
+    /// Admits turn input, a `prompt`, `steer` or `follow_up`, which
+    /// [`Requests::abort_turns`] cancels until it is submitted.
+    pub fn admit_turn(self: &Arc<Self>, id: Option<&str>, lane: Lane) -> Result<Ticket, RpcError> {
+        self.enter(id, lane, true)
+    }
+
+    fn enter(
+        self: &Arc<Self>,
+        id: Option<&str>,
+        lane: Lane,
+        turn: bool,
+    ) -> Result<Ticket, RpcError> {
         let mut table = self.table.lock().expect("request table lock");
         let key = match id {
             Some(id) => {
@@ -161,6 +183,7 @@ impl Requests {
                 cancel,
                 done: false,
                 submitted: false,
+                turn,
             },
         );
         Ok(Ticket {
@@ -187,6 +210,21 @@ impl Requests {
         }
     }
 
+    /// Cancels every turn input that has not sent its durable command, as
+    /// `abort` does, and returns how many it cancelled. Each answers
+    /// `cancelled`; one that sends its command first is left to finish.
+    pub fn abort_turns(&self) -> usize {
+        let table = self.table.lock().expect("request table lock");
+        let mut cancelled = 0;
+        for entry in table.live.values() {
+            if entry.turn && !entry.submitted && !entry.done && !*entry.cancel.borrow() {
+                entry.cancel.send_replace(true);
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     /// Requests in flight outside the control lane.
     #[cfg(test)]
     fn counted(&self) -> usize {
@@ -205,12 +243,27 @@ impl Ticket {
     }
 
     /// Resolves when the request is to stop where it is: when `cancel`
-    /// names it, unless it is a background job that sent its start, which
-    /// watches [`Ticket::cancelled`] and stops the job itself.
+    /// names it, unless it answers its own cancel: a background job that
+    /// sent its start, which watches [`Ticket::cancelled`] and stops the job
+    /// itself, or a control command that took effect.
     pub async fn stopped(&self) {
         self.cancelled().await;
-        if self.lane == Lane::Background && self.entry(|entry| entry.submitted) {
+        if self.answers_own_cancel() && self.entry(|entry| entry.submitted) {
             std::future::pending::<()>().await;
+        }
+    }
+
+    /// Whether, once submitted, the request answers a `cancel` itself.
+    fn answers_own_cancel(&self) -> bool {
+        matches!(self.lane, Lane::Background | Lane::Control)
+    }
+
+    /// Marks the request as no longer turn input, as a `prompt` that runs an
+    /// extension command is not: `abort` leaves it running.
+    pub fn not_turn_input(&self) {
+        let mut table = self.requests.table.lock().expect("request table lock");
+        if let Some(entry) = table.live.get_mut(&self.key) {
+            entry.turn = false;
         }
     }
 
@@ -226,9 +279,10 @@ impl Ticket {
 
     /// Marks a change as sending its durable command: from now on `cancel`
     /// answers `too_late` and the request completes. A background job marks
-    /// its start the same way, after which `cancel` asks the job to stop.
-    /// Fails with `cancelled` when a `cancel` came first, so the command is
-    /// never sent.
+    /// its start the same way, after which `cancel` asks the job to stop,
+    /// and so does a control command that takes effect, after which `cancel`
+    /// stops only its wait. Fails with `cancelled` when a `cancel` or an
+    /// `abort` came first, so the command is never sent.
     pub fn submit(&self) -> Result<(), RpcError> {
         let mut table = self.requests.table.lock().expect("request table lock");
         let entry = table
@@ -245,15 +299,16 @@ impl Ticket {
     /// Marks the request answered with its result, so a later `cancel`
     /// reports it completed. False when a `cancel` came first, in which case
     /// the request answers `cancelled` as that `cancel` reported. A
-    /// background job that started gave its own answer to the `cancel`, so
-    /// its result stands.
+    /// background job that started, or a control command that took effect,
+    /// gave its own answer to the `cancel`, so its result stands.
     pub fn finish(&self) -> bool {
+        let answers = self.answers_own_cancel();
         let mut table = self.requests.table.lock().expect("request table lock");
         let entry = table
             .live
             .get_mut(&self.key)
             .expect("a ticket's entry lives until it is dropped");
-        let answered = self.lane == Lane::Background && entry.submitted;
+        let answered = answers && entry.submitted;
         if *entry.cancel.borrow() && !answered {
             return false;
         }
@@ -530,6 +585,65 @@ mod tests {
         assert!(stopped.await.is_err(), "the job is not dropped");
         assert!(started.finish(), "the job's own answer stands");
         assert_eq!(requests.cancel("bash"), CancelState::Completed);
+    }
+
+    #[tokio::test]
+    async fn abort_cancels_only_turn_input_that_has_not_sent_its_command() {
+        let requests = Arc::new(Requests::default());
+        let preparing = requests.admit_turn(Some("prompt"), Lane::Mutation).unwrap();
+        let sent = requests.admit_turn(Some("steer"), Lane::Mutation).unwrap();
+        sent.submit().unwrap();
+        let command = requests
+            .admit_turn(Some("command"), Lane::Mutation)
+            .unwrap();
+        command.not_turn_input();
+        let rename = requests.admit(Some("rename"), Lane::Mutation).unwrap();
+        let cancelled = requests.admit_turn(None, Lane::Mutation).unwrap();
+        cancelled.submit().unwrap();
+        let answered = requests
+            .admit_turn(Some("answered"), Lane::Mutation)
+            .unwrap();
+        assert!(answered.finish());
+
+        assert_eq!(requests.abort_turns(), 1);
+        tokio::time::timeout(Duration::from_secs(1), preparing.stopped())
+            .await
+            .expect("the prompt being prepared stops");
+        assert_eq!(
+            preparing.submit().unwrap_err().code,
+            RpcErrorCode::Cancelled
+        );
+        assert!(!preparing.finish(), "it answers cancelled");
+        // What sent its command finishes, and the rest is no turn input.
+        for ticket in [&sent, &command, &rename, &answered] {
+            let stopped = tokio::time::timeout(Duration::from_millis(30), ticket.stopped());
+            assert!(stopped.await.is_err());
+        }
+        assert!(sent.finish() && command.finish() && rename.finish());
+        assert_eq!(requests.abort_turns(), 0, "each is cancelled once");
+    }
+
+    #[tokio::test]
+    async fn a_control_command_that_took_effect_answers_its_own_cancel() {
+        let requests = Arc::new(Requests::default());
+        let waiting = requests.admit(Some("ping"), Lane::Control).unwrap();
+        assert_eq!(requests.cancel("ping"), CancelState::Cancelled);
+        tokio::time::timeout(Duration::from_secs(1), waiting.stopped())
+            .await
+            .expect("a control command that asked nothing stops at once");
+        assert!(!waiting.finish());
+        drop(waiting);
+
+        let abort = requests.admit(Some("abort"), Lane::Control).unwrap();
+        abort.submit().unwrap();
+        assert_eq!(requests.cancel("abort"), CancelState::Cancelled);
+        tokio::time::timeout(Duration::from_secs(1), abort.cancelled())
+            .await
+            .expect("the command sees the cancel");
+        let stopped = tokio::time::timeout(Duration::from_millis(30), abort.stopped());
+        assert!(stopped.await.is_err(), "the command is not dropped");
+        assert!(abort.finish(), "its own answer stands");
+        assert_eq!(requests.cancel("abort"), CancelState::Completed);
     }
 
     #[tokio::test]

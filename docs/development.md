@@ -8778,7 +8778,7 @@ continuing in a directory without a saved chat starts a new saved chat there,
 named by the name flag, where print mode's `--continue` fails as not found.
 Each input line runs in its own task and gets
 one response with its `id` when it finishes, in any order. `hello`, `ping`,
-`cancel`, `subscribe` and `abort_bash` answer at once. The read commands share at most two general daemon
+`cancel`, `subscribe`, `abort` and `abort_bash` answer at once. The read commands share at most two general daemon
 connections, closed after 45 s unused, before the daemon's 60 s idle limit,
 and at most two of `get_messages`, `get_entries`, `get_tree`,
 `get_fork_messages`, `get_last_assistant_text` and `read_blob` run at a time:
@@ -8789,7 +8789,7 @@ follow-up modes, which accept only `one-at-a-time`. As in the reference agent 1.
 were written, and `get_last_assistant_text` passes over replies that only
 call tools and stopped or failed replies without text. Other commands answer
 `Unknown command` until they are served. At most 32 requests are in flight
-beside `hello`, `ping`, `cancel`, `subscribe` and `abort_bash`; `cancel` drops a read's daemon request,
+beside `hello`, `ping`, `cancel`, `subscribe`, `abort` and `abort_bash`; `cancel` drops a read's daemon request,
 which closes that connection. Results have the reference agent's shapes: `AgentMessage` values,
 session entries with ISO times, and models with zero costs and no `baseUrl`.
 Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
@@ -8879,7 +8879,7 @@ the changes read before it, though not for other reads, and holds up no change
 read after it, so it describes the chat those changes bound and what they
 changed and is answered after them: a `get_state` or `get_messages` sent right
 after `switch_session` reads the new chat, and one sent after a rename has the
-new name. `hello`, `ping`, `cancel`, `subscribe` and `abort_bash` wait for nothing. Renames, deletion
+new name. `hello`, `ping`, `cancel`, `subscribe`, `abort` and `abort_bash` wait for nothing. Renames, deletion
 and model changes read the chat's revision just before they send and, when
 another client changed the chat in between, read it and send once more, so the
 last writer wins; with `expectedRevision`, the `sessionRevision` or
@@ -8998,22 +8998,34 @@ steering before its next model request and follow-ups once it would end, one
 message at a time. A queued message's images are named at the end of its
 stored text, `[image 1]` and on, and the turn takes the message without them.
 With no turn working, `steer` and `follow_up` fail `not_running` with `No turn
-is running; send prompt instead.`. Once a turn is paused, a prompt starts a
-new turn in place of it, as the terminal's Enter does, when the chat can
+is running; send prompt instead.`. After an abort, a prompt starts a new turn
+in place of the paused one, as the terminal's Enter does, when the chat can
 start it over: a root chat's turn on the active branch that no unfinished
 goal holds. Any other unfinished turn, a blocked one included, makes a prompt
 fail `conflict` with `An unfinished turn is paused; send resume_run to
 continue it.`, and one still pausing with `The turn is still pausing; send
-the message again once it has stopped.`. A start the daemon holds back,
+the message again once abort has answered.`. A start the daemon holds back,
 while the turn it replaces stops or while it runs as many turns as it may, is
 sent again for up to 30 s with a `notice {level: "info"}` that says what it
 waits for; one that lost a race with another client, which started a turn or
 added a message meanwhile, reads the chat again and decides once more, as a
 queued message does when its turn changed. `cancel` stops a prompt until it
 sends its durable command, its uploads included, after which it answers
-`too_late`. `clear_queue` takes every message queued on the active branch
-and answers their texts, `{steering, followUp}`, a template's as it was
-frozen. `resume_run` continues the chat's
+`too_late`. `abort` cancels the prompts and queued messages that have not
+sent their command, which fail `cancelled`, stops the process's compactions
+of the chat, waits for the starts already sent and asks a working turn to
+pause, as Escape does. Holding no daemon connection, it then waits until the
+turn has stopped working and its `agent_end` and `agent_settled {aborted:
+true}` are written, and answers `{runId, state}`, with `goal` for a chat that
+has one, or `{}` at once when no turn was working. A tool the pause cuts
+short leaves the turn `blocked` until its effect is settled. `cancel` stops
+only that wait: the pause stays requested and `abort` fails `cancelled` with
+`applied: true`. SIGINT does what `abort` does without the wait and keeps
+the process serving; with nothing to stop, or a second SIGINT within 2 s, the
+process exits as interrupted, code 130. The queue survives an abort, for the
+turn that resumes or replaces the paused one. `clear_queue` takes every
+message queued on the active branch and answers their texts, `{steering,
+followUp}`, a template's as it was frozen. `resume_run` continues the chat's
 paused, blocked or interrupted turn and answers `{runId}`; it fails
 `conflict` while the turn works and `not_running` without one.
 

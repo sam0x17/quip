@@ -1,7 +1,7 @@
 //! What a message does in each state of the chat's run, and turns against
-//! a fake daemon: a prompt cancelled during its upload, a start held while
-//! the turn it replaces stops, queued images, the queue taken back and
-//! `resume_run`.
+//! a fake daemon: `abort` racing the prompts being prepared and sent, a
+//! start held while the turn it replaces stops, queued images, the queue
+//! taken back, `resume_run` and SIGINT.
 
 use super::*;
 use crate::rpc::{
@@ -11,7 +11,7 @@ use crate::rpc::{
     tests::{LIMIT, answers, send, shared, spawn_serve},
 };
 use quip_types::{ErrorCode, GoalStatusKind, SessionId};
-use std::{collections::HashMap, sync::atomic::Ordering, time::Duration};
+use std::{collections::HashMap, sync::atomic::Ordering};
 use tokio::{
     io::{AsyncBufReadExt, BufReader, DuplexStream, Lines},
     sync::mpsc,
@@ -194,7 +194,7 @@ struct Loop {
     daemon: FakeDaemon,
     stdin: DuplexStream,
     lines: Lines<BufReader<DuplexStream>>,
-    _signals: mpsc::Sender<RpcSignal>,
+    signals: mpsc::Sender<RpcSignal>,
     serving: tokio::task::JoinHandle<(RpcExit, bool)>,
     _fixture: crate::rpc::test_daemon::Fixture,
 }
@@ -213,7 +213,7 @@ impl Loop {
             daemon: fixture.daemon.clone(),
             stdin,
             lines,
-            _signals: signals,
+            signals,
             serving,
             _fixture: fixture,
         }
@@ -252,6 +252,64 @@ impl Loop {
         }
         (answers, records)
     }
+
+    /// Waits until the daemon has received `count` turn commands.
+    async fn turn_actions(&self, count: usize) -> Vec<&'static str> {
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let actions = self.daemon.turn_actions.lock().unwrap().clone();
+                if actions.len() >= count {
+                    break actions;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the daemon receives the turn commands")
+    }
+
+    /// Whether a response arrives within a moment.
+    async fn quiet(&mut self) -> bool {
+        tokio::time::timeout(Duration::from_millis(150), self.lines.next_line())
+            .await
+            .is_err()
+    }
+}
+
+#[tokio::test]
+async fn abort_cancels_a_prompt_waiting_behind_a_change_and_sends_no_turn() {
+    let mut rpc = Loop::start().await;
+    // The rename's command is held, so the prompt waits behind it.
+    rpc.send(&[
+        json!({"id": "rename", "type": "set_session_name", "name": "first"}),
+        json!({"id": "prompt", "type": "prompt", "message": "hello"}),
+    ])
+    .await;
+    tokio::time::timeout(LIMIT, async {
+        while rpc.daemon.commands.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    rpc.send(&[json!({"id": "abort", "type": "abort"})]).await;
+    let answered = rpc.answers(2).await;
+    assert_eq!(
+        answered["prompt"]["code"], "cancelled",
+        "{}",
+        answered["prompt"]
+    );
+    assert_eq!(
+        answered["abort"]["data"],
+        json!({}),
+        "{}",
+        answered["abort"]
+    );
+    rpc.daemon.release.notify_one();
+    let renamed = rpc.answers(1).await;
+    assert_eq!(renamed["rename"]["success"], true);
+    assert!(rpc.daemon.turn_actions.lock().unwrap().is_empty());
+    rpc.serving.abort();
 }
 
 #[tokio::test]
@@ -287,7 +345,67 @@ async fn cancel_stops_a_prompt_during_its_upload_and_no_turn_starts() {
 }
 
 #[tokio::test]
-async fn a_start_held_while_the_paused_turn_stops_says_so() {
+async fn abort_waits_for_a_turn_being_started_then_pauses_it() {
+    let mut rpc = Loop::start().await;
+    rpc.daemon.hold_starts.store(true, Ordering::SeqCst);
+    rpc.send(&[json!({"id": "prompt", "type": "prompt", "message": "hello"})])
+        .await;
+    rpc.turn_actions(1).await;
+    // Once sent, the start is too late to cancel.
+    rpc.send(&[json!({"id": "late", "type": "cancel", "targetId": "prompt"})])
+        .await;
+    let answered = rpc.answers(1).await;
+    assert_eq!(answered["late"]["data"], json!({"state": "too_late"}));
+    rpc.send(&[
+        json!({"id": "abort", "type": "abort"}),
+        json!({"id": "ping", "type": "ping"}),
+    ])
+    .await;
+    // Abort waits for the start; ping does not.
+    let answered = rpc.answers(1).await;
+    assert!(answered.contains_key("ping"), "{answered:?}");
+    assert!(rpc.quiet().await);
+    assert_eq!(*rpc.daemon.turn_actions.lock().unwrap(), ["start"]);
+    rpc.daemon.turn_release.notify_one();
+    let answered = rpc.answers(2).await;
+    let prompt = &answered["prompt"];
+    assert_eq!(prompt["data"]["disposition"], "started", "{prompt}");
+    assert!(prompt["commandId"].is_string(), "{prompt}");
+    let abort = &answered["abort"];
+    assert_eq!(abort["data"]["runId"], prompt["data"]["runId"], "{abort}");
+    assert_eq!(abort["data"]["state"], "paused", "{abort}");
+    assert!(abort["data"].get("goal").is_none(), "{abort}");
+    assert_eq!(*rpc.daemon.turn_actions.lock().unwrap(), ["start", "pause"]);
+    rpc.serving.abort();
+}
+
+#[tokio::test]
+async fn cancelling_abort_stops_only_its_wait() {
+    let mut rpc = Loop::start().await;
+    rpc.daemon.set_run(RunState::Running, false);
+    rpc.daemon.slow_pause.store(true, Ordering::SeqCst);
+    rpc.send(&[json!({"id": "abort", "type": "abort"})]).await;
+    rpc.turn_actions(1).await;
+    assert!(rpc.quiet().await, "abort waits while the turn is pausing");
+    rpc.send(&[json!({"id": "stop", "type": "cancel", "targetId": "abort"})])
+        .await;
+    let answered = rpc.answers(2).await;
+    assert_eq!(answered["stop"]["data"], json!({"state": "cancelled"}));
+    let abort = &answered["abort"];
+    assert_eq!(abort["code"], "cancelled", "{abort}");
+    assert_eq!(abort["applied"], true, "{abort}");
+    let run = rpc.daemon.run.lock().unwrap().clone().unwrap();
+    assert!(run.pause_requested, "the pause stays requested");
+    // A prompt meanwhile hears that the turn is still pausing.
+    rpc.send(&[json!({"id": "prompt", "type": "prompt", "message": "again"})])
+        .await;
+    let answered = rpc.answers(1).await;
+    assert_eq!(answered["prompt"]["error"], PAUSING);
+    rpc.serving.abort();
+}
+
+#[tokio::test]
+async fn a_start_held_while_the_paused_turn_stops_says_so_and_abort_stops_it() {
     let mut rpc = Loop::start().await;
     let paused = rpc.daemon.set_run(RunState::Paused, true);
     rpc.daemon
@@ -317,6 +435,38 @@ async fn a_start_held_while_the_paused_turn_stops_says_so() {
     assert_eq!(*supersede, Some(paused.lease()));
     assert_eq!(rpc.daemon.run_state(), Some(RunState::Running));
 
+    // A start the daemon keeps holding back stops at abort, unsent.
+    rpc.daemon.set_run(RunState::Paused, true);
+    rpc.daemon
+        .turn_refusals
+        .lock()
+        .unwrap()
+        .extend([(ErrorCode::Busy, EXECUTOR_FINISHING); 64]);
+    rpc.send(&[json!({"id": "held", "type": "prompt", "message": "again"})])
+        .await;
+    let (_, records) = {
+        let line = tokio::time::timeout(LIMIT, rpc.lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        ((), serde_json::from_str::<Value>(&line).unwrap())
+    };
+    assert_eq!(records["type"], "notice", "{records}");
+    rpc.send(&[json!({"id": "abort", "type": "abort"})]).await;
+    let answered = rpc.answers(2).await;
+    assert_eq!(
+        answered["held"]["code"], "cancelled",
+        "{}",
+        answered["held"]
+    );
+    assert_eq!(
+        answered["abort"]["data"],
+        json!({}),
+        "{}",
+        answered["abort"]
+    );
+    assert_eq!(rpc.daemon.run_state(), Some(RunState::Paused));
     rpc.serving.abort();
 }
 
@@ -392,4 +542,22 @@ async fn resume_run_continues_only_an_unfinished_turn_that_is_not_working() {
         .await;
     assert_eq!(rpc.answers(1).await["again"]["code"], "conflict");
     rpc.serving.abort();
+}
+
+#[tokio::test]
+async fn sigint_pauses_the_working_turn_and_a_second_soon_after_exits() {
+    let mut rpc = Loop::start().await;
+    rpc.daemon.set_run(RunState::Running, false);
+    rpc.signals.send(RpcSignal::Interrupt).await.unwrap();
+    assert_eq!(rpc.turn_actions(1).await, ["pause"]);
+    // The process keeps serving.
+    rpc.send(&[json!({"id": "ping", "type": "ping"})]).await;
+    assert_eq!(rpc.answers(1).await["ping"]["success"], true);
+    assert!(!rpc.serving.is_finished());
+    rpc.signals.send(RpcSignal::Interrupt).await.unwrap();
+    let (exit, _) = tokio::time::timeout(LIMIT, &mut rpc.serving)
+        .await
+        .expect("a second SIGINT exits")
+        .unwrap();
+    assert_eq!(exit, RpcExit::Interrupted);
 }

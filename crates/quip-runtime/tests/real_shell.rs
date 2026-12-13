@@ -1,5 +1,6 @@
 //! Real shell commands through the daemon: a model's `bash` call, a user's
-//! `!` command, and the session RPC's `bash` and `abort_bash`. The shell's process gate and guard re-execute the
+//! `!` command, the session RPC's `bash` and `abort_bash`, and its `abort`
+//! during a model's `bash` call. The shell's process gate and guard re-execute the
 //! current binary, so this target has no test harness: its `main` serves
 //! those helper roles before running the tests. A target with a harness
 //! cannot serve them; its shells fail before their commands start.
@@ -30,7 +31,7 @@ use tokio::{
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
 
 /// The tests, run one after another, each on its own runtime.
-const TESTS: [(&str, Test); 3] = [
+const TESTS: [(&str, Test); 4] = [
     ("root_continues_after_a_bash_timeout", || {
         Box::pin(root_continues_after_a_bash_timeout())
     }),
@@ -40,6 +41,10 @@ const TESTS: [(&str, Test); 3] = [
     (
         "rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it",
         || Box::pin(rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it()),
+    ),
+    (
+        "rpc_abort_during_a_tool_stops_the_turn_and_sends_the_model_nothing_more",
+        || Box::pin(rpc_abort_during_a_tool_stops_the_turn_and_sends_the_model_nothing_more()),
     ),
 ];
 
@@ -599,6 +604,82 @@ async fn rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it() {
         answers["again"]["data"]["cancelled"], true,
         "{}",
         answers["again"]
+    );
+
+    drop(host);
+    bounded(rpc).await.unwrap().unwrap();
+    drop(client);
+    daemon.stop().await;
+}
+
+/// `abort` during a model's `bash` call stops the turn and answers once its
+/// stop is written, and the model is sent nothing more. The stop cuts the
+/// command short, so its effect is uncertain and the turn is blocked until
+/// that is settled, aborted all the same.
+async fn rpc_abort_during_a_tool_stops_the_turn_and_sends_the_model_nothing_more() {
+    let (daemon, listener, client, session) = start().await;
+    let (stdin, rpc_stdin) = tokio::io::duplex(64 * 1024);
+    let (rpc_stdout, stdout) = tokio::io::duplex(1024 * 1024);
+    let (_signals, receiver) = mpsc::channel(1);
+    let options = RpcOptions {
+        selection: RpcSelection::Existing(session.id),
+        setup: PreparedSetup::default(),
+        cwd: daemon.cwd.clone(),
+        tuning: RpcTuning::default(),
+    };
+    let paths = daemon.paths.clone();
+    let rpc =
+        tokio::spawn(
+            async move { serve_rpc(&paths, options, rpc_stdin, rpc_stdout, receiver).await },
+        );
+    let mut host = Host {
+        stdin,
+        stdout: BufReader::new(stdout).lines(),
+    };
+    assert_eq!(host.next().await["type"], "rpc_ready");
+
+    host.send(json!({"id": "check", "type": "prompt", "message": "Run the slow check."}))
+        .await;
+    let (mut call, _) = request(&listener).await;
+    let arguments = json!({"command": "sleep 30"}).to_string();
+    reply(
+        &mut call,
+        json!({"tool_calls":[{"index":0,"id":"slow","type":"function","function":{"name":"bash","arguments":arguments}}]}),
+        "tool_calls",
+    )
+    .await;
+    let mut run_id = Value::Null;
+    loop {
+        let record = host.next().await;
+        if record["type"] == "response" && record["id"] == "check" {
+            run_id = record["data"]["runId"].clone();
+        }
+        if record["type"] == "tool_execution_start" {
+            break;
+        }
+    }
+    host.send(json!({"id": "abort", "type": "abort"})).await;
+    let mut records = Vec::new();
+    let aborted = loop {
+        let record = host.next().await;
+        if record["type"] == "response" && record["id"] == "abort" {
+            break record;
+        }
+        records.push(record);
+    };
+    assert_eq!(aborted["success"], true, "{aborted}");
+    assert_eq!(aborted["data"]["state"], "blocked", "{aborted}");
+    assert_eq!(aborted["data"]["runId"], run_id, "{aborted}");
+    let settled = records
+        .iter()
+        .find(|record| record["type"] == "agent_settled")
+        .unwrap_or_else(|| panic!("the stop is written before the answer: {records:#?}"));
+    assert_eq!(settled["aborted"], true);
+    assert!(
+        timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "the model is sent nothing more"
     );
 
     drop(host);

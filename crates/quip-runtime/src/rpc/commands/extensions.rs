@@ -25,7 +25,7 @@ use super::{Answer, Data};
 use crate::rpc::{
     Shared, daemon_error,
     pool::{Lease, Pool},
-    requests::Slot,
+    requests::{Slot, Ticket},
     unexpected,
 };
 use quip_types::{
@@ -201,6 +201,7 @@ async fn lookup(
 /// `None` when it names none.
 pub(super) async fn prompt(
     shared: &Arc<Shared>,
+    ticket: &Ticket,
     slot: &mut Slot,
     message: &str,
 ) -> Result<Option<Answer>, RpcError> {
@@ -213,8 +214,9 @@ pub(super) async fn prompt(
         return Ok(None);
     };
     // The command changes nothing in the chat, so it holds up none of the
-    // changes read after it.
+    // changes read after it, and `abort` leaves it running.
     slot.leave();
+    ticket.not_turn_input();
     if invocation.arguments.len() > MAX_EXTENSION_COMMAND_ARGUMENT_BYTES {
         return Err(RpcError::invalid_request(
             "Extension command arguments exceed 16 KiB.",
