@@ -137,10 +137,10 @@ journal format or the library APIs.
   under **Installed**, each external provider's models under its name, and
   under **Available** the models not installed, with their download size and
   a partial download's progress. Highlighting one says how to get it for the
-  saved engine: on a Mac with managed oMLX, `/settings` on the Model row
-  downloads it and switches to it, on Linux `quip model download ID` comes
-  first, and without a managed engine `quip setup --model ID` sets one up
-  with it. Enter installs it (above); with a service from before model
+  saved engine: with a managed engine (oMLX on a Mac, llama.cpp on Linux)
+  `quip model download ID` comes first and then `/settings` on the Model
+  row, and without a managed engine `quip setup --model ID` sets one up with
+  it. Enter installs it (above); with a service from before model
   installs, or for an installed model, Enter copies the command and leaves
   the advice as a notice. A model with every file present but no receipt
   needs only verifying, and on a Mac one the earlier install has is reused.
