@@ -1140,9 +1140,12 @@ async fn a_disk_that_fills_during_the_download_stops_it_and_keeps_the_files() {
     let fixture = fixture().await;
     let weights = Hub::path(MODEL, WEIGHTS);
     fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
-    // Room at the start; then, a recheck later, the disk is nearly full.
+    // Room at the start; then, at the recheck, the disk is nearly full.
+    // The files download side by side in no set order, so the recheck
+    // comes only once every byte the hub sends before the stall is on
+    // disk: the small file and the weights' first part.
     let environment = ModelEnvironment {
-        recheck_bytes: 64 * 1024,
+        recheck_bytes: 300 + SENT as u64,
         ..fixture.environment(FakeDisk::answers([PLENTY, 1 << 30]))
     };
     let service = ModelService::start(&fixture.paths, environment).await;
