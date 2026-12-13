@@ -2316,6 +2316,29 @@ async fn draining_swap(
         )
         .await,
     );
+    // That turn says it waits for its model to load (design section 7.3).
+    bounded(async {
+        loop {
+            let Ok(ServerResult::TurnPreview(preview)) = ask(
+                client,
+                ClientAction::GetTurnPreview {
+                    run_id: waiting.id,
+                    after: None,
+                },
+            )
+            .await
+            else {
+                panic!("expected a turn preview");
+            };
+            if preview.is_some_and(|preview| {
+                preview.phase == TurnPhase::WaitingForModel && preview.wait == Some(TurnWait::Model)
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     // The swap runs as the engine's transition, which answers busy.
     bounded(async {
         while engine(client, EngineCommand::Status).await.is_ok() {

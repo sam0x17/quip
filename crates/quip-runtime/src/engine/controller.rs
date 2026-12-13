@@ -16,7 +16,7 @@ use crate::{
     execution::{GenerationCapacity, protocol},
     settings::filesystem::Directory,
 };
-use quip_agent::executor::{InferenceGate, InferenceRoute, Routing};
+use quip_agent::executor::{InferenceGate, InferenceRoute, Routing, name_route_wait};
 use quip_models::{EndpointConfig, ErrorKind, ModelError};
 use quip_tools::native::Cancellation;
 use quip_types::*;
@@ -882,7 +882,12 @@ impl EngineRoutes {
                 break transition;
             }
             drop(transition);
-            waiter.get_or_insert_with(|| Waiter::enter(self));
+            if waiter.is_none() {
+                waiter = Some(Waiter::enter(self));
+                // The turn says it waits for the model to load, as it does
+                // while another model unloads (design section 7.3).
+                name_route_wait(TurnWait::Model);
+            }
             self.wanted.notify_one();
             if generations.changed().await.is_err() {
                 return None.into();
