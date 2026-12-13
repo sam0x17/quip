@@ -10882,10 +10882,14 @@ file and the flag over it, and padding and completion rows read at start.
 from its first word to its last, edits it in an external editor, where a
 second edit that leaves 1 MiB + 1 byte is refused by its size, saves the first
 edit, sends the prompt whole in a turn on a 262,144-token backend, and on the
-32,768-token one records the blocked run's reason and the `/compact` refusal.
-`--only NAME` runs some scenarios and updates their results. The report, with the screens it names, goes to
-`quip-settings-panel-pty/report.json` beside the script; its `notes` list what
-the scenarios record without failing on it.
+32,768-token one sees the blocked run's reason once as an `Error:` line in the
+chat and records the `/compact` refusal. Each scenario's result names the
+build that ran it, as `quip --version` prints it, and the date; `--only NAME`
+runs some scenarios and keeps the other results as they were, and `--source`
+refuses a binary built from another commit than that checkout's. The report,
+with the screens it names, goes to `quip-settings-panel-pty/report.json`
+beside the script; its `notes` list what the scenarios record without failing
+on it.
 
 ## Fixtures and live qualification
 
