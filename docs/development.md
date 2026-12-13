@@ -11496,14 +11496,21 @@ page cache or a busy journal reach the time bound. A chat the journal does
 not hold is left out and keeps no card. An ephemeral chat's card still
 comes from `GetSessionCard`, which the daemon reads from that chat's own
 journal, and on a connection bound to an ephemeral chat a listed card is,
-as there, the journal's summary alone. A
-request may take 30 s instead of the worker's usual 2 s: each card counts
-its chat's messages, which takes longer for a large chat whose journal is
-not in the page cache, and the expiry of the usual limit would close the
-picker's connection. A request that fails, and a reply that is not a card
-list or leaves every chat for later, make the picker read the cards it has
-not read one chat at a time, as before, so a daemon at protocol 12 that
-cannot read the request (`invalid_request`) still opens the picker. Daemon
+as there, the journal's summary alone. The picker
+waits for each request as long as for any other, 2 s. A refusal, other
+than that of a daemon draining to stop, and a reply that is not a card list
+or leaves every chat for later make the picker read the cards it has not
+read one chat at a time, as before, so a daemon at protocol 12 that cannot
+read the request (`invalid_request`) still opens the picker. A request
+that gets no reply in time, loses its connection or meets a daemon that
+drains to stop fails the picker as a failed read of the chat list does,
+since the picker's connection is gone or the daemon takes no more
+requests: the worker shows `daemon response timed out; reconnecting` for
+the first and handles the others as it handles any request's lost
+connection or stopping daemon. A chat's
+own card request that fails that way in the per-chat reads fails the
+picker too, where the picker went on to read runs on the closed
+connection and reported a command ID to retry. Daemon
 tests compare each card with `GetSessionCard`, whose arm in `server.rs`
 reads the same parts in code of its own, for chats with and without
 messages, a run, a sub-agent's chat, a deleted chat, a goal and mail
@@ -11513,8 +11520,11 @@ unit tests run the journal worker by hand and find another client's read,
 sent during a request's first card, answered before its second, one job
 per card, and the chats past the time bound named in `more`;
 scripted worker tests read 250 chats in three requests, with a reply that
-leaves 40 chats for the next, and fall back for a refusal and for a reply
-that reads nothing. An opt-in `quip-bench` test, `host_cards`, reads the
+leaves 40 chats for the next, fall back for a refusal and for a reply
+that reads nothing, and fail within the usual wait, asking for no chat's
+card on a closed connection, for a card request that gets no reply, one
+whose connection closes, one a stopping daemon refuses and a chat's own
+card request that gets no reply after a refusal. An opt-in `quip-bench` test, `host_cards`, reads the
 card of each of the 4,162 chats in the `host-heavy` fixture's journal,
 deleted ones and sub-agents' included, both ways and finds them equal; run
 it with `cargo test -p quip-bench --test host_cards -- --ignored`, which

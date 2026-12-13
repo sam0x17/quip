@@ -34,11 +34,31 @@ fn prompt(chats: &[Session], id: SessionId) -> String {
     format!("Prompt {index}")
 }
 
+/// What a scripted daemon does with a request.
+enum Answer {
+    Reply(Box<Result<ServerResult, ProtocolError>>),
+    /// No reply, with the connection held open until the picker closes it.
+    Silence,
+    /// The connection closed without a reply, as by a daemon that stops.
+    HangUp,
+}
+
 /// Serves the picker's connection with `answer` until the picker closes
 /// it, and returns the requests it got.
 fn serve(
     listener: UnixListener,
     mut answer: impl FnMut(&ClientAction) -> Result<ServerResult, ProtocolError> + Send + 'static,
+) -> tokio::task::JoinHandle<Vec<ClientAction>> {
+    script(listener, move |action| {
+        Answer::Reply(Box::new(answer(action)))
+    })
+}
+
+/// [`serve`], with replies withheld or the connection closed as `answer`
+/// says.
+fn script(
+    listener: UnixListener,
+    mut answer: impl FnMut(&ClientAction) -> Answer + Send + 'static,
 ) -> tokio::task::JoinHandle<Vec<ClientAction>> {
     tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
@@ -46,13 +66,17 @@ fn serve(
         let mut seen = Vec::new();
         loop {
             let mut line = String::new();
-            if stream.read_line(&mut line).await.unwrap() == 0 {
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
                 return seen;
             }
             let request: ClientRequest = serde_json::from_str(&line).unwrap();
-            let result = answer(&request.action);
+            let answer = answer(&request.action);
             seen.push(request.action.clone());
-            reply_result(&mut stream, &request, result).await;
+            match answer {
+                Answer::Reply(result) => reply_result(&mut stream, &request, *result).await,
+                Answer::Silence => {}
+                Answer::HangUp => return seen,
+            }
         }
     })
 }
@@ -206,6 +230,107 @@ async fn the_picker_asks_chat_by_chat_when_cards_do_not_come_together() {
                 let expected = prompt(&listed, row.session.id);
                 assert_eq!(row.first_prompt.as_deref(), Some(expected.as_str()));
             }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// A card request that gets no reply in time, one whose connection closes
+/// and one a stopping daemon refuses fail the picker within the worker's
+/// usual two seconds, with the error the worker shows for any request: the
+/// timeout, or the dropped connection and the refusal that its outage
+/// handling turns into the daemon's state. None falls back to one request
+/// per chat on a connection that is gone. Nor does a chat's own card
+/// request that gets no reply after a refusal of the list.
+#[tokio::test]
+async fn a_card_request_that_fails_in_transit_fails_the_picker() {
+    #[derive(Clone, Copy, Debug)]
+    enum Failure {
+        Silence,
+        HangUp,
+        Stopping,
+        SilentCard,
+    }
+    for failure in [
+        Failure::Silence,
+        Failure::HangUp,
+        Failure::Stopping,
+        Failure::SilentCard,
+    ] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_directory, paths, listener) = fixture();
+            let chats = chats(3);
+            let server = script(listener, move |action| match action {
+                ClientAction::ListSessionPage { before, .. } => {
+                    Answer::Reply(Box::new(Ok(page(&chats, *before))))
+                }
+                ClientAction::ListEphemeral => {
+                    Answer::Reply(Box::new(Ok(ServerResult::Sessions(Vec::new()))))
+                }
+                ClientAction::ListSessionCards { .. } => match failure {
+                    Failure::Silence => Answer::Silence,
+                    Failure::HangUp => Answer::HangUp,
+                    Failure::Stopping => Answer::Reply(Box::new(Err(ProtocolError::new(
+                        ErrorCode::Busy,
+                        SHUTDOWN_ADMISSION_CLOSED,
+                    )))),
+                    Failure::SilentCard => Answer::Reply(Box::new(Err(ProtocolError::new(
+                        ErrorCode::InvalidRequest,
+                        "unknown variant `list_session_cards`",
+                    )))),
+                },
+                ClientAction::GetSessionCard { .. } => Answer::Silence,
+                other => panic!("unexpected request {other:?}"),
+            });
+            let mut worker = worker(paths);
+            let started = std::time::Instant::now();
+            let error = match worker.picker().await {
+                Err(error) => error,
+                Ok(()) => panic!("{failure:?}: the picker opened"),
+            };
+            let waited = started.elapsed();
+            let seen = server.await.unwrap();
+            match failure {
+                Failure::Silence | Failure::SilentCard => {
+                    assert_eq!(
+                        error.to_string(),
+                        "daemon response timed out; reconnecting",
+                        "{failure:?}"
+                    );
+                    assert!(waited >= REQUEST_TIMEOUT, "{failure:?} waited {waited:?}");
+                }
+                Failure::HangUp => assert!(
+                    matches!(&error, TuiError::Runtime(error)
+                        if quip_runtime::daemon_state::is_connection_dropped(error)),
+                    "{error:?}"
+                ),
+                Failure::Stopping => assert!(
+                    matches!(&error, TuiError::Runtime(error)
+                        if quip_runtime::daemon_state::is_draining(error)),
+                    "{error:?}"
+                ),
+            }
+            assert!(
+                waited < REQUEST_TIMEOUT * 2,
+                "{failure:?} waited {waited:?}"
+            );
+            let singles = seen
+                .iter()
+                .filter(|action| matches!(action, ClientAction::GetSessionCard { .. }))
+                .count();
+            let expected = if matches!(failure, Failure::SilentCard) {
+                1
+            } else {
+                0
+            };
+            assert_eq!(singles, expected, "{failure:?}");
+            assert!(
+                !seen
+                    .iter()
+                    .any(|action| matches!(action, ClientAction::GetActiveRun { .. })),
+                "{failure:?}"
+            );
         })
         .await
         .unwrap();

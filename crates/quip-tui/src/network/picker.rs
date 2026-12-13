@@ -1,20 +1,13 @@
-use super::{Update, Worker, connect, exchange, exchange_within};
+use super::{Update, Worker, connect, exchange};
 use crate::TuiError;
 use quip_runtime::RuntimeError;
 use quip_types::*;
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
-    time::Duration,
 };
 
 const SESSION_LIMIT: usize = 4096;
-/// How long one request for up to [`MAX_SESSION_CARDS`] cards may take. Each
-/// card counts the messages of its chat, so a request that names several
-/// large chats whose journal is not in the page cache can take longer than
-/// the worker's usual limit for a request, whose expiry would close the
-/// picker's connection and fail the picker.
-const CARDS_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct PickerRow {
     pub ephemeral: bool,
@@ -181,7 +174,7 @@ impl Worker {
             row.ephemeral = true;
             rows.insert(row.session.id, row);
         }
-        let carded = read_cards(&mut client, &mut rows, listed).await;
+        let carded = read_cards(&mut client, &mut rows, listed).await?;
         let mut expired = Vec::new();
         let mut cards = true;
         for row in rows.values_mut() {
@@ -207,7 +200,9 @@ impl Worker {
                         expired.push(row.session.id);
                         continue;
                     }
-                    Err(error) if row.ephemeral => return Err(error),
+                    // Only a refusal leaves the connection to the reads of
+                    // runs that follow; a reply that never came closed it.
+                    Err(error) if row.ephemeral || !refused(&error) => return Err(error),
                     _ => cards = false,
                 }
             }
@@ -248,29 +243,31 @@ impl Worker {
 
 /// Reads the cards of the persistent chats in `listed`, in that order, up to
 /// [`MAX_SESSION_CARDS`] in one request, and returns the chats it read. A
-/// chat the daemon no longer holds keeps no card. Once a request fails or
-/// its reply is not a card list, the chats not yet read are left to
-/// `GetSessionCard`, one request each, as an older picker read them all.
+/// chat the daemon no longer holds keeps no card. Once the daemon refuses a
+/// request, or its reply is not a card list or reads nothing, the chats not
+/// yet read are left to `GetSessionCard`, one request each, as an older
+/// picker read them all. A request that gets no reply in time, loses its
+/// connection or finds the daemon stopping fails the picker, as a failed
+/// read of the chat list does, since its connection is gone or the daemon
+/// takes no more requests.
 async fn read_cards(
     client: &mut quip_runtime::Client,
     rows: &mut HashMap<SessionId, PickerRow>,
     mut listed: Vec<SessionId>,
-) -> HashSet<SessionId> {
+) -> Result<HashSet<SessionId>, TuiError> {
     listed.retain(|id| rows.get(id).is_some_and(|row| !row.ephemeral));
     let mut carded = HashSet::new();
     while !listed.is_empty() {
         let ids: Vec<_> = listed
             .drain(..listed.len().min(MAX_SESSION_CARDS))
             .collect();
-        let Ok(ServerResult::SessionCards { cards, more }) = exchange_within(
-            client,
-            ClientAction::ListSessionCards { ids: ids.clone() },
-            CARDS_TIMEOUT,
-        )
-        .await
-        else {
-            break;
-        };
+        let (cards, more) =
+            match exchange(client, ClientAction::ListSessionCards { ids: ids.clone() }).await {
+                Ok(ServerResult::SessionCards { cards, more }) => (cards, more),
+                Ok(_) => break,
+                Err(error) if refused(&error) => break,
+                Err(error) => return Err(error),
+            };
         let later: HashSet<_> = more.into_iter().collect();
         let (deferred, read): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| later.contains(id));
         // A reply holds at least its first card, so one that leaves every
@@ -286,7 +283,13 @@ async fn read_cards(
         carded.extend(read);
         listed.splice(0..0, deferred);
     }
-    carded
+    Ok(carded)
+}
+
+/// Whether the daemon answered `error` and still takes requests on the
+/// connection: a refusal, but not that of a daemon draining to stop.
+fn refused(error: &TuiError) -> bool {
+    matches!(error, TuiError::Runtime(RuntimeError::Remote(error)) if !is_shutdown_refusal(error))
 }
 
 fn summarize_agents(rows: &mut HashMap<SessionId, PickerRow>) {
