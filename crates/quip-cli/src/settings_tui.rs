@@ -851,6 +851,22 @@ impl EditSession {
         .map_err(|error| error.to_string())?;
         Ok(inspected.is_none_or(|status| status.settings.is_some()))
     }
+
+    /// Whether the running daemon lists `path` as waiting for a restart
+    /// after a live save, as one from before `path` applied without a
+    /// restart does. Without a daemon that answers, nothing waits for one.
+    async fn daemon_restarts_for(&self, path: &str) -> bool {
+        let inspected = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut client = Client::connect(&self.paths).await.ok()?;
+            lifecycle_status(&mut client).await.ok()
+        })
+        .await;
+        inspected.ok().flatten().is_some_and(|status| {
+            status
+                .settings
+                .is_some_and(|live| live.restart_pending.iter().any(|pending| pending == path))
+        })
+    }
 }
 
 impl EditSession {

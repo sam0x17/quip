@@ -393,6 +393,10 @@ struct TurnSettings {
     policy: CompactionPolicy,
     /// The saved default and per-model thinking levels.
     thinking: ThinkingPreferences,
+    /// The model a chat without one of its own uses, when the saved
+    /// settings choose it at each turn: a managed oMLX engine's
+    /// `execution.model`.
+    default_model: Option<String>,
 }
 
 pub(crate) struct Supervisor {
@@ -925,7 +929,8 @@ impl Supervisor {
                 self.chat_models(session_id, None, control.ephemeral).await
             }
             ClientAction::ListChatModels => Ok(ServerResult::ChatModelCatalog(
-                self.config.chat_model_catalog(),
+                self.config
+                    .chat_model_catalog(self.turn_settings().default_model.as_deref()),
             )),
             ClientAction::CheckProvider {
                 session_id,
@@ -1218,6 +1223,7 @@ impl Supervisor {
                     skill_settings: hot.skills.skill_settings(),
                     policy: self.config.policy.with_overrides(hot.context.into()),
                     thinking: hot.thinking.clone(),
+                    default_model: hot.default_model.clone(),
                 }
             }
             None => TurnSettings {
@@ -1226,6 +1232,7 @@ impl Supervisor {
                 skill_settings: self.config.skill_settings.clone(),
                 policy: self.config.policy,
                 thinking: self.config.thinking.clone(),
+                default_model: None,
             },
         }
     }

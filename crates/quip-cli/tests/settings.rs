@@ -88,6 +88,12 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
             "{path}"
         );
     }
+    // A managed oMLX engine takes a new default model at the next turn.
+    assert!(classes.contains(&serde_json::json!({
+        "path": "execution.model",
+        "class": "next_turn",
+        "mode": "managed_omlx",
+    })));
     assert!(metadata["applied_record"].is_null());
     assert!(metadata["live"].is_null());
 

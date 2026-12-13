@@ -248,17 +248,22 @@ impl ExecutionConfig {
         self.chat_models = models;
     }
 
-    /// The catalog `ListChatModels` returns. The first model is the one a
-    /// chat without a saved model uses. A managed engine's models carry the
-    /// limits of its current generation.
-    pub(crate) fn chat_model_catalog(&self) -> ChatModelCatalog {
+    /// The catalog `ListChatModels` returns. Its default, the model a chat
+    /// without a saved model uses, is `default` when the daemon lists it,
+    /// as a managed oMLX engine's saved default model, else the first. A
+    /// managed engine's models carry the limits of its current generation.
+    pub(crate) fn chat_model_catalog(&self, default: Option<&str>) -> ChatModelCatalog {
         let models = self.engine_routes.as_ref().map_or_else(
-            || self.chat_models.clone(),
-            |routes| routes.capacity().models.clone(),
+            || self.chat_models.to_vec(),
+            |routes| routes.capacity().models.to_vec(),
         );
+        let listed = default.filter(|id| models.iter().any(|model| model.id == *id));
+        let default_model = listed
+            .or_else(|| models.first().map(|model| model.id.as_str()))
+            .map(str::to_owned);
         ChatModelCatalog {
-            default_model: models.first().map(|model| model.id.clone()),
-            models: models.to_vec(),
+            default_model,
+            models,
         }
     }
 
@@ -480,6 +485,8 @@ struct TurnStart {
     thinking: ThinkingPreferences,
     /// Requests send each image as its placeholder text.
     block_images: bool,
+    /// The saved default model, when the daemon reads it at each turn.
+    default_model: Option<String>,
 }
 
 impl NextTurnContext {
@@ -506,9 +513,11 @@ impl NextTurnContext {
                 self.block_images,
             ),
         };
-        let counts = self
-            .default_model
+        // The counts of the model a new chat's turn uses now.
+        let default_model = hot.as_ref().and_then(|hot| hot.default_model.clone());
+        let counts = default_model
             .as_deref()
+            .or(self.default_model.as_deref())
             .map(|model| (&self.system_tokens, model));
         let (fixed, counted) = fixed_context_costs(
             &self.base_system_prompt,
@@ -522,6 +531,7 @@ impl NextTurnContext {
             counted,
             thinking: thinking.clone(),
             block_images,
+            default_model,
         }
     }
 }
@@ -596,11 +606,22 @@ impl DaemonDisplay {
             fixed,
             counted,
             thinking,
+            default_model,
             ..
         } = self.next_turn.current();
-        let level = self
-            .default_model
+        // The saved default model's row, once the engine serves it.
+        let saved = default_model.and_then(|id| {
+            let routes = self.next_turn.routes.as_ref()?;
+            routes
+                .capacity()
+                .models
+                .iter()
+                .find(|model| model.id == id)
+                .cloned()
+        });
+        let level = saved
             .as_ref()
+            .or(self.default_model.as_ref())
             .map_or(self.backend_thinking, |model| {
                 default_level(model, &thinking, self.backend_thinking)
             });
@@ -854,6 +875,10 @@ pub(super) struct ChatInference {
     admission: Arc<Semaphore>,
     managed: Option<Arc<EngineRoutes>>,
     external: Option<ExternalChat>,
+    /// The saved default model of the turn this serves, when the daemon
+    /// reads it at each turn; a chat without a model of its own uses it
+    /// once the engine serves it.
+    default_model: Option<String>,
 }
 
 /// Where a chat reads `[providers]`: the daemon's live settings, read again
@@ -1155,10 +1180,18 @@ impl ChatInference {
         // Without a saved choice the chat gets a local model: a Claude or
         // Codex model is only ever one the user picked, even when every
         // local row is hidden behind a reserved prefix.
+        // The saved default model, when it is one of the daemon's own, comes
+        // before the first of them.
+        let local = |id: &str| {
+            view.models
+                .iter()
+                .find(|model| model.id == id && view.is_local(&model.id))
+        };
         let model = preferences
             .model
             .as_ref()
             .and_then(|id| view.models.iter().find(|model| model.id == *id))
+            .or_else(|| self.default_model.as_deref().and_then(local))
             .or_else(|| view.models.iter().find(|model| view.is_local(&model.id)))
             .unwrap_or(&view.models[0]);
         (model, self.level_on(model, preferences.thinking))
@@ -1644,6 +1677,7 @@ impl Supervisor {
             admission: self.admission.clone(),
             managed: self.config.engine_routes.clone(),
             external: None,
+            default_model: turn.default_model.clone(),
         }
     }
 
@@ -2023,6 +2057,7 @@ mod tests {
             admission: Arc::new(Semaphore::new(1)),
             managed: None,
             external: None,
+            default_model: None,
         }
     }
 
@@ -2048,7 +2083,7 @@ mod tests {
         )
         .unwrap();
         llama.configure_chat_models("llama.cpp", ["qwen4-standard"]);
-        let catalog = omlx.chat_model_catalog();
+        let catalog = omlx.chat_model_catalog(None);
         assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
         let [model] = &catalog.models[..] else {
             panic!("one model");
@@ -2062,7 +2097,7 @@ mod tests {
             ),
             ("Qwen4 35B A3B Uncensored (8-bit)", 1_048_576, 32_768, true)
         );
-        let [model] = &llama.chat_model_catalog().models[..] else {
+        let [model] = &llama.chat_model_catalog(None).models[..] else {
             panic!("one model");
         };
         // The request output limit is an eighth of a small window, below
@@ -2071,6 +2106,33 @@ mod tests {
             (model.context_tokens, model.output_tokens, model.images),
             (32_768, 4_096, true)
         );
+    }
+
+    /// A chat without a model of its own uses the saved default model at
+    /// its next turn once the daemon lists it, with no restart; a chat that
+    /// chose a model keeps it.
+    #[test]
+    fn a_chat_without_its_own_model_follows_the_saved_default() {
+        let mut inference = inference(vec![
+            chat_model("qwen4-abliterated", "oMLX", true),
+            chat_model("qwen4-standard", "oMLX", true),
+        ]);
+        let view = inference.view();
+        let unset = ChatModelPreferences::default();
+        let chosen = ChatModelPreferences {
+            model: Some("qwen4-abliterated".into()),
+            ..ChatModelPreferences::default()
+        };
+        assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-abliterated");
+        inference.default_model = Some("qwen4-standard".into());
+        assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-standard");
+        assert_eq!(
+            inference.selection(&view, &chosen).0.id,
+            "qwen4-abliterated"
+        );
+        // A default the daemon does not list leaves the first model.
+        inference.default_model = Some("qwen4-other".into());
+        assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-abliterated");
     }
 
     #[test]
@@ -3140,6 +3202,7 @@ mod tests {
                 admission: Arc::new(Semaphore::new(1)),
                 managed: Some(routes.clone()),
                 external: None,
+                default_model: None,
             };
 
             // A measurement at the model's limit launches first. One chat
@@ -3314,6 +3377,7 @@ mod tests {
                 admission: Arc::new(Semaphore::new(1)),
                 managed: Some(routes.clone()),
                 external: None,
+                default_model: None,
             };
 
             let mut preferences = chats.preferences(standard).await.unwrap();
@@ -3487,6 +3551,7 @@ mod tests {
                 admission: Arc::new(Semaphore::new(1)),
                 managed: Some(routes.clone()),
                 external: None,
+                default_model: None,
             };
             let mut preferences = chats.preferences(standard).await.unwrap();
             chats

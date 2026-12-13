@@ -14,11 +14,13 @@
 //! inspections and imports read on a blocking thread. A run reads `[images]`
 //! again before each model request, on its own task, as it samples the agent
 //! permissions before each tool call. `[goals]` is read once, by goal
-//! recovery when the daemon starts.
+//! recovery when the daemon starts. A daemon that runs a managed oMLX engine
+//! also reads `execution.model` at each turn: the model a chat without one
+//! of its own uses.
 
 use super::{
-    Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
-    apply::restart_pending,
+    ExecutionSettings, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    SkillPreferences, apply::restart_pending,
 };
 use quip_types::{
     ContextPreferences, GoalPreferences, ImagePreferences, LiveSettingsStatus, SecurityPreferences,
@@ -72,6 +74,11 @@ pub struct HotSettings {
     pub providers: super::ProvidersSettings,
     /// Read before each model request, so a change applies mid-turn.
     pub security: SecurityPreferences,
+    /// The model a chat without a model of its own uses, while the daemon
+    /// runs a managed oMLX engine, which serves every installed model: the
+    /// saved `execution.model`. `None` for every other engine, whose model
+    /// changes only at a daemon start.
+    pub default_model: Option<String>,
 }
 
 pub struct LiveSettings {
@@ -81,6 +88,9 @@ pub struct LiveSettings {
     baseline: Settings,
     /// The `[goals]` settings the daemon started with.
     goals: GoalPreferences,
+    /// The daemon runs a managed oMLX engine, so it follows the saved
+    /// default model.
+    follows_model: bool,
     state: Mutex<LiveState>,
 }
 
@@ -102,6 +112,10 @@ impl LiveSettings {
         } = baseline;
         let structural = captured.as_ref().map(|snapshot| snapshot.stamp.clone());
         let goals = effective.goals;
+        let follows_model = matches!(effective.execution, ExecutionSettings::ManagedOmlx(_));
+        let default_model = follows_model
+            .then(|| effective.execution.managed_model().map(str::to_owned))
+            .flatten();
         let current = HotSettings {
             generation: 0,
             stamp: structural.clone(),
@@ -112,9 +126,11 @@ impl LiveSettings {
             images: effective.images,
             providers: effective.providers,
             security: effective.security,
+            default_model,
         };
         Self {
             store,
+            follows_model,
             state: Mutex::new(LiveState {
                 current: Arc::new(current),
                 loaded: captured.is_some(),
@@ -156,7 +172,7 @@ impl LiveSettings {
     fn refresh(&self) -> MutexGuard<'_, LiveState> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match self.store.load_cached() {
-            Ok(snapshot) => state.observe(&self.baseline, &snapshot),
+            Ok(snapshot) => state.observe(&self.baseline, &snapshot, self.follows_model),
             // Before any file exists the daemon runs on its startup values.
             Err(SettingsError::Missing) if !state.loaded => state.error = None,
             Err(SettingsError::Missing) => {
@@ -172,7 +188,7 @@ impl LiveSettings {
 }
 
 impl LiveState {
-    fn observe(&mut self, baseline: &Settings, snapshot: &SettingsSnapshot) {
+    fn observe(&mut self, baseline: &Settings, snapshot: &SettingsSnapshot, follows_model: bool) {
         self.loaded = true;
         if self.seen.as_ref() != Some(&snapshot.stamp) {
             match restart_pending(baseline, &snapshot.settings) {
@@ -183,13 +199,22 @@ impl LiveState {
                 }
             }
             let settings = &snapshot.settings;
+            // A save that moves to another engine applies at the next start,
+            // so the daemon keeps its default until then.
+            let default_model = match &settings.execution {
+                ExecutionSettings::ManagedOmlx(managed) if follows_model => {
+                    Some(managed.model.clone())
+                }
+                _ => self.current.default_model.clone(),
+            };
             let changed = settings.system_prompt != self.current.custom_system_prompt
                 || settings.skills != self.current.skills
                 || settings.context != self.current.context
                 || settings.thinking != self.current.thinking
                 || settings.images != self.current.images
                 || settings.providers != self.current.providers
-                || settings.security != self.current.security;
+                || settings.security != self.current.security
+                || default_model != self.current.default_model;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
@@ -200,6 +225,7 @@ impl LiveState {
                 images: settings.images,
                 providers: settings.providers.clone(),
                 security: settings.security,
+                default_model,
             });
             self.seen = Some(snapshot.stamp.clone());
         }
@@ -308,6 +334,59 @@ mod tests {
         assert_eq!(hot.generation, 2);
         assert_eq!(hot.thinking.models["local-qwen4"], "max");
         assert!(live.status().restart_pending.is_empty());
+    }
+
+    /// A daemon on a managed oMLX engine reads the saved default model at
+    /// each turn without a restart; one on another engine, or a save that
+    /// moves to another engine, keeps the model it started with.
+    #[test]
+    fn a_managed_omlx_daemon_follows_the_saved_default_model() {
+        use crate::settings::{ExecutionSettings, ManagedLlamaSettings, ManagedOmlxSettings};
+        let omlx = |model: &str| {
+            let mut managed = ManagedOmlxSettings::new("/venv/bin/python".into());
+            managed.model = model.into();
+            Settings {
+                execution: ExecutionSettings::ManagedOmlx(managed),
+                ..Settings::default()
+            }
+        };
+        let (_root, store) = store();
+        let first = store.initialize(omlx("qwen4-abliterated")).unwrap();
+        let live = started(&store);
+        assert_eq!(
+            live.current().default_model.as_deref(),
+            Some("qwen4-abliterated")
+        );
+        let second = store.update(&first.stamp, omlx("qwen4-standard")).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.default_model.as_deref(), Some("qwen4-standard"));
+        assert_eq!(hot.generation, 1);
+        assert!(live.status().restart_pending.is_empty());
+
+        // Moving to managed llama.cpp waits for the daemon to start, and
+        // the daemon keeps the default it had.
+        let llama = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+            ..Settings::default()
+        };
+        store.update(&second.stamp, llama.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.default_model.as_deref(), Some("qwen4-standard"));
+        assert_eq!(hot.generation, 1);
+        assert!(!live.status().restart_pending.is_empty());
+
+        // A daemon on managed llama.cpp has no default to follow.
+        let (_other, llama_store) = self::store();
+        let first = llama_store.initialize(llama).unwrap();
+        let live = started(&llama_store);
+        assert_eq!(live.current().default_model, None);
+        let mut moved = first.settings.clone();
+        if let ExecutionSettings::ManagedLlamaCpp(managed) = &mut moved.execution {
+            managed.model = "qwen4-standard".into();
+        }
+        llama_store.update(&first.stamp, moved).unwrap();
+        assert_eq!(live.current().default_model, None);
+        assert_eq!(live.status().restart_pending, ["execution.model"]);
     }
 
     #[test]

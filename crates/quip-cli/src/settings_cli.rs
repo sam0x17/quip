@@ -4,7 +4,7 @@ use quip_runtime::{
     AppliedState, ApplyClass, Client, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
     lifecycle_status,
-    settings::apply::{APPLY_CLASSES, activation, changes},
+    settings::apply::{APPLY_CLASSES, MODE_CLASSES, activation, changes},
 };
 use quip_tui::settings::PermissionsProblem;
 use quip_types::{AgentPermissions, LifecycleStatus};
@@ -211,9 +211,13 @@ async fn run_with(
                         "settings": status.settings,
                     })
                 });
+                // A row for one execution mode names it.
                 let classes: Vec<_> = APPLY_CLASSES
                     .iter()
                     .map(|(path, class)| serde_json::json!({"path": path, "class": class}))
+                    .chain(MODE_CLASSES.iter().map(|(mode, path, class)| {
+                        serde_json::json!({"path": path, "class": class, "mode": mode})
+                    }))
                     .collect();
                 write_json(serde_json::json!({
                     "desired_stamp": snapshot.stamp,

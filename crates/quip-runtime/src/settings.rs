@@ -1230,6 +1230,16 @@ impl fmt::Debug for Settings {
     }
 }
 impl ExecutionSettings {
+    /// The mode as `[execution] mode` names it, such as `managed_omlx`.
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Self::JournalOnly => "journal_only",
+            Self::ExternalQwen(_) => "external_qwen",
+            Self::ManagedOmlx(_) => "managed_omlx",
+            Self::ManagedLlamaCpp(_) => "managed_llama_cpp",
+        }
+    }
+
     pub fn managed_model(&self) -> Option<&str> {
         match self {
             Self::ManagedOmlx(managed) => Some(&managed.model),
