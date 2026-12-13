@@ -1661,6 +1661,7 @@ fn reads_mail_state(action: &ClientAction) -> bool {
         ClientAction::ReadAgentInbox { .. }
             | ClientAction::GetMailboxSummary { .. }
             | ClientAction::GetSessionCard { .. }
+            | ClientAction::ListSessionCards { .. }
     )
 }
 
@@ -1855,10 +1856,10 @@ fn dispatch(
             ServerResult::SessionStats(store.session_stats(session_id, blobs)?)
         }
         ClientAction::GetSessionCard { session_id } => {
-            let mut card = store.session_card(session_id)?;
-            card.goal = goals::session_card_goal(store, blobs, session_id)?;
-            card.mail = store.mail_badges(session_id, view, now_ms())?;
-            ServerResult::SessionCard(card)
+            ServerResult::SessionCard(crate::session_cards::card(store, blobs, view, session_id)?)
+        }
+        ClientAction::ListSessionCards { ids } => {
+            crate::session_cards::cards(store, blobs, view, ids)?
         }
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)

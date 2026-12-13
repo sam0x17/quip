@@ -1,0 +1,110 @@
+//! The picker's cards on the `host-heavy` fixture: every chat's card read up
+//! to a hundred in one request against the same card read one request each
+//! (performance design R-P6).
+
+use quip_bench::{
+    daemon::{self, JournalDaemon},
+    fixtures::FixtureCache,
+    guard::Guard,
+    synth::{DEFAULT_SEED, Profile},
+};
+use quip_runtime::{Client, RuntimePaths};
+use quip_store::Store;
+use quip_test_support::dirs::RuntimeDirs;
+use quip_types::{
+    ClientAction, MAX_SESSION_CARDS, ServerResult, Session, SessionCardEntry, SessionCursor,
+    SessionId,
+};
+use std::{collections::HashSet, path::Path};
+
+/// Every page of a chat list, from the newest chat on.
+fn pages(mut page: impl FnMut(Option<SessionCursor>) -> Vec<Session>) -> Vec<Session> {
+    let mut chats = Vec::new();
+    let mut before = None;
+    loop {
+        let next = page(before);
+        let Some(last) = next.last() else {
+            return chats;
+        };
+        before = Some(SessionCursor {
+            updated_at: last.updated_at,
+            id: last.id,
+        });
+        chats.extend(next);
+    }
+}
+
+/// Every chat in the journal at `path`, newest first: those the chat list
+/// shows, then each deleted chat with its sub-agents'.
+fn every_chat(path: &Path) -> Vec<SessionId> {
+    let store = Store::open(path).unwrap();
+    let live = pages(|before| store.list_sessions_page(before, 100).unwrap());
+    let deleted = pages(|before| store.list_archived_sessions_page(before, 100).unwrap());
+    let mut chats: Vec<_> = live.iter().map(|chat| chat.id).collect();
+    for root in deleted {
+        let family = store.session_family(root.id).unwrap();
+        chats.extend(family.iter().map(|chat| chat.id));
+    }
+    chats
+}
+
+async fn ask(client: &mut Client, action: ClientAction) -> ServerResult {
+    client.request(action).await.unwrap()
+}
+
+#[test]
+#[ignore = "reads host-heavy from the default fixture cache, which it builds when absent; run with --ignored"]
+fn host_heavy_cards_in_one_request_are_the_cards_read_one_by_one() {
+    let cache = FixtureCache::open(
+        FixtureCache::default_root().unwrap(),
+        Guard::from_environment().unwrap(),
+    )
+    .unwrap();
+    let fixture = cache.fixture(Profile::HostHeavy, DEFAULT_SEED).unwrap();
+    let dirs = RuntimeDirs::new("host-cards");
+    let state = fixture.copy_state(&dirs.state).unwrap();
+    let chats = every_chat(&state.join("journal.sqlite3"));
+    assert!(chats.len() >= fixture.manifest.stats.sessions);
+    assert_eq!(
+        chats.iter().collect::<HashSet<_>>().len(),
+        chats.len(),
+        "no chat is listed twice"
+    );
+    let paths = RuntimePaths::new(&dirs.state, &dirs.config).unwrap();
+    daemon::adopt(&paths).unwrap();
+    let daemon = JournalDaemon::start(paths.clone()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = Client::connect(&paths).await.unwrap();
+        let mut one_by_one = Vec::new();
+        for &session_id in &chats {
+            let ServerResult::SessionCard(card) =
+                ask(&mut client, ClientAction::GetSessionCard { session_id }).await
+            else {
+                panic!("a card request answers with a card");
+            };
+            one_by_one.push(SessionCardEntry { session_id, card });
+        }
+        let mut together = Vec::new();
+        for ids in chats.chunks(MAX_SESSION_CARDS) {
+            let ServerResult::SessionCards { cards, more } = ask(
+                &mut client,
+                ClientAction::ListSessionCards { ids: ids.to_vec() },
+            )
+            .await
+            else {
+                panic!("a request for cards answers with cards");
+            };
+            assert!(more.is_empty(), "a hundred host-heavy cards fit one reply");
+            together.extend(cards);
+        }
+        assert_eq!(together.len(), one_by_one.len());
+        for (together, alone) in together.iter().zip(&one_by_one) {
+            assert_eq!(together, alone, "the card of {}", alone.session_id);
+        }
+    });
+    drop(daemon);
+}

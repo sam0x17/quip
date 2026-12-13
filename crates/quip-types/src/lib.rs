@@ -104,9 +104,10 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// (env-robustness ER12). Version 12 adds `ReadBranchAfter`, the nodes after
 /// one a client already shows, with which a terminal follows its chat's
 /// newest page instead of reading the whole page at every reply
-/// (performance R-P3); the design takes a version for it, so a terminal
-/// meets a daemon without the request as a mismatch with a restart hint
-/// rather than as a refused read.
+/// (performance R-P3), and `ListSessionCards`, the picker cards of up to
+/// 100 chats in one request (performance R-P6); the design takes one version
+/// for them, so a terminal meets a daemon without them as a mismatch with a
+/// restart hint rather than as a refused read.
 ///
 /// Capacity requests did not change it: an older daemon answers one with a
 /// decodable `invalid_request`, a newer client reads an older daemon's

@@ -7500,6 +7500,9 @@ mod project_trust;
 #[path = "network/models_tests.rs"]
 mod model_jobs;
 
+#[path = "network/picker_tests.rs"]
+mod picker_tests;
+
 /// The chats a fake daemon serves while a missing directory is answered or
 /// the chat flags apply, and the refusals it gives the next commands, in
 /// order.

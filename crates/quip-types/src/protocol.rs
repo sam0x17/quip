@@ -860,6 +860,14 @@ pub enum ClientAction {
         after: NodeId,
         limit: u32,
     },
+    /// The cards of up to [`MAX_SESSION_CARDS`] chats in one request, each
+    /// as [`ClientAction::GetSessionCard`] reads it, in
+    /// [`ServerResult::SessionCards`] in the order asked. The connection's
+    /// journal answers, so an ephemeral chat's card still comes from
+    /// `GetSessionCard`. Protocol 12 added it.
+    ListSessionCards {
+        ids: Vec<SessionId>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -991,6 +999,15 @@ pub enum ServerResult {
     ExternalMail(Box<ExternalMailOutcome>),
     // model-install
     Models(Box<ModelReply>),
+    // performance
+    /// The cards [`ClientAction::ListSessionCards`] asked for, in the order
+    /// asked. `more` lists the asked chats left out to keep the cards within
+    /// [`MAX_PAGE_BYTES`] of JSON, the first card always included; ask for
+    /// them again. A chat the journal does not hold is in neither.
+    SessionCards {
+        cards: Vec<SessionCardEntry>,
+        more: Vec<SessionId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1166,3 +1183,15 @@ pub struct ChatToolsState {
 // gent-host
 mod external_mail;
 pub use external_mail::*;
+
+// performance: `ClientAction::ListSessionCards`.
+
+/// The most chats one [`ClientAction::ListSessionCards`] names.
+pub const MAX_SESSION_CARDS: usize = 100;
+
+/// One chat's card in [`ServerResult::SessionCards`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCardEntry {
+    pub session_id: SessionId,
+    pub card: SessionCard,
+}

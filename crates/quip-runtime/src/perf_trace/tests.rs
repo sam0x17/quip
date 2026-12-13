@@ -215,6 +215,9 @@ fn action_names_come_from_the_frame_tag() {
         ClientAction::ListChatModels,
         ClientAction::GetSessionStats { session_id },
         ClientAction::GetSessionCard { session_id },
+        ClientAction::ListSessionCards {
+            ids: vec![session_id],
+        },
         ClientAction::GetGoalCard { session_id },
         ClientAction::Lifecycle(LifecycleCommand::Inspect),
         ClientAction::Engine(EngineCommand::Stop { force: true }),

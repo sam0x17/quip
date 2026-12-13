@@ -137,7 +137,12 @@ a daemon from before them answers with a version mismatch. Protocol 12 added
 `ClientAction::ReadBranchAfter`, the nodes after one a client already shows
 on a branch's current path, newest first and bounded as `ReadBranch` pages
 are, or `Conflict` when that node is no longer on the path; a terminal reads
-the page again with `ReadBranch` then.
+the page again with `ReadBranch` then. It also added
+`ClientAction::ListSessionCards`, the cards of up to `MAX_SESSION_CARDS`
+(100) chats in one request, each as `GetSessionCard` reads it, in the order
+asked, within `MAX_PAGE_BYTES` of JSON: `ServerResult::SessionCards` names
+the chats left out after that bound in `more`, and leaves out chats the
+journal does not hold.
 
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
 lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,

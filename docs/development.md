@@ -4150,8 +4150,9 @@ Current limits:
   `/login`'s Recheck use protocol 8, those from before the transports'
   one-time notices in turn previews use protocol 9, those from before saved
   tool selections use protocol 10, and those from before reads of the nodes
-  after a shown one (`ReadBranchAfter`) use protocol 11; this build uses
-  protocol 12. Older daemons still accept lifecycle requests such as
+  after a shown one (`ReadBranchAfter`) and of many picker cards in one
+  request (`ListSessionCards`) use protocol 11; this build uses protocol 12.
+  Older daemons still accept lifecycle requests such as
   `quip restart`. A protocol 3 to 11 daemon answers every other request from
   this client, new actions included, with a version mismatch, which the
   client reports with a hint to run `quip restart`. So a daemon from before the providers answers a
@@ -11470,6 +11471,40 @@ and 3, but 10.1 and 10.9 ms in the two runs with 14, while
 `keystroke.streaming_text`, which commits nothing while keys are timed,
 reached 9.4 and 16.5 ms in two runs before. Only one run of each build is
 published, since a report's name holds only its date, profile and commit.
+
+**Picker cards** (`quip-tui/src/network/picker.rs`,
+`quip-runtime/src/session_cards.rs`). A picker row shows, beside a chat's
+name, its card: the first prompt, the message count, the active run, the
+goal, the sub-agent's state and the mail badges. The picker reads the cards
+of its persistent chats 100 at a time (`ClientAction::ListSessionCards`,
+protocol 12, at most `MAX_SESSION_CARDS`), newest first, where it sent
+`GetSessionCard` for each chat, up to 4,096 requests before it showed the
+list. The daemon reads each card with the function that answers
+`GetSessionCard`, in one job on its journal worker, and answers in the order
+asked. A card's first prompt and objectives stop at 512 characters, but a
+run's reason has no bound of its own, so the daemon stops adding cards once
+their JSON would pass 2 MiB (`MAX_PAGE_BYTES`), the first card always
+included, and names the chats it left out in `more`; the picker asks for
+those first in its next request. A chat the journal does not hold is left
+out and keeps no card. An ephemeral chat's card still comes from
+`GetSessionCard`, which the daemon reads from that chat's own journal. A
+request may take 30 s instead of the worker's usual 2 s: each card counts
+its chat's messages, which takes longer for a large chat whose journal is
+not in the page cache, and the expiry of the usual limit would close the
+picker's connection. A request that fails, and a reply that is not a card
+list or leaves every chat for later, make the picker read the cards it has
+not read one chat at a time, as before, so a daemon at protocol 12 that
+cannot read the request (`invalid_request`) still opens the picker. Daemon
+tests compare each card with `GetSessionCard` for chats with and without
+messages, a run, a sub-agent's chat, a deleted chat, a goal and mail
+badges, and read six cards whose runs have 400 KB reasons in two replies;
+scripted worker tests read 250 chats in three requests, with a reply that
+leaves 40 chats for the next, and fall back for a refusal and for a reply
+that reads nothing. An opt-in `quip-bench` test, `host_cards`, reads the
+card of each of the 4,162 chats in the `host-heavy` fixture's journal,
+deleted ones and sub-agents' included, both ways and finds them equal; run
+it with `cargo test -p quip-bench --test host_cards -- --ignored`, which
+builds the fixture in the default cache when it is missing.
 
 ### Fault injection
 
