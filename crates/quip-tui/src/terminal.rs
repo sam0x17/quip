@@ -332,17 +332,20 @@ impl Inline {
         images: Vec<Option<RowImage>>,
     ) -> io::Result<InlinePlan> {
         let plan = self.plan_linked(width, height, &lines, &links, &images);
-        // The kitty images the update writes over go first, as the reference agent deletes them.
-        // An iTerm2 image is cells of the screen, which the update clears with the rest.
+        // The kitty images the update writes over go first, as the reference agent deletes them,
+        // inside the update's synchronized output, so that a terminal never shows them gone
+        // before the rows that replace them. An iTerm2 image is cells of the screen, which the
+        // update clears with the rest.
         let replaced = match plan {
             InlinePlan::Unchanged | InlinePlan::InPlace(_) => None,
             InlinePlan::From { rewind, .. } => Some(self.previous.len() - rewind),
             InlinePlan::Full => Some(0),
         };
+        let mut deletes = String::new();
         if let Some(from) = replaced {
             for image in self.previous_images.iter().skip(from).flatten() {
                 if image.protocol == ImageProtocol::Kitty {
-                    queue!(output, Print(kitty::delete(image.id)))?;
+                    deletes.push_str(&kitty::delete(image.id));
                 }
             }
         }
@@ -352,6 +355,7 @@ impl Inline {
             lines: &lines,
             links: &links,
             images: &images,
+            deletes: &deletes,
         };
         write_plan(output, &plan, &rows)?;
         self.on_screen = self.on_screen_after(&plan, height, lines.len());
@@ -374,6 +378,9 @@ struct Rows<'a> {
     lines: &'a [Line<'static>],
     links: &'a [RowLinks],
     images: &'a [Option<RowImage>],
+    /// The kitty deletes of the images the update writes over, sent first in its synchronized
+    /// update.
+    deletes: &'a str,
 }
 
 /// The links on row `index` of a document whose first rows have `links`.
@@ -388,6 +395,7 @@ fn write_plan(output: &mut impl Write, plan: &InlinePlan, rows: &Rows<'_>) -> io
         lines,
         links,
         images,
+        deletes,
     } = *rows;
     match plan {
         InlinePlan::Unchanged => Ok(()),
@@ -403,7 +411,7 @@ fn write_plan(output: &mut impl Write, plan: &InlinePlan, rows: &Rows<'_>) -> io
             output.flush()
         }
         &InlinePlan::From { rewind, from } => {
-            queue!(output, BeginSynchronizedUpdate)?;
+            queue!(output, BeginSynchronizedUpdate, Print(deletes))?;
             if rewind > 0 {
                 queue!(output, MoveUp(rewind as u16))?;
             }
@@ -424,6 +432,7 @@ fn write_plan(output: &mut impl Write, plan: &InlinePlan, rows: &Rows<'_>) -> io
             queue!(
                 output,
                 BeginSynchronizedUpdate,
+                Print(deletes),
                 Clear(ClearType::All),
                 MoveTo(0, 0),
                 Clear(ClearType::Purge)

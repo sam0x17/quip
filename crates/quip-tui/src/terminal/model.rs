@@ -589,6 +589,13 @@ impl Replay {
             !self.screen.synchronizing(),
             "{plan:?} left synchronized output on"
         );
+        // Everything an update writes, the deletes of the kitty images it writes over
+        // included, is inside its one synchronized update.
+        assert!(
+            plan == InlinePlan::Unchanged || output.starts_with(b"\x1b[?2026h"),
+            "{plan:?} wrote before its synchronized update: {:?}",
+            String::from_utf8_lossy(&output)
+        );
         if plan == InlinePlan::Full {
             // A full render clears the shell rows with the rest.
             self.prompt = 0;

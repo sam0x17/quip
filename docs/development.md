@@ -12016,11 +12016,13 @@ Each frame reaches the terminal as one synchronized update (`ESC[?2026h`
 ... `ESC[?2026l`), so a terminal that supports synchronized output shows a
 frame whole or not at all, and one that does not ignores the two sequences.
 A fullscreen frame begins the update before ratatui writes the changed cells
-and ends it after the cursor, also when the write fails or the drawing
-panics, so the terminal does not hold the screen waiting for it. In the
-regular layout (see [Terminal screen tests](#terminal-screen-tests)) every
-update that writes, in place, from a changed row or in full, is one
-synchronized update, and an unchanged document still writes nothing.
+and ends it after the cursor and the frame's image commands, also when the
+write fails or the drawing panics, so the terminal does not hold the screen
+waiting for it. In the regular layout (see [Terminal screen
+tests](#terminal-screen-tests)) every update that writes, in place, from a
+changed row or in full, is one synchronized update, which begins with the
+deletes of the kitty images the update writes over, and an unchanged
+document still writes nothing.
 Restoring the terminal, on exit, on a suspend or while a panic
 unwinds, ends any update first, before it pops the keyboard flags or leaves
 the alternate screen, so a regular-mode write that failed partway leaves no
