@@ -911,3 +911,237 @@ fn ancestry_pages_run_from_a_node_to_the_root_and_refuse_other_sessions_nodes() 
         Err(StoreError::Invalid(_))
     ));
 }
+
+mod context_pages {
+    use super::*;
+    use quip_store::{ContextCursor, ContextPages, ContextRead, ContextReader, ContextRequest};
+
+    fn request(branch_id: BranchId, after: Option<&ContextCursor>) -> ContextRequest {
+        ContextRequest {
+            branch_id,
+            max_text_bytes: usize::MAX,
+            max_messages: usize::MAX,
+            after: after.cloned(),
+        }
+    }
+
+    fn read(store: &Store, id: BranchId, after: Option<&ContextCursor>) -> ContextPages {
+        let ContextRead::Complete(pages) = store.read_context_pages(request(id, after)).unwrap()
+        else {
+            panic!("unbounded read hit a limit")
+        };
+        pages
+    }
+
+    fn hidden() -> NodePayload {
+        NodePayload::UserShell(UserShellResult {
+            command: "true".into(),
+            output: "hidden".into(),
+            exit_code: Some(0),
+            cancelled: false,
+            exclude_from_context: true,
+            truncated: false,
+        })
+    }
+
+    #[test]
+    fn only_a_contiguous_append_can_reuse_a_cursor() {
+        let mut store = Store::in_memory().unwrap();
+        let session = new_session(&mut store);
+        let id = session.active_branch;
+        let root = append(&mut store, &session, message(Role::User, "initial"));
+        let first = read(&store, id, None).cursor;
+        let unchanged = read(&store, id, Some(&first));
+        assert!(unchanged.appended);
+        assert!(unchanged.nodes.is_empty());
+        append(&mut store, &session, hidden());
+        let reply = append(&mut store, &session, message(Role::Assistant, "answer"));
+        let delta = read(&store, id, Some(&first));
+        assert!(delta.appended);
+        assert_eq!(delta.nodes.len(), 1);
+        assert_eq!(delta.nodes[0].id, reply);
+
+        // Neither a revision gap nor a head change at the same revision
+        // proves an append, even if the old node remains an ancestor.
+        let mut gap = delta.cursor.branch().clone();
+        gap.context_revision += 1;
+        let mut changed = first.branch().clone();
+        changed.head = Some(reply);
+        for branch in [gap, changed] {
+            let mut reader = ContextReader::new(request(id, Some(&first)), branch).unwrap();
+            for node in store.read_branch(id, None, 10).unwrap() {
+                assert_eq!(reader.next_id(), Some(node.id));
+                reader.push(node).unwrap();
+            }
+            let ContextRead::Complete(pages) = reader.finish().unwrap() else {
+                panic!()
+            };
+            assert!(!pages.appended);
+            assert_eq!(pages.nodes.len(), 2);
+        }
+
+        let CommandResult::Branch(sibling) = execute(
+            &mut store,
+            Command::ForkBranch {
+                session_id: session.id,
+                id: BranchId::new(),
+                from: Some(root),
+            },
+        ) else {
+            panic!()
+        };
+        let sibling_pages = read(&store, sibling.id, Some(&first));
+        assert!(!sibling_pages.appended);
+        assert_eq!(sibling_pages.nodes[0].id, root);
+        let back = read(&store, id, Some(&sibling_pages.cursor));
+        assert!(!back.appended);
+        assert_eq!(back.nodes.len(), 2);
+
+        append(
+            &mut store,
+            &session,
+            NodePayload::ContextEdit {
+                target: root,
+                replacement: Some(vec![ContentBlock::text("changed")]),
+            },
+        );
+        let edited = read(&store, id, Some(&back.cursor));
+        assert!(!edited.appended);
+        assert_eq!(edited.nodes.len(), 3);
+        let copy = copy_request(
+            &session,
+            edited.cursor.branch(),
+            SessionForkTarget::ActiveLeaf,
+        );
+        let CommandResult::Session(copied) = store.execute(&copy, 100).unwrap().result else {
+            panic!()
+        };
+        let fork = read(&store, copied.active_branch, Some(&edited.cursor));
+        assert!(!fork.appended);
+        assert_eq!(fork.nodes.len(), 3);
+        assert_ne!(fork.nodes[2].id, root);
+        assert!(
+            matches!(fork.nodes[0].payload, NodePayload::ContextEdit { target, .. } if target == fork.nodes[2].id)
+        );
+    }
+
+    #[test]
+    fn retained_system_records_charge_bytes_and_excluded_boundary_ends_the_walk() {
+        let mut store = Store::in_memory().unwrap();
+        let session = new_session(&mut store);
+        let id = session.active_branch;
+        append(&mut store, &session, message(Role::User, "discard"));
+        let boundary = append(&mut store, &session, hidden());
+        append(&mut store, &session, message(Role::System, "old prompt"));
+        append(&mut store, &session, message(Role::User, "retained"));
+        let cursor = read(&store, id, None).cursor;
+        append(
+            &mut store,
+            &session,
+            NodePayload::Compaction {
+                summary: "summary".into(),
+                first_kept: Some(boundary),
+                source_revision: cursor.branch().context_revision,
+                system_checkpoint: SystemPatch::default(),
+                controller_notes: None,
+            },
+        );
+        let compacted = read(&store, id, Some(&cursor));
+        assert!(!compacted.appended);
+        assert_eq!(compacted.nodes.len(), 3);
+        append(&mut store, &session, message(Role::Assistant, "reply"));
+        let delta = read(&store, id, Some(&compacted.cursor));
+        assert!(delta.appended);
+        assert_eq!(delta.nodes.len(), 1);
+        let full = read(&store, id, None);
+        let bytes = full
+            .nodes
+            .iter()
+            .map(|node| serde_json::to_vec(node).unwrap().len())
+            .sum();
+        // A new tail message raises the maximum checked count to three,
+        // reached on the retained system record.
+        for after in [None, Some(&compacted.cursor), Some(&delta.cursor)] {
+            let mut bounded = request(id, after);
+            bounded.max_text_bytes = bytes;
+            bounded.max_messages = 3;
+            assert!(matches!(
+                store.read_context_pages(bounded.clone()).unwrap(),
+                ContextRead::Complete(_)
+            ));
+            bounded.max_messages -= 1;
+            assert!(matches!(
+                store.read_context_pages(bounded.clone()).unwrap(),
+                ContextRead::MessageLimit
+            ));
+            bounded.max_text_bytes -= 1;
+            assert!(matches!(
+                store.read_context_pages(bounded).unwrap(),
+                ContextRead::TextLimit
+            ));
+        }
+    }
+
+    #[test]
+    fn incomplete_or_cyclic_ancestry_is_never_projected() {
+        let mut store = Store::in_memory().unwrap();
+        let session = new_session(&mut store);
+        let id = session.active_branch;
+        let root = append(&mut store, &session, hidden());
+        let next = append(&mut store, &session, hidden());
+        let branch = store.get_branch(id).unwrap();
+        let start = || ContextReader::new(request(id, None), branch.clone()).unwrap();
+        let mut path = store.read_branch(id, None, 2).unwrap();
+
+        let mut reader = start();
+        reader.push(path[0].clone()).unwrap();
+        assert!(matches!(reader.finish(), Err(StoreError::Corrupt(_))));
+        let mut reader = start();
+        path[1].parent = Some(next);
+        reader.push(path[0].clone()).unwrap();
+        assert!((0..4).any(|index| matches!(
+            reader.push(path[(index + 1) % 2].clone()),
+            Err(StoreError::Corrupt(_))
+        )));
+
+        let mut reader = start();
+        path[0].payload = NodePayload::Compaction {
+            summary: "missing range".into(),
+            source_revision: 1,
+            system_checkpoint: SystemPatch::default(),
+            first_kept: Some(NodeId::new()),
+            controller_notes: None,
+        };
+        reader.push(path[0].clone()).unwrap();
+        assert_eq!(reader.next_id(), Some(root));
+        path[1].parent = None;
+        assert!(matches!(
+            reader.push(path[1].clone()),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn restarting_reads_the_same_multi_page_history_and_one_more_append() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut store = Store::open(&path).unwrap();
+        let session = new_session(&mut store);
+        let id = session.active_branch;
+        for _ in 0..=MAX_QUERY_ITEMS {
+            append(&mut store, &session, message(Role::User, "past"));
+        }
+        let previous = read(&store, id, None);
+        assert_eq!(previous.nodes.len(), MAX_QUERY_ITEMS as usize + 1);
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let restarted = read(&store, id, None);
+        assert!(!restarted.appended);
+        assert_eq!(restarted.nodes, previous.nodes);
+        let head = append(&mut store, &session, message(Role::Assistant, "new"));
+        let delta = read(&store, id, Some(&restarted.cursor));
+        assert!(delta.appended);
+        assert_eq!(delta.nodes.len(), 1);
+        assert_eq!(delta.nodes[0].id, head);
+    }
+}

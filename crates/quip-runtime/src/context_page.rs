@@ -50,24 +50,34 @@ async fn read_context_within(
             format!("query limit exceeds {MAX_QUERY_ITEMS}"),
         ));
     }
-    let mut attempt = 1;
-    let loaded = loop {
-        let session = journal
-            .call(move |store| store.get_session(session_id))
-            .await
-            .map_err(store_error)?;
-        match load_context(journal, session.active_branch, options).await {
-            Ok(loaded) => break loaded,
-            // The branch moved between the projection's first and last read.
-            Err(ExecutorError::Journal(StoreError::Conflict(_))) if attempt < ATTEMPTS => {
-                attempt += 1;
-            }
+    for _ in 0..ATTEMPTS {
+        match project_page(journal, session_id, offset, limit, options).await {
+            Ok(page) => return Ok(page),
+            Err(ExecutorError::Journal(StoreError::Conflict(_))) => continue,
             Err(ExecutorError::Journal(error)) => return Err(store_error(error)),
-            // The request is sound; the chat's context is past the executor's
-            // bounds or cannot be projected, as a turn on it would find.
             Err(error) => return Err(protocol(ErrorCode::Conflict, error.to_string())),
         }
-    };
+    }
+    Err(protocol(
+        ErrorCode::Conflict,
+        "branch changed while projecting context",
+    ))
+}
+
+/// The executor reads the branch in one snapshot. Reading the active branch
+/// and filling in message timestamps are separate jobs. Recheck both the
+/// selection and the revision before returning a page or count.
+async fn project_page(
+    journal: &JournalHandle,
+    session_id: SessionId,
+    offset: u32,
+    limit: u32,
+    options: &RequestOptions,
+) -> Result<ContextPage, ExecutorError> {
+    let session = journal
+        .call(move |store| store.get_session(session_id))
+        .await?;
+    let loaded = load_context(journal, session.active_branch, options).await?;
     let projection = loaded.projection;
     let sources: Vec<NodeId> = projection.message_source_ids().collect();
     let total = u32::try_from(projection.messages.len()).unwrap_or(u32::MAX);
@@ -92,17 +102,24 @@ async fn read_context_within(
     let mut nodes: Vec<NodeId> = page.iter().map(|(node_id, _)| *node_id).collect();
     nodes.sort_unstable();
     nodes.dedup();
-    let times = if nodes.is_empty() {
-        BTreeMap::new()
-    } else {
-        journal
-            .call(move |store| {
-                let times = store.session_node_times(session_id, &nodes)?;
-                Ok(nodes.into_iter().zip(times).collect())
-            })
-            .await
-            .map_err(store_error)?
-    };
+    let branch_id = loaded.branch.id;
+    let context_revision = loaded.branch.context_revision;
+    let times: BTreeMap<_, _> = journal
+        .call(move |store| {
+            if store.get_session(session_id)?.active_branch != branch_id
+                || store.get_branch(branch_id)? != loaded.branch
+            {
+                return Err(StoreError::Conflict(
+                    "branch changed while projecting context".into(),
+                ));
+            }
+            if nodes.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            let times = store.session_node_times(session_id, &nodes)?;
+            Ok(nodes.into_iter().zip(times).collect())
+        })
+        .await?;
     let messages = page
         .into_iter()
         .map(|(node_id, message)| ContextMessage {
@@ -112,8 +129,8 @@ async fn read_context_within(
         })
         .collect();
     Ok(ContextPage {
-        branch_id: loaded.branch.id,
-        context_revision: loaded.branch.context_revision,
+        branch_id,
+        context_revision,
         total,
         messages,
     })

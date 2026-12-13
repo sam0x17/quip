@@ -12564,6 +12564,41 @@ median. `attach.picker_select` stayed at 18 to 19 ms at the median and 37
 to 39 ms at p95, and `keystroke.picker_search` at 0.4 to 0.7 ms at the
 median with either build in four runs each.
 
+### Loading a turn's context
+
+For each model step the daemon asks the journal worker for one SQLite
+snapshot of the branch. The worker follows the head's parent links back
+to the newest checkpoint's retention boundary, or to the root. It can
+stop inside a history page. The ordinary paged history API still checks
+external cursors against the branch. A custom journal that implements
+only that API gets a fallback that checks the revision across its reads.
+
+The executor keeps the projection for this run in memory. On reload it
+can reuse it if the session and branch match and the parent walk reaches
+the projected head after exactly the revision increase. Each new node
+must belong to this branch. Excluded shell commands count as steps in
+that walk but use no context budget. The projection keeps its own head
+because writing a tool result can advance the branch before the next
+load. A newly appended edit or checkpoint, a changed path, a revision
+gap or an ambiguous tool group forces a fresh projection. An incomplete
+final tool group can take new results, so only that group and the new
+messages need regrouping. The journal enforces the byte and message
+limits over the cached prefix and the new nodes together. No cache
+survives a run or restart.
+
+A test compares the snapshot with the old page selection on a generated
+journal with a checkpoint. To repeat the comparison on all fixed
+profiles plus `active@1000000` and `host@7`, use the following command
+with temporary space for the full synthetic journals.
+
+```sh
+cargo test --locked -p quip-bench --lib snapshot_matches_paged_projection_for_every_profile -- --ignored
+```
+
+The `load_context` microbenchmarks exercise fresh projections. Compare
+the traced harness's `load_context` spans within a multi-step turn to
+measure projection reuse.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,

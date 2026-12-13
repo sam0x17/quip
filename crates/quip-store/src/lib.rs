@@ -13,6 +13,7 @@ mod chat_tools;
 mod commands;
 mod compact;
 mod consistency;
+mod context_pages;
 mod environment_binding;
 mod ephemeral;
 mod error;
@@ -43,6 +44,7 @@ pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
 pub use compact::checkpoint_payload;
 pub use consistency::ConsistencyReport;
+pub use context_pages::{ContextCursor, ContextPages, ContextRead, ContextReader, ContextRequest};
 pub use environment_binding::{
     AgentWorktree, DirectoryRewrite, DirectoryUse, EnvironmentReferences, read_environment_holders,
     read_environment_references, read_environment_roots, sessions_under, worktrees_under,
@@ -813,6 +815,10 @@ pub(crate) fn validate_record_size_within<T: Serialize + ?Sized>(
     value: &T,
     limit: usize,
 ) -> Result<()> {
+    record_size_within(value, limit).map(|_| ())
+}
+
+fn record_size_within<T: Serialize + ?Sized>(value: &T, limit: usize) -> Result<usize> {
     #[derive(Default)]
     struct Counter {
         bytes: usize,
@@ -847,7 +853,7 @@ pub(crate) fn validate_record_size_within<T: Serialize + ?Sized>(
         ));
     }
     result?;
-    Ok(())
+    Ok(counter.bytes)
 }
 
 fn execute_command(
