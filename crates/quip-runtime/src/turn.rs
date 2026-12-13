@@ -146,6 +146,27 @@ impl PreparedSelection {
     }
 }
 
+/// Resolve the stored working directory before applying flags or project
+/// trust to a saved chat. A stale override is cleared on the same client.
+pub(crate) async fn check_directory(client: &mut Client, mut session: Session) -> Result<Session> {
+    match directory(&session) {
+        Directory::Stored {
+            stale_override: false,
+        }
+        | Directory::Override(_) => {}
+        Directory::Stored {
+            stale_override: true,
+        } => session = clear_override(client, session).await?,
+        Directory::Missing => {
+            return Err(RuntimeError::MissingStoredDirectory {
+                session_id: session.id,
+                cwd: session.cwd,
+            });
+        }
+    }
+    Ok(session)
+}
+
 /// [`select_session`] for a selection prepared beforehand, which a client
 /// sends again after the daemon went away before it answered. A warning
 /// already given for an earlier attempt can be given again.
@@ -163,21 +184,7 @@ pub async fn select_prepared(
     };
     let (mut session, ephemeral) = find_session(client, paths, selection).await?;
     if !ephemeral {
-        match directory(&session) {
-            Directory::Stored {
-                stale_override: false,
-            }
-            | Directory::Override(_) => {}
-            Directory::Stored {
-                stale_override: true,
-            } => session = clear_override(client, session).await?,
-            Directory::Missing => {
-                return Err(RuntimeError::MissingStoredDirectory {
-                    session_id: session.id,
-                    cwd: session.cwd,
-                });
-            }
-        }
+        session = check_directory(client, session).await?;
     }
     // A chat this call created has the name already.
     let rename = first && origin == ChatOrigin::Existing;

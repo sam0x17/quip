@@ -27,7 +27,8 @@
 //! another chat, rename, delete or export it, those that change its model,
 //! thinking level and context size, `compact`, `bash`, `abort_bash`,
 //! extension commands through `prompt`, and turns: `prompt`, `steer`,
-//! `follow_up`, `clear_queue`, `resume_run` and `abort`. SIGINT aborts the
+//! `follow_up`, `clear_queue`, `resume_run`, `abort`, `abort_retry` and saved
+//! preferences when a settings writer is available. SIGINT aborts the
 //! turn as `abort` does. Any other command fails with
 //! `Unknown command: <type>`.
 
@@ -35,6 +36,8 @@ mod commands;
 mod events;
 mod hydrate;
 mod input;
+mod json_mode;
+pub use json_mode::JsonStream;
 mod open;
 mod output;
 mod pool;
@@ -84,9 +87,25 @@ pub(crate) const SERVED_CAPABILITIES: &[RpcCapability] = &[
     RpcCapability::InlineImages,
 ];
 
+/// One supported, validated live settings change.
+#[derive(Clone, Copy, Debug)]
+pub enum RpcSetting {
+    AutoCompaction(bool),
+    AutoRetry(bool),
+    Steering(quip_types::QueueMode),
+    FollowUp(quip_types::QueueMode),
+}
+
+/// The host's settings writer. Called off the async runtime on a blocking thread.
+pub trait RpcSettings: std::fmt::Debug + Send + Sync {
+    fn save(&self, edit: RpcSetting) -> Result<(), RpcError>;
+}
+
 /// What [`serve_rpc`] binds and how.
 #[derive(Clone, Debug)]
 pub struct RpcOptions {
+    /// The embedding client opts in to edits of the user's saved settings.
+    pub settings: Option<Arc<dyn RpcSettings>>,
     pub selection: RpcSelection,
     /// The tool and model flags, chat name and trust choice, resolved with
     /// [`crate::chat_setup::prepare`] before the call. Every chat the process
@@ -98,8 +117,7 @@ pub struct RpcOptions {
     /// name. The trust choice ([`PreparedSetup::approve`]) also goes to
     /// every chat it binds, each time it binds it, a `switch_session` back
     /// to the same chat included, where the terminal applies it once per
-    /// chat. Nothing sets it yet: `quip rpc --approve` (JR10) decides whether
-    /// it applies once per chat.
+    /// chat. Without a trust choice, notices go to stderr on each binding.
     pub setup: PreparedSetup,
     /// Where a new chat works, and where `Continue` looks.
     pub cwd: PathBuf,
@@ -257,6 +275,7 @@ pub(crate) struct Shared {
 
 /// What the commands that open chats need from the start.
 pub(crate) struct Context {
+    pub settings: Option<Arc<dyn RpcSettings>>,
     pub paths: RuntimePaths,
     /// The model flags, which every chat the process binds gets.
     pub setup: PreparedSetup,
@@ -409,6 +428,7 @@ pub async fn serve_rpc(
     mut signals: mpsc::Receiver<RpcSignal>,
 ) -> Result<RpcExit, RpcStartError> {
     let RpcOptions {
+        settings,
         selection,
         setup,
         cwd,
@@ -452,6 +472,7 @@ pub async fn serve_rpc(
     let (output, writer) = Output::start(stdout, first, limits, cursor);
     let (events, pump) = EventStream::start(pool.clone(), output.clone(), tuning, cursor);
     let context = Context {
+        settings,
         paths: paths.clone(),
         setup,
         cwd,

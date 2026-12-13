@@ -1102,6 +1102,7 @@ mod tests {
 
     fn state(preferences: ChatModelPreferences) -> ChatModelState {
         ChatModelState {
+            turn_preferences: None,
             session_id: SessionId::new(),
             display: DisplayProfile {
                 model: preferences

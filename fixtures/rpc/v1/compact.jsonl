@@ -1,0 +1,4 @@
+{"dir":"in","record":{"type":"compact","id":"c","customInstructions":"Keep the newest marker."}}
+{"dir":"out","record":{"type":"compaction_start","reason":"manual"}}
+{"dir":"out","record":{"type":"compaction_end","aborted":false,"seq":"$seq","result":{"firstKeptEntryId":"$uuid:entry"}}}
+{"dir":"out","record":{"type":"response","id":"c","command":"compact","success":true,"data":{"firstKeptEntryId":"$uuid:entry"}}}

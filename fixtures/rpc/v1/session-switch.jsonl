@@ -1,0 +1,8 @@
+{"dir":"in","record":{"type":"new_session","id":"new"}}
+{"dir":"out","record":{"type":"resync","reason":"session_changed"}}
+{"dir":"out","record":{"type":"session_bound","session":{"id":"$uuid:new"}}}
+{"dir":"out","record":{"type":"response","id":"new","command":"new_session","success":true,"data":{"sessionId":"$uuid:new"}}}
+{"dir":"in","record":{"type":"switch_session","id":"back","sessionPath":"$uuid:original"}}
+{"dir":"out","record":{"type":"resync","reason":"session_changed"}}
+{"dir":"out","record":{"type":"session_bound","session":{"id":"$uuid:original"}}}
+{"dir":"out","record":{"type":"response","id":"back","command":"switch_session","success":true,"data":{"sessionId":"$uuid:original","imported":false}}}

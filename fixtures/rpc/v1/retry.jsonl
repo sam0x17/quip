@@ -1,0 +1,12 @@
+{"dir":"in","record":{"type":"prompt","id":"say","message":"Try once more"}}
+{"dir":"out","record":{"type":"agent_start","seq":"$seq"}}
+{"dir":"out","record":{"type":"turn_start"}}
+{"dir":"out","record":{"type":"message_start","message":{"role":"user"}}}
+{"dir":"out","record":{"type":"message_end","message":{"role":"user"}}}
+{"dir":"out","record":{"type":"response","id":"say","command":"prompt","success":true,"data":{"disposition":"started","runId":"$uuid:say"}}}
+{"dir":"out","record":{"type":"agent_end","willRetry":true}}
+{"dir":"out","record":{"type":"auto_retry_start","attempt":1,"delayMs":"$any"}}
+{"dir":"out","record":{"type":"agent_start"}}
+{"dir":"out","record":{"type":"auto_retry_end","attempt":1,"success":true}}
+{"dir":"out","record":{"type":"agent_end","willRetry":false}}
+{"dir":"out","record":{"type":"agent_settled","aborted":false}}

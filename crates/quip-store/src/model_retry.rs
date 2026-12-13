@@ -8,6 +8,45 @@
 use crate::commands::{executing_run, has_unsettled, transition_run};
 use crate::*;
 
+impl Store {
+    /// Check the scheduled backoff and persist pause intent in one write
+    /// transaction. Begin and pause can race on the very same executor lease.
+    pub fn pause_scheduled_retry(
+        &mut self,
+        session_id: SessionId,
+        now: TimestampMs,
+    ) -> Result<Option<Run>> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(run) = commands::live_run(&tx, session_id)? else {
+            return Ok(None);
+        };
+        if run.state != RunState::Waiting
+            || run.pause_requested
+            || !matches!(
+                run.model_retry.as_ref().map(|retry| &retry.status),
+                Some(ModelRetryStatus::Scheduled { .. })
+            )
+        {
+            return Ok(None);
+        }
+        let request = CommandRequest::new(Command::RequestRunPause { lease: run.lease() });
+        let execution = execute_command(
+            &tx,
+            self.path.as_deref(),
+            &request,
+            &request_hash(&request)?,
+            now,
+        )?;
+        let CommandResult::Run(pausing) = execution.outcome.result else {
+            unreachable!("request_run_pause returns the run");
+        };
+        tx.commit()?;
+        Ok(Some(pausing))
+    }
+}
+
 pub(super) fn record(
     c: &Connection,
     lease: RunLease,

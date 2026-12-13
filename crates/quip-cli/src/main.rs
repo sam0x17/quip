@@ -37,6 +37,7 @@ mod print;
 mod probe_cli;
 mod provider_cli;
 mod release_update;
+mod rpc_cli;
 mod session_env_cli;
 mod session_flags;
 mod session_tools_cli;
@@ -101,6 +102,39 @@ struct Arguments {
     /// yet.
     #[arg(long)]
     verbose: bool,
+    /// Chat output format. RPC reads session commands from stdin.
+    #[arg(long, value_enum, overrides_with = "mode")]
+    mode: Option<ChatMode>,
+    #[command(flatten)]
+    selection: SelectionArgs,
+    /// Export a Quip or version 3 session file to HTML and exit.
+    #[arg(
+        long,
+        num_args = 1..=2,
+        value_names = ["SESSION_FILE", "OUTPUT"],
+        conflicts_with_all = ["ephemeral", "resume", "continue_last", "session", "fork", "print", "json", "mode"]
+    )]
+    export: Option<Vec<PathBuf>>,
+    #[command(flatten)]
+    chat: ChatFlags,
+    /// The version whose **Update now** started this process, which then
+    /// does not offer an update. Every release must accept it, because the
+    /// release before it passes it.
+    #[arg(long, hide = true, value_name = "VERSION")]
+    updated_from: Option<String>,
+    #[command(subcommand)]
+    command: Option<Action>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ChatMode {
+    Text,
+    Json,
+    Rpc,
+}
+
+#[derive(clap::Args, Default)]
+struct SelectionArgs {
     /// Start a chat whose transcript lives only in daemon memory.
     #[arg(
         long,
@@ -134,33 +168,42 @@ struct Arguments {
         conflicts_with_all = ["resume", "continue_last"]
     )]
     session: Option<String>,
-    /// Export a Quip or version 3 session file to HTML and exit.
-    #[arg(
-        long,
-        num_args = 1..=2,
-        value_names = ["SESSION_FILE", "OUTPUT"],
-        conflicts_with_all = ["ephemeral", "resume", "continue_last", "session", "fork", "print", "json"]
-    )]
-    export: Option<Vec<PathBuf>>,
-    #[command(flatten)]
-    chat: ChatFlags,
-    /// The version whose **Update now** started this process, which then
-    /// does not offer an update. Every release must accept it, because the
-    /// release before it passes it.
-    #[arg(long, hide = true, value_name = "VERSION")]
-    updated_from: Option<String>,
-    #[command(subcommand)]
-    command: Option<Action>,
+}
+
+impl SelectionArgs {
+    fn target(&self) -> Option<ChatTarget> {
+        if self.ephemeral {
+            Some(ChatTarget::Ephemeral)
+        } else if self.resume {
+            Some(ChatTarget::Resume(None))
+        } else if self.continue_last {
+            Some(ChatTarget::Continue)
+        } else {
+            self.session.clone().map(ChatTarget::Session)
+        }
+    }
 }
 
 impl Arguments {
+    fn rpc(&self) -> bool {
+        self.mode == Some(ChatMode::Rpc)
+            || matches!(self.command, Some(Action::Rpc { raw_ipc: false, .. }))
+    }
+
+    fn selection(&self) -> &SelectionArgs {
+        match &self.command {
+            Some(Action::Rpc { selection, .. }) if selection.target().is_some() => selection,
+            _ => &self.selection,
+        }
+    }
+
     /// The chat flags given before any subcommand, then those after `resume`
     /// or `continue`, which come later on the command line and so win.
     fn chat_flags(&self) -> ChatFlags {
         match &self.command {
-            Some(Action::Resume { chat, .. } | Action::Continue { chat }) => {
-                self.chat.clone().then(chat.clone())
-            }
+            Some(
+                Action::Resume { chat, .. } | Action::Continue { chat } | Action::Rpc { chat, .. },
+            ) => self.chat.clone().then(chat.clone()),
             _ => self.chat.clone(),
         }
     }
@@ -170,15 +213,16 @@ impl Arguments {
     /// `resume` and `continue` subcommands count as `--resume` and
     /// `--continue`.
     fn session_diagnostics(&self) -> Vec<chat_setup::Diagnostic> {
+        let selected = self.selection();
         let fork = self.chat_flags().fork;
         session_flags::diagnostics(
             fork.as_deref(),
             &session_flags::Choices {
-                session: self.session.as_deref(),
-                continue_last: self.continue_last
+                session: selected.session.as_deref(),
+                continue_last: selected.continue_last
                     || matches!(self.command, Some(Action::Continue { .. })),
-                resume: self.resume || matches!(self.command, Some(Action::Resume { .. })),
-                ephemeral: self.ephemeral,
+                resume: selected.resume || matches!(self.command, Some(Action::Resume { .. })),
+                ephemeral: selected.ephemeral,
             },
         )
     }
@@ -384,8 +428,17 @@ enum Action {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
-    /// Proxy the versioned, newline-delimited local protocol on stdin/stdout.
-    Rpc,
+    /// Serve a chat over newline-delimited JSON on stdin and stdout.
+    Rpc {
+        #[arg(long, hide = true)]
+        raw_ipc: bool,
+        #[command(flatten)]
+        selection: SelectionArgs,
+        #[command(flatten)]
+        chat: ChatFlags,
+        #[arg(value_name = "PROMPT_OR_@FILE")]
+        prompt: Vec<String>,
+    },
     /// Print this invocation's state and config directories.
     Path,
 }
@@ -591,6 +644,9 @@ fn main() {
             diagnostics.print();
             std::process::exit(exit::code_for(error.as_ref()).code());
         }
+        if let Some(end) = error.downcast_ref::<rpc_cli::End>() {
+            std::process::exit(end.0.code());
+        }
         // The probe command said how its run ended.
         if let Some(exit) = error.downcast_ref::<probe_cli::ProbeExit>() {
             std::process::exit(exit.0);
@@ -702,12 +758,19 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let rpc = arguments.rpc();
     let result = runtime.block_on(run(arguments));
     // A credential command still running, such as a hung `apiKeyHelper`
     // whose request was dropped, holds a thread of the blocking pool, and
     // dropping the runtime waits for it: stop it first.
     quip_runtime::providers::stop_credential_commands();
-    drop(runtime);
+    if rpc {
+        // Tokio may have a blocking stdin read pending when the host
+        // terminates RPC without closing its end of the pipe.
+        runtime.shutdown_background();
+    } else {
+        drop(runtime);
+    }
     result
 }
 
@@ -747,7 +810,8 @@ fn chat_line_diagnostics(line: &argv::Line) -> Option<Vec<chat_setup::Diagnostic
     };
     let command = plain(Arguments::command())
         .mut_subcommand("resume", plain)
-        .mut_subcommand("continue", plain);
+        .mut_subcommand("continue", plain)
+        .mut_subcommand("rpc", plain);
     let (mut matches, refused, together) = match argv::read_leniently(line, command.clone()) {
         Some((matches, refused)) => (matches, refused, false),
         None => {
@@ -772,7 +836,7 @@ fn chat_line_diagnostics(line: &argv::Line) -> Option<Vec<chat_setup::Diagnostic
     let arguments = Arguments::from_arg_matches_mut(&mut matches).ok()?;
     if !matches!(
         arguments.command,
-        None | Some(Action::Resume { .. } | Action::Continue { .. })
+        None | Some(Action::Resume { .. } | Action::Continue { .. } | Action::Rpc { .. })
     ) {
         return None;
     }
@@ -830,6 +894,28 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     diagnostics::report(arguments.session_diagnostics())?;
     let chat = chat_target(&arguments)?;
+    let rpc = arguments.rpc();
+    let format = match (arguments.json, arguments.mode) {
+        (true, Some(ChatMode::Json | ChatMode::Text)) => {
+            return Err("choose --json or --mode, not both".into());
+        }
+        (true, _) => print::Format::Native,
+        (_, Some(ChatMode::Json)) => print::Format::Session,
+        _ => print::Format::Text,
+    };
+    if rpc && (arguments.print || arguments.json || chat_flags.list_models.is_some()) {
+        return Err("RPC mode cannot be combined with --print, --json or --list-models".into());
+    }
+    if arguments.mode.is_some() && chat.is_none() {
+        return Err("--mode applies to chat commands only".into());
+    }
+    if rpc {
+        let more = match &arguments.command {
+            Some(Action::Rpc { prompt, .. }) => prompt.as_slice(),
+            _ => &[],
+        };
+        rpc_cli::check_prompt(arguments.prompt.iter().chain(more))?;
+    }
     if let Some(Action::Migration {
         command: migration_cli::MigrationAction::Inventory(source),
     }) = &arguments.command
@@ -861,7 +947,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     // The models are listed before piped input is read or a chat opens, and
     // the command exits 0 even when a model flag is wrong.
     if let (Some(_), Some(search)) = (&chat, &chat_flags.list_models) {
-        let print_mode = arguments.print || arguments.json;
+        let print_mode = arguments.print || format != print::Format::Text;
         list_models::run(&paths, &setup, search.as_deref(), print_mode).await;
         return Ok(());
     }
@@ -869,6 +955,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         setup_cli::preflight(&paths, args).await?;
     }
     if let Some(chat) = chat {
+        if rpc {
+            return rpc_cli::run(paths, chat, &setup, arguments.verbose).await;
+        }
         return run_chat(
             paths,
             chat,
@@ -876,7 +965,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             &chat_flags,
             arguments.prompt,
             arguments.print,
-            arguments.json,
+            format,
             arguments.verbose,
             arguments.tui_mode.map(Into::into),
             arguments.updated_from.is_some(),
@@ -995,8 +1084,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     Some(request) => request,
                     None => return Ok(()),
                 },
-                Action::Rpc => {
-                    quip_runtime::proxy_rpc(
+                Action::Rpc { .. } => {
+                    quip_runtime::proxy_ipc(
                         &mut client,
                         &mut tokio::io::BufReader::new(tokio::io::stdin()),
                         &mut tokio::io::stdout(),
@@ -1102,21 +1191,34 @@ enum ChatTarget {
 }
 
 fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std::error::Error>> {
-    let alias = if arguments.ephemeral {
-        Some(ChatTarget::Ephemeral)
-    } else if arguments.resume {
-        Some(ChatTarget::Resume(None))
-    } else if arguments.continue_last {
-        Some(ChatTarget::Continue)
-    } else {
-        arguments.session.clone().map(ChatTarget::Session)
-    };
+    let alias = arguments.selection().target();
     match &arguments.command {
-        // `--fork` is a chat flag, which no other choice may join.
-        None => Ok(Some(match (alias, &arguments.chat.fork) {
-            (None, Some(fork)) => ChatTarget::Fork(fork.clone()),
-            (alias, _) => alias.unwrap_or(ChatTarget::New),
-        })),
+        Some(Action::Rpc {
+            raw_ipc: true,
+            chat,
+            prompt,
+            ..
+        }) if !chat.is_empty() || !prompt.is_empty() => {
+            Err("--raw-ipc does not accept chat flags or prompts".into())
+        }
+        Some(Action::Rpc {
+            raw_ipc: false,
+            selection,
+            ..
+        }) if arguments.selection.target().is_some() && selection.target().is_some() => {
+            Err("choose one session for RPC mode".into())
+        }
+        Some(Action::Rpc { raw_ipc: false, .. })
+            if arguments.mode.is_some_and(|mode| mode != ChatMode::Rpc) =>
+        {
+            Err("the rpc command requires RPC mode".into())
+        }
+        None | Some(Action::Rpc { raw_ipc: false, .. }) => {
+            Ok(Some(match (alias, arguments.chat_flags().fork) {
+                (None, Some(fork)) => ChatTarget::Fork(fork),
+                (alias, _) => alias.unwrap_or(ChatTarget::New),
+            }))
+        }
         Some(Action::Resume { session, .. }) if alias.is_none() => {
             Ok(Some(ChatTarget::Resume(*session)))
         }
@@ -1140,19 +1242,21 @@ async fn run_chat(
     flags: &ChatFlags,
     arguments: Vec<String>,
     print_requested: bool,
-    json: bool,
+    format: print::Format,
     verbose: bool,
     terminal_mode: Option<quip_tui::TerminalMode>,
     updated: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stdin_is_terminal = std::io::stdin().is_terminal();
-    let print_mode =
-        print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
+    let print_mode = print_requested
+        || format != print::Format::Text
+        || !stdin_is_terminal
+        || !std::io::stdout().is_terminal();
     // The steps below that need the daemon before print mode or the
     // terminal connects wait through an update or restart as they do, and
     // say so as they do.
     let mut daemon = if print_mode {
-        launch_wait::LaunchWait::print(json, verbose)
+        launch_wait::LaunchWait::print(format == print::Format::Native, verbose)
     } else {
         launch_wait::LaunchWait::terminal()
     };
@@ -1255,7 +1359,7 @@ async fn run_chat(
             print::PrintOptions {
                 selection,
                 prompt,
-                json,
+                format,
                 verbose,
                 setup: chat_setup,
             },
@@ -2149,7 +2253,7 @@ mod tests {
         ])
         .unwrap();
         assert!(arguments.print && arguments.json);
-        assert_eq!(arguments.session, Some(last.to_string()));
+        assert_eq!(arguments.selection.session, Some(last.to_string()));
         assert_eq!(arguments.tui_mode, Some(TuiMode::Fullscreen));
         for argv in [
             ["quip", "-r", "--resume"],

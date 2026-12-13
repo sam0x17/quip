@@ -642,6 +642,7 @@ impl FakeDaemon {
             ClientAction::GetGoalCard { .. } => Ok(ServerResult::GoalCard(None)),
             ClientAction::GetChatModels { session_id } => {
                 Ok(ServerResult::ChatModels(ChatModelState {
+                    turn_preferences: None,
                     session_id,
                     preferences: ChatModelPreferences::default(),
                     models: Vec::new(),

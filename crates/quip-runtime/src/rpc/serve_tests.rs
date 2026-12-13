@@ -34,6 +34,7 @@ pub(super) async fn shared(fixture: &Fixture, stdout: DuplexStream) -> Arc<Share
     };
     let (output, _writer) = Output::start(stdout, b"{\"type\":\"rpc_ready\"}".to_vec(), limits, 0);
     let context = Context {
+        settings: None,
         paths: fixture.paths.clone(),
         setup: PreparedSetup::default(),
         cwd: fixture.paths.state.clone(),
@@ -283,6 +284,92 @@ pub(super) async fn answers(
     answers
 }
 
+/// These two cases require the private request table or a held write.
+/// Read their response fields here because the published crate has no
+/// development dependency on the workspace's fixture harness.
+fn wire_case(name: &str) -> Option<(Vec<Value>, Vec<Value>)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let file = root.join("fixtures/rpc/v1").join(format!("{name}.jsonl"));
+    let lines = match std::fs::read_to_string(file) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && !root.join(".git").exists() =>
+        {
+            return None;
+        }
+        other => other.unwrap(),
+    };
+    let mut commands = Vec::new();
+    let mut replies = Vec::new();
+    for line in lines.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        match row["dir"].as_str() {
+            Some("in") => commands.push(row["record"].take()),
+            Some("out") => replies.push(row["record"].take()),
+            _ => panic!("invalid record {row}"),
+        }
+    }
+    assert!(!commands.is_empty());
+    assert_eq!(commands.len(), replies.len());
+    Some((commands, replies))
+}
+
+fn check_replies(expected: &[Value], actual: &[Value]) {
+    assert_eq!(expected.len(), actual.len());
+    for pattern in expected {
+        let reply = actual
+            .iter()
+            .find(|row| row["id"] == pattern["id"])
+            .expect("reply for ID");
+        for (key, value) in pattern.as_object().unwrap() {
+            if key == "commandId" {
+                assert!(reply[key].as_str().unwrap().parse::<CommandId>().is_ok());
+            } else {
+                assert_eq!(&reply[key], value, "{reply}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_full_request_table_and_an_oversize_record_leave_control_available() {
+    let Some((commands, expected)) = wire_case("admission") else {
+        return;
+    };
+    let fixture = fixture();
+    let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(&fixture, rpc_stdout).await;
+    // Hold every ordinary slot across all four records. The first has an ID
+    // that must still win over the full-table error.
+    let _slots: Vec<_> = (0..quip_types::rpc::MAX_RPC_IN_FLIGHT)
+        .map(|i| {
+            shared
+                .requests
+                .admit((i == 0).then_some("active"), Lane::Read)
+                .unwrap()
+        })
+        .collect();
+    let (mut stdin, rpc_stdin) = tokio::io::duplex(4096);
+    let (_signals, receiver) = mpsc::channel(1);
+    let input = Input::with_limits(BufReader::new(rpc_stdin), 64, 4 * MIN_RECORD_COST);
+    let serving = spawn_serve(shared, input, receiver);
+    let mut lines = BufReader::new(stdout).lines();
+    send(&mut stdin, &commands).await;
+    let mut records = Vec::new();
+    while records.len() < commands.len() {
+        let line = tokio::time::timeout(LIMIT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let row: Value = serde_json::from_str(&line).unwrap();
+        if row["type"] == "response" {
+            records.push(row);
+        }
+    }
+    check_replies(&expected, &records);
+    serving.abort();
+}
+
 #[tokio::test]
 async fn a_read_waits_for_a_change_read_before_it_which_cancel_cannot_stop_once_sent() {
     let fixture = fixture();
@@ -292,11 +379,17 @@ async fn a_read_waits_for_a_change_read_before_it_which_cancel_cannot_stop_once_
     let (_signals, receiver) = mpsc::channel(1);
     let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
     let mut lines = BufReader::new(stdout).lines();
-    send(
-        &mut stdin,
-        &[json!({"id": "rename", "type": "set_session_name", "name": "a"})],
-    )
-    .await;
+    let case = wire_case("cancel-submitted");
+    let commands = case
+        .as_ref()
+        .map(|(commands, _)| commands.clone())
+        .unwrap_or_else(|| {
+            vec![
+                json!({"id": "rename", "type": "set_session_name", "name": "a"}),
+                json!({"id": "stop rename", "type": "cancel", "targetId": "rename"}),
+            ]
+        });
+    send(&mut stdin, &commands[..1]).await;
     // The daemon holds the rename's durable command.
     tokio::time::timeout(LIMIT, async {
         while fixture.daemon.commands.load(Ordering::SeqCst) == 0 {
@@ -312,7 +405,7 @@ async fn a_read_waits_for_a_change_read_before_it_which_cancel_cannot_stop_once_
             json!({"id": "later", "type": "set_session_name", "name": "b"}),
             json!({"id": "ping", "type": "ping"}),
             json!({"id": "stop later", "type": "cancel", "targetId": "later"}),
-            json!({"id": "stop rename", "type": "cancel", "targetId": "rename"}),
+            commands[1].clone(),
         ],
     )
     .await;
@@ -334,6 +427,12 @@ async fn a_read_waits_for_a_change_read_before_it_which_cancel_cannot_stop_once_
 
     fixture.daemon.release.notify_one();
     let rest = answers(&mut lines, 2).await;
+    if let Some((_, expected)) = case {
+        check_replies(
+            &expected,
+            &[first["stop rename"].clone(), rest[0].1.clone()],
+        );
+    }
     assert_eq!(rest[0].0, "rename", "{rest:?}");
     assert_eq!(rest[0].1["success"], true, "{}", rest[0].1);
     assert!(rest[0].1["commandId"].is_string(), "{}", rest[0].1);

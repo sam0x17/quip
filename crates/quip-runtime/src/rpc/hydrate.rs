@@ -99,18 +99,24 @@ pub(crate) async fn chat(
 }
 
 /// Reads stored blobs whole, each once, failing with `too_large` before
-/// reading when together they exceed `budget` bytes.
+/// reading when together they exceed `budget` bytes. A missing or damaged
+/// system section can stay a reference in history. Message bodies always
+/// take precedence when the same digest appears in both roles.
 pub(crate) async fn blob_bodies<'a>(
     lease: &mut impl Daemon,
     sources: impl IntoIterator<Item = &'a BlobRef>,
+    sections: impl IntoIterator<Item = &'a BlobRef>,
     budget: u64,
     hint: &str,
 ) -> Result<HashMap<String, Vec<u8>>, RpcError> {
-    let mut wanted: HashMap<&str, &BlobRef> = HashMap::new();
+    let mut wanted: HashMap<&str, (&BlobRef, bool)> = HashMap::new();
     for source in sources {
-        wanted.entry(&source.sha256).or_insert(source);
+        wanted.entry(&source.sha256).or_insert((source, false));
     }
-    let total = wanted.values().fold(0_u64, |total, source| {
+    for section in sections {
+        wanted.entry(&section.sha256).or_insert((section, true));
+    }
+    let total = wanted.values().fold(0_u64, |total, (source, _)| {
         total.saturating_add(source.byte_length)
     });
     if total > budget {
@@ -123,33 +129,44 @@ pub(crate) async fn blob_bodies<'a>(
         ));
     }
     let mut bodies = HashMap::with_capacity(wanted.len());
-    for source in wanted.into_values() {
-        bodies.insert(source.sha256.clone(), read_blob(lease, source).await?);
+    for (source, section_only) in wanted.into_values() {
+        if let Some(body) = load_blob(lease, source, section_only).await? {
+            bodies.insert(source.sha256.clone(), body);
+        }
     }
     Ok(bodies)
 }
 
 /// Reads one stored blob whole, checking every chunk against its reference.
-pub(crate) async fn read_blob(
+async fn load_blob(
     lease: &mut impl Daemon,
     source: &BlobRef,
-) -> Result<Vec<u8>, RpcError> {
+    section_only: bool,
+) -> Result<Option<Vec<u8>>, RpcError> {
     let mut body = Vec::with_capacity(usize::try_from(source.byte_length).unwrap_or(0));
     while (body.len() as u64) < source.byte_length {
         let offset = body.len() as u64;
-        let ServerResult::BlobChunk {
-            reference,
-            offset: read,
-            bytes,
-        } = lease
-            .request(ClientAction::ReadBlob {
-                reference: source.clone(),
+        let request = ClientAction::ReadBlob {
+            reference: source.clone(),
+            offset,
+            length: MAX_BLOB_CHUNK_BYTES,
+        };
+        let (reference, read, bytes) = match lease.request(request).await {
+            Ok(ServerResult::BlobChunk {
+                reference,
                 offset,
-                length: MAX_BLOB_CHUNK_BYTES,
-            })
-            .await?
-        else {
-            return Err(unexpected("blob"));
+                bytes,
+            }) => (reference, offset, bytes),
+            Ok(_) => return Err(unexpected("blob")),
+            // The store reports missing files as NotFound and failed
+            // integrity checks as Internal. Transport errors still fail.
+            Err(error)
+                if section_only
+                    && matches!(error.code, RpcErrorCode::NotFound | RpcErrorCode::Internal) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         };
         if &reference != source
             || read != offset
@@ -163,7 +180,7 @@ pub(crate) async fn read_blob(
         }
         body.extend_from_slice(&bytes);
     }
-    Ok(body)
+    Ok(Some(body))
 }
 
 /// What the event stream reads for one journal event.
@@ -229,7 +246,9 @@ pub(crate) async fn event(
             });
         for source in sources {
             if !hydrated.bodies.contains_key(&source.sha256) {
-                let body = read_blob(daemon, source).await?;
+                let body = load_blob(daemon, source, false)
+                    .await?
+                    .ok_or_else(|| unexpected("blob"))?;
                 hydrated.bodies.insert(source.sha256.clone(), body);
             }
         }
@@ -309,4 +328,40 @@ pub(crate) async fn binding(
         goal,
         models,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Unreadable(RpcErrorCode);
+
+    impl Daemon for Unreadable {
+        async fn request(&mut self, _: ClientAction) -> Result<ServerResult, RpcError> {
+            Err(RpcError::new(self.0, "fixture"))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_section_storage_failures_fall_back_to_a_reference() {
+        use RpcErrorCode::{Busy, DaemonTimeout, Internal, NotFound, TooLarge};
+        let blob = BlobRef {
+            sha256: "a".repeat(64),
+            byte_length: 3,
+            media_type: quip_types::SECTION_MEDIA_TYPE.into(),
+        };
+        for code in [NotFound, Internal, DaemonTimeout, Busy] {
+            let mut daemon = Unreadable(code);
+            let shared = blob_bodies(&mut daemon, [&blob], [&blob], 3, "hint").await;
+            assert_eq!(shared.unwrap_err().code, code);
+            let section = blob_bodies(&mut daemon, [], [&blob], 3, "hint").await;
+            if matches!(code, NotFound | Internal) {
+                assert!(section.unwrap().is_empty());
+            } else {
+                assert_eq!(section.unwrap_err().code, code);
+            }
+            let over = blob_bodies(&mut daemon, [], [&blob], 2, "hint").await;
+            assert_eq!(over.unwrap_err().code, TooLarge);
+        }
+    }
 }

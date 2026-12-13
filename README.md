@@ -35,7 +35,7 @@ Run `quip doctor` to check the installation.
 - **Extensions and skills.** Native Rust extensions add model tools, slash commands and transcript panels. Installed Codex and Claude skills load on demand.
 - **Local inference.** Setup downloads and verifies the model. The daemon loads it on demand and unloads it after an idle timeout.
 - **Portable history.** Export chats as HTML or JSONL, import v3 session files from Earendil's coding agent, and move conversations to and from Claude Code and Codex.
-- **Scriptable.** `--print` and `--json` run one turn non-interactively and write plain text or JSONL events.
+- **Scriptable.** Use `--print` for a text reply, `--json` for native events or `--mode json` for session events. [`quip rpc`](docs/rpc.md) keeps a chat open over JSONL.
 
 ## Requirements
 

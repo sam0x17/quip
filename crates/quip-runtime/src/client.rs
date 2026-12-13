@@ -239,7 +239,7 @@ pub const TOOL_PROCESS_TRUST_REFUSAL: &str =
 /// Proxies bounded newline-framed requests without mixing diagnostics into
 /// stdout. In a process a chat's tool started, a request that saves a
 /// project trust decision is refused here and never reaches the daemon.
-pub async fn proxy_rpc(
+pub async fn proxy_ipc(
     client: &mut Client,
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),

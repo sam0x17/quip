@@ -9,6 +9,7 @@ mod models;
 mod prompt;
 mod read;
 mod session;
+mod settings;
 mod transfers;
 
 pub(crate) use extensions::CommandList;
@@ -76,23 +77,27 @@ impl From<Data> for Answer {
 /// The lane of a command this build serves.
 pub(crate) fn lane(command: &str) -> Option<Lane> {
     Some(match command {
-        "hello" | "ping" | "cancel" | "subscribe" | "abort" | "abort_bash" => Lane::Control,
+        "hello" | "ping" | "cancel" | "subscribe" | "abort" | "abort_bash" | "abort_retry" => {
+            Lane::Control
+        }
         "get_state"
         | "get_events"
         | "get_available_models"
         | "get_available_thinking_levels"
         | "get_session_stats"
         | "get_commands"
-        | "get_queue"
-        | "set_steering_mode"
-        | "set_follow_up_mode" => Lane::Read,
+        | "get_queue" => Lane::Read,
         "get_messages"
         | "get_entries"
         | "get_tree"
         | "get_fork_messages"
         | "get_last_assistant_text"
         | "read_blob" => Lane::Large,
-        "new_session"
+        "set_steering_mode"
+        | "set_follow_up_mode"
+        | "set_auto_retry"
+        | "set_auto_compaction"
+        | "new_session"
         | "switch_session"
         | "fork"
         | "clone"
@@ -162,7 +167,11 @@ pub(crate) async fn run(
         "steer" | "follow_up" => return prompt::queue(shared, ticket, command, record).await,
         "clear_queue" => return prompt::clear_queue(shared, ticket).await,
         "resume_run" => return prompt::resume_run(shared, ticket).await,
+        "set_steering_mode" | "set_follow_up_mode" | "set_auto_retry" | "set_auto_compaction" => {
+            settings::set(shared, ticket, command, record).await?
+        }
         "abort" => return prompt::abort(shared, ticket).await,
+        "abort_retry" => prompt::abort_retry(shared, ticket).await?,
         _ => read(shared, command, record).await?,
     };
     Ok(data.into())
@@ -184,7 +193,6 @@ async fn read(shared: &Arc<Shared>, command: &str, record: Value) -> Outcome {
         "get_fork_messages" => read::get_fork_messages(shared).await,
         "get_commands" => read::get_commands(shared).await,
         "get_queue" => read::get_queue(shared).await,
-        "set_steering_mode" | "set_follow_up_mode" => read::set_queue_mode(command, record),
         "get_messages" => read::get_messages(shared, record).await,
         "get_entries" => read::get_entries(shared, record).await,
         "get_tree" => read::get_tree(shared, record).await,

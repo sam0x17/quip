@@ -1315,6 +1315,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                     (ClientAction::ReadBranch { .. }, 4) => ServerResult::Nodes(Vec::new()),
                     (ClientAction::GetActiveRun { .. }, 5) => ServerResult::ActiveRun(None),
                     (ClientAction::GetChatModels { session_id }, 6) if *session_id == id => ServerResult::ChatModels(ChatModelState {
+                        turn_preferences: None,
                         session_id: id,
                         preferences: ChatModelPreferences::default(),
                         models: Vec::new(),
@@ -6438,6 +6439,7 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
         ..ChatModel::default()
     };
     ChatModelState {
+        turn_preferences: None,
         session_id,
         preferences: ChatModelPreferences {
             revision,

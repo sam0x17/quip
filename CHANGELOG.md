@@ -10,6 +10,12 @@ journal format or the library APIs.
 
 ### Added
 
+- [Session RPC](docs/rpc.md) lets a host run a chat over JSONL with
+  `quip rpc` or `quip --mode rpc`. Follow live messages, queue input,
+  cancel work and reconnect to saved chats. Use `quip rpc --raw-ipc`
+  for the previous daemon proxy. For a single prompt, `--mode json`
+  streams session events and `--json` keeps the native record format.
+
 - `quip model install ID [--destination DIR] [--detach]` installs a curated
   model through the Quip service, which downloads it from Hugging Face,
   verifies it and keeps going after the command stops or the service

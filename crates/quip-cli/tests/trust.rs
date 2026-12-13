@@ -749,7 +749,7 @@ fn rpc(
         command.env("QUIP_TOOL_PROCESS", "1");
     }
     let mut child = command
-        .arg("rpc")
+        .args(["rpc", "--raw-ipc"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

@@ -293,9 +293,21 @@ async fn interleaved_reads_are_each_answered_once_by_id_in_the_upstream_shapes()
             )
         })
         .collect();
+    assert!(
+        listed[2..]
+            .iter()
+            .all(|(name, description, source, _)| name.starts_with("skill:")
+                && !description.is_empty()
+                && *source == "skill")
+    );
+    assert!(
+        listed[2..]
+            .iter()
+            .any(|(name, _, _, scope)| *name == "skill:conversation-transfer" && *scope == "user")
+    );
     assert_eq!(
-        listed,
-        [
+        &listed[..2],
+        &[
             ("review", "Review the change", "prompt", "project"),
             ("summarize", "Summarize the chat", "prompt", "user"),
         ]
@@ -545,5 +557,77 @@ async fn fork_messages_list_the_user_messages_of_every_branch_in_the_order_they_
     );
     assert_eq!(host.close().await, RpcExit::InputClosed);
     drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn damaged_system_sections_stay_references_beside_readable_history() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let session = fixture.session(&mut client, "section recovery").await;
+    let mut blobs = Vec::new();
+    let mut sections = Vec::new();
+    for name in ["missing", "damaged", "good"] {
+        let ServerResult::StoredBlob(mut blob) = ask(
+            &mut client,
+            ClientAction::StoreTextBlob {
+                base64: base64::engine::general_purpose::STANDARD.encode(name),
+            },
+        )
+        .await
+        else {
+            panic!("expected a stored blob");
+        };
+        blob.media_type = SECTION_MEDIA_TYPE.into();
+        sections.push((
+            name.to_owned(),
+            Some(SectionText::Blob { blob: blob.clone() }),
+        ));
+        blobs.push(blob);
+    }
+    append(
+        &mut client,
+        session.id,
+        session.active_branch,
+        NodePayload::SystemPatch(SystemPatch {
+            sections,
+            ..Default::default()
+        }),
+    )
+    .await;
+    append(
+        &mut client,
+        session.id,
+        session.active_branch,
+        said(Role::User, "visible"),
+    )
+    .await;
+    let options = fixture.options(
+        RpcSelection::Existing(session.id),
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (mut host, _) = fixture.rpc(options, 1024 * 1024).await;
+    let saved = fixture.paths.state.join("blobs");
+    fs::remove_file(saved.join(&blobs[0].sha256)).unwrap();
+    fs::write(saved.join(&blobs[1].sha256), b"changed").unwrap();
+    let response = host
+        .call(json!({"type":"get_entries","id":"history"}))
+        .await;
+    let entries = data(&response)["entries"].as_array().unwrap();
+    let system = &entries[0]["message"]["sections"];
+    assert_eq!(system["missing"]["blob"]["sha256"], blobs[0].sha256);
+    assert_eq!(system["damaged"]["blob"]["sha256"], blobs[1].sha256);
+    assert_eq!(system["good"], "good");
+    assert_eq!(entries[1]["message"]["content"][0]["text"], "visible");
+    let reference = host
+        .call(json!({"type":"get_entries","id":"refs","blobs":"ref"}))
+        .await;
+    assert_eq!(
+        data(&reference)["entries"][0]["message"]["sections"]["good"]["blob"]["sha256"],
+        blobs[2].sha256
+    );
+    assert_eq!(host.close().await, RpcExit::InputClosed);
     daemon.stop().await;
 }

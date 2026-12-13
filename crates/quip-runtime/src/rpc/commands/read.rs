@@ -113,8 +113,15 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
     state.insert("isStreaming".into(), working.is_some().into());
     let compacting = compacting || shared.jobs.compacting(session_id);
     state.insert("isCompacting".into(), compacting.into());
-    state.insert("steeringMode".into(), "one-at-a-time".into());
-    state.insert("followUpMode".into(), "one-at-a-time".into());
+    if let Some(preferences) = models.turn_preferences {
+        state.insert("steeringMode".into(), json!(preferences.steering));
+        state.insert("followUpMode".into(), json!(preferences.follow_up));
+        state.insert("autoRetryEnabled".into(), preferences.auto_retry.into());
+    } else {
+        // Compatibility with daemons that predate the live values.
+        state.insert("steeringMode".into(), "one-at-a-time".into());
+        state.insert("followUpMode".into(), "one-at-a-time".into());
+    }
     state.insert("sessionFile".into(), Value::Null);
     state.insert("sessionId".into(), session.id.to_string().into());
     if !session.name.is_empty() {
@@ -313,7 +320,7 @@ pub(super) async fn stored_text(
             _ => None,
         })
         .collect();
-    blob_bodies(lease, sources, MAX_RPC_OUTPUT_RECORD_BYTES as u64, hint).await
+    blob_bodies(lease, sources, [], MAX_RPC_OUTPUT_RECORD_BYTES as u64, hint).await
 }
 
 /// A message's text blocks joined without a separator, as the upstream
@@ -466,9 +473,8 @@ pub(super) async fn get_last_assistant_text(shared: &Arc<Shared>) -> Outcome {
     })))
 }
 
-/// `get_commands`: extension commands, then prompt templates. Quip loads
-/// skills with its `load_skill` tool, so there are no `skill:` entries. The
-/// extension commands are kept for the check of a `/` message.
+/// `get_commands`: extension commands, prompt templates and skills.
+/// Keep extension commands for the check of a `/` message.
 pub(super) async fn get_commands(shared: &Arc<Shared>) -> Outcome {
     let pool = shared.pool();
     let session_id = pool.binding.session_id;
@@ -526,6 +532,24 @@ pub(super) async fn get_commands(shared: &Arc<Shared>) -> Outcome {
             },
         }));
     }
+    for skill in resources.skills {
+        let scope = match skill.scope {
+            quip_types::ResourceScope::Project => "project",
+            quip_types::ResourceScope::User => "user",
+            quip_types::ResourceScope::Path => "temporary",
+        };
+        commands.push(json!({
+            "name": format!("skill:{}", skill.name),
+            "description": skill.description,
+            "source": "skill",
+            "sourceInfo": {
+                "path": skill.path,
+                "source": skill.package.as_deref().unwrap_or("local"),
+                "scope": scope,
+                "origin": "top-level",
+            }
+        }));
+    }
     Ok(Data::Value(json!({ "commands": commands })))
 }
 
@@ -555,27 +579,6 @@ pub(super) async fn get_queue(shared: &Arc<Shared>) -> Outcome {
         "steering": previews(steering),
         "followUp": previews(follow_up),
     })))
-}
-
-#[derive(Deserialize)]
-struct QueueMode {
-    mode: String,
-}
-
-/// `set_steering_mode` and `set_follow_up_mode`: Quip delivers queued
-/// messages one at a time, so only that mode is accepted.
-pub(super) fn set_queue_mode(command: &str, record: Value) -> Outcome {
-    let QueueMode { mode } = fields(command, record)?;
-    match mode.as_str() {
-        "one-at-a-time" => Ok(Data::None),
-        "all" => Err(RpcError::new(
-            RpcErrorCode::Unsupported,
-            "Quip delivers queued messages one at a time; mode \"all\" is not supported",
-        )),
-        _ => Err(RpcError::invalid_request(format!(
-            "Invalid mode \"{mode}\". Valid values: all, one-at-a-time"
-        ))),
-    }
 }
 
 #[derive(Deserialize)]
@@ -665,6 +668,7 @@ pub(super) async fn get_messages(shared: &Arc<Shared>, record: Value) -> Outcome
                     .iter()
                     .flat_map(|message| &message.message.content)
                     .filter_map(shape::inline_blobs),
+                [],
                 MAX_RPC_OUTPUT_RECORD_BYTES as u64,
                 PAGING_HINT,
             )
@@ -745,12 +749,10 @@ async fn entry_bodies(
                 nodes
                     .iter()
                     .flat_map(|node| shape::node_blocks(&node.payload))
-                    .filter_map(shape::inline_blobs)
-                    .chain(
-                        nodes
-                            .iter()
-                            .flat_map(|node| shape::section_blobs(&node.payload)),
-                    ),
+                    .filter_map(shape::inline_blobs),
+                nodes
+                    .iter()
+                    .flat_map(|node| shape::section_blobs(&node.payload)),
                 MAX_RPC_OUTPUT_RECORD_BYTES as u64,
                 hint,
             )

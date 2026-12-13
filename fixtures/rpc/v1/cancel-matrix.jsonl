@@ -1,0 +1,8 @@
+{"dir":"in","record":{"type":"get_messages","id":"slow"}}
+{"dir":"in","record":{"type":"cancel","id":"stop","targetId":"slow"}}
+{"dir":"out","record":{"type":"response","id":"slow","command":"get_messages","success":false,"code":"cancelled"}}
+{"dir":"out","record":{"type":"response","id":"stop","command":"cancel","success":true,"data":{"state":"cancelled"}}}
+{"dir":"in","record":{"type":"cancel","id":"missing","targetId":"absent"}}
+{"dir":"out","record":{"type":"response","id":"missing","command":"cancel","success":true,"data":{"state":"not_found"}}}
+{"dir":"in","record":{"type":"cancel","id":"done","targetId":"slow"}}
+{"dir":"out","record":{"type":"response","id":"done","command":"cancel","success":true,"data":{"state":"completed"}}}

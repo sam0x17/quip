@@ -93,10 +93,8 @@ async fn compact_writes_manual_records_and_answers_with_its_checkpoint() {
     let (daemon, mut client) = fixture.start(&endpoint, None).await;
     let mut host = compactable(&fixture, &mut client, &listener).await;
 
-    host.send_all(&[json!({
-        "id": "c", "type": "compact", "customInstructions": "Keep the newest marker."
-    })])
-    .await;
+    host.send_all(&quip_test_support::rpc_fixture::inputs("compact"))
+        .await;
     let mut summary = request(&listener).await;
     // While the summary is written, the process reports its own compaction.
     let (state, before) = host
@@ -109,6 +107,10 @@ async fn compact_writes_manual_records_and_answers_with_its_checkpoint() {
     );
     reply(&mut summary, "Summary of the earlier turns.").await;
     let (answer, records) = answer_among_events(&mut host, "c").await;
+    let mut wire = before;
+    wire.extend(records.iter().cloned());
+    wire.push(answer.clone());
+    quip_test_support::rpc_fixture::verify("compact", &wire);
     let answer = data(&answer);
     assert!(
         answer["summary"]

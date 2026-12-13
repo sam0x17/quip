@@ -1388,6 +1388,7 @@ impl ChatInference {
             display.model = saved.clone();
         }
         ChatModelState {
+            turn_preferences: None,
             session_id,
             preferences,
             models: view.models,
@@ -1897,9 +1898,16 @@ impl Supervisor {
         if let Some(routes) = &self.config.engine_routes {
             routes.request_reread();
         }
-        Ok(ServerResult::ChatModels(
-            models.state(session_id, preferences),
-        ))
+        let mut state = models.state(session_id, preferences);
+        state.turn_preferences = Some(match &self.live_settings {
+            Some(live) => live.turn_preferences(),
+            None => quip_types::ChatTurnPreferences {
+                steering: Default::default(),
+                follow_up: Default::default(),
+                auto_retry: self.config.retry.enabled,
+            },
+        });
+        Ok(ServerResult::ChatModels(state))
     }
 }
 

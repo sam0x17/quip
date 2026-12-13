@@ -286,6 +286,7 @@ fn receipt(request: &CommandRequest, session: Session) -> ServerResult {
 
 fn chat_models(session_id: SessionId) -> ChatModelState {
     ChatModelState {
+        turn_preferences: None,
         session_id,
         preferences: ChatModelPreferences::default(),
         models: Vec::new(),

@@ -66,6 +66,7 @@ async fn scripted(
 
 fn state(session_id: SessionId, revision: Revision) -> ChatModelState {
     ChatModelState {
+        turn_preferences: None,
         session_id,
         preferences: ChatModelPreferences {
             revision,

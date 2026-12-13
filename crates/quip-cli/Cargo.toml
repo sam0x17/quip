@@ -24,6 +24,7 @@ include = [
     "!tests/print.rs",
     "!tests/print/**",
     "!tests/resume_gates.rs",
+    "!tests/rpc.rs",
     "!tests/session_transfer.rs",
     "!tests/skill_transfer.rs",
     "Cargo.toml",
@@ -68,7 +69,7 @@ quip-runtime = { workspace = true, features = ["client", "server", "test-fixture
 quip-external-session.workspace = true
 quip-store.workspace = true
 # Bounded child processes for the fault plan tests, which the package leaves out.
-quip-test-support = { path = "../quip-test-support" }
+quip-test-support = { path = "../quip-test-support", features = ["pty"] }
 rusqlite.workspace = true
 ruzstd = "0.9.1"
 # Pseudo-terminals for tests that start the CLI as a terminal client.

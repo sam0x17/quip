@@ -535,6 +535,7 @@ async fn rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it() {
     let (rpc_stdout, stdout) = tokio::io::duplex(1024 * 1024);
     let (_signals, receiver) = mpsc::channel(1);
     let options = RpcOptions {
+        settings: None,
         selection: RpcSelection::Existing(session.id),
         setup: PreparedSetup::default(),
         cwd: daemon.cwd.clone(),
@@ -550,6 +551,20 @@ async fn rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it() {
         stdout: BufReader::new(stdout).lines(),
     };
     assert_eq!(host.next().await["type"], "rpc_ready");
+
+    let command = quip_test_support::rpc_fixture::inputs("bash-stream").remove(0);
+    host.send(command).await;
+    let mut records = Vec::new();
+    loop {
+        let record = host.next().await;
+        let done = record["type"] == "response";
+        records.push(record);
+        if done {
+            break;
+        }
+    }
+    quip_test_support::rpc_fixture::verify("bash-stream", &records);
+    quip_test_support::rpc_fixture::compare("bash-stream", &records);
 
     host.send(json!({
         "id": "two", "type": "bash",
@@ -624,6 +639,7 @@ async fn rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_reco
     let (rpc_stdout, stdout) = tokio::io::duplex(1024 * 1024);
     let (_signals, receiver) = mpsc::channel(1);
     let options = RpcOptions {
+        settings: None,
         selection: RpcSelection::Existing(session.id),
         setup: PreparedSetup::default(),
         cwd: daemon.cwd.clone(),
@@ -700,11 +716,20 @@ async fn rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_reco
         .await;
     host.send(json!({"id": "resume", "type": "resume_run"}))
         .await;
-    for id in ["again", "resume"] {
+    for (id, reason) in [
+        (
+            "again",
+            "The unfinished turn is blocked: tool reported an uncertain external effect",
+        ),
+        (
+            "resume",
+            "conflict: unknown tool outcomes require reconciliation before resume",
+        ),
+    ] {
         let answer = host.next().await;
         assert_eq!(answer["id"], id, "{answer}");
         assert_eq!(answer["code"], "conflict", "{answer}");
-        assert_eq!(answer["error"], how, "{answer}");
+        assert_eq!(answer["error"], format!("{reason}\n{how}"), "{answer}");
     }
 
     // Once it is recorded, the turn resumes and the model reads the record.

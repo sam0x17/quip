@@ -12,6 +12,7 @@ const TOOL_CALL: &str = "call-1";
 
 fn models(model: &str, thinking: &str) -> ChatModelState {
     ChatModelState {
+        turn_preferences: None,
         session_id: SessionId::new(),
         preferences: ChatModelPreferences::default(),
         models: ["qwen", "gemma"]
@@ -658,9 +659,20 @@ fn a_scheduled_retry_ends_the_agent_without_settling_and_its_attempt_starts_anot
     let waiting = chat.run(RunState::Waiting);
     assert_eq!(
         kinds(&waiting),
-        ["message_start", "message_end", "turn_end", "agent_end"]
+        [
+            "message_start",
+            "message_end",
+            "turn_end",
+            "agent_end",
+            "auto_retry_start"
+        ]
     );
     assert_eq!(waiting[3]["willRetry"], true);
+    assert_eq!(waiting[4]["attempt"], 1);
+    assert_eq!(waiting[4]["maxAttempts"], 3);
+    assert_eq!(waiting[4]["delayMs"], 2000);
+    assert_eq!(waiting[4]["errorMessage"], "HTTP 503");
+    assert!(chat.run(RunState::Waiting).is_empty());
     chat.run.model_retry.as_mut().unwrap().status = ModelRetryStatus::Requesting { started_at: 2 };
     assert_eq!(
         kinds(&chat.run(RunState::Running)),
@@ -668,6 +680,10 @@ fn a_scheduled_retry_ends_the_agent_without_settling_and_its_attempt_starts_anot
     );
     chat.reply(vec![text_block("ok")]);
     chat.run.model_retry = None;
+    let success = chat.run(RunState::Running);
+    assert_eq!(kinds(&success), ["auto_retry_end"]);
+    assert_eq!(success[0]["attempt"], 1);
+    assert_eq!(success[0]["success"], true);
     assert_eq!(
         kinds(&chat.run(RunState::Completed)),
         ["agent_end", "agent_settled"]
@@ -693,9 +709,15 @@ fn a_retry_cancelled_during_its_backoff_ends_and_settles() {
     chat.run.model_retry.as_mut().unwrap().status = ModelRetryStatus::Cancelled;
     chat.run.pause_requested = true;
     let cancelled = chat.run(RunState::Paused);
-    assert_eq!(kinds(&cancelled), ["agent_end", "agent_settled"]);
-    assert_eq!(cancelled[0]["messages"], json!([]));
-    assert_eq!(cancelled[1]["aborted"], true);
+    assert_eq!(
+        kinds(&cancelled),
+        ["auto_retry_end", "agent_end", "agent_settled"]
+    );
+    assert_eq!(cancelled[0]["success"], false);
+    assert_eq!(cancelled[0]["finalError"], "Retry cancelled");
+    assert_eq!(cancelled[1]["messages"], json!([]));
+    assert_eq!(cancelled[2]["aborted"], true);
+    assert!(chat.run(RunState::Paused).is_empty());
 }
 
 #[test]

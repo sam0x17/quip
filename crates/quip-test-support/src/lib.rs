@@ -16,5 +16,6 @@ pub mod provider;
 #[cfg(feature = "pty")]
 pub mod pty;
 pub mod pty_exec;
+pub mod rpc_fixture;
 pub mod script;
 pub mod sse;

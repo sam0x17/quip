@@ -178,6 +178,16 @@ impl LiveSettings {
         Arc::clone(&self.refresh().current)
     }
 
+    /// Read queue modes and retry state from a single valid revision.
+    pub(crate) fn turn_preferences(&self) -> quip_types::ChatTurnPreferences {
+        let state = self.refresh();
+        quip_types::ChatTurnPreferences {
+            steering: state.current.queue.steering,
+            follow_up: state.current.queue.follow_up,
+            auto_retry: state.retry.enabled,
+        }
+    }
+
     /// The retry policy for a model request that failed now. Invalid or
     /// removed settings keep the last valid policy: retry grants nothing, so
     /// it does not fail closed as a permission does.

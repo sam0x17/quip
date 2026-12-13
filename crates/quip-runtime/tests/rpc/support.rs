@@ -74,7 +74,21 @@ impl Fixture {
         endpoint: &str,
         client_idle_limit: Option<Duration>,
     ) -> (Daemon, Client) {
-        let config = ExecutionConfig::qwen(
+        self.start_with_retry(
+            endpoint,
+            client_idle_limit,
+            quip_runtime::RetryPolicy::DISABLED,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_with_retry(
+        &self,
+        endpoint: &str,
+        client_idle_limit: Option<Duration>,
+        retry: quip_runtime::RetryPolicy,
+    ) -> (Daemon, Client) {
+        let mut config = ExecutionConfig::qwen(
             endpoint,
             "fixture-qwen",
             // The fake model never calls a tool, so the helper never runs.
@@ -83,6 +97,7 @@ impl Fixture {
             4096,
         )
         .unwrap();
+        config.retry = retry;
         let options = ServeOptions {
             execution: Some(config),
             client_idle_limit,
@@ -164,6 +179,7 @@ impl Fixture {
         tuning: RpcTuning,
     ) -> RpcOptions {
         RpcOptions {
+            settings: None,
             selection,
             setup,
             cwd: self.cwd.clone(),

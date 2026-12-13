@@ -578,6 +578,11 @@ pub enum ClientAction {
     ResumeTurn(Box<CommandRequest>),
     /// Runtime accepts exactly RequestRunPause, then signals cancellation.
     CancelTurn(Box<CommandRequest>),
+    /// Pause only a backoff that is still scheduled when the journal
+    /// applies the request. Replies with the paused run, or ActiveRun(None).
+    CancelScheduledRetry {
+        session_id: SessionId,
+    },
     GoalCommand(Box<GoalRequest>),
     GetGoal {
         session_id: SessionId,

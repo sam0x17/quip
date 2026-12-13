@@ -1032,3 +1032,49 @@ fn set_run_state_keeps_its_semantics_and_never_creates_a_retry_record() {
     assert_eq!(paused.state, RunState::Paused);
     assert_eq!(paused.reason.as_deref(), Some("user requested pause"));
 }
+
+#[test]
+fn retry_abort_after_begin_does_not_pause_the_in_flight_request() {
+    let (_directory, mut store, run) = fixture();
+    let scheduled = retrying(&mut store, &run, false);
+    let requesting = at(
+        &mut store,
+        update(run.lease(), ModelRetryUpdate::Begin),
+        2_100,
+    );
+    assert_eq!(scheduled.lease(), requesting.lease());
+    let before = store.last_event_sequence().unwrap();
+    assert_eq!(
+        store.pause_scheduled_retry(run.session_id, 2_101).unwrap(),
+        None
+    );
+    assert_eq!(store.get_run(run.id).unwrap(), requesting);
+    assert_eq!(store.last_event_sequence().unwrap(), before);
+}
+
+#[test]
+fn retry_abort_before_begin_fences_the_timer_once() {
+    let (_directory, mut store, run) = fixture();
+    assert_eq!(
+        store.pause_scheduled_retry(run.session_id, 11).unwrap(),
+        None
+    );
+    retrying(&mut store, &run, false);
+    let pausing = store
+        .pause_scheduled_retry(run.session_id, 101)
+        .unwrap()
+        .unwrap();
+    assert!(pausing.pause_requested);
+    assert_eq!(pausing.lease(), run.lease());
+    let before = store.last_event_sequence().unwrap();
+    assert_eq!(
+        store.pause_scheduled_retry(run.session_id, 102).unwrap(),
+        None
+    );
+    assert!(matches!(
+        refused(&mut store, update(run.lease(), ModelRetryUpdate::Begin)),
+        StoreError::Conflict(_)
+    ));
+    assert_eq!(store.last_event_sequence().unwrap(), before);
+    assert_eq!(store.get_run(run.id).unwrap(), pausing);
+}

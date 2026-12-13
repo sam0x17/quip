@@ -1,0 +1,46 @@
+{
+  "version": "1.8.0",
+  "extraKeys": {
+    "event": [
+      "seq"
+    ],
+    "response": [
+      "commandId",
+      "events",
+      "code",
+      "retryable"
+    ],
+    "prompt": [
+      "runId"
+    ],
+    "steer": [
+      "queuedId"
+    ],
+    "follow_up": [
+      "queuedId"
+    ],
+    "abort": [
+      "runId",
+      "state"
+    ]
+  },
+  "events": [
+    "Quip keeps its system prompt private. The first user message starts the visible transcript.",
+    "Quip acknowledges commands after their committed events. Responses correlate by id, independently of arrival order.",
+    "Streaming previews may coalesce, including a completion before any text or argument delta. Block starts, ends and committed messages remain authoritative.",
+    "Queue updates carry 256-character previews and follow durable delivery. A dequeue can follow the user message instead of preceding it.",
+    "Quip adds rpc_ready, journal events, run waits, session binding and resync records. Oversize events can require resync. Images default to references unless requested inline."
+  ],
+  "lifecycle": [
+    "EOF and termination detach. An interrupt with a running turn aborts the turn and keeps serving. An idle interrupt exits 130.",
+    "Abort leaves queued messages for resume or the next turn. If a tool may have run, check its effect and use quip run reconcile-effect before resume_run. There is no reconcile_tool command in v1.",
+    "An ephemeral chat cannot fork, clone or export HTML. sessionFile is null. A bash response has no fullOutputPath.",
+    "Cancelling an abort after the pause was submitted can return a cancelled failure with applied: true. Check get_state before retrying.",
+    "Queued image attachments are named [image 1], [image 2] and so on. The queued text ends in those labels, including an image-only message whose text is just the labels.",
+    "Startup status follows the Quip CLI exit table."
+  ],
+  "shared": [
+    "set_steering_mode and set_follow_up_mode both accept all and one-at-a-time. The CLI persists them, and get_state reports the effective modes.",
+    "get_commands includes available skill: entries."
+  ]
+}

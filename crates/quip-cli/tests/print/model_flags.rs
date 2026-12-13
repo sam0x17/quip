@@ -35,6 +35,7 @@ pub(super) fn chat_models(
     preferences: ChatModelPreferences,
 ) -> ChatModelState {
     ChatModelState {
+        turn_preferences: None,
         session_id,
         display: DisplayProfile {
             model: preferences
