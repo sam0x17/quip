@@ -560,6 +560,41 @@ enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
 `quip settings edit`. **Terminal interface**, after **Appearance**, opens the
 `[ui]` rows that "Terminal preferences" below describes.
 
+Every setting the implementation plan asks for is in the settings file and
+has a row in `/settings`. `quip settings set` changes any key but
+`schema_version` and `revision`, the file's own bookkeeping, and `settings
+edit`, `settings update --stdin` and a direct edit of the file change any.
+A read-only row shows its setting, which `quip setup` or an edit of the file
+changes.
+
+| Setting | Key | `/settings` row | Class |
+|---|---|---|---|
+| Model | `execution.model` | **Model**, or **External model** | `next_daemon_start` |
+| Instances | `execution.instances` | **Separate model instances** | `next_daemon_start` |
+| Idle unload | `execution.idle_timeout_seconds` | **Unload after idle** | `next_daemon_start` |
+| Backend and profile | `[execution]` | **Inference backend** (read-only) | `next_daemon_start` |
+| Browser | `lightpanda` | **Lightpanda browsing** | `immediate` |
+| Custom prompt | `system_prompt` | **System prompt additions** | `next_turn` |
+| Skills | `[skills]` | **Skill discovery** and the four sources below it, **Additional skill directories** | `next_turn` |
+| Context policy | `[context]` | **Context policy** | `next_turn` |
+| Default thinking level | `thinking.default` | **Default thinking** | `next_turn` |
+| Thinking level per model | `[thinking.models]` | **Thinking per model** | `next_turn` |
+| Goal behavior | `goals.resume_after_restart` | **Resume goals after restart** | `next_use` |
+| Images | `images.block_images` | **Block images**, on the Context policy page | `next_use` |
+| Appearance | `[appearance]` | **Appearance** | `client` |
+| Keybindings | a keybinding file, not this one | **Keybindings** (read-only), on the Appearance page | |
+| UI preferences | `[ui]` | **Terminal interface** | `client` |
+| Permissions | `[agents.permissions]` | **Agent permissions and coordination** | `immediate` |
+| Fan-out, depth, workspace | `agents.max_fan_out`, `agents.max_depth`, `agents.default_workspace` | **Agent permissions and coordination** | `next_use` |
+| MCP servers | `[mcp]` | **MCP servers** (read-only) | `next_use` |
+| Extensions | `[extensions]` | **Extensions** (read-only) | `next_use` |
+| Update checks | `auto_update` | **Automatic Quip updates** | `client` |
+| Model retry | `retry.enabled` | **Automatic model retry** | `next_use` |
+
+The saved and applied revisions the plan asks to show are not a row:
+`quip settings show --json` gives both under `live`, and `quip doctor` prints
+them.
+
 With managed oMLX, `/settings` also selects the model, sets the RAM-limited
 instance count, and sets the idle unload interval in seconds. Without a capacity measurement
 for this Mac and profile, the instance picker offers the counts the RAM limit
