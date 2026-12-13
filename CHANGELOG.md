@@ -137,13 +137,14 @@ journal format or the library APIs.
   `quip probe --plan` print, or full UUIDs, and saves full UUIDs after
   checking them against the GPUs the driver lists. A change applies at the
   next engine start, `quip engine restart` or a probe's relaunch, with no
-  daemon restart. This release still runs the model on one GPU, the first
-  chosen GPU that can run it, which is the GPU earlier releases chose
-  whenever that GPU is chosen. A receipt measured on a different set of GPUs
-  never applies to another set. Builds from before this key refuse it, so
+  daemon restart. With several eligible GPUs selected, Quip splits one
+  model across them by layer. Each GPU must have room for its share and
+  the memory reserve. The probe checks recall and speed on that split.
+  A change of GPUs invalidates the old set's measurement for the new set.
+  Builds from before this key refuse it, so
   remove it, or set it to `all`, before rolling back to one of them.
-- The doctor's `gpus` check lists every GPU the driver lists, which one the
-  model uses and why each other one is not used, and is a notice when a
+- The doctor's `gpus` check shows which layers each selected GPU holds
+  and explains why other GPUs are unused. It reports a notice when a
   listed GPU cannot run the model, a chosen GPU is not listed, or no GPU can
   be used. `quip probe --plan` shows the choice as the `GPUs:` pin
   (`pins.gpus` in JSON).
@@ -861,7 +862,7 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 12, for turns that wait while `settings.toml`
+- The local protocol is now 13, for turns that wait while `settings.toml`
   cannot be read, for environment bindings, for the per-chat MCP view,
   `/reload`, project trust, skill commands and the resource listing, for the
   Claude and Codex effort choice and `/login`'s Recheck, for the Claude and
@@ -869,10 +870,11 @@ journal format or the library APIs.
   tool selection, for the pause of an agent whose chat cannot run, for a
   turn that replaces a paused one, for system prompt sections stored as
   blobs, for reading only the messages after those a terminal shows, for
-  reading the picker's chats 100 at a time and for finding the chat
-  `quip continue` opens in one request. Run
-  `quip restart` after updating; until then the client reports a version
-  mismatch with the running daemon.
+  reading the picker's chats 100 at a time, for finding the chat
+  `quip continue` opens in one request and for keeping an explicit 1M
+  window pinned even when the automatic size matches it. Run `quip restart`
+  after updating if the client reports a version mismatch. Reopen terminals
+  that still run an older build.
 - The first environment refresh or directory override moves the journal to
   schema 17 and saves a backup of the previous schema. Earlier builds refuse
   the journal after that; roll back by restoring the backup.

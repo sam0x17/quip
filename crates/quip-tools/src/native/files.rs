@@ -1,5 +1,6 @@
 use super::{
     Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled, display, resolve_path,
+    resolve_read_path,
 };
 use crate::{EditArgs, ReadArgs, ToolError, ToolResult, WriteArgs};
 use quip_types::{ContentBlock, DiffCounter, ToolDisplay};
@@ -39,7 +40,7 @@ pub(crate) fn read(
     let length;
     let mut remaining_skip = args.byte_offset.unwrap_or(0);
     if let Some(path) = &args.path {
-        let path = resolve_path(ctx, path)?;
+        let path = resolve_read_path(ctx, path)?;
         let mut file = open_regular(&path)?;
         let metadata = file.metadata()?;
         length = metadata.len();

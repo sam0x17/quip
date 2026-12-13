@@ -3,7 +3,8 @@ mod walk;
 use walk::collect_entries;
 
 use super::{
-    Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled, display, resolve_path,
+    Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled, display,
+    resolve_read_path,
 };
 use crate::{FindArgs, GrepArgs, LsArgs, ToolError, ToolResult};
 use globset::{GlobBuilder, GlobMatcher};
@@ -206,7 +207,7 @@ pub(crate) fn find(
     context: &ToolContext,
     cancellation: &Cancellation,
 ) -> Result<ToolResult, ToolError> {
-    let logical_root = resolve_path(context, args.path.as_deref().unwrap_or("."))?;
+    let logical_root = resolve_read_path(context, args.path.as_deref().unwrap_or("."))?;
     let root = fs::canonicalize(&logical_root)?;
     if !fs::metadata(&root)?.is_dir() {
         return Err(ToolError::Invalid("find path must be a directory".into()));
@@ -262,7 +263,7 @@ pub(crate) fn ls(
     context: &ToolContext,
     cancellation: &Cancellation,
 ) -> Result<ToolResult, ToolError> {
-    let root = resolve_path(context, args.path.as_deref().unwrap_or("."))?;
+    let root = resolve_read_path(context, args.path.as_deref().unwrap_or("."))?;
     if !fs::metadata(&root)?.is_dir() {
         return Err(ToolError::Invalid("ls path must be a directory".into()));
     }
@@ -427,7 +428,7 @@ pub(crate) fn grep(
     context: &ToolContext,
     cancellation: &Cancellation,
 ) -> Result<ToolResult, ToolError> {
-    let root = resolve_path(context, args.path.as_deref().unwrap_or("."))?;
+    let root = resolve_read_path(context, args.path.as_deref().unwrap_or("."))?;
     let metadata = fs::metadata(&root)?;
     if !metadata.is_dir() && !metadata.is_file() {
         return Err(ToolError::Invalid(

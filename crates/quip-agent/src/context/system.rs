@@ -367,11 +367,8 @@ fn read_text(
 /// as a blob, so the patch holds its reference rather than the text.
 /// Sections already stored, and shorter ones, are left as they are.
 ///
-/// A file the store already holds under a section's digest is verified,
-/// never overwritten: one that is corrupt, or not a private file, makes
-/// the section unavailable by its name and digest, as reading it would,
-/// and so does a failure to write the blob. A missing one is written
-/// again.
+/// Complete section text can restore a missing or corrupt private blob
+/// at the same digest. A reference alone cannot authorize a repair.
 pub fn store_large_sections(
     patch: &mut SystemPatch,
     blobs: &BlobStore,
@@ -380,19 +377,13 @@ pub fn store_large_sections(
         if let Some(SectionText::Inline(text)) = value
             && text.len() > MAX_INLINE_SECTION_BYTES
         {
-            let blob = blobs
-                .put(
-                    text.as_bytes(),
-                    SECTION_MEDIA_TYPE,
-                    MAX_SECTION_BLOB_BYTES as u64,
-                )
-                .map_err(|error| {
-                    let reason = match &error {
-                        StoreError::Io(_) => format!("not stored: {error}").into(),
-                        error => store_reason(error),
-                    };
-                    SectionUnavailable::new(name, &sha256_hex(text.as_bytes()), reason)
-                })?;
+            let blob = blobs.put_section(text).map_err(|error| {
+                let reason = match &error {
+                    StoreError::Io(_) => format!("not stored: {error}").into(),
+                    error => store_reason(error),
+                };
+                SectionUnavailable::new(name, &sha256_hex(text.as_bytes()), reason)
+            })?;
             *value = Some(SectionText::Blob { blob });
         }
     }
@@ -721,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn storing_a_section_writes_a_lost_blob_again_and_never_overwrites_a_bad_one() {
+    fn storing_a_section_restores_missing_or_corrupt_bytes_but_preserves_unsafe_files() {
         use std::os::unix::fs::PermissionsExt;
         let (_root, directory, blobs) = disk_blobs();
         let text = large("Keep this rule. ");
@@ -753,10 +744,10 @@ mod tests {
         let mut bytes = text.clone().into_bytes();
         bytes[100] ^= 1;
         std::fs::write(&file, &bytes).unwrap();
-        assert_eq!(store().unwrap_err().to_string(), unavailable("corrupt"));
-        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(store().unwrap(), patch);
+        assert_eq!(std::fs::read(&file).unwrap(), text.as_bytes());
 
-        std::fs::write(&file, text.as_bytes()).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
             store().unwrap_err().to_string(),

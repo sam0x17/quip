@@ -90,7 +90,7 @@ pub(crate) struct ProbeArgs {
     /// Runs one long trial with SSD backing on managed oMLX or CPU spill
     /// allowed on managed llama.cpp. Leaves settings and receipts unchanged.
     #[arg(long, conflicts_with_all = [
-        "plan", "apply", "instances_only", "include_offload", "allow_partial_offload",
+        "plan", "apply", "context_only", "instances_only", "include_offload", "allow_partial_offload",
         "status", "cancel", "resume", "unpin",
     ])]
     full_context: bool,
@@ -746,6 +746,10 @@ fn start_command(args: &ProbeArgs) -> CapacityCommand {
             start,
             wait_seconds: args.wait,
         }),
+        None if args.full_context => CapacityCommand::FullContext {
+            start,
+            wait_seconds: args.wait,
+        },
         None => CapacityCommand::Start(CapacityProbeRequest {
             scope: if args.context_only {
                 CapacityScope::ContextOnly
@@ -753,11 +757,11 @@ fn start_command(args: &ProbeArgs) -> CapacityCommand {
                 CapacityScope::Full
             },
             start,
-            dry_run: args.dry_run || args.full_context,
+            dry_run: args.dry_run,
             wait_seconds: args.wait,
             include_offload: args.include_offload,
             allow_partial_offload: args.allow_partial_offload,
-            full_context: args.full_context,
+            full_context: false,
             trigger: if args.setup {
                 CapacityTrigger::Setup
             } else {
@@ -953,6 +957,15 @@ impl Output {
     ) -> Result<()> {
         check_full_context(report)?;
         self.line("The 1,048,576-token recall check passed with 32,768 tokens reserved for the reply. The applied context is unchanged.")?;
+        if let Some(step) = report.steps.last()
+            && let (Some(usage), Some(ms)) = (&step.full_context, step.first_token_ms)
+        {
+            self.line(&format!(
+                "The first token took {} for {} input tokens during the recall check.",
+                clock(ms / 1_000),
+                grouped(usage.backend_input)
+            ))?;
+        }
         self.line("For a 1M chat, open /model, select Context and press End then Enter. Other requests may queue.")?;
         Ok(())
     }

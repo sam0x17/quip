@@ -433,6 +433,66 @@ async fn an_unfinished_turn_on_another_branch_keeps_the_prompt_in_the_editor() {
     .unwrap();
 }
 
+/// Enter after attachment can race with an unfinished turn on a different
+/// branch. A definite refusal must free the worker for the next action.
+#[tokio::test]
+async fn a_typed_prompt_refused_for_another_branch_does_not_retry_forever() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (directory, paths, listener) = fixture();
+        let (session, branch) = new_chat(SessionId::new(), BranchId::new(), "/", "busy");
+        let id = session.id;
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![(session.clone(), branch.clone())];
+            daemon.accept_turns = true;
+        }
+        let mut seen = serve_directory(listener, daemon.clone());
+        let mode = LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: None,
+        };
+        let mut client = launch(paths, mode, PreparedSetup::default());
+        client
+            .until(|update| matches!(update, Update::Attached { .. }))
+            .await;
+        daemon.lock().unwrap().runs = vec![unfinished(id, BranchId::new(), RunState::Paused, true)];
+        client
+            .send(Action::Submit {
+                session,
+                branch,
+                text: "keep this".into(),
+                attachments: Vec::new(),
+                supersede: None,
+            })
+            .await;
+        client
+            .until(|update| matches!(update, Update::Error { .. }))
+            .await;
+        client
+            .send(Action::New {
+                cwd: directory.path().to_owned(),
+                prompt: None,
+            })
+            .await;
+        client
+            .until(|update| matches!(update, Update::Attached { session, .. } if session.id != id))
+            .await;
+        let updates = client.stop().await;
+        assert_eq!(errors(&updates), [(OTHER_BRANCH_RUN, Some("keep this"))]);
+        assert_eq!(
+            drain_seen(&mut seen)
+                .iter()
+                .filter(|action| matches!(action, ClientAction::StartTurn(_)))
+                .count(),
+            1
+        );
+        assert!(daemon.lock().unwrap().turns.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 /// A chat chosen in the startup picker that is shown and then fails a read
 /// returns the prompt to the editor with the error. No chat gets it later,
 /// the chosen one included.

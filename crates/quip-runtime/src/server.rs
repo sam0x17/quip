@@ -678,7 +678,7 @@ async fn serve_inner(
                             // One probe runs at a time. The refusal names it,
                             // so a client asking for something else, such as
                             // a dry run, does not take it for its own.
-                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::Apply(_)) => {
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_)) => {
                                 Err(handle.busy())
                             }
                             EngineRequest::Capacity(CapacityCommand::Cancel) => {
@@ -710,7 +710,7 @@ async fn serve_inner(
                             }
                             continue;
                         }
-                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::Apply(_))) => {
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
                                 let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                                 continue;
@@ -719,6 +719,16 @@ async fn serve_inner(
                             let begun = match command {
                                 CapacityCommand::Apply(request) => controller.begin_apply(&paths, request).await,
                                 CapacityCommand::Start(request) => controller.begin_probe(&paths, request).await,
+                                CapacityCommand::FullContext { start, wait_seconds } => {
+                                    let request = CapacityProbeRequest {
+                                        start,
+                                        wait_seconds,
+                                        full_context: true,
+                                        dry_run: true,
+                                        ..Default::default()
+                                    };
+                                    controller.begin_probe(&paths, request).await
+                                }
                                 CapacityCommand::Status | CapacityCommand::Cancel => unreachable!("matched above"),
                             };
                             match begun {
@@ -1035,7 +1045,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         if let Some(traced) = &mut traced {
             traced.decoded();
         }
-        let journal = bound.as_ref().map_or(&durable, |chat| &chat.journal);
+        // Session references always name persistent chats. Looking one up
+        // must not change which chat subsequent requests use.
+        let journal = match request.action {
+            ClientAction::ResolveSession { .. } => &durable,
+            _ => bound.as_ref().map_or(&durable, |chat| &chat.journal),
+        };
         let blobs = bound.as_ref().map_or(&durable_blobs, |chat| &chat.blobs);
         let previews = bound
             .as_ref()
@@ -1730,10 +1745,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. }
         | ClientAction::SessionEnvironment(_) => true,
-        // It names persistent chats only, so a connection bound to an
-        // ephemeral chat, whose journal holds just that chat, cannot ask.
-        ClientAction::ResolveSession { .. } => true,
-        // performance: the same holds for the chat `quip continue` opens.
+        // The launch lookup for `quip continue` requires an unbound connection.
         ClientAction::LatestSessionAt { .. } => true,
         ClientAction::Execute(request) => matches!(
             request.command,

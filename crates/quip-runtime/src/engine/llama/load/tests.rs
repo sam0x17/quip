@@ -1684,7 +1684,16 @@ async fn full_window_checks_host_memory_before_loading_and_gpu_reserve_afterward
     )
     .await;
     harness.gate.loader.keep_partial = true;
-    harness.gate.loader.host_floor = Some(55 * 1024 * MIB);
+    let cgroups = private_temp();
+    let proc = cgroups.path().join(format!("proc/{ROUTER_PID}"));
+    std::fs::create_dir_all(&proc).unwrap();
+    std::fs::write(proc.join("cgroup"), "0::/router\n").unwrap();
+    let group = cgroups.path().join("sys/fs/cgroup/router");
+    std::fs::create_dir_all(&group).unwrap();
+    let required = 55 * 1024 * MIB;
+    std::fs::write(group.join("memory.max"), (required + 1).to_string()).unwrap();
+    std::fs::write(group.join("memory.high"), "max").unwrap();
+    harness.gate.loader.host_floor = Some((required, LinuxRoot::at(cgroups.path())));
     harness
         .fake
         .with(|state| state.gpu.available_ram_kib = 54 * 1024 * 1024);
@@ -1695,6 +1704,19 @@ async fn full_window_checks_host_memory_before_loading_and_gpu_reserve_afterward
         state.gpu.available_ram_kib = 56 * 1024 * 1024;
         state.gpu.idle_free_mib = WORKER_MIB + RESERVE_MIB - 1;
     });
+    // Unreadable usage and then a one-byte shortfall both stop the load.
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.contains("cgroup"), "{error}");
+    assert_eq!(harness.fake.load_requests(), 0);
+    std::fs::write(group.join("memory.current"), "2").unwrap();
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(
+        error.contains("cgroup") && error.contains("8 GiB reserve"),
+        "{error}"
+    );
+    assert_eq!(harness.fake.load_requests(), 0);
+    // On the next admission exactly enough room permits the worker to start.
+    std::fs::write(group.join("memory.current"), "1").unwrap();
     let error = harness.dispatch().await.unwrap_err();
     assert!(error.contains("1024 MiB free on the GPU"), "{error}");
     assert_eq!(harness.fake.load_requests(), 1);

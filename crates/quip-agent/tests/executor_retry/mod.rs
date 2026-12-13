@@ -295,6 +295,7 @@ async fn exhausted_retries_block_with_a_typed_transient_failure() {
             cause: Some(TransientCause::ServerError),
             error: "Try again shortly.".into(),
             status: ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: true
             },
         })
@@ -343,6 +344,7 @@ async fn a_lasting_failure_is_final_and_records_no_cause() {
                     cause: None,
                     error: "Invalid API key.".into(),
                     status: ModelRetryStatus::Failed {
+                        retry_not_before: None,
                         final_transient: false
                     },
                 }),
@@ -406,6 +408,7 @@ async fn without_a_policy_a_transient_failure_is_final_but_typed() {
     assert_eq!(
         retry.status,
         ModelRetryStatus::Failed {
+            retry_not_before: None,
             final_transient: true
         }
     );
@@ -789,6 +792,7 @@ async fn token_count_and_generation_failures_share_one_budget() {
     assert_eq!(
         retry.status,
         ModelRetryStatus::Failed {
+            retry_not_before: None,
             final_transient: true
         }
     );

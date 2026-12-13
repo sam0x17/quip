@@ -989,6 +989,86 @@ fn fork(
 }
 
 #[test]
+fn relocating_an_empty_chat_keeps_model_context_and_tools_in_the_fork_receipt() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let store = &mut fixture.store;
+    let model = ChatModelPreferences {
+        model: Some("fixture-qwen".into()),
+        thinking: Some(ReasoningLevel::High),
+        context_tokens: Some(1_048_576),
+        ..ChatModelPreferences::default()
+    };
+    store
+        .set_chat_model_preferences(root.id, model.clone(), 2)
+        .unwrap();
+    let flags = ToolFlags {
+        no_tools: Some(NoTools::All),
+        ..ToolFlags::default()
+    };
+    store
+        .execute(
+            &CommandRequest::new(Command::SetChatTools {
+                session_id: root.id,
+                expected_revision: 0,
+                flags: flags.clone(),
+            }),
+            3,
+        )
+        .unwrap();
+    let snapshot = EnvironmentId::new();
+    for (cwd, environment) in [(None, None), (Some("/here"), None), (None, Some(snapshot))] {
+        assert!(matches!(fork(store, root.id, cwd, environment),
+            Err(StoreError::Invalid(reason)) if reason == "nothing to clone yet"));
+    }
+    let request = CommandRequest::new(Command::ForkSession {
+        source_session_id: root.id,
+        expected_revision: store.get_session(root.id).unwrap().metadata_revision,
+        expected_context_revision: 0,
+        target: SessionForkTarget::ActiveLeaf,
+        id: SessionId::new(),
+        branch_id: BranchId::new(),
+        cwd: Some("/here".into()),
+        environment: Some(snapshot),
+    });
+    let receipt = store.execute(&request, 4).unwrap();
+    // Replaying after a lost acknowledgement cannot make a second chat.
+    assert_eq!(store.execute(&request, 5).unwrap(), receipt);
+    let CommandResult::Session(copy) = receipt.result else {
+        panic!("expected a session")
+    };
+    assert_eq!(copy.name, root.name);
+    assert_eq!(copy.cwd, "/here");
+    assert_eq!(copy.environment, Some(snapshot));
+    assert_eq!(store.get_branch(copy.active_branch).unwrap().head, None);
+    assert_eq!(store.chat_model_preferences(copy.id).unwrap(), model);
+    assert_eq!(store.chat_tool_flags(copy.id).unwrap().flags, flags);
+    assert_eq!(
+        store.get_session(root.id).unwrap().environment,
+        root.environment
+    );
+    store.check_consistency().unwrap();
+
+    // Corrupt just the source of the saved receipt. A null head is valid
+    // for this fork, but it must not hide a missing source chat.
+    drop(fixture.store);
+    let db = rusqlite::Connection::open(&fixture.path).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE commands SET outcome=json_set(
+                outcome, '$.result.data.copied_from.session_id', ?1
+             ) WHERE id=?2",
+            [SessionId::new().to_string(), receipt.command_id.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    assert!(matches!(Store::check_journal(&fixture.path),
+        Err(StoreError::Corrupt(reason)) if reason.contains("missing record")));
+}
+
+#[test]
 fn forks_take_the_source_effective_directory_and_snapshot_unless_given_others() {
     let mut fixture = Fixture::new();
     let root = fixture.root.clone();

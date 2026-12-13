@@ -1499,6 +1499,102 @@ fn stopping_a_fresh_answer_run_completes_it() {
     );
 }
 
+/// Start with ordinary mail to a running chat. Its sender only learns
+/// about the later pause through a notice. Retrying that notice must
+/// count each message once, and consumption must remove it from the count.
+#[test]
+fn held_counts_follow_a_late_pause_and_each_consumed_message() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, _, actor) = running(&mut fixture);
+    let lease = fixture.run(root, branch);
+    let view = quip_store::MailView {
+        engine_available: true,
+        paused_root: PausedRootMail::Hold,
+    };
+    let mut sequences = Vec::new();
+    for body in ["First result.", "Second result."] {
+        let envelope = accepted(
+            fixture
+                .operation(actor, &send(child.id, root, MailKind::Update, None, body))
+                .unwrap(),
+        );
+        assert!(!matches!(
+            delivery(&envelope).decision,
+            DeliveryDecision::Held { .. }
+        ));
+        sequences.push(envelope.item.sequence);
+    }
+    assert!(
+        fixture
+            .store
+            .mailbox_summary(root, view, 5)
+            .unwrap()
+            .held
+            .is_none()
+    );
+    fixture
+        .store
+        .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 8)
+        .unwrap();
+    run_state(&mut fixture, lease, RunState::Paused);
+    for now in [9, 10] {
+        fixture
+            .store
+            .notify_held_senders(lease.run_id, true, view.paused_root, now)
+            .unwrap();
+    }
+    let summary = fixture.store.mailbox_summary(root, view, 10).unwrap();
+    let held = summary.held.unwrap();
+    assert_eq!(held.reason, HoldReason::UserPaused);
+    assert_eq!(held.messages, 2);
+    assert_eq!(
+        fixture
+            .store
+            .mail_badges(root, view, 10)
+            .unwrap()
+            .unwrap()
+            .held,
+        2
+    );
+    let notes = |fixture: &Fixture| {
+        fixture
+            .store
+            .checkpoint_notes(child.id)
+            .unwrap()
+            .unwrap_or_default()
+    };
+    assert!(notes(&fixture).contains("2 messages you sent to your parent"));
+    let AgentClaim::Started(turn) = fixture
+        .store
+        .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, 11)
+        .unwrap()
+    else {
+        panic!("expected an answer run")
+    };
+    consume(&mut fixture, root, branch, turn.run.lease(), sequences[0]);
+    assert!(notes(&fixture).contains("1 message you sent to your parent"));
+    consume(&mut fixture, root, branch, turn.run.lease(), sequences[1]);
+    assert!(!notes(&fixture).contains("Held mail"));
+    assert!(
+        fixture
+            .store
+            .mailbox_summary(root, view, 12)
+            .unwrap()
+            .held
+            .is_none()
+    );
+    assert_eq!(
+        fixture
+            .store
+            .mail_badges(root, view, 12)
+            .unwrap()
+            .unwrap_or_default()
+            .held,
+        0
+    );
+}
+
 /// A root the user paused tells the senders of its unread mail that it is
 /// held, unless one-turn answers are on: then an answer run reads it.
 #[test]

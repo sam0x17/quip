@@ -1,5 +1,7 @@
 //! The Linux measurement (design section 5.5).
 
+mod decode;
+
 use super::{
     DeferReason, End, EngineSpec, MeasureContext, Measured, Measurement, ProbeEngines, ProbeResult,
     ProbeSampler, ProbeSession, SplitFacts, StepProgress, Stepped, Stepper, Watched, millis,
@@ -9,22 +11,21 @@ use crate::capacity::{
     OverheadPoint, PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementVerdict, ProbeAlternative,
     ProbeConditions, ProbeDevice, ProbeDeviceMemory, ProbeMeasurements, ProbeStep, ProbeStepKind,
     ProbeStepOutcome, QuantizationCandidate, VramFit, grouped,
-    host::eligibility::and_list,
+    host::{LinuxRoot, eligibility::and_list, linux::CgroupLimit},
     plan::{
         GPU_CREEP_BYTES, GPU_RESERVE_BYTES, MIB, VramModel, plan_linux_instances,
         split::{LayerLayout, PipelineMode},
         vram::DeviceLoad,
     },
     probe::{
-        Abort, Clock, GpuRefusal, LinuxContract, LinuxSample, LinuxWatch, LoadCosts, LoadMeter,
-        LoadPrediction, OracleError, TimeBudget,
+        Abort, Answer, Clock, GpuRefusal, LinuxContract, LinuxSample, LinuxWatch, LoadCosts,
+        LoadMeter, LoadPrediction, OracleError, TimeBudget,
         contract::GATE_WINDOW,
         linux_start_gate,
         sample::GpuSample,
         search::{
             DeviceReading, DeviceTrack, LinuxLoad, LinuxPlan, LinuxSearch, LinuxSearchInputs,
             LoadPurpose, MAX_LINUX_LOADS, MAX_LINUX_VALIDATIONS, VALIDATION_MARGIN_TOKENS,
-            decode_holds,
         },
     },
 };
@@ -105,12 +106,47 @@ pub struct SplitGpu {
     pub load: DeviceLoad,
 }
 
+/// Failed probes leave no capacity report. Carry the reason for each
+/// rejected validation into the run status without copying model output
+/// or arbitrary backend errors into the journal.
+pub(super) fn validation_failure(mut message: String, steps: &[ProbeStep]) -> String {
+    use ProbeStepOutcome as Outcome;
+
+    for step in steps {
+        if step.kind == ProbeStepKind::Calibrate || step.outcome == Outcome::Passed {
+            continue;
+        }
+        let Some(tokens) = step.context_tokens else {
+            continue;
+        };
+        let reason = match step.outcome {
+            Outcome::DecodeSlow => step.detail.as_deref().unwrap_or("decode slowed at depth"),
+            // Only recall_failure() and the fixed decode diagnostics
+            // supply details for these two outcomes. Worker errors stay private.
+            Outcome::RecallFailed => step.detail.as_deref().unwrap_or("recall failed"),
+            Outcome::Spilled => "full GPU placement could not be verified",
+            Outcome::LoadFailed => "the worker could not load the model",
+            Outcome::ReserveShort => "free memory fell below the reserve",
+            Outcome::Error => "the worker could not finish the validation request",
+            _ => "validation stopped",
+        };
+        let phase = if step.kind == ProbeStepKind::Load {
+            " during load"
+        } else {
+            ""
+        };
+        message.push_str(&format!(". At {} tokens{phase}, {reason}", grouped(tokens)));
+    }
+    message
+}
+
 /// Host floor shared by the trial and each real worker load. Assume the
 /// entire model, cache and compute buffers might need host memory.
 pub(crate) fn full_window_host_bytes(
     files: u64,
     overhead: u64,
     split: bool,
+    cpu_projector: bool,
 ) -> Result<u64, &'static str> {
     use crate::capacity::plan::split::PipelineMode;
     use crate::capacity::probe::contract::LINUX_ABORT_AVAILABLE_KIB;
@@ -125,11 +161,18 @@ pub(crate) fn full_window_host_bytes(
     } else {
         PipelineMode::Off
     };
-    files
+    let required = files
         .checked_add(overhead)
         .and_then(|total| total.checked_add(pipeline.host_bytes(quip_types::FULL_CONTEXT_TOKENS)))
         .and_then(|total| total.checked_add(LINUX_ABORT_AVAILABLE_KIB * 1024))
-        .ok_or("The 1M host memory estimate is too large.")
+        .ok_or("The 1M host memory estimate is too large.")?;
+    // Keep the CPU projector screen's host and cgroup floor, including
+    // staging room. Never reduce a larger model estimate to this floor.
+    Ok(if cpu_projector {
+        required.max(71_680 * MIB)
+    } else {
+        required
+    })
 }
 
 pub(crate) fn check_full_window_memory(
@@ -142,6 +185,33 @@ pub(crate) fn check_full_window_memory(
     if available < required {
         return Err(format!(
             "The 1M window needs at least {} MiB of available host memory including the 8 GiB reserve. Only {} MiB are available",
+            required.div_ceil(MIB),
+            available / MIB
+        ));
+    }
+    Ok(())
+}
+
+/// The trial router inherits the probe's cgroup. Each production worker
+/// inherits the running router's group, which may have changed since launch.
+pub(crate) async fn admit_full_window_load(
+    required: u64,
+    available_kib: Option<u64>,
+    root: &LinuxRoot,
+    pid: u32,
+) -> Result<(), String> {
+    check_full_window_memory(required, available_kib)?;
+    let root = root.clone();
+    let room = tokio::task::spawn_blocking(move || root.cgroup_headroom(pid))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("The 1M window needs readable Linux cgroup memory limits and usage.")?;
+    if let CgroupLimit::Bytes(available) = room
+        && available < required
+    {
+        return Err(format!(
+            "The 1M window needs at least {} MiB including the 8 GiB reserve. The Linux cgroup has only {} MiB available.",
             required.div_ceil(MIB),
             available / MIB
         ));
@@ -165,6 +235,7 @@ pub struct LinuxMeasurement<E: ProbeEngines, S> {
     sampler: Arc<Mutex<S>>,
     clock: Arc<dyn Clock>,
     inputs: LinuxProbeInputs,
+    pub(super) linux: LinuxRoot,
     state: LinuxState<E::Session>,
 }
 
@@ -175,8 +246,11 @@ struct LinuxState<Session> {
     processes: Watched,
     /// The context of the load that runs.
     loaded_at: Option<u64>,
-    /// Decode tokens per second of the running load's short request.
-    shallow: Option<f64>,
+    /// Timing and token counts from the running load's short request.
+    shallow: Option<Answer>,
+    /// Applies only to the current load. A fitted worker always starts
+    /// with the usual comparison, even after a calibrated ceiling.
+    decode: decode::Rule,
     /// Each GPU's free memory with no Quip worker, in CUDA order: the
     /// lowest over the start gate.
     free_idle: Vec<u64>,
@@ -194,6 +268,7 @@ impl<Session> LinuxState<Session> {
             processes: Watched::default(),
             loaded_at: None,
             shallow: None,
+            decode: decode::Rule::Ratio,
             free_idle: Vec::new(),
             steps: Vec::new(),
             costs: LoadCosts::default(),
@@ -215,6 +290,7 @@ where
             sampler: Arc::new(Mutex::new(sampler)),
             clock,
             inputs,
+            linux: LinuxRoot::system(),
             state: LinuxState::new(),
         }
     }
@@ -295,6 +371,7 @@ where
     async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) {
         self.state.loaded_at = None;
         self.state.shallow = None;
+        self.state.decode = decode::Rule::Ratio;
         if self.state.session.take().is_some() {
             self.engines.stop().await;
             let _ = cx.recorder.engine(None);
@@ -459,7 +536,7 @@ where
                     step.decode_tokens_per_second = rate(loaded.warmup.decode_tokens_per_second());
                     self.state.steps.push(step);
                     self.state.loaded_at = Some(context);
-                    self.state.shallow = loaded.warmup.decode_tokens_per_second();
+                    self.state.shallow = Some(loaded.warmup);
                     return Ok(LinuxLoad::Measured(
                         readings
                             .iter()
@@ -516,9 +593,13 @@ where
                 {
                     step.outcome = ProbeStepOutcome::ReserveShort;
                 }
+                // The fitted path returned earlier. Inspect the original
+                // memory report including its row count and CUDA indices.
+                self.state.decode =
+                    decode::Rule::ordinary(&self.inputs, cx.profile, &step, &loaded.device_memory);
                 self.state.steps.push(step);
                 self.state.loaded_at = Some(context);
-                self.state.shallow = loaded.warmup.decode_tokens_per_second();
+                self.state.shallow = Some(loaded.warmup);
                 Ok(LinuxLoad::Measured(measured))
             }
             Stepped::Done(Err(error)) => {
@@ -578,8 +659,8 @@ where
     }
 
     /// Validate the running load at `context`: a prompt of `C - 1,024`
-    /// tokens that recalls the markers, with deep decode at least 75% of
-    /// the load's shallow decode, and the reserve kept throughout.
+    /// tokens that recalls the markers, meets this load's decode floor
+    /// and keeps the reserve throughout.
     /// The separate 1M trial measures a short natural reply. Its rate
     /// is recorded but cannot be compared to a fixed-length benchmark.
     async fn validate(
@@ -588,6 +669,14 @@ where
         cx: &mut MeasureContext<'_>,
         context: u64,
     ) -> Result<bool, End> {
+        if let Some(step) = self
+            .state
+            .decode
+            .rejected_warmup(self.state.shallow.as_ref(), context)
+        {
+            self.state.steps.push(step);
+            return Ok(false);
+        }
         let (prompt, mode) = if cx.full_context {
             (
                 quip_types::FULL_CONTEXT_MAX_INPUT,
@@ -612,8 +701,11 @@ where
         } else {
             Some(7_000)
         };
-        let eta =
-            prefill.map(|speed| Duration::from_secs_f64(prompt as f64 / f64::from(speed) + 10.0));
+        // A CPU-heavy warmup can be much slower than the sustained
+        // prefill. Omit estimates beyond the trial's hard deadline.
+        let eta = prefill
+            .map(|speed| Duration::from_secs_f64(prompt as f64 / f64::from(speed) + 10.0))
+            .filter(|eta| !cx.full_context || *eta <= stepper.budget.remaining());
         self.progress(cx, format!("Validating {} tokens", grouped(context)), eta);
         let mut retried = false;
         loop {
@@ -638,8 +730,9 @@ where
                         record_headroom(&mut step, &watch);
                         step.full_context = Some(super::full_context_usage(&answer)?);
                     }
-                    if !answer.passed() {
+                    if let Some(reason) = answer.recall_failure() {
                         step.outcome = ProbeStepOutcome::RecallFailed;
+                        step.detail = Some(reason.into());
                         self.state.steps.push(step);
                         if !retried {
                             retried = true;
@@ -648,18 +741,12 @@ where
                         return Ok(false);
                     }
                     let holds = cx.full_context
-                        || match (self.state.shallow, deep) {
-                            (Some(shallow), Some(deep)) => decode_holds(shallow, deep),
-                            _ => true,
-                        };
-                    if !holds {
-                        step.outcome = ProbeStepOutcome::DecodeSlow;
-                        step.detail = Some(format!(
-                            "decode at depth {:.0} tokens/s, under 75% of {:.0} near the start",
-                            deep.unwrap_or_default(),
-                            self.state.shallow.unwrap_or_default()
-                        ));
-                    }
+                        || self.state.decode.check(
+                            &mut step,
+                            self.state.shallow.as_ref(),
+                            &answer,
+                            context,
+                        );
                     self.state.steps.push(step);
                     return Ok(holds);
                 }
@@ -861,10 +948,17 @@ where
                 self.inputs.prediction.file_bytes,
                 self.inputs.model.overhead.bytes(context),
                 gpus > 1,
+                crate::engine::llama::cpu_projector_trial(&cx.profile.model, cx.kv_cache),
             )
             .map_err(|reason| End::Failed(reason.into()))?;
-            check_full_window_memory(required, stepper.sample().await.available_kib())
-                .map_err(End::Failed)?;
+            admit_full_window_load(
+                required,
+                stepper.sample().await.available_kib(),
+                &self.linux,
+                std::process::id(),
+            )
+            .await
+            .map_err(End::Failed)?;
             let load = self
                 .load(stepper, cx, context, LoadPurpose::PartialOffload, 0)
                 .await?;
@@ -978,7 +1072,7 @@ where
             return Err(if out_of_time {
                 End::OutOfTime
             } else {
-                End::Failed(search.failure())
+                End::Failed(validation_failure(search.failure(), &self.state.steps))
             });
         };
         if out_of_time {
@@ -1042,6 +1136,9 @@ where
                 .and_then(|step| step.decode_tokens_per_second),
         ) {
             method_summary.push_str(&format!(", decode {deep} of {shallow} tokens/s"));
+        }
+        if passed.is_some() && self.state.decode == decode::Rule::Split {
+            method_summary.push_str(decode::METHOD);
         }
         method_summary.push(')');
         let mut alternatives = plan.alternatives;

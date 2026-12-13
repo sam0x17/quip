@@ -911,3 +911,67 @@ fn ancestry_pages_run_from_a_node_to_the_root_and_refuse_other_sessions_nodes() 
         Err(StoreError::Invalid(_))
     ));
 }
+
+#[test]
+fn copied_history_points_back_to_the_original_session() {
+    check_copied_head(false);
+    check_copied_head(true);
+}
+
+fn check_copied_head(compact: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("journal");
+    let mut store = Store::open(&path).unwrap();
+    let source = new_session(&mut store);
+    append(&mut store, &source, message(Role::User, "source"));
+    let branch = store.get_branch(source.active_branch).unwrap();
+    let request = copy_request(&source, &branch, SessionForkTarget::ActiveLeaf);
+    let CommandResult::Session(copy) = store.execute(&request, 51).unwrap().result else {
+        panic!()
+    };
+    let address = if compact {
+        let branch = store.get_branch(copy.active_branch).unwrap();
+        let summary = quip_store::checkpoint_payload(
+            "summary".into(),
+            None,
+            branch.context_revision,
+            SystemPatch::default(),
+        )
+        .unwrap();
+        let status = store
+            .commit_compaction(
+                &CompactionRequest {
+                    id: CommandId::new(),
+                    session_id: copy.id,
+                    expected_revision: copy.metadata_revision,
+                    expected_context_revision: branch.context_revision,
+                    summary_node_id: NodeId::new(),
+                    instructions: None,
+                },
+                Some(summary),
+                52,
+            )
+            .unwrap();
+        assert!(matches!(status, CompactionStatus::Completed(_)));
+        "$.result.data.data.copied_from"
+    } else {
+        "$.result.data.copied_from"
+    };
+    store.check_consistency().unwrap();
+    // The copy's head is a real node but belongs to a different session.
+    let wrong_head = store.get_branch(copy.active_branch).unwrap().head.unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE commands SET outcome=json_set(outcome, ?1 || '.head', ?2)
+         WHERE json_type(outcome, ?1)='object'",
+            [address, &wrong_head.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    assert!(matches!(Store::check_journal(&path),
+        Err(StoreError::Corrupt(reason)) if reason.contains("missing record")));
+}

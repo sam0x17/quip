@@ -231,11 +231,11 @@ pub(super) struct ReportedBytes {
     pub compute: Option<u64>,
 }
 
-/// The router's memory report of one load: a row for each GPU of the
-/// launch, CUDA0 first, and the host's. Nothing else from the event is
-/// kept.
+/// The router's memory report holds the GPU rows in CUDA order and the host row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct MemoryReport {
+    /// Includes any rows skipped by the ordinary one-GPU parser.
+    reported_rows: usize,
     pub devices: Vec<ReportedBytes>,
     pub host: ReportedBytes,
 }
@@ -746,6 +746,7 @@ impl PlacementCheck {
         let expected =
             RECURRENT + Q8_BYTES_PER_TOKEN * quip_types::FULL_CONTEXT_TOKENS + ROTATIONS + PADDING;
         self.expected.gpus() == 1
+            && report.reported_rows == 2 // CUDA0 and Host only
             && report.devices.len() == 1
             && report.devices[0].context == Some(expected)
             && report.host.context == Some(0)
@@ -1083,6 +1084,7 @@ fn memory_report(memory: serde_json::Value, gpus: usize) -> Option<MemoryReport>
     }
 
     let memory: Memory = serde_json::from_value(memory).ok()?;
+    let reported_rows = memory.devices.len();
     let gpus = gpus.max(1);
     let mut rows: Vec<Option<ReportedBytes>> = vec![None; gpus];
     let mut host = None;
@@ -1110,6 +1112,7 @@ fn memory_report(memory: serde_json::Value, gpus: usize) -> Option<MemoryReport>
         return None;
     }
     Some(MemoryReport {
+        reported_rows,
         devices: rows.into_iter().map(Option::unwrap_or_default).collect(),
         host: host.unwrap_or_default(),
     })

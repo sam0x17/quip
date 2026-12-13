@@ -174,6 +174,38 @@ fn the_probe_router_s_vram_key_is_production_s() {
     assert_eq!(digest(true).len(), 64);
 }
 
+#[test]
+fn cpu_projector_trial_stages_the_same_worker_for_probe_and_dispatch() {
+    let root = private_temp();
+    let mut config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    config.allow_partial_offload = true;
+    config.context_tokens = 1_048_576;
+    config.output_tokens = 32_768;
+    config.kv_cache = crate::capacity::elastic::KvCache::Q8;
+    config.model_id = "qwen4-abliterated".into();
+    let gpu = device(unreadable_gpu());
+    let state = config.working_directory.parent().unwrap().to_owned();
+    let staged = config.prepare_blocking(Some(&gpu)).unwrap().preset_digest;
+    let text = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
+    assert!(text.contains("ctx-size = 1048576\npredict = 32768\n"));
+    assert!(text.ends_with(
+        "flash-attn = on\nmmproj-offload = off\nbatch-size = 1920\nubatch-size = 640\n"
+    ));
+    let probe = probe_generations(&state, "cpu-projector");
+    config.working_directory = generation(&probe);
+    let measured = config
+        .prepare_as(Some(&gpu), Launch::Probe(ProbePreset::new(&probe).unwrap()))
+        .unwrap();
+    assert_eq!(staged, measured.preset_digest);
+    assert_eq!(
+        text,
+        fs::read_to_string(config.working_directory.join("models.ini")).unwrap()
+    );
+    drop(measured);
+    probe.finish().unwrap();
+}
+
 /// The router's priority reaches every process of its group, including a
 /// child it started before the change. Children start at the test runner's
 /// own priority; under `nice -n 19` the change cannot be seen, and the test

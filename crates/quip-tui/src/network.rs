@@ -2229,6 +2229,29 @@ impl Worker {
                 return Ok(false);
             }
             Err(error) => {
+                // A turn on another branch can stay paused indefinitely.
+                // Confirm it before ending the retry, leaving transient
+                // admission refusals and uncertain receipts alone.
+                if let TuiError::Runtime(RuntimeError::Remote(problem)) = &error
+                    && problem.code == ErrorCode::Busy
+                    && refusal(problem) == "session already has a live run"
+                    && let (After::Submit { draft }, ClientAction::StartTurn(request)) =
+                        (&pending.after, &pending.action)
+                    && let Command::BeginTurn {
+                        session_id,
+                        branch_id,
+                        ..
+                    } = request.command
+                    && let Ok(Some(run)) = self.active_run(session_id).await
+                    && run.branch_id != branch_id
+                {
+                    self.emit(Update::Error {
+                        message: OTHER_BRANCH_RUN.into(),
+                        draft: Some(draft.clone()),
+                    })
+                    .await;
+                    return Ok(false);
+                }
                 if let After::Goal { uncertain, .. }
                 | After::Agent { uncertain, .. }
                 | After::QueueInput { uncertain, .. } = &mut pending.after

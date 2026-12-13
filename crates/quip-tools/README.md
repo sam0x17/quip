@@ -325,9 +325,12 @@ entries and `node_modules` are skipped; `.gitignore`, `.ignore` and
 `.fdignore` apply, parent directories first; and directories and ignore files
 that cannot be read and symlinks that cannot be followed are passed over
 without a diagnostic. Project roots stop at a quarter of each traversal limit,
-and the skill limits count only skills that load. In every root, a skill
-without a `name` takes the name of the directory discovery found it in, before
-symlinks are resolved. Duplicate names keep the earlier source, and a skill
+and the skill limits count only skills that load. A skill without a `name`
+takes the name of the directory discovery found it in, before symlinks are
+resolved. When that directory is itself a captured root, Quip uses
+`home-skill`, `codex-skill`, `claude-skill` or `agent-skill` to keep the
+private directory name out of the index and inventory.
+Duplicate names keep the earlier source, and a skill
 that shadows a built-in one is not reported; canonical inode identity
 deduplicates symlinks and hard links. A later copy of the loaded skill is not
 reported either: the same bytes, from the same plugin or none, and for a
@@ -408,8 +411,14 @@ skill reached through a symlinked directory gives the reference agent's bytes.
 `prompt_index` renders the model-visible metadata as escaped JSON with selection
 instructions. With `native` enabled, `load_skill_definition` and `load_tool`
 provide the agent-facing tool. Successful loads store exact UTF-8 Markdown as a
-verified blob and return a typed `ContentBlock::Skill` with the canonical source
-path and checksum provenance. The execution limit is 2 MiB, including
+verified blob and return a typed `ContentBlock::Skill` with a source location
+and checksum. Captured home paths use `~/`, and overrides have read-only
+`quip-resource://` locations. A directory link keeps its discovered label.
+When only the skill file is linked, model reads resolve siblings beside the
+canonical file. For a target outside the captured roots, the location contains
+the escaped discovery label and a digest of the target path. Retargeting
+that link invalidates the location. A path that cannot be advertised as UTF-8
+produces a diagnostic without excluding later skills. The execution limit is 2 MiB, including
 frontmatter; oversized sources fail explicitly. Skill instructions are never
 truncated into an ordinary output excerpt.
 

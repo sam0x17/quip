@@ -172,6 +172,10 @@ pub enum WorkReset {
 pub struct WorkRetry {
     consecutive_unchanged: u8,
     eligible_at: Option<TimestampMs>,
+    /// Progress resets the unchanged-attempt counter independently of
+    /// the provider's deadline. Old goal snapshots have no such deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_not_before: Option<TimestampMs>,
     last_reset: Option<WorkReset>,
     /// Consecutive mail-started attempts without progress.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -193,7 +197,11 @@ impl WorkRetry {
     }
 
     pub fn eligible_at(&self) -> Option<TimestampMs> {
-        self.eligible_at
+        if self.exhausted() {
+            None
+        } else {
+            self.eligible_at.max(self.retry_not_before)
+        }
     }
 
     pub fn exhausted(&self) -> bool {
@@ -217,6 +225,7 @@ impl WorkRetry {
 
     fn reset(&mut self, reason: WorkReset) {
         *self = Self {
+            retry_not_before: self.retry_not_before,
             last_reset: Some(reason),
             ..Self::default()
         };
@@ -299,6 +308,9 @@ pub enum AttemptDirective {
     /// the item keeps `error` as its last failure. Never persisted.
     TransientFailure {
         error: String,
+        retry_not_before: Option<TimestampMs>,
+        /// Work already in flight takes priority over charging a failure.
+        pending: Option<WaitReason>,
     },
     Wait(WaitReason),
     ObserveBlocked(BlockReason),

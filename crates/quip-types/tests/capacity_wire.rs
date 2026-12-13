@@ -14,6 +14,13 @@ fn capacity_commands_have_stable_wire_forms() {
     round_trip(&CapacityCommand::Status, json!({"type": "status"}));
     round_trip(&CapacityCommand::Cancel, json!({"type": "cancel"}));
     round_trip(
+        &CapacityCommand::FullContext {
+            start: CapacityStart::Idle,
+            wait_seconds: Some(120),
+        },
+        json!({"type": "full_context", "data": {"start": "idle", "wait_seconds": 120}}),
+    );
+    round_trip(
         &CapacityCommand::Start(CapacityProbeRequest {
             scope: CapacityScope::ContextOnly,
             start: CapacityStart::RequestBoundary,

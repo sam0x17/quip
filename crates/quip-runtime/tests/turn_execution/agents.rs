@@ -1031,23 +1031,33 @@ async fn full_mailbox_refusal_reaches_the_model_as_text() {
     // mailbox; one active run keeps the child from reading it meanwhile.
     let (mut call, _) = request(&listener).await;
     let child = list(&mut client, parent.id).await.pop().unwrap();
+    let note = |index| AgentControlRequest {
+        id: CommandId::new(),
+        session_id: parent.id,
+        command: AgentUserCommand::Send(Box::new(AgentSendArgs {
+            recipient: Some(child.id),
+            kind: MailKind::Update,
+            body: format!("Context note {index}."),
+            reply_to: None,
+            attachments: Vec::new(),
+        })),
+    };
+    let mut accepted = Vec::new();
     for index in 0..256 {
-        control(
-            &mut client,
-            &AgentControlRequest {
-                id: CommandId::new(),
-                session_id: parent.id,
-                command: AgentUserCommand::Send(Box::new(AgentSendArgs {
-                    recipient: Some(child.id),
-                    kind: MailKind::Update,
-                    body: format!("Context note {index}."),
-                    reply_to: None,
-                    attachments: Vec::new(),
-                })),
-            },
-        )
-        .await;
+        let request = note(index);
+        control(&mut client, &request).await;
+        accepted.push(MailId(request.id.0));
     }
+    // Hold on to the exact refused command. Its ID may be retried once
+    // the recipient has consumed mail, even if that reply is then lost.
+    let retry = note(256);
+    let refused = bounded(client.request(ClientAction::AgentCommand(Box::new(retry.clone()))))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, RuntimeError::Remote(ref error) if error.message.contains("256 unread messages")),
+        "{refused:?}"
+    );
     reply(
         &mut call,
         &tool(
@@ -1070,6 +1080,42 @@ async fn full_mailbox_refusal_reaches_the_model_as_text() {
         finished_run(&mut client, run.id).await.state,
         RunState::Completed
     );
+
+    // The child has now staged a prefix. Check against the real mailbox
+    // limit and read all pages, including the first receipt after saturation.
+    let (_pending, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert!(mailbox(&mut client, child.id).await.consumed > 0);
+    let delivered = control(&mut client, &retry).await;
+    assert_eq!(control(&mut client, &retry).await, delivered);
+    accepted.push(MailId(retry.id.0));
+    let cursor = mailbox(&mut client, child.id).await;
+    assert_eq!(cursor.accepted, 257);
+    let mut after = 0;
+    while after < cursor.accepted {
+        let ServerResult::AgentInbox(items) = ask(
+            &mut client,
+            ClientAction::ReadAgentInbox {
+                session_id: child.id,
+                after,
+                before: None,
+                limit: 64,
+                newest_first: false,
+                unread_only: false,
+            },
+        )
+        .await
+        else {
+            panic!("expected the child's inbox")
+        };
+        assert!(!items.is_empty());
+        for item in items {
+            assert_eq!(item.item.sequence, after + 1);
+            assert_eq!(item.item.mail.id, accepted[after as usize]);
+            assert_eq!(item.item.mail.body, format!("Context note {after}."));
+            after += 1;
+        }
+    }
     daemon.stop().await;
 }
 

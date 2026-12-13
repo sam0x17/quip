@@ -11,15 +11,14 @@ use super::fields;
 use crate::{
     Client, RuntimeError,
     interchange_import::{
-        ForeignImportError, ForeignImportOptions, ForeignSource, capture_import_environment,
-        commit_foreign_import, discard_import_environment, prepare_foreign_import,
-        sniff_transcript, stage_foreign_import,
+        ForeignImportError, ForeignImportOptions, ForeignImportSnapshot, ForeignSource,
+        prepare_foreign_import, sniff_transcript, stage_foreign_import,
     },
     rpc::{Shared, commands::Data, daemon_error, requests::Ticket},
     transfer_client,
 };
 use quip_types::{
-    EnvironmentId, ErrorCode, ExternalAgent, FitMode, FitPolicy, SessionExportFormat, SessionId,
+    ErrorCode, ExternalAgent, FitMode, FitPolicy, SessionExportFormat, SessionId,
     rpc::{RpcError, RpcErrorCode},
 };
 use serde::Deserialize;
@@ -160,22 +159,6 @@ fn foreign_error(error: ForeignImportError) -> RpcError {
     }
 }
 
-/// The environment snapshot a foreign import's chat runs with, removed
-/// unless the import creates the chat.
-struct Snapshot<'a> {
-    shared: &'a Shared,
-    id: EnvironmentId,
-    keep: bool,
-}
-
-impl Drop for Snapshot<'_> {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = discard_import_environment(&self.shared.context.paths, self.id);
-        }
-    }
-}
-
 async fn foreign(
     shared: &Shared,
     ticket: &Ticket,
@@ -201,19 +184,14 @@ async fn foreign(
     .map_err(foreign_error)?;
     // The snapshot comes first, so its credential values are redacted from
     // the converted history.
-    let id = capture_import_environment(&shared.context.paths).map_err(transfer_error)?;
-    let mut snapshot = Snapshot {
-        shared,
-        id,
-        keep: false,
-    };
-    let preview = stage_foreign_import(control, &upload, Some(id))
+    let snapshot = ForeignImportSnapshot::capture(&shared.context.paths).map_err(transfer_error)?;
+    let preview = stage_foreign_import(control, &upload, Some(snapshot.id()))
         .await
         .map_err(foreign_error)?;
     ticket.submit()?;
-    let receipt = commit_foreign_import(control, &preview, Some(id))
+    let receipt = snapshot
+        .commit(control, &preview)
         .await
         .map_err(foreign_error)?;
-    snapshot.keep = receipt.applied;
     Ok((receipt.session.id, receipt.applied))
 }

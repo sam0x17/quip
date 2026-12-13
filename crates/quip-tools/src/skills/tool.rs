@@ -70,7 +70,7 @@ impl SkillCatalog {
         }
         let source_path = loaded
             .skill
-            .path
+            .source_path
             .to_str()
             .ok_or_else(|| ToolError::Invalid("skill source path must be UTF-8".into()))?
             .to_owned();

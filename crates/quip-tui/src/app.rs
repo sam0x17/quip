@@ -3767,6 +3767,7 @@ mod tests {
         failed.model_retry = Some(ModelRetry {
             attempt: 3,
             status: ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: true,
             },
             ..run.model_retry.clone().unwrap()
@@ -4334,8 +4335,10 @@ mod tests {
     /// Only an ephemeral chat's unknown outcome names `quip run
     /// reconcile-effect`, which reads ephemeral effects only.
     #[test]
-    fn an_unknown_outcome_names_the_reconcile_command_only_in_an_ephemeral_chat() {
+    fn unknown_outcome_shows_the_reconcile_command_for_the_attached_chat() {
         let existing = attached();
+        let mut run = running(&existing);
+        run.state = RunState::Blocked;
         let session = existing.session.unwrap();
         let branch = existing.branch.unwrap();
         let mut message = Message::text(Role::Assistant, "");
@@ -4356,7 +4359,7 @@ mod tests {
         let summary = ToolSummary {
             call_id: "u1".into(),
             tool_id: ToolInvocationId::new(),
-            run_id: Some(RunId::new()),
+            run_id: Some(run.id),
             name: "bash".into(),
             state: ToolState::OutcomeUnknown,
             is_error: None,
@@ -4376,7 +4379,7 @@ mod tests {
                 session: Box::new(session.clone()),
                 branch: branch.clone(),
                 nodes: vec![node.clone()],
-                run: None,
+                run: Some(run.clone()),
                 summaries: vec![summary.clone()],
                 names: Default::default(),
             });
@@ -4387,6 +4390,36 @@ mod tests {
                 ephemeral,
                 "{shown}"
             );
+            let (tx, mut rx) = mpsc::channel(2);
+            app.editor.set_text("new task").unwrap();
+            if !ephemeral {
+                for state in [RunState::Paused, RunState::Interrupted] {
+                    app.run.as_mut().unwrap().state = state;
+                    assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+                    assert!(app.status.contains("/reconcile"));
+                    assert_eq!(app.editor.text(), "new task");
+                }
+                app.run.as_mut().unwrap().state = RunState::Blocked;
+            }
+            assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(app.status.contains("/reconcile"), !ephemeral);
+            assert!(app.status.contains("/run-resume"));
+            assert_eq!(app.editor.text(), "new task");
+            for other in [
+                ToolSummary {
+                    run_id: Some(RunId::new()),
+                    ..summary.clone()
+                },
+                ToolSummary {
+                    state: ToolState::Settled,
+                    ..summary.clone()
+                },
+            ] {
+                app.update(Update::ToolSummaries(vec![other]));
+                assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+                assert_eq!(app.status, supersede::UNFINISHED);
+            }
         }
     }
 

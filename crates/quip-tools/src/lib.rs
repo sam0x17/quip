@@ -7,6 +7,10 @@ pub use sdk::*;
 pub mod extension;
 
 #[cfg(feature = "skills")]
+mod labels;
+#[cfg(feature = "skills")]
+pub use labels::ResourceLabels;
+#[cfg(feature = "skills")]
 pub mod skills;
 
 #[cfg(feature = "native")]

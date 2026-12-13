@@ -514,9 +514,15 @@ impl CapacityTarget {
                 .known()
                 .filter(|set| !set.used.is_empty())
                 .map(|set| host::inventory::set_token(&set.used));
-            use crate::engine::llama::{FULL_FIT, Q8_FULL_KEYS};
-            let fit = match self.full_context_cache() {
+            use crate::engine::llama::{
+                CPU_PROJECTOR_KEYS, FULL_FIT, Q8_FULL_KEYS, cpu_projector_trial,
+            };
+            let cache = self.full_context_cache();
+            let fit = match cache {
                 elastic::KvCache::F16 => digest(&[FULL_FIT]),
+                elastic::KvCache::Q8 if cpu_projector_trial(&profile.model, cache) => {
+                    digest(&[FULL_FIT, Q8_FULL_KEYS, "q8-rotation-v1", CPU_PROJECTOR_KEYS])
+                }
                 elastic::KvCache::Q8 => digest(&[FULL_FIT, Q8_FULL_KEYS, "q8-rotation-v1"]),
             };
             let mut revision = format!("{base} fit:{}", short_digest(&fit));

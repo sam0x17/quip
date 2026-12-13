@@ -164,6 +164,50 @@ impl LinuxRoot {
         Ok(CgroupMemory::read(&self.cgroup, &path))
     }
 
+    /// The bytes another allocation by `pid` can use without crossing a
+    /// visible cgroup v2 memory.max or memory.high. Charge each limit its
+    /// own group's usage, including siblings. Do not credit swap or cache.
+    pub(crate) fn cgroup_headroom(&self, pid: u32) -> io::Result<CgroupLimit> {
+        let membership = self.read(&format!("{pid}/cgroup"))?;
+        // A legacy hierarchy has only positive controller IDs.
+        if !membership.is_empty()
+            && membership.lines().all(|line| {
+                line.split_once(':').is_some_and(|(id, rest)| {
+                    id.parse::<u32>().is_ok_and(|id| id > 0) && rest.contains(":/")
+                })
+            })
+        {
+            return Ok(CgroupLimit::Unlimited);
+        }
+        let path = cgroup_path(&membership).ok_or_else(|| unparsable("cgroup"))?;
+        let mut room = CgroupLimit::Unlimited;
+        for directory in cgroup_levels(&self.cgroup, &path) {
+            let limit = |name: &str| match std::fs::read_to_string(directory.join(name)) {
+                Ok(text) => CgroupLimit::parse(&text)
+                    .map(Some)
+                    .ok_or_else(|| unparsable(name)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            };
+            let current = directory.join("memory.current");
+            let cap = match (limit("memory.max")?, limit("memory.high")?) {
+                (Some(max), Some(high)) => max.min(high),
+                // The host root and groups without a memory controller have
+                // no counters. A missing group or partial set is ambiguous.
+                (None, None) if directory.is_dir() && !current.try_exists()? => continue,
+                _ => return Err(unparsable("cgroup memory limits")),
+            };
+            if let CgroupLimit::Bytes(bytes) = cap {
+                let used = std::fs::read_to_string(current)?
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| unparsable("memory.current"))?;
+                room = room.min(CgroupLimit::Bytes(bytes.saturating_sub(used)));
+            }
+        }
+        Ok(room)
+    }
+
     fn read(&self, path: &str) -> io::Result<String> {
         std::fs::read_to_string(self.proc.join(path))
     }
@@ -451,17 +495,17 @@ pub struct CgroupMemory {
     pub current_bytes: Option<u64>,
 }
 
+/// Include the mount root, which can itself be limited in a container.
+fn cgroup_levels(root: &Path, path: &str) -> Vec<PathBuf> {
+    Path::new(path.trim_start_matches('/'))
+        .ancestors()
+        .map(|level| root.join(level))
+        .collect()
+}
+
 impl CgroupMemory {
     fn read(root: &Path, path: &str) -> Self {
-        let relative = path.trim_start_matches('/');
-        let mut levels = Vec::new();
-        let mut level = Path::new(relative);
-        while !level.as_os_str().is_empty() {
-            levels.push(root.join(level));
-            level = level.parent().unwrap_or(Path::new(""));
-        }
-        // The root of a cgroup namespace is the container's cgroup.
-        levels.push(root.to_path_buf());
+        let levels = cgroup_levels(root, path);
         let read =
             |directory: &Path, file: &str| std::fs::read_to_string(directory.join(file)).ok();
         let tightest = |file: &str| {

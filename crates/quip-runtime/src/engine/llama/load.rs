@@ -66,7 +66,7 @@ use super::{
 use crate::capacity::{
     PlacementVerdict, grouped,
     health::HealthMonitor,
-    host::eligibility::and_list,
+    host::{LinuxRoot, eligibility::and_list},
     plan::{
         split::LayerLayout,
         vram::{DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, VramModel, required_free_bytes},
@@ -357,7 +357,7 @@ pub(super) struct Loader {
     /// `allow_partial_offload`: keep a degraded load instead of unloading
     /// it.
     keep_partial: bool,
-    host_floor: Option<u64>,
+    host_floor: Option<(u64, LinuxRoot)>,
 }
 
 impl Loader {
@@ -384,7 +384,7 @@ impl Loader {
     }
 
     pub fn with_host_floor(mut self, floor: Option<u64>) -> Self {
-        self.host_floor = floor;
+        self.host_floor = floor.map(|required| (required, LinuxRoot::system()));
         self
     }
 
@@ -593,11 +593,14 @@ impl Loader {
                         Admit::Wait(message) => return Ok(Pass::Wait(message)),
                         Admit::Go(gpu) => admitted = gpu,
                     }
-                    if let Some(floor) = self.host_floor {
-                        crate::capacity::probe::measure::check_full_window_memory(
-                            floor,
+                    if let Some((floor, linux)) = &self.host_floor {
+                        crate::capacity::probe::measure::admit_full_window_load(
+                            *floor,
                             admitted.as_ref().map(|gpu| gpu.available_ram_kib),
+                            linux,
+                            self.router_pid,
                         )
+                        .await
                         .map_err(LoadError::Host)?;
                     }
                     requests += 1;

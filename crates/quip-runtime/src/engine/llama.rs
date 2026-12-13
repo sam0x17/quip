@@ -136,6 +136,15 @@ pub(crate) const FULL_FIT: &str = "fit-target = 1280\nfit-ctx = 1048576\n";
 
 pub(crate) const Q8_FULL_KEYS: &str = "cache-type-k = q8_0\ncache-type-v = q8_0\nflash-attn = on\n";
 
+/// Private comparison for the measured one-card model only. The
+/// larger batch needs a separate fit. Keep the F16 projector loaded.
+pub(crate) fn cpu_projector_trial(model: &str, cache: KvCache) -> bool {
+    model == "qwen4-abliterated" && cache == KvCache::Q8
+}
+
+pub(crate) const CPU_PROJECTOR_KEYS: &str =
+    "mmproj-offload = off\nbatch-size = 1920\nubatch-size = 640\n";
+
 impl Compute {
     fn of(gpu: bool, allow_partial_offload: bool) -> Self {
         match (gpu, allow_partial_offload) {
@@ -772,6 +781,7 @@ impl LlamaEngine {
                     files,
                     overhead.bytes(quip_types::FULL_CONTEXT_TOKENS),
                     device.as_ref().is_some_and(|set| set.gpus.len() > 1),
+                    cpu_projector_trial(&config.model_id, config.kv_cache),
                 )
                 .map_err(LlamaError::Invalid)?,
             )
@@ -1284,6 +1294,9 @@ impl LlamaConfig {
         );
         if self.kv_cache == KvCache::Q8 {
             preset.runtime.push_str(Q8_FULL_KEYS);
+            if cpu_projector_trial(&self.model_id, self.kv_cache) {
+                preset.runtime.push_str(CPU_PROJECTOR_KEYS);
+            }
         }
         private_file(&root.join("models.ini"))?.write_all(preset.text().as_bytes())?;
         let projector_name = projector

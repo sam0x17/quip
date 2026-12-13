@@ -664,6 +664,59 @@ pub async fn close_foreign_import(client: &mut Client) -> Result<(), ForeignImpo
     Ok(())
 }
 
+/// A snapshot for an import that may be cancelled before confirmation or
+/// lose its reply after commit. Drops the file only when no chat can use it.
+pub struct ForeignImportSnapshot<'a> {
+    paths: &'a RuntimePaths,
+    id: EnvironmentId,
+    keep: bool,
+}
+
+impl<'a> ForeignImportSnapshot<'a> {
+    pub fn capture(paths: &'a RuntimePaths) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            paths,
+            id: capture_import_environment(paths)?,
+            keep: false,
+        })
+    }
+
+    /// Pass this to staging so the daemon can redact credential values.
+    pub fn id(&self) -> EnvironmentId {
+        self.id
+    }
+
+    pub async fn commit(
+        mut self,
+        client: &mut Client,
+        preview: &ForeignImportPreview,
+    ) -> Result<ForeignImportReceipt, ForeignImportError> {
+        // A task cancelled during the request can lose a successful reply.
+        // An unchanged import never sends this snapshot at all.
+        self.keep = !matches!(preview.status, ReimportStatus::Unchanged { .. });
+        let result = commit_foreign_import(client, preview, Some(self.id)).await;
+        match &result {
+            Ok(receipt) => self.keep = receipt.applied,
+            Err(ForeignImportError::Runtime(RuntimeError::Remote(error)))
+                if !matches!(error.code, ErrorCode::Busy | ErrorCode::Internal)
+                    || is_shutdown_refusal(error) =>
+            {
+                self.keep = false
+            }
+            _ => {}
+        }
+        result
+    }
+}
+
+impl Drop for ForeignImportSnapshot<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = discard_import_environment(self.paths, self.id);
+        }
+    }
+}
+
 /// Captures this process's environment for a new import's chat.
 pub fn capture_import_environment(paths: &RuntimePaths) -> Result<EnvironmentId, RuntimeError> {
     EnvironmentStore::open(&paths.state)?.capture_current()

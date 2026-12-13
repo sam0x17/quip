@@ -1346,12 +1346,13 @@ impl Supervisor {
                 &self.resource_config_dir,
             )
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?
-            .map(|paths| {
+            .map(|(paths, labels)| {
                 // The chat folder's trust orders the roots when the turn starts.
                 let grant = ephemeral.as_ref().map(|chat| chat.trust_grant.clone());
                 ChatSkillPaths::new(
                     self.builtin_skills.add(paths, &turn.skill_settings),
                     SkillOrder::new(&self.trust, &self.journal, &session, grant),
+                    labels,
                 )
             })
         } else {
@@ -1547,7 +1548,8 @@ impl Supervisor {
         if let Some(instruction) = &child_instruction {
             base_system_prompt.push_str(instruction);
         }
-        let resource_roots = crate::resources::ResourceRoots::new(&tool_context.environment);
+        let resource_roots =
+            crate::resources::ResourceRoots::new(&tool_context.environment, &tool_context.cwd);
         let resource_cwd = tool_context.cwd.clone();
         let resource_config = self.resource_config_dir.clone();
         let mut executor = Executor {

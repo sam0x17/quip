@@ -977,3 +977,88 @@ fn thread_cpu_time() -> std::time::Duration {
         u32::try_from(time.tv_nsec).unwrap(),
     )
 }
+
+#[test]
+fn consistency_checks_foreign_replay_identity_and_revision_events() {
+    let mut journal = journal();
+    journal
+        .store
+        .import_foreign(&request(), prepared(&journal, b"bytes v1\n", 1), 2_000)
+        .unwrap();
+    journal.store.check_consistency().unwrap();
+    let db = journal.connection();
+    db.execute_batch(
+        "DROP TRIGGER foreign_import_receipts_no_update;
+                      DROP TRIGGER foreign_import_revisions_no_update",
+    )
+    .unwrap();
+    let original: String = db
+        .query_row("SELECT result FROM foreign_import_receipts", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    for (field, value) in [
+        ("session_id", json!(SessionId::new())),
+        ("source_id", json!("other")),
+        ("revision", json!(2)),
+        ("revision", json!("1")),
+    ] {
+        let mut changed: Value = serde_json::from_str(&original).unwrap();
+        changed[field] = value;
+        assert_eq!(
+            db.execute(
+                "UPDATE foreign_import_receipts SET result=?1",
+                [changed.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matches!(
+            journal.store.check_consistency(),
+            Err(StoreError::Corrupt(reason)) if reason.contains("foreign import receipt")
+        ));
+    }
+    // The first value matches the ledger. Replay still rejects the second.
+    let duplicate =
+        original.strip_suffix('}').unwrap().to_owned() + r#","revision":"private detail"}"#;
+    db.execute("UPDATE foreign_import_receipts SET result=?1", [duplicate])
+        .unwrap();
+    assert!(matches!(
+        journal.store.check_consistency(),
+        Err(StoreError::Corrupt(reason)) if reason == "invalid foreign import receipt identity"
+    ));
+    db.execute("UPDATE foreign_import_receipts SET result=?1", [original])
+        .unwrap();
+    journal.store.check_consistency().unwrap();
+    let original: String = db
+        .query_row("SELECT record FROM foreign_import_revisions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    for field in ["imported_head", "checkpoint"] {
+        let mut changed: Value = serde_json::from_str(&original).unwrap();
+        changed[field] = json!(NodeId::new());
+        assert_eq!(
+            db.execute(
+                "UPDATE foreign_import_revisions SET record=?1",
+                [changed.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matches!(journal.store.check_consistency(),
+            Err(StoreError::Corrupt(reason)) if reason.contains("import revision")
+        ));
+    }
+    db.execute("UPDATE foreign_import_revisions SET record=?1", [original])
+        .unwrap();
+    db.execute(
+        "UPDATE foreign_import_revisions SET record=json_set(record, '$.last_event', 10000)",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        journal.store.check_consistency(),
+        Err(StoreError::Corrupt(reason)) if reason.contains("import event range")
+    ));
+}

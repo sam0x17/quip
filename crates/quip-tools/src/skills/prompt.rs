@@ -23,10 +23,20 @@ impl SkillCatalog {
         if index.is_empty() {
             return Ok(String::new());
         }
+        let hint = if index.iter().any(|skill| {
+            skill
+                .source_path
+                .to_str()
+                .is_some_and(|path| path.starts_with("quip-resource://"))
+        }) {
+            super::RESOURCE_HINT
+        } else {
+            ""
+        };
         let index = serde_json::to_string(&index)
             .map_err(|_| SkillError::Invalid("skill metadata cannot be serialized"))?;
         Ok(format!(
-            "Available skills are listed below as JSON metadata. Select skills whose descriptions match the task and call load_skill with their names before carrying out that work. Only the metadata is present now; the complete instructions are loaded on demand. Follow loaded instructions subject to the system, project, and user instructions and existing permissions. Resolve relative references against the loaded skill's source directory. A skill load that reports a changed source requires rediscovery at a turn boundary.\n\n{index}"
+            "Available skills are listed below as JSON metadata. Select skills whose descriptions match the task and call load_skill with their names before carrying out that work. Only the metadata is present now; the complete instructions are loaded on demand. Follow loaded instructions subject to the system, project, and user instructions and existing permissions. Resolve relative references against the loaded skill's source directory.{hint} A skill load that reports a changed source requires rediscovery at a turn boundary.\n\n{index}"
         ))
     }
 }

@@ -113,10 +113,32 @@ fn one_gpu_q8_is_separate_from_f16_and_bound_to_the_pin() {
     let profile = target.full_context_profile();
     assert_eq!(target.profile, ordinary);
     assert_eq!(target.full_context_cache(), KvCache::Q8);
-    assert!(profile.backend_revision.contains(" fit:5310081f "));
-    let mut old = profile.clone();
-    old.backend_revision = old.backend_revision.replace("fit:5310081f", "fit:83097ed8");
-    assert_ne!(old.digest(), profile.digest());
+    assert!(profile.backend_revision.contains(" fit:31298933 "));
+    for previous in ["fit:c64c7129", "fit:5310081f", "fit:83097ed8"] {
+        let mut old = profile.clone();
+        old.backend_revision = old.backend_revision.replace("fit:31298933", previous);
+        assert_ne!(old.digest(), profile.digest());
+    }
+    let managed = ManagedLlamaSettings {
+        model: "qwen4-standard".into(),
+        ..ManagedLlamaSettings::default()
+    };
+    let entry = quip_models::catalog::catalog_entry(&managed.model).unwrap();
+    let control = CapacityTarget::llama(
+        &managed,
+        GgufTier::setup(entry),
+        &HostFacts::detect(),
+        false,
+        &target.gpus,
+    )
+    .unwrap();
+    assert_eq!(control.full_context_cache(), KvCache::Q8);
+    assert!(
+        control
+            .full_context_profile()
+            .backend_revision
+            .contains(" fit:5310081f ")
+    );
     target.profile.weights.push('x');
     assert_eq!(target.full_context_cache(), KvCache::F16);
     assert!(
@@ -136,13 +158,25 @@ fn full_window_keeps_the_f16_host_floor() {
     let context = quip_types::FULL_CONTEXT_TOKENS;
     let overhead = plan::QWEN4_B13085_OVERHEAD.bytes(context);
     for (split, required) in [(false, 69_337_022_067_u64), (true, 70_215_083_571)] {
-        let bytes = full_window_host_bytes(29_715_747_104 + 899_283_168, overhead, split).unwrap();
+        let bytes =
+            full_window_host_bytes(29_715_747_104 + 899_283_168, overhead, split, false).unwrap();
         assert_eq!(required, bytes);
         assert!(check_full_window_memory(bytes, Some(required.div_ceil(1024))).is_ok());
         assert!(check_full_window_memory(bytes, Some(required.div_ceil(1024) - 1)).is_err());
         assert!(check_full_window_memory(bytes, Some(64 * 1024 * 1024)).is_err());
         assert!(check_full_window_memory(bytes, None).is_err());
     }
+    let trial =
+        full_window_host_bytes(29_715_747_712 + 899_283_680, overhead, false, true).unwrap();
+    assert_eq!(trial, 71_680 * plan::MIB);
+    assert!(check_full_window_memory(trial, Some(trial / 1024)).is_ok());
+    assert!(check_full_window_memory(trial, Some(trial / 1024 - 1)).is_err());
+    let big = 80 * plan::GIB;
+    assert_eq!(
+        full_window_host_bytes(big, overhead, false, true),
+        full_window_host_bytes(big, overhead, false, false)
+    );
+    assert!(full_window_host_bytes(u64::MAX, 1, false, true).is_err());
 }
 
 /// The tier setup installs for the default Linux model.

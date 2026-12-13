@@ -502,6 +502,30 @@ fn unchanged(
         .transpose()
 }
 
+/// Compare the identity replay actually decodes with the ledger. SQLite's
+/// JSON operators accept duplicate keys that replay would refuse.
+pub(crate) fn check_receipts(db: &Connection) -> Result<()> {
+    let mut receipts = db.prepare(
+        "SELECT r.result, r.source_id, r.revision, s.session_id
+           FROM foreign_import_receipts r
+           JOIN foreign_import_sources s ON s.id = r.source_id",
+    )?;
+    let mut rows = receipts.query([])?;
+    let invalid = || StoreError::Corrupt("invalid foreign import receipt identity".into());
+    while let Some(row) = rows.next()? {
+        let encoded: String = row.get(0)?;
+        check_record(&encoded)?;
+        let result: ReceiptResult = serde_json::from_str(&encoded).map_err(|_| invalid())?;
+        if result.source_id != row.get::<_, String>(1)?
+            || Some(result.revision) != u64::try_from(row.get::<_, i64>(2)?).ok()
+            || result.session_id.to_string() != row.get::<_, String>(3)?
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn replay(c: &Connection, id: CommandId, hash: &str) -> Result<Option<ForeignImportOutcome>> {
     let receipt: Option<(String, String)> = c
         .query_row(

@@ -480,9 +480,10 @@ fn split_layout() -> GpuLayout {
 
 #[test]
 fn q8_calibration_keys_change_the_worker_cache_key_and_require_a_fitted_full_slot() {
-    let stage = |cache| {
+    let stage = |model: &str, cache| {
         let root = private_temp();
         let mut config = fixture(root.path());
+        config.model_id = model.into();
         fs::write(&config.executable, []).unwrap();
         config.context_tokens = 1_048_576;
         config.output_tokens = 32_768;
@@ -494,15 +495,38 @@ fn q8_calibration_keys_change_the_worker_cache_key_and_require_a_fitted_full_slo
         let preset = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
         (preset, prepared.preset_digest)
     };
-    let (old, old_key) = stage(KvCache::F16);
-    let (new, new_key) = stage(KvCache::Q8);
+    let (old, old_key) = stage("qwen4-abliterated", KvCache::F16);
+    let (new, new_key) = stage("qwen4-abliterated", KvCache::Q8);
+    let (control, _) = stage("qwen4-standard", KvCache::Q8);
+    assert!(control.ends_with(Q8_FULL_KEYS));
+    assert!(!control.contains("mmproj-offload"));
     assert!(old.ends_with(FULL_FIT));
     assert!(!old.contains("cache-type-"));
     assert_eq!(
         new,
-        format!("{old}cache-type-k = q8_0\ncache-type-v = q8_0\nflash-attn = on\n")
+        format!(
+            "{old}cache-type-k = q8_0\ncache-type-v = q8_0\nflash-attn = on\nmmproj-offload = off\nbatch-size = 1920\nubatch-size = 640\n"
+        )
     );
     assert_ne!(old_key, new_key);
+    assert!(!old.contains("mmproj-offload"));
+    assert_eq!(new.matches("mmproj = projector.gguf\n").count(), 1);
+    assert_eq!(new.matches("batch-size").count(), 2);
+    let root = private_temp();
+    let mut config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    config.allow_partial_offload = true;
+    config.context_tokens = 1_048_576;
+    config.output_tokens = 32_768;
+    config.kv_cache = KvCache::Q8;
+    let mut unqualified = device(unreadable_gpu());
+    unqualified.gpus[0].qualified = false;
+    for forbidden in [unqualified, two_gpus(unreadable_gpu())] {
+        assert!(matches!(
+            config.prepare_blocking(Some(&forbidden)),
+            Err(LlamaError::Invalid("unsupported q8_0 full-context profile"))
+        ));
+    }
     for (context, partial) in [(32_768, true), (1_048_576, false)] {
         let root = private_temp();
         let mut config = fixture(root.path());

@@ -762,13 +762,12 @@ pub struct ChatModelState {
     /// `display.context_tokens` is the chat's effective ceiling: the requested
     /// value clamped to `context_limit`.
     pub display: DisplayProfile,
-    /// The effective context ceiling of the current backend generation on
-    /// this host. A managed engine's changes when it restarts with a new
-    /// capacity measurement. Zero when an older daemon omits it.
+    /// The current model's largest window, including a separate 1M choice
+    /// when available. Zero when an older daemon omits it.
     #[serde(default)]
     pub context_limit: u64,
     /// Selectable per-chat ceilings in ascending order. The last entry is
-    /// `context_limit`, which selects automatic sizing.
+    /// `context_limit`. Automatic sizing uses `ModelContext.default`.
     #[serde(default)]
     pub context_choices: Vec<u64>,
     /// Why `context_limit` has its value, such as a configured backend limit
@@ -839,7 +838,9 @@ pub struct ChatModelUpdate {
 pub enum ChatModelChange {
     Model(String),
     Thinking(ReasoningLevel),
-    /// `None` follows the backend generation's effective ceiling.
+    /// `None` follows the model's default. Since protocol 13, selecting
+    /// [`FULL_CONTEXT_TOKENS`] explicitly on a local model keeps that pin
+    /// even when the default is the same size.
     Context(Option<u64>),
     /// Also drops the scoped thinking levels of models it removes.
     Scope(Vec<String>),

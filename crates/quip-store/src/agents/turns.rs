@@ -991,6 +991,9 @@ mod tests {
             // bounded by the agents a user has started.
             let bounded = [
                 "SCAN candidates",
+                // json_each visits only the sequences supplied by the
+                // external reply lookup, which is bounded by OWED_SCAN.
+                "SCAN owed_external VIRTUAL TABLE INDEX 1:",
                 "SCAN agents USING INDEX sqlite_autoindex_agents_1",
                 "SCAN agent_waits USING INDEX sqlite_autoindex_agent_waits_1",
             ];

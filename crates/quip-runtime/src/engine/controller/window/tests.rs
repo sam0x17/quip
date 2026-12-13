@@ -261,6 +261,10 @@ async fn one_full_window_drains_then_restores_the_normal_profile_in_order() {
         SwapEnd::WindowChanged
     ));
     let long = ready(full, FULL_CONTEXT_TOKENS).await;
+    let preset = fs::read_to_string(fixture.full_dir.lock().unwrap().join("models.ini")).unwrap();
+    assert!(preset.ends_with(
+        "flash-attn = on\nmmproj-offload = off\nbatch-size = 1920\nubatch-size = 640\n"
+    ));
     assert_eq!(fixture.routes.local_activity(), (0, 1));
     assert_eq!(fixture.routes.capacity().capacity.limit, 32_768);
     let mut policy = quip_store::AgentPolicy::new(fixture.model.clone());

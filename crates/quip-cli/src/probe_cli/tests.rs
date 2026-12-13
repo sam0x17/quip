@@ -119,13 +119,23 @@ fn the_request_follows_the_flags() {
     assert!(request.allow_partial_offload);
     assert!(!request.full_context);
     let args = parse(&["--full-context"]).unwrap();
-    let CapacityCommand::Start(request) = start_command(&args) else {
-        panic!("expected a start")
-    };
-    assert!(request.full_context && request.dry_run);
-    assert!(!request.allow_partial_offload && !request.include_offload);
+    assert_eq!(
+        start_command(&args),
+        CapacityCommand::FullContext {
+            start: CapacityStart::TurnBoundary,
+            wait_seconds: None,
+        }
+    );
+    assert_eq!(
+        start_command(&parse(&["--full-context", "--when-idle", "--wait", "2m"]).unwrap()),
+        CapacityCommand::FullContext {
+            start: CapacityStart::Idle,
+            wait_seconds: Some(120),
+        }
+    );
     assert_eq!(specific_request(&args), Some("`--full-context`"));
     for option in [
+        "--context-only",
         "--allow-partial-offload",
         "--include-offload",
         "--status",
@@ -632,6 +642,40 @@ async fn the_trial_never_advertises_an_installable_candidate() {
             .iter()
             .any(|line| line.contains("--apply") || line.contains("ordinary proposal"))
     );
+}
+
+/// An older daemon refuses the opening status. Even if the status works
+/// and only the trial is unknown, never retry it as an ordinary probe.
+#[tokio::test]
+async fn full_context_keeps_the_restart_hint_and_never_falls_back_to_start() {
+    let message = "The daemon is older. Run `quip restart`.";
+    for code in [ErrorCode::VersionMismatch, ErrorCode::InvalidRequest] {
+        let mut replies = Vec::new();
+        let mut expected = vec![CapacityCommand::Status];
+        if code == ErrorCode::InvalidRequest {
+            replies.push(Ok(status(None)));
+            expected.push(CapacityCommand::FullContext {
+                start: CapacityStart::Idle,
+                wait_seconds: Some(120),
+            });
+        }
+        replies.push(Err(Refused {
+            code,
+            message: message.into(),
+        }));
+        let followed = attempt(
+            &["--full-context", "--when-idle", "--wait", "2m", "--json"],
+            replies,
+            Mode::Json,
+            Presses(0),
+        )
+        .await;
+        assert_eq!(followed.sent, expected);
+        assert!(followed.lines.is_empty());
+        let error = followed.result.unwrap_err();
+        assert_eq!(error.downcast_ref::<Refused>().unwrap().code, code);
+        assert_eq!(error.to_string(), message);
+    }
 }
 
 /// The daemon's refusal of a start while another probe runs.
@@ -1195,6 +1239,22 @@ fn full_context_requires_exact_input_and_the_entire_reply_budget() {
             assert_eq!(lines.len(), 2);
             assert!(lines[1].contains("/model, select Context and press End then Enter"));
             assert!(lines[1].contains("may queue"));
+        }
+    }
+    report.steps.last_mut().unwrap().first_token_ms = Some(1_290_104);
+    for mode in [Mode::Lines, Mode::Terminal, Mode::Json] {
+        let buffer = Buffer::default();
+        let mut output = Output::to(mode, Box::new(buffer.clone()));
+        output.finish_full_context(&report).unwrap();
+        let lines = buffer.lines();
+        if mode == Mode::Json {
+            assert!(lines.is_empty());
+        } else {
+            assert_eq!(lines.len(), 3);
+            assert!(lines[1].ends_with(
+                "The first token took 21:30 for 1,015,808 input tokens during the recall check."
+            ));
+            assert!(lines[2].contains("may queue"));
         }
     }
     report.profile.host.push('0');

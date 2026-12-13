@@ -113,6 +113,7 @@ async fn a_daemon_started_from_settings_retries_until_a_save_turns_retries_off()
             0,
             0,
             ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: true
             }
         )
@@ -168,6 +169,7 @@ async fn a_truncated_response_is_retried_and_its_partial_tool_call_never_runs() 
             2,
             Some(TransientCause::StreamTruncated),
             ModelRetryStatus::Failed {
+                retry_not_before: None,
                 final_transient: true
             }
         )
@@ -260,11 +262,10 @@ async fn a_backoff_keeps_its_active_run_slot() {
         ),
         "{refused:?}"
     );
-    assert_eq!(
-        get_run(&mut client, first.id).await.model_retry,
-        scheduled.model_retry,
-        "the turn was refused during the backoff"
-    );
+    // The timer can expire while the client reads the refusal. The
+    // Scheduled record and the active-run refusal above establish both
+    // facts without racing an extra round trip against the deadline.
+    assert_eq!(scheduled.model_retry.unwrap().attempt, 1);
 
     let (mut call, _) = request(&listener).await;
     reply(&mut call, &settings::stop()).await;

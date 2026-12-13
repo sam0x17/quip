@@ -423,6 +423,36 @@ fn loaded(event: Option<Option<Status>>) -> Option<Option<MemoryReport>> {
 }
 
 #[test]
+fn q8_rejects_extra_rows_in_the_loaded_event() {
+    use crate::capacity::elastic::KvCache;
+    let f16 = PlacementCheck::new(EXPECTED, MemoryReports::for_gpus(1));
+    let q8 = PlacementCheck::new(EXPECTED, MemoryReports::for_gpus(1)).with_cache(KvCache::Q8);
+    let parse = |extra: Option<serde_json::Value>| {
+        let mut rows = vec![
+            json!({"kind": "device", "name": "CUDA0", "model": 7, "context": 14_332_202_752_u64}),
+            json!({"kind": "host", "name": "Host", "model": 3, "context": 0}),
+        ];
+        rows.extend(extra);
+        let event = status_change(
+            MODEL,
+            json!({"status": "loaded", "memory": {"n_ctx": 1_048_576, "devices": rows}}),
+        );
+        loaded(status_event(&event, MODEL, 1)).unwrap().unwrap()
+    };
+    assert!(q8.cache_matches(Some(&parse(None))));
+    for extra in [
+        json!({"kind": "device", "name": "CUDA1", "model": 0, "context": 1}),
+        json!({"kind": "device", "name": "CUDA00", "model": 0}),
+        json!({"kind": "host", "name": "Other", "model": 0, "context": 0}),
+    ] {
+        let report = parse(Some(extra));
+        assert!(!q8.cache_matches(Some(&report)));
+        assert!(f16.cache_matches(Some(&report)));
+        assert_eq!(models(Some(report)), Some((vec![7], 3)));
+    }
+}
+
+#[test]
 fn only_status_changes_of_the_model_are_read() {
     let full = status_change(
         MODEL,
@@ -571,6 +601,7 @@ fn a_one_gpu_report_keeps_the_cuda0_and_host_rows() {
     assert_eq!(
         full,
         MemoryReport {
+            reported_rows: 2,
             devices: vec![ReportedBytes {
                 model: 17_157_376_512,
                 context: Some(4_784_750_592),

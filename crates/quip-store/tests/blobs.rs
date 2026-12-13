@@ -567,3 +567,61 @@ fn abrupt_writer_process_helper() {
     store.put(ExitBeforeEof(false), MEDIA_TYPE, 100).unwrap();
     panic!("writer unexpectedly reached EOF");
 }
+
+#[test]
+fn section_repair_replaces_only_the_damaged_private_inode() {
+    let (root, path, store) = setup();
+    let text = "trusted instructions";
+    let saved = store.put_section(text).unwrap();
+    let file = path.join(&saved.sha256);
+    let first = fs::metadata(&file).unwrap().ino();
+    assert_eq!(store.put_section(text).unwrap(), saved);
+    assert_eq!(fs::metadata(&file).unwrap().ino(), first);
+    fs::write(&file, b"bad").unwrap();
+    let mut reader = fs::File::open(&file).unwrap();
+    // Giving the ordinary uploader a section media type grants no repair.
+    assert!(matches!(
+        store.put(text.as_bytes(), &saved.media_type, 100),
+        Err(StoreError::Corrupt(_))
+    ));
+    let different = store.put_section("new instructions").unwrap();
+    assert_ne!(different.sha256, saved.sha256);
+    assert_eq!(fs::read(&file).unwrap(), b"bad");
+    assert_eq!(store.put_section(text).unwrap(), saved);
+    assert_ne!(fs::metadata(&file).unwrap().ino(), first);
+    assert_eq!(read_all(&store, &saved), text.as_bytes());
+    let mut old = String::new();
+    reader.read_to_string(&mut old).unwrap();
+    assert_eq!(old, "bad");
+
+    let target = root.path().join("outside");
+    fs::rename(&file, &target).unwrap();
+    fs::write(&target, "untouched").unwrap();
+    symlink(&target, &file).unwrap();
+    assert!(store.put_section(text).is_err());
+    assert_eq!(fs::read_link(&file).unwrap(), target);
+    fs::remove_file(&file).unwrap();
+    fs::hard_link(&target, &file).unwrap();
+    assert!(store.put_section(text).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    assert_eq!(entries(&path).len(), 2);
+}
+
+#[test]
+fn concurrent_section_repairs_publish_one_complete_copy() {
+    let (_root, path, store) = setup();
+    let text = "restore this text".repeat(5000);
+    let saved = store.put_section(&text).unwrap();
+    fs::write(path.join(&saved.sha256), "damaged").unwrap();
+    let barrier = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                barrier.wait();
+                assert_eq!(store.put_section(&text).unwrap(), saved);
+                assert_eq!(read_all(&store, &saved), text.as_bytes());
+            });
+        }
+    });
+    assert_eq!(entries(&path), [saved.sha256]);
+}

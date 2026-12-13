@@ -121,7 +121,12 @@ async fn system_files_shape_the_request_and_edits_apply_at_the_next_execution() 
     let display = |path: &Path| path.to_str().unwrap().to_owned();
     assert_eq!(
         resources.instructions,
-        [&listed_system, &append, &project_append, &agents].map(|path| display(path))
+        [
+            display(&listed_system),
+            "quip-resource://agent/APPEND_SYSTEM.md".to_owned(),
+            display(&project_append),
+            display(&agents),
+        ]
     );
     assert_eq!(
         resources.diagnostics,

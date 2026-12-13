@@ -9,7 +9,9 @@
 //! [`crate::engine::llama::LlamaOracle`] through a [`RecallSession`].
 
 mod linux;
-pub(crate) use linux::{check_full_window_memory, full_window_host_bytes};
+#[cfg(test)]
+pub(crate) use linux::check_full_window_memory;
+pub(crate) use linux::{admit_full_window_load, full_window_host_bytes};
 mod mac;
 
 pub use linux::{

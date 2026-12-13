@@ -530,10 +530,11 @@ async fn skill_checkpoint_uses_captured_home_and_keeps_instruction_bodies_lazy()
         assert_eq!(entry["name"], skill.name);
         assert_eq!(entry["source"]["kind"], "builtin");
     }
-    assert!(
-        PathBuf::from(metadata[0]["path"].as_str().unwrap())
-            .starts_with(fs::canonicalize(&codex).unwrap())
+    assert_eq!(
+        metadata[0]["path"],
+        "quip-resource://codex/skills/captured/SKILL.md"
     );
+    assert!(!index.contains(codex.to_str().unwrap()));
     assert!(
         !serde_json::to_string(&saved)
             .unwrap()

@@ -29,6 +29,14 @@ pub enum CapacityCommand {
     /// refuses the request as busy and names the running run, which
     /// [`CapacityCommand::Status`] reports.
     Start(CapacityProbeRequest),
+    /// A separate full-window trial. Older daemons refuse an unknown
+    /// command before they can run an ordinary probe or replace its report.
+    FullContext {
+        #[serde(default)]
+        start: CapacityStart,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_seconds: Option<u64>,
+    },
     /// The capacity production uses and the latest run.
     Status,
     /// Cancel the running probe. Production comes back with the limits it
@@ -81,7 +89,8 @@ pub struct CapacityProbeRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_partial_offload: bool,
     /// Explicit dry run of the model's full window with host or SSD offload.
-    /// Older daemons ignore this field, so clients check the actual report.
+    /// Clients should send [`CapacityCommand::FullContext`] for a trial.
+    /// Older daemons ignore extra fields on a regular start command.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_context: bool,
 }

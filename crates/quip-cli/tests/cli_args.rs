@@ -85,6 +85,14 @@ fn a_flag_quip_does_not_implement_says_so_and_exits_1() {
             "Error: --extension is not supported yet\nError: --no-extensions is not supported yet\n",
         ),
         (
+            &["--agent-dir", "private"],
+            "Error: --agent-dir is not supported; use --config-dir\n",
+        ),
+        (
+            &["continue", "--agent-dir=private"],
+            "Error: --agent-dir is not supported; use --config-dir\n",
+        ),
+        (
             &["resume", "--session-dir", "/tmp/sessions"],
             "Error: --session-dir is not supported; use --state-dir\n",
         ),
@@ -196,6 +204,18 @@ fn an_unknown_option_or_a_missing_value_exits_1_in_the_reference_words() {
             "Error: Invalid TUI mode \"wide\". Valid values: regular, fullscreen\n".to_owned(),
         ),
         // After `resume` and `continue`.
+        (
+            &["resume", "--foo", "abc"],
+            "Error: Unknown option: --foo\n".to_owned(),
+        ),
+        (
+            &["continue", "--session", "abc"],
+            "Error: Unknown option: --session\n".to_owned(),
+        ),
+        (
+            &["resume", "--foo", "abc", "--bar", "def"],
+            "Error: Unknown options: --foo, --bar\n".to_owned(),
+        ),
         (
             &["resume", "--foo"],
             "Error: Unknown option: --foo\n".to_owned(),

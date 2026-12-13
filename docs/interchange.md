@@ -190,6 +190,14 @@ the source (Claude Code's session owner, Codex's account and creator fields)
 are dropped. Exports carry the conversation only, never the environment
 snapshot, runs, permissions or settings.
 
+A Claude Code or Codex import captures a private environment snapshot
+before staging so that the daemon can redact credential values. Cancelling
+before the commit, reopening a previous import or receiving a definite
+refusal removes that temporary snapshot. If the connection drops after
+the client sends the commit, the imported chat may already use it. Quip
+keeps the snapshot in that case. A later `quip env purge` can remove it
+once it is old enough and no chat uses it.
+
 ## Limits
 
 | Limit | Value |
