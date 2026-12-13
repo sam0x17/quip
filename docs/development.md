@@ -596,7 +596,7 @@ not in the settings file, and nothing applies them yet.
 
 | Setting | Key | `/settings` row | Class |
 |---|---|---|---|
-| Model | `execution.model` | **Model**, or **External model** | `next_daemon_start` |
+| Model | `execution.model` | **Model**, or **External model** | `next_turn` while the settings stay on managed oMLX, else `next_daemon_start` |
 | Instances | `execution.instances` | **Separate model instances** | `next_daemon_start` |
 | Idle unload | `execution.idle_timeout_seconds` | **Unload after idle** | `next_daemon_start` |
 | Backend and profile | `[execution]` | **Inference backend** (read-only) | `next_daemon_start` |
