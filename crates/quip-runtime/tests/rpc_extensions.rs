@@ -162,22 +162,16 @@ async fn a_prompt_naming_an_extension_command_runs_it_and_shows_its_outcome() {
         );
     }
     // A name ends at the first space, so a newline or a tab after it makes
-    // another name, which is queued like any message.
-    for message in ["/hello\nAda", "/hello\tAda"] {
+    // another name, which is queued like any message: with no turn working
+    // there is nothing to queue it for.
+    for message in ["/hello\nAda", "/hello\tAda", "/goodbye", "hello"] {
         let queued = host
             .call(json!({"id": "steer", "type": "steer", "message": message}))
             .await;
         assert_eq!(
-            failure(&queued, "unsupported"),
-            "This build does not queue messages with steer yet"
+            failure(&queued, "not_running"),
+            "No turn is running; send prompt instead."
         );
-    }
-    // Other prompts start turns, which this build does not serve yet.
-    for message in ["/goodbye", "hello", "/hello\nAda", "/hello\tAda"] {
-        let other = host
-            .call(json!({"id": "other", "type": "prompt", "message": message}))
-            .await;
-        failure(&other, "unsupported");
     }
     // The process kept its count: the refused commands never reached it.
     let (_, records) = host

@@ -3,19 +3,23 @@
 //! when it binds, `WaitEvents` from a list of events, an export that sends
 //! its first chunk and never the second, durable commands once the test
 //! releases them, a shell command's records from a script, and reads of the
-//! blobs it holds, the chat's extension commands from a list, refuses
-//! anything else as not found, and counts connections and requests. Shell
-//! actions can be refused or have their connection closed unanswered.
+//! blobs it holds, the chat's extension commands from a list, turns: their
+//! start, held while the test asks, pause and resume of the chat's one run,
+//! queued messages and uploads, refuses anything else as not found, and
+//! counts connections and requests. Shell actions can be refused or have
+//! their connection closed unanswered.
 
 use crate::{RuntimePaths, framing};
 use quip_types::{
-    Branch, BranchId, ChatModelPreferences, ChatModelState, ClientAction, ClientRequest, Command,
-    CommandOutcome, CommandResult, ConversationNode, DisplayProfile, ErrorCode, EventWait,
-    ExtensionCommandInfo, ExtensionCommandList, JournalEvent, PROTOCOL_VERSION, ProtocolError,
-    ResourceInventory, SESSION_TRANSFER_CHUNK_BYTES, ServerResponse, ServerResult, Session,
-    SessionId, SessionTransferAction, SessionTransferResult, UserShellAction, UserShellRecord,
+    BlobRef, Branch, BranchId, ChatModelPreferences, ChatModelState, ClientAction, ClientRequest,
+    Command, CommandOutcome, CommandRequest, CommandResult, ConversationNode, DisplayProfile,
+    ErrorCode, EventWait, ExtensionCommandInfo, ExtensionCommandList, JournalEvent,
+    PROTOCOL_VERSION, ProtocolError, QueuedInput, ResourceInventory, Run, RunState,
+    SESSION_TRANSFER_CHUNK_BYTES, ServerResponse, ServerResult, Session, SessionId,
+    SessionTransferAction, SessionTransferResult, UserShellAction, UserShellRecord,
     UserShellRequest, UserShellStatus,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -94,6 +98,30 @@ pub(crate) struct FakeDaemon {
     /// While set, a listing is never answered, as with an extension that
     /// hangs at startup.
     pub hold_listings: Arc<AtomicBool>,
+    /// The chat's unfinished run, which a turn's start creates running, a
+    /// pause pauses and a resume runs again at the next epoch.
+    pub run: Arc<Mutex<Option<Run>>>,
+    /// The turn commands received, in order: `start`, `pause`, `resume`,
+    /// `queue` and `take`, each when it arrives.
+    pub turn_actions: Arc<Mutex<Vec<&'static str>>>,
+    /// The turns started, as sent.
+    pub starts: Arc<Mutex<Vec<CommandRequest>>>,
+    /// While set, a turn's start is answered only once `turn_release` is
+    /// notified.
+    pub hold_starts: Arc<AtomicBool>,
+    pub turn_release: Arc<Notify>,
+    /// Refusals for the next turn starts and resumes, one each.
+    pub turn_refusals: Arc<Mutex<VecDeque<(ErrorCode, &'static str)>>>,
+    /// The messages queued, oldest first, which a take empties.
+    pub queued: Arc<Mutex<Vec<QueuedInput>>>,
+    /// The uploads stored, by digest.
+    pub uploads: Arc<Mutex<Vec<BlobRef>>>,
+    /// While set, an upload is never answered.
+    pub hold_uploads: Arc<AtomicBool>,
+    /// While set, a pause leaves the run working, asking to pause.
+    pub slow_pause: Arc<AtomicBool>,
+    /// The chat's active branch while it has no nodes.
+    pub active_branch: Arc<Mutex<Option<BranchId>>>,
 }
 
 fn shell_action(action: &UserShellAction) -> &'static str {
@@ -123,7 +151,214 @@ pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
     }
 }
 
+/// A command outcome with no events.
+fn outcome(request: &CommandRequest, result: CommandResult) -> ServerResult {
+    ServerResult::Command(Box::new(CommandOutcome {
+        command_id: request.id,
+        first_event: 0,
+        last_event: 0,
+        result,
+    }))
+}
+
+fn refusal(code: ErrorCode, message: &str) -> ProtocolError {
+    ProtocolError {
+        code,
+        message: message.into(),
+        detail: None,
+    }
+}
+
 impl FakeDaemon {
+    /// The chat's active branch while it has no nodes.
+    pub fn branch(&self) -> BranchId {
+        *self
+            .active_branch
+            .lock()
+            .unwrap()
+            .get_or_insert_with(BranchId::new)
+    }
+
+    /// A run of the chat on its active branch in `state`, which becomes the
+    /// chat's run.
+    pub fn set_run(&self, state: RunState, pause_requested: bool) -> Run {
+        let run = Run {
+            id: quip_types::RunId::new(),
+            session_id: SessionId::new(),
+            branch_id: self.branch(),
+            epoch: 1,
+            state,
+            reason: None,
+            pause_requested,
+            pause_reason: None,
+            final_response: None,
+            model_retry: None,
+        };
+        *self.run.lock().unwrap() = Some(run.clone());
+        run
+    }
+
+    /// The chat's run, by state.
+    pub fn run_state(&self) -> Option<RunState> {
+        self.run.lock().unwrap().as_ref().map(|run| run.state)
+    }
+
+    /// Answers a turn's start, pause or resume, or a queued message's
+    /// command, as the chat's one run allows.
+    async fn turn(&self, action: ClientAction) -> Result<ServerResult, ProtocolError> {
+        let refused = || {
+            let next = self.turn_refusals.lock().unwrap().pop_front();
+            next.map(|(code, message)| Err(refusal(code, message)))
+        };
+        match action {
+            ClientAction::StartTurn(request) => {
+                self.turn_actions.lock().unwrap().push("start");
+                self.starts.lock().unwrap().push((*request).clone());
+                if self.hold_starts.load(Ordering::SeqCst) {
+                    self.turn_release.notified().await;
+                }
+                if let Some(refused) = refused() {
+                    return refused;
+                }
+                let Command::BeginTurn {
+                    id,
+                    session_id,
+                    branch_id,
+                    supersede,
+                    ..
+                } = request.command
+                else {
+                    return Err(refusal(ErrorCode::InvalidRequest, "not a turn"));
+                };
+                let mut current = self.run.lock().unwrap();
+                match (&*current, supersede) {
+                    (None, None) => {}
+                    (Some(run), Some(lease)) if run.lease() == lease => {}
+                    _ => {
+                        return Err(refusal(
+                            ErrorCode::Conflict,
+                            "session already has a live run",
+                        ));
+                    }
+                }
+                let run = Run {
+                    id,
+                    session_id,
+                    branch_id,
+                    epoch: 1,
+                    state: RunState::Running,
+                    reason: None,
+                    pause_requested: false,
+                    pause_reason: None,
+                    final_response: None,
+                    model_retry: None,
+                };
+                *current = Some(run.clone());
+                Ok(outcome(&request, CommandResult::Run(run)))
+            }
+            ClientAction::CancelTurn(request) => {
+                self.turn_actions.lock().unwrap().push("pause");
+                let Command::RequestRunPause { lease } = request.command else {
+                    return Err(refusal(ErrorCode::InvalidRequest, "not a pause"));
+                };
+                let mut current = self.run.lock().unwrap();
+                let Some(run) = current.as_mut().filter(|run| run.lease() == lease) else {
+                    return Err(refusal(ErrorCode::Conflict, "the run changed"));
+                };
+                run.pause_requested = true;
+                if !self.slow_pause.load(Ordering::SeqCst) {
+                    run.state = RunState::Paused;
+                }
+                Ok(outcome(&request, CommandResult::Run(run.clone())))
+            }
+            ClientAction::ResumeTurn(request) => {
+                self.turn_actions.lock().unwrap().push("resume");
+                if let Some(refused) = refused() {
+                    return refused;
+                }
+                let Command::ResumeRun {
+                    run_id,
+                    expected_epoch,
+                } = request.command
+                else {
+                    return Err(refusal(ErrorCode::InvalidRequest, "not a resume"));
+                };
+                let mut current = self.run.lock().unwrap();
+                let Some(run) = current
+                    .as_mut()
+                    .filter(|run| run.id == run_id && run.epoch == expected_epoch)
+                else {
+                    return Err(refusal(ErrorCode::Conflict, "the run changed"));
+                };
+                run.epoch += 1;
+                run.state = RunState::Running;
+                run.pause_requested = false;
+                Ok(outcome(&request, CommandResult::Run(run.clone())))
+            }
+            _ => Err(refusal(ErrorCode::InvalidRequest, "not a turn command")),
+        }
+    }
+
+    /// Answers a queued message's command at once.
+    fn queue(&self, request: &CommandRequest) -> Option<Result<ServerResult, ProtocolError>> {
+        match &request.command {
+            Command::QueueInput { lease, input, .. } => {
+                self.turn_actions.lock().unwrap().push("queue");
+                let current = self.run.lock().unwrap();
+                let working = current.as_ref().is_some_and(|run| {
+                    run.lease() == *lease
+                        && !run.pause_requested
+                        && matches!(run.state, RunState::Running | RunState::Waiting)
+                });
+                if !working {
+                    return Some(Err(refusal(
+                        ErrorCode::Conflict,
+                        "the active turn changed before the input was queued",
+                    )));
+                }
+                self.queued.lock().unwrap().push(input.clone());
+                Some(Ok(outcome(request, CommandResult::QueuedInput(input.id))))
+            }
+            Command::TakeQueuedInputs { .. } => {
+                self.turn_actions.lock().unwrap().push("take");
+                let taken = std::mem::take(&mut *self.queued.lock().unwrap());
+                Some(Ok(outcome(request, CommandResult::TakenInputs(taken))))
+            }
+            _ => None,
+        }
+    }
+
+    /// Stores an upload, answering with its reference.
+    async fn store(&self, base64: &str, media_type: &str) -> ServerResult {
+        if self.hold_uploads.load(Ordering::SeqCst) {
+            self.uploads.lock().unwrap().push(BlobRef {
+                sha256: String::new(),
+                byte_length: 0,
+                media_type: "held".into(),
+            });
+            std::future::pending::<()>().await;
+        }
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, base64)
+            .expect("uploads are base64");
+        let media_type = match media_type {
+            "text/plain" => "text/plain".to_owned(),
+            _ => match bytes.get(..4) {
+                Some([0x89, b'P', b'N', b'G']) => "image/png".to_owned(),
+                _ => "image/jpeg".to_owned(),
+            },
+        };
+        let reference = BlobRef {
+            sha256: Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            byte_length: bytes.len() as u64,
+            media_type,
+        };
+        self.uploads.lock().unwrap().push(reference.clone());
+        ServerResult::StoredBlob(reference)
+    }
+
     /// Makes the next creation replay fail with `code`.
     pub fn refuse_replay(&self, code: ErrorCode) {
         self.refusals.lock().unwrap().push_back(code);
@@ -211,9 +446,10 @@ impl FakeDaemon {
             }
             ClientAction::GetSession { session_id } => {
                 let mut chat = session(session_id, 0);
-                if let Some(node) = self.nodes.lock().unwrap().first() {
-                    chat.active_branch = node.branch_id;
-                }
+                chat.active_branch = match self.nodes.lock().unwrap().first() {
+                    Some(node) => node.branch_id,
+                    None => self.branch(),
+                };
                 Ok(ServerResult::Session(chat))
             }
             ClientAction::GetBranch { branch_id } => Ok(ServerResult::Branch(Branch {
@@ -339,6 +575,9 @@ impl FakeDaemon {
                 ))),
             },
             ClientAction::Execute(request) => {
+                if let Some(answer) = self.queue(&request) {
+                    return answer;
+                }
                 self.commands.fetch_add(1, Ordering::SeqCst);
                 self.release.notified().await;
                 let session_id = match request.command {
@@ -366,7 +605,23 @@ impl FakeDaemon {
             ClientAction::GetSessionResources { .. } => {
                 Ok(ServerResult::SessionResources(ResourceInventory::default()))
             }
-            ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
+            ClientAction::GetActiveRun { .. } => {
+                Ok(ServerResult::ActiveRun(self.run.lock().unwrap().clone()))
+            }
+            ClientAction::GetRun { run_id } => self
+                .run
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|run| run.id == run_id)
+                .map(ServerResult::Run)
+                .ok_or_else(|| refusal(ErrorCode::NotFound, "no such run")),
+            action @ (ClientAction::StartTurn(_)
+            | ClientAction::CancelTurn(_)
+            | ClientAction::ResumeTurn(_)) => self.turn(action).await,
+            ClientAction::ExpandPromptTemplate { .. } => Ok(ServerResult::ExpandedPrompt(None)),
+            ClientAction::StoreImageBlob { base64 } => Ok(self.store(&base64, "image").await),
+            ClientAction::StoreTextBlob { base64 } => Ok(self.store(&base64, "text/plain").await),
             ClientAction::GetGoalCard { .. } => Ok(ServerResult::GoalCard(None)),
             ClientAction::GetChatModels { session_id } => {
                 Ok(ServerResult::ChatModels(ChatModelState {

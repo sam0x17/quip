@@ -1,0 +1,678 @@
+//! Turns: `prompt`, `steer`, `follow_up`, `clear_queue` and `resume_run`.
+//!
+//! A `prompt` that names no extension command starts a turn when the chat
+//! has none working, and while one works queues the message for it when the
+//! prompt says how (`streamingBehavior` `steer` or `followUp`), as `steer`
+//! and `follow_up` always do. Once a turn is paused, a prompt starts a new
+//! turn in place of it when the chat can start it over, as the terminal
+//! interface's Enter does: a root chat's turn on the active branch that no
+//! unfinished goal holds. Any other unfinished turn goes on only with
+//! `resume_run`.
+//!
+//! A slash command that names a prompt template or a skill is expanded by
+//! the daemon first, and the turn or the queued message carries the
+//! expansion, so a later change to the template cannot alter it. A skill
+//! the daemon found but could not read is reported in a `notice`, and the
+//! command is then expanded as a template only, or sent as typed. Images
+//! arrive as base64 and are uploaded before the command that names them; a
+//! queued message names each of its images, `[image 1]` and on, at its end.
+//!
+//! A start that loses a race with another client, such as a turn started or
+//! a message added meanwhile, reads the chat again and decides once more,
+//! and so does a queued message whose turn changed. A start the daemon
+//! holds back, while the turn it replaces stops or while it runs as many
+//! turns as it may, is sent again for up to [`RpcTuning::request`], with a
+//! `notice` that says what it waits for.
+//!
+//! `clear_queue` takes back every message queued on the active branch.
+//!
+//! [`RpcTuning::request`]: crate::rpc::RpcTuning::request
+
+use super::{
+    Answer, Data, Receipt, extensions, fields,
+    jobs::{self, ATTEMPTS, FIRST_RETRY, LAST_RETRY, Resend, SAME_ID_PASSES, Unanswered},
+};
+use crate::{
+    prompt::{Attachment, PromptUpload, UserPrompt},
+    rpc::{
+        Shared,
+        hydrate::chat,
+        output::Mark,
+        pool::Pool,
+        requests::{Slot, Ticket},
+        unexpected,
+    },
+    turn::template_candidate,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use quip_types::{
+    Branch, BranchId, ClientAction, Command, CommandOutcome, CommandRequest, CommandResult,
+    EXECUTOR_FINISHING, GoalCard, MAX_STORED_TEXT_BYTES, NodeId, QueuedInput, QueuedInputKind, Run,
+    RunId, RunLease, RunState, ServerResult, Session,
+    rpc::{NoticeLevel, RpcError, RpcErrorCode, RpcEvent},
+    skill_block,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashSet, sync::Arc, time::Instant};
+
+/// The answer to a prompt sent while a turn works without saying how to
+/// queue it, worded as the reference agent words it.
+const STREAMING: &str = "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.";
+/// The answer to a prompt in a chat whose unfinished turn cannot be started
+/// over.
+const UNFINISHED: &str = "An unfinished turn is paused; send resume_run to continue it.";
+/// The answer while a turn asked to pause is still stopping.
+const PAUSING: &str = "The turn is still pausing; send the message again once it has stopped.";
+const NOT_RUNNING: &str = "No turn is running; send prompt instead.";
+
+const START_UNCONFIRMED: &str =
+    "the quip daemon may have started the turn; read the chat before prompting again";
+const QUEUE_UNCONFIRMED: &str =
+    "the quip daemon may have queued the message; read get_queue before sending it again";
+const TAKE_UNCONFIRMED: &str =
+    "the quip daemon may have emptied the queue; read get_queue before clearing it again";
+const RESUME_UNCONFIRMED: &str =
+    "the quip daemon may have resumed the turn; read the chat before resuming again";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Message {
+    message: String,
+    #[serde(default)]
+    images: Option<Vec<Image>>,
+    #[serde(default)]
+    streaming_behavior: Option<Behavior>,
+}
+
+/// An upstream image block: `{type: "image", data, mimeType}`. The type is
+/// read from the bytes.
+#[derive(Deserialize)]
+struct Image {
+    data: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+enum Behavior {
+    #[serde(rename = "steer")]
+    Steer,
+    #[serde(rename = "followUp")]
+    FollowUp,
+}
+
+impl Behavior {
+    fn kind(self) -> QueuedInputKind {
+        match self {
+            Self::Steer => QueuedInputKind::Steering,
+            Self::FollowUp => QueuedInputKind::FollowUp,
+        }
+    }
+}
+
+/// What a message asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// `prompt`, with how to queue the message while a turn works.
+    Prompt(Option<QueuedInputKind>),
+    /// `steer` or `follow_up`.
+    Queue(QueuedInputKind),
+}
+
+/// What a message does, given the chat's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// Start a turn, in place of this paused or interrupted one when given.
+    Start(Option<RunLease>),
+    /// Queue the message for the working turn.
+    Queue {
+        lease: RunLease,
+        branch_id: BranchId,
+        kind: QueuedInputKind,
+    },
+}
+
+/// The chat as a message reads it before deciding.
+struct Chat {
+    session: Session,
+    branch: Branch,
+    /// The chat's unfinished run, if any.
+    run: Option<Run>,
+    /// Read only for a run that is not working.
+    goal: Option<GoalCard>,
+}
+
+fn working(state: RunState) -> bool {
+    matches!(state, RunState::Running | RunState::Waiting)
+}
+
+fn conflict(message: &str) -> RpcError {
+    RpcError::new(RpcErrorCode::Conflict, message)
+}
+
+fn not_running(message: &str) -> RpcError {
+    RpcError::new(RpcErrorCode::NotRunning, message)
+}
+
+/// Decides what a message does.
+fn plan(ask: Ask, chat: &Chat) -> Result<Plan, RpcError> {
+    let Some(run) = chat.run.as_ref().filter(|run| !run.state.is_terminal()) else {
+        return match ask {
+            Ask::Prompt(_) => Ok(Plan::Start(None)),
+            Ask::Queue(_) => Err(not_running(NOT_RUNNING)),
+        };
+    };
+    let starts_over = chat.session.parent_id.is_none()
+        && run.branch_id == chat.branch.id
+        && !chat
+            .goal
+            .as_ref()
+            .is_some_and(|goal| !goal.status.is_terminal());
+    match (run.state, ask) {
+        (RunState::Running | RunState::Waiting, _) if run.pause_requested => Err(conflict(PAUSING)),
+        (RunState::Running | RunState::Waiting, Ask::Prompt(None)) => Err(conflict(STREAMING)),
+        (RunState::Running | RunState::Waiting, Ask::Prompt(Some(kind)) | Ask::Queue(kind)) => {
+            Ok(Plan::Queue {
+                lease: run.lease(),
+                branch_id: run.branch_id,
+                kind,
+            })
+        }
+        (RunState::Paused | RunState::Interrupted, Ask::Prompt(_)) if starts_over => {
+            Ok(Plan::Start(Some(run.lease())))
+        }
+        (_, Ask::Prompt(_)) => Err(conflict(UNFINISHED)),
+        (_, Ask::Queue(_)) => Err(not_running(NOT_RUNNING)),
+    }
+}
+
+/// How an attempt to start a turn or queue a message failed.
+enum Attempt {
+    /// The daemon refused it because the chat changed since it was read:
+    /// nothing was applied, and the message is decided again.
+    Refused(RpcError),
+    Failed(RpcError),
+}
+
+impl From<RpcError> for Attempt {
+    fn from(error: RpcError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// `prompt`: runs the extension command the message names, or starts a
+/// turn, or queues the message for the working one.
+pub(super) async fn prompt(
+    shared: &Arc<Shared>,
+    ticket: &Ticket,
+    slot: &mut Slot,
+    record: Value,
+) -> Result<Answer, RpcError> {
+    let message: Message = fields("prompt", record)?;
+    if let Some(answer) = extensions::prompt(shared, slot, &message.message).await? {
+        return Ok(answer);
+    }
+    let kind = message.streaming_behavior.map(Behavior::kind);
+    turn(shared, ticket, Ask::Prompt(kind), message).await
+}
+
+/// `steer` and `follow_up`: queues the message for the working turn.
+pub(super) async fn queue(
+    shared: &Arc<Shared>,
+    ticket: &Ticket,
+    slot: &mut Slot,
+    command: &str,
+    record: Value,
+) -> Result<Answer, RpcError> {
+    let message: Message = fields(command, record)?;
+    extensions::refuse_queued(shared, slot, &message.message).await?;
+    let kind = match command {
+        "steer" => QueuedInputKind::Steering,
+        _ => QueuedInputKind::FollowUp,
+    };
+    turn(shared, ticket, Ask::Queue(kind), message).await
+}
+
+/// The message with its images, checked against the prompt limits.
+fn user_prompt(message: String, images: Vec<Image>) -> Result<UserPrompt, RpcError> {
+    let attachments = images
+        .into_iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let number = index + 1;
+            let bytes = STANDARD.decode(image.data.as_bytes()).map_err(|error| {
+                RpcError::invalid_request(format!("Image {number} is not valid base64: {error}"))
+            })?;
+            Attachment::image(format!("[image {number}]"), bytes)
+                .map_err(|error| RpcError::invalid_request(format!("Image {number}: {error}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let prompt = UserPrompt::new(message, attachments);
+    prompt
+        .validate_limits()
+        .map_err(|error| RpcError::invalid_request(error.to_string()))?;
+    Ok(prompt)
+}
+
+/// Starts a turn with the message or queues it, as the chat's state
+/// decides, reading the chat again once when the daemon refuses the change
+/// because the chat moved on.
+async fn turn(
+    shared: &Arc<Shared>,
+    ticket: &Ticket,
+    ask: Ask,
+    message: Message,
+) -> Result<Answer, RpcError> {
+    let prompt = user_prompt(message.message, message.images.unwrap_or_default())?;
+    let pool = shared.pool();
+    let mut expansion = None;
+    let mut uploaded = HashSet::new();
+    let mut again = true;
+    loop {
+        let chat = read(&pool).await?;
+        let plan = plan(ask, &chat)?;
+        let expanded = match &expansion {
+            Some(expanded) => expanded,
+            None => expansion.insert(expand(shared, &pool, &prompt).await?),
+        };
+        let mut sending = Sending {
+            shared,
+            ticket,
+            pool: &pool,
+            prompt: &prompt,
+            expanded: expanded.as_deref(),
+            uploaded: &mut uploaded,
+        };
+        let attempt = match plan {
+            Plan::Start(supersede) => sending.start(&chat, supersede).await,
+            Plan::Queue {
+                lease,
+                branch_id,
+                kind,
+            } => sending.queue(&chat, lease, branch_id, kind).await,
+        };
+        match attempt {
+            Ok(answer) => return Ok(answer),
+            Err(Attempt::Refused(_)) if again => again = false,
+            Err(Attempt::Refused(error)) => {
+                return Err(match plan {
+                    Plan::Start(Some(_)) if error.code == RpcErrorCode::Conflict => {
+                        conflict(UNFINISHED)
+                    }
+                    _ => error,
+                });
+            }
+            Err(Attempt::Failed(error)) => return Err(error),
+        }
+    }
+}
+
+/// Reads the chat, its active branch and its unfinished run, with the goal
+/// when the run is not working.
+async fn read(pool: &Arc<Pool>) -> Result<Chat, RpcError> {
+    let session_id = pool.binding.session_id;
+    let mut lease = pool.general().await?;
+    let (session, branch) = chat(&mut lease, session_id).await?;
+    let ServerResult::ActiveRun(run) = lease
+        .request(ClientAction::GetActiveRun { session_id })
+        .await?
+    else {
+        return Err(unexpected("run"));
+    };
+    let goal = match &run {
+        Some(run) if !working(run.state) => {
+            let ServerResult::GoalCard(goal) = lease
+                .request(ClientAction::GetGoalCard { session_id })
+                .await?
+            else {
+                return Err(unexpected("goal"));
+            };
+            goal
+        }
+        _ => None,
+    };
+    Ok(Chat {
+        session,
+        branch,
+        run,
+        goal,
+    })
+}
+
+/// Writes a `notice` record.
+async fn notice(shared: &Shared, level: NoticeLevel, text: String) {
+    let record = RpcEvent::Notice { level, text };
+    let line = serde_json::to_vec(&record).expect("records serialize");
+    shared.output.event(line).await;
+}
+
+/// The daemon's expansion of the message's slash command, when it could
+/// name a prompt template or a skill.
+async fn expand(
+    shared: &Shared,
+    pool: &Arc<Pool>,
+    prompt: &UserPrompt,
+) -> Result<Option<String>, RpcError> {
+    let Some(input) = prompt
+        .template_input()
+        .filter(|input| template_candidate(input).is_some())
+    else {
+        return Ok(None);
+    };
+    let ask = |templates_only| ClientAction::ExpandPromptTemplate {
+        session_id: pool.binding.session_id,
+        input: input.to_owned(),
+        templates_only,
+    };
+    let unreadable = |name: &str, error: &RpcError| {
+        error.code == RpcErrorCode::InvalidRequest
+            && skill_block::is_skill_load_error(name, &error.message)
+    };
+    let mut lease = pool.general().await?;
+    let mut expanded = lease.request(ask(false)).await;
+    if let Some((name, _)) = skill_block::split_skill_command(input)
+        && let Err(error) = &expanded
+        && unreadable(name, error)
+    {
+        notice(shared, NoticeLevel::Warning, error.message.clone()).await;
+        // A daemon from before `templates_only` answers the same error.
+        expanded = match lease.request(ask(true)).await {
+            Err(error) if unreadable(name, &error) => Ok(ServerResult::ExpandedPrompt(None)),
+            answer => answer,
+        };
+    }
+    let ServerResult::ExpandedPrompt(expansion) = expanded? else {
+        return Err(unexpected("prompt expansion"));
+    };
+    if let Some(expanded) = &expansion {
+        if expanded.len() > MAX_STORED_TEXT_BYTES {
+            return Err(RpcError::invalid_request(
+                "The expanded prompt exceeds 4 MiB.",
+            ));
+        }
+        if expanded.trim().is_empty() {
+            return Err(RpcError::invalid_request("The expanded prompt is empty."));
+        }
+    }
+    Ok(expansion)
+}
+
+/// A message on its way to the daemon.
+struct Sending<'a> {
+    shared: &'a Arc<Shared>,
+    ticket: &'a Ticket,
+    pool: &'a Arc<Pool>,
+    prompt: &'a UserPrompt,
+    expanded: Option<&'a str>,
+    /// The digests uploaded so far.
+    uploaded: &'a mut HashSet<String>,
+}
+
+impl Sending<'_> {
+    /// Uploads what the daemon does not have from this message yet.
+    async fn upload(&mut self, uploads: &[PromptUpload]) -> Result<(), RpcError> {
+        let uploads = uploads
+            .iter()
+            .filter(|upload| !self.uploaded.contains(&upload.reference.sha256))
+            .collect::<Vec<_>>();
+        if uploads.is_empty() {
+            return Ok(());
+        }
+        let mut lease = self.pool.general().await?;
+        for upload in uploads {
+            let stored = lease.request(upload.action()).await?;
+            upload
+                .check(&stored)
+                .map_err(|error| RpcError::new(RpcErrorCode::Internal, error.to_string()))?;
+            self.uploaded.insert(upload.reference.sha256.clone());
+        }
+        Ok(())
+    }
+
+    /// Starts a turn with the message, in place of `supersede` when given.
+    async fn start(&mut self, chat: &Chat, supersede: Option<RunLease>) -> Result<Answer, Attempt> {
+        let (message, uploads) = self
+            .prompt
+            .prepare_with_text(self.expanded)
+            .map_err(|error| RpcError::invalid_request(error.to_string()))?;
+        self.upload(&uploads).await?;
+        let run_id = RunId::new();
+        let begin = Command::BeginTurn {
+            id: run_id,
+            session_id: chat.session.id,
+            branch_id: chat.branch.id,
+            expected_revision: chat.branch.context_revision,
+            user_node_id: NodeId::new(),
+            message,
+            supersede,
+        };
+        let action = ClientAction::StartTurn(Box::new(CommandRequest::new(begin)));
+        self.ticket.submit()?;
+        let waiting = "Waiting for the paused turn to stop; the new turn starts next.";
+        let outcome = send(self.shared, self.pool, &action, waiting, START_UNCONFIRMED).await?;
+        Ok(Answer {
+            data: Data::Value(json!({"disposition": "started", "runId": run_id.to_string()})),
+            receipt: Some(Receipt::of(&outcome)),
+            through: Some(Mark::new(self.pool.binding.generation, outcome.last_event)),
+        })
+    }
+
+    /// Queues the message for the working turn. Its images are named at
+    /// the end of its text, as the queue keeps only the files its text
+    /// names, and the message the turn takes is the text without them.
+    async fn queue(
+        &mut self,
+        chat: &Chat,
+        lease: RunLease,
+        branch_id: BranchId,
+        kind: QueuedInputKind,
+    ) -> Result<Answer, Attempt> {
+        let invalid = |error: crate::RuntimeError| RpcError::invalid_request(error.to_string());
+        let mut expanded = self
+            .expanded
+            .map(|text| self.prompt.expand_body(text))
+            .transpose()
+            .map_err(invalid)?;
+        let files = UserPrompt::new(String::new(), self.prompt.attachments.clone());
+        let (_, uploads) = files.prepare().map_err(invalid)?;
+        self.upload(&uploads).await?;
+        let mut text = self.prompt.text.clone();
+        if !files.attachments.is_empty() {
+            let labels = files
+                .attachments
+                .iter()
+                .map(|file| file.item.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if text.trim().is_empty() {
+                text = labels;
+            } else {
+                expanded.get_or_insert_with(|| text.clone());
+                text = format!("{text} {labels}");
+            }
+        }
+        let input = QueuedInput {
+            id: NodeId::new(),
+            kind,
+            text,
+            expanded,
+            attachments: files
+                .attachments
+                .into_iter()
+                .map(|file| file.item)
+                .collect(),
+        };
+        let queued = input.id;
+        let action = ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueInput {
+            session_id: chat.session.id,
+            branch_id,
+            lease,
+            input,
+        })));
+        self.ticket.submit()?;
+        let outcome = match jobs::persist(self.pool, &action, Resend::Start).await {
+            Ok(ServerResult::Command(outcome)) => *outcome,
+            Ok(_) => return Err(unexpected("command").into()),
+            // The turn changed or began pausing before the message was
+            // queued: nothing was queued.
+            Err(Unanswered { error, .. }) if error.code == RpcErrorCode::Conflict => {
+                return Err(Attempt::Refused(error));
+            }
+            Err(unanswered) => return Err(jobs::unstarted(unanswered, QUEUE_UNCONFIRMED).into()),
+        };
+        Ok(Answer {
+            data: Data::Value(json!({"disposition": "queued", "queuedId": queued.to_string()})),
+            receipt: Some(Receipt::of(&outcome)),
+            through: Some(Mark::new(self.pool.binding.generation, outcome.last_event)),
+        })
+    }
+}
+
+/// Sends a turn's start or resume, again while the daemon cannot be
+/// reached, a few times, and while it answers that the same command passes
+/// later, for up to [`RpcTuning::request`](crate::rpc::RpcTuning::request),
+/// with a `notice` for each reason it gives: `waiting` while the turn the
+/// command replaces or resumes stops. A refusal because the chat changed is
+/// [`Attempt::Refused`].
+async fn send(
+    shared: &Shared,
+    pool: &Arc<Pool>,
+    action: &ClientAction,
+    waiting: &str,
+    unconfirmed: &str,
+) -> Result<CommandOutcome, Attempt> {
+    let deadline = Instant::now() + shared.tuning.request;
+    let mut wait = FIRST_RETRY;
+    let mut unreachable = 0;
+    let mut maybe_sent = false;
+    let mut told = None;
+    loop {
+        let error = match pool.general().await {
+            // Nothing was sent.
+            Err(error) => error,
+            Ok(mut lease) => match lease.request(action.clone()).await {
+                Ok(ServerResult::Command(outcome)) => return Ok(*outcome),
+                Ok(_) => return Err(unexpected("command").into()),
+                Err(error) => {
+                    maybe_sent |= matches!(
+                        error.code,
+                        RpcErrorCode::DaemonUnavailable | RpcErrorCode::DaemonTimeout
+                    );
+                    error
+                }
+            },
+        };
+        // The daemon answers a command it applied from its receipt, so a
+        // refusal means nothing was applied, whatever an earlier send did.
+        let held = error.code == RpcErrorCode::Busy && error.message.ends_with(SAME_ID_PASSES);
+        match error.code {
+            RpcErrorCode::DaemonUnavailable | RpcErrorCode::DaemonTimeout
+                if unreachable + 1 < ATTEMPTS =>
+            {
+                unreachable += 1;
+            }
+            RpcErrorCode::Busy if held && Instant::now() + wait < deadline => {
+                if told.as_ref() != Some(&error.message) {
+                    let text = if error.message == EXECUTOR_FINISHING {
+                        waiting.to_owned()
+                    } else {
+                        let reason = error.message.trim_end_matches(SAME_ID_PASSES);
+                        format!(
+                            "Waiting for the quip daemon: {}.",
+                            reason.trim_end_matches([';', ' '])
+                        )
+                    };
+                    notice(shared, NoticeLevel::Info, text).await;
+                    told = Some(error.message.clone());
+                }
+            }
+            RpcErrorCode::Busy if held => return Err(error.into()),
+            RpcErrorCode::Conflict | RpcErrorCode::Busy => return Err(Attempt::Refused(error)),
+            _ => {
+                let unanswered = Unanswered { error, maybe_sent };
+                return Err(jobs::unstarted(unanswered, unconfirmed).into());
+            }
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(LAST_RETRY);
+    }
+}
+
+/// `clear_queue`: takes every message queued on the active branch and
+/// answers with their texts.
+pub(super) async fn clear_queue(shared: &Arc<Shared>, ticket: &Ticket) -> Result<Answer, RpcError> {
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let (_, branch) = chat(&mut pool.general().await?, session_id).await?;
+    // The queue's budget is smaller than this, so one take empties it.
+    let take = Command::TakeQueuedInputs {
+        session_id,
+        branch_id: branch.id,
+        max_bytes: MAX_STORED_TEXT_BYTES,
+    };
+    let action = ClientAction::Execute(Box::new(CommandRequest::new(take)));
+    ticket.submit()?;
+    let outcome = match jobs::persist(&pool, &action, Resend::Start).await {
+        Ok(ServerResult::Command(outcome)) => *outcome,
+        Ok(_) => return Err(unexpected("command")),
+        Err(unanswered) => return Err(jobs::unstarted(unanswered, TAKE_UNCONFIRMED)),
+    };
+    let CommandResult::TakenInputs(inputs) = &outcome.result else {
+        return Err(unexpected("queue"));
+    };
+    let (mut steering, mut follow_up) = (Vec::new(), Vec::new());
+    for input in inputs {
+        // The text the turn would have taken: a template's frozen
+        // expansion, or the message without the names of its images.
+        let text = input.expanded.as_ref().unwrap_or(&input.text).clone();
+        match input.kind {
+            QueuedInputKind::Steering => steering.push(text),
+            QueuedInputKind::FollowUp => follow_up.push(text),
+        }
+    }
+    Ok(Answer {
+        data: Data::Value(json!({"steering": steering, "followUp": follow_up})),
+        receipt: Some(Receipt::of(&outcome)),
+        through: Some(Mark::new(pool.binding.generation, outcome.last_event)),
+    })
+}
+
+/// `resume_run`: continues the chat's paused, blocked or interrupted turn.
+pub(super) async fn resume_run(shared: &Arc<Shared>, ticket: &Ticket) -> Result<Answer, RpcError> {
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let ServerResult::ActiveRun(run) = pool
+        .general()
+        .await?
+        .request(ClientAction::GetActiveRun { session_id })
+        .await?
+    else {
+        return Err(unexpected("run"));
+    };
+    let run = match run {
+        Some(run) if working(run.state) => {
+            return Err(conflict("The turn is already running."));
+        }
+        Some(run) if !run.state.is_terminal() => run,
+        _ => return Err(not_running("No unfinished turn to resume.")),
+    };
+    let resume = Command::ResumeRun {
+        run_id: run.id,
+        expected_epoch: run.epoch,
+    };
+    let action = ClientAction::ResumeTurn(Box::new(CommandRequest::new(resume)));
+    ticket.submit()?;
+    let waiting = "Waiting for the paused turn to stop; it resumes next.";
+    let outcome = match send(shared, &pool, &action, waiting, RESUME_UNCONFIRMED).await {
+        Ok(outcome) => outcome,
+        Err(Attempt::Refused(error) | Attempt::Failed(error)) => return Err(error),
+    };
+    Ok(Answer {
+        data: Data::Value(json!({"runId": run.id.to_string()})),
+        receipt: Some(Receipt::of(&outcome)),
+        through: Some(Mark::new(pool.binding.generation, outcome.last_event)),
+    })
+}
+
+#[cfg(test)]
+#[path = "prompt_tests.rs"]
+mod tests;

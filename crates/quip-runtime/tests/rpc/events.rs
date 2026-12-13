@@ -7,7 +7,7 @@ use base64::Engine as _;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture image";
 
-fn delta(value: Value, finish: Value) -> String {
+pub(super) fn delta(value: Value, finish: Value) -> String {
     format!(
         "data: {}\n\n",
         json!({"choices":[{"index":0,"delta":value,"finish_reason":finish}]})
@@ -15,7 +15,7 @@ fn delta(value: Value, finish: Value) -> String {
 }
 
 /// Starts a streamed answer whose body arrives in chunks.
-async fn chunked(stream: &mut TcpStream, body: &str) {
+pub(super) async fn chunked(stream: &mut TcpStream, body: &str) {
     bounded(stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")).await.unwrap();
     chunk(stream, body).await;
 }
@@ -27,7 +27,7 @@ async fn chunk(stream: &mut TcpStream, body: &str) {
 }
 
 /// Ends a chunked answer with `text` and its stop.
-async fn finish(stream: &mut TcpStream, text: &str) {
+pub(super) async fn finish(stream: &mut TcpStream, text: &str) {
     chunk(
         stream,
         &(delta(json!({"content": text}), json!("stop")) + "data: [DONE]\n\n"),
@@ -140,7 +140,7 @@ fn settled(record: &Value) -> bool {
 }
 
 /// Each record's type, with a message update's event type after a colon.
-fn kinds(records: &[Value]) -> Vec<String> {
+pub(super) fn kinds(records: &[Value]) -> Vec<String> {
     records
         .iter()
         .map(|record| {

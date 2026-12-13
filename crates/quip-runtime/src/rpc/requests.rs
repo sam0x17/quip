@@ -45,17 +45,17 @@ pub(crate) enum Lane {
     /// Reads with large results, which also take one of
     /// [`RPC_LARGE_RESULT_PERMITS`](quip_types::rpc::RPC_LARGE_RESULT_PERMITS).
     Large,
-    /// Commands that change the chat or bind another, one at a time in the
-    /// order they were read. Cancelling one stops it only before it sends
-    /// its durable command.
+    /// Commands that change the chat or bind another, prompts and queued
+    /// messages, one at a time in the order they were read. Cancelling one
+    /// stops it only before it sends its durable command.
     Mutation,
     /// Exports, which wait for the changes read before them, then run beside
     /// later ones as large results. Cancelling one stops its transfer.
     Job,
-    /// Jobs the daemon runs, as `compact`, `bash` and extension commands
-    /// are: they start in the order of the changes, then give up their place
-    /// and wait outside it. Cancelling one before it starts stops it; after
-    /// it sent its start, the job stops itself and answers.
+    /// Jobs the daemon runs, as `compact` and `bash` are: they start in the
+    /// order of the changes, then give up their place and wait outside it.
+    /// Cancelling one before it starts stops it; after it sent its start,
+    /// the job stops itself and answers.
     Background,
 }
 

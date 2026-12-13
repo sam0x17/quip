@@ -338,6 +338,11 @@ pub(crate) async fn listener() -> (TcpListener, String) {
 
 /// Accepts one chat completions request and returns its stream.
 pub(crate) async fn request(listener: &TcpListener) -> TcpStream {
+    requested(listener).await.0
+}
+
+/// Accepts one chat completions request and returns its stream and body.
+pub(crate) async fn requested(listener: &TcpListener) -> (TcpStream, Value) {
     let (stream, _) = bounded(listener.accept()).await.unwrap();
     let mut stream = BufReader::new(stream);
     let mut length = None;
@@ -354,7 +359,7 @@ pub(crate) async fn request(listener: &TcpListener) -> TcpStream {
     }
     let mut body = vec![0; length.expect("requests have a length")];
     bounded(stream.read_exact(&mut body)).await.unwrap();
-    stream.into_inner()
+    (stream.into_inner(), serde_json::from_slice(&body).unwrap())
 }
 
 /// Answers a request with one streamed text reply.

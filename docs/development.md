@@ -8693,9 +8693,10 @@ Combined input is limited to 4 MiB; larger inline messages are uploaded as
 text blobs before the turn is submitted. Input above the limit is rejected. Plain
 output retrieves the full final text from stored blobs when needed.
 
-Print mode prepares its turn with `quip_runtime::turn`, which the session RPC
-will share: it creates, binds or continues the chat, checks a persistent chat's
-stored directory as described below, and applies the model and tool flags,
+Print mode prepares its turn with `quip_runtime::turn`, whose chat selection
+and template check the session RPC shares: it creates, binds or continues the
+chat, checks a persistent chat's stored directory as described below, and
+applies the model and tool flags,
 giving `--name` only to the first chat a process opens, expands a prompt
 template and freezes the result with the branch revision it read, uploads
 large text and images, and reads stored text back. A chat it binds or
@@ -8870,8 +8871,9 @@ its command caused are written, and is otherwise written with
 The commands that change the chat run one at a time in the order they were
 read, each answered before the next starts: `new_session`, `switch_session`,
 `fork`, `clone`, `set_session_name`, `delete_session`, `set_model`,
-`cycle_model`, `set_thinking_level`, `cycle_thinking_level` and
-`set_context_tokens`. `cancel` stops one until it sends its durable command;
+`cycle_model`, `set_thinking_level`, `cycle_thinking_level`,
+`set_context_tokens`, `prompt`, `steer`, `follow_up`, `clear_queue` and
+`resume_run`. `cancel` stops one until it sends its durable command;
 after that it answers `too_late` and the command completes. A read waits for
 the changes read before it, though not for other reads, and holds up no change
 read after it, so it describes the chat those changes bound and what they
@@ -8974,8 +8976,47 @@ extension}`. These records precede the answer, `{disposition: "handled"}`.
 `cancel` closes the command's connection, which cancels it in the daemon.
 `steer` and `follow_up` refuse an extension command with `Extension command
 "/<name>" cannot be queued. Use prompt() or execute the command when not
-streaming.`; other prompts and queued messages fail `unsupported` until turns
-are served.
+streaming.`; when it names no command, a first such message lists them in the
+same way, then takes a new place in the order, after the changes read while
+it listed them.
+
+Any other message is a turn's. `prompt` starts a turn when the chat has none
+working: it expands a slash command that names a prompt template or a skill
+once, as print mode does, freezing the result, uploads large text and
+`images`, the reference agent's `{type: "image", data, mimeType}` blocks in
+base64, typed by their bytes, at most 16 of 4 MiB each and 32 MiB in all, and
+answers `{disposition: "started", runId}` after the turn's `agent_start`,
+`turn_start` and user message. A skill the daemon found but could not read
+writes `notice {level: "warning"}` with the daemon's reason, and the command
+is expanded as a template only or sent as typed. While a turn works, a
+prompt fails `conflict` with the reference agent's `Agent is already
+processing. Specify streamingBehavior ('steer' or 'followUp') to queue the
+message.` unless `streamingBehavior` says `steer` or `followUp`; it is then
+queued as `steer` and `follow_up` queue theirs, answering `{disposition:
+"queued", queuedId}` after the `queue_update` it caused. The turn takes
+steering before its next model request and follow-ups once it would end, one
+message at a time. A queued message's images are named at the end of its
+stored text, `[image 1]` and on, and the turn takes the message without them.
+With no turn working, `steer` and `follow_up` fail `not_running` with `No turn
+is running; send prompt instead.`. Once a turn is paused, a prompt starts a
+new turn in place of it, as the terminal's Enter does, when the chat can
+start it over: a root chat's turn on the active branch that no unfinished
+goal holds. Any other unfinished turn, a blocked one included, makes a prompt
+fail `conflict` with `An unfinished turn is paused; send resume_run to
+continue it.`, and one still pausing with `The turn is still pausing; send
+the message again once it has stopped.`. A start the daemon holds back,
+while the turn it replaces stops or while it runs as many turns as it may, is
+sent again for up to 30 s with a `notice {level: "info"}` that says what it
+waits for; one that lost a race with another client, which started a turn or
+added a message meanwhile, reads the chat again and decides once more, as a
+queued message does when its turn changed. `cancel` stops a prompt until it
+sends its durable command, its uploads included, after which it answers
+`too_late`. `clear_queue` takes every message queued on the active branch
+and answers their texts, `{steering, followUp}`, a template's as it was
+frozen. `resume_run` continues the chat's
+paused, blocked or interrupted turn and answers `{runId}`; it fails
+`conflict` while the turn works and `not_running` without one.
+
 The daemon already serves that RPC's long-poll as the local action
 `WaitEvents`: one chat's journal events after a cursor, with the newest preview
 of a watched run, answered as soon as either has something new and otherwise
