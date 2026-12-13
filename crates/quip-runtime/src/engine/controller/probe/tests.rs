@@ -16,6 +16,7 @@ use crate::{
     engine::{
         controller::{INHIBITED, INTENT_FILE},
         omlx::{ManagedOmlxPlan, tests::mock_python},
+        residency::SWITCH_MAX_WAIT,
     },
     server::{ServeOptions, serve_with_options},
     settings::{
@@ -90,7 +91,9 @@ struct Harness {
     auto_probe_idle: Option<Duration>,
     /// The daemon reads the saved settings, as a service does.
     live_settings: bool,
-    /// An inventory swap's bounds, instead of two minutes each.
+    /// How long busy chats may keep the engine from draining once a request
+    /// waits for an inventory swap, instead of two minutes. The swap still
+    /// waits two minutes for the requests in flight.
     swap_wait: Option<Duration>,
     daemon: Option<Daemon>,
 }
@@ -2264,9 +2267,10 @@ async fn a_model_installed_in_a_terminal_is_listed_from_a_later_listing() {
 
 /// With a turn in flight on the loaded model, a model installed in a
 /// terminal, and another chat's turn waiting for it, the inventory swap
-/// starts once that turn has waited the swap's bound, and waits for the
-/// turn in flight as long again. Returns, once the swap holds the engine,
-/// the model server's side of the request in flight and both turns' runs.
+/// starts once that turn has waited the harness's `swap_wait`, and waits
+/// for the turn in flight for [`SWITCH_MAX_WAIT`]. Returns, once the swap
+/// holds the engine, the model server's side of the request in flight and
+/// both turns' runs.
 async fn draining_swap(
     harness: &mut Harness,
     client: &mut Client,
@@ -2364,7 +2368,13 @@ async fn an_engine_stop_ends_a_swap_that_waits_for_a_turn_in_flight() {
     let stopped = engine(&mut client, EngineCommand::Stop { force: true })
         .await
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // The swap would wait two minutes for the turn in flight before the
+    // stop ran.
+    assert!(
+        started.elapsed() < SWITCH_MAX_WAIT / 2,
+        "{:?}",
+        started.elapsed()
+    );
     assert!(stopped.inhibited);
     assert_eq!(stopped.process_id, None);
     assert_eq!(harness.generations(), launched);
@@ -2392,7 +2402,7 @@ async fn a_daemon_stop_ends_a_swap_without_launching_a_generation() {
 
 /// `quip restart` while an inventory swap waits for a turn in flight: the
 /// forced lifecycle stop ends the swap at once, so the stop is prepared
-/// within the swap's bound, and the daemon exits without launching a
+/// instead of refused as busy, and the daemon exits without launching a
 /// generation.
 #[tokio::test]
 async fn a_lifecycle_stop_ends_a_swap_without_launching_a_generation() {
@@ -2407,6 +2417,8 @@ async fn a_lifecycle_stop_ends_a_swap_without_launching_a_generation() {
         .unwrap();
     let ticket = ShutdownTicket::new(&status, true);
     let started = std::time::Instant::now();
+    // The swap would wait two minutes for the turn in flight, longer than
+    // the daemon waits for it to end before it refuses the stop as busy.
     let mut status = crate::lifecycle::prepare_shutdown(&mut client, &ticket)
         .await
         .unwrap();
@@ -2418,7 +2430,11 @@ async fn a_lifecycle_stop_ends_a_swap_without_launching_a_generation() {
             .await
             .unwrap();
     }
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(
+        started.elapsed() < SWITCH_MAX_WAIT / 2,
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(status.operation.unwrap().phase, ShutdownPhase::Prepared);
     crate::lifecycle::commit_shutdown(&mut client, &ticket)
         .await

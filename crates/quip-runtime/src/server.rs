@@ -220,7 +220,9 @@ pub struct ServeOptions {
     /// The automatic probe's idle window instead of ten minutes.
     #[cfg(test)]
     pub(crate) auto_probe_idle: Option<Duration>,
-    /// An inventory swap's bounds instead of two minutes each.
+    /// How long busy chats may keep the engine from draining once a request
+    /// waits for an inventory swap, instead of two minutes. The swap still
+    /// waits two minutes for the requests in flight.
     #[cfg(test)]
     pub(crate) swap_wait: Option<Duration>,
     /// Model jobs download from this source instead of the catalog.

@@ -286,9 +286,10 @@ struct Inventory {
     /// pause before the next.
     failures: u32,
     /// How long busy chats may keep the engine from draining once a request
-    /// waits, before new requests wait for the swap; and how long the swap
-    /// waits for the requests in flight.
+    /// waits, before new requests wait for the swap.
     swap_wait: Duration,
+    /// How long the swap waits for the requests in flight.
+    drain_wait: Duration,
     /// The pause after the first swap whose generation did not start.
     failure_pause: Duration,
 }
@@ -305,6 +306,7 @@ impl Inventory {
             failed: None,
             failures: 0,
             swap_wait: SWITCH_MAX_WAIT,
+            drain_wait: SWITCH_MAX_WAIT,
             failure_pause: SWAP_FAILED_PAUSE,
         }
     }
@@ -316,6 +318,7 @@ impl Inventory {
             waiters: self.waiters,
             wanted_since: self.wanted_since,
             swap_wait: self.swap_wait,
+            drain_wait: self.drain_wait,
             failure_pause: self.failure_pause,
             ..Self::new()
         };
@@ -794,10 +797,20 @@ impl EngineRoutes {
         !served && self.inventory().added.iter().any(|row| row.id == model)
     }
 
-    /// Bound the swap's waits by `wait` instead of two minutes.
+    /// Let busy chats keep the engine from draining for `wait` once a
+    /// request waits, instead of two minutes. The swap still waits two
+    /// minutes for the requests in flight, far longer than a test waits for
+    /// what ends it early.
     #[cfg(test)]
     pub(crate) fn set_swap_wait(&self, wait: Duration) {
         self.inventory().swap_wait = wait;
+    }
+
+    /// Let the swap wait for the requests in flight for `wait` instead of
+    /// two minutes, for the launch tests, which run on Apple silicon only.
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn set_drain_wait(&self, wait: Duration) {
+        self.inventory().drain_wait = wait;
     }
 
     /// Ask the inventory swap that runs as the engine's transition to end
@@ -1231,7 +1244,7 @@ impl EngineController {
         {
             return Ok(SwapEnd::Unchanged);
         }
-        let wait = routes.inventory().swap_wait;
+        let wait = routes.inventory().drain_wait;
         let deadline = Instant::now() + wait;
         while routes.local_activity() != (0, 0) {
             // The requests that waited for an added model went away while
@@ -2115,6 +2128,7 @@ mod tests {
                 .unwrap();
             let routes = config.unwrap().engine_routes.clone().unwrap();
             routes.set_swap_wait(Duration::from_millis(300));
+            routes.set_drain_wait(Duration::from_millis(300));
             controller.refresh_inventory(paths).await;
             assert_eq!(listed(&routes), ["qwen4-abliterated"]);
             assert_eq!(routes.swap_check(), SwapCheck::None);
@@ -2255,8 +2269,15 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 waiting.abort();
             });
+            // The swap would wait two minutes for the request in flight and
+            // then end `Deferred`: `Unchanged` says the request that went
+            // away ended it.
             assert!(matches!(end.unwrap(), SwapEnd::Unchanged));
-            assert!(started.elapsed() < Duration::from_millis(300));
+            assert!(
+                started.elapsed() < SWITCH_MAX_WAIT / 2,
+                "{:?}",
+                started.elapsed()
+            );
             assert_eq!(fixture.generations(), before);
             assert_eq!(routes.swap_check(), SwapCheck::Waiting);
             let third = tokio::time::timeout(Duration::from_millis(100), async {
@@ -2318,8 +2339,14 @@ mod tests {
             });
             controller.ended_swap();
             assert!(stopped);
+            // The swap would wait two minutes for the request in flight and
+            // then end `Deferred`: `Unchanged` says the stop ended it.
             assert!(matches!(end.unwrap(), SwapEnd::Unchanged));
-            assert!(started.elapsed() < Duration::from_millis(300));
+            assert!(
+                started.elapsed() < SWITCH_MAX_WAIT / 2,
+                "{:?}",
+                started.elapsed()
+            );
             assert_eq!(fixture.generations(), before);
             assert!(routes.is_available());
             assert!(!waiting.is_finished());
