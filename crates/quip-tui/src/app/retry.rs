@@ -6,9 +6,8 @@
 use super::App;
 use quip_types::{
     ConversationNode, ModelRetry, ModelRetryStatus, NodeId, NodePayload, Run, RunId, RunState,
-    TimestampMs, TransientCause, memory_wait_label,
+    TimestampMs, TransientCause, TurnPhase, memory_wait_label,
 };
-use std::collections::HashSet;
 
 /// What upstream prints for its default `app.interrupt` binding. themes-keybindings
 /// replaces this with the keymap's text for that action.
@@ -120,9 +119,10 @@ impl App {
         }
     }
 
-    /// Follow a live History of the attached chat: a newly saved
-    /// interrupted reply of the attached run ends the stream it came from,
-    /// and the retry-end error moves below the run's newest attempt.
+    /// Follow a live History of the attached chat before it replaces
+    /// `self.nodes`: a newly saved interrupted reply of the attached run ends
+    /// the generating stream it came from, and the retry-end error moves
+    /// below the run's newest attempt.
     pub(super) fn observe_history(&mut self, nodes: &[ConversationNode], older: bool) {
         if older {
             return;
@@ -131,24 +131,47 @@ impl App {
         self.place_retry_end(nodes);
     }
 
-    /// The executor saves a failed or cut-off attempt and then clears its
-    /// stream. The client reads the branch before the run and its stream, so
-    /// the History holding the attempt can arrive while the client still
-    /// holds the stream it was cut from; drawn beside the saved reply, its
-    /// text showed twice until the next read. Any stream read before this
-    /// History is that attempt's, since a retried request starts only after
-    /// it, and one read after it comes later and replaces nothing saved.
+    /// The executor saves a failed or cut-off attempt before it publishes
+    /// the cleared stream. The client reads the branch before the run and
+    /// its stream, so the History holding the attempt can arrive while the
+    /// client still holds the generating stream it was cut from; drawn
+    /// beside the saved reply, its text showed twice until the next read.
+    ///
+    /// Only a generating stream draws text, so no other is dropped. Any
+    /// other phase keeps the dock's row and the running call: the worker
+    /// fetches a stream again only once the executor publishes a newer one,
+    /// and a capacity recovery saves its attempt and compacts without
+    /// clearing the stream. A generating stream held now is the attempt's,
+    /// read before the save or after it but before the cleared stream was
+    /// published; a retried request generates only after a backoff, and a
+    /// recovered one after a compaction, which one poll's reads do not span.
+    ///
+    /// Only nodes after the last one of the previous live page are new.
+    /// Nothing is new after an `/older` page, and another branch's tip is not
+    /// on this one, so the attempts they bring back end no stream.
     fn drop_saved_stream(&mut self, nodes: &[ConversationNode]) {
         let Some(run) = self.run.as_ref().map(|run| run.id) else {
             return;
         };
-        let known: HashSet<NodeId> = self.nodes.iter().map(|node| node.id).collect();
-        if nodes.iter().any(|node| {
-            !known.contains(&node.id)
-                && matches!(
-                    node.payload,
-                    NodePayload::InterruptedAssistant { run_id, .. } if run_id == run
-                )
+        if self.older
+            || self
+                .preview
+                .as_ref()
+                .is_none_or(|preview| preview.phase != TurnPhase::Generating)
+        {
+            return;
+        }
+        let Some(last) = self.nodes.last().map(|node| node.id) else {
+            return;
+        };
+        let Some(seen) = nodes.iter().position(|node| node.id == last) else {
+            return;
+        };
+        if nodes[seen + 1..].iter().any(|node| {
+            matches!(
+                node.payload,
+                NodePayload::InterruptedAssistant { run_id, .. } if run_id == run
+            )
         }) {
             self.preview = None;
         }
@@ -601,6 +624,19 @@ mod tests {
         assert!(reply.is_some() && notice > reply, "{rows:#?}");
     }
 
+    /// How many transcript rows read `text`.
+    fn shown(app: &mut App, text: &str) -> usize {
+        rows(app).iter().filter(|row| *row == text).count()
+    }
+
+    /// The user's prompt, saved before the run's attempts.
+    fn user_prompt(app: &App, text: &str) -> ConversationNode {
+        saved(
+            app,
+            NodePayload::Message(quip_types::Message::text(quip_types::Role::User, text)),
+        )
+    }
+
     /// The attempt's streamed reply as the client last read it.
     fn streamed(run: &Run, text: &str) -> TurnPreview {
         TurnPreview {
@@ -624,7 +660,6 @@ mod tests {
     #[test]
     fn a_saved_attempt_replaces_the_stream_it_was_cut_from() {
         const PARTIAL: &str = "Partial answer before the cut";
-        let shown = |app: &mut App, text: &str| rows(app).iter().filter(|row| *row == text).count();
         let mut app = attached();
         let run = running(&app);
         app.clock = at(SCHEDULED_AT);
@@ -681,6 +716,105 @@ mod tests {
         history(&mut app, &[prompt, cut]);
         assert_eq!(shown(&mut app, "The retried answer"), 1);
         assert_eq!(shown(&mut app, PARTIAL), 1);
+    }
+
+    #[test]
+    fn a_return_to_the_live_page_keeps_the_stream() {
+        const STREAM: &str = "The retried answer so far";
+        let mut app = attached();
+        let run = running(&app);
+        app.clock = at(SCHEDULED_AT);
+        let earlier = user_prompt(&app, "An earlier question");
+        let question = user_prompt(&app, "Answer it");
+        // The run saved a failed attempt and its retried request streams.
+        let first = attempt(&app, &run, "stream ended", Some(1));
+        history(&mut app, &[question.clone(), first.clone()]);
+        app.update(Update::Run(Some(retried(&run))));
+        app.update(Update::Preview(TurnPreview {
+            stream_id: "retry".into(),
+            revision: 7,
+            ..streamed(&run, STREAM)
+        }));
+        assert_eq!(shown(&mut app, STREAM), 1);
+        let live = app.preview.clone();
+
+        // `/older`, then `/latest`: the live page brings back the attempt
+        // saved before, which ends no stream the client holds.
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes: vec![earlier],
+            older: true,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        history(&mut app, &[question, first]);
+        assert_eq!(app.preview, live);
+        assert_eq!(shown(&mut app, STREAM), 1);
+    }
+
+    #[test]
+    fn a_saved_attempt_keeps_a_stream_that_draws_no_text() {
+        const PARTIAL: &str = "Partial answer before the cut";
+        let tool = quip_types::PreviewToolCall {
+            index: 0,
+            call_id: "call-1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"ls"}"#.into(),
+            arguments_offset: 0,
+        };
+        for phase in [
+            TurnPhase::Compacting,
+            TurnPhase::WaitingForModel,
+            TurnPhase::ExecutingTool,
+        ] {
+            let mut app = attached();
+            let run = running(&app);
+            app.clock = at(SCHEDULED_AT);
+            let question = user_prompt(&app, "Answer it");
+            history(&mut app, std::slice::from_ref(&question));
+            app.update(Update::Run(Some(run.clone())));
+            let partial = TurnPreview {
+                phase,
+                ..streamed(&run, PARTIAL)
+            };
+            let (row, preview) = match phase {
+                // Capacity recovery saves the partial and compacts without
+                // clearing the stream first.
+                TurnPhase::Compacting => ("Auto-compacting... (esc to cancel)", partial),
+                TurnPhase::WaitingForModel => (
+                    "Queued (2 ahead)… (0s · escape to interrupt)",
+                    TurnPreview {
+                        text: String::new(),
+                        wait: Some(quip_types::TurnWait::Queued { ahead: 2 }),
+                        ..partial
+                    },
+                ),
+                // A call whose effect is uncertain saves a note to reconcile.
+                _ => (
+                    "Working",
+                    TurnPreview {
+                        text: String::new(),
+                        tools: vec![tool.clone()],
+                        ..partial
+                    },
+                ),
+            };
+            app.update(Update::Preview(preview.clone()));
+            assert!(progress_text(&mut app).unwrap().ends_with(row), "{row}");
+
+            // A poll read the branch before the save, and the stream after
+            // it: the History bringing the attempt arrives last.
+            let mut cut = attempt(&app, &run, "stream ended", Some(1));
+            let NodePayload::InterruptedAssistant { content, .. } = &mut cut.payload else {
+                unreachable!()
+            };
+            content.push(quip_types::ContentBlock::text(PARTIAL));
+            history(&mut app, &[question, cut]);
+            assert_eq!(app.preview.as_ref(), Some(&preview), "{row}");
+            assert!(progress_text(&mut app).unwrap().ends_with(row), "{row}");
+            assert_eq!(shown(&mut app, PARTIAL), 1, "{row}");
+        }
     }
 
     #[test]
