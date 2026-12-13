@@ -139,13 +139,15 @@ impl TranscriptSearch {
     /// Types `ch` at the end of the query.
     pub fn push(&mut self, ch: char) {
         self.search
-            .key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            .key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), None);
     }
 
     /// Deletes the query's last character.
     pub fn pop(&mut self) {
-        self.search
-            .key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        self.search.key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            Some(crate::keymap::Action::TuiEditorDeleteCharBackward),
+        );
     }
 
     /// Searches `rows` as a frame does: the index is rebuilt only when the

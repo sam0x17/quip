@@ -1,4 +1,5 @@
 use super::{Action, App, Picker, TreeMutation, truncate};
+use crate::keymap::{Action::*, Keymap, actions::Context, order};
 use crate::{editor::Editor, network::SummaryUpdate, palette::role, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
@@ -37,7 +38,12 @@ pub(super) enum Progress {
 }
 
 impl Summary {
-    pub(super) fn rows(&self, width: u16, height: u16) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+    pub(super) fn rows(
+        &self,
+        width: u16,
+        height: u16,
+        keys: &Keymap,
+    ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
         let width = usize::from(width);
         let rule = || Line::styled("─".repeat(width), role("border"));
         let line = |text: &str, style| Line::styled(truncate(text, width, ""), style);
@@ -61,7 +67,16 @@ impl Summary {
                 }
                 lines.extend([
                     Line::raw(""),
-                    line(" ↑↓ navigate  enter select  escape/ctrl+c cancel", muted),
+                    line(
+                        &format!(
+                            " {}/{} navigate  {} select  {} cancel",
+                            keys.text(TuiSelectUp),
+                            keys.text(TuiSelectDown),
+                            keys.text(TuiSelectConfirm),
+                            keys.text(TuiSelectCancel)
+                        ),
+                        muted,
+                    ),
                 ]);
                 None
             }
@@ -79,7 +94,16 @@ impl Summary {
                 lines.extend([
                     rule(),
                     Line::raw(""),
-                    line(" enter submit  shift+enter newline  escape/ctrl+c cancel  ctrl+g external editor", muted),
+                    line(
+                        &format!(
+                            " {} submit  {} newline  {} cancel  {} external editor",
+                            keys.text(TuiInputSubmit),
+                            keys.text(TuiInputNewLine),
+                            keys.text(TuiSelectCancel),
+                            keys.text(AppEditorExternal)
+                        ),
+                        muted,
+                    ),
                 ]);
                 Some(cursor)
             }
@@ -96,33 +120,43 @@ impl Summary {
         }
     }
 
-    pub(super) fn progress(&self) -> Option<&'static str> {
+    fn progress(&self, keys: &Keymap) -> Option<Cow<'static, str>> {
+        let working = |message: &'static str| match keys.text(AppInterrupt) {
+            "" => Cow::Borrowed(message),
+            interrupt => Cow::Owned(format!("{message} ({interrupt} to cancel)")),
+        };
         match self {
             Self::Running {
                 progress: Progress::Opening,
                 ..
-            } => Some("Opening selected history..."),
+            } => Some(Cow::Borrowed("Opening selected history...")),
             Self::Running {
                 progress: Progress::Reconnecting,
                 cancelling: true,
                 ..
-            } => Some("Reconnecting to cancel branch summarization..."),
+            } => Some(Cow::Borrowed(
+                "Reconnecting to cancel branch summarization...",
+            )),
             Self::Running {
                 progress: Progress::Reconnecting,
                 ..
-            } => Some("Reconnecting to branch summarization... (esc to cancel)"),
+            } => Some(working("Reconnecting to branch summarization...")),
             Self::Running {
                 cancelling: true, ..
-            } => Some("Cancelling branch summarization..."),
-            Self::Running { .. } => Some("Summarizing branch... (esc to cancel)"),
+            } => Some(Cow::Borrowed("Cancelling branch summarization...")),
+            Self::Running { .. } => Some(working("Summarizing branch...")),
             _ => None,
         }
     }
 }
 
 impl Picker {
-    pub(in crate::app) fn summary_progress(&self) -> Option<&'static str> {
-        self.summary.as_ref().and_then(Summary::progress)
+    pub(in crate::app) fn summary_running(&self) -> bool {
+        matches!(self.summary, Some(Summary::Running { .. }))
+    }
+
+    pub(in crate::app) fn summary_progress(&self, keys: &Keymap) -> Option<Cow<'static, str>> {
+        self.summary.as_ref()?.progress(keys)
     }
 
     pub(in crate::app) fn summary_editor(&self) -> Option<&Editor> {
@@ -152,26 +186,35 @@ impl App {
         let Some(summary) = tree.summary.as_mut() else {
             return;
         };
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let cancel =
+            self.keymap.matches(TuiSelectCancel, &key) || self.keymap.matches(AppClear, &key);
+        let plain = key.modifiers == KeyModifiers::NONE;
+        let selection = self
+            .keymap
+            .first_match(order::SELECT, &key)
+            .or_else(|| match key.code {
+                KeyCode::Char('k') if plain => Some(TuiSelectUp),
+                KeyCode::Char('j') if plain => Some(TuiSelectDown),
+                KeyCode::Char('\n') if plain && !self.keymap.configured(TuiSelectConfirm) => {
+                    Some(TuiSelectConfirm)
+                }
+                _ => None,
+            });
         match summary {
-            Summary::Choice { target, selected } => match key.code {
-                KeyCode::Esc => {
+            Summary::Choice { target, selected } => match selection {
+                _ if cancel => {
                     let target = *target;
                     tree.restore_summary_selection(target);
                 }
-                KeyCode::Up | KeyCode::Char('k') if !control && !alt => {
-                    *selected = selected.saturating_sub(1)
-                }
-                KeyCode::Down | KeyCode::Char('j') if !control && !alt => {
-                    *selected = (*selected + 1).min(CHOICES.len() - 1)
-                }
-                KeyCode::Char('o') if control && !alt => {
+                Some(TuiSelectUp) => *selected = selected.saturating_sub(1),
+                Some(TuiSelectDown) => *selected = (*selected + 1).min(CHOICES.len() - 1),
+                Some(TuiSelectPageUp) => *selected = 0,
+                Some(TuiSelectPageDown) => *selected = CHOICES.len() - 1,
+                None if self.keymap.matches(AppToolsExpand, &key) => {
                     self.tools = !self.tools;
                     self.transcript.set_visibility(self.thinking, self.tools);
                 }
-                KeyCode::Enter | KeyCode::Char('\n') => {
+                Some(TuiSelectConfirm) => {
                     let target = *target;
                     match *selected {
                         0 => {
@@ -195,57 +238,40 @@ impl App {
                 }
                 _ => {}
             },
-            Summary::Custom { target, editor } => match key.code {
-                KeyCode::Esc => {
-                    tree.summary = Some(Summary::Choice {
-                        target: *target,
-                        selected: 0,
-                    })
-                }
-                KeyCode::Enter if shift => {
-                    if editor.text().len() < MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES {
-                        let _ = editor.insert("\n");
+            Summary::Custom { target, editor } => {
+                let action = self.keymap.first_enabled(order::CHAT, &key, |action| {
+                    action == AppEditorExternal
+                        || matches!(action.info().context, Context::Editor | Context::Input)
+                });
+                match action {
+                    _ if cancel => {
+                        tree.summary = Some(Summary::Choice {
+                            target: *target,
+                            selected: 0,
+                        })
                     }
-                }
-                KeyCode::Enter => {
-                    let target = *target;
-                    let instructions = editor.text().trim();
-                    let instructions = (!instructions.is_empty()).then(|| instructions.to_owned());
-                    self.start_branch_summary(target, instructions, actions);
-                }
-                KeyCode::Char('g') if control && !alt => self.input.edit_external = true,
-                KeyCode::Char('j') if control && !alt => {
-                    if editor.text().len() < MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES {
-                        let _ = editor.insert("\n");
+                    Some(TuiInputSubmit) => {
+                        let target = *target;
+                        let instructions = editor.text().trim();
+                        let instructions =
+                            (!instructions.is_empty()).then(|| instructions.to_owned());
+                        self.start_branch_summary(target, instructions, actions);
                     }
+                    Some(AppEditorExternal) => self.input.edit_external = true,
+                    _ => super::super::input::edit_bounded(
+                        editor,
+                        key,
+                        action,
+                        MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES,
+                    ),
                 }
-                KeyCode::Char('a') if control && !alt => editor.home(),
-                KeyCode::Char('e') if control && !alt => editor.end(),
-                KeyCode::Char('u') if control && !alt => editor.clear(),
-                KeyCode::Up => editor.navigate_up(editor.layout_width()),
-                KeyCode::Down => editor.navigate_down(editor.layout_width()),
-                KeyCode::Left => editor.left(),
-                KeyCode::Right => editor.right(),
-                KeyCode::Home => editor.home(),
-                KeyCode::End => editor.end(),
-                KeyCode::Backspace => editor.backspace(),
-                KeyCode::Delete => editor.delete(),
-                KeyCode::Char(ch)
-                    if !control
-                        && !alt
-                        && editor.text().len() + ch.len_utf8()
-                            <= MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES =>
-                {
-                    let _ = editor.type_character(ch);
-                }
-                _ => {}
-            },
+            }
             Summary::Running {
                 id,
                 progress,
                 cancelling,
                 ..
-            } if key.code == KeyCode::Esc
+            } if (cancel || self.keymap.matches(AppInterrupt, &key))
                 && !*cancelling
                 && !matches!(progress, Progress::Opening) =>
             {

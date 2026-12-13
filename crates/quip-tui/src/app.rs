@@ -23,7 +23,6 @@ mod golden;
 mod images;
 mod input;
 mod interrupt;
-mod keys;
 #[cfg(test)]
 mod links_tests;
 pub(crate) mod listing;
@@ -56,7 +55,7 @@ use crate::{
     Launch, LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES},
     external_editor, goal,
-    keymap::{Keymap, Platform},
+    keymap::{Action as KeyAction, Keymap, Platform},
     network::{self, Action, PickerRow, Update},
     palette::Probe,
     presentation,
@@ -68,7 +67,9 @@ use crate::{
     },
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
+#[cfg(test)]
+use crossterm::event::{KeyCode, KeyModifiers};
 use frame_trace::Cause;
 use futures_util::StreamExt;
 use quip_runtime::{RuntimePaths, prompt::UserPrompt};
@@ -167,7 +168,7 @@ pub(crate) async fn run(
     // on resume. A file theme shows at once; the system theme is solved when the terminal
     // reports its colors.
     let platform = Platform::detect();
-    app.keymap = Keymap::defaults(platform);
+    app.set_keymap(Keymap::defaults(platform));
     // The settings read before the terminal changed name the theme and the saved
     // `theme_paths`; settings that cannot be read load the theme directories and flags only.
     let saved = startup_settings
@@ -180,8 +181,8 @@ pub(crate) async fn run(
     let setting = saved.and_then(|snapshot| snapshot.draft.appearance.theme.clone());
     let mut registry = Registry::default();
     if let Some(loaded) = loaded {
+        app.client_resources = reload::presentation_resources(&loaded);
         app.apply_keybindings(loaded.keybindings);
-        app.client_resources = reload::theme_resources(&loaded.themes);
         registry = loaded.themes;
         app.theme_paths = loaded.theme_paths;
     }
@@ -260,11 +261,11 @@ pub(crate) async fn run(
                         Ok(pasted) => {
                             app.status.clear();
                             if !app.finish_paste(read.target, pasted) {
-                                app.attachments.discard_submits();
+                                app.attachments.discard_submits(&app.keymap);
                             }
                         }
                         Err(error) => {
-                            app.attachments.discard_submits();
+                            app.attachments.discard_submits(&app.keymap);
                             if let Some(text) = read.dropped_text { app.insert(&text); }
                             app.status = safe_text(&error);
                         }
@@ -721,16 +722,12 @@ struct App {
     theme_paths: Vec<PathBuf>,
     /// Set when the terminal's colors should be asked for again, as `/reload` does.
     query_colors: bool,
-    /// The keybinding actions and their keys. Key handling and the header's
-    /// `[Keybinding issues]` read these next; until then the app only holds them.
-    #[allow(dead_code)]
+    /// The effective client bindings and their display labels.
     keymap: Keymap,
-    /// The keybinding file the keymap came from.
-    #[allow(dead_code)]
+    /// The keybinding file read on the last attempt, even if parsing failed.
     keybinding_file: Option<PathBuf>,
     /// What is wrong with the keybinding file, without its path: `keybinding_file` heads the
     /// list wherever it is shown.
-    #[allow(dead_code)]
     keybinding_issues: Vec<String>,
 }
 
@@ -864,12 +861,20 @@ impl Default for App {
 }
 
 impl App {
+    fn set_keymap(&mut self, keymap: Keymap) {
+        self.transcript.set_hints(&keymap.hints);
+        if let Some(search) = &mut self.search {
+            search.set_labels(&keymap);
+        }
+        self.keymap = keymap;
+    }
+
     /// Use a freshly read keybinding file. A file that cannot be read keeps the current keymap
     /// (the platform's defaults at startup) and becomes the last issue.
     fn apply_keybindings(&mut self, loaded: presentation::Keybindings) {
         let mut issues = loaded.issues;
         match loaded.keymap {
-            Ok(keymap) => self.keymap = keymap,
+            Ok(keymap) => self.set_keymap(keymap),
             Err(error) => issues.push(error),
         }
         self.keybinding_file = loaded.path;
@@ -1094,7 +1099,17 @@ impl App {
     /// The themes, terminal appearance and theme setting in use that the settings panel's
     /// Appearance page shows.
     fn settings_themes(&self) -> settings::Themes {
+        let mut keybindings = self.keybinding_file.as_deref().map_or_else(
+            || "defaults".to_owned(),
+            |path| render::short_path(&path.to_string_lossy()),
+        );
+        match self.keybinding_issues.len() {
+            0 => {}
+            1 => keybindings.push_str(" (1 issue)"),
+            count => keybindings.push_str(&format!(" ({count} issues)")),
+        }
         settings::Themes {
+            keybindings,
             names: self
                 .theme
                 .registry()
@@ -1188,9 +1203,7 @@ impl App {
 
     fn event(&mut self, event: Event, actions: &mpsc::Sender<Action>) -> (bool, bool) {
         if let Event::Key(key) = &event
-            && key.kind != KeyEventKind::Release
-            && key.modifiers == KeyModifiers::CONTROL
-            && key.code == KeyCode::Char('z')
+            && self.keymap.matches(KeyAction::AppSuspend, key)
         {
             self.input.close_hint_until = None;
             self.input.suspend = true;
@@ -1198,9 +1211,8 @@ impl App {
             return (false, true);
         }
         if self.attachments.reading && matches!(event, Event::Key(_) | Event::Paste(_)) {
-            let cancel = matches!(&event, Event::Key(key) if key.kind != KeyEventKind::Release
-                && (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c')
-                    && key.modifiers == KeyModifiers::CONTROL)));
+            let cancel = matches!(&event, Event::Key(key)
+                if self.keymap.matches(KeyAction::TuiSelectCancel, key));
             if !cancel {
                 if let Err(error) = self.attachments.queue(event) {
                     self.status = error.into();
@@ -1209,7 +1221,8 @@ impl App {
             }
             self.attachments.cancel();
             self.status = "Paste cancelled.".into();
-            if matches!(&event, Event::Key(key) if key.code == KeyCode::Esc) {
+            // A shared cancel/clear binding still clears the editor and arms double-press exit.
+            if !matches!(&event, Event::Key(key) if self.keymap.matches(KeyAction::AppClear, key)) {
                 return (false, true);
             }
         }
@@ -1270,7 +1283,7 @@ impl App {
                 } else if self.mcp_takes_paste() || self.reload_shown() {
                     // The `/mcp` manager and the reload box ignore it.
                 } else if let Some(tree) = &mut self.tree
-                    && tree.summary_progress().is_none()
+                    && !tree.summary_running()
                 {
                     tree.paste(&text);
                 } else if self.screen == Screen::Chat
@@ -1959,7 +1972,7 @@ impl App {
                     } else {
                         self.editor.record_history(&text);
                         self.status
-                            .push_str(" Previous prompt kept in input history (Alt-Up).");
+                            .push_str(" Previous prompt kept in input history.");
                     }
                 }
             }
@@ -2191,12 +2204,7 @@ impl App {
     fn save_draft(&mut self) -> bool {
         if let Some(session) = &self.session {
             let text = self.editor.text();
-            let opens_chat = matches!(text.split_whitespace().next(), Some("/new" | "/resume"))
-                && !UserPrompt::starts_with_attachment(
-                    text.trim_start(),
-                    &self.attachments.selected(session.id, text),
-                );
-            if text.is_empty() || opens_chat {
+            if text.is_empty() {
                 self.drafts.remove(&session.id);
                 self.attachments.forget(session.id);
                 return true;
@@ -2224,7 +2232,7 @@ impl App {
             return;
         }
         if self.screen == Screen::Picker
-            && self.editor.text().len().saturating_add(text.len()) > 1024
+            && self.editor.text().len().saturating_add(text.len()) > picker::INPUT_LIMIT
         {
             self.status = "Search query exceeds 1024 bytes; paste was not inserted.".into();
             return;
@@ -2239,6 +2247,17 @@ impl App {
     }
 
     fn send(&mut self, actions: &mpsc::Sender<Action>, action: Action) -> bool {
+        self.send_with_command(actions, action, None)
+    }
+
+    /// Only a submitted switch command consumes the draft. A shortcut can
+    /// switch chats while the editor holds an unfinished command.
+    fn send_with_command(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        action: Action,
+        command: Option<&str>,
+    ) -> bool {
         // An import attaches the chat it makes, so it saves the draft and
         // holds typing like any other switch.
         let switching = matches!(
@@ -2250,7 +2269,8 @@ impl App {
                 | Action::CommitImport
                 | Action::AnswerDirectory { .. }
         );
-        if switching && self.screen == Screen::Chat && !self.save_draft() {
+        let submitted = command.is_some_and(|text| self.editor.text().trim_start() == text);
+        if switching && self.screen == Screen::Chat && !submitted && !self.save_draft() {
             return false;
         }
         if !matches!(action, Action::Delete { .. }) {
@@ -2259,6 +2279,10 @@ impl App {
         }
         match actions.try_send(action) {
             Ok(()) => {
+                if submitted && let Some(session) = &self.session {
+                    self.drafts.remove(&session.id);
+                    self.attachments.forget(session.id);
+                }
                 self.switching |= switching;
                 true
             }
@@ -2410,6 +2434,23 @@ impl App {
         }
     }
 
+    fn new_chat(&mut self, actions: &mpsc::Sender<Action>, command: Option<&str>) -> bool {
+        let cwd = match self.session.as_ref() {
+            // Where the chat runs, as the upstream runtime directory after
+            // "Continue in".
+            Some(session) => PathBuf::from(session.effective_cwd()),
+            None => match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    self.status = format!("Current project directory is unavailable: {error}");
+                    return false;
+                }
+            },
+        };
+        self.pending = self.send_with_command(actions, Action::New { cwd, prompt: None }, command);
+        self.pending
+    }
+
     fn command(&mut self, text: &str, actions: &mpsc::Sender<Action>) -> bool {
         let (command, argument) = text
             .split_once(char::is_whitespace)
@@ -2546,7 +2587,8 @@ impl App {
             "/help" | "/hotkeys" => {
                 self.status.clear();
                 self.scroll.scroll_to_end();
-                self.transcript.show_hotkeys(self.fullscreen);
+                self.transcript
+                    .show_hotkeys(self.keymap.hotkeys(self.fullscreen));
             }
             "/copy" if argument.is_empty() => {
                 if !self.copy_last_assistant(actions, false) {
@@ -2590,27 +2632,20 @@ impl App {
                 }
             }
             "/new" => {
-                let cwd = match self.session.as_ref() {
-                    // Where the chat runs, as the upstream runtime directory after
-                    // "Continue in".
-                    Some(session) => PathBuf::from(session.effective_cwd()),
-                    None => match std::env::current_dir() {
-                        Ok(cwd) => cwd,
-                        Err(error) => {
-                            self.status =
-                                format!("Current project directory is unavailable: {error}");
-                            return false;
-                        }
-                    },
-                };
-                self.pending = self.send(actions, Action::New { cwd, prompt: None });
+                if !self.new_chat(actions, Some(text)) {
+                    return false;
+                }
             }
             "/resume" if argument.is_empty() => {
-                self.send(actions, Action::Picker);
+                if !self.send_with_command(actions, Action::Picker, Some(text)) {
+                    return false;
+                }
             }
             "/resume" => match argument.parse() {
                 Ok(id) => {
-                    self.send(actions, Action::Attach(id));
+                    if !self.send_with_command(actions, Action::Attach(id), Some(text)) {
+                        return false;
+                    }
                 }
                 Err(_) => {
                     self.status = "Expected a session ID. /resume opens the picker.".into();
@@ -4790,7 +4825,7 @@ mod tests {
         app.editor.set_text("discard draft").unwrap();
         let (tx, mut rx) = mpsc::channel(2);
         let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let hint = "Press Ctrl+C again to close";
+        let hint = "Press ctrl+c again to close";
         app.status = "Current task status".into();
         assert!(!app.key(ctrl_c, &tx));
         assert!(app.editor.is_empty());
@@ -4943,11 +4978,7 @@ mod tests {
         // The upstream wording for Ctrl+X, which copies a fullscreen selection
         // while copy on select is off.
         assert!(table.contains("Copy selection or last assistant message"));
-        let alt_o = if cfg!(target_os = "macos") {
-            "Option+O"
-        } else {
-            "Alt+O"
-        };
+        let alt_o = app.keymap.display(crate::keymap::Action::AppItemsInspect);
         assert!(table.contains(alt_o) && table.contains("Inspect items"));
 
         let mut app = attached();
@@ -6093,7 +6124,7 @@ mod tests {
         app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
         assert_eq!(app.scroll.top(), 80);
         app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
-        // Ctrl+PageUp still pages the draft, and regular mode keeps its step.
+        // Ctrl+PageUp pages the draft. In regular mode plain PageUp does too.
         app.editor.set_text("1\n2\n3\n4\n5\n6\n7").unwrap();
         redraw(&mut app, &mut terminal);
         let top = app.scroll.top();
@@ -6101,12 +6132,13 @@ mod tests {
         assert_eq!(app.scroll.top(), top);
         assert!(app.editor.cursor() < app.editor.text().len());
         app.fullscreen = false;
-        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
-        assert_eq!(app.scroll.top(), top - 12);
         let cursor = app.editor.cursor();
-        app.key(key(KeyCode::Up, KeyModifiers::CONTROL), &tx);
-        assert_eq!(app.scroll.top(), top - 12);
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        assert_eq!(app.scroll.top(), top);
         assert!(app.editor.cursor() < cursor);
+        let cursor = app.editor.cursor();
+        app.key(key(KeyCode::Down, KeyModifiers::CONTROL), &tx);
+        assert_eq!((app.scroll.top(), app.editor.cursor()), (top, cursor));
     }
 
     #[test]

@@ -173,6 +173,28 @@ fn key_values_in_files_match_upstream() {
 }
 
 #[test]
+fn generated_hotkey_tables_match_the_captured_defaults_and_overrides() {
+    for (name, platform) in platforms().into_iter().take(2) {
+        let expected = &oracle()["hotkeys"][name];
+        assert_eq!(
+            Keymap::defaults(platform).upstream_hotkeys(),
+            expected["defaults"],
+            "{name}"
+        );
+        let fixture = array(&oracle()["files"][name])
+            .iter()
+            .find(|case| case["label"] == "fixture")
+            .unwrap();
+        let parsed = file::parse(fixture["source"].as_str().unwrap(), Format::Json).unwrap();
+        assert_eq!(
+            Keymap::new(platform, parsed.overrides).upstream_hotkeys(),
+            expected["fixture"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn keybinding_files_resolve_as_upstream_does() {
     for (name, platform) in platforms() {
         let defaults = array(&oracle()["keybindings"][name]);

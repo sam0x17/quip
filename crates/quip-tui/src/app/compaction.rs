@@ -10,12 +10,13 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn progress(&self) -> &'static str {
+    pub(super) fn progress(&self, hints: &crate::keymap::Hints) -> String {
+        let cancel = || hints.instruction(crate::keymap::Action::AppInterrupt, "cancel");
         match (self.reconnecting, self.cancelling) {
-            (true, true) => "Reconnecting to cancel compaction...",
-            (true, false) => "Reconnecting to compaction... (esc to cancel)",
-            (false, true) => "Cancelling compaction...",
-            (false, false) => "Compacting context... (esc to cancel)",
+            (true, true) => "Reconnecting to cancel compaction...".into(),
+            (true, false) => format!("Reconnecting to compaction...{}", cancel()),
+            (false, true) => "Cancelling compaction...".into(),
+            (false, false) => format!("Compacting context...{}", cancel()),
         }
     }
 }

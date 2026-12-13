@@ -208,6 +208,32 @@ fn the_window_centers_on_the_selection_and_counts_rows_when_it_scrolls() {
 }
 
 #[test]
+fn a_rebound_list_updates_the_frame_and_skips_unbound_actions() {
+    let mut list = SelectList::menu(vec![
+        SelectItem::new("a", "", ""),
+        SelectItem::new("b", "", ""),
+    ]);
+    let keys = Keymap::test_bindings(&[
+        (TuiSelectDown, "f1"),
+        (TuiSelectConfirm, "f2"),
+        (TuiSelectCancel, ""),
+    ]);
+    for code in [KeyCode::Down, KeyCode::Enter, KeyCode::Esc] {
+        assert_eq!(list.key_with(key(code), &keys), ListKey::Ignored);
+    }
+    assert_eq!(list.selected_index(), 0);
+    assert_eq!(list.key_with(key(KeyCode::F(1)), &keys), ListKey::Moved);
+    assert_eq!(list.selected_index(), 1);
+    assert_eq!(list.key_with(key(KeyCode::F(2)), &keys), ListKey::Confirm);
+    let lines = Frame::menu("servers", &list, "", "manage", "close", &keys).render(70);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.to_string().trim() == "f2 manage")
+    );
+}
+
+#[test]
 fn list_keys_wrap_page_and_report_confirm_and_cancel() {
     let many: Vec<_> = (0..15)
         .map(|index| SelectItem::new(format!("v{index}"), format!("item{index}"), ""))
@@ -327,9 +353,16 @@ fn a_frame_draws_menus_loading_and_status_screens() {
         ("off", "off", "disabled · direct · global"),
     ]));
     list.select_value("notes");
-    let menu = Frame::menu("MCP servers", &list, "unused", "manage", "close")
-        .with_details(vec!["Saved to /tmp/settings.toml.".into()])
-        .with_error(Some("config: bad key\nsecond".into()));
+    let menu = Frame::menu(
+        "MCP servers",
+        &list,
+        "unused",
+        "manage",
+        "close",
+        &Keymap::defaults(Default::default()),
+    )
+    .with_details(vec!["Saved to /tmp/settings.toml.".into()])
+    .with_error(Some("config: bad key\nsecond".into()));
     let rule = |width: usize| "─".repeat(width);
     assert_eq!(
         plain(&menu.render(60)),
@@ -374,6 +407,7 @@ fn a_frame_draws_menus_loading_and_status_screens() {
         "The server offers no tools.",
         "back",
         "back",
+        &Keymap::defaults(Default::default()),
     );
     assert_eq!(
         plain(&tools.render(60)),
@@ -392,7 +426,7 @@ fn a_frame_draws_menus_loading_and_status_screens() {
         [&rule(30), " MCP servers", "", " Loading…", "", &rule(30)]
     );
     let status = Frame {
-        footer: vec![Hint::cancel("cancel")],
+        footer: vec![Hint::new("escape/ctrl+c", "cancel")],
         ..Frame::new("MCP sign-in", Body::Text("Waiting for the browser…"))
     };
     assert_eq!(
@@ -412,10 +446,17 @@ fn a_frame_draws_menus_loading_and_status_screens() {
 #[test]
 fn frame_styles_follow_the_reference_and_footer_separators_keep_the_default_color() {
     let list = servers();
-    let lines = Frame::menu("Title \u{1b}[31mred", &list, "", "manage", "close")
-        .with_details(vec!["detail".into()])
-        .with_error(Some("failure".into()))
-        .render(60);
+    let lines = Frame::menu(
+        "Title \u{1b}[31mred",
+        &list,
+        "",
+        "manage",
+        "close",
+        &Keymap::defaults(Default::default()),
+    )
+    .with_details(vec!["detail".into()])
+    .with_error(Some("failure".into()))
+    .render(60);
     let accent = role("accent");
     assert_eq!(lines[0].style, accent);
     assert_eq!(lines[1].to_string().trim_end(), " Title red");
@@ -447,10 +488,16 @@ fn frame_styles_follow_the_reference_and_footer_separators_keep_the_default_colo
     );
     // The fallback palette draws `dim` and `muted` alike, so check the
     // spans before wrapping merges them.
-    let spans: Vec<_> = hint_spans(&[Hint::confirm("manage"), Hint::cancel("close")], " • ")
-        .into_iter()
-        .map(|span| (span.content.into_owned(), span.style))
-        .collect();
+    let spans: Vec<_> = hint_spans(
+        &[
+            Hint::new("enter", "manage"),
+            Hint::new("escape/ctrl+c", "close"),
+        ],
+        " • ",
+    )
+    .into_iter()
+    .map(|span| (span.content.into_owned(), span.style))
+    .collect();
     assert_eq!(
         spans,
         [
@@ -470,7 +517,14 @@ fn a_frame_list_shrinks_to_the_rows_it_is_given_but_keeps_one_item() {
         .map(|index| SelectItem::new(format!("v{index}"), format!("item{index}"), ""))
         .collect();
     let list = SelectList::menu(many);
-    let frame = Frame::menu("MCP servers", &list, "", "manage", "close");
+    let frame = Frame::menu(
+        "MCP servers",
+        &list,
+        "",
+        "manage",
+        "close",
+        &Keymap::defaults(Default::default()),
+    );
     // Rule, title, blank, then the list, blank, footer and rule.
     assert_eq!(frame.render(60).len(), 3 + 13 + 3);
     let fitted = frame.render_within(60, 12);
@@ -484,7 +538,14 @@ fn a_frame_list_shrinks_to_the_rows_it_is_given_but_keeps_one_item() {
         "one item and its position stay visible"
     );
     let short = SelectList::menu(items(&[("a", "a", ""), ("b", "b", "")]));
-    let fits = Frame::menu("MCP servers", &short, "", "manage", "close");
+    let fits = Frame::menu(
+        "MCP servers",
+        &short,
+        "",
+        "manage",
+        "close",
+        &Keymap::defaults(Default::default()),
+    );
     assert_eq!(fits.render_within(60, 8), fits.render(60));
 }
 

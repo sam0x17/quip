@@ -15,7 +15,7 @@
 
  ⠋ Running cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
 
- ⠋ Working
+ ⠋ Working (escape to interrupt)
 
 ────────────────────────────────────────────────────────────────────────────────
 

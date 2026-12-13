@@ -8,6 +8,7 @@ use super::{App, Screen};
 use crate::{
     agents,
     goal::{card_status, status_label},
+    keymap::{Action::*, Hints},
     links::{self, RowLinks},
     palette::{editor_border, logo, role},
     row_source::RowSource,
@@ -22,17 +23,12 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::{
-    borrow::Cow,
     collections::HashMap,
     path::Path,
     time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-/// Upstream 1.8.0 `scrollToEndIndicator`, centered on the last transcript row while
-/// a scrolled fullscreen view is not following new output.
-const JUMP_TO_LATEST: &str = " ↓ Jump to latest message · Ctrl+End ";
 
 /// The streaming reply's rows: its prompt mark, each call's ID with the first of its rows,
 /// and where each row's text comes from.
@@ -217,7 +213,13 @@ impl App {
         if self.fullscreen && !self.scroll.following() && document_height > 0 {
             let row = area.y + document_height - 1;
             let right = area.right() - u16::from(scrollbar);
-            self.view.jump_button = jump_button(frame.buffer_mut(), area, row, right);
+            self.view.jump_button = jump_button(
+                frame.buffer_mut(),
+                area,
+                row,
+                right,
+                self.keymap.display(TuiAltScreenBottom),
+            );
         }
         if dock_height > 0 {
             let dock_y = area.y + document_height;
@@ -415,7 +417,13 @@ impl App {
                     view.lines.first().map(String::as_str).unwrap_or_default()
                 )),
                 Line::raw(""),
-                super::settings::input_hint(role("muted")),
+                super::settings::hint(
+                    &[
+                        (self.keymap.text(TuiInputSubmit), "submit"),
+                        (self.keymap.text(TuiSelectCancel), "cancel"),
+                    ],
+                    role("muted"),
+                ),
                 Line::raw(""),
             ];
             if visible_status(&self.status) {
@@ -431,8 +439,8 @@ impl App {
             };
         }
         let prompt = match (&self.directory_prompt, &self.import_prompt) {
-            (Some(prompt), _) => Some(prompt.rows(width)),
-            (None, Some(prompt)) => Some(prompt.rows(width)),
+            (Some(prompt), _) => Some(prompt.rows(width, &self.keymap)),
+            (None, Some(prompt)) => Some(prompt.rows(width, &self.keymap)),
             (None, None) => None,
         };
         if let Some(rows) = prompt {
@@ -455,10 +463,13 @@ impl App {
                 .filter(|state| state.session_id == session.id)
                 .and_then(|state| state.preferences.context_tokens),
         });
-        if let Some(body) =
-            self.probe
-                .rows(width, height.saturating_sub(5), self.spinner(), open_chat)
-        {
+        if let Some(body) = self.probe.rows(
+            width,
+            height.saturating_sub(5),
+            self.spinner(),
+            open_chat,
+            &self.keymap,
+        ) {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(
@@ -527,8 +538,13 @@ impl App {
         }
         if let Some(modal) = &mut self.settings {
             let border = role("border");
-            let (body, cursor) =
-                modal.rows(width, height.saturating_sub(5), logo()[0], role("muted"));
+            let (body, cursor) = modal.rows_with(
+                width,
+                height.saturating_sub(5),
+                logo()[0],
+                role("muted"),
+                &self.keymap,
+            );
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(body);
             dock.push(rule(width, border));
@@ -543,9 +559,9 @@ impl App {
             };
         }
         if let Some(tree) = &mut self.tree
-            && tree.summary_progress().is_none()
+            && !tree.summary_running()
         {
-            let (mut dock, cursor) = tree.rows(width, height);
+            let (mut dock, cursor) = tree.rows(width, height, &self.keymap);
             dock.extend(self.footer(width));
             return Surface {
                 document,
@@ -568,41 +584,41 @@ impl App {
         let mut dock = vec![Line::raw("")];
         // The upstream status indicator: manual compaction, a retry's backoff, then
         // automatic compaction or plain work.
+        let hints = &self.keymap.hints;
         let progress = self
             .connection_progress()
-            .map(|(spinner, message)| (spinner, Cow::Owned(message)))
             .or_else(|| {
                 self.compaction
                     .as_ref()
-                    .map(|state| ("accent", Cow::Borrowed(state.progress())))
+                    .map(|state| ("accent", state.progress(hints)))
             })
             .or_else(|| {
                 self.retry_progress()
-                    .map(|message| ("warning", Cow::Owned(message)))
+                    .map(|message| ("warning", message))
             })
             .or_else(|| {
                 working.then(|| match self.preview.as_ref() {
                     Some(preview) if preview.phase == TurnPhase::Compacting => (
                         "accent",
-                        Cow::Borrowed("Auto-compacting... (esc to cancel)"),
+                        format!("Auto-compacting...{}", hints.instruction(AppInterrupt, "cancel")),
                     ),
                     Some(preview) if preview.phase == TurnPhase::WaitingForSettings => (
                         "accent",
-                        Cow::Owned(format!(
+                        format!(
                             "Waiting for settings.toml ({}). quip doctor shows the problem.",
                             preview.settings_keys.as_deref().unwrap_or("unreadable")
-                        )),
+                        ),
                     ),
                     Some(preview) if preview.settings_keys.is_some() => (
                         "accent",
-                        Cow::Owned(format!(
+                        format!(
                             "Working. settings.toml ({}): wider permissions wait until it is fixed.",
                             preview.settings_keys.as_deref().unwrap_or_default()
-                        )),
+                        ),
                     ),
                     _ => match self.wait_progress() {
-                        Some(message) => ("accent", Cow::Owned(message)),
-                        None => ("accent", Cow::Borrowed("Working")),
+                        Some(message) => ("accent", message),
+                        None => ("accent", format!("Working{}", hints.instruction(AppInterrupt, "interrupt"))),
                     },
                 })
             });
@@ -637,7 +653,7 @@ impl App {
             };
         }
         if let Some(banner) = &self.probe.banner {
-            dock.extend(super::probe::banner_rows(banner, width));
+            dock.extend(super::probe::banner_rows(banner, width, &self.keymap));
             dock.push(Line::raw(""));
         }
         dock.push(rule(width, self.border_style()));
@@ -685,6 +701,7 @@ impl App {
             self.startup_expanded,
             self.logo_frame,
             self.preferences.quiet_startup,
+            &self.keymap.hints,
         );
         let listing = lines.len();
         lines.extend_from_slice(self.loaded_resources(width));
@@ -805,7 +822,7 @@ impl App {
         if let Some(message) = self
             .tree
             .as_ref()
-            .and_then(super::tree::Picker::summary_progress)
+            .and_then(|tree| tree.summary_progress(&self.keymap))
         {
             lines.push(Line::raw(""));
             lines.push(super::tree::summary::progress_row(
@@ -834,7 +851,13 @@ impl App {
                     usize::from(width),
                 )
             }));
-            lines.push(Line::styled("↳ Alt+Up to edit all queued messages", dim));
+            lines.push(Line::styled(
+                format!(
+                    "↳ {} to edit all queued messages",
+                    self.keymap.display(AppMessageDequeue)
+                ),
+                dim,
+            ));
         }
         if let Some(summary) = &self.mailbox {
             let agent_lines = crate::agent_lines::pending(summary, self.clock.now_ms());
@@ -914,6 +937,7 @@ impl App {
                 self.startup_expanded,
                 0,
                 self.preferences.quiet_startup,
+                &self.keymap.hints,
             );
             for (line, row) in surface.document.iter_mut().zip(rows) {
                 *line = row;
@@ -1147,7 +1171,11 @@ impl App {
 
         let location = if self.input.close_hint_until.is_some() {
             Line::styled(
-                truncate("Press Ctrl+C again to close", width, "..."),
+                truncate(
+                    &format!("Press {} again to close", self.keymap.text(AppClear)),
+                    width,
+                    "...",
+                ),
                 role("accent"),
             )
         } else {
@@ -1169,8 +1197,7 @@ impl App {
     pub(super) fn branch_summary_working(&self) -> bool {
         self.tree
             .as_ref()
-            .and_then(super::tree::Picker::summary_progress)
-            .is_some()
+            .is_some_and(super::tree::Picker::summary_running)
     }
 
     fn spinner(&self) -> char {
@@ -1315,7 +1342,14 @@ impl App {
                 Line::raw(""),
                 input,
                 Line::raw(""),
-                Line::styled(" enter to save · esc to cancel", role("dim")),
+                Line::styled(
+                    format!(
+                        " {} to save · {} to cancel",
+                        self.keymap.text(TuiInputSubmit),
+                        self.keymap.text(TuiSelectCancel)
+                    ),
+                    role("dim"),
+                ),
             ];
             if visible_status(&self.status) {
                 lines.push(Line::styled(safe_text(&self.status), role("dim")));
@@ -1364,22 +1398,23 @@ impl App {
             Span::styled(self.picker_sort.label(), role("accent")),
         ]);
         let path = if self.picker_paths { "on" } else { "off" };
-        let mut key_spans = vec![
-            Span::styled("ctrl+s", role("dim")),
-            Span::styled(" sort · ", role("muted")),
-            Span::styled("ctrl+n", role("dim")),
-            Span::styled(" named · ", role("muted")),
-            Span::styled("ctrl+d", role("dim")),
-            Span::styled(" delete · ", role("muted")),
-            Span::styled("ctrl+p", role("dim")),
-            Span::styled(format!(" path ({path})"), role("muted")),
-        ];
-        if self.session.is_some() {
-            key_spans.extend([
-                Span::styled(" · ", role("muted")),
-                Span::styled("ctrl+r", role("dim")),
-                Span::styled(" rename", role("muted")),
-            ]);
+        let mut key_spans = Vec::new();
+        for (action, title) in [
+            (AppSessionToggleSort, "sort"),
+            (AppSessionToggleNamedFilter, "named"),
+            (AppSessionDelete, "delete"),
+            (AppSessionTogglePath, &format!("path ({path})")),
+            (AppSessionRename, "rename"),
+        ] {
+            let key = self.keymap.text(action);
+            if key.is_empty() || (action == AppSessionRename && self.session.is_none()) {
+                continue;
+            }
+            if !key_spans.is_empty() {
+                key_spans.push(Span::styled(" · ", role("muted")));
+            }
+            key_spans.push(Span::styled(key.to_owned(), role("dim")));
+            key_spans.push(Span::styled(format!(" {title}"), role("muted")));
         }
         let threaded = self.picker_sort == super::PickerSort::Threaded
             && self.picker_rename.is_none()
@@ -1406,16 +1441,17 @@ impl App {
                 Line::raw(""),
             )
         } else {
-            (
-                Line::from(vec![
-                    Span::styled("tab", role("dim")),
-                    Span::styled(
-                        " scope · re:<pattern> regex · \"phrase\" exact",
-                        role("muted"),
-                    ),
-                ]),
-                Line::from(key_spans),
-            )
+            let scope = self.keymap.text(TuiInputTab);
+            let mut help = Vec::new();
+            if !scope.is_empty() {
+                help.push(Span::styled(scope.to_owned(), role("dim")));
+                help.push(Span::styled(" scope · ", role("muted")));
+            }
+            help.push(Span::styled(
+                "re:<pattern> regex · \"phrase\" exact",
+                role("muted"),
+            ));
+            (Line::from(help), Line::from(key_spans))
         };
         let mut lines = vec![
             Line::raw(""),
@@ -1433,14 +1469,26 @@ impl App {
             Line::raw(""),
         ];
         if rows.is_empty() {
-            let empty = match (self.picker_named, cwd_scope) {
-                (true, true) => {
-                    "  No named sessions in current folder. Press ctrl+n to show all, or tab to view all."
-                }
-                (true, false) => "  No named sessions found. Press ctrl+n to show all.",
-                (false, true) => "  No sessions in current folder. Press tab to view all.",
+            let mut empty = match (self.picker_named, cwd_scope) {
+                (true, true) => "  No named sessions in current folder.",
+                (true, false) => "  No named sessions found.",
+                (false, true) => "  No sessions in current folder.",
                 (false, false) => "  No sessions found",
-            };
+            }
+            .to_owned();
+            let mut suggestions = Vec::new();
+            for (enabled, action, label) in [
+                (self.picker_named, AppSessionToggleNamedFilter, "show all"),
+                (cwd_scope, TuiInputTab, "view all"),
+            ] {
+                let key = self.keymap.text(action);
+                if enabled && !key.is_empty() {
+                    suggestions.push(format!("{key} to {label}"));
+                }
+            }
+            if !suggestions.is_empty() {
+                empty.push_str(&format!(" Press {}.", suggestions.join(", or ")));
+            }
             lines.push(Line::styled(empty, role("dim")));
         }
         for (index, row) in rows.iter().enumerate().skip(start).take(available) {
@@ -1699,8 +1747,13 @@ fn jump_button(
     area: Rect,
     row: u16,
     right: u16,
+    bottom: &str,
 ) -> Option<(u16, std::ops::Range<u16>)> {
-    let label = truncate(JUMP_TO_LATEST, usize::from(area.width), "");
+    let label = truncate(
+        &format!(" ↓ Jump to latest message · {bottom} "),
+        usize::from(area.width),
+        "",
+    );
     let column = area.x + (area.width - label.width() as u16) / 2;
     let text = truncate(&label, usize::from(right.saturating_sub(column)), "");
     let end = column + text.width() as u16;
@@ -1757,6 +1810,7 @@ fn header(
     expanded: bool,
     frame: usize,
     quiet: quip_types::QuietStartup,
+    keys: &Hints,
 ) -> Vec<Line<'static>> {
     if quiet == quip_types::QuietStartup::On {
         return Vec::new();
@@ -1764,62 +1818,89 @@ fn header(
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
         "Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.";
-    let hints = [
-        ("escape", "to interrupt"),
-        ("ctrl+c", "to clear"),
-        ("ctrl+c twice", "to exit"),
-        ("ctrl+d", "to exit (empty)"),
-        ("ctrl+z", "to suspend"),
-        ("ctrl+k", "to delete to end"),
-        ("shift+tab", "to cycle thinking level"),
-        ("ctrl+p/shift+ctrl+p", "to cycle models"),
-        ("ctrl+l", "to select model"),
-        ("ctrl+o", "to expand tools"),
-        ("ctrl+t", "to expand thinking"),
-        ("ctrl+g", "for external editor"),
-        ("/", "for commands"),
-        ("!", "to run bash"),
-        ("!!", "to run bash (no context)"),
-        ("option+enter", "to queue follow-up"),
-        ("option+up", "to edit all queued messages"),
-        ("ctrl+v", "to paste files on macOS, images, or text"),
-        ("drop files", "to attach"),
-    ];
     let mut lines = vec![
         Line::raw(""),
         Line::from(Span::styled(version, role("dim"))),
     ];
-    let mut first = Vec::new();
+    let key = |action| keys.text(action);
+    let pair = |a, b| match (key(a), key(b)) {
+        ("", key) | (key, "") => key.to_owned(),
+        (a, b) => format!("{a}/{b}"),
+    };
+    let mut shown = 0;
     if expanded {
-        first.push(Span::styled("escape", role("dim")));
-        first.push(Span::styled(" to interrupt", role("muted")));
-        lines.push(Line::from(first));
-        for (key, text) in hints.into_iter().skip(1) {
+        let twice = match key(AppClear) {
+            "" => String::new(),
+            clear => format!("{clear} twice"),
+        };
+        let cycle = pair(AppModelCycleForward, AppModelCycleBackward);
+        let hints = [
+            (key(AppInterrupt), "to interrupt"),
+            (key(AppClear), "to clear"),
+            (&twice, "to exit"),
+            (key(AppExit), "to exit (empty)"),
+            (key(AppSuspend), "to suspend"),
+            (key(TuiEditorDeleteToLineEnd), "to delete to end"),
+            (key(AppThinkingCycle), "to cycle thinking level"),
+            (&cycle, "to cycle models"),
+            (key(AppModelSelect), "to select model"),
+            (key(AppToolsExpand), "to expand tools"),
+            (key(AppThinkingToggle), "to expand thinking"),
+            (key(AppEditorExternal), "for external editor"),
+            ("/", "for commands"),
+            ("!", "to run bash"),
+            ("!!", "to run bash (no context)"),
+            (key(AppMessageFollowUp), "to queue follow-up"),
+            (key(AppMessageDequeue), "to edit all queued messages"),
+            (
+                key(AppClipboardPasteImage),
+                "to paste files on macOS, images, or text",
+            ),
+            ("drop files", "to attach"),
+        ];
+        for (index, (key, text)) in hints
+            .into_iter()
+            .filter(|(key, _)| !key.is_empty())
+            .enumerate()
+        {
+            let pad = if index == 0 { "" } else { " " };
             lines.push(Line::from(vec![
-                Span::styled(format!(" {key}"), role("dim")),
+                Span::styled(format!("{pad}{key}"), role("dim")),
                 Span::styled(format!(" {text}"), role("muted")),
             ]));
         }
     } else {
-        let hints: [(&str, &str); HINTS] = [
-            ("escape", "interrupt"),
-            ("ctrl+c/ctrl+d", "clear/exit"),
+        let exit = pair(AppClear, AppExit);
+        let label = match (key(AppClear), key(AppExit)) {
+            ("", _) => "exit",
+            (_, "") => "clear",
+            _ => "clear/exit",
+        };
+        let hints = [
+            (key(AppInterrupt), "interrupt"),
+            (&exit, label),
             ("/", "commands"),
             ("!", "bash"),
-            ("ctrl+o", "more"),
+            (key(AppToolsExpand), "more"),
         ];
-        for (index, (key, text)) in hints.into_iter().enumerate() {
-            if index != 0 {
+        let mut first = Vec::new();
+        for (key, text) in hints.into_iter().filter(|(key, _)| !key.is_empty()) {
+            if shown != 0 {
                 first.push(Span::styled(" · ", role("muted")));
             }
-            first.push(Span::styled(key, role("dim")));
+            first.push(Span::styled(key.to_owned(), role("dim")));
             first.push(Span::styled(format!(" {text}"), role("muted")));
+            shown += 1;
         }
         lines.push(Line::from(first));
-        let onboarding = if quiet == quip_types::QuietStartup::Off {
-            "Press ctrl+o to show full startup help and loaded resources."
+        let extra = if quiet == quip_types::QuietStartup::Off {
+            " and loaded resources"
         } else {
-            "Press ctrl+o to show full startup help."
+            ""
+        };
+        let onboarding = match key(AppToolsExpand) {
+            "" => "Use /hotkeys to show the keyboard shortcuts.".into(),
+            expand => format!("Press {expand} to show full startup help{extra}."),
         };
         lines.push(Line::from(vec![
             Span::raw(" "),
@@ -1832,7 +1913,6 @@ fn header(
         // Hints that do not fit beside the logo are left out, the last
         // first, rather than cut off; the first always shows.
         let row = &mut lines[2];
-        let mut shown = HINTS;
         while shown > 1 && row.width() > usize::from(width) {
             row.spans.truncate(row.spans.len() - 3);
             shown -= 1;
@@ -1851,10 +1931,6 @@ fn header(
     lines.push(Line::raw(""));
     lines
 }
-
-/// The collapsed header's key hints: a key and its text, after a dot
-/// unless it is the first.
-const HINTS: usize = 5;
 
 fn wide_logo(width: u16, expanded: bool) -> bool {
     width >= 96 || (expanded && width >= 64)
@@ -1946,7 +2022,7 @@ pub(crate) fn truncate(text: &str, width: usize, ellipsis: &str) -> String {
     clipped
 }
 
-fn short_path(path: &str) -> String {
+pub(super) fn short_path(path: &str) -> String {
     let home = std::env::var_os("HOME");
     let Some(relative) = home
         .as_ref()
@@ -2004,7 +2080,7 @@ mod header_tests {
     }
 
     fn quiet_rows(quiet: QuietStartup, expanded: bool) -> Vec<String> {
-        rows(&header(100, expanded, 0, quiet))
+        rows(&header(100, expanded, 0, quiet, &Hints::default()))
     }
 
     fn resources() -> ResourceInventory {
@@ -2026,7 +2102,15 @@ mod header_tests {
     /// do not fit beside the logo are left out whole, the last first.
     #[test]
     fn a_narrow_header_wraps_its_intro_at_spaces_and_drops_whole_hints() {
-        let shown = |width| rows(&header(width, false, 0, QuietStartup::Off));
+        let shown = |width| {
+            rows(&header(
+                width,
+                false,
+                0,
+                QuietStartup::Off,
+                &Hints::default(),
+            ))
+        };
         let narrow = shown(80);
         assert!(
             narrow.iter().any(|row| row
@@ -2045,7 +2129,7 @@ mod header_tests {
             ]
         );
         for width in [20, 40, 60, 80, 100, 120] {
-            let lines = header(width, false, 0, QuietStartup::Off);
+            let lines = header(width, false, 0, QuietStartup::Off, &Hints::default());
             // The hint row never runs past the screen while a hint can go.
             assert!(
                 lines[2].width() <= usize::from(width) || width < 40,

@@ -20,7 +20,7 @@ mod links;
 mod markdown;
 mod network;
 mod palette;
-mod presentation;
+pub mod presentation;
 mod row_source;
 pub mod settings;
 mod terminal;

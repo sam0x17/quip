@@ -4,21 +4,27 @@
 //!
 //! Key bindings belong to the client. Nothing here crosses IPC or reaches the daemon.
 
-// Key dispatch reads the keymap through these; until then the app only loads and holds it.
-#![allow(dead_code)]
-
 pub(crate) mod actions;
 pub(crate) mod conflicts;
 pub(crate) mod file;
+mod hotkeys;
 pub(crate) mod key;
 #[cfg(test)]
 mod oracle;
+pub(crate) mod order;
 
 pub(crate) use actions::{Action, Platform};
 pub(crate) use key::KeyId;
 
 use crossterm::event::KeyEvent;
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{Arc, LazyLock, OnceLock},
+};
+
+/// The global debug command runs before a focused component takes its keys.
+pub(crate) static DEBUG_KEY: LazyLock<KeyId> =
+    LazyLock::new(|| KeyId::parse("shift+ctrl+d").expect("the debug key follows the key grammar"));
 
 /// The keys of every action: the upstream defaults for the platform, replaced per action by the user's
 /// keybinding file.
@@ -26,6 +32,7 @@ use std::collections::HashSet;
 pub(crate) struct Keymap {
     platform: Platform,
     bindings: Vec<Binding>,
+    pub(crate) hints: Hints,
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +43,23 @@ struct Binding {
 }
 
 impl Keymap {
+    #[cfg(test)]
+    pub(crate) fn test_bindings(bindings: &[(Action, &str)]) -> Self {
+        Self::new(
+            Platform::default(),
+            bindings
+                .iter()
+                .map(|&(action, text)| {
+                    let keys = text
+                        .split_whitespace()
+                        .map(|s| KeyId::parse(s).unwrap())
+                        .collect();
+                    (action, keys)
+                })
+                .collect(),
+        )
+    }
+
     /// The upstream default keys on this platform.
     pub(crate) fn defaults(platform: Platform) -> Self {
         Self::new(platform, Vec::new())
@@ -67,7 +91,12 @@ impl Keymap {
                 .keys
                 .retain(|key| seen.insert(Box::<str>::from(key.raw())));
         }
-        Self { platform, bindings }
+        let hints = Hints::new(&bindings, platform);
+        Self {
+            platform,
+            bindings,
+            hints,
+        }
     }
 
     pub(crate) fn platform(&self) -> Platform {
@@ -93,27 +122,124 @@ impl Keymap {
 
     /// The first action in `order` whose keys include the event.
     pub(crate) fn first_match(&self, order: &[Action], event: &KeyEvent) -> Option<Action> {
+        self.first_enabled(order, event, |_| true)
+    }
+
+    /// A key can fall through an inactive action, e.g. exit with a nonempty draft.
+    pub(crate) fn first_enabled(
+        &self,
+        order: &[Action],
+        event: &KeyEvent,
+        enabled: impl Fn(Action) -> bool,
+    ) -> Option<Action> {
         order
             .iter()
             .copied()
-            .find(|action| self.matches(*action, event))
+            .find(|&action| enabled(action) && self.matches(action, event))
     }
 
-    /// The upstream `keyText`: the action's keys joined with `/`, with `alt` shown as `option` on macOS.
-    /// An unbound action has no text.
-    pub(crate) fn text(&self, action: Action) -> String {
-        self.format(action, false)
+    /// Quip's lists without text input also accept the literal j and k.
+    pub(crate) fn selection_with_letters(&self, event: &KeyEvent) -> Option<Action> {
+        self.first_match(order::SELECT, event).or_else(|| {
+            use crossterm::event::KeyCode;
+            match event.code {
+                KeyCode::Char('j') if event.modifiers.is_empty() => Some(Action::TuiSelectDown),
+                KeyCode::Char('k') if event.modifiers.is_empty() => Some(Action::TuiSelectUp),
+                _ => None,
+            }
+        })
     }
 
-    /// The upstream `keyDisplayText`: [`Keymap::text`] with each part capitalized.
-    pub(crate) fn display(&self, action: Action) -> String {
-        self.format(action, true)
+    /// Keep compact labels in narrow dialogs until the user changes the binding.
+    pub(crate) fn compact_cancel(&self, default: &'static str) -> &str {
+        if self.configured(Action::TuiSelectCancel) {
+            self.text(Action::TuiSelectCancel)
+        } else {
+            default
+        }
     }
 
-    fn format(&self, action: Action, capitalize: bool) -> String {
-        let keys = self.keys(action);
-        let joined = keys.iter().map(KeyId::raw).collect::<Vec<_>>().join("/");
-        key::format_key_text(&joined, self.platform.darwin, capitalize)
+    pub(crate) fn navigation(&self) -> String {
+        let up = self.text(Action::TuiSelectUp);
+        let down = self.text(Action::TuiSelectDown);
+        match (up, down) {
+            ("up", "down") => "↑↓".into(),
+            ("", key) | (key, "") => key.into(),
+            _ => format!("{up}/{down}"),
+        }
+    }
+
+    pub(crate) fn text(&self, action: Action) -> &str {
+        self.hints.text(action)
+    }
+
+    pub(crate) fn display(&self, action: Action) -> &str {
+        self.hints.display(action)
+    }
+}
+
+/// Immutable, preformatted labels shared by the client and its cached transcript rows.
+/// Each successful keymap replacement creates a new generation.
+#[derive(Clone, Debug)]
+pub(crate) struct Hints(Arc<[Label]>);
+
+#[derive(Debug)]
+struct Label {
+    text: String,
+    display: String,
+}
+
+impl Hints {
+    fn new(bindings: &[Binding], platform: Platform) -> Self {
+        Self(
+            bindings
+                .iter()
+                .map(|binding| {
+                    let joined = binding
+                        .keys
+                        .iter()
+                        .map(KeyId::raw)
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    Label {
+                        text: key::format_key_text(&joined, platform.darwin, false),
+                        display: key::format_key_text(&joined, platform.darwin, true),
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Upstream `keyText`, including the platform's spelling of Alt.
+    pub(crate) fn text(&self, action: Action) -> &str {
+        &self.0[action.index()].text
+    }
+
+    /// Inline guidance disappears with the binding it describes.
+    pub(crate) fn instruction(&self, action: Action, verb: &str) -> String {
+        match self.text(action) {
+            "" => String::new(),
+            key => format!(" ({key} to {verb})"),
+        }
+    }
+
+    /// Upstream `keyDisplayText`, with the first letter of each part capitalized.
+    pub(crate) fn display(&self, action: Action) -> &str {
+        &self.0[action.index()].display
+    }
+
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Default for Hints {
+    fn default() -> Self {
+        // Standalone transcripts and scratch row buffers share the immutable default labels.
+        static DEFAULT: OnceLock<Hints> = OnceLock::new();
+        DEFAULT
+            .get_or_init(|| Keymap::defaults(Platform::default()).hints)
+            .clone()
     }
 }
 

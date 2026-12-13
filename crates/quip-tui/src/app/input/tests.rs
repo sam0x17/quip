@@ -1,0 +1,687 @@
+//! Dispatch through the same action IDs, keys and ordered matches that the client loads.
+
+use super::*;
+use crate::app::tests::{attached, fullscreen_chat, key, redraw, running, screen};
+use crate::keymap::Platform;
+use crossterm::event::Event;
+
+fn bind(app: &mut App, bindings: &[(KeyAction, &str)]) {
+    app.set_keymap(Keymap::test_bindings(bindings));
+}
+
+fn function(number: u8) -> KeyEvent {
+    key(KeyCode::F(number), KeyModifiers::NONE)
+}
+
+fn ctrl(ch: char) -> KeyEvent {
+    key(KeyCode::Char(ch), KeyModifiers::CONTROL)
+}
+
+fn plain(code: KeyCode) -> KeyEvent {
+    key(code, KeyModifiers::NONE)
+}
+
+fn document(app: &mut App) -> String {
+    app.inline_document(180, 50)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn suspend_precedes_paste_and_rebound_cancel_discards_the_waiting_events() {
+    let mut app = attached();
+    bind(&mut app, &[(AppSuspend, "f1"), (TuiSelectCancel, "f2")]);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.attachments.reading = true;
+    for event in [ctrl('z'), plain(KeyCode::Esc), ctrl('c')] {
+        app.event(Event::Key(event), &tx);
+        assert!(!app.input.suspend && app.attachments.reading);
+    }
+    app.event(Event::Key(function(1)), &tx);
+    assert!(app.input.suspend && app.attachments.reading);
+    app.event(Event::Key(function(2)), &tx);
+    assert!(!app.attachments.reading);
+    assert!(app.attachments.next_event().is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn clipboard_and_failed_paste_use_the_effective_send_keys() {
+    let mut app = attached();
+    bind(
+        &mut app,
+        &[
+            (AppClipboardPasteImage, "f1"),
+            (TuiInputSubmit, "f2"),
+            (AppMessageFollowUp, "f3"),
+            (TuiSelectConfirm, "f4"),
+        ],
+    );
+    let (tx, mut rx) = mpsc::channel(4);
+    app.key(ctrl('v'), &tx);
+    assert!(app.attachments.paste.is_none());
+    app.key(function(1), &tx);
+    assert!(app.attachments.paste.is_some());
+    app.attachments.reading = true;
+    for event in [function(2), function(3), function(4), plain(KeyCode::Enter)] {
+        app.event(Event::Key(event), &tx);
+    }
+    app.attachments.discard_submits(&app.keymap);
+    assert_eq!(
+        app.attachments.next_event(),
+        Some(Event::Key(plain(KeyCode::Enter)))
+    );
+    assert!(app.attachments.next_event().is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn only_the_rebound_clear_passes_during_queue_restoration_and_arms_exit() {
+    let mut app = attached();
+    bind(&mut app, &[(AppClear, "f2"), (AppMessageDequeue, "f1")]);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("draft").unwrap();
+    app.key(key(KeyCode::Up, KeyModifiers::ALT), &tx);
+    assert!(rx.try_recv().is_err());
+    app.key(function(1), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::TakeQueuedInputs { .. })));
+    assert!(app.restoring_inputs);
+    app.key(ctrl('c'), &tx);
+    assert_eq!(app.editor.text(), "draft");
+    assert!(!app.key(function(2), &tx));
+    assert!(app.editor.is_empty());
+    assert!(document(&mut app).contains("Press f2 again to close"));
+    assert!(app.key(function(2), &tx));
+}
+
+#[test]
+fn switching_limits_the_available_keys_and_exit_requires_an_empty_editor() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[(AppClear, "f1"), (AppExit, "f2"), (AppInterrupt, "f3")],
+    );
+    app.switching = true;
+    app.editor.set_text("draft").unwrap();
+    app.editor.home();
+    for event in [ctrl('c'), ctrl('d'), plain(KeyCode::Char('c')), function(2)] {
+        assert!(!app.key(event, &tx));
+        assert_eq!(app.editor.text(), "draft");
+    }
+    app.run = Some(running(&app));
+    app.key(plain(KeyCode::Esc), &tx);
+    assert!(rx.try_recv().is_err());
+    app.key(function(3), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(_))));
+    app.key(function(1), &tx);
+    assert!(app.editor.is_empty());
+    assert!(!app.key(ctrl('d'), &tx));
+    assert!(app.key(function(2), &tx));
+}
+
+#[test]
+fn rebound_exit_falls_through_to_deletion_in_a_draft() {
+    let mut app = attached();
+    let (tx, _rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[(AppExit, "f2"), (TuiEditorDeleteCharForward, "f2")],
+    );
+    app.editor.set_text("x").unwrap();
+    app.editor.home();
+    assert!(!app.key(function(2), &tx));
+    assert!(app.editor.is_empty());
+    assert!(app.key(function(2), &tx));
+}
+
+#[test]
+fn compaction_shows_and_uses_only_the_new_interrupt_key() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(&mut app, &[(AppInterrupt, "f3")]);
+    assert!(app.start_compaction("", &tx));
+    let Action::Compact(request) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(document(&mut app).contains("Compacting context... (f3 to cancel)"));
+    app.key(plain(KeyCode::Esc), &tx);
+    assert!(rx.try_recv().is_err());
+    app.key(function(3), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CancelSummary(id)) if id == request.id));
+}
+
+#[test]
+fn a_rebound_submit_and_single_line_editing_drive_rename() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[
+            (TuiInputSubmit, "f4"),
+            (TuiEditorDeleteWordBackward, "f5"),
+            (TuiSelectCancel, "f6"),
+        ],
+    );
+    app.command("/rename", &tx);
+    app.event(Event::Paste("new name".into()), &tx);
+    app.key(plain(KeyCode::Esc), &tx);
+    app.key(plain(KeyCode::Enter), &tx);
+    app.key(ctrl('w'), &tx);
+    assert_eq!(app.rename_dialog.as_ref().unwrap().text(), "new name");
+    assert!(rx.try_recv().is_err());
+    assert!(document(&mut app).contains("f4 submit  f6 cancel"));
+    app.key(function(5), &tx);
+    app.key(function(4), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Rename { name, .. }) if name == "new"));
+}
+
+#[test]
+fn jump_and_undo_accept_legacy_control_bytes_and_a_motion_cancels_jump() {
+    let mut app = attached();
+    let (tx, _rx) = mpsc::channel(4);
+    app.editor.set_text("abc").unwrap();
+    app.editor.home();
+    app.key(ctrl('5'), &tx);
+    app.key(plain(KeyCode::Char('c')), &tx);
+    assert_eq!(app.editor.cursor(), 2);
+    app.key(ctrl('5'), &tx);
+    app.key(plain(KeyCode::Left), &tx);
+    assert_eq!(app.editor.cursor(), 1);
+    app.key(ctrl('5'), &tx);
+    app.key(ctrl('5'), &tx);
+    app.key(plain(KeyCode::Char('x')), &tx);
+    assert_eq!(app.editor.text(), "axbc");
+    app.key(ctrl('7'), &tx);
+    assert_eq!(app.editor.text(), "abc");
+}
+
+#[test]
+fn history_beats_model_cycling_and_restores_a_multiline_draft() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[
+            (TuiEditorHistoryPrevious, "ctrl+p"),
+            (TuiEditorHistoryNext, "ctrl+n"),
+        ],
+    );
+    app.editor.record_history("older");
+    app.editor.set_text("first\nsecond").unwrap();
+    app.key(ctrl('p'), &tx);
+    assert_eq!(app.editor.text(), "older");
+    app.key(ctrl('n'), &tx);
+    assert_eq!(app.editor.text(), "first\nsecond");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn file_overrides_control_the_header_and_removing_the_file_restores_it() {
+    let config = tempfile::tempdir().unwrap();
+    let file = config.path().join("keybindings.toml");
+    std::fs::write(
+        &file,
+        r#"
+        "app.tools.expand" = "ctrl+e"
+        "tui.editor.cursorLineEnd" = []
+        "app.message.followUp" = "f8"
+    "#,
+    )
+    .unwrap();
+    let mut app = attached();
+    let (tx, _rx) = mpsc::channel(4);
+    let load = || crate::presentation::keybindings(config.path(), None, Platform::default());
+    app.apply_keybindings(load());
+    assert!(document(&mut app).contains("Press ctrl+e to show full startup help"));
+    app.key(ctrl('o'), &tx);
+    assert!(!app.startup_expanded);
+    app.key(ctrl('e'), &tx);
+    assert!(app.startup_expanded);
+    let expanded = document(&mut app);
+    assert!(expanded.contains("ctrl+e to expand tools"));
+    assert!(expanded.contains("f8 to queue follow-up"));
+    std::fs::write(&file, "bad = [").unwrap();
+    app.apply_keybindings(load());
+    assert!(document(&mut app).contains("ctrl+e to expand tools"));
+    std::fs::remove_file(file).unwrap();
+    app.apply_keybindings(load());
+    assert!(document(&mut app).contains("ctrl+o to expand tools"));
+}
+
+#[test]
+fn unbound_actions_leave_no_empty_instructions_in_the_header_or_working_row() {
+    let mut app = attached();
+    bind(
+        &mut app,
+        &[(AppToolsExpand, ""), (AppClear, ""), (AppInterrupt, "")],
+    );
+    app.run = Some(running(&app));
+    let header = document(&mut app);
+    assert!(header.contains("ctrl+d exit"));
+    assert!(header.contains("Use /hotkeys"));
+    assert!(header.contains("Working"));
+    assert!(!header.contains(" to interrupt)"));
+    assert!(!header.contains("Press  to"));
+    app.startup_expanded = true;
+    let expanded = document(&mut app);
+    assert!(!expanded.contains("twice to exit"));
+    assert!(!expanded.contains("to expand tools"));
+}
+
+#[test]
+fn follow_up_and_submit_are_chosen_by_action_instead_of_alt() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.run = Some(running(&app));
+    bind(
+        &mut app,
+        &[(AppMessageFollowUp, "f5"), (TuiInputSubmit, "alt+enter")],
+    );
+    for (event, expected) in [
+        (function(5), QueuedInputKind::FollowUp),
+        (
+            key(KeyCode::Enter, KeyModifiers::ALT),
+            QueuedInputKind::Steering,
+        ),
+    ] {
+        app.pending = false;
+        app.editor.set_text("queued").unwrap();
+        app.key(plain(KeyCode::Enter), &tx);
+        assert!(rx.try_recv().is_err());
+        app.key(event, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::QueueInput { kind, .. }) if kind == expected));
+    }
+}
+
+#[test]
+fn search_owns_the_rebound_input_and_keeps_the_draft_separate() {
+    let (mut app, mut terminal) = fullscreen_chat(10, 80, 24);
+    let (tx, _rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[
+            (TuiAltScreenSearch, "f1"),
+            (TuiAltScreenSearchNext, "f2"),
+            (TuiAltScreenSearchPrevious, "f3"),
+            (TuiAltScreenSearchClose, "f4"),
+            (TuiEditorDeleteCharBackward, "f5"),
+        ],
+    );
+    app.editor.set_text("draft").unwrap();
+    app.key(
+        key(
+            KeyCode::Char('f'),
+            KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+        ),
+        &tx,
+    );
+    assert!(app.search.is_none());
+    app.key(function(1), &tx);
+    app.event(Event::Paste("opalx".into()), &tx);
+    app.key(plain(KeyCode::Backspace), &tx);
+    redraw(&mut app, &mut terminal);
+    assert!(screen(&terminal).join("\n").contains("opalx"));
+    app.key(function(5), &tx);
+    redraw(&mut app, &mut terminal);
+    let initial = screen(&terminal);
+    assert!(initial.join("\n").contains("↑ F3 · ↓ F2"));
+    app.key(function(2), &tx);
+    redraw(&mut app, &mut terminal);
+    assert_ne!(screen(&terminal)[2], initial[2]);
+    app.key(function(3), &tx);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(screen(&terminal)[2], initial[2]);
+    app.key(plain(KeyCode::Esc), &tx);
+    assert!(app.search.is_some());
+    app.key(function(4), &tx);
+    assert!(app.search.is_none());
+    assert_eq!(app.editor.text(), "draft");
+}
+
+#[test]
+fn viewport_bindings_yield_to_an_open_menu_and_support_half_pages_and_lines() {
+    let (mut app, _terminal) = fullscreen_chat(12, 60, 20);
+    let (tx, _rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[
+            (TuiAltScreenPageUp, "f1"),
+            (TuiAltScreenHalfPageUp, "f2"),
+            (TuiAltScreenLineDown, "f3"),
+            (TuiAltScreenBottom, "f4"),
+            (TuiSelectPageDown, "f1"),
+            (TuiSelectCancel, "f5"),
+        ],
+    );
+    let end = app.scroll.end();
+    app.key(plain(KeyCode::PageUp), &tx);
+    assert_eq!(app.scroll.top(), end);
+    app.key(function(1), &tx);
+    assert_eq!(app.scroll.top(), end - 10);
+    app.key(function(2), &tx);
+    assert_eq!(app.scroll.top(), end - 17);
+    app.key(function(3), &tx);
+    assert_eq!(app.scroll.top(), end - 16);
+    app.key(function(4), &tx);
+    assert_eq!(app.scroll.top(), end);
+    app.key(plain(KeyCode::Char('/')), &tx);
+    let rows = |app: &App| app.completion_rows(60, Style::default(), Style::default());
+    let before = rows(&app);
+    assert!(!before.is_empty());
+    app.key(function(1), &tx);
+    assert_ne!(rows(&app), before);
+    assert_eq!(app.scroll.top(), end);
+    app.key(function(5), &tx);
+    assert!(!app.input.menu.open());
+}
+
+#[test]
+fn named_session_actions_preserve_the_draft_and_respect_super() {
+    let (tx, mut rx) = mpsc::channel(4);
+    for action in [
+        AppSessionNew,
+        AppSessionResume,
+        AppSessionTree,
+        AppSessionFork,
+    ] {
+        let mut app = attached();
+        bind(&mut app, &[(action, "super+s")]);
+        app.editor.set_text("draft").unwrap();
+        for modifiers in [
+            KeyModifiers::META,
+            KeyModifiers::HYPER,
+            KeyModifiers::SUPER | KeyModifiers::SHIFT,
+        ] {
+            app.key(key(KeyCode::Char('s'), modifiers), &tx);
+            assert!(rx.try_recv().is_err());
+        }
+        app.key(key(KeyCode::Char('s'), KeyModifiers::SUPER), &tx);
+        match action {
+            AppSessionNew => assert!(matches!(rx.try_recv(), Ok(Action::New { .. }))),
+            AppSessionResume => assert!(matches!(rx.try_recv(), Ok(Action::Picker))),
+            _ => {
+                assert!(matches!(rx.try_recv(), Ok(Action::ReadTree { .. })));
+                assert_eq!(
+                    app.tree.as_ref().unwrap().mode == tree::Mode::Fork,
+                    action == AppSessionFork
+                );
+            }
+        }
+        assert_eq!(app.editor.text(), "draft");
+    }
+}
+
+#[test]
+fn switching_by_shortcut_preserves_command_drafts_and_their_attachments() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    bind(&mut app, &[(AppSessionResume, "f2"), (AppSessionNew, "f3")]);
+    let draft = "/new unfinished\nnotes.txt";
+    app.editor.set_text(draft).unwrap();
+    let file = quip_runtime::prompt::Attachment::text("notes.txt".into(), "draft file".into());
+    app.attachments.restore(id, vec![file.clone()]);
+    app.key(function(2), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+    app.update(crate::network::Update::Picker(vec![]));
+    app.key(plain(KeyCode::Esc), &tx);
+    assert_eq!(app.editor.text(), draft);
+    assert!(app.attachments.selected(id, draft) == vec![file]);
+
+    app.editor.set_text("/resume unfinished").unwrap();
+    app.key(function(3), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::New { .. })));
+    assert_eq!(app.drafts[&id], "/resume unfinished");
+}
+
+#[test]
+fn only_a_successfully_submitted_switch_command_consumes_the_draft() {
+    for command in ["/resume", "/new"] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.editor.set_text(command).unwrap();
+        tx.try_send(Action::Picker).unwrap();
+        app.key(plain(KeyCode::Enter), &tx);
+        assert_eq!(app.editor.text(), command);
+        assert!(!app.switching);
+        rx.try_recv().unwrap();
+        app.key(plain(KeyCode::Enter), &tx);
+        assert!(app.switching && app.editor.is_empty());
+        assert!(!app.drafts.contains_key(&id));
+    }
+}
+
+#[test]
+fn picker_queries_and_rename_keep_the_byte_limit_on_typing_and_yanking() {
+    let mut app = attached();
+    let (tx, _rx) = mpsc::channel(2);
+    bind(&mut app, &[(TuiEditorYank, "f1")]);
+    // The picker shares the composer's kill ring.
+    app.editor.set_text(&"x".repeat(1025)).unwrap();
+    app.editor.kill_to_start();
+    app.update(crate::network::Update::Picker(vec![]));
+    for rename in [false, true] {
+        if rename {
+            app.picker_rename = Some((app.session.clone().unwrap(), String::new()));
+        }
+        app.editor.set_text("").unwrap();
+        app.key(function(1), &tx);
+        assert!(app.editor.is_empty());
+        app.event(Event::Paste("x".repeat(1023)), &tx);
+        app.key(plain(KeyCode::Char('λ')), &tx);
+        assert_eq!(app.editor.text().len(), 1023);
+        app.key(plain(KeyCode::Char('y')), &tx);
+        app.key(plain(KeyCode::Char('z')), &tx);
+        assert_eq!(app.editor.text().len(), 1024);
+        assert!(app.editor.text().ends_with('y'));
+    }
+}
+
+#[test]
+fn tree_uses_the_rebound_clear_for_double_press_exit() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(&mut app, &[(AppClear, "f6")]);
+    app.open_tree(tree::Mode::Tree, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadTree { .. })));
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(app.input.close_hint_until.is_none());
+    assert!(!app.key(function(6), &tx));
+    assert!(app.tree.is_none());
+    assert!(app.key(function(6), &tx));
+}
+
+#[test]
+fn a_printable_shortcut_consumes_only_its_bound_key() {
+    let mut app = attached();
+    let (tx, _rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[(AppEditorExternal, "g"), (TuiEditorCursorLeft, "f7")],
+    );
+    app.key(ctrl('g'), &tx);
+    assert!(!app.input.edit_external);
+    app.key(plain(KeyCode::Char('g')), &tx);
+    assert!(app.input.edit_external);
+    assert!(app.editor.is_empty());
+    app.key(plain(KeyCode::Char('λ')), &tx);
+    app.key(plain(KeyCode::Left), &tx);
+    assert_eq!(app.editor.cursor(), 'λ'.len_utf8());
+    app.key(function(7), &tx);
+    assert_eq!(app.editor.cursor(), 0);
+}
+
+#[test]
+fn legacy_newlines_and_backslash_on_rebound_submit_keep_the_draft() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[(AppMessageFollowUp, ""), (TuiInputSubmit, "f1")],
+    );
+    app.editor.set_text("text\\").unwrap();
+    app.key(function(1), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+    app.key(plain(KeyCode::Char('\n')), &tx);
+    assert_eq!(app.editor.text(), "text\n\n\n");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn hotkeys_capture_the_current_labels_and_keep_old_notices_intact() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(&mut app, &[(AppToolsExpand, "f1"), (AppItemsInspect, "f2")]);
+    app.command("/hotkeys", &tx);
+    let table = |app: &mut App| {
+        app.transcript
+            .rows(160)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let first = table(&mut app);
+    assert!(first.contains("F1") && first.contains("F2"));
+    bind(&mut app, &[(AppToolsExpand, "f3")]);
+    assert_eq!(table(&mut app), first);
+    app.command("/help", &tx);
+    let both = table(&mut app);
+    assert!(both.contains("F1") && both.contains("F3"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn super_bound_in_chat_cannot_confirm_a_modal_question() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(&mut app, &[(AppToolsExpand, "super+enter")]);
+    app.command("/import saved.jsonl", &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::SUPER), &tx);
+    assert!(app.import_prompt.is_some());
+    assert!(!app.startup_expanded);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn import_honors_the_rebound_confirmation_and_no_longer_accepts_legacy_aliases() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[
+            (TuiSelectDown, "f1"),
+            (TuiSelectConfirm, "super+enter"),
+            (TuiSelectCancel, "f2"),
+        ],
+    );
+    app.command("/import saved.jsonl", &tx);
+    for event in [
+        plain(KeyCode::Enter),
+        ctrl('j'),
+        plain(KeyCode::Esc),
+        plain(KeyCode::Down),
+    ] {
+        app.key(event, &tx);
+    }
+    let dialog = app.import_prompt.as_ref().unwrap().rows(120, &app.keymap);
+    assert!(dialog.iter().any(|line| {
+        line.to_string()
+            .contains("up/f1 navigate  super+enter select  f2 cancel")
+    }));
+    assert!(rx.try_recv().is_err());
+    app.key(function(1), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::SUPER), &tx);
+    assert!(app.import_prompt.is_none());
+    assert!(rx.try_recv().is_err(), "No cancels the import");
+    app.command("/import saved.jsonl", &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::SUPER), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Import { .. })));
+}
+
+#[test]
+fn delete_never_treats_a_configured_cancel_or_confirm_as_consent() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[(TuiSelectConfirm, "f1"), (TuiSelectCancel, "y")],
+    );
+    for event in [function(1), plain(KeyCode::Char('y'))] {
+        app.command("/delete", &tx);
+        assert!(app.delete_dialog.is_some());
+        app.key(event, &tx);
+        assert!(app.delete_dialog.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+    bind(&mut app, &[(TuiSelectCancel, "f2")]);
+    app.command("/delete", &tx);
+    app.key(plain(KeyCode::Char('y')), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Delete { .. })));
+}
+
+#[test]
+fn picker_rebindings_keep_scope_priority_and_protect_a_nonempty_query() {
+    let mut app = attached();
+    let mut session = app.session.clone().unwrap();
+    session.id = quip_types::SessionId::new();
+    session.root_id = session.id;
+    session.name = "Project notes".into();
+    app.update(crate::network::Update::Picker(vec![
+        crate::network::PickerRow {
+            ephemeral: false,
+            shell: None,
+            session,
+            run: None,
+            goal: None,
+            first_prompt: None,
+            message_count: 0,
+            coordination: Default::default(),
+        },
+    ]));
+    bind(
+        &mut app,
+        &[
+            (TuiInputTab, "f1"),
+            (AppSessionToggleSort, "f1 f2"),
+            (AppSessionDeleteNoninvasive, "f3"),
+            (AppSessionDelete, ""),
+            (TuiSelectConfirm, "f4"),
+            (TuiSelectCancel, "f5"),
+            (AppSessionRename, "f6"),
+            (TuiInputSubmit, "f7"),
+        ],
+    );
+    let (tx, mut rx) = mpsc::channel(4);
+    let sort = app.picker_sort;
+    app.picker_all = false;
+    app.key(plain(KeyCode::Tab), &tx);
+    assert!(!app.picker_all);
+    app.key(function(1), &tx);
+    assert!(app.picker_all);
+    assert!(app.picker_sort == sort);
+    app.key(function(2), &tx);
+    assert!(app.picker_sort != sort);
+    app.key(plain(KeyCode::Char('p')), &tx);
+    app.key(function(3), &tx);
+    assert!(app.picker_delete.is_none());
+    app.key(plain(KeyCode::Backspace), &tx);
+    app.key(ctrl('d'), &tx);
+    assert!(app.picker_delete.is_none());
+    app.key(function(3), &tx);
+    assert!(app.picker_delete.is_some());
+    // The configurable confirmation cannot bypass the literal delete key.
+    app.key(function(4), &tx);
+    assert!(app.picker_delete.is_none());
+    assert!(rx.try_recv().is_err());
+    app.key(function(6), &tx);
+    assert!(app.picker_rename.is_some());
+    app.key(plain(KeyCode::Enter), &tx);
+    assert!(rx.try_recv().is_err());
+    app.key(function(7), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Rename { .. })));
+}

@@ -1,5 +1,8 @@
 use super::{App, PickerSort, Screen};
-use crate::network::{Action, PickerRow};
+use crate::{
+    keymap::{Action::*, order},
+    network::{Action, PickerRow},
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::SessionId;
 use regex::{Regex, RegexBuilder};
@@ -10,10 +13,11 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+/// The same byte limit applies to keys, yanks and pastes in both picker fields.
+pub(super) const INPUT_LIMIT: usize = 1024;
+
 impl App {
     pub(super) fn picker_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) -> bool {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         if self.pending {
             return false;
         }
@@ -22,9 +26,9 @@ impl App {
             return false;
         }
         if self.picker_rename.is_some() {
-            match key.code {
-                KeyCode::Esc => self.finish_picker_rename(),
-                KeyCode::Enter => {
+            match self.keymap.first_match(order::INPUT, &key) {
+                Some(TuiSelectCancel) => self.finish_picker_rename(),
+                Some(TuiInputSubmit) => {
                     let name = self.editor.text().trim().to_owned();
                     if let Some((session, _)) = &self.picker_rename
                         && !name.is_empty()
@@ -42,12 +46,20 @@ impl App {
                         );
                     }
                 }
-                _ => self.picker_edit(key),
+                action => super::input::edit_bounded(&mut self.editor, key, action, INPUT_LIMIT),
             }
             return false;
         }
-        match key.code {
-            KeyCode::Esc => {
+        let action = self
+            .keymap
+            .first_enabled(order::PICKER, &key, |action| match action {
+                AppSuspend => false,
+                AppSessionRename => self.session.is_some(),
+                AppSessionDeleteNoninvasive => self.editor.is_empty(),
+                _ => true,
+            });
+        match action {
+            Some(TuiSelectCancel) => {
                 if let Some(session) = &self.session {
                     let draft = self.drafts.remove(&session.id).unwrap_or_default();
                     let _ = self.editor.set_text(&draft);
@@ -57,20 +69,20 @@ impl App {
                     return true;
                 }
             }
-            KeyCode::Tab => {
+            Some(TuiInputTab) => {
                 self.picker_all = !self.picker_all;
                 self.selected = 0;
             }
-            KeyCode::Char('s') if control => {
+            Some(AppSessionToggleSort) => {
                 self.picker_sort = self.picker_sort.next();
                 self.selected = 0;
             }
-            KeyCode::Char('n') if control => {
+            Some(AppSessionToggleNamedFilter) => {
                 self.picker_named = !self.picker_named;
                 self.selected = 0;
             }
-            KeyCode::Char('p') if control => self.picker_paths = !self.picker_paths,
-            KeyCode::Char('r') if control && self.session.is_some() => {
+            Some(AppSessionTogglePath) => self.picker_paths = !self.picker_paths,
+            Some(AppSessionRename) => {
                 if let Some(row) = self.filtered_rows().get(self.selected) {
                     let session = row.session.clone();
                     let query = self.editor.text().to_owned();
@@ -78,55 +90,35 @@ impl App {
                     self.picker_rename = Some((session, query));
                 }
             }
-            KeyCode::Char('d') if control => self.start_picker_delete(),
-            // The upstream non-invasive alias deletes only while the query is empty.
-            KeyCode::Backspace if control && self.editor.is_empty() => self.start_picker_delete(),
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => self.move_picker_down(1),
-            KeyCode::PageUp => self.selected = self.selected.saturating_sub(10),
-            KeyCode::PageDown => self.move_picker_down(10),
-            KeyCode::Left | KeyCode::Right
-                if self.picker_sort == PickerSort::Threaded && self.editor.is_empty() =>
-            {
-                self.picker_branch(key.code == KeyCode::Right);
-            }
-            KeyCode::Enter => {
+            Some(AppSessionDelete | AppSessionDeleteNoninvasive) => self.start_picker_delete(),
+            Some(TuiSelectUp) => self.selected = self.selected.saturating_sub(1),
+            Some(TuiSelectDown) => self.move_picker_down(1),
+            Some(TuiSelectPageUp) => self.selected = self.selected.saturating_sub(10),
+            Some(TuiSelectPageDown) => self.move_picker_down(10),
+            Some(TuiSelectConfirm) => {
                 if let Some(row) = self.filtered_rows().get(self.selected) {
                     self.send(actions, Action::Attach(row.session.id));
                 }
             }
-            _ if !alt => {
-                let edit = matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
-                    || matches!(key.code, KeyCode::Char(_)) && !control;
-                self.picker_edit(key);
-                if edit {
+            _ if self.picker_sort == PickerSort::Threaded
+                && self.editor.is_empty()
+                && key.modifiers == KeyModifiers::NONE
+                && matches!(key.code, KeyCode::Left | KeyCode::Right) =>
+            {
+                self.picker_branch(key.code == KeyCode::Right);
+            }
+            _ => {
+                let before = self.editor.text().len();
+                super::input::edit_bounded(&mut self.editor, key, action, INPUT_LIMIT);
+                if self.editor.text().len() != before
+                    || matches!(action, Some(TuiEditorUndo | TuiEditorYankPop))
+                {
                     self.selected = 0;
                     self.status.clear();
                 }
             }
-            _ => {}
         }
         false
-    }
-
-    fn picker_edit(&mut self, key: KeyEvent) {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Char('a') if control => self.editor.home(),
-            KeyCode::Char('e') if control => self.editor.end(),
-            KeyCode::Char('u') if control => {
-                self.editor.take();
-            }
-            KeyCode::Left => self.editor.left(),
-            KeyCode::Right => self.editor.right(),
-            KeyCode::Home => self.editor.home(),
-            KeyCode::End => self.editor.end(),
-            KeyCode::Backspace => self.editor.backspace(),
-            KeyCode::Delete => self.editor.delete(),
-            KeyCode::Char(ch) if !control && !alt => self.insert(&ch.to_string()),
-            _ => {}
-        }
     }
 
     fn move_picker_down(&mut self, distance: usize) {

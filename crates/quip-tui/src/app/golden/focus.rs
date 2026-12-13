@@ -559,7 +559,7 @@ fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
     let (plan, selected, _) = draw(&mut app);
     assert_ne!(plan, InlinePlan::Full);
     assert_eq!(selected, [" Edited src/calc.py (+6 -4)"]);
-    app.transcript.show_hotkeys(false);
+    app.transcript.show_hotkeys(app.keymap.hotkeys(false));
     let (plan, _, _) = draw(&mut app);
     assert_ne!(plan, InlinePlan::Full);
     let edit = app.view.focus.clone().expect("the edit keeps focus");

@@ -1158,6 +1158,28 @@ async fn the_models_page_filters_and_pages_through_the_models() {
     assert_eq!(context(&app)[2], "Type to filter the models.");
 }
 
+#[tokio::test]
+async fn rebound_paging_in_the_model_filter_stops_at_both_ends() {
+    use crate::keymap::{Action::*, Keymap};
+    let (mut app, _) = levels_open(None);
+    let (actions, _) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectPageDown, "f1"),
+        (TuiSelectPageUp, "f2"),
+    ]));
+    for (code, index) in [
+        (KeyCode::PageDown, 0),
+        (KeyCode::F(1), 3),
+        (KeyCode::F(1), 3),
+        (KeyCode::PageUp, 3),
+        (KeyCode::F(2), 0),
+        (KeyCode::F(2), 0),
+    ] {
+        press(&mut app, code, &actions);
+        assert_eq!(modal(&app).selected, index);
+    }
+}
+
 /// Without the chat's models, the first page says how to get one, and Esc
 /// on a model's page returns to the first page.
 #[tokio::test]

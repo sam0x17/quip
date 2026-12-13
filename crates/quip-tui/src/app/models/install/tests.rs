@@ -189,6 +189,32 @@ fn installing(
     (app, actions, messages, id)
 }
 
+#[test]
+fn installation_requires_the_active_confirmation_and_preserves_slash_labels() {
+    let (mut app, actions, mut messages) = on_available(CatalogModelState::NotDownloaded);
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectConfirm, "f1"),
+        (TuiSelectDown, "f2"),
+        (TuiSelectCancel, "/"),
+    ]));
+    assert!(panel_text(&app, 130).contains("/ cancel"));
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.models.installs.screen.is_none());
+    press(&mut app, KeyCode::F(1), &actions);
+    let _ = sent(&mut messages);
+    for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Down] {
+        press(&mut app, code, &actions);
+        assert!(screen(&app, 110).contains(" ▸ Install"));
+        assert_eq!(sent(&mut messages), Sent::default());
+    }
+    assert!(screen(&app, 110).contains("up/f2 navigate  f1 select  / close"));
+    press(&mut app, KeyCode::F(2), &actions);
+    assert!(screen(&app, 110).contains(" ▸ Back"));
+    press(&mut app, KeyCode::Char('/'), &actions);
+    assert!(app.models.installs.screen.is_none());
+    assert_eq!(sent(&mut messages), Sent::default());
+}
+
 /// Enter on an Available row opens "Install model" with what installing
 /// it takes; Back and Esc return to `/model`, and Install asks the service
 /// for a job and follows it.

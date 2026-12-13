@@ -21,10 +21,6 @@ pub(in crate::app) const PROMPT_READ_LIMIT: usize = 8 * MAX_SYSTEM_PROMPT_BYTES;
 
 const TITLE: &str = "System prompt additions";
 
-/// What the read-only view says above the prompt.
-const LONG_PROMPT_HINT: &str = "Edit prompts over 64 KiB with an external editor \
-     (Ctrl+G settings) or quip settings update --system-prompt-stdin.";
-
 /// The custom prompt's trip through an external editor.
 #[derive(Default)]
 pub(super) enum External {
@@ -72,6 +68,17 @@ impl View {
             rows: Vec::new(),
             first: 0,
             room: 0,
+        }
+    }
+
+    pub(super) fn step(&mut self, down: bool) {
+        self.first = if down {
+            self.first.saturating_add(1)
+        } else {
+            self.first.saturating_sub(1)
+        };
+        if self.width > 0 {
+            self.first = self.first.min(self.last_first());
         }
     }
 
@@ -221,19 +228,21 @@ impl Modal {
     /// A key in the read-only view, which scrolls by row or page. Before
     /// the view is first drawn its rows are unknown, so drawing it keeps
     /// the first row in range.
-    pub(super) fn prompt_key(&mut self, key: KeyEvent) {
+    pub(super) fn prompt_key(&mut self, key: KeyEvent, action: Option<crate::keymap::Action>) {
         let Mode::Prompt(view) = &mut self.mode else {
             return;
         };
         let first = view.first;
         let page = view.room.max(1);
-        view.first = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => first.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => first.saturating_add(1),
-            KeyCode::PageUp => first.saturating_sub(page),
-            KeyCode::PageDown => first.saturating_add(page),
-            KeyCode::Home => 0,
-            KeyCode::End => usize::MAX,
+        use crate::keymap::Action::{TuiSelectPageDown, TuiSelectPageUp};
+        view.first = match (action, key.code) {
+            (Some(TuiSelectPageUp), _) => first.saturating_sub(page),
+            (Some(TuiSelectPageDown), _) => first.saturating_add(page),
+            (None, KeyCode::Char(ch @ ('j' | 'k'))) if key.modifiers.is_empty() => {
+                return view.step(ch == 'j');
+            }
+            (None, KeyCode::Home) if key.modifiers.is_empty() => 0,
+            (None, KeyCode::End) if key.modifiers.is_empty() => usize::MAX,
             _ => first,
         };
         if view.width > 0 {
@@ -249,6 +258,7 @@ impl Modal {
         (width, height): (u16, u16),
         accent: Style,
         muted: Style,
+        keys: &crate::keymap::Keymap,
     ) {
         let error = error_height(self.error.as_deref(), width, muted);
         let Mode::Prompt(view) = &mut self.mode else {
@@ -256,7 +266,12 @@ impl Modal {
         };
         push_text(rows, TITLE, " ", width, accent);
         rows.push(Line::raw(""));
-        push_text(rows, LONG_PROMPT_HINT, " ", width, muted);
+        let description = format!(
+            "Edit prompts over 64 KiB with an external editor \
+             ({} settings) or quip settings update --system-prompt-stdin.",
+            keys.display(crate::keymap::Action::AppEditorExternal),
+        );
+        push_text(rows, &description, " ", width, muted);
         rows.push(Line::raw(""));
         // Room for the position, a blank row, the controls, the bottom
         // padding and any error.
@@ -279,7 +294,13 @@ impl Modal {
             muted,
         ));
         rows.push(Line::raw(""));
-        rows.push(hint(&[("↑↓", "scroll"), ("escape/ctrl+c", "back")], muted));
+        rows.push(hint(
+            &[
+                (&keys.navigation(), "scroll"),
+                (keys.text(crate::keymap::Action::TuiSelectCancel), "back"),
+            ],
+            muted,
+        ));
     }
 }
 

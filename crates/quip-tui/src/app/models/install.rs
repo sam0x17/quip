@@ -41,6 +41,7 @@
 //! row say `paused 19%`.
 
 use super::{CatalogRow, ModelSwitch, wrap};
+use crate::keymap::{Action::*, Keymap};
 use crate::{
     app::{
         App,
@@ -51,7 +52,9 @@ use crate::{
     settings::CatalogModelState,
     transcript::safe_text,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
+#[cfg(test)]
+use crossterm::event::{KeyCode, KeyModifiers};
 use quip_types::{
     CommandId, ModelFailureKind, ModelInstallRequest, ModelJob, ModelJobPhase,
     models::{human_bytes, human_duration},
@@ -587,11 +590,10 @@ impl Screen {
         self.note_clears = false;
     }
 
-    fn key(&mut self, key: KeyEvent, outbox: &mut Vec<Action>) -> Effect {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let interrupt = ctrl && key.code == KeyCode::Char('c');
-        if key.code == KeyCode::Esc || interrupt {
+    fn key(&mut self, key: KeyEvent, outbox: &mut Vec<Action>, keys: &Keymap) -> Effect {
+        let action = keys.selection_with_letters(&key);
+        let interrupt = keys.matches(AppClear, &key);
+        if action == Some(TuiSelectCancel) || interrupt {
             return match self.view {
                 View::Confirm | View::Result => Effect::Close,
                 // Ctrl+C keeps the job, so a second one quits Quip and
@@ -609,16 +611,16 @@ impl Screen {
             };
         }
         let choices = self.choices();
-        if choices.is_empty() || ctrl || alt {
+        if choices.is_empty() {
             return Effect::Stay;
         }
         let selected = self.selected.min(choices.len() - 1);
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.selected = (selected + choices.len() - 1) % choices.len();
-            }
-            KeyCode::Down | KeyCode::Char('j') => self.selected = (selected + 1) % choices.len(),
-            KeyCode::Enter => return self.choose(choices[selected], outbox),
+        match action {
+            Some(TuiSelectUp) => self.selected = (selected + choices.len() - 1) % choices.len(),
+            Some(TuiSelectDown) => self.selected = (selected + 1) % choices.len(),
+            Some(TuiSelectPageUp) => self.selected = 0,
+            Some(TuiSelectPageDown) => self.selected = choices.len() - 1,
+            Some(TuiSelectConfirm) => return self.choose(choices[selected], outbox),
             _ => {}
         }
         Effect::Stay
@@ -745,7 +747,13 @@ impl Screen {
         )
     }
 
-    fn rows(&self, width: u16, height: u16, away: Option<&str>) -> Vec<Line<'static>> {
+    fn rows(
+        &self,
+        width: u16,
+        height: u16,
+        away: Option<&str>,
+        keys: &Keymap,
+    ) -> Vec<Line<'static>> {
         let accent = role("accent");
         let muted = role("muted");
         let mut rows = vec![Line::raw("")];
@@ -798,20 +806,23 @@ impl Screen {
             );
         }
         rows.push(Line::raw(""));
-        rows.push(match self.view {
-            View::Progress if !choices.is_empty() => hint(
-                &[("↑↓", "navigate"), ("enter", "select"), ("esc", "stop")],
+        let cancel = keys.compact_cancel("esc");
+        let label = match self.view {
+            View::Progress => "stop",
+            View::Stop => "back",
+            View::Confirm | View::Result => "close",
+        };
+        rows.push(if choices.is_empty() {
+            hint(&[(cancel, label)], muted)
+        } else {
+            hint(
+                &[
+                    (&keys.navigation(), "navigate"),
+                    (keys.text(TuiSelectConfirm), "select"),
+                    (cancel, label),
+                ],
                 muted,
-            ),
-            View::Progress => hint(&[("esc", "stop")], muted),
-            View::Stop => hint(
-                &[("↑↓", "navigate"), ("enter", "select"), ("esc", "back")],
-                muted,
-            ),
-            View::Confirm | View::Result => hint(
-                &[("↑↓", "navigate"), ("enter", "select"), ("esc", "close")],
-                muted,
-            ),
+            )
         });
         if rows.len() < height {
             rows.push(Line::raw(""));
@@ -1202,7 +1213,7 @@ impl App {
         let Some(screen) = &mut installs.screen else {
             return;
         };
-        match screen.key(key, &mut installs.outbox) {
+        match screen.key(key, &mut installs.outbox, &self.keymap) {
             Effect::Stay => {}
             Effect::Close => {
                 installs.screen = None;
@@ -1267,7 +1278,7 @@ impl App {
     ) -> Option<Vec<Line<'static>>> {
         let installs = &self.models.installs;
         let screen = installs.screen.as_ref()?;
-        Some(screen.rows(width, height, installs.away.as_deref()))
+        Some(screen.rows(width, height, installs.away.as_deref(), &self.keymap))
     }
 
     /// The jobs, or what became of a request about them. A job this
@@ -1427,7 +1438,7 @@ fn ended_notice(job: &ModelJob, download: &str) -> Option<String> {
 }
 
 impl CatalogRow {
-    /// Whether Enter installs the model through the service: the service
+    /// Whether confirmation installs the model through the service: the service
     /// may take installs, and its files are not all verified yet.
     pub(super) fn installable(&self) -> bool {
         self.installs
@@ -1468,37 +1479,40 @@ impl CatalogRow {
             .filter(|_| self.job.is_none() && self.install_state())
     }
 
-    /// What the panel says under the list for a row Enter installs, or
+    /// What the panel says under the list for an installable row, or
     /// whose job runs or failed.
-    pub(super) fn install_detail(&self) -> String {
+    pub(super) fn install_detail(&self, confirm: &str) -> String {
         let (name, size) = (&self.name, &self.size);
         if let Some(job) = &self.job {
             if job.phase == ModelJobPhase::Paused {
                 return format!(
-                    "{} Enter shows it, with Resume to continue the install.",
+                    "{} {confirm} shows it, with Resume to continue the install.",
                     job.message.trim_end()
                 );
             }
-            return format!("{} Enter shows its progress.", job.message.trim_end());
+            return format!("{} {confirm} shows its progress.", job.message.trim_end());
         }
         if let Some(job) = self.shown_failure() {
-            return format!("{} Enter shows what to do next.", job.message.trim_end());
+            return format!(
+                "{} {confirm} shows what to do next.",
+                job.message.trim_end()
+            );
         }
         let install = match &self.state {
             CatalogModelState::Partial(present) => format!(
-                "{name} is partly downloaded, {present} of {size}. Enter finishes the install \
+                "{name} is partly downloaded, {present} of {size}. {confirm} finishes the install \
                  through the Quip service, continuing from the files already here."
             ),
             CatalogModelState::Unverified => format!(
-                "{name} is downloaded but not verified. Enter verifies it through the Quip \
+                "{name} is downloaded but not verified. {confirm} verifies it through the Quip \
                  service, with no download."
             ),
             CatalogModelState::Unknown(reason) => format!(
-                "Quip could not check the files of {name} ({reason}). Enter installs it through \
+                "Quip could not check the files of {name} ({reason}). {confirm} installs it through \
                  the Quip service, which checks them first."
             ),
             _ => format!(
-                "Enter installs {name} through the Quip service, which downloads {size} from \
+                "{confirm} installs {name} through the Quip service, which downloads {size} from \
                  Hugging Face and verifies it."
             ),
         };

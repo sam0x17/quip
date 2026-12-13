@@ -1,18 +1,19 @@
 //! The upstream Theme submenus in `/settings` → Appearance (`settings-selector.js` `ThemeSubmenu`,
 //! drawn as `settings-submenu.js` `SelectSubmenu` and the upstream TUI's `SettingsList`): choose one
 //! theme, or one theme for a light terminal and one for a dark one, previewing the
-//! highlighted theme as upstream does. The keys are the upstream defaults; Quip's `j`/`k` do not apply here.
+//! highlighted theme as upstream does. The keys follow the keymap. Quip's `j`/`k` do not apply here.
 //! The upstream MIT notice is the license file in this crate's `src` directory.
 
+use crate::keymap::{Action::*, Keymap, order};
 use crate::{
-    app::dialog::{
-        CANCEL_KEY, CONFIRM_KEY, Columns, ListKey, SelectItem, SelectList, joined_lines, truncate,
-    },
+    app::dialog::{Columns, ListKey, SelectItem, SelectList, joined_lines, truncate},
     palette::role,
     theme::{Appearance, registry::SYSTEM, setting},
     transcript::text_lines,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[cfg(test)]
+use crossterm::event::KeyModifiers;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -135,33 +136,38 @@ impl Menu {
         self.preview.as_deref()
     }
 
+    #[cfg(test)]
     pub(super) fn key(&mut self, key: KeyEvent) -> Outcome {
+        self.key_with(key, &Keymap::defaults(Default::default()))
+    }
+
+    pub(super) fn key_with(&mut self, key: KeyEvent, keymap: &Keymap) -> Outcome {
+        let selection = keymap.first_match(order::SELECT, &key);
         let rows = AUTOMATIC_ROWS.len();
         let action = match &mut self.screen {
             Screen::Single(list) | Screen::Side(_, list) => {
                 let before = list.selected_index();
-                let action = list.key(key);
+                let action = list.key_with(key, keymap);
                 // the upstream TUI's page keys report a change only when the highlight moves; Up and
                 // Down always do, even round a list of one.
-                let paged = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+                let paged = matches!(selection, Some(TuiSelectPageUp | TuiSelectPageDown));
                 if paged && list.selected_index() == before {
                     return Outcome::Stay;
                 }
                 action
             }
             Screen::Automatic(selected) => {
-                let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                let alt = key.modifiers.contains(KeyModifiers::ALT);
-                match key.code {
-                    KeyCode::Esc => return Outcome::Cancel,
-                    KeyCode::Char('c') if control && !alt => return Outcome::Cancel,
-                    _ if !key.modifiers.is_empty() => {}
-                    KeyCode::Up => *selected = selected.checked_sub(1).unwrap_or(rows - 1),
-                    KeyCode::Down => *selected = (*selected + 1) % rows,
-                    KeyCode::PageUp => *selected = selected.saturating_sub(rows),
-                    KeyCode::PageDown => *selected = (*selected + rows).min(rows - 1),
-                    // `SettingsList` also takes Space.
-                    KeyCode::Enter | KeyCode::Char(' ') => {
+                match selection {
+                    Some(TuiSelectCancel) => return Outcome::Cancel,
+                    Some(TuiSelectUp) => *selected = selected.checked_sub(1).unwrap_or(rows - 1),
+                    Some(TuiSelectDown) => *selected = (*selected + 1) % rows,
+                    Some(TuiSelectPageUp) => *selected = selected.saturating_sub(rows),
+                    Some(TuiSelectPageDown) => *selected = (*selected + rows).min(rows - 1),
+                    Some(TuiSelectConfirm) => {
+                        let row = *selected;
+                        return self.activate(row);
+                    }
+                    None if key.code == KeyCode::Char(' ') && key.modifiers.is_empty() => {
                         let row = *selected;
                         return self.activate(row);
                     }
@@ -338,10 +344,20 @@ impl Menu {
 
     /// The submenu's rows in at most `height` lines, each indented one column as the rest of
     /// the settings panel, and the line of each list item that a click can choose.
+    #[cfg(test)]
     pub(super) fn rows(
         &self,
         width: u16,
         height: usize,
+    ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+        self.rows_with(width, height, &Keymap::defaults(Default::default()))
+    }
+
+    pub(super) fn rows_with(
+        &self,
+        width: u16,
+        height: usize,
+        keys: &Keymap,
     ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
         let inner = width.saturating_sub(1).max(1);
         let mut lines = Vec::new();
@@ -357,6 +373,7 @@ impl Menu {
                 list,
                 inner,
                 height,
+                keys,
             ),
             Screen::Automatic(_) | Screen::Side(..) => {
                 text(&mut lines, "Automatic Theme", heading(), inner);
@@ -386,6 +403,7 @@ impl Menu {
                         list,
                         inner,
                         height,
+                        keys,
                     ),
                     Screen::Side(Side::Dark, list) => submenu_rows(
                         &mut lines,
@@ -397,9 +415,10 @@ impl Menu {
                         list,
                         inner,
                         height,
+                        keys,
                     ),
                     Screen::Automatic(selected) => {
-                        self.settings_rows(&mut lines, &mut hits, *selected, inner);
+                        self.settings_rows(&mut lines, &mut hits, *selected, inner, keys);
                     }
                     Screen::Single(_) => unreachable!(),
                 }
@@ -434,6 +453,7 @@ impl Menu {
         hits: &mut Vec<(usize, usize)>,
         selected: usize,
         width: u16,
+        keys: &Keymap,
     ) {
         let width = usize::from(width);
         let (accent, muted, dim) = (role("accent"), role("muted"), role("dim"));
@@ -481,7 +501,11 @@ impl Menu {
             lines.push(Line::styled(format!("  {line}"), dim));
         }
         lines.push(Line::raw(""));
-        let hint = format!("  {CONFIRM_KEY}/space to change · {CANCEL_KEY} to cancel");
+        let hint = format!(
+            "  {}/space to change · {} to cancel",
+            keys.text(TuiSelectConfirm),
+            keys.text(TuiSelectCancel)
+        );
         lines.push(Line::styled(ellipsis(&hint, width), dim));
     }
 }
@@ -494,12 +518,17 @@ fn submenu_rows(
     list: &SelectList,
     width: u16,
     height: usize,
+    keys: &Keymap,
 ) {
     text(lines, title, heading(), width);
     lines.push(Line::raw(""));
     text(lines, description, role("muted"), width);
     lines.push(Line::raw(""));
-    let hint = format!("  {CONFIRM_KEY} to select · {CANCEL_KEY} to go back");
+    let hint = format!(
+        "  {} to select · {} to go back",
+        keys.text(TuiSelectConfirm),
+        keys.text(TuiSelectCancel)
+    );
     let mut footer = vec![Line::raw("")];
     text(&mut footer, &hint, role("dim"), width);
     let room = height.saturating_sub(lines.len() + footer.len());

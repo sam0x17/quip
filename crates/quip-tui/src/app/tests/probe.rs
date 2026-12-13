@@ -98,6 +98,31 @@ fn press(app: &mut App, actions: &mpsc::Sender<Action>, code: KeyCode) {
     app.key(key(code, KeyModifiers::NONE), actions);
 }
 
+#[test]
+fn rebound_probe_confirmation_ignores_old_keys_and_unrelated_super_shortcuts() {
+    use crate::keymap::{Action::*, Keymap};
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectConfirm, "f1"),
+        (TuiSelectCancel, "f2"),
+        (AppToolsExpand, "super+enter"),
+    ]));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe", &actions);
+    assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Status]));
+    press(&mut app, &actions, KeyCode::Enter);
+    app.key(key(KeyCode::Enter, KeyModifiers::SUPER), &actions);
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(sent(&mut messages).is_empty());
+    assert!(drawn_screen(&mut app, 110, 40).contains("f1 select"));
+    press(&mut app, &actions, KeyCode::F(1));
+    assert!(matches!(
+        sent(&mut messages)[..],
+        [CapacityCommand::Start(_)]
+    ));
+}
+
 /// The plan names the measurement, its duration and disruption, the
 /// capacity now and the chats it would affect; `r` switches the start
 /// policy to the next request boundary, and a Mac may include SSD-backed
@@ -358,7 +383,7 @@ fn the_probe_plan_draws_with_the_shared_dialog_components() {
     capacity(&mut app, status(None));
     let (actions, _messages) = mpsc::channel(8);
     app.command("/probe", &actions);
-    let rows = app.probe.rows(100, 40, '⠋', None).unwrap();
+    let rows = app.probe.rows(100, 40, '⠋', None, &app.keymap).unwrap();
     let (accent, muted) = (
         crate::palette::role("accent"),
         crate::palette::role("muted"),

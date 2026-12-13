@@ -7,6 +7,7 @@
 //! for it or the permissions are restricted.
 
 use super::{App, input::dialog_key};
+use crate::keymap::{Action::*, Keymap, order};
 use crate::{
     editor::Editor,
     network::Action,
@@ -14,7 +15,9 @@ use crate::{
     settings::{PermissionsProblem, PermissionsSaved},
     transcript::safe_text,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
+#[cfg(test)]
+use crossterm::event::{KeyCode, KeyModifiers};
 use quip_runtime::RuntimePaths;
 use quip_types::{
     AgentFileAccess, AgentPermissions, Run, RunState, SessionId, fuzzy::fuzzy_filter,
@@ -25,7 +28,6 @@ use tokio::sync::{mpsc, oneshot};
 const VISIBLE_ITEMS: usize = 10;
 const TITLE: &str = "Agent Permissions";
 const CONTEXT: &str = "Changes apply at the next tool call, including in running chats";
-const HINT: &str = "↑↓ navigate · enter select · escape cancel";
 
 #[derive(Default)]
 pub(super) struct Permissions {
@@ -145,27 +147,23 @@ impl Selector {
         fuzzy_filter(items, self.search.text(), |item| item.search.clone())
     }
 
-    fn key(&mut self, key: KeyEvent) -> Effect {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
-            return Effect::Close;
-        }
+    fn key(&mut self, key: KeyEvent, keymap: &crate::keymap::Keymap) -> Effect {
         let items = self.items();
         let count = items.len();
         let selected = self.selected.min(count.saturating_sub(1));
-        match key.code {
-            KeyCode::Up | KeyCode::Down if !alt && !ctrl && count > 0 => {
-                self.selected = if key.code == KeyCode::Up {
+        match keymap.first_match(order::SELECT, &key) {
+            Some(TuiSelectCancel) => return Effect::Close,
+            Some(direction @ (TuiSelectUp | TuiSelectDown)) if count > 0 => {
+                self.selected = if direction == TuiSelectUp {
                     (selected + count - 1) % count
                 } else {
                     (selected + 1) % count
                 };
             }
-            KeyCode::PageUp if count > 0 => self.selected = 0,
-            KeyCode::PageDown if count > 0 => self.selected = count - 1,
+            Some(TuiSelectPageUp) if count > 0 => self.selected = 0,
+            Some(TuiSelectPageDown) if count > 0 => self.selected = count - 1,
             // The custom row keeps the saved permissions as they are.
-            KeyCode::Enter => {
+            Some(TuiSelectConfirm) => {
                 return match items.into_iter().nth(selected) {
                     Some(Item {
                         value: Some((name, permissions)),
@@ -175,14 +173,14 @@ impl Selector {
                     None => Effect::Stay,
                 };
             }
-            _ => self.edit_search(key),
+            _ => self.edit_search(key, keymap),
         }
         Effect::Stay
     }
 
-    fn edit_search(&mut self, key: KeyEvent) {
+    fn edit_search(&mut self, key: KeyEvent, keymap: &crate::keymap::Keymap) {
         let previous = self.search.text().to_owned();
-        dialog_key(&mut self.search, key, true);
+        dialog_key(&mut self.search, key, keymap, true);
         if self.search.text() != previous {
             self.selected = 0;
         }
@@ -191,7 +189,7 @@ impl Selector {
     /// The thinking selector's rows: a blank row, the title and context
     /// indented one column, the search input, a blank row, the list, a blank
     /// row and the hint.
-    fn rows(&self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {
+    fn rows(&self, width: u16, height: u16, keys: &Keymap) -> (Vec<Line<'static>>, (u16, u16)) {
         let muted = role("muted");
         let accent = role("accent");
         let view = self.search.display(width.saturating_sub(3).max(1), 1);
@@ -235,7 +233,15 @@ impl Selector {
             rows.push(Line::styled(format!("  ({}/{total})", selected + 1), muted));
         }
         rows.push(Line::raw(""));
-        rows.push(Line::styled(format!(" {HINT}"), muted));
+        rows.push(Line::styled(
+            format!(
+                " {} navigate · {} select · {} cancel",
+                keys.navigation(),
+                keys.text(TuiSelectConfirm),
+                keys.compact_cancel("escape")
+            ),
+            muted,
+        ));
         (rows, cursor)
     }
 }
@@ -323,7 +329,7 @@ impl App {
         let Some(selector) = &mut self.permissions.selector else {
             return;
         };
-        match selector.key(key) {
+        match selector.key(key, &self.keymap) {
             Effect::Stay => {}
             Effect::Close => {
                 self.permissions.selector = None;
@@ -350,7 +356,12 @@ impl App {
         width: u16,
         height: u16,
     ) -> Option<(Vec<Line<'static>>, (u16, u16))> {
-        Some(self.permissions.selector.as_ref()?.rows(width, height))
+        Some(
+            self.permissions
+                .selector
+                .as_ref()?
+                .rows(width, height, &self.keymap),
+        )
     }
 
     /// Writes the permissions on a blocking thread, since the write waits

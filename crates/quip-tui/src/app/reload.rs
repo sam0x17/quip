@@ -96,12 +96,43 @@ impl ClientLoad {
         Self {
             ui: settings.as_ref().map(|settings| settings.preferences.ui),
             appearance: settings.map(|settings| settings.draft.appearance),
+            resources: presentation_resources(&loaded),
             keybindings: loaded.keybindings,
-            resources: theme_resources(&loaded.themes),
             themes: loaded.themes,
             theme_paths: loaded.theme_paths,
         }
     }
+}
+
+/// Build both client sections from the same startup or reload attempt.
+/// A rejected file is reported even though the previous keymap stays active.
+pub(super) fn presentation_resources(loaded: &presentation::Loaded) -> ClientResources {
+    let mut resources = theme_resources(&loaded.themes);
+    let bindings = &loaded.keybindings;
+    let diagnostic = |message: &String, severity| ClientDiagnostic {
+        section: ClientSection::KeybindingIssues,
+        diagnostic: ResourceDiagnostic {
+            severity,
+            path: bindings
+                .path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            message: message.clone(),
+            collision: None,
+        },
+    };
+    resources.diagnostics.extend(
+        bindings
+            .issues
+            .iter()
+            .map(|issue| diagnostic(issue, DiagnosticSeverity::Warning)),
+    );
+    if let Err(reason) = &bindings.keymap {
+        resources
+            .diagnostics
+            .push(diagnostic(reason, DiagnosticSeverity::Error));
+    }
+    resources
 }
 
 /// What the theme files add to the listing: each loaded theme file with the

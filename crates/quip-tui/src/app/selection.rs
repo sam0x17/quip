@@ -1298,9 +1298,7 @@ impl App {
         let plain = |expected: KeyModifiers| modifiers == expected;
         let copy = match key.code {
             KeyCode::Char('c') => {
-                plain(KeyModifiers::SUPER)
-                    || plain(KeyModifiers::CONTROL)
-                    || plain(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                plain(KeyModifiers::SUPER) || plain(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
             }
             KeyCode::Char('C') => {
                 plain(KeyModifiers::CONTROL | KeyModifiers::SHIFT) || plain(KeyModifiers::CONTROL)
@@ -1308,7 +1306,11 @@ impl App {
             KeyCode::Insert => plain(KeyModifiers::CONTROL),
             _ => false,
         };
-        if copy {
+        if copy
+            || self
+                .keymap
+                .matches(crate::keymap::Action::TuiInputCopy, &key)
+        {
             let (text, source) = if transcript {
                 let rows = self.selection_rows();
                 (self.selection.text(&rows), CopySource::Transcript)
@@ -1323,7 +1325,10 @@ impl App {
             }
             return true;
         }
-        if key.code == KeyCode::Esc && modifiers.is_empty() {
+        if self
+            .keymap
+            .matches(crate::keymap::Action::AppInterrupt, &key)
+        {
             if transcript {
                 self.selection.clear();
             } else {

@@ -55,9 +55,6 @@ const TRUNCATED: &str = "\n[Preview truncated; full content remains in saved his
 const HISTORY_NOTICE: &str = "[Earlier saved history is outside this view.]";
 const ROW_NOTICE: &str = "[Earlier display rows omitted; saved history is unchanged.]";
 
-/// Expand hints draw in the terminal's faint text.
-const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
-
 /// What the transcript's rows link, which the terminal draws as OSC 8 links and a fullscreen
 /// click opens. Nothing links while the terminal does not show links.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -608,8 +605,8 @@ enum NoticeContent {
     /// reference agent draws its project trust warning.
     TrustWarning(String),
     Panel(Panel),
-    /// Whether the fullscreen keys apply.
-    Hotkeys(bool),
+    /// The Markdown table of shortcuts active when the command ran.
+    Hotkeys(String),
     /// The path `/debug` wrote.
     DebugLog(String),
 }
@@ -633,6 +630,7 @@ pub(crate) struct Transcript {
     thinking: bool,
     tools: bool,
     theme: TranscriptTheme,
+    hints: crate::keymap::Hints,
     /// What the rows link.
     links: Links,
     cached_width: Option<u16>,
@@ -705,6 +703,7 @@ impl Default for Transcript {
             thinking: true,
             tools: false,
             theme: TranscriptTheme::default(),
+            hints: crate::keymap::Hints::default(),
             links: Links::default(),
             cached_width: None,
             cached_rows: Vec::new(),
@@ -1363,9 +1362,18 @@ impl Transcript {
     fn new_rows(&self) -> Rows {
         Rows {
             theme: self.theme,
+            hints: self.hints.clone(),
             links: self.links.clone(),
             images: self.images.clone(),
             ..Rows::default()
+        }
+    }
+
+    /// Invalidate the assembled rows. The piece cache checks this generation too.
+    pub(crate) fn set_hints(&mut self, hints: &crate::keymap::Hints) {
+        if !self.hints.same_generation(hints) {
+            self.hints = hints.clone();
+            self.cached_width = None;
         }
     }
 
@@ -1433,8 +1441,8 @@ impl Transcript {
         });
     }
 
-    pub(crate) fn show_hotkeys(&mut self, fullscreen: bool) {
-        self.push_notice(NoticeContent::Hotkeys(fullscreen));
+    pub(crate) fn show_hotkeys(&mut self, table: String) {
+        self.push_notice(NoticeContent::Hotkeys(table));
     }
 
     /// The notice after `/debug`: a padded check line in `accent` and the log's path in `muted`.
@@ -1594,7 +1602,7 @@ impl Transcript {
                     }
                     rows.blank(card);
                 }
-                NoticeContent::Hotkeys(fullscreen) => rows.hotkeys(width, *fullscreen),
+                NoticeContent::Hotkeys(table) => rows.hotkeys(width, table),
                 NoticeContent::Session(info) => info.render(rows, width),
                 // A `Text` component with one row of padding above and below.
                 NoticeContent::DebugLog(path) => {
@@ -1956,10 +1964,14 @@ impl Entry {
                         rows.blank(card);
                     }
                     if let Some(label) = collapsed.filter(|_| !expanded) {
+                        if rows.expand_key().is_empty() {
+                            rows.padded(label.trim_end_matches(" ("), width, text, card, true);
+                            break;
+                        }
                         let spans = [
                             Span::styled(label, text),
-                            Span::styled("ctrl+o", text.patch(MUTED)),
-                            Span::styled(" to expand)", text),
+                            Span::styled(rows.expand_key().to_owned(), crate::palette::role("dim")),
+                            Span::styled(" to expand)", crate::palette::role("muted")),
                         ];
                         rows.styled(&spans, width, card, true);
                         break;
@@ -2074,6 +2086,7 @@ struct Rows {
     sources: VecDeque<RowSource>,
     omitted: bool,
     theme: TranscriptTheme,
+    hints: crate::keymap::Hints,
     /// What the rows link.
     links: Links,
     /// How tool-result images are drawn.
@@ -2098,10 +2111,15 @@ struct Finished {
 }
 
 impl Rows {
+    fn expand_key(&self) -> &str {
+        self.hints.text(crate::keymap::Action::AppToolsExpand)
+    }
+
     /// Rows drawn with these rows' theme and links, for a part that is placed among them.
     fn nested(&self) -> Self {
         Self {
             theme: self.theme,
+            hints: self.hints.clone(),
             links: self.links.clone(),
             images: self.images.clone(),
             ..Self::default()
@@ -2202,7 +2220,7 @@ impl Rows {
         }
     }
 
-    fn hotkeys(&mut self, width: u16, fullscreen: bool) {
+    fn hotkeys(&mut self, width: u16, table: &str) {
         // The upstream 1.8.0 interactive-mode.js uses a bordered, padded Markdown table.
         let border = Line::styled(
             "─".repeat(usize::from(width)),
@@ -2218,26 +2236,7 @@ impl Rows {
         );
         self.spacer();
         self.spacer();
-        let mut bindings = include_str!("transcript/hotkeys.md").to_owned();
-        // Upstream has no fullscreen mode. Quip adds its keys only where they work.
-        if fullscreen {
-            bindings.push('\n');
-            bindings.push_str(include_str!("transcript/hotkeys-fullscreen.md"));
-        }
-        if cfg!(target_os = "macos") {
-            bindings = bindings.replace("Alt+", "Option+");
-        }
-        if crate::keymap::Platform::detect().wsl {
-            // Upstream 1.8.0 binds fewer fullscreen keys on Windows and WSL.
-            for (key, windows) in [
-                ("Ctrl+Up/Ctrl+Shift+Up", "Ctrl+Up"),
-                ("Ctrl+Down/Ctrl+Shift+Down", "Ctrl+Down"),
-                ("Ctrl+Shift+F", "Ctrl+F"),
-            ] {
-                bindings = bindings.replace(key, windows);
-            }
-        }
-        self.markdown(&bindings, width, Style::default(), false);
+        self.markdown(table, width, Style::default(), false);
         self.spacer();
         self.push_with(border, RowSource::SYNTHETIC);
     }
@@ -5224,6 +5223,40 @@ mod tests {
         transcript.replace(&[]);
         assert!(transcript.is_empty());
         assert!(transcript.rows(80).is_empty());
+    }
+
+    #[test]
+    fn a_keymap_replacement_refreshes_the_cached_card_at_the_same_width() {
+        use crate::keymap::{Action, KeyId, Keymap, Platform};
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::Compaction {
+            summary: "retained summary".into(),
+            first_kept: None,
+            source_revision: 1,
+            system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
+        }));
+        assert!(lines(&mut transcript, 80).contains("ctrl+o to expand"));
+        let map = Keymap::new(
+            Platform::default(),
+            vec![(
+                Action::AppToolsExpand,
+                vec![KeyId::parse("ctrl+e").unwrap()],
+            )],
+        );
+        transcript.set_hints(&map.hints);
+        let updated = lines(&mut transcript, 80);
+        assert!(updated.contains("ctrl+e to expand"));
+        assert!(!updated.contains("ctrl+o"));
+        let renders = transcript.renders;
+        transcript.set_hints(&map.hints.clone());
+        assert_eq!(lines(&mut transcript, 80), updated);
+        assert_eq!(transcript.renders, renders);
+        let unbound = Keymap::test_bindings(&[(Action::AppToolsExpand, "")]);
+        transcript.set_hints(&unbound.hints);
+        let hidden = lines(&mut transcript, 80);
+        assert!(hidden.contains("Context compacted"));
+        assert!(!hidden.contains("Context compacted ("));
     }
 
     #[test]

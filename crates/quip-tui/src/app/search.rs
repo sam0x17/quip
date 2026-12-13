@@ -8,8 +8,17 @@
 mod index;
 
 use super::scroll::Scroll;
-use crate::{app::render::truncate, editor::Editor, keymap::Platform, palette::role};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crate::{
+    app::render::truncate,
+    editor::Editor,
+    keymap::{
+        Action,
+        Action::{TuiAltScreenSearchNext, TuiAltScreenSearchPrevious},
+        Keymap,
+    },
+    palette::role,
+};
+use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use index::{Index, Key};
 use ratatui::{
     Frame,
@@ -23,63 +32,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const PLACEHOLDER: &str = "Find in transcript";
-const PREVIOUS_LABEL: &str = "↑ Shift+Enter";
-const NEXT_LABEL: &str = "↓ Enter";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Direction {
     Previous,
     Next,
-}
-
-/// Keys the open search handles before its input sees them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Command {
-    Navigate(Direction),
-    Close,
-}
-
-/// `tui.altScreen.search`: Ctrl+Shift+F, or Ctrl+F with Windows key bindings.
-pub(super) fn toggle_key(key: KeyEvent) -> bool {
-    let expected = if Platform::detect().wsl {
-        KeyModifiers::CONTROL
-    } else {
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT
-    };
-    key.modifiers == expected && matches!(key.code, KeyCode::Char('f' | 'F'))
-}
-
-/// `tui.altScreen.searchNext`, `searchPrevious` and `searchClose`.
-pub(super) fn command(key: KeyEvent) -> Option<Command> {
-    let control = KeyModifiers::CONTROL;
-    let shift = KeyModifiers::SHIFT;
-    match (key.code, key.modifiers) {
-        (KeyCode::Enter, KeyModifiers::NONE) => Some(Command::Navigate(Direction::Next)),
-        (KeyCode::Char('g'), modifiers) if modifiers == control => {
-            Some(Command::Navigate(Direction::Next))
-        }
-        (KeyCode::Enter, modifiers) if modifiers == shift => {
-            Some(Command::Navigate(Direction::Previous))
-        }
-        (KeyCode::Char('g' | 'G'), modifiers) if modifiers == control | shift => {
-            Some(Command::Navigate(Direction::Previous))
-        }
-        (KeyCode::Esc, KeyModifiers::NONE) => Some(Command::Close),
-        _ => None,
-    }
-}
-
-/// `tui.altScreen.previousPrompt` / `nextPrompt`: Ctrl+Up or Ctrl+Shift+Up
-/// (Ctrl+Up only with Windows key bindings), and the same for Down.
-pub(super) fn prompt_jump(key: KeyEvent) -> Option<Direction> {
-    let control = KeyModifiers::CONTROL;
-    let accepted = key.modifiers == control
-        || (!Platform::detect().wsl && key.modifiers == control | KeyModifiers::SHIFT);
-    match key.code {
-        KeyCode::Up if accepted => Some(Direction::Previous),
-        KeyCode::Down if accepted => Some(Direction::Next),
-        _ => None,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,11 +69,20 @@ pub(super) struct Search {
     anchor: Option<usize>,
     hover: Option<Direction>,
     buttons: Option<Buttons>,
+    previous_label: String,
+    next_label: String,
 }
 
+#[cfg(any(test, feature = "bench"))]
 impl Default for Search {
     fn default() -> Self {
-        Self {
+        Self::new(&Keymap::defaults(crate::keymap::Platform::default()))
+    }
+}
+
+impl Search {
+    pub(super) fn new(keymap: &Keymap) -> Self {
+        let mut search = Self {
             input: Editor::new(),
             query: String::new(),
             index: Index::default(),
@@ -126,54 +92,30 @@ impl Default for Search {
             anchor: None,
             hover: None,
             buttons: None,
-        }
+            previous_label: String::new(),
+            next_label: String::new(),
+        };
+        search.set_labels(keymap);
+        search
     }
-}
 
-impl Search {
+    pub(super) fn set_labels(&mut self, keymap: &Keymap) {
+        // The compact search buttons name only the first binding.
+        let label = |arrow: &str, action| match keymap.keys(action).first() {
+            None => arrow.to_owned(),
+            Some(key) => format!(
+                "{arrow} {}",
+                crate::keymap::key::format_key_text(key.raw(), keymap.platform().darwin, true)
+            ),
+        };
+        self.previous_label = label("↑", TuiAltScreenSearchPrevious);
+        self.next_label = label("↓", TuiAltScreenSearchNext);
+    }
+
     /// Edit the query with the upstream single-line input bindings.
-    pub fn key(&mut self, key: KeyEvent) {
+    pub fn key(&mut self, key: KeyEvent, action: Option<Action>) {
         let before = self.input.text().to_owned();
-        let none = KeyModifiers::NONE;
-        let control = KeyModifiers::CONTROL;
-        let alt = KeyModifiers::ALT;
-        let shift = KeyModifiers::SHIFT;
-        let modifiers = key.modifiers;
-        let input = &mut self.input;
-        match key.code {
-            KeyCode::Left if modifiers == none => input.left(),
-            KeyCode::Right if modifiers == none => input.right(),
-            KeyCode::Char('b') if modifiers == control => input.left(),
-            KeyCode::Char('f') if modifiers == control => input.right(),
-            KeyCode::Left if modifiers == alt || modifiers == control => input.word_left(),
-            KeyCode::Right if modifiers == alt || modifiers == control => input.word_right(),
-            KeyCode::Char('b') if modifiers == alt => input.word_left(),
-            KeyCode::Char('f') if modifiers == alt => input.word_right(),
-            KeyCode::Home if modifiers == none => input.home(),
-            KeyCode::End if modifiers == none => input.end(),
-            KeyCode::Char('a') if modifiers == control => input.home(),
-            KeyCode::Char('e') if modifiers == control => input.end(),
-            KeyCode::Backspace if modifiers == none || modifiers == shift => input.backspace(),
-            KeyCode::Delete if modifiers == none || modifiers == shift => input.delete(),
-            KeyCode::Char('d') if modifiers == control => input.delete(),
-            KeyCode::Char('w') if modifiers == control => input.kill_word_left(),
-            KeyCode::Backspace if modifiers == alt => input.kill_word_left(),
-            KeyCode::Char('d') if modifiers == alt => input.kill_word_right(),
-            KeyCode::Delete if modifiers == alt => input.kill_word_right(),
-            KeyCode::Char('u') if modifiers == control => input.kill_to_start(),
-            KeyCode::Char('k') if modifiers == control => input.kill_to_end(),
-            KeyCode::Char('y') if modifiers == control => {
-                let _ = input.yank();
-            }
-            KeyCode::Char('y') if modifiers == alt => {
-                let _ = input.yank_pop();
-            }
-            KeyCode::Char('-' | '_') if modifiers == control => input.undo(),
-            KeyCode::Char(ch) if modifiers == none || modifiers == shift => {
-                let _ = input.type_character(ch);
-            }
-            _ => {}
-        }
+        super::input::edit_field(&mut self.input, key, action);
         if self.input.text() != before {
             self.query_changed();
         }
@@ -309,7 +251,11 @@ impl Search {
         input_row.extend(content);
         input_row.push(Span::raw("│"));
 
-        let (mut previous, mut next, mut separator) = (PREVIOUS_LABEL, NEXT_LABEL, " · ");
+        let (mut previous, mut next, mut separator) = (
+            self.previous_label.as_str(),
+            self.next_label.as_str(),
+            " · ",
+        );
         let available = inner.saturating_sub(3);
         let mut controls = previous.width() + separator.width() + next.width();
         if controls > available {
@@ -323,7 +269,8 @@ impl Search {
         let mut footer = vec![Span::raw(format!("└{}", "─".repeat(left_rule)))];
         let mut buttons = None;
         if show {
-            let label = |text: &'static str, hovered: bool| {
+            let label = |text: &str, hovered: bool| {
+                let text = text.to_owned();
                 if hovered {
                     Span::styled(text, Style::new().add_modifier(Modifier::UNDERLINED))
                 } else {

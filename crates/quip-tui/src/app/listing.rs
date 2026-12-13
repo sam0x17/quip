@@ -40,16 +40,6 @@ use tests::role;
 #[cfg(test)]
 mod tests;
 
-/// The key that expands the header and the listing, as the collapsed rows
-/// name it. Key handling binds Ctrl+O itself: the keymap's
-/// `app.tools.expand` does not reach it yet, so a keybinding file cannot
-/// move it and the rows name it as the header does.
-pub(super) const EXPAND_KEY: &str = "ctrl+o";
-
-/// What the collapsed rows name in fullscreen, where the mouse is captured
-/// and a click on a listing row expands it as Ctrl+O does.
-const EXPAND_KEY_OR_CLICK: &str = "ctrl+o or click";
-
 /// The roles the listing draws with.
 const ROLES: [&str; 7] = [
     "accent",
@@ -154,6 +144,7 @@ impl App {
             agent: agent.as_deref(),
             quiet: self.preferences.quiet_startup != quip_types::QuietStartup::Off,
             fullscreen: self.fullscreen,
+            expand: self.keymap.text(crate::keymap::Action::AppToolsExpand),
         };
         self.listing.rows(listing, width, self.startup_expanded)
     }
@@ -186,6 +177,7 @@ struct Drawn {
     agent: Option<PathBuf>,
     quiet: bool,
     fullscreen: bool,
+    expand: String,
     extension_issues: Vec<String>,
     trust: TrustListing,
     client: ClientResources,
@@ -204,6 +196,7 @@ impl ListingCache {
                 && drawn.agent.as_deref() == listing.agent
                 && drawn.quiet == listing.quiet
                 && drawn.fullscreen == listing.fullscreen
+                && drawn.expand == listing.expand
                 && drawn.extension_issues == listing.extension_issues
                 && drawn.trust == *listing.trust
                 && drawn.client == *listing.client
@@ -220,6 +213,7 @@ impl ListingCache {
                 agent: listing.agent.map(Path::to_path_buf),
                 quiet: listing.quiet,
                 fullscreen: listing.fullscreen,
+                expand: listing.expand.to_owned(),
                 extension_issues: listing.extension_issues.to_vec(),
                 trust: listing.trust.clone(),
                 client: listing.client.clone(),
@@ -266,6 +260,7 @@ struct Listing<'a> {
     /// the collapsed rows name the click beside Ctrl+O, and a scrollbar can
     /// take the last column, which the collapsed rows leave free.
     fullscreen: bool,
+    expand: &'a str,
 }
 
 /// Where the terminal's own theme loads are shown from, for text drawn
@@ -324,6 +319,7 @@ impl ThemeText<'_> {
             // Only the diagnostic sections.
             quiet: true,
             fullscreen: false,
+            expand: "",
         }
     }
 }
@@ -412,13 +408,14 @@ impl Listing<'_> {
         } else {
             "to list"
         };
-        if let Some(last) = rows.last_mut() {
-            let key = if self.fullscreen {
-                EXPAND_KEY_OR_CLICK
-            } else {
-                EXPAND_KEY
+        if let Some(last) = rows.last_mut()
+            && (self.fullscreen || !self.expand.is_empty())
+        {
+            let hint = match (self.expand, self.fullscreen) {
+                ("", _) => format!("click {what}"),
+                (key, true) => format!("{key} or click {what}"),
+                (key, false) => format!("{key} {what}"),
             };
-            let hint = format!("{key} {what}");
             last.push((" · ", Span::styled(hint, role("dim"))));
         }
         for units in rows {

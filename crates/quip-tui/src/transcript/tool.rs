@@ -431,10 +431,22 @@ fn render_tool_body(
 /// dim and ` to expand)` muted.
 pub(super) fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) {
     let muted = crate::palette::role("muted");
+    if rows.expand_key().is_empty() {
+        let first = rows.pushed;
+        rows.padded(
+            &format!("{})", text.trim_end_matches(',')),
+            width,
+            muted,
+            base,
+            true,
+        );
+        rows.synthetic_since(first);
+        return;
+    }
     let spans = [
         Span::styled(text, muted),
         Span::raw(" "),
-        Span::styled("ctrl+o", crate::palette::role("dim")),
+        Span::styled(rows.expand_key().to_owned(), crate::palette::role("dim")),
         Span::styled(" to expand", muted),
         Span::styled(")", muted),
     ];

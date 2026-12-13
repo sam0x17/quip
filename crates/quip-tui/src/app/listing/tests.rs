@@ -193,6 +193,7 @@ fn listing<'a>(
         agent: None,
         quiet: false,
         fullscreen: false,
+        expand: "ctrl+o",
     }
 }
 
@@ -718,6 +719,7 @@ fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
             home: Some(Path::new(HOME)),
             agent: None,
             quiet: false,
+            expand: "ctrl+o",
             fullscreen: false,
         }
         .rows(30, true),
@@ -1536,6 +1538,7 @@ fn listing_follows_the_header_and_ctrl_o() {
         agent: None,
         quiet: false,
         fullscreen: false,
+        expand: "ctrl+o",
     }
     .display("/project with spaces/AGENTS.md");
     assert_eq!(

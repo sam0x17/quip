@@ -1,14 +1,21 @@
 use super::*;
-use crossterm::event::{KeyEventKind, KeyEventState};
+use crossterm::event::{KeyCode, KeyEventKind, KeyEventState, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
 fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
     KeyEvent::new_with_kind_and_state(code, modifiers, KeyEventKind::Press, KeyEventState::NONE)
 }
 
+impl Search {
+    fn press(&mut self, event: KeyEvent) {
+        let map = Keymap::defaults(crate::keymap::Platform::default());
+        self.key(event, map.first_match(crate::keymap::order::INPUT, &event));
+    }
+}
+
 fn typed(search: &mut Search, text: &str) {
     for ch in text.chars() {
-        search.key(press(KeyCode::Char(ch), KeyModifiers::NONE));
+        search.press(press(KeyCode::Char(ch), KeyModifiers::NONE));
     }
 }
 
@@ -206,7 +213,7 @@ fn query_selects_the_first_match_at_or_below_the_view_and_navigation_wraps() {
     assert_eq!(search.selected, Some(2), "previous wraps to the last match");
 
     // A changed query anchors at the previous selection rather than the view.
-    search.key(press(KeyCode::Backspace, KeyModifiers::NONE));
+    search.press(press(KeyCode::Backspace, KeyModifiers::NONE));
     search.refresh(&document, &mut viewport);
     assert_eq!(search.selected, Some(2));
     // Below every match, the first one is selected.
@@ -299,7 +306,7 @@ fn every_reveal_stops_following_even_when_the_match_is_visible() {
     // A cleared query reveals nothing and leaves the view alone.
     viewport.scroll_to_end();
     viewport.layout(grown.len(), 4);
-    search.key(press(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    search.press(press(KeyCode::Char('u'), KeyModifiers::CONTROL));
     assert!(!search.refresh(&grown, &mut viewport));
     assert!(viewport.following());
 }
@@ -330,7 +337,7 @@ fn transcript_changes_keep_the_selected_match_without_moving_the_view() {
     search.refresh(&rows(&text), &mut Scroll::laid_out(1, 4));
     assert_eq!(search.selected, Some(0));
     // Clearing the query clears the result.
-    search.key(press(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    search.press(press(KeyCode::Char('u'), KeyModifiers::CONTROL));
     search.refresh(&rows(&text), &mut Scroll::laid_out(1, 4));
     assert_eq!((search.selected, search.result()), (None, String::new()));
 }
@@ -339,20 +346,20 @@ fn transcript_changes_keep_the_selected_match_without_moving_the_view() {
 fn input_uses_single_line_editor_bindings_and_cleans_pastes() {
     let mut search = Search::default();
     typed(&mut search, "ab cd");
-    search.key(press(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    search.press(press(KeyCode::Char('w'), KeyModifiers::CONTROL));
     assert_eq!(search.input.text(), "ab ");
-    search.key(press(KeyCode::Char('a'), KeyModifiers::CONTROL));
-    search.key(press(KeyCode::Char('X'), KeyModifiers::SHIFT));
+    search.press(press(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    search.press(press(KeyCode::Char('X'), KeyModifiers::SHIFT));
     assert_eq!(search.input.text(), "Xab ");
-    search.key(press(KeyCode::End, KeyModifiers::NONE));
-    search.key(press(KeyCode::Backspace, KeyModifiers::NONE));
+    search.press(press(KeyCode::End, KeyModifiers::NONE));
+    search.press(press(KeyCode::Backspace, KeyModifiers::NONE));
     assert_eq!(search.input.text(), "Xab");
-    search.key(press(KeyCode::Char('-'), KeyModifiers::CONTROL));
+    search.press(press(KeyCode::Char('-'), KeyModifiers::CONTROL));
     assert_eq!(search.input.text(), "Xab ");
     // Keys without an input binding change nothing.
     for code in [KeyCode::Up, KeyCode::Down, KeyCode::Tab, KeyCode::Char('j')] {
-        search.key(press(code, KeyModifiers::CONTROL));
-        search.key(press(code, KeyModifiers::NONE));
+        search.press(press(code, KeyModifiers::CONTROL));
+        search.press(press(code, KeyModifiers::NONE));
     }
     assert_eq!(search.input.text(), "Xab j");
     search.input = Editor::new();

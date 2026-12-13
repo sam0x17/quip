@@ -85,7 +85,11 @@ fn panel(writable: bool) -> Panel {
 
 fn screen(panel: &Panel, width: u16) -> Vec<String> {
     panel
-        .rows(width, usize::MAX)
+        .rows(
+            width,
+            usize::MAX,
+            &crate::keymap::Keymap::defaults(Default::default()),
+        )
         .iter()
         .map(|line| line.to_string().trim_end().to_owned())
         .collect()
@@ -802,7 +806,10 @@ fn mcp_entered_during_a_turn_takes_the_editors_place_and_leaves_the_turn_alone()
             &rule(60),
         ]
     );
-    assert!(dock[1].ends_with("Working"), "{dock:#?}");
+    assert!(
+        dock[1].ends_with("Working (escape to interrupt)"),
+        "{dock:#?}"
+    );
     // Typing and pasting reach neither the editor nor the turn, and Escape
     // closes the manager without pausing the turn.
     app.key(key(KeyCode::Char('x'), KeyModifiers::NONE), &actions);

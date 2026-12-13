@@ -24,7 +24,6 @@ fn esc_and_alt_o_leave_focus_and_take_the_key() {
     for (code, modifiers) in [
         (KeyCode::Esc, KeyModifiers::NONE),
         (KeyCode::Char('o'), KeyModifiers::ALT),
-        (KeyCode::Char('o'), KeyModifiers::ALT | KeyModifiers::SHIFT),
     ] {
         let mut app = focused();
         assert!(
@@ -38,6 +37,8 @@ fn esc_and_alt_o_leave_focus_and_take_the_key() {
 #[test]
 fn modified_keys_leave_focus_and_go_on_as_usual() {
     for (code, modifiers) in [
+        // The exact action matcher leaves Alt+Shift+O available as a separate binding.
+        (KeyCode::Char('o'), KeyModifiers::ALT | KeyModifiers::SHIFT),
         (KeyCode::Up, KeyModifiers::SHIFT),
         (KeyCode::Down, KeyModifiers::ALT),
         (KeyCode::Enter, KeyModifiers::SHIFT),

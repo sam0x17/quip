@@ -440,8 +440,13 @@ impl Panel {
         items
     }
 
+    #[cfg(test)]
     pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
-        let result = self.list.key(key);
+        self.key_with(key, &crate::keymap::Keymap::defaults(Default::default()))
+    }
+
+    fn key_with(&mut self, key: KeyEvent, keymap: &crate::keymap::Keymap) -> Effect {
+        let result = self.list.key_with(key, keymap);
         if self.view.is_none() {
             // The reference agent's first screen is replaced at once; Quip's
             // waits for the daemon, so it can be closed meanwhile.
@@ -536,7 +541,12 @@ impl Panel {
     }
 
     /// The frame in at most `rows` lines, shrinking only the list.
-    pub(super) fn rows(&self, width: u16, rows: usize) -> Vec<Line<'static>> {
+    pub(super) fn rows(
+        &self,
+        width: u16,
+        rows: usize,
+        keys: &crate::keymap::Keymap,
+    ) -> Vec<Line<'static>> {
         let Some(view) = &self.view else {
             return Frame::loading(TITLE)
                 .with_error(self.failure.clone())
@@ -557,11 +567,11 @@ impl Panel {
                     .cloned()
                     .collect::<Vec<_>>()
                     .join("\n");
-                Frame::menu(TITLE, &self.list, &empty, "manage", "close")
+                Frame::menu(TITLE, &self.list, &empty, "manage", "close", keys)
                     .with_error(Some(error).filter(|error| !error.is_empty()))
             }
             Screen::Server(name) => match self.row(name) {
-                None => Frame::menu(name.clone(), &self.list, REMOVED, "", "back")
+                None => Frame::menu(name.clone(), &self.list, REMOVED, "", "back", keys)
                     .with_error(self.failure.clone()),
                 Some(row) => {
                     let scope = match row.scope {
@@ -597,6 +607,7 @@ impl Panel {
                         NOTHING,
                         "select",
                         "back",
+                        keys,
                     )
                     .with_details(details)
                     .with_error(Some(error).filter(|error| !error.is_empty()))
@@ -620,6 +631,7 @@ impl Panel {
                     NO_TOOLS,
                     "back",
                     "back",
+                    keys,
                 )
                 .with_details(details)
                 .with_error(self.failure.clone())
@@ -634,6 +646,7 @@ impl Panel {
                     "",
                     "save",
                     "back",
+                    keys,
                 )
                 .with_details(vec![format!("Saved to {source}.")])
                 .with_error(self.failure.clone())
@@ -784,10 +797,10 @@ impl App {
         above: usize,
     ) -> Option<Vec<Line<'static>>> {
         if let Some(choice) = &self.mcp.choice {
-            return Some(choice.selector.render(width));
+            return Some(choice.selector.render_with(width, &self.keymap));
         }
         let rows = usize::from(height).saturating_sub(5 + above + 2);
-        Some(self.mcp.panel.as_ref()?.rows(width, rows))
+        Some(self.mcp.panel.as_ref()?.rows(width, rows, &self.keymap))
     }
 
     /// Whether the manager or the server question is on screen and ignores
@@ -940,7 +953,7 @@ impl App {
 
     pub(super) fn mcp_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
         if let Some(choice) = self.mcp.choice.as_mut() {
-            match choice.selector.key(key) {
+            match choice.selector.key_with(key, &self.keymap) {
                 SelectorKey::Ignored | SelectorKey::Moved => {}
                 SelectorKey::ToggleTools => self.toggle_tool_output(),
                 // The reference agent's `pickServer` does nothing when the
@@ -960,7 +973,7 @@ impl App {
             return;
         };
         let session_id = panel.session_id;
-        match panel.key(key) {
+        match panel.key_with(key, &self.keymap) {
             Effect::Stay => {}
             Effect::Close => self.close_mcp(),
             Effect::Send(action) => {

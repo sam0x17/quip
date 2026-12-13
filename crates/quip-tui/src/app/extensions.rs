@@ -54,10 +54,18 @@ impl App {
                 1 => issue.clone(),
                 // The section is at the top of the transcript, and Ctrl+O
                 // lists it.
+                count
+                    if self
+                        .keymap
+                        .keys(crate::keymap::Action::AppToolsExpand)
+                        .is_empty() =>
+                {
+                    format!("{issue} ({} more under [Extension issues])", count - 1)
+                }
                 count => format!(
                     "{issue} ({} more under [Extension issues]; {} shows them)",
                     count - 1,
-                    super::listing::EXPAND_KEY
+                    self.keymap.text(crate::keymap::Action::AppToolsExpand)
                 ),
             };
         }
@@ -113,8 +121,10 @@ impl App {
             return false;
         }
         if self.extension_running.is_some() {
-            self.status =
-                "An extension command is still running. Press Escape to cancel it.".into();
+            self.status = match self.keymap.display(crate::keymap::Action::AppInterrupt) {
+                "" => "An extension command is still running. Wait for it to finish.".into(),
+                key => format!("An extension command is still running. Press {key} to cancel it."),
+            };
             return false;
         }
         let status = format!("Running /{command}...");

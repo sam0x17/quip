@@ -13,7 +13,7 @@ use quip_types::{ChatModel, ChatModelState, ReasoningLevel};
 
 const TITLE: &str = "Thinking level per model";
 /// Rows Page Up and Page Down move the first page's selection by.
-const PAGE: usize = 10;
+pub(super) const PAGE: usize = 10;
 
 /// A model the first page lists.
 struct Model {
@@ -199,31 +199,21 @@ impl Modal {
         matches!(self.mode, Mode::Models) && !self.level_models().is_empty()
     }
 
-    /// A key on the first page that filters or moves through the models:
-    /// typing and Backspace edit the filter and select the first match, Up
-    /// and Down wrap around, and Page Up and Page Down move by ten rows and
-    /// stop at the ends. Returns `false` for the keys the panel handles.
-    pub(super) fn models_key(&mut self, key: KeyEvent) -> bool {
-        let rows = self.levels.as_ref().map_or(1, Models::rows);
+    /// Typing and Backspace edit the filter and select the first match.
+    pub(super) fn models_key(&mut self, key: KeyEvent, keys: &crate::keymap::Keymap) -> bool {
         let Some(models) = self.levels.as_mut() else {
             return false;
         };
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+        if models.models.is_empty() {
+            return false;
+        }
         match key.code {
-            KeyCode::Up if plain => self.selected = (self.selected + rows - 1) % rows,
-            KeyCode::Down if plain => self.selected = (self.selected + 1) % rows,
-            KeyCode::PageUp => self.selected = self.selected.saturating_sub(PAGE),
-            KeyCode::PageDown => self.selected = (self.selected + PAGE).min(rows - 1),
-            KeyCode::Backspace if models.models.is_empty() => return false,
-            KeyCode::Backspace => {
+            _ if keys.matches(crate::keymap::Action::TuiEditorDeleteCharBackward, &key) => {
                 models.filter.pop();
                 self.selected = 0;
             }
-            KeyCode::Char(character)
-                if plain && !character.is_control() && !models.models.is_empty() =>
-            {
+            KeyCode::Char(character) if plain && !character.is_control() => {
                 models.filter.push(character);
                 self.selected = 0;
             }

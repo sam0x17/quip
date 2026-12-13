@@ -183,6 +183,7 @@ impl KeyId {
 
     /// Whether some key press matches both keys: the same key in another spelling, a shifted
     /// symbol with and without `shift`, or two keys a legacy terminal sends as the same bytes.
+    #[cfg(test)]
     pub(crate) fn overlaps(&self, other: &Self, platform: &Platform) -> bool {
         let theirs: PressSet = other.presses(platform).collect();
         self.presses(platform).any(|press| theirs.contains(press))
@@ -390,6 +391,7 @@ const LEGACY_ALIASES: &[(Press, &[Press])] = {
 };
 
 /// The key event a terminal that reports every key (CSI-u) sends for this modifier set and key.
+#[cfg(test)]
 fn press(mods: Mods, base: BaseKey) -> KeyEvent {
     let mut modifiers = KeyModifiers::NONE;
     for (modifier, flag) in [

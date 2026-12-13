@@ -16,6 +16,40 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The read-only presentation check for the selected config directory.
+/// The doctor treats problems as notices because the terminal has defaults.
+pub fn check(
+    config: &Path,
+    theme_paths: &[PathBuf],
+    theme: Option<&str>,
+) -> crate::theme_files::CheckReport {
+    use crate::{theme_files, transcript::safe_text};
+    let mut report = theme_files::for_doctor(&theme_files::CheckOptions {
+        config,
+        theme_paths,
+        theme: Some(theme.unwrap_or(registry::SYSTEM)),
+        settings_error: None,
+        files: &[],
+    });
+    let agent = compat_agent_dir(|name| env::var_os(name));
+    let mut bindings = keybindings(config, agent.as_deref(), Platform::detect());
+    if let Err(error) = bindings.keymap {
+        bindings.issues.push(error);
+    }
+    let source = bindings.path.map_or_else(
+        || "defaults".to_owned(),
+        |path| safe_text(&path.to_string_lossy()),
+    );
+    let count = bindings.issues.len();
+    let noun = if count == 1 { "issue" } else { "issues" };
+    report.problems += count;
+    let mut lines = vec![format!("Keybindings: {source} ({count} {noun}).")];
+    lines.extend(bindings.issues.iter().map(|issue| safe_text(issue)));
+    lines.append(&mut report.lines);
+    report.lines = lines;
+    report
+}
+
 /// Everything [`load`] read.
 pub(crate) struct Loaded {
     pub keybindings: Keybindings,

@@ -2,7 +2,7 @@
 //! a chat, and only an unmodified `y` confirms. Every other key cancels.
 
 use super::{Action, App, render::truncate};
-use crate::{palette::role, transcript::safe_text};
+use crate::{keymap::Action::AppInterrupt, palette::role, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{RunState, Session};
 use ratatui::{
@@ -13,12 +13,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-pub(super) const WORKING: &str =
-    "This chat is still working. Press Esc to stop it, then delete it.";
-pub(super) const SHELL_RUNNING: &str = "A shell command in this chat is still running. Wait for it or press Esc to stop it, then delete the chat.";
-pub(super) const SUMMARIZING: &str =
-    "This chat is still summarizing. Wait for it or press Esc to stop it, then delete it.";
-pub(super) const EXTENSION_RUNNING: &str = "An extension command in this chat is still running. Press Esc to cancel it, then delete the chat.";
 pub(super) const DELEGATED: &str = "This is a delegated agent chat. Delete its root chat instead.";
 /// The picker cannot stop work (Esc leaves it), so its refusals say where to go.
 pub(super) const PICKER_WORKING: &str =
@@ -110,21 +104,48 @@ impl App {
             self.status = "Open a chat before deleting it.".into();
             return false;
         };
+        let interrupt = if self.keymap.configured(AppInterrupt) {
+            self.keymap.display(AppInterrupt)
+        } else {
+            "Esc"
+        };
         let refusal = if self.is_working() {
-            Some(WORKING)
+            Some(if interrupt.is_empty() {
+                "This chat is still working. Use /pause to stop it, then delete it.".into()
+            } else {
+                format!("This chat is still working. Press {interrupt} to stop it, then delete it.")
+            })
         } else if self.running_shell().is_some() {
-            Some(SHELL_RUNNING)
+            Some(if interrupt.is_empty() {
+                "A shell command in this chat is still running. Wait for it to finish, then delete the chat.".into()
+            } else {
+                format!(
+                    "A shell command in this chat is still running. Wait for it or press {interrupt} to stop it, then delete the chat."
+                )
+            })
         } else if self.compaction.is_some() || self.branch_summary_working() {
-            Some(SUMMARIZING)
+            Some(if interrupt.is_empty() {
+                "This chat is still summarizing. Wait for it to finish, then delete it.".into()
+            } else {
+                format!(
+                    "This chat is still summarizing. Wait for it or press {interrupt} to stop it, then delete it."
+                )
+            })
         } else if self.extension_running.is_some() {
-            Some(EXTENSION_RUNNING)
+            Some(if interrupt.is_empty() {
+                "An extension command in this chat is still running. Wait for it to finish, then delete the chat.".into()
+            } else {
+                format!(
+                    "An extension command in this chat is still running. Press {interrupt} to cancel it, then delete the chat."
+                )
+            })
         } else if session.parent_id.is_some() {
-            Some(DELEGATED)
+            Some(DELEGATED.into())
         } else {
             None
         };
         if let Some(message) = refusal {
-            self.status = message.into();
+            self.status = message;
             return false;
         }
         self.input.menu.close();
@@ -191,16 +212,21 @@ impl App {
     pub(super) fn delete_dialog_key(
         &mut self,
         key: KeyEvent,
-        ctrl_c: bool,
+        clear: bool,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
-        if ctrl_c && self.input.press_ctrl_c(std::time::Instant::now()) {
+        if clear && self.input.press_clear(std::time::Instant::now()) {
             return true;
         }
         if self.pending {
             return false;
         }
-        if !confirms(&key) {
+        if !confirms(&key)
+            || self
+                .keymap
+                .matches(crate::keymap::Action::TuiSelectCancel, &key)
+            || self.keymap.matches(crate::keymap::Action::AppClear, &key)
+        {
             self.cancel_delete();
             return false;
         }
@@ -263,7 +289,12 @@ impl App {
         let Some((session, ephemeral)) = self.picker_delete.clone() else {
             return;
         };
-        if !confirms(&key) {
+        if !confirms(&key)
+            || self
+                .keymap
+                .matches(crate::keymap::Action::TuiSelectCancel, &key)
+            || self.keymap.matches(crate::keymap::Action::AppClear, &key)
+        {
             self.cancel_delete();
             return;
         }
@@ -323,7 +354,17 @@ impl App {
                 Span::raw(" "),
                 Span::styled("y", role("error")),
                 Span::raw(" delete  "),
-                Span::styled("n, enter, esc", muted),
+                Span::styled(
+                    if self
+                        .keymap
+                        .configured(crate::keymap::Action::TuiSelectCancel)
+                    {
+                        "any other key"
+                    } else {
+                        "n, enter, esc"
+                    },
+                    muted,
+                ),
                 Span::raw(" cancel (default)"),
             ]),
         ]);

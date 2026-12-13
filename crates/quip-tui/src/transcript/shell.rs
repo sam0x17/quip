@@ -149,7 +149,14 @@ impl Card {
             rows.styled(
                 &[
                     Span::styled(format!("{spinner} "), color),
-                    Span::styled("Running... (esc to cancel)", muted),
+                    Span::styled(
+                        format!(
+                            "Running...{}",
+                            rows.hints
+                                .instruction(crate::keymap::Action::AppInterrupt, "cancel")
+                        ),
+                        muted,
+                    ),
                 ],
                 width,
                 base,
@@ -158,11 +165,16 @@ impl Card {
             rows.synthetic_since(label);
         } else {
             let mut notes = Vec::new();
-            if hidden > 0 {
+            let hint_shown = hidden > 0 && (!expanded || !rows.expand_key().is_empty());
+            if hint_shown {
                 let hint = if expanded {
-                    "(ctrl+o to collapse)".to_owned()
+                    format!("({} to collapse)", rows.expand_key())
                 } else {
-                    format!("... {hidden} more lines (ctrl+o to expand)")
+                    format!(
+                        "... {hidden} more lines{}",
+                        rows.hints
+                            .instruction(crate::keymap::Action::AppToolsExpand, "expand")
+                    )
                 };
                 notes.push((hint, muted));
             }
@@ -190,7 +202,7 @@ impl Card {
                     let label = rows.pushed;
                     rows.padded(&note, width, color, base, true);
                     // The hint to expand or collapse is about the card, not its output.
-                    if index == 0 && hidden > 0 {
+                    if index == 0 && hint_shown {
                         rows.synthetic_since(label);
                     }
                 }
@@ -303,7 +315,7 @@ mod tests {
         shell.request.command = "echo \x1b]0;title\x07hello".into();
         let view = Transcript::new();
         let running = text(&view.shell_preview_rows(&shell, '⠙', 80));
-        assert!(running.contains("⠙ Running... (esc to cancel)"));
+        assert!(running.contains("⠙ Running... (escape to cancel)"));
         assert!(running.contains("$ echo hello"));
         assert!(running.contains("old\n new\n red"));
         assert!(!running.contains(['\x1b', '\r']));
