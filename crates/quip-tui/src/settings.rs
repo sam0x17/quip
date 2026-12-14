@@ -542,6 +542,8 @@ pub struct Configured {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preferences {
     pub ui: quip_types::UiPreferences,
+    /// How the daemon takes queued steering messages and follow-ups.
+    pub queue: quip_types::QueueModes,
     pub images: quip_types::ImagePreferences,
     pub context: quip_types::ContextPreferences,
     pub thinking: quip_types::ThinkingPreferences,

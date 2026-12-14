@@ -1175,3 +1175,85 @@ fn retry_values_are_checked_as_one_table_and_laid_over_the_saved_one() {
         assert_eq!(retry, SAVED, "{retry_values}");
     }
 }
+
+#[test]
+fn queue_skill_and_terminal_preferences_import_the_earlier_spellings_and_floor_width() {
+    use quip_types::{AutoBool, ImageProtocolPreference, QueueMode};
+    for (width, expected) in [(72.9, 72), (-4.0, 1), (0.0, 1), (512.7, 512)] {
+        let root = tempfile::tempdir().unwrap();
+        let input = json!({
+            "queueMode":"all", "followUpMode":"all", "skills":{"enableSkillCommands":false},
+            "fullscreenCopyOnSelect":false,
+            "terminal":{"showImages":false,"imageWidthCells":width,"images":"kitty",
+                        "hyperlinks":true,"trueColor":false}
+        });
+        let prefs = review_agent(root.path(), &input.to_string()).unwrap();
+        assert_eq!(prefs.review.mapped_fields.len(), 9);
+        let mut saved = Settings::default();
+        prefs.apply_global(&mut saved).unwrap();
+        assert_eq!(
+            (saved.steering_mode, saved.follow_up_mode),
+            (QueueMode::All, QueueMode::All)
+        );
+        assert!(!saved.ui.skill_commands);
+        assert!(!saved.ui.copy_on_select);
+        assert_eq!(
+            saved.ui.terminal,
+            TerminalPreferences {
+                show_images: false,
+                image_width_cells: expected,
+                images: ImageProtocolPreference::Kitty,
+                hyperlinks: AutoBool::On,
+                true_color: AutoBool::Off
+            }
+        );
+    }
+}
+
+#[test]
+fn current_names_win_even_when_invalid_and_unrepresentable_fields_stay_unmapped() {
+    use quip_types::{ImageProtocolPreference, QueueMode};
+    let root = tempfile::tempdir().unwrap();
+    let input = json!({
+        "queueMode":"all", "steeringMode":"one-at-a-time", "followUpMode":"unknown",
+        "skills":{"enableSkillCommands":false}, "enableSkillCommands":true,
+        "terminal":{"images":false,"imageWidthCells":513,"showImages":"yes","trueColor":"auto"}
+    });
+    let prefs = review_agent(root.path(), &input.to_string()).unwrap();
+    let mut saved = Settings {
+        steering_mode: QueueMode::All,
+        ..Settings::default()
+    };
+    saved.ui.skill_commands = false;
+    saved.ui.terminal.image_width_cells = 80;
+    prefs.apply_global(&mut saved).unwrap();
+    assert_eq!(saved.steering_mode, QueueMode::OneAtATime);
+    assert_eq!(saved.ui.terminal.images, ImageProtocolPreference::Off);
+    assert_eq!(saved.ui.terminal.image_width_cells, 80);
+    assert!(saved.ui.skill_commands);
+    assert!(saved.ui.terminal.show_images);
+    assert_eq!(prefs.review.unmapped_fields.len(), 6);
+    for input in [
+        json!({"steeringMode":"bad","queueMode":"all","skills":["somewhere"]}),
+        json!({"steeringMode":{"all":null},"queueMode":"all","followUpMode": {"all":null}}),
+        json!({"steeringMode":null,"queueMode":"all","skills":{"enableSkillCommands":false},"enableSkillCommands":null}),
+    ] {
+        let prefs = review_agent(root.path(), &input.to_string()).unwrap();
+        prefs.apply_global(&mut saved).unwrap();
+        assert_eq!(saved.steering_mode, QueueMode::OneAtATime);
+        assert_eq!(saved.follow_up_mode, QueueMode::OneAtATime);
+        assert!(saved.ui.skill_commands);
+    }
+}
+
+#[test]
+fn an_unrecognized_terminal_value_preserves_other_imported_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let input = json!({"terminal":false, "followUpMode":"all"});
+    let prefs = review_agent(root.path(), &input.to_string()).unwrap();
+    assert_eq!(prefs.review.unmapped_fields, ["agent.terminal"]);
+    let mut saved = Settings::default();
+    prefs.apply_global(&mut saved).unwrap();
+    assert_eq!(saved.follow_up_mode, quip_types::QueueMode::All);
+    assert_eq!(saved.ui.terminal, TerminalPreferences::default());
+}

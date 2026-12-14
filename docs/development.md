@@ -579,20 +579,19 @@ the daemon uses and why, and the system prompt's and tools' tokens; change the
 backend with `quip setup`. The MCP and extension pages list each entry as
 enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
 `quip settings edit`. **Terminal interface**, after **Appearance**, opens the
-`[ui]` rows that "Terminal preferences" below describes and, between Quiet
-startup and Double Escape, **Default project trust**, the fallback that
-[Project trust](#project-trust) describes.
+[terminal preferences](#terminal-preferences), including the delivery modes
+for steering and follow-up messages. **Default project trust** sits between
+Quiet startup and Double Escape and selects the fallback described under
+[Project trust](#project-trust).
 
 The table maps each setting the implementation plan names to its key and its
 `/settings` row. `quip settings set` changes any key of the settings file but
 `schema_version` and `revision`, the file's own bookkeeping, and `settings
 edit`, `settings update --stdin` and a direct edit of the file change any. A
 read-only row shows its setting, which `quip setup` or an edit of the file
-changes. Not every key has a row: the skill keys the table lists without one,
-and for now keys the plan does not name, such as `steering_mode`,
-`follow_up_mode`, `ui.skill_commands`, `ui.copy_on_select` and
-`[ui.terminal]`, change only through the file and the CLI. Keybindings are
-not in the settings file, and nothing applies them yet.
+changes. Use the file or the CLI for the skill keys without rows and for
+`[ui.terminal]` protocol, color and hyperlink overrides. Keybindings live in
+a separate file.
 
 | Setting | Key | `/settings` row | Class |
 |---|---|---|---|
@@ -611,7 +610,9 @@ not in the settings file, and nothing applies them yet.
 | Images | `images.block_images` | **Block images**, on the Context policy page | `next_use` |
 | Appearance | `[appearance]` | **Appearance** | `client` |
 | Keybindings | `keybindings.toml` or `keybindings.json` in the config directory, not the settings file | **Keybindings** (read-only), on the Appearance page, which reads `defaults` | open: read at start and at `/reload`, but key handling does not use it yet |
-| UI preferences | `ui.tui_mode`, `editor_padding_x`, `autocomplete_max_visible`, `quiet_startup`, `double_escape_action`, `tree_filter_mode` | **Terminal interface** | `client` |
+| UI preferences | `ui.tui_mode`, `editor_padding_x`, `autocomplete_max_visible`, `quiet_startup`, `double_escape_action`, `tree_filter_mode`, `skill_commands`, `copy_on_select` | **Terminal interface** | `client` |
+| Inline images | `ui.terminal.show_images`, `ui.terminal.image_width_cells` | **Show images** and **Image width** in **Terminal interface** on supported terminals | `client` |
+| Queue delivery | `steering_mode`, `follow_up_mode` | **Steering mode** and **Follow-up mode** in **Terminal interface** | `next_use` |
 | Permissions | `[agents.permissions]` | **Agent permissions and coordination** | `immediate` |
 | Fan-out, depth, workspace | `agents.max_fan_out`, `agents.root_fan_out`, `agents.max_depth`, `agents.default_workspace` | **Agent permissions and coordination** | `next_use` |
 | MCP servers | `[mcp]` | **MCP servers** (read-only) | `next_use` |
@@ -4581,6 +4582,10 @@ agent directory and maps these keys:
 | `hideThinkingBlock` | `[appearance] hide_thinking` |
 | `quietStartup`, `doubleEscapeAction`, `treeFilterMode`, `editorPaddingX`, `autocompleteMaxVisible`, `tuiMode` | `[ui] quiet_startup`, `double_escape_action`, `tree_filter_mode`, `editor_padding_x`, `autocomplete_max_visible`, `tui_mode` |
 | `images.autoResize`, `images.blockImages` | `[images] auto_resize`, `block_images` |
+| `steeringMode` (formerly `queueMode`), `followUpMode` | `steering_mode`, `follow_up_mode` |
+| `enableSkillCommands` (formerly `skills.enableSkillCommands`), `fullscreenCopyOnSelect` | `[ui] skill_commands`, `copy_on_select` |
+| `terminal.showImages`, `terminal.imageWidthCells` | `[ui.terminal] show_images`, `image_width_cells` |
+| `terminal.images`, `terminal.hyperlinks`, `terminal.trueColor` | `[ui.terminal] images`, `hyperlinks`, `true_color` |
 | `defaultTools` | `[tools] default` (see [Saved tool selections](#saved-tool-selections)), when the list leaves out a built-in tool |
 | `retry.enabled`, `retry.maxRetries`, `retry.baseDelayMs`, `retry.maxAgentDelayMs` | `[retry] enabled`, `max_retries`, `base_delay_ms`, `max_delay_ms` (see [Saved settings and user services](#saved-settings-and-user-services)), as one table |
 | `retry.provider.maxRetries` | nothing, when it is `0` |
@@ -4597,7 +4602,18 @@ saved in Quip stays; the review lists them as unmapped with the reason
 value Quip cannot take is listed as unmapped with the reason, such as
 `agent.editorPaddingX (out of range)` for a padding of 5; a name Quip does not
 know, such as an unknown tree filter, is out of range too. Quip keeps its own
-setting for such a value, and nothing is clamped. The review names a
+setting for such a value.
+
+For the queue, skill command, copy and terminal rows, an invalid value
+is reported as unmapped. Use `one-at-a-time` or `all` for each queue,
+`kitty`, `iterm2` or `false` for the image protocol and booleans for the
+switches. Import rounds a numeric image width down to a whole number
+and raises anything below 1 to 1. Widths still above 512 stay unmapped.
+A legacy spelling applies only if the current spelling is absent. Even a
+null or invalid current value takes precedence, and the review marks the
+older setting as `(superseded)`.
+
+The review names a
 `modelThinkingLevels` key only when its model is in Quip's catalog or is
 the legacy harness's `local-qwen4` alias, and shows a provider that is not a
 plain name as `<provider>`. Any other key, which can name a private provider,
@@ -4605,8 +4621,8 @@ endpoint or model, is listed as `agent.modelThinkingLevels.<model>`. The legacy
 harness names its model `omlx/local-qwen4`, which Quip calls by its catalog
 ID, so a level saved for it is listed as `(not a Quip model)`. Set it again with
 `quip settings set 'thinking.models."qwen4-abliterated"' LEVEL`, or
-`qwen4-standard` for the standard model. A value of the wrong JSON type stops
-the review with an error that names its key, such as
+`qwen4-standard` for the standard model. Some older mappings reject a wrong
+JSON type with an error that names its key, such as
 `settings.json: agent.editorPaddingX has the wrong JSON type` for a string
 padding; a file that is not a JSON object stops it as malformed. A JSON
 `null` counts as an unset key, except for `defaultTools`. Setup saves the
@@ -9259,10 +9275,10 @@ use.
 | `skill_commands` | `true` (default), `false` | Whether the slash menu lists each skill as `skill:name`. Off, a typed `/skill:name` still sends the skill |
 | `copy_on_select` | `true` (default), `false` | Whether releasing a fullscreen mouse selection, in the transcript or the editor, copies it. Off, the selection stays without a copy, and Ctrl-X copies it instead of the last assistant reply |
 
-`/settings` has no rows for `skill_commands` and `copy_on_select` yet. Set
-them in the file or with `quip settings set`, as in `quip settings set
-ui.copy_on_select false`, and run `/reload` in an open chat to apply them
-there.
+**Skill commands** and **Fullscreen copy on select** change the menu and
+selection behavior in this terminal at once. **Steering mode** and
+**Follow-up mode** each cycle between `one-at-a-time` and `all`. The daemon
+reads each mode at the next delivery point, even in a running turn.
 
 `[ui.terminal]` says what the terminal can show, over what Quip detects:
 
@@ -9323,14 +9339,26 @@ only writer of its key in the panel:
 | **Automatic compaction** | Context policy | `context.auto_compaction` |
 | **Block images** | Context policy | `images.block_images` |
 | **Show thinking** | Appearance | `appearance.hide_thinking`, inverted; Ctrl-T saves it on the same queue |
+| **Show images** | Terminal interface | `ui.terminal.show_images` |
+| **Image width** | Terminal interface | `ui.terminal.image_width_cells` |
+| **Skill commands** | Terminal interface | `ui.skill_commands` |
 | **Editor padding** | Terminal interface | `ui.editor_padding_x` |
 | **Autocomplete rows** | Terminal interface | `ui.autocomplete_max_visible` |
+| **Steering mode** | Terminal interface | `steering_mode` |
+| **Follow-up mode** | Terminal interface | `follow_up_mode` |
 | **Quiet startup** | Terminal interface | `ui.quiet_startup`, shown as `off`, `header only` or `on` |
 | **Default project trust** | Terminal interface | `default_project_trust`, shown as `Ask`, `Always trust` or `Never trust` |
 | **Double Escape** | Terminal interface | `ui.double_escape_action`, shown as `open /tree`, `open /fork` or `nothing` |
 | **Tree filter** | Terminal interface | `ui.tree_filter_mode` |
 | **TUI mode** | Terminal interface | `ui.tui_mode` |
+| **Fullscreen copy on select** | Terminal interface | `ui.copy_on_select` |
 | a model's level | Thinking per model | `thinking.models.ID` |
+
+**Show images** and **Image width** appear when the terminal has a kitty
+or iTerm2 image protocol, even when **Show images** is off. The width
+row cycles through 60, 80 and 120 cells. A custom value from the file
+stays visible until the first change, which selects 60. **Block images**
+on the Context policy page separately controls what the model receives.
 
 Enter or Space takes the row's next value, a click changes it in fullscreen,
 and the selected row's description says what it changes. Show thinking and
