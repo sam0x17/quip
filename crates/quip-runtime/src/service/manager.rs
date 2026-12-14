@@ -1,12 +1,19 @@
 use super::*;
 use std::ffi::OsString;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inspection {
+    Ordinary,
+    Recovery,
+}
+
 pub(super) struct ManagerView {
     pub state: ManagerState,
     pub enabled: Option<bool>,
     pub pid: Option<u32>,
     pub(super) program: Option<PathBuf>,
-    needs_reload: bool,
+    pub(super) needs_reload: bool,
+    pub(super) restart_paused: bool,
 }
 
 /// A service-manager client invocation for the user `uid` with `home`, with
@@ -232,28 +239,72 @@ impl ServiceManager {
                     None => Ok(ManagerView::unloaded_launchd(enabled)),
                 }
             }
-            ServicePlatform::Systemd => {
-                let output = self
-                    .command(
-                        layout,
-                        vec![
-                            "--user".into(),
-                            "show".into(),
-                            unit(layout).into(),
-                            "--no-pager".into(),
-                            "--property=LoadState,ActiveState,UnitFileState,MainPID,ControlPID,FragmentPath,DropInPaths,NeedDaemonReload".into(),
-                        ],
-                    )
-                    .await?;
-                if output.code != Some(0) {
-                    return Err(ServiceError::ManagerCommand {
-                        operation: "inspect",
-                        code: output.code,
-                    });
-                }
-                systemd_view(utf8(&output.stdout)?, layout)
-            }
+            ServicePlatform::Systemd => self.systemd_inspection(layout, Inspection::Ordinary).await,
         }
+    }
+
+    /// Inspect job, restart policy, process IDs and unit state together.
+    /// Only an explicit offline operation may consider a retry delay.
+    pub(super) async fn inspect_recovery(
+        &self,
+        layout: &Layout,
+        owner: &Manifest,
+    ) -> ServiceResult<ManagerView> {
+        let view = self
+            .systemd_inspection(layout, Inspection::Recovery)
+            .await?;
+        if !matches!(view.state, ManagerState::Stopped | ManagerState::Restarting)
+            || view.enabled != Some(true)
+            || self.live(layout, Some(owner)).await?.is_some()
+        {
+            return Err(ServiceError::Busy(
+                "offline recovery requires an enabled unit with no live process".into(),
+            ));
+        }
+        Ok(view)
+    }
+
+    pub(super) async fn require_settled(
+        &self,
+        layout: &Layout,
+        owner: &Manifest,
+    ) -> ServiceResult<()> {
+        let view = self.inspect_recovery(layout, owner).await?;
+        view.check_policy(owner, false)?;
+        if view.state != ManagerState::Stopped {
+            return Err(ServiceError::Busy(
+                "systemd still has a retry scheduled".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn systemd_inspection(
+        &self,
+        layout: &Layout,
+        inspection: Inspection,
+    ) -> ServiceResult<ManagerView> {
+        let properties = "--property=LoadState,ActiveState,UnitFileState,MainPID,ControlPID,FragmentPath,DropInPaths,NeedDaemonReload";
+        let mut args = vec![
+            "--user".into(),
+            "show".into(),
+            unit(layout).into(),
+            "--no-pager".into(),
+        ];
+        if inspection == Inspection::Recovery {
+            args.push("--all".into());
+            args.push(format!("{properties},SubState,Job,Restart").into());
+        } else {
+            args.push(properties.into());
+        }
+        let output = self.command(layout, args).await?;
+        if output.code != Some(0) {
+            return Err(ServiceError::ManagerCommand {
+                operation: "inspect",
+                code: output.code,
+            });
+        }
+        systemd_view(utf8(&output.stdout)?, layout, inspection)
     }
 
     pub(super) async fn reload_manager(&self, layout: &Layout) -> ServiceResult<()> {
@@ -366,7 +417,7 @@ impl ServiceManager {
     ) -> ServiceResult<()> {
         match self.inspect_manager(layout, Some(manifest)).await?.state {
             ManagerState::Unloaded => return Ok(()),
-            ManagerState::Running => {
+            ManagerState::Running | ManagerState::Restarting => {
                 return Err(ServiceError::Busy(
                     "refusing to unload a service with a live process".into(),
                 ));
@@ -395,6 +446,16 @@ impl ServiceManager {
 }
 
 impl ManagerView {
+    pub(super) fn check_policy(&self, owner: &Manifest, paused: bool) -> ServiceResult<()> {
+        lifecycle::check_enabled(self, owner)?;
+        if self.restart_paused != paused {
+            return Err(ServiceError::Ownership(
+                "systemd loaded a different restart policy".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn unloaded_launchd(enabled: bool) -> Self {
         Self {
             state: ManagerState::Unloaded,
@@ -402,6 +463,7 @@ impl ManagerView {
             pid: None,
             program: None,
             needs_reload: false,
+            restart_paused: false,
         }
     }
 
@@ -514,16 +576,25 @@ pub(super) fn parse_launchd_view(
         pid,
         program: Some(program),
         needs_reload: false,
+        restart_paused: false,
     })
 }
 
-fn systemd_view(output: &str, layout: &Layout) -> ServiceResult<ManagerView> {
+fn systemd_view(
+    output: &str,
+    layout: &Layout,
+    inspection: Inspection,
+) -> ServiceResult<ManagerView> {
     let value = |name: &str| {
         let prefix = format!("{name}=");
-        output
-            .lines()
-            .find_map(|line| line.strip_prefix(&prefix))
-            .ok_or_else(|| ServiceError::Degraded(format!("systemd omitted {name}")))
+        let mut values = output.lines().filter_map(|line| line.strip_prefix(&prefix));
+        let field = values
+            .next()
+            .ok_or_else(|| ServiceError::Degraded(format!("systemd omitted {name}")))?;
+        if inspection == Inspection::Recovery && values.next().is_some() {
+            return Err(ServiceError::Ownership(format!("systemd repeated {name}")));
+        }
+        Ok(field)
     };
     if !value("DropInPaths")?.is_empty() {
         return Err(ServiceError::Ownership(
@@ -544,6 +615,31 @@ fn systemd_view(output: &str, layout: &Layout) -> ServiceResult<ManagerView> {
     let pid = manager_pid(value("MainPID")?, "systemd")?;
     let control_pid = manager_pid(value("ControlPID")?, "systemd")?;
     let file = value("FragmentPath")?;
+    let restart_paused = if inspection == Inspection::Recovery {
+        // With --all, systemctl prints an empty Job= when no job is scheduled.
+        // The property must still be present exactly once.
+        if !value("Job")?.is_empty()
+            || !matches!(
+                (active, value("SubState")?),
+                ("activating", "auto-restart") | ("inactive", "dead") | ("failed", "failed")
+            )
+        {
+            return Err(ServiceError::ManagerTransition(
+                "systemd has a job or an unsettled service state".into(),
+            ));
+        }
+        match value("Restart")? {
+            "on-failure" => false,
+            "no" => true,
+            _ => {
+                return Err(ServiceError::Ownership(
+                    "unexpected systemd restart policy".into(),
+                ));
+            }
+        }
+    } else {
+        false
+    };
     let state = if load == "not-found"
         && active == "inactive"
         && pid == 0
@@ -559,6 +655,7 @@ fn systemd_view(output: &str, layout: &Layout) -> ServiceResult<ManagerView> {
         }
         match (active, pid, control_pid) {
             ("active", 1.., 0) => ManagerState::Running,
+            ("activating", 0, 0) if inspection == Inspection::Recovery => ManagerState::Restarting,
             ("inactive" | "failed", 0, 0) => ManagerState::Stopped,
             (
                 "activating" | "deactivating" | "reloading" | "refreshing" | "active" | "inactive"
@@ -593,6 +690,7 @@ fn systemd_view(output: &str, layout: &Layout) -> ServiceResult<ManagerView> {
         pid: (pid != 0).then_some(pid),
         program: None,
         needs_reload,
+        restart_paused,
     })
 }
 
@@ -701,13 +799,13 @@ mod tests {
             layout.identity.registration.display()
         );
         let current = registration("/opt/tools/current/quip");
-        let view = systemd_view(&output, &layout).unwrap();
+        let view = systemd_view(&output, &layout, Inspection::Ordinary).unwrap();
         assert_eq!(view.state, ManagerState::Stopped);
         assert_eq!(view.pid, None);
         view.check_activation(ServicePlatform::Systemd, &current)
             .unwrap();
         let stale = output.replace("NeedDaemonReload=no", "NeedDaemonReload=yes");
-        let view = systemd_view(&stale, &layout).unwrap();
+        let view = systemd_view(&stale, &layout, Inspection::Ordinary).unwrap();
         assert_eq!(view.state, ManagerState::Stopped);
         assert!(matches!(
             view.check_activation(ServicePlatform::Systemd, &current),
@@ -715,19 +813,54 @@ mod tests {
         ));
         let overridden = output.replace("DropInPaths=", "DropInPaths=/tmp/override.conf");
         assert!(matches!(
-            systemd_view(&overridden, &layout),
+            systemd_view(&overridden, &layout, Inspection::Ordinary),
             Err(ServiceError::Ownership(_))
         ));
         let running = output
             .replace("ActiveState=inactive", "ActiveState=active")
             .replace("MainPID=0", "MainPID=101");
-        let view = systemd_view(&running, &layout).unwrap();
+        let view = systemd_view(&running, &layout, Inspection::Ordinary).unwrap();
         assert_eq!(view.state, ManagerState::Running);
         assert_eq!(view.pid, Some(101));
         let transitioning = running.replace("ActiveState=active", "ActiveState=deactivating");
         assert!(matches!(
-            systemd_view(&transitioning, &layout),
+            systemd_view(&transitioning, &layout, Inspection::Ordinary),
             Err(ServiceError::ManagerTransition(_))
         ));
+    }
+
+    #[test]
+    fn only_a_pidless_automatic_retry_can_be_reviewed_for_offline_recovery() {
+        let layout = layout(ServicePlatform::Systemd);
+        let output = format!(
+            "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\nJob=\nRestart=on-failure\nFragmentPath={}\nDropInPaths=\nUnitFileState=enabled\nNeedDaemonReload=no\nMainPID=0\nControlPID=0\n",
+            layout.identity.registration.display()
+        );
+        assert!(matches!(
+            systemd_view(&output, &layout, Inspection::Ordinary),
+            Err(ServiceError::ManagerTransition(_))
+        ));
+        assert_eq!(
+            systemd_view(&output, &layout, Inspection::Recovery)
+                .unwrap()
+                .state,
+            ManagerState::Restarting
+        );
+        for altered in [
+            output.replace("MainPID=0", "MainPID=123"),
+            output.replace("ControlPID=0", "ControlPID=456"),
+            output.replace("Job=", "Job=8"),
+            output.replace("Job=", "Job=0"),
+            output.replace("Job=", "Job=\nJob="),
+            output.replace("Job=", ""),
+            output.replace("Restart=on-failure", "Restart=always"),
+            output.replace("Restart=on-failure", ""),
+            output.replace("DropInPaths=", "DropInPaths=/external.conf"),
+            output.replace("FragmentPath=", "FragmentPath=/other"),
+            output.replace("SubState=auto-restart", "SubState=start"),
+            output.replace("ActiveState=activating", "ActiveState=deactivating"),
+        ] {
+            assert!(systemd_view(&altered, &layout, Inspection::Recovery).is_err());
+        }
     }
 }

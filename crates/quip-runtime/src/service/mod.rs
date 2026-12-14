@@ -24,7 +24,9 @@ pub use runner::{
     CommandFuture, CommandOutput, CommandRunner, ManagerCommand, SystemCommandRunner,
 };
 pub(crate) use update::handover::migration_entry;
-pub use update::handover::{DrainAction, DrainRequest, DrainResponse, DrainUnpin};
+pub use update::handover::{
+    DrainAction, DrainRecovery, DrainRequest, DrainResponse, DrainUnpin, RecoveryKind,
+};
 
 use crate::RuntimePaths;
 #[cfg(test)]
@@ -123,6 +125,8 @@ pub enum ManagerState {
     Unloaded,
     Stopped,
     Running,
+    /// Only explicit recovery can inspect the delay between systemd retries.
+    Restarting,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -479,9 +483,21 @@ impl ServiceManager {
                 "manager reports a running service but its owned daemon is unavailable".into(),
             ));
         }
-        Ok(ServiceStatus {
+        Ok(Self::observed_status(
+            layout, manifest, manager, executable, daemon,
+        ))
+    }
+
+    fn observed_status(
+        layout: &Layout,
+        manifest: &Manifest,
+        manager: manager::ManagerView,
+        executable: Option<PathBuf>,
+        daemon: Option<DaemonIdentity>,
+    ) -> ServiceStatus {
+        ServiceStatus {
             service_id: layout.identity.service_id.clone(),
-            platform: self.spec.platform,
+            platform: layout.identity.platform,
             registration: layout.identity.registration.clone(),
             installed: executable.is_some(),
             executable,
@@ -495,7 +511,7 @@ impl ServiceManager {
             generation: manifest.generation,
             pending: manifest.pending.clone(),
             daemon,
-        })
+        }
     }
 
     async fn live(

@@ -349,6 +349,28 @@ pub(super) fn save_update(layout: &Layout, update: &update::PendingUpdate) -> Se
     atomic_write(&layout.directory.join("update.json"), &bytes, false)
 }
 
+/// Never overwrite the evidence of a retired shutdown or failed activation.
+/// A retry may find the exact file visible before its directory sync returned.
+pub(super) fn archive_recovery(path: &Path, bytes: &[u8]) -> ServiceResult<()> {
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(ServiceError::Invalid(
+            "recovery record exceeds size limit".into(),
+        ));
+    }
+    match atomic_write(path, bytes, true) {
+        Err(ServiceError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if read_private(path, MAX_MANIFEST_BYTES)? != bytes {
+                return Err(ServiceError::Ownership(
+                    "recovery approval already used".into(),
+                ));
+            }
+            File::open(path.parent().expect("recovery archive directory"))?.sync_all()?;
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 pub(super) fn remove_update(layout: &Layout) -> ServiceResult<()> {
     let path = layout.directory.join("update.json");
     private_if_present(&path)?;

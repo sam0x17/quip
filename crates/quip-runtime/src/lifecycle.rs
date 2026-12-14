@@ -83,10 +83,10 @@ const RECEIPT_LIMIT: u64 = 64 * 1024;
 const RECEIPT_NAME: &str = "shutdown-receipt.json";
 
 #[derive(Serialize, Deserialize)]
-struct Receipt {
+pub(crate) struct Receipt {
     version: u32,
-    identity: DaemonIdentity,
-    operation: ShutdownOperation,
+    pub(crate) identity: DaemonIdentity,
+    pub(crate) operation: ShutdownOperation,
 }
 
 /// Resolves a lost response without treating socket EOF as proof of shutdown.
@@ -95,6 +95,14 @@ pub fn read_shutdown_receipt(
     paths: &RuntimePaths,
     ticket: &ShutdownTicket,
 ) -> Result<Option<ShutdownOperation>> {
+    Ok(receipt_document(paths)?.and_then(|(receipt, _)| {
+        (receipt.operation.ticket == *ticket).then_some(receipt.operation)
+    }))
+}
+
+/// Keep the exact validated bytes for offline abandonment, including a
+/// non-final operation that survived a crash before the stopped receipt.
+pub(crate) fn receipt_document(paths: &RuntimePaths) -> Result<Option<(Receipt, String)>> {
     let state = fs::canonicalize(&paths.state)?;
     let directory = open_directory(&state)?;
     let Some(file) = open_receipt(&directory)? else {
@@ -117,7 +125,9 @@ pub fn read_shutdown_receipt(
             "shutdown receipt has an invalid owner binding".into(),
         ));
     }
-    Ok((receipt.operation.ticket == *ticket).then_some(receipt.operation))
+    let text = String::from_utf8(bytes)
+        .map_err(|_| RuntimeError::State("shutdown receipt is not UTF-8".into()))?;
+    Ok(Some((receipt, text)))
 }
 
 fn private_metadata(meta: &fs::Metadata, directory: bool) -> Result<()> {

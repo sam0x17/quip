@@ -530,6 +530,7 @@ fn report_service(report: &mut Report, service: Result<ServiceStatus, (Status, S
     let state = match service.manager_state {
         ManagerState::Running => "running",
         ManagerState::Stopped => "stopped",
+        ManagerState::Restarting => "restarting",
         ManagerState::Unloaded => "unloaded",
     };
     let (status, detail) = if service.pending.is_some() {

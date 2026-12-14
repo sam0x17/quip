@@ -17,7 +17,7 @@ enum Phase {
 
 /// Keep the original manager policy and exact registrations until readiness
 /// succeeds. The manifest separately records individual stop and start steps.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PendingUpdate {
     version: u32,

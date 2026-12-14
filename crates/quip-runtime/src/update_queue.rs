@@ -421,14 +421,34 @@ impl UpdateQueue {
         })
     }
 
-    // A starting child must never try to take its installer's lock.
+    /// A recovering installer can find either side of an interrupted
+    /// reservation change. This read selects a key only. Re-read under both
+    /// locks and require the exact authorized decision before writing.
+    pub(crate) fn lock_recovery(&self, path: &Path) -> Result<DrainClaim<'_>> {
+        let bytes = self
+            .config
+            .read(RECORD, MAX_RECORD_BYTES)?
+            .ok_or(UpdateQueueError::Stale)?;
+        let approval = match serde_json::from_slice::<Reservation>(&bytes) {
+            Ok(record) => record.latest,
+            Err(_) => {
+                self.decode(Some(&bytes))?
+                    .ok_or(UpdateQueueError::Stale)?
+                    .latest
+            }
+        };
+        self.lock_drain(approval.id, &approval.sha256, path)
+    }
+
+    // A starting child must never try to take its installer's lock. Only
+    // startup may also accept a completed reservation for its own digest.
     pub(crate) fn drain_matches(
         &self,
         id: CommandId,
         digest: &str,
         path: &Path,
         decision: &str,
-        current: &str,
+        current: Option<&str>,
     ) -> Result<bool> {
         let approval = Approval {
             id,
@@ -438,7 +458,7 @@ impl UpdateQueue {
         let bytes = self.config.read(RECORD, MAX_RECORD_BYTES)?;
         Ok(match self.drain_snapshot(&approval, bytes.as_deref())? {
             DrainState::Pending(recorded) => recorded == decision,
-            DrainState::Closed(active) => active == current,
+            DrainState::Closed(active) => current == Some(active.as_str()),
             DrainState::Fresh(_) => false,
         })
     }
@@ -449,6 +469,31 @@ impl DrainClaim<'_> {
         if !matches!(self.state, DrainState::Fresh(_)) {
             return Err(UpdateQueueError::Stale);
         }
+        self.write_reservation(decision)
+    }
+
+    pub(crate) fn matches_approval(&self, id: CommandId, digest: &str) -> bool {
+        self.approval.id == id && self.approval.sha256 == digest
+    }
+
+    /// Atomically transfer an existing drain, never release the queue between
+    /// approvals. The service archive and matching old decision precede this.
+    pub(crate) fn replace_drain(
+        &mut self,
+        id: CommandId,
+        digest: &str,
+        decision: String,
+    ) -> Result<()> {
+        if id == self.approval.id || matches!(self.state, DrainState::Fresh(_)) {
+            return Err(UpdateQueueError::Stale);
+        }
+        validate_digest(digest)?;
+        self.approval.id = id;
+        self.approval.sha256 = digest.into();
+        self.write_reservation(decision)
+    }
+
+    fn write_reservation(&mut self, decision: String) -> Result<()> {
         let record = Reservation {
             version: 3,
             pending: true,

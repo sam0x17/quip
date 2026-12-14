@@ -128,9 +128,56 @@ pub(in crate::service) struct FakeState {
     pub(in crate::service) busy: bool,
     pub(in crate::service) fail_candidate: bool,
     fail_reload: bool,
+    retry_delay: bool,
+    loaded_unit: Option<String>,
+    poll_fault: Option<(usize, PollFault)>,
+    reload_fault: Option<(bool, PollFault)>,
+    fail_before_reload: Option<bool>,
+    retry_polls: usize,
+    drop_in: bool,
+    loaded_pause: bool,
+    interrupt_reload: Option<bool>,
+    pause_changes: Vec<bool>,
     fail_unpinned_preflight: bool,
     failed_process_polls: usize,
     pid_counter: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollFault {
+    Pid,
+    Job,
+    Stale,
+    Policy,
+    Edit,
+}
+
+impl FakeState {
+    // Use what the manager actually loaded. Its executable can differ
+    // from the current owner across the installation boundary.
+    fn load_unit(&mut self, contents: Option<String>) {
+        self.loaded = contents.as_deref().map(|text| {
+            let line = text
+                .lines()
+                .find_map(|l| l.strip_prefix("ExecStart=:\""))
+                .unwrap();
+            PathBuf::from(line.split_once('"').unwrap().0.replace("%%", "%"))
+        });
+        self.loaded_pause = contents.as_deref().is_some_and(|text| {
+            text.ends_with("[Unit]\nConditionPathExists=!/\n\n[Service]\nRestart=no\n")
+        });
+        self.loaded_unit = contents;
+    }
+
+    fn next_poll(&mut self) -> Option<PollFault> {
+        match self.poll_fault.take()? {
+            (0, fault) => Some(fault),
+            (remaining, fault) => {
+                self.poll_fault = Some((remaining - 1, fault));
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -141,6 +188,18 @@ enum Action {
     Prepare(ShutdownTicket),
     Abort(ShutdownTicket),
     Commit(ShutdownTicket),
+}
+
+impl FakeDaemon {
+    fn reboot_into_retry(&self) {
+        let mut state = self.state.lock().unwrap();
+        assert!(state.enabled && state.daemon.is_none());
+        state.load_unit(Some(
+            fs::read_to_string(&self.layout.identity.registration).unwrap(),
+        ));
+        assert!(!state.loaded_pause);
+        state.retry_delay = true;
+    }
 }
 
 impl CommandRunner for FakeDaemon {
@@ -166,19 +225,101 @@ impl CommandRunner for FakeDaemon {
             match name {
                 "show" => {
                     let loaded = state.loaded.is_some();
-                    let pid = state.daemon.as_ref().map_or(0, |d| d.identity.pid);
+                    let recovery = command
+                        .arguments
+                        .last()
+                        .is_some_and(|v| v.to_string_lossy().ends_with(",SubState,Job,Restart"));
+                    let fault = if recovery {
+                        assert!(command.arguments.iter().any(|v| v == "--all"));
+                        if state.loaded_pause && state.retry_delay {
+                            if state.retry_polls == 0 {
+                                state.retry_delay = false;
+                            } else {
+                                state.retry_polls -= 1;
+                            }
+                        }
+                        state.next_poll()
+                    } else {
+                        None
+                    };
+                    let pid = if fault == Some(PollFault::Pid) {
+                        9002
+                    } else {
+                        state.daemon.as_ref().map_or(0, |d| d.identity.pid)
+                    };
                     let file = if loaded {
                         identity.registration.to_string_lossy().into_owned()
                     } else {
                         String::new()
                     };
                     let load = if loaded { "loaded" } else { "not-found" };
-                    let active = if pid > 0 { "active" } else { "inactive" };
+                    let (active, sub) = if state.retry_delay {
+                        ("activating", "auto-restart")
+                    } else if pid > 0 {
+                        ("active", "running")
+                    } else {
+                        ("inactive", "dead")
+                    };
+                    let extra = if recovery {
+                        let job = if fault == Some(PollFault::Job) {
+                            "42"
+                        } else {
+                            ""
+                        };
+                        let restart = if state.loaded_pause != (fault == Some(PollFault::Policy)) {
+                            "no"
+                        } else {
+                            "on-failure"
+                        };
+                        format!("SubState={sub}\nJob={job}\nRestart={restart}\n")
+                    } else {
+                        String::new()
+                    };
+                    let drop_in = if state.drop_in { "/external.conf" } else { "" };
                     let enabled = if state.enabled { "enabled" } else { "disabled" };
-                    output.stdout=format!("LoadState={load}\nActiveState={active}\nUnitFileState={enabled}\nMainPID={pid}\nControlPID=0\nFragmentPath={file}\nDropInPaths=\nNeedDaemonReload=no\n").into_bytes();
+                    let stale = if fault == Some(PollFault::Stale)
+                        || state.loaded_unit != fs::read_to_string(&identity.registration).ok()
+                    {
+                        "yes"
+                    } else {
+                        "no"
+                    };
+                    output.stdout=format!("LoadState={load}\nActiveState={active}\nUnitFileState={enabled}\nMainPID={pid}\nControlPID=0\nFragmentPath={file}\nDropInPaths={drop_in}\nNeedDaemonReload={stale}\n{extra}").into_bytes();
+                    if fault == Some(PollFault::Edit) {
+                        fs::write(&identity.registration, b"another writer")?;
+                    }
                 }
                 "daemon-reload" => {
-                    state.loaded = ownership::read(&self.layout)?.map(|m| m.current.executable);
+                    let contents = fs::read_to_string(&identity.registration).ok();
+                    let paused = contents.as_deref().is_some_and(|s| {
+                        s.ends_with("[Unit]\nConditionPathExists=!/\n\n[Service]\nRestart=no\n")
+                    });
+                    if state.fail_before_reload == Some(paused) {
+                        state.fail_before_reload = None;
+                        output.code = Some(1);
+                        return Ok(output);
+                    }
+                    if paused || state.loaded_pause {
+                        assert!(state.enabled && state.daemon.is_none());
+                        assert!(
+                            crate::StateGuard::acquire(
+                                &RuntimePaths::new(&identity.state, &identity.config).unwrap()
+                            )
+                            .is_err()
+                        );
+                        state.pause_changes.push(paused);
+                        if state.interrupt_reload == Some(paused) {
+                            state.interrupt_reload = None;
+                            output.code = Some(1);
+                        }
+                    }
+                    state.load_unit(contents);
+                    if let Some((when, fault)) = state.reload_fault
+                        && when == paused
+                    {
+                        state.reload_fault = None;
+                        state.poll_fault = Some((0, fault));
+                    }
                     if std::mem::take(&mut state.fail_reload) {
                         output.code = Some(1);
                     }
@@ -229,6 +370,9 @@ impl CommandRunner for FakeDaemon {
                     let manifest = ownership::read(&self.layout)?.unwrap();
                     ownership::check_registration(&self.layout, &manifest)?;
                     let executable = manifest.current.executable;
+                    if systemd {
+                        assert_eq!(state.loaded.as_ref(), Some(&executable));
+                    }
                     let bytes = fs::read(&executable)?;
                     let fail = state.fail_candidate && bytes == CANDIDATE;
                     state.actions.push(Action::Start(bytes));
@@ -741,6 +885,7 @@ async fn request_drain(
                 action,
                 expected,
                 unpin,
+                recovery: None,
             },
             &manager.spec.executable,
             |settings| {
@@ -922,6 +1067,7 @@ async fn publication_failure_cannot_start_the_new_daemon() {
                         action: DrainAction::Install,
                         expected: Some(&proof),
                         unpin: None,
+                        recovery: None,
                     },
                     &manager.spec.executable,
                     |_| panic!("unchanged settings need no unpin"),
@@ -1507,4 +1653,737 @@ async fn missing_drain_receipt_keeps_original_pin_ticket_and_approval() {
     assert!(test.call(DrainAction::Activate, proof).await.is_err());
     assert!(ownership::read_update(layout).unwrap().is_some());
     assert_eq!(test.store.load().unwrap().stamp, test.stamp);
+}
+
+impl PinnedDrain {
+    async fn recover(
+        &self,
+        manager: &ServiceManager,
+        kind: RecoveryKind,
+        proof: &str,
+        approval: CommandId,
+        expected: Option<&str>,
+    ) -> ServiceResult<DrainResponse> {
+        let source = &manager.spec.executable;
+        let digest = ownership::hash(&fs::read(source)?);
+        manager
+            .update_drained_from(
+                DrainRequest {
+                    approval,
+                    digest: &digest,
+                    launcher: &self.path,
+                    action: if expected.is_some() {
+                        DrainAction::Install
+                    } else {
+                        DrainAction::Review
+                    },
+                    expected,
+                    unpin: None,
+                    recovery: Some(DrainRecovery {
+                        kind,
+                        prior: self.id,
+                        proof,
+                    }),
+                },
+                source,
+                |_| panic!("recovery must not change settings"),
+                |candidate, _| {
+                    assert!(kind == RecoveryKind::Repair);
+                    assert!(crate::StateGuard::acquire(&manager.spec.paths).is_err());
+                    let temp = self.path.with_extension("link");
+                    std::os::unix::fs::symlink(candidate, &temp)?;
+                    fs::rename(temp, &self.path)
+                },
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn recovery_retires_only_the_unresolved_ticket_and_keeps_the_original_inhibited() {
+    for (phase, inhibited, survived) in [
+        ("stopping", false, None),
+        ("stopping", false, Some(ShutdownPhase::Draining)),
+        ("stopping", true, Some(ShutdownPhase::Prepared)),
+        ("committing_stop", true, Some(ShutdownPhase::Committed)),
+        ("committing_stop", true, Some(ShutdownPhase::Failed)),
+        ("committing_stop", true, None),
+    ] {
+        let test = PinnedDrain::new(PINNED).await;
+        let manager = &test.fixture.manager;
+        let layout = &test.fixture.daemon.layout;
+        let proof = test.proof().await;
+        test.fixture.daemon.state.lock().unwrap().busy = true;
+        assert!(test.call(DrainAction::Install, Some(&proof)).await.is_err());
+        let before = test.fixture.manifest();
+        let live = test
+            .fixture
+            .daemon
+            .state
+            .lock()
+            .unwrap()
+            .daemon
+            .take()
+            .unwrap();
+        let ticket = ShutdownTicket::new(&live, false);
+        let mut pending = before.clone();
+        pending.operation_before = Some(before.current.clone());
+        pending.pending = Some(phase.into());
+        pending.shutdown_ticket = Some(ticket.clone());
+        pending.current.inhibited = inhibited;
+        ownership::save(layout, &pending).unwrap();
+
+        let id = CommandId::new();
+        let archive = layout.directory.join(format!("recovery-{id}.json"));
+        let receipt_file = layout.identity.state.join("shutdown-receipt.json");
+        let write_receipt = |phase| {
+            let operation = ShutdownOperation {
+                phase,
+                ticket: ticket.clone(),
+                reason: None,
+            };
+            let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1, "identity": live.identity, "operation": operation,
+            }))
+            .unwrap();
+            fs::write(&receipt_file, &bytes).unwrap();
+            fs::set_permissions(&receipt_file, fs::Permissions::from_mode(0o600)).unwrap();
+            test.fixture.daemon.state.lock().unwrap().receipt = Some(operation);
+            bytes
+        };
+        let clear_receipt = || {
+            fs::remove_file(&receipt_file).unwrap();
+            test.fixture.daemon.state.lock().unwrap().receipt = None;
+        };
+        let previous = survived.map(write_receipt);
+        let kind = RecoveryKind::Abandon;
+        let review = test.recover(manager, kind, &proof, id, None).await.unwrap();
+        let token = review.recovery_proof.unwrap();
+        assert!(!archive.exists());
+        assert_eq!(test.fixture.manifest(), pending);
+        assert!(
+            test.recover(manager, kind, "wrong", id, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            test.recover(manager, kind, &proof, test.id, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            test.recover(manager, kind, &proof, id, Some("wrong"))
+                .await
+                .is_err()
+        );
+        if let Some(bytes) = &previous {
+            // A semantically identical receipt with different bytes, or a
+            // disappearing earlier phase, invalidates the reviewed proof.
+            let mut changed = bytes.clone();
+            changed.push(b'\n');
+            fs::write(&receipt_file, changed).unwrap();
+            assert!(
+                test.recover(manager, kind, &proof, id, Some(&token))
+                    .await
+                    .is_err()
+            );
+            clear_receipt();
+            assert!(
+                test.recover(manager, kind, &proof, id, Some(&token))
+                    .await
+                    .is_err()
+            );
+        }
+        write_receipt(ShutdownPhase::Stopped);
+        assert!(test.recover(manager, kind, &proof, id, None).await.is_err());
+        assert!(
+            test.recover(manager, kind, &proof, id, Some(&token))
+                .await
+                .is_err()
+        );
+        clear_receipt();
+        if let Some(phase) = survived {
+            write_receipt(phase);
+        }
+        let guard = crate::StateGuard::acquire(&manager.spec.paths).unwrap();
+        assert!(
+            test.recover(manager, kind, &proof, id, Some(&token))
+                .await
+                .is_err()
+        );
+        drop(guard);
+        assert!(!archive.exists());
+        for point in 1..=4 {
+            handover::RECOVERY_AT.set(point);
+            assert!(
+                test.recover(manager, kind, &proof, id, Some(&token))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(handover::RECOVERY_AT.get(), 0);
+            assert!(test.call(DrainAction::Install, Some(&proof)).await.is_err());
+            assert!(manager.start().await.is_err());
+            assert!(manager.update().await.is_err());
+            assert!(ownership::read_update(layout).unwrap().is_some());
+            assert_eq!(test.store.load().unwrap().stamp, test.stamp);
+        }
+        let status = test
+            .recover(manager, kind, &proof, id, Some(&token))
+            .await
+            .unwrap()
+            .status;
+        assert!(status.inhibited && status.enabled && status.daemon.is_none());
+        let mut retained = before;
+        retained.current.inhibited = true;
+        assert_eq!(test.fixture.manifest(), retained);
+        assert_eq!(fs::read(&test.path).unwrap(), BEFORE);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&archive).unwrap()).unwrap();
+        assert_eq!(saved["owner"], serde_json::to_value(&pending).unwrap());
+        assert_eq!(
+            saved
+                .get("receipt")
+                .and_then(|text| text.as_str())
+                .map(str::as_bytes),
+            previous.as_deref()
+        );
+        assert_eq!(fs::read(&receipt_file).ok(), previous);
+        let queue = crate::update_queue::UpdateQueue::open(&manager.spec.paths)
+            .unwrap()
+            .unwrap();
+        assert!(!queue.has_pending().unwrap());
+        assert_eq!(queue.stamp().unwrap(), Some(id));
+        assert!(ownership::read_update(layout).unwrap().is_none());
+        let active = manager.start().await.unwrap();
+        assert_ne!(active.daemon.unwrap().instance_id, ticket.instance_id);
+        assert_eq!(active.executable, Some(retained.current.executable));
+        assert_eq!(test.store.load().unwrap().stamp, test.stamp);
+    }
+}
+
+#[tokio::test]
+async fn interrupted_forward_repair_keeps_later_writes_and_requires_its_own_activation() {
+    let test = PinnedDrain::new(PINNED).await;
+    let manager = &test.fixture.manager;
+    let layout = &test.fixture.daemon.layout;
+    let proof = test.proof().await;
+    test.call(DrainAction::Install, Some(&proof)).await.unwrap();
+    let stamp = test.store.load().unwrap().stamp;
+    test.fixture.daemon.state.lock().unwrap().fail_candidate = true;
+    assert!(
+        test.call(DrainAction::Activate, Some(&proof))
+            .await
+            .is_err()
+    );
+    let failed = test.fixture.manifest();
+    assert_eq!(failed.pending.as_deref(), Some("starting"));
+
+    let db = manager.spec.paths.database();
+    let request = CommandRequest::new(Command::CreateSession {
+        id: SessionId::new(),
+        branch_id: BranchId::new(),
+        parent_id: None,
+        cwd: "/".into(),
+        name: "After failure".into(),
+        environment: None,
+        tools: None,
+    });
+    let receipt = quip_store::Store::open(&db)
+        .unwrap()
+        .execute(&request, 1)
+        .unwrap();
+    let mut spec = manager.spec.clone();
+    spec.executable = spec.home.join("repair");
+    fs::write(&spec.executable, BEFORE).unwrap();
+    fs::set_permissions(&spec.executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let fixed = ServiceManager::new(spec, test.fixture.daemon.clone())
+        .unwrap()
+        .with_lifecycle(test.fixture.daemon.clone());
+    let id = CommandId::new();
+    let kind = RecoveryKind::Repair;
+    assert!(test.recover(manager, kind, &proof, id, None).await.is_err());
+    assert!(test.recover(&fixed, kind, &proof, id, None).await.is_err());
+    fs::write(&fixed.spec.executable, b"compatible repair").unwrap();
+    let review = test.recover(&fixed, kind, &proof, id, None).await.unwrap();
+    let token = review.recovery_proof.unwrap();
+    assert_eq!(test.fixture.manifest(), failed);
+    assert!(
+        test.recover(&fixed, kind, &proof, id, Some(&proof))
+            .await
+            .is_err()
+    );
+    assert!(
+        test.recover(&fixed, kind, &proof, CommandId::new(), Some(&token))
+            .await
+            .is_err()
+    );
+    test.fixture.daemon.state.lock().unwrap().fail_reload = true;
+    assert!(
+        test.recover(&fixed, kind, &proof, id, Some(&token))
+            .await
+            .is_err()
+    );
+    let partial = test.fixture.manifest();
+    assert_eq!(partial.pending.as_deref(), Some("installing"));
+    assert_eq!(partial.generation, failed.generation + 1);
+    assert_eq!(partial.drained_generation, Some(partial.generation));
+    assert_eq!(partial.previous.as_ref(), Some(&failed.current));
+    assert_eq!(
+        fs::read_link(&test.path).unwrap(),
+        failed.current.executable
+    );
+    assert!(
+        test.call(DrainAction::Activate, Some(&proof))
+            .await
+            .is_err()
+    );
+    assert!(manager.update().await.is_err());
+    let published = test
+        .recover(&fixed, kind, &proof, id, Some(&token))
+        .await
+        .unwrap();
+    assert_eq!(
+        published.status.pending.as_deref(),
+        Some("awaiting_activation")
+    );
+    assert_eq!(published.recovery_proof.as_deref(), Some(token.as_str()));
+    assert_eq!(
+        fs::read_link(&test.path).unwrap(),
+        partial.current.executable
+    );
+    let archive = layout.directory.join(format!("recovery-{id}.json"));
+    let image = fs::read(&archive).unwrap();
+    let activate = |expected| {
+        fixed.update_drained_from(
+            DrainRequest {
+                approval: id,
+                digest: &review.candidate_sha256,
+                launcher: &test.path,
+                action: DrainAction::Activate,
+                expected: Some(expected),
+                unpin: None,
+                recovery: None,
+            },
+            &fixed.spec.executable,
+            |_| panic!("unexpected unpin"),
+            |_, _| panic!("unexpected publication"),
+        )
+    };
+    assert!(activate(&proof).await.is_err());
+    fs::write(&archive, b"{}").unwrap();
+    assert!(activate(&token).await.is_err());
+    fs::write(&archive, image).unwrap();
+    let original = db.with_extension("original");
+    fs::rename(&db, &original).unwrap();
+    fs::copy(&original, &db).unwrap();
+    assert!(activate(&token).await.is_err());
+    fs::rename(&original, &db).unwrap();
+    let active = activate(&token).await.unwrap().status;
+    assert!(active.enabled && !active.inhibited);
+    assert_eq!(active.manager_state, ManagerState::Running);
+    assert_eq!(active.executable, Some(partial.current.executable));
+    assert!(fixed.rollback().await.is_err());
+    assert_eq!(test.store.load().unwrap().stamp, stamp);
+    let applied = test
+        .store
+        .load_applied(&layout.identity.state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.captured, Some(stamp));
+    assert_eq!(Some(applied.daemon), active.daemon);
+    assert_eq!(fs::read(&failed.current.executable).unwrap(), CANDIDATE);
+    assert_eq!(
+        quip_store::Store::open(&db)
+            .unwrap()
+            .replay_command(&request)
+            .unwrap(),
+        Some(receipt)
+    );
+    let queue = crate::update_queue::UpdateQueue::open(&manager.spec.paths)
+        .unwrap()
+        .unwrap();
+    assert!(!queue.has_pending().unwrap());
+    assert_eq!(queue.stamp().unwrap(), Some(id));
+    assert!(ownership::read_update(layout).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn interrupted_retry_delay_recovery_never_stops_or_disables_a_unit() {
+    for kind in [RecoveryKind::Abandon, RecoveryKind::Repair] {
+        let test = PinnedDrain::new(PINNED).await;
+        let daemon = &test.fixture.daemon;
+        let layout = &daemon.layout;
+        let proof = test.proof().await;
+        let mut spec = test.fixture.manager.spec.clone();
+        if kind == RecoveryKind::Abandon {
+            daemon.state.lock().unwrap().busy = true;
+            assert!(test.call(DrainAction::Install, Some(&proof)).await.is_err());
+            let live = daemon.state.lock().unwrap().daemon.take().unwrap();
+            let mut pending = test.fixture.manifest();
+            pending.pending = Some("stopping".into());
+            pending.operation_before = Some(pending.current.clone());
+            pending.shutdown_ticket = Some(ShutdownTicket::new(&live, false));
+            ownership::save(layout, &pending).unwrap();
+        } else {
+            test.call(DrainAction::Install, Some(&proof)).await.unwrap();
+            daemon.state.lock().unwrap().fail_candidate = true;
+            assert!(
+                test.call(DrainAction::Activate, Some(&proof))
+                    .await
+                    .is_err()
+            );
+            spec.executable = spec.home.join("repair");
+            fs::write(&spec.executable, b"forward fix").unwrap();
+            fs::set_permissions(&spec.executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let manager = ServiceManager::new(spec, daemon.clone())
+            .unwrap()
+            .with_lifecycle(daemon.clone());
+        let owner = test.fixture.manifest();
+        let unit = &layout.identity.registration;
+        let id = CommandId::new();
+        {
+            let mut state = daemon.state.lock().unwrap();
+            state.actions.clear();
+            state.retry_delay = true;
+        }
+        assert!(matches!(
+            manager.status().await,
+            Err(ServiceError::ManagerTransition(_))
+        ));
+        let review = test
+            .recover(&manager, kind, &proof, id, None)
+            .await
+            .unwrap();
+        assert_eq!(review.status.manager_state, ManagerState::Restarting);
+        let token = review.recovery_proof.unwrap();
+        let apply = || test.recover(&manager, kind, &proof, id, Some(&token));
+        let lock = crate::StateGuard::acquire(&manager.spec.paths).unwrap();
+        assert!(apply().await.is_err());
+        drop(lock);
+        daemon.state.lock().unwrap().poll_fault = Some((0, PollFault::Pid));
+        assert!(apply().await.is_err());
+        assert!(daemon.state.lock().unwrap().poll_fault.is_none());
+        daemon.state.lock().unwrap().drop_in = true;
+        assert!(apply().await.is_err());
+        daemon.state.lock().unwrap().drop_in = false;
+        fs::write(unit, b"override").unwrap();
+        assert!(apply().await.is_err());
+        fs::write(unit, &owner.current.contents).unwrap();
+        assert!(
+            !layout
+                .directory
+                .join(format!("recovery-{id}.json"))
+                .exists()
+        );
+        assert!(daemon.state.lock().unwrap().pause_changes.is_empty());
+
+        daemon.state.lock().unwrap().interrupt_reload = Some(true);
+        assert!(apply().await.is_err());
+        assert_eq!(test.fixture.manifest(), owner);
+        let paused = fs::read_to_string(unit).unwrap();
+        assert!(paused.starts_with(&owner.current.contents));
+        assert!(paused.contains(&format!("# Quip recovery {id}")));
+        assert_eq!(daemon.state.lock().unwrap().pause_changes, [true]);
+        assert!(
+            test.recover(&manager, kind, &proof, id, Some("wrong"))
+                .await
+                .is_err()
+        );
+        fs::write(unit, format!("{paused}# another writer\n")).unwrap();
+        assert!(apply().await.is_err());
+        assert_eq!(daemon.state.lock().unwrap().pause_changes, [true]);
+        fs::write(unit, paused).unwrap();
+
+        daemon.state.lock().unwrap().interrupt_reload = Some(false);
+        assert!(apply().await.is_err());
+        assert_eq!(test.fixture.manifest(), owner);
+        assert_eq!(fs::read_to_string(unit).unwrap(), owner.current.contents);
+        assert_eq!(
+            daemon.state.lock().unwrap().pause_changes,
+            [true, true, false]
+        );
+
+        let result = apply().await.unwrap().status;
+        assert_eq!(result.manager_state, ManagerState::Stopped);
+        assert!(result.enabled && result.inhibited && result.daemon.is_none());
+        if kind == RecoveryKind::Repair {
+            assert_eq!(result.generation, owner.generation + 1);
+            assert_eq!(result.pending.as_deref(), Some("awaiting_activation"));
+        } else {
+            assert_eq!(result.generation, owner.generation);
+            assert!(result.pending.is_none());
+            assert_eq!(fs::read_to_string(unit).unwrap(), owner.current.contents);
+        }
+        let state = daemon.state.lock().unwrap();
+        assert!(state.enabled && state.actions.is_empty() && !state.loaded_pause);
+    }
+}
+
+#[tokio::test]
+async fn interrupted_install_pauses_only_the_approved_previous_unit() {
+    let (fixture, id, path, proof) = drain_fixture().await;
+    let daemon = &fixture.daemon;
+    let original = fixture.manifest().current;
+    let unit = &daemon.layout.identity.registration;
+    let review = drain_call(&fixture, id, &path, DrainAction::Review, None)
+        .await
+        .unwrap();
+    assert_eq!(proof, review.drain_proof);
+    let install = || migrate(&fixture, id, &path, &proof, false);
+    handover::RECOVERY_AT.set(5);
+    assert!(install().await.is_err());
+    assert_eq!(handover::RECOVERY_AT.get(), 0);
+    let pending = fixture.manifest();
+    assert_eq!(pending.generation, 2);
+    assert_eq!(pending.pending.as_deref(), Some("installing"));
+    assert_eq!(fs::read_to_string(unit).unwrap(), original.contents);
+    daemon.state.lock().unwrap().actions.clear();
+    daemon.reboot_into_retry();
+    let paths = &fixture.manager.spec.paths;
+    let journal = fs::read(paths.database()).unwrap();
+    let settings = fs::read(paths.config.join("settings.toml")).unwrap();
+    let unchanged = || {
+        assert_eq!(fixture.manifest(), pending);
+        assert_eq!(fs::read(&path).unwrap(), BEFORE);
+        assert_eq!(fs::read(paths.database()).unwrap(), journal);
+        assert_eq!(
+            fs::read(paths.config.join("settings.toml")).unwrap(),
+            settings
+        );
+        assert!(daemon.state.lock().unwrap().actions.is_empty());
+    };
+    assert!(fixture.manager.start().await.is_err());
+    assert!(migrate(&fixture, id, &path, "wrong", false).await.is_err());
+    // Race the final observation after the manager first reported a timer.
+    for fault in [PollFault::Pid, PollFault::Job, PollFault::Edit] {
+        daemon.state.lock().unwrap().poll_fault = Some((1, fault));
+        assert!(install().await.is_err());
+        assert!(daemon.state.lock().unwrap().poll_fault.is_none());
+        if fault == PollFault::Edit {
+            assert_eq!(fs::read(unit).unwrap(), b"another writer");
+            fs::write(unit, &original.contents).unwrap();
+        }
+        assert_eq!(fs::read_to_string(unit).unwrap(), original.contents);
+        unchanged();
+    }
+    daemon.state.lock().unwrap().fail_before_reload = Some(true);
+    assert!(install().await.is_err());
+    let paused = fs::read_to_string(unit).unwrap();
+    assert!(paused.starts_with(&original.contents));
+    assert_eq!(
+        review.pause_sha256,
+        Some(ownership::hash(paused.as_bytes()))
+    );
+    assert!(!daemon.state.lock().unwrap().loaded_pause);
+    unchanged();
+
+    for fault in [PollFault::Stale, PollFault::Policy, PollFault::Job] {
+        daemon.state.lock().unwrap().reload_fault = Some((true, fault));
+        assert!(install().await.is_err());
+        assert_eq!(fs::read_to_string(unit).unwrap(), paused);
+        assert_eq!(
+            daemon.state.lock().unwrap().loaded.as_ref(),
+            Some(&original.executable)
+        );
+        unchanged();
+    }
+    {
+        let mut state = daemon.state.lock().unwrap();
+        state.retry_delay = true;
+        state.retry_polls = 7;
+    }
+    handover::EXPIRE_RETRY.set(true);
+    assert!(matches!(install().await, Err(ServiceError::Busy(_))));
+    assert!(!handover::EXPIRE_RETRY.get());
+    assert_eq!(fs::read_to_string(unit).unwrap(), paused);
+    unchanged();
+
+    // The timer survives the reload. The restore must wait through multiple
+    // observations and then survive a failure before the next reload.
+    daemon.state.lock().unwrap().fail_before_reload = Some(false);
+    assert!(install().await.is_err());
+    assert_eq!(daemon.state.lock().unwrap().retry_polls, 0);
+    assert!(daemon.state.lock().unwrap().loaded_pause);
+    assert_eq!(fs::read_to_string(unit).unwrap(), original.contents);
+    unchanged();
+    daemon.state.lock().unwrap().reload_fault = Some((false, PollFault::Stale));
+    assert!(install().await.is_err());
+    assert!(!daemon.state.lock().unwrap().loaded_pause);
+    unchanged();
+    for fault in [PollFault::Policy, PollFault::Job] {
+        daemon.reboot_into_retry();
+        daemon.state.lock().unwrap().reload_fault = Some((false, fault));
+        assert!(install().await.is_err());
+        assert_eq!(fs::read_to_string(unit).unwrap(), original.contents);
+        assert!(!daemon.state.lock().unwrap().loaded_pause);
+        unchanged();
+    }
+    // A queued job or changed bytes even after a clean first observation
+    // also block the final switch to the new registration.
+    for fault in [PollFault::Job, PollFault::Edit] {
+        daemon.state.lock().unwrap().poll_fault = Some((1, fault));
+        assert!(install().await.is_err());
+        assert!(daemon.state.lock().unwrap().poll_fault.is_none());
+        if fault == PollFault::Edit {
+            assert_eq!(fs::read(unit).unwrap(), b"another writer");
+            fs::write(unit, &original.contents).unwrap();
+        }
+        unchanged();
+    }
+    let installed = install().await.unwrap();
+    assert!(installed.enabled && installed.inhibited && installed.daemon.is_none());
+    assert_eq!(installed.pending.as_deref(), Some("awaiting_activation"));
+    assert_eq!(fs::read_to_string(unit).unwrap(), pending.current.contents);
+    assert_eq!(
+        daemon.state.lock().unwrap().loaded.as_ref(),
+        Some(&pending.current.executable)
+    );
+    assert!(daemon.state.lock().unwrap().actions.is_empty());
+    migrate(&fixture, id, &path, &proof, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stopped_repair_review_covers_reboots_during_transfer_and_publication() {
+    let test = PinnedDrain::new(PINNED).await;
+    let daemon = &test.fixture.daemon;
+    let layout = &daemon.layout;
+    let proof = test.proof().await;
+    test.call(DrainAction::Install, Some(&proof)).await.unwrap();
+    daemon.state.lock().unwrap().fail_candidate = true;
+    assert!(
+        test.call(DrainAction::Activate, Some(&proof))
+            .await
+            .is_err()
+    );
+    let failed = test.fixture.manifest();
+    let mut spec = test.fixture.manager.spec.clone();
+    spec.executable = spec.home.join("repair");
+    fs::write(&spec.executable, b"compatible repair").unwrap();
+    fs::set_permissions(&spec.executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let fixed = ServiceManager::new(spec, daemon.clone())
+        .unwrap()
+        .with_lifecycle(daemon.clone());
+    let id = CommandId::new();
+    let kind = RecoveryKind::Repair;
+    let review = test.recover(&fixed, kind, &proof, id, None).await.unwrap();
+    assert_eq!(review.status.manager_state, ManagerState::Stopped);
+    let token = review.recovery_proof.unwrap();
+    let apply = || test.recover(&fixed, kind, &proof, id, Some(&token));
+    daemon.state.lock().unwrap().actions.clear();
+    let settings = fs::read(test.document()).unwrap();
+    let journal = fs::read(fixed.spec.paths.database()).unwrap();
+    let unit = &layout.identity.registration;
+    for boundary in [1, 2, 3, 5] {
+        handover::RECOVERY_AT.set(boundary);
+        assert!(apply().await.is_err());
+        assert_eq!(handover::RECOVERY_AT.get(), 0);
+        assert_eq!(fs::read_to_string(unit).unwrap(), failed.current.contents);
+        assert_eq!(
+            fs::read_link(&test.path).unwrap(),
+            failed.current.executable
+        );
+        assert_eq!(fs::read(test.document()).unwrap(), settings);
+        assert_eq!(fs::read(fixed.spec.paths.database()).unwrap(), journal);
+        daemon.reboot_into_retry();
+        assert!(fixed.start().await.is_err());
+        assert!(
+            test.call(DrainAction::Activate, Some(&proof))
+                .await
+                .is_err()
+        );
+        assert!(
+            test.recover(&fixed, kind, &proof, id, Some(&proof))
+                .await
+                .is_err()
+        );
+    }
+    let installing = test.fixture.manifest();
+    assert_eq!(installing.pending.as_deref(), Some("installing"));
+    assert_eq!(installing.generation, 3);
+    daemon.state.lock().unwrap().interrupt_reload = Some(true);
+    assert!(apply().await.is_err());
+    assert_eq!(test.fixture.manifest(), installing);
+    let paused = fs::read_to_string(unit).unwrap();
+    assert_eq!(
+        review.pause_sha256,
+        Some(ownership::hash(paused.as_bytes()))
+    );
+    assert!(paused.starts_with(&failed.current.contents));
+    assert_eq!(
+        daemon.state.lock().unwrap().loaded.as_ref(),
+        Some(&failed.current.executable)
+    );
+    daemon.state.lock().unwrap().interrupt_reload = Some(false);
+    assert!(apply().await.is_err());
+    assert_eq!(fs::read_to_string(unit).unwrap(), failed.current.contents);
+    assert_eq!(test.fixture.manifest(), installing);
+    let published = apply().await.unwrap();
+    assert_eq!(published.recovery_proof.as_deref(), Some(token.as_str()));
+    assert_eq!(
+        published.status.pending.as_deref(),
+        Some("awaiting_activation")
+    );
+    assert!(published.status.enabled && published.status.inhibited);
+    assert_eq!(
+        fs::read_to_string(unit).unwrap(),
+        installing.current.contents
+    );
+    assert_eq!(
+        fs::read_link(&test.path).unwrap(),
+        installing.current.executable
+    );
+    assert_eq!(fs::read(test.document()).unwrap(), settings);
+    assert_eq!(fs::read(fixed.spec.paths.database()).unwrap(), journal);
+    let state = daemon.state.lock().unwrap();
+    assert!(state.actions.is_empty());
+    assert_eq!(state.loaded.as_ref(), Some(&installing.current.executable));
+    assert_eq!(
+        state.pause_changes,
+        [true, false, true, false, true, true, false]
+    );
+}
+
+#[tokio::test]
+async fn earlier_decisions_round_trip_without_new_pause_authority() {
+    let (fixture, id, path, proof) = drain_fixture().await;
+    let daemon = &fixture.daemon;
+    let layout = &daemon.layout;
+    let unit = &layout.identity.registration;
+    let original = fixture.manifest().current;
+    let review = drain_call(&fixture, id, &path, DrainAction::Review, None)
+        .await
+        .unwrap();
+    handover::RECOVERY_AT.set(5);
+    assert!(migrate(&fixture, id, &path, &proof, false).await.is_err());
+    assert_eq!(handover::RECOVERY_AT.get(), 0);
+    let marker = ownership::read_update(layout).unwrap().unwrap();
+    let current = serde_json::to_string(&marker).unwrap();
+    assert_eq!(ownership::hash(current.as_bytes()), proof);
+    // Recreate a reservation and marker as written by a stopped-only build.
+    let omitted = format!(r#","pause_sha256":"{}""#, review.pause_sha256.unwrap());
+    let historical = current.replace(&omitted, "");
+    assert_ne!(historical, current);
+    let old: PendingUpdate = serde_json::from_str(&historical).unwrap();
+    assert_eq!(serde_json::to_string(&old).unwrap(), historical);
+    ownership::save_update(layout, &old).unwrap();
+    let queue = layout.identity.config.join("pending-update.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&queue).unwrap()).unwrap();
+    assert_eq!(record["decision"], current);
+    record["decision"] = historical.clone().into();
+    fs::write(queue, serde_json::to_vec(&record).unwrap()).unwrap();
+    let prior = ownership::hash(historical.as_bytes());
+    daemon.reboot_into_retry();
+    for token in [&proof, &prior] {
+        assert!(migrate(&fixture, id, &path, token, false).await.is_err());
+        assert_eq!(fs::read_to_string(unit).unwrap(), original.contents);
+        assert!(daemon.state.lock().unwrap().pause_changes.is_empty());
+    }
+    daemon.state.lock().unwrap().retry_delay = false;
+    let result = drain_call(&fixture, id, &path, DrainAction::Install, Some(&prior))
+        .await
+        .unwrap();
+    assert_eq!(result.drain_proof, prior);
+    assert!(result.pause_sha256.is_none());
+    assert!(result.status.inhibited && result.status.enabled);
 }

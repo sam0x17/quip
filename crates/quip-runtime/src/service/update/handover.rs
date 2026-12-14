@@ -1,6 +1,8 @@
 //! Explicit systemd migration. Publish the verified generation with startup
 //! inhibited. A second, matching approval authorizes the first journal write.
 use super::*;
+
+mod recovery;
 use crate::{
     settings::{
         ExecutionSettings, Settings, SettingsActivation, SettingsSnapshot, SettingsStamp,
@@ -8,6 +10,8 @@ use crate::{
     },
     update_queue::{DrainState, UpdateQueue, UpdateQueueError},
 };
+use recovery::retry;
+pub use recovery::{DrainRecovery, RecoveryKind};
 use std::{
     fs::{self, File, Metadata},
     io,
@@ -22,6 +26,7 @@ enum Step {
     Published,
     Starting,
     Cancelling,
+    Recovering,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,11 +51,17 @@ pub struct DrainRequest<'a> {
     pub launcher: &'a Path,
     pub expected: Option<&'a str>,
     pub unpin: Option<DrainUnpin<'a>>,
+    pub recovery: Option<DrainRecovery<'a>>,
 }
 
 #[derive(Serialize)]
 pub struct DrainResponse {
     pub drain_proof: String,
+    /// The only temporary predecessor registration this approval permits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_proof: Option<String>,
     pub prior_stamp: Option<CommandId>,
     pub settings_before: SettingsStamp,
     pub settings_target: SettingsStamp,
@@ -77,6 +88,10 @@ pub(super) struct Drain {
     settings: SettingsStamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unpin: Option<Unpin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pause_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +106,11 @@ struct Unpin {
 struct UnpinWrite<'a> {
     lock: &'a SettingsActivation,
     prepared: Option<SetupSettings>,
+}
+
+enum Publication<'a> {
+    Drain(Option<UnpinWrite<'a>>),
+    Repair(crate::StateGuard),
 }
 
 fn prepare_unpin(
@@ -187,6 +207,8 @@ fn process_image(path: &Path, digest: &str, pid: u32) -> ServiceResult<()> {
 
 #[cfg(test)]
 std::thread_local! {
+    pub(super) static EXPIRE_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static RECOVERY_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static CANCEL_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static FAIL_SETTINGS_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -275,6 +297,7 @@ impl Drain {
             Step::Published => "awaiting_activation",
             Step::Starting => "starting",
             Step::Cancelling => "cancelling",
+            Step::Recovering => "recovering",
         }
     }
 
@@ -291,7 +314,7 @@ impl Drain {
 
     fn accepts(&self, stamp: &SettingsStamp) -> bool {
         match self.step {
-            Step::Install | Step::Cancelling => stamp == &self.settings,
+            Step::Install | Step::Cancelling | Step::Recovering => stamp == &self.settings,
             Step::Unpinning => {
                 self.unpin.is_some() && (stamp == &self.settings || stamp == self.target())
             }
@@ -303,7 +326,11 @@ impl Drain {
     fn decision(&self, update: &PendingUpdate) -> ServiceResult<String> {
         let mut initial = update.clone();
         initial.phase = Phase::Drain(Box::new(Self {
-            step: Step::Install,
+            step: if self.recovery.is_some() {
+                Step::Recovering
+            } else {
+                Step::Install
+            },
             ..self.clone()
         }));
         Ok(serde_json::to_string(&initial)?)
@@ -319,7 +346,10 @@ impl Drain {
 
     fn verify(&self, layout: &Layout, update: &PendingUpdate) -> ServiceResult<()> {
         verify_candidate(layout, update)?;
-        if layout.generation_executable(&self.sha256) != update.candidate.executable
+        self.check_archive(layout)?;
+        if self.pause_sha256.as_ref().is_some_and(|digest| {
+            *digest != retry::paused(&update.before.current, self.approval).digest
+        }) || layout.generation_executable(&self.sha256) != update.candidate.executable
             || parent_identity(&self.install_path)? != self.directory
             || !self.accepts(&policy(layout)?)
         {
@@ -368,6 +398,7 @@ impl ServiceManager {
             launcher: path,
             expected,
             unpin,
+            recovery,
         } = request;
         let activate = action == DrainAction::Activate;
         if self.spec.platform != ServicePlatform::Systemd || running != self.spec.executable {
@@ -377,9 +408,12 @@ impl ServiceManager {
         let queue = UpdateQueue::open(&self.spec.paths)
             .map_err(queue_error)?
             .ok_or_else(mismatch)?;
-        let mut claim = queue
-            .lock_drain(approval, digest, path)
-            .map_err(queue_error)?;
+        let mut claim = if recovery.is_some() {
+            queue.lock_recovery(path)
+        } else {
+            queue.lock_drain(approval, digest, path)
+        }
+        .map_err(queue_error)?;
         let layout = ownership::paths(&self.spec, false)?;
         let _operation = ownership::lock(&layout)?;
         setup::require_no_setup(&layout)?;
@@ -398,6 +432,17 @@ impl ServiceManager {
         let store = SettingsStore::open(&layout.identity.config).map_err(setup::settings_error)?;
         let settings_lock = store.lock_activation().map_err(setup::settings_error)?;
         let saved = store.load().map_err(setup::settings_error)?;
+        if let Some(recovery) = recovery {
+            if unpin.is_some()
+                || !matches!(action, DrainAction::Review | DrainAction::Install)
+                || (action == DrainAction::Review) != expected.is_none()
+            {
+                return Err(mismatch());
+            }
+            return self
+                .recover_offline(&layout, request, recovery, &mut claim, publish)
+                .await;
+        }
         let prepared = match unpin {
             Some(change) if action != DrainAction::Cancel && change.expected == &saved.stamp => {
                 Some(prepare_unpin(
@@ -464,6 +509,8 @@ impl ServiceManager {
                     entry: entry(&metadata),
                     instance: live.identity.instance_id,
                     stamp: *stamp,
+                    recovery: None,
+                    pause_sha256: Some(retry::paused(&manifest.current, approval).digest),
                     settings: policy(&layout)?,
                     unpin: match unpin {
                         Some(change) => Some(Unpin {
@@ -496,6 +543,7 @@ impl ServiceManager {
             return Err(mismatch());
         };
         if drain.approval != approval
+            || (drain.recovery.is_some() && action != DrainAction::Activate)
             || drain.unpin_request() != unpin
             || !drain.accepts(&saved.stamp)
             || drain.install_path != path
@@ -536,6 +584,8 @@ impl ServiceManager {
         let prior_stamp = drain.stamp;
         let respond = |status| DrainResponse {
             drain_proof: proof.clone(),
+            recovery_proof: None,
+            pause_sha256: drain.pause_sha256.clone(),
             prior_stamp,
             settings_before: drain.settings.clone(),
             settings_target: drain.target().clone(),
@@ -638,10 +688,10 @@ impl ServiceManager {
                     &mut manifest,
                     &update,
                     &drain,
-                    unpin.map(|_| UnpinWrite {
+                    Publication::Drain(unpin.map(|_| UnpinWrite {
                         lock: &settings_lock,
                         prepared: prepared.map(|(write, _)| write),
-                    }),
+                    })),
                     publish,
                 )
                 .await?;
@@ -737,7 +787,7 @@ impl ServiceManager {
         manifest: &mut Manifest,
         update: &PendingUpdate,
         drain: &Drain,
-        unpin: Option<UnpinWrite<'_>>,
+        publication: Publication<'_>,
         publish: impl FnOnce(&Path, &Metadata) -> io::Result<()>,
     ) -> ServiceResult<ServiceStatus> {
         let path = &drain.install_path;
@@ -766,6 +816,9 @@ impl ServiceManager {
                 return Err(mismatch());
             }
             if *manifest != stopped {
+                if matches!(publication, Publication::Repair(_)) {
+                    return Err(mismatch());
+                }
                 self.drain_inner(layout, manifest, false, Some(drain.instance))
                     .await?;
             }
@@ -780,18 +833,17 @@ impl ServiceManager {
         {
             return Err(mismatch());
         }
-        let _offline = crate::StateGuard::acquire(&self.spec.paths)
-            .map_err(|e| ServiceError::Busy(e.to_string()))?;
-        let view = self.inspect_manager(layout, Some(manifest)).await?;
-        if view.state != ManagerState::Stopped
-            || view.enabled != Some(true)
-            || self.live(layout, Some(manifest)).await?.is_some()
-        {
-            return Err(mismatch());
-        }
+        let (_offline, unpin) = match publication {
+            Publication::Drain(change) => (
+                crate::StateGuard::acquire(&self.spec.paths)
+                    .map_err(|e| ServiceError::Busy(e.to_string()))?,
+                change,
+            ),
+            Publication::Repair(guard) => (guard, None),
+        };
         drain.verify(layout, update)?;
         if *manifest == stopped {
-            lifecycle::check_enabled(&view, manifest)?;
+            self.require_settled(layout, manifest).await?;
             ownership::check_registration(layout, manifest)?;
             *manifest = Manifest {
                 version: 2,
@@ -803,30 +855,50 @@ impl ServiceManager {
                 ..stopped
             };
             ownership::save(layout, manifest)?;
+            #[cfg(test)]
+            if RECOVERY_AT.get() == 5 {
+                RECOVERY_AT.set(0);
+                return Err(ServiceError::Degraded(
+                    "interrupted before registration".into(),
+                ));
+            }
         }
         if manifest.pending.is_some() {
             if drain.step != Step::Install {
                 return Err(mismatch());
             }
-            if recovery_registration(layout, manifest, Some(&update.before))?
-                == RegistrationFile::Previous
-            {
-                lifecycle::check_enabled(&view, manifest)?;
+            // A reboot can start the previous executable against the new
+            // owner. Only the approved before registration may be paused.
+            if retry::file(layout, update, drain)? != retry::Unit::Candidate {
+                if drain.pause_sha256.is_some() {
+                    self.settle_restarts(layout, manifest, update, drain)
+                        .await?;
+                }
+                self.require_settled(layout, manifest).await?;
+                if required(layout)? != *manifest
+                    || recovery_registration(layout, manifest, Some(&update.before))?
+                        != RegistrationFile::Previous
+                {
+                    return Err(mismatch());
+                }
                 ownership::activate_file(layout, candidate, false)?;
             }
             // A previous rename may have survived an interrupted directory sync.
             ownership::sync_registration(layout, manifest)?;
+            self.inspect_recovery(layout, manifest).await?;
+            ownership::check_registration(layout, manifest)?;
             self.reload_manager(layout).await?;
+            self.require_settled(layout, manifest).await?;
+            ownership::check_registration(layout, manifest)?;
+            if required(layout)? != *manifest {
+                return Err(mismatch());
+            }
             manifest.pending = None;
             ownership::save(layout, manifest)?;
         }
         ownership::check_registration(layout, manifest)?;
-        let view = self.inspect_manager(layout, Some(manifest)).await?;
-        lifecycle::check_enabled(&view, manifest)?;
-        if view.state != ManagerState::Stopped {
-            return Err(mismatch());
-        }
         drain.verify(layout, update)?;
+        self.require_settled(layout, manifest).await?;
         if !drain.published(&candidate.executable)? {
             let old = verify_original(layout, original, path)?;
             if drain.step != Step::Install || entry(&old) != drain.entry {
@@ -851,19 +923,15 @@ impl ServiceManager {
                 ..drain.clone()
             }));
             ownership::save_update(layout, &boundary)?;
-            let view = self.inspect_manager(layout, Some(manifest)).await?;
-            lifecycle::check_enabled(&view, manifest)?;
-            if view.state != ManagerState::Stopped
-                || self.live(layout, Some(manifest)).await?.is_some()
-                || required(layout)? != *manifest
-                || !drain.published(&candidate.executable)?
-            {
+            self.require_settled(layout, manifest).await?;
+            if required(layout)? != *manifest || !drain.published(&candidate.executable)? {
                 return Err(mismatch());
             }
             ownership::check_registration(layout, manifest)?;
             drain.verify(layout, update)?;
             unpin.apply(layout, drain)?;
         }
+        self.require_settled(layout, manifest).await?;
         let status = self.status_from(layout, manifest).await?;
         if !drain.published(&candidate.executable)?
             || &policy(layout)? != drain.target()
@@ -969,7 +1037,7 @@ pub(crate) fn migration_entry(
         &drain.sha256,
         &drain.install_path,
         &decision,
-        active_digest,
+        Some(active_digest),
     );
     // The queue may transition to its completed stamp before the marker
     // disappears. A disappearing marker only releases a still-valid owner.
