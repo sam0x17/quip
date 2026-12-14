@@ -270,6 +270,15 @@ A restarted daemon still checks the file lock when following an inherited
 job. The focused tests cover EOF, the time limit with an active writer,
 and the last check for a helper that has already exited.
 
+### Child limits
+
+The root chat can set a direct child limit separately from the limit
+for agents below it. The store tests fill a 32-place tree across two
+depths and check that a new assignment and a redirect both refuse the
+next place. The settings editor accepts an explicit limit and a blank
+field restores Automatic. Parallel model execution still needs validation
+with the chosen engine plan.
+
 ### Session RPC
 
 Session RPC v1 has a [wire guide](rpc.md), [scripted exchanges](../fixtures/rpc/v1)

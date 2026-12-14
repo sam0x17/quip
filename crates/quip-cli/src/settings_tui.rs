@@ -456,6 +456,12 @@ fn draft(settings: &Settings) -> Draft {
     Draft {
         model_alias,
         managed_omlx,
+        external_inference_slots: match &settings.execution {
+            ExecutionSettings::ExternalQwen(external) => {
+                std::num::NonZeroU32::new(external.inference_slots as u32)
+            }
+            _ => None,
+        },
         lightpanda: settings
             .lightpanda_executable
             .as_ref()
@@ -2355,6 +2361,18 @@ url = "https://example.invalid/mcp"
             SettingsError::Conflict.to_string()
         );
         assert_eq!(store.load().unwrap().stamp, saved.stamp);
+    }
+
+    #[test]
+    fn draft_carries_external_inference_slots_for_automatic_child_limits() {
+        let settings = Settings {
+            execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                inference_slots: 8,
+                ..ExternalQwenSettings::default()
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(draft(&settings).external_inference_slots.unwrap().get(), 8);
     }
 
     #[tokio::test]

@@ -31,13 +31,13 @@ impl Page {
 
     pub(super) fn len(self) -> usize {
         match self {
-            Self::Permissions => 9,
+            Self::Permissions => 10,
             Self::Files => FILE_ACCESS.len(),
             Self::Workspace => WORKSPACES.len(),
         }
     }
 
-    pub(super) fn options(self, settings: AgentSettings) -> Vec<String> {
+    pub(super) fn options(self, settings: AgentSettings, sequences: u32) -> Vec<String> {
         let permissions = settings.permissions;
         match self {
             Self::Permissions => vec![
@@ -64,6 +64,14 @@ impl Page {
                 checkbox(
                     "Paused chats answer agent mail in one turn",
                     settings.mail.paused_root == PausedRootMail::OneTurn,
+                ),
+                format!(
+                    "Children per root chat: {} ({} total descendants)",
+                    settings.root_fan_out.map_or_else(
+                        || format!("Automatic ({})", settings.root_children(sequences)),
+                        |limit| limit.to_string(),
+                    ),
+                    AgentSettings::root_descendants(sequences),
                 ),
                 "Back to settings".into(),
             ],
@@ -95,6 +103,7 @@ impl Page {
 
 #[derive(Clone, Copy)]
 pub(super) enum Limit {
+    Root,
     FanOut,
     Depth,
 }
@@ -102,13 +111,19 @@ pub(super) enum Limit {
 impl Limit {
     fn max(self) -> u16 {
         match self {
-            Self::FanOut => AgentSettings::MAX_FAN_OUT,
+            Self::Root | Self::FanOut => AgentSettings::MAX_FAN_OUT,
             Self::Depth => AgentSettings::MAX_DEPTH,
         }
     }
 
     pub(super) fn title(self) -> String {
         let name = match self {
+            Self::Root => {
+                return format!(
+                    "Children per root chat (1–{} or blank for Automatic)",
+                    self.max()
+                );
+            }
             Self::FanOut => "Maximum children per agent",
             Self::Depth => "Maximum subagent depth",
         };
@@ -117,12 +132,17 @@ impl Limit {
 
     pub(super) fn set(self, settings: &mut AgentSettings, input: &str) -> Result<(), String> {
         let input = input.trim();
+        if matches!(self, Self::Root) && input.is_empty() {
+            settings.root_fan_out = None;
+            return Ok(());
+        }
         let value = input
             .parse::<NonZeroU16>()
             .ok()
             .filter(|n| input.bytes().all(|b| b.is_ascii_digit()) && n.get() <= self.max())
             .ok_or_else(|| format!("Enter a whole number from 1 to {}.", self.max()))?;
         match self {
+            Self::Root => settings.root_fan_out = Some(value),
             Self::FanOut => settings.max_fan_out = value,
             Self::Depth => settings.max_depth = value,
         }
@@ -160,7 +180,8 @@ impl Modal {
                 4 => self.edit(Field::AgentLimit(Limit::FanOut)),
                 5 => self.edit(Field::AgentLimit(Limit::Depth)),
                 6 => self.show(Mode::Agents(Page::Workspace)),
-                8 => self.show(Mode::Main),
+                8 => self.edit(Field::AgentLimit(Limit::Root)),
+                9 => self.show(Mode::Main),
                 _ => unreachable!(),
             },
             Page::Files => {

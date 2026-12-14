@@ -37,6 +37,7 @@ pub(super) struct Coordination {
     journal: JournalHandle,
     model: String,
     initial_settings: AgentSettings,
+    inference_slots: u32,
     live_settings: Option<Arc<crate::settings::LiveSettings>>,
     /// The `[tools]` table the daemon started with, in force while the
     /// settings do not come from the saved file.
@@ -68,6 +69,7 @@ impl Coordination {
             journal,
             model: config.provider.profile().model.clone(),
             initial_settings: config.agents,
+            inference_slots: config.inference_slots as u32,
             live_settings,
             initial_tools: config.tools.clone(),
             saved_settings: config.agents_from_settings.then(|| settings.clone()),
@@ -160,9 +162,19 @@ impl Coordination {
             .map_or(self.initial_settings, |tables| tables.agents)
     }
 
-    fn policy(&self, settings: AgentSettings) -> AgentPolicy {
+    pub(super) fn policy(&self, settings: AgentSettings) -> AgentPolicy {
         let mut policy = AgentPolicy::new(self.model.clone());
+        // A managed copy currently has one slot per instance. Count the
+        // ordinary generation even during a private full-window turn.
+        let sequences = self
+            .engine_routes
+            .as_ref()
+            .map_or(self.inference_slots, |routes| {
+                routes.capacity().capacity.instances
+            });
         policy.max_fan_out = settings.max_fan_out;
+        policy.root_fan_out = Some(settings.root_children(sequences));
+        policy.root_descendants = AgentSettings::root_descendants(sequences);
         policy.max_depth = settings.max_depth;
         policy.root_permissions = settings.permissions;
         policy.paused_root = settings.mail.paused_root;

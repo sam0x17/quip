@@ -527,6 +527,58 @@ fn restart_recovers_a_spawn_that_named_only_some_permissions() {
 }
 
 #[test]
+fn root_fan_out_and_live_descendants_cover_spawn_and_reopen() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    f.policy.root_fan_out = Some(NonZeroU16::new(32).unwrap());
+    f.policy.root_descendants = AgentSettings::root_descendants(16);
+    let first = f.spawn(root);
+    let finished = f.spawn(root);
+    f.operation(
+        AgentActor::Controller,
+        &change(&finished, AgentState::Complete),
+    )
+    .unwrap();
+    for _ in 0..4 {
+        f.spawn(first.id);
+    }
+    assert!(matches!(
+        f.operation(AgentActor::User, &child_request(first.id)),
+        Err(StoreError::Busy(reason)) if reason.contains("limit 4")
+    ));
+    // Root takes more than four direct children. The grandchildren
+    // share its 32 places and the completed assignment does not.
+    for _ in 0..27 {
+        f.spawn(root);
+    }
+    let reopen = send(
+        root,
+        finished.id,
+        MailKind::Redirect,
+        None,
+        "One more check.",
+    );
+    for request in [child_request(root), reopen.clone()] {
+        assert!(matches!(f.operation(AgentActor::User, &request),
+            Err(StoreError::Busy(reason)) if reason.contains("32 active descendants")));
+    }
+    assert_eq!(
+        f.store.get_agent(finished.id).unwrap().state,
+        AgentState::Complete
+    );
+    f.policy.root_descendants = NonZeroU16::new(64).unwrap();
+    f.policy.root_fan_out = NonZeroU16::new(28);
+    assert!(matches!(f.operation(AgentActor::User, &reopen),
+        Err(StoreError::Busy(reason)) if reason.contains("limit 28")));
+    f.policy.root_fan_out = NonZeroU16::new(29);
+    f.operation(AgentActor::User, &reopen).unwrap();
+    assert_eq!(
+        f.store.get_agent(finished.id).unwrap().state,
+        AgentState::Pending
+    );
+}
+
+#[test]
 fn active_children_respect_fan_out_depth_and_inherited_permissions() {
     let mut fixture = Fixture::new();
     fixture.policy.max_fan_out = NonZeroU16::new(1).unwrap();

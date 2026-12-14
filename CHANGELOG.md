@@ -17,6 +17,10 @@ journal format or the library APIs.
   needed, other local requests queue until the usual engine returns.
 - The `agent_spawn` tool accepts `context` set to `default`, `full` or
   a token count. The child receives a window on the current plan.
+- Set **Children per root chat** in `/settings` or use
+  `agents.root_fan_out` to limit direct children separately from nested
+  agents. One limit across the whole tree also applies when an agent
+  reopens for another assignment.
 
 - [Session RPC](docs/rpc.md) lets a host run a chat over JSONL with
   `quip rpc` or `quip --mode rpc`. Follow live messages, queue input,
