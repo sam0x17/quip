@@ -19,6 +19,8 @@ journal format or the library APIs.
   probe. The estimate adjusts when a long prompt slows down. For up to
   seven days after a measured memory overrun, repeat Mac probes can
   skip the larger sizes and revalidate the last size that passed.
+  When a Mac probe tries another size or repeats a validation, it shows
+  the attempt number and the reason for the retry.
 
 - The local context picker can pin a 1,048,576-token window to one chat.
   Run `quip probe --full-context` to test a separate single-request

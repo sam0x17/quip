@@ -2159,6 +2159,30 @@ token across two parts of a long prompt. It limits the adjustment to
 50% above the estimate from the average rate. Those hardware timings
 precede the adjustment.
 
+A follow-up on the same M3 Ultra with `1931acae` read 1,015,771 prompt
+tokens during the SSD-backed probe and 1,015,357 in a separate cold
+chat. The first replies took 494.6 and 502.5 seconds respectively.
+Both prompts reported 248 advances. Halfway through the chat Quip
+estimated 272 seconds left. The reply began 270.7 seconds later.
+The probe estimated 302 seconds at halfway and took 272.6 more seconds.
+
+Across 174 readings per prompt from 25% through 95%, mean absolute
+error fell from 43.4 to 1.0 seconds in chat and from 43.8 to 12.7
+seconds in the probe. These measurements compare two runs on one
+shared machine. The chat returned all four markers. A queued turn
+cancelled in 0.26 seconds, ordinary service resumed and swap use
+did not increase.
+
+Each ETA covers the current prompt. If a Mac probe has to try another
+size or repeat a validation, the progress display now gives the attempt
+number, previous size and reason. An optional SSD comparison starts
+its own count. Tests cover a smaller retry, repeated attempts at the
+same size, output order in the CLI and a 46-column terminal.
+Joining a running probe shows its current prompt and ETA immediately.
+Both status commands include the attempt and retry reason.
+After an interruption from another workload, the wait for stable memory
+starts when the engine has stopped. The countdown covers sampling only.
+
 ## Switching GPUs on Linux
 
 The GPU picker in `/settings` shows what is running and what a change

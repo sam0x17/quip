@@ -743,7 +743,14 @@ fn health_markers(status: &CapacityStatus) -> String {
 
 /// The status commands and the probe follower describe the same request.
 pub(crate) fn running(run: &CapacityRun) -> String {
-    format!("probe {}", step_text(run))
+    let mut text = format!("probe {}", step_text(run));
+    if run.phase == CapacityPhase::Measuring
+        && let Some(notice) = run.progress.as_ref().and_then(|p| p.notice.as_deref())
+    {
+        text.push_str(" · ");
+        text.push_str(notice);
+    }
+    text
 }
 
 /// Steps can repeat, so only show a percentage for a measured prompt.

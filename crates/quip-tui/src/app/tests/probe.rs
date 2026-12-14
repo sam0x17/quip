@@ -1464,3 +1464,36 @@ fn the_probe_plan_and_banner_name_two_gpus_and_a_provisional_ceiling() {
     assert!(!screen.contains("· 1 GPU"), "{screen}");
     assert!(screen.contains("at most 20"), "{screen}");
 }
+
+#[test]
+fn a_probe_retry_keeps_the_current_prompt_and_the_previous_limit_distinct() {
+    let mut app = attached();
+    let (actions, _messages) = mpsc::channel(8);
+    app.command("/probe context", &actions);
+    let mut current = run(CapacityPhase::Measuring, 6);
+    let step = current.progress.as_mut().unwrap();
+    step.notice = Some("Attempt 3 · Memory limit reached at 876,544 tokens".into());
+    step.prefill = Some(quip_types::CapacityPrefill {
+        processed: 131_072,
+        total: 524_288,
+        last_update_seconds: 1,
+    });
+    capacity(&mut app, status(Some(current)));
+    for (width, height) in [(110, 40), (80, 24), (46, 20)] {
+        let screen = drawn_screen(&mut app, width, height);
+        for text in [
+            "Validating 524,288",
+            "Prompt 25%",
+            "Prompt ETA 1:42",
+            "Attempt 3",
+            "Memory limit reached",
+            "876,544",
+            "cancel probe",
+        ] {
+            assert!(
+                screen.contains(text),
+                "{width}x{height} missing {text}\n{screen}"
+            );
+        }
+    }
+}

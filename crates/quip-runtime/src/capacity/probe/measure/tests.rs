@@ -167,6 +167,7 @@ struct MacWorld {
     asks: Vec<u64>,
     loads: usize,
     starts: Vec<EngineSpec>,
+    first_stop: Option<std::time::Instant>,
 }
 
 impl MacWorld {
@@ -253,6 +254,7 @@ impl ProbeEngines for MacEngines {
         let mut world = lock(&self.0);
         world.running = None;
         world.loaded = false;
+        world.first_stop.get_or_insert_with(std::time::Instant::now);
     }
 }
 
@@ -360,6 +362,7 @@ fn mac_probe(script: MacScript, instances: InstancePolicy, include_offload: bool
         asks: Vec::new(),
         loads: 0,
         starts: Vec::new(),
+        first_stop: None,
     }));
     let measurement = MacMeasurement::new(
         MacEngines(Arc::clone(&world)),
@@ -1304,6 +1307,11 @@ async fn a_mac_guard_rejection_retries_at_the_guard_derived_ceiling() {
     let derived = (96 * GIB - resident) as f64 / (80.0 * 1024.0) * 0.97;
     let derived = derived as u64 / 4_096 * 4_096;
     assert_eq!(validations(&probe.world), [581_632, derived]);
+    assert!(run.progress.iter().any(|p| {
+        p.step.detail == format!("Validating {} tokens", crate::capacity::grouped(derived))
+            && p.step.notice.as_deref()
+                == Some("Attempt 2 · Estimated memory exceeded the limit at 581,632 tokens")
+    }));
     assert_eq!(applied_receipt(&state, &target, 1).context_tokens, derived);
     assert_eq!(
         steps(&run.outcome, &state, ProbeStepKind::Validate),
@@ -1383,6 +1391,33 @@ async fn measured_after_reserve_failures(state: &Path, target: &CapacityTarget) 
     .await;
     assert_eq!(first.outcome.phase, ProbePhase::Applied);
     assert_eq!(validations(&probe.world), [581_632, 507_904, 442_368]);
+    for (size, expected) in [
+        ("581,632", "Attempt 1"),
+        (
+            "507,904",
+            "Attempt 2 · Memory limit reached at 581,632 tokens",
+        ),
+        (
+            "442,368",
+            "Attempt 3 · Memory limit reached at 507,904 tokens",
+        ),
+    ] {
+        assert!(
+            first
+                .progress
+                .iter()
+                .any(|p| p.step.detail == format!("Validating {size} tokens")
+                    && p.step.notice.as_deref() == Some(expected)),
+            "missing {expected}"
+        );
+    }
+    assert!(
+        first
+            .progress
+            .iter()
+            .filter(|p| p.step.detail.starts_with("Calibrating"))
+            .all(|p| p.step.notice.is_none())
+    );
     let receipt = applied_receipt(state, target, 1);
     assert_eq!(receipt.context_tokens, 442_368);
     receipt
@@ -1682,6 +1717,15 @@ async fn three_mac_validation_failures_fall_back_to_the_calibration_size() {
         validations(&probe.world),
         [581_632, 581_632, second, second, third, third]
     );
+    let last = format!(
+        "Attempt 6 · Recall check failed at {} tokens",
+        crate::capacity::grouped(third)
+    );
+    assert!(
+        run.progress
+            .iter()
+            .any(|p| p.step.notice.as_ref() == Some(&last))
+    );
     let receipt = applied_receipt(&state, &target, 1);
     assert_eq!(receipt.context_tokens, 131_072);
     assert!(
@@ -1742,6 +1786,51 @@ async fn a_mac_pass_well_inside_the_budget_steps_up_once_while_time_allows() {
 }
 
 #[tokio::test]
+async fn a_mac_pressure_pause_times_sampling_after_stop_and_shows_the_current_reason() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    // The guard rejects the first size. Another model interrupts the smaller one.
+    let script = MacScript {
+        guard: Some((80 * 1024, 96 * GIB)),
+        neighbor_loads: 1,
+        ..MacScript::default()
+    };
+    let mut probe = mac_probe(script, target.instances, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-pressure-pause", target),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied);
+    let wait = run
+        .progress
+        .iter()
+        .find(|p| p.step.detail.starts_with("Waiting for memory pressure"))
+        .unwrap();
+    assert!(wait.step.detail.contains("Another model started loading"));
+    assert!(wait.step.notice.is_none());
+    assert_eq!(wait.step.eta, Some(mac::MAC_RETRY_WAIT));
+    assert!(wait.step_started.unwrap() >= lock(&probe.world).first_stop.unwrap());
+    let sizes = validations(&probe.world);
+    assert_eq!(sizes.len(), 3);
+    assert!(sizes[1] < sizes[0]);
+    assert_eq!(sizes[2], sizes[1]);
+    let expected = format!(
+        "Attempt 3 · Another model started loading at {} tokens",
+        crate::capacity::grouped(sizes[1])
+    );
+    assert!(
+        run.progress
+            .iter()
+            .any(|p| p.step.detail.starts_with("Retrying validation")
+                && p.step.notice.as_ref() == Some(&expected))
+    );
+}
+
+#[tokio::test]
 async fn another_backend_loading_retries_a_mac_step_once_then_defers() {
     let (_root, state) = state();
     let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
@@ -1769,6 +1858,10 @@ async fn another_backend_loading_retries_a_mac_step_once_then_defers() {
         .expect("the reload must give way to the retried request");
     assert!(retry.step.eta.is_some());
     assert_eq!(retry.step.step, 5);
+    assert_eq!(
+        retry.step.notice.as_deref(),
+        Some("Attempt 2 · Another model started loading at 581,632 tokens")
+    );
 
     let (_root, state) = self::state();
     let previous = previous_receipt(&state, &target);
@@ -1837,11 +1930,9 @@ async fn a_mac_offload_alternative_is_validated_only_when_asked() {
         "Validating {} tokens with SSD backing",
         crate::capacity::grouped(offload.context_tokens.unwrap())
     );
-    assert!(
-        run.progress
-            .iter()
-            .any(|p| p.step.detail == validating && p.step.eta.is_some())
-    );
+    assert!(run.progress.iter().any(|p| p.step.detail == validating
+        && p.step.eta.is_some()
+        && p.step.notice.as_deref() == Some("SSD attempt 1")));
     // The validated alternative names its count and its measured footprint,
     // which predicts the other counts in the same mode, each with why it
     // fits or not.

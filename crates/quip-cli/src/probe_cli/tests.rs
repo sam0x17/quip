@@ -1332,3 +1332,95 @@ fn full_context_requires_exact_input_and_the_entire_reply_budget() {
     report.steps.push(step);
     assert!(check_full_context(&report).is_err());
 }
+
+#[tokio::test]
+async fn validation_attempts_print_once_in_order_even_at_the_same_size() {
+    let step = |detail, notice: &str| {
+        let mut current = run(CapacityPhase::Measuring, Some((5, detail, Some(90))));
+        current.progress.as_mut().unwrap().notice = Some(notice.into());
+        status(Some(current))
+    };
+    let first = "Validating 876,544 tokens";
+    let next = "Retrying validation at 876,544 tokens";
+    let reason = "Attempt 2 · Recall check failed at 876,544 tokens";
+    let third = "Attempt 3 · Model unloaded at 876,544 tokens";
+    for mode in [Mode::Terminal, Mode::Lines] {
+        let replies = vec![
+            status(None),
+            status(Some(run(CapacityPhase::Pending, None))),
+            step(first, "Attempt 1"),
+            step(first, "Attempt 1"),
+            step(next, reason),
+            step(next, reason),
+            step(next, third),
+            step(next, third),
+            ended(CapacityPhase::Applied, "done"),
+        ];
+        let followed = follow(&[], replies, mode, Presses(0)).await;
+        let lines: Vec<_> = followed
+            .lines
+            .iter()
+            .map(|line| line.trim_start_matches("probe: ").trim())
+            .filter(|line| line.contains("Attempt") || line.contains("876,544"))
+            .collect();
+        if mode == Mode::Terminal {
+            assert_eq!(lines, ["Attempt 1", first, reason, next, third]);
+        } else {
+            assert_eq!(
+                lines,
+                [
+                    "Attempt 1",
+                    "validating 876,544 tokens, step ETA 1:30",
+                    reason,
+                    "retrying validation at 876,544 tokens, step ETA 1:30",
+                    third,
+                    "retrying validation at 876,544 tokens, step ETA 1:30"
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn joining_a_live_probe_shows_the_current_attempt_before_the_next_poll() {
+    let mut current = run(
+        CapacityPhase::Measuring,
+        Some((5, "Validating 240,000 tokens", Some(90))),
+    );
+    let reason = "Attempt 2 · Memory limit reached at 262,144 tokens";
+    let p = current.progress.as_mut().unwrap();
+    p.notice = Some(reason.into());
+    p.prefill = Some(quip_types::CapacityPrefill {
+        processed: 60_000,
+        total: 240_000,
+        last_update_seconds: 0,
+    });
+    let live = status(Some(current));
+    let next = status(Some(run(CapacityPhase::Restoring, None)));
+    let done = ended(CapacityPhase::Applied, "applied");
+    for replies in [
+        vec![Ok(live.clone()), Ok(next.clone()), Ok(done.clone())],
+        vec![
+            Ok(status(None)),
+            Err(busy()),
+            Ok(live.clone()),
+            Ok(next.clone()),
+            Ok(done.clone()),
+        ],
+    ] {
+        let followed = attempt(&[], replies, Mode::Terminal, Presses(0)).await;
+        followed.result.unwrap();
+        assert!(followed.lines[0].contains("already running"));
+        assert_eq!(followed.lines[1], reason);
+        assert_eq!(followed.lines[2].trim(), "Validating 240,000 tokens");
+    }
+
+    let buffer = Buffer::default();
+    let mut output = Output::to(Mode::Terminal, Box::new(buffer.clone()));
+    output.event(&live, Duration::ZERO).unwrap();
+    let prompt = "prompt 25% (60,000/240,000 tokens), prompt ETA 1:30";
+    assert!(output.spinner.as_ref().unwrap().message().contains(prompt));
+    output.status(&live).unwrap();
+    let summary = buffer.lines().pop().unwrap();
+    assert!(summary.contains(prompt) && summary.ends_with(reason));
+}

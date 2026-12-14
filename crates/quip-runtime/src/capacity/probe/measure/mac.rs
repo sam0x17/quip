@@ -70,6 +70,16 @@ fn classify_abort(abort: &Abort, peak: Option<u64>, budget_bytes: u64) -> AbortK
     }
 }
 
+fn abort_reason(abort: &Abort) -> &'static str {
+    match abort {
+        Abort::NeighborLoading(_) => "Another model started loading",
+        Abort::FreeMemory { .. } => "Too little free memory",
+        Abort::SwapGrowth { .. } => "Swap limit reached",
+        Abort::Footprint { .. } => "Memory limit reached",
+        _ => "Check interrupted",
+    }
+}
+
 /// How one recall step ended.
 enum Asked {
     Passed { answer: Answer, peak: Option<u64> },
@@ -99,6 +109,10 @@ struct MacState<Session> {
     prefill: f64,
     guard_bytes_per_token: Option<u64>,
     progress: u32,
+    // Count actual validation prompts, including retries at the same size.
+    attempts: u32,
+    previous: Option<(u64, &'static str)>,
+    notice: Option<String>,
 }
 
 impl<Session> MacState<Session> {
@@ -115,7 +129,33 @@ impl<Session> MacState<Session> {
             prefill: PLANNED_PREFILL_TOKENS_PER_SECOND,
             guard_bytes_per_token: None,
             progress: 0,
+            attempts: 0,
+            previous: None,
+            notice: None,
         }
+    }
+
+    fn record_request(&mut self, step: ProbeStep, reason: &'static str) {
+        if let Some(context) = step.context_tokens {
+            self.previous = Some((context, reason));
+        }
+        self.steps.push(step);
+    }
+
+    fn begin_request(&mut self, kind: ProbeStepKind) {
+        self.notice = (kind == ProbeStepKind::Validate).then(|| {
+            self.attempts += 1;
+            let label = if self.offload {
+                "SSD attempt"
+            } else {
+                "Attempt"
+            };
+            let mut text = format!("{label} {}", self.attempts);
+            if let Some((size, reason)) = self.previous {
+                text.push_str(&format!(" · {reason} at {} tokens", grouped(size)));
+            }
+            text
+        });
     }
 }
 
@@ -155,7 +195,7 @@ where
             steps,
             detail,
             eta,
-            notice: None,
+            notice: self.state.notice.clone(),
         });
     }
 
@@ -208,13 +248,22 @@ where
         &mut self,
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
+        abort: &Abort,
     ) -> Result<(), End> {
+        // A validation's notice explains the previous attempt. While paused,
+        // show what interrupted this one and time only the sampling window.
+        let notice = self.state.notice.take();
+        self.update_progress(cx, "Stopping the probe engine".into(), None);
+        self.stop_engine(cx).await;
         self.update_progress(
             cx,
-            "Waiting for memory pressure to settle".into(),
+            format!(
+                "Waiting for memory pressure to settle · {}",
+                abort_reason(abort)
+            ),
             Some(MAC_RETRY_WAIT),
         );
-        self.stop_engine(cx).await;
+        self.state.notice = notice;
         let samples = stepper
             .collect(MAC_RETRY_WAIT)
             .await
@@ -308,12 +357,13 @@ where
                     step.detail = Some(abort.to_string());
                     self.state.steps.push(step);
                     let kind = classify_abort(&abort, None, self.state.budget_bytes);
+                    if kind == AbortKind::Foreign && !retried {
+                        retried = true;
+                        self.wait_for_quiet(stepper, cx, &abort).await?;
+                        continue;
+                    }
                     self.stop_engine(cx).await;
                     match kind {
-                        AbortKind::Foreign if !retried => {
-                            retried = true;
-                            self.wait_for_quiet(stepper, cx).await?;
-                        }
                         AbortKind::Foreign => return Err(Self::memory_pressure(&abort)),
                         AbortKind::Contract => {
                             return Err(End::Failed(format!(
@@ -343,6 +393,7 @@ where
     ) -> Result<Asked, End> {
         let (mut recall_retried, mut foreign_retried, mut evict_retried) = (false, false, false);
         loop {
+            self.state.begin_request(kind);
             self.ensure_loaded(stepper, cx).await?;
             // Loading can interrupt any request. Publish the actual work after
             // the reload, including retries and optional SSD measurements.
@@ -400,7 +451,7 @@ where
                     }
                     if !answer.passed() {
                         step.outcome = ProbeStepOutcome::RecallFailed;
-                        self.state.steps.push(step);
+                        self.state.record_request(step, "Recall check failed");
                         if !recall_retried {
                             recall_retried = true;
                             continue;
@@ -417,10 +468,10 @@ where
                             .is_some_and(|rate| rate < MAC_DECODE_FLOOR)
                     {
                         step.outcome = ProbeStepOutcome::DecodeSlow;
-                        self.state.steps.push(step);
+                        self.state.record_request(step, "Slow reply");
                         return Ok(Asked::Failed(MacValidation::DecodeSlow));
                     }
-                    self.state.steps.push(step);
+                    self.state.record_request(step, "Check passed");
                     return Ok(Asked::Passed { answer, peak });
                 }
                 Stepped::Done(Err(OracleError::Guard(rejection))) => {
@@ -429,11 +480,13 @@ where
                     if rejection.aborted {
                         step.outcome = ProbeStepOutcome::ReserveShort;
                         step.detail = Some("the memory guard stopped the prefill".into());
-                        self.state.steps.push(step);
+                        self.state
+                            .record_request(step, "Memory guard stopped the prompt");
                         return Ok(Asked::Failed(MacValidation::ContractAbort));
                     }
                     step.outcome = ProbeStepOutcome::GuardRejected;
-                    self.state.steps.push(step);
+                    self.state
+                        .record_request(step, "Estimated memory exceeded the limit");
                     self.note_guard(&rejection, prompt);
                     return Ok(Asked::Failed(MacValidation::GuardRejected {
                         rejection,
@@ -446,7 +499,7 @@ where
                         OracleError::Evicted if !evict_retried => {
                             evict_retried = true;
                             step.outcome = ProbeStepOutcome::Error;
-                            self.state.steps.push(step);
+                            self.state.record_request(step, "Model unloaded");
                             self.state.loaded = false;
                         }
                         OracleError::Evicted
@@ -454,7 +507,14 @@ where
                         | OracleError::Disconnected
                         | OracleError::WorkerExited { .. } => {
                             step.outcome = ProbeStepOutcome::ReserveShort;
-                            self.state.steps.push(step);
+                            self.state.record_request(
+                                step,
+                                match error {
+                                    OracleError::OutOfMemory(_) => "Out of memory",
+                                    OracleError::Evicted => "Model unloaded",
+                                    _ => "Engine disconnected",
+                                },
+                            );
                             // The engine may be gone or holding the
                             // failed request's memory.
                             self.stop_engine(cx).await;
@@ -473,15 +533,17 @@ where
                 Stepped::Aborted { abort, stop_engine } => {
                     step.outcome = abort.outcome();
                     step.detail = Some(abort.to_string());
-                    self.state.steps.push(step);
+                    self.state.record_request(step, abort_reason(&abort));
+                    let kind = classify_abort(&abort, peak, self.state.budget_bytes);
+                    if kind == AbortKind::Foreign && !foreign_retried {
+                        foreign_retried = true;
+                        self.wait_for_quiet(stepper, cx, &abort).await?;
+                        continue;
+                    }
                     if stop_engine {
                         self.stop_engine(cx).await;
                     }
-                    match classify_abort(&abort, peak, self.state.budget_bytes) {
-                        AbortKind::Foreign if !foreign_retried => {
-                            foreign_retried = true;
-                            self.wait_for_quiet(stepper, cx).await?;
-                        }
+                    match kind {
                         AbortKind::Foreign => return Err(Self::memory_pressure(&abort)),
                         AbortKind::Contract => {
                             return Ok(Asked::Failed(MacValidation::ContractAbort));
@@ -869,6 +931,10 @@ where
             alternative.reason = Some("not measured: the soft time budget ran out".into());
             return Ok(vec![alternative]);
         }
+        // The SSD comparison is an independent measurement.
+        self.state.attempts = 0;
+        self.state.previous = None;
+        self.state.notice = None;
         let mut resident_one = None;
         let measured = async {
             self.launch(stepper, cx, instances, true).await?;

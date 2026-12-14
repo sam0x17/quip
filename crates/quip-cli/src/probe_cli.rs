@@ -815,7 +815,7 @@ pub(crate) async fn follow_command(
         output.event(&status, clock.now())?;
         (run.run_id, current.current)
     } else if let Some(run) = running {
-        join(output, args, &current, &run)?;
+        join(output, args, &current, &run, clock.now())?;
         (run.run_id, current.current)
     } else {
         match client.request(start_command(args)).await {
@@ -834,7 +834,7 @@ pub(crate) async fn follow_command(
                 let Some(run) = current.run.clone().filter(active) else {
                     return Err(error);
                 };
-                join(output, args, &current, &run)?;
+                join(output, args, &current, &run, clock.now())?;
                 (run.run_id, current.current)
             }
             Err(error) => return Err(error),
@@ -886,12 +886,14 @@ fn join(
     args: &ProbeArgs,
     current: &CapacityStatus,
     run: &CapacityRun,
+    now: Duration,
 ) -> Result<()> {
     let Some(flag) = specific_request(args) else {
         output.line(&format!(
             "A probe is already running (run {}); showing its progress.",
             run.run_id
         ))?;
+        output.event(current, now)?;
         return Ok(());
     };
     output.line(&format!(
@@ -1072,20 +1074,7 @@ impl Output {
         self.line(&format!(
             "Probing model capacity (run {}). The model stops while it is measured{keeps}.",
             run.run_id
-        ))?;
-        if self.mode == Mode::Terminal {
-            let spinner = indicatif::ProgressBar::new_spinner();
-            spinner.set_draw_target(if self.draw_spinner {
-                indicatif::ProgressDrawTarget::stderr_with_hz(8)
-            } else {
-                indicatif::ProgressDrawTarget::hidden()
-            });
-            if self.draw_spinner {
-                spinner.enable_steady_tick(Duration::from_millis(120));
-            }
-            self.spinner = Some(spinner);
-        }
-        Ok(())
+        ))
     }
 
     /// One poll's status: a JSON line when it changed, a `probe:` line when
@@ -1107,17 +1096,6 @@ impl Output {
             }
             return Ok(());
         }
-        if let Some(notice) = run
-            .progress
-            .as_ref()
-            .and_then(|progress| progress.notice.clone())
-            && self.notices.insert(notice.clone())
-        {
-            self.line(&notice)?;
-        }
-        if run.phase.is_finished() {
-            return Ok(());
-        }
         let key = (
             run.phase,
             run.progress.as_ref().map_or(0, |progress| progress.step),
@@ -1125,23 +1103,43 @@ impl Output {
                 .as_ref()
                 .map_or_else(String::new, |progress| progress.detail.clone()),
         );
+        // Finish the old spinner line before announcing the next attempt.
+        // A new notice can mark a retry at the same size and step.
+        let notice = run
+            .progress
+            .as_ref()
+            .and_then(|p| p.notice.as_deref())
+            .filter(|text| self.notices.insert((*text).to_owned()));
+        if self.spinner.is_some()
+            && !run.phase.is_finished()
+            && let Some((last, _)) = &self.last
+            && (*last != key || notice.is_some())
+            && !last.2.is_empty()
+        {
+            self.line(&format!("  {}", last.2))?;
+        }
+        if let Some(text) = notice {
+            self.line(text)?;
+        }
+        if run.phase.is_finished() {
+            return Ok(());
+        }
         let text = step_text(run);
         if self.mode == Mode::Terminal {
-            if self.spinner.is_some() {
-                // The progress does not say how a step ended, so a step the
-                // run moved on from is listed without an outcome: a size the
-                // backend rejected is followed by a smaller one.
-                if let Some((last, _)) = &self.last
-                    && *last != key
-                    && !last.2.is_empty()
-                {
-                    let step = format!("  {}", last.2);
-                    self.line(&step)?;
+            // A follower may join an existing probe without starting it.
+            let spinner = self.spinner.get_or_insert_with(|| {
+                let spinner = indicatif::ProgressBar::new_spinner();
+                spinner.set_draw_target(if self.draw_spinner {
+                    indicatif::ProgressDrawTarget::stderr_with_hz(8)
+                } else {
+                    indicatif::ProgressDrawTarget::hidden()
+                });
+                if self.draw_spinner {
+                    spinner.enable_steady_tick(Duration::from_millis(120));
                 }
-                if let Some(spinner) = &self.spinner {
-                    spinner.set_message(text);
-                }
-            }
+                spinner
+            });
+            spinner.set_message(text);
             self.last = Some((key, now));
             return Ok(());
         }
@@ -1149,6 +1147,7 @@ impl Output {
             None => true,
             Some((last, at)) => {
                 *last != key
+                    || notice.is_some()
                     // A long prefill can outlast the initial estimate.
                     // Continue to show activity after the ETA disappears.
                     || ((run.phase == CapacityPhase::Measuring
