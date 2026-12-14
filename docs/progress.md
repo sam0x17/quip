@@ -2138,3 +2138,18 @@ steps down after a refusal. The latest report must match the applied
 measurement. Once a successful recheck replaces the report, a later run
 can search larger sizes again. Explicit SSD comparisons and the separate
 1M trial keep their own measurements.
+
+## Switching GPUs on Linux
+
+The GPU picker in `/settings` shows what is running and what a change
+will use. Quip waits for active requests before switching. A waiting
+request can use the newly selected GPUs without losing its place.
+An unsuccessful launch triggers a return to the previous GPUs unless
+the operator has stopped the engine.
+
+Isolated tests cover device selection with a missing or unsuitable card,
+saving a choice while another editor changes the file, a forced stop during
+a switch or recovery, and the order of requests during a dedicated 1M
+chat. A two-card hardware check still needs to exercise a blocked request,
+a switch in each direction while idle, keyboard selection and a missing
+GPU identifier.

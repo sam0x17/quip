@@ -159,7 +159,6 @@ pub(crate) async fn run(
         .unwrap_or_default();
     let (status, detail) = tokio::task::spawn_blocking(move || host_check(gpu, &choice)).await?;
     report.record("managed_backend_host", status, detail);
-    gpus::check(&mut report, paths).await;
     check_tools(&mut report, &executable);
     let (daemon, service) = tokio::join!(
         inspect_daemon(paths),
@@ -170,10 +169,12 @@ pub(crate) async fn run(
         .ok()
         .and_then(Option::as_ref)
         .map_or_else(LiveCapacity::default, |daemon| daemon.capacity);
-    let gpu_wait = daemon
+    let engine = daemon
         .as_ref()
         .ok()
-        .and_then(|daemon| daemon.as_ref()?.gpu_wait.clone());
+        .and_then(|daemon| daemon.as_ref()?.engine.as_ref());
+    gpus::check(&mut report, paths, engine).await;
+    let gpu_wait = engine.and_then(|engine| engine.gpu_wait.clone());
     let status = report_daemon(
         &mut report,
         daemon.map(|daemon| daemon.map(|live| live.status)),
@@ -324,7 +325,7 @@ fn check_tools(report: &mut Report, executable: &Path) {
 struct LiveDaemon {
     status: LifecycleStatus,
     capacity: LiveCapacity,
-    gpu_wait: Option<String>,
+    engine: Option<quip_types::EngineStatus>,
 }
 
 /// What the running daemon applies now, which can differ from what the
@@ -380,7 +381,7 @@ async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'st
                     context_tokens,
                     cap_tokens,
                 },
-                gpu_wait: None,
+                engine: None,
             },
         )))
     })
@@ -391,7 +392,7 @@ async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'st
     };
     // The engine status has its own bound, so a slow backend never hides
     // the daemon's status.
-    live.gpu_wait = crate::engine_gpu_wait(&mut client).await;
+    live.engine = crate::engine_status(&mut client).await;
     Ok(Some(live))
 }
 

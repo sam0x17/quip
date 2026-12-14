@@ -642,6 +642,7 @@ pub enum LlamaError {
 }
 
 pub struct LlamaEngine {
+    pub(super) launched_on: Option<super::linux_managed::LaunchedGpus>,
     pub(crate) store_lease: Option<crate::engine::weight_removal::Serving>,
     child: Child,
     gate: Arc<LlamaGate>,
@@ -863,6 +864,7 @@ impl LlamaEngine {
             endpoint,
             stopping: false,
             idle: None,
+            launched_on: None,
             store_lease: None,
             reports: None,
         };

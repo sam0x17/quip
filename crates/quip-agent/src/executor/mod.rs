@@ -187,10 +187,20 @@ pub trait Journal: Send + Sync {
     }
 }
 
+/// A pre-dispatch request can give up its route for a GPU change. The
+/// returned ticket preserves its place until the router assigns it again.
+pub type Reroute<'a> = Pin<Box<dyn Future<Output = Box<dyn Send>> + Send + 'a>>;
+
 /// Lets the engine track work from the moment an executor enters its inference
 /// queue until the current model operation settles. Rejections are journaled.
 pub trait InferenceGate: Send + Sync {
     fn acquire(&self) -> Result<Box<dyn Send>, String>;
+
+    /// Resolves only while a dispatch still waiting for the model must
+    /// release its route. Never polled once inference has started.
+    fn reroute(&self) -> Reroute<'_> {
+        Box::pin(std::future::pending())
+    }
 
     /// Recheck host conditions after waiting for an inference slot.
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
@@ -600,7 +610,8 @@ impl Executor {
         let mut requests: u8 = answer.map_or(0, |mode| mode.requests);
         let mut retry = RequestRetry::default();
         let mut projection_cache = None;
-        loop {
+        let mut priority = None;
+        'request: loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
             }
@@ -855,6 +866,7 @@ impl Executor {
                 },
                 None => None,
             };
+            drop(priority.take());
             if let Some(route) = &route {
                 progress.notices(route.notices.iter().map(String::as_str));
             }
@@ -942,6 +954,10 @@ impl Executor {
                     _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
                     _ = wait_for_engine_revoke(revoked) =>
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
+                    ticket = gate.reroute() => {
+                        priority = Some(ticket);
+                        continue 'request;
+                    }
                     result = waits::named(progress, TurnWait::Model, gate.check_dispatch()) => result,
                 };
                 if let Err(reason) = dispatch {
@@ -1106,8 +1122,12 @@ impl Executor {
                             )
                             .await?
                         {
-                            Ok(permit) => permit,
-                            Err(outcome) => return Ok(outcome),
+                            hold::Readmission::Admitted(permit) => permit,
+                            hold::Readmission::Ended(outcome) => return Ok(outcome),
+                            hold::Readmission::Rerouted(ticket) => {
+                                priority = Some(ticket);
+                                continue 'request;
+                            }
                         };
                         continue;
                     }

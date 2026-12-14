@@ -29,6 +29,10 @@ pub enum CapacityCommand {
     /// refuses the request as busy and names the running run, which
     /// [`CapacityCommand::Status`] reports.
     Start(CapacityProbeRequest),
+    /// Measure the context for the GPU selection just saved in /settings.
+    /// A separate command keeps an older daemon from silently measuring a
+    /// different selection if another editor changed the file.
+    ProbeSavedGpus { revision: u64, digest: String },
     /// A separate full-window trial. Older daemons refuse an unknown
     /// command before they can run an ordinary probe or replace its report.
     FullContext {

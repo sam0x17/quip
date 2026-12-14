@@ -59,6 +59,21 @@ pub trait ProbeHost: Send {
     /// stop keeps running.
     fn launch_production(&mut self) -> impl Future<Output = Result<(), String>> + Send;
 
+    /// Apply a specific receipt. A host that resolves the launch against
+    /// fresh hardware facts can check it used this exact measurement.
+    fn launch_measured(
+        &mut self,
+        _receipt: &CapacityReceipt,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.launch_production()
+    }
+
+    /// Bring back production when the run ends without applying a receipt.
+    /// A host that changed devices for the probe can restore the previous set.
+    fn restore_production(&mut self) -> impl Future<Output = Result<(), String>> + Send {
+        self.launch_production()
+    }
+
     /// Reopen the dispatch [`drained`](Self::drained) closed. A run calls
     /// it once, last, however it ended and whether or not production
     /// launched, so held work goes on or meets the engine's own state.
@@ -623,7 +638,7 @@ impl<H: ProbeHost> ProbeController<H> {
                 .finish(run, ProbePhase::Cancelled, outcome.detail(detail))
                 .await;
         }
-        match self.host.launch_production().await {
+        match self.host.launch_measured(&receipt).await {
             Ok(()) => {
                 self.record_validations(request, &receipt, run, replaced_facts);
                 outcome.receipt = Some(receipt);
@@ -640,7 +655,7 @@ impl<H: ProbeHost> ProbeController<H> {
                 let detail = self.restore_previous(
                     run,
                     &receipt,
-                    &format!("production did not launch with the new receipt: {error}"),
+                    &format!("could not apply {}. {error}", receipt_summary(run)),
                 );
                 self.finish(run, ProbePhase::Failed, outcome.detail(detail))
                     .await
@@ -708,7 +723,7 @@ impl<H: ProbeHost> ProbeController<H> {
             // A record that cannot be written still ends the run: daemon
             // start recovers whatever phase the file last holds.
             let _ = self.advance(run, ProbePhase::Restoring);
-            if let Err(error) = self.host.launch_production().await {
+            if let Err(error) = self.host.restore_production().await {
                 let error = record_text(&error, MAX_DETAIL_BYTES);
                 let detail = outcome.text.take().unwrap_or_default();
                 outcome.text = Some(append(

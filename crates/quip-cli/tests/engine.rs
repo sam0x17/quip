@@ -27,6 +27,9 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
             queued_requests: 0,
         }),
         affected_runs: Vec::new(),
+        gpus: Vec::new(),
+        next_gpus: None,
+        gpu_switch_error: None,
         gpu_wait: None,
         probe: None,
     };
@@ -36,6 +39,9 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         process_id: None,
         activity: None,
         affected_runs: Vec::new(),
+        gpus: Vec::new(),
+        next_gpus: None,
+        gpu_switch_error: None,
         gpu_wait: None,
         probe: None,
     };
@@ -142,6 +148,13 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
         process_id: Some(4242),
         activity: None,
         affected_runs: Vec::new(),
+        gpus: vec!["GPU 0".into(), "GPU 1".into()],
+        next_gpus: Some(quip_types::NextGpus {
+            gpus: vec!["GPU 0".into()],
+            waiting_for: "nothing to use the engine".into(),
+            blocked: None,
+        }),
+        gpu_switch_error: None,
         gpu_wait: Some(message.into()),
         probe: None,
     };
@@ -228,6 +241,19 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
         let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(printed["type"], "status");
         assert_eq!(printed["data"]["daemon_pid"], 99);
+        if engine.is_ok() {
+            assert_eq!(
+                printed["data"]["gpus"],
+                serde_json::json!(["GPU 0", "GPU 1"])
+            );
+            assert_eq!(
+                printed["data"]["next_gpus"]["gpus"],
+                serde_json::json!(["GPU 0"])
+            );
+        } else {
+            assert!(printed["data"].get("gpus").is_none());
+            assert!(printed["data"].get("next_gpus").is_none());
+        }
         assert_eq!(
             printed["data"]
                 .get("gpu_wait")

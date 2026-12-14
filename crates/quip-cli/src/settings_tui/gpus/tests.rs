@@ -1,0 +1,282 @@
+use super::*;
+use quip_runtime::{
+    SettingsStore,
+    capacity::{
+        CapacityReceipt, ReceiptLookup,
+        host::{
+            EligibilityOptions, LinuxFacts, PlatformFacts,
+            gpu::{parse_details, parse_devices},
+            linux::KernelGpu,
+        },
+        read_receipt,
+        validations::record_validation,
+    },
+};
+
+const FIRST: &str = "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591";
+const SECOND: &str = "GPU-f3a81c52-1d2e-4f7a-9c11-2e5d6f708192";
+const MISSING: &str = "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192";
+const LEGACY: &str = "GPU-1c2d3e4f-0000-4000-8000-000000000001";
+
+fn settings() -> Settings {
+    Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+        ..Settings::default()
+    }
+}
+
+fn host() -> HostFacts {
+    HostFacts {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        platform: PlatformFacts::Linux(LinuxFacts {
+            memory_total_kib: Some(130_000_000),
+            cpu: None,
+            gpus: [FIRST, SECOND]
+                .into_iter()
+                .map(|uuid| KernelGpu {
+                    model: "NVIDIA GeForce RTX 4090".into(),
+                    uuid: Some(uuid.into()),
+                })
+                .collect(),
+            driver: Some("595.91.07".into()),
+        }),
+    }
+}
+
+fn devices(choice: GpuChoice, extra: bool) -> DetectedGpus {
+    let mut devices = parse_devices(&format!(
+        "{FIRST},NVIDIA GeForce RTX 4090,8.9,24564,595.91.07\n{SECOND},NVIDIA GeForce RTX 4090,8.9,24564,595.91.07"
+    ));
+    if extra {
+        devices.extend(parse_devices(&format!(
+            "{LEGACY},NVIDIA GTX 1080,6.1,8192,595.91.07"
+        )));
+    }
+    let details = parse_details(&format!(
+        "{FIRST},Default,[N/A],Disabled,1,00000000:02:00.0\n{SECOND},Default,[N/A],Disabled,0,00000000:01:00.0\n{LEGACY},Default,[N/A],Disabled,2,00000000:03:00.0"
+    ));
+    DetectedGpus {
+        selection: LLAMA_GPU.select_all(
+            &devices,
+            Some(&details),
+            EligibilityOptions::default(),
+            &choice,
+        ),
+        devices,
+        details: Some(details),
+        choice,
+    }
+}
+
+#[test]
+fn the_picker_orders_by_device_index_and_never_prints_full_ids() {
+    let read = devices(GpuChoice::listed([FIRST, MISSING]), true);
+    let rows = rows(&read);
+    assert_eq!(
+        rows.iter().map(|row| row.uuid.as_str()).collect::<Vec<_>>(),
+        [SECOND, FIRST, LEGACY, MISSING]
+    );
+    assert_eq!(
+        rows[0].description,
+        "GPU 0 · NVIDIA GeForce RTX 4090 · 24,564 MiB · GPU-f3a81c52…"
+    );
+    assert!(matches!(rows[0].availability, GpuAvailability::Eligible));
+    assert!(matches!(
+        rows[2].availability,
+        GpuAvailability::Ineligible(_)
+    ));
+    assert!(matches!(rows[3].availability, GpuAvailability::Missing));
+    assert_eq!(rows[3].label, "GPU-0b3c56a1…");
+    assert!(rows.iter().all(|row| !row.description.contains(&row.uuid)));
+}
+
+#[test]
+fn check_the_live_inventory_again_before_writing() {
+    for ids in [vec![FIRST], vec![SECOND, MISSING]] {
+        check(&devices(GpuChoice::listed(ids), true)).unwrap();
+    }
+    check(&devices(GpuChoice::All, true)).unwrap();
+    assert!(
+        check(&devices(GpuChoice::listed([LEGACY, FIRST]), true))
+            .unwrap_err()
+            .contains("GPU 2")
+    );
+    assert!(
+        check(&devices(GpuChoice::listed([MISSING]), false))
+            .unwrap_err()
+            .contains("at least one GPU")
+    );
+}
+
+#[test]
+fn only_the_linux_managed_backend_offers_the_gpu_draft() {
+    let mut other = Settings::default();
+    assert_eq!(draft(&other), None);
+    assert!(apply(&mut other, Some(&GpuDraft::All)).is_err());
+    let mut settings = settings();
+    settings.capacity.gpus = GpuChoice::Listed(vec![SECOND.into(), FIRST.into()]);
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let saved = draft(&settings).unwrap();
+        assert_eq!(saved, GpuDraft::Listed(vec![FIRST.into(), SECOND.into()]));
+        apply(&mut settings, Some(&saved)).unwrap();
+        // Reading and saving another setting keeps even a hand-written order.
+        assert_eq!(
+            settings.capacity.gpus,
+            GpuChoice::Listed(vec![SECOND.into(), FIRST.into()])
+        );
+        apply(&mut settings, Some(&GpuDraft::All)).unwrap();
+        assert!(settings.capacity.gpus.is_all());
+        assert!(apply(&mut settings, Some(&GpuDraft::Listed(vec![]))).is_err());
+    } else {
+        assert_eq!(draft(&settings), None);
+        assert!(apply(&mut settings, Some(&GpuDraft::All)).is_err());
+    }
+}
+
+#[test]
+fn only_a_matching_choice_skips_confirmation_and_a_floor_stays_provisional() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let mut settings = settings();
+    let model = settings.execution.managed_model().unwrap().to_owned();
+    let choice = GpuChoice::listed([FIRST]);
+    settings.capacity.gpus = choice.clone();
+    let host = host();
+    let read = devices(choice, false);
+    let set = read.facts();
+    let target = CapacityTarget::for_installation_on(
+        &settings,
+        &paths.config,
+        &host,
+        &GpuFacts::Known(set.clone()),
+    )
+    .unwrap();
+    let receipt = CapacityReceipt::new(
+        target.profile.clone(),
+        184_320,
+        1_796_774_400_000,
+        "probe fixture",
+    );
+    let facts = host.fingerprint_facts();
+    record_validation(
+        &paths.state,
+        &facts,
+        &receipt,
+        &facts,
+        Some(&set.used),
+        true,
+    )
+    .unwrap();
+    let inventory = view(paths.clone(), settings, host, read, None);
+    assert!(inventory.hardware_probe.contains("184,320"));
+    let single = (inventory.capacity)(&GpuDraft::Listed(vec![FIRST.into()]), &model);
+    assert!(single.confirmation.is_none());
+    assert!(single.note.contains("2026-12-09"));
+    let split = (inventory.capacity)(&GpuDraft::All, &model);
+    assert!(split.note.contains("184,320"), "{}", split.note);
+    assert!(split.note.contains("on 1 GPU"));
+    let prompt = split.confirmation.unwrap();
+    assert!(prompt.contains(&probe_duration_on("llama.cpp", 2)));
+    let other = (inventory.capacity)(&GpuDraft::Listed(vec![SECOND.into()]), &model);
+    assert!(other.confirmation.unwrap().contains("32,768"));
+    assert!(matches!(
+        read_receipt(&paths.state, &target.profile),
+        ReceiptLookup::Missing
+    ));
+}
+
+#[test]
+fn gpu_status_never_substitutes_the_checked_set_for_an_unknown_running_set() {
+    let mut status = EngineStatus {
+        backend: EngineBackend::LlamaCpp,
+        inhibited: false,
+        process_id: Some(42),
+        activity: None,
+        affected_runs: vec![],
+        gpu_wait: Some("waiting for another job".into()),
+        probe: None,
+        gpus: vec![],
+        next_gpus: None,
+        gpu_switch_error: None,
+    };
+    let read = devices(GpuChoice::All, false);
+    let rows = rows(&read);
+    assert_eq!(active(&status, &rows), None);
+    assert_eq!(active(&status, &rows[..1]), Some(vec!["GPU 0".into()]));
+    status.gpus = vec!["GPU 1 (GPU-e97ced9a…)".into()];
+    assert_eq!(active(&status, &rows), Some(vec!["GPU 1".into()]));
+    status.next_gpus = Some(quip_types::NextGpus {
+        gpus: vec!["GPU 0 (GPU-f3a81c52…)".into()],
+        waiting_for: "nothing to use the engine".into(),
+        blocked: None,
+    });
+    let (_root, paths) = crate::fake_daemon::paths();
+    let inventory = view(
+        paths.clone(),
+        settings(),
+        host(),
+        read,
+        Some(status.clone()),
+    );
+    assert!(inventory.pending.unwrap().contains("Switching to GPU 0"));
+    assert!(inventory.error.is_none());
+
+    let missing = devices(GpuChoice::listed([MISSING]), false);
+    let reason = missing.selection.unusable_choice(&missing.choice).unwrap();
+    assert!(reason.contains("GPU-0b3c56a1…"));
+    for (read, blocked) in [
+        (missing, reason),
+        (
+            devices(GpuChoice::All, false),
+            "The NVIDIA driver could not list the GPUs. Check the driver or choose other GPUs."
+                .into(),
+        ),
+    ] {
+        // The daemon may have failed its read even if the picker succeeds.
+        let pending = status.next_gpus.as_mut().unwrap();
+        pending.gpus.clear();
+        pending.blocked = Some(blocked.clone());
+        let mut saved = settings();
+        saved.capacity.gpus = read.choice.clone();
+        let inventory = view(paths.clone(), saved, host(), read, Some(status.clone()));
+        assert_eq!(inventory.pending, Some(blocked));
+    }
+}
+
+#[tokio::test]
+async fn a_gpu_only_edit_saves_live_and_keeps_other_settings() {
+    use super::super::{EditSession, draft as edit};
+    use quip_tui::settings::SaveControl;
+    let (_root, paths) = crate::fake_daemon::paths();
+    let original = settings();
+    if !supported(&original) {
+        return;
+    }
+    let store = SettingsStore::open(&paths.config).unwrap();
+    let original = store.initialize(original).unwrap();
+    let session = EditSession::new(
+        paths,
+        store.clone(),
+        Some(original.stamp),
+        original.settings.clone(),
+        Some(1),
+    );
+    let mut fields = edit(&original.settings);
+    fields.gpus = Some(GpuDraft::Listed(vec![SECOND.into()]));
+    let desired = session.candidate(&fields).unwrap();
+    check(&devices(desired.capacity.gpus.clone(), false)).unwrap();
+    let (result, stamp) = session
+        .save_candidate(Some(desired), &SaveControl::new().0, |_, _, _| {
+            panic!("GPU changes must not request a restart")
+        })
+        .await
+        .unwrap();
+    assert!(result.retry.is_none());
+    let saved = store.load().unwrap();
+    let mut expected = original.settings;
+    expected.revision += 1;
+    expected.capacity.gpus = GpuChoice::listed([SECOND]);
+    assert_eq!(saved.settings, expected);
+    assert_eq!(stamp.as_ref(), Some(&saved.stamp));
+    assert_eq!(session.baseline(), (stamp, expected));
+}

@@ -34,6 +34,7 @@ use tokio::{
     time::Instant,
 };
 
+mod gpu_switch;
 mod probe;
 mod removal;
 mod window;
@@ -233,6 +234,7 @@ impl EnginePlan {
 pub(crate) struct EngineRoutes {
     current: Mutex<Option<Generation>>,
     windows: window::Windows,
+    gpus: Arc<gpu_switch::GpuSwitch>,
     /// What chats see of the engine's capacity: the current generation's,
     /// or while none is published, the last launched or resolved one.
     capacity: Mutex<Arc<GenerationCapacity>>,
@@ -376,6 +378,8 @@ pub(crate) enum SwapEnd {
     Swapped,
     /// A temporary context profile started or the normal one returned.
     WindowChanged,
+    /// The saved GPU choice took effect.
+    GpusChanged,
     /// Nothing changed: nothing was to be added, the drain point passed
     /// before the swap began, or the requests that waited for the added
     /// models went away while it waited for the others to finish.
@@ -397,8 +401,10 @@ pub(crate) enum SwapEnd {
 /// errors, with the run whose request met them.
 struct HealthGate {
     gate: Arc<dyn InferenceGate>,
-    health: Arc<HealthMonitor>,
+    health: Option<Arc<HealthMonitor>>,
     run: Option<RunId>,
+    order: Option<gpu_switch::DispatchOrder>,
+    claim: Arc<removal::Claim>,
 }
 
 impl InferenceGate for HealthGate {
@@ -412,12 +418,26 @@ impl InferenceGate for HealthGate {
         self.gate.check_dispatch()
     }
 
+    fn reroute(&self) -> quip_agent::executor::Reroute<'_> {
+        Box::pin(async move {
+            match &self.order {
+                Some(order) => {
+                    let ticket = order.reroute().await;
+                    Box::new((ticket, self.claim.clone())) as Box<dyn Send>
+                }
+                None => std::future::pending().await,
+            }
+        })
+    }
+
     fn capacity_error(&self, prompt_tokens: u64, error: &ModelError) {
         let kind = match error.kind {
             ErrorKind::ContextOverflow => CapacityErrorKind::ContextOverflow,
             _ => CapacityErrorKind::MemoryAdmission,
         };
-        self.health.capacity_error(prompt_tokens, kind, self.run);
+        if let Some(health) = &self.health {
+            health.capacity_error(prompt_tokens, kind, self.run);
+        }
         self.gate.capacity_error(prompt_tokens, error);
     }
 }
@@ -465,6 +485,7 @@ impl EngineRoutes {
         Self {
             current: Mutex::default(),
             windows: window::Windows::default(),
+            gpus: Arc::default(),
             capacity: Mutex::new(capacity),
             health,
             inventory: Mutex::new(Inventory::new()),
@@ -547,7 +568,7 @@ impl EngineRoutes {
     /// A probe owns the controller while draining. Give it back when
     /// a waiting chat needs a profile switch to finish its turn.
     fn drain_ready(&self) -> bool {
-        self.is_idle() || self.window_check().is_some()
+        self.is_idle() || self.window_check().is_some() || self.gpus.pending()
     }
 
     async fn idle(&self) {
@@ -597,6 +618,7 @@ impl EngineRoutes {
     }
 
     fn revoke(&self) -> Vec<RunId> {
+        self.gpus.stopped();
         self.windows.cancel_pending();
         let affected = {
             let mut routes = self.current.lock().expect("engine routes mutex");
@@ -732,6 +754,13 @@ impl EngineRoutes {
     /// bound, when the swap takes a request boundary. Only a request that
     /// still waits counts: one whose turn was cancelled does not.
     pub(crate) fn swap_check(&self) -> SwapCheck {
+        // Restore the sole 1M worker before another transition. A queued
+        // window, however, must use the newly selected GPUs.
+        if !self.temporary_window()
+            && let Some(check) = self.gpu_check()
+        {
+            return check;
+        }
         if let Some(check) = self.window_check() {
             return check;
         }
@@ -944,12 +973,29 @@ impl EngineRoutes {
         let mut waiter = None;
         let _queued = self.windows.waiting();
         let (turn, transition) = loop {
-            let turn = self.windows.enter().await;
+            let priority = self.gpus.ticket((session, run));
+            let ticket = if priority.is_none() {
+                Some(self.windows.enter().await)
+            } else {
+                None
+            };
+            let turn = (ticket, priority);
             // Subscribed before looking, so a generation published in
             // between is not missed.
             let mut generations = self.generations.subscribe();
             let transition = loop {
                 let transition = self.transition.lock().await;
+                // A GPU waiter can give up its assignment while this
+                // request waits. Hold our place behind older assignments
+                // so new arrivals cannot pass us during the switch.
+                if turn.1.as_ref().is_some_and(|ticket| ticket.revoked()) {
+                    return None.into();
+                }
+                if self.gpus.ahead((session, run)) {
+                    drop(transition);
+                    self.gpus.wait((session, run), turn.1.as_deref()).await;
+                    continue;
+                }
                 if !self.temporary_window() {
                     break transition;
                 }
@@ -993,7 +1039,16 @@ impl EngineRoutes {
             drop(transition);
             name_route_wait(TurnWait::Model);
             self.wanted.notify_one();
-            return answer.await.unwrap_or_else(|_| None.into());
+            let mut routed = answer.await.unwrap_or_else(|_| None.into());
+            if !self.temporary_window()
+                && let Routing::Ready(route) = &mut routed
+            {
+                // A GPU change may have made the ordinary worker large
+                // enough. In that case it needs the normal 1M ticket.
+                let assignment = std::mem::replace(&mut route.assignment, Box::new(()));
+                route.assignment = Box::new((assignment, turn));
+            }
+            return routed;
         }
         if requested == Some(FULL_CONTEXT_TOKENS) && !self.serves_full_window(model) {
             if !self.is_available() {
@@ -1078,15 +1133,14 @@ impl EngineRoutes {
             self.health_cap(&generation.capacity, model)
         };
         let limit = choices.effective(cap);
-        let gate: Arc<dyn InferenceGate> = if configured {
-            Arc::new(HealthGate {
-                gate: route.gate,
-                health: self.health.clone(),
-                run: health_run,
-            })
-        } else {
-            route.gate
-        };
+        let claim = Arc::new(claim);
+        let gate: Arc<dyn InferenceGate> = Arc::new(HealthGate {
+            claim: claim.clone(),
+            gate: route.gate,
+            health: configured.then(|| self.health.clone()),
+            run: health_run,
+            order: self.gpus.order((session, health_run)),
+        });
         Some(InferenceRoute {
             estimator: None,
             provider: provider.into(),
@@ -1119,6 +1173,13 @@ pub(crate) struct EngineController {
     probe_script: Option<Arc<ProbeScript>>,
 }
 
+/// The launch to resume if daemon shutdown is aborted. A probe has
+/// already selected the generation it must bring back.
+enum Relaunch {
+    Saved,
+    Probe(super::linux_managed::LaunchedGpus),
+}
+
 struct Managed {
     plan: Arc<EnginePlan>,
     directory: Directory,
@@ -1129,7 +1190,7 @@ struct Managed {
     /// because the daemon was stopping, or `quip engine stop` came. If the
     /// daemon stays and nothing inhibits the engine, production is started
     /// once more, whether or not that launch succeeds.
-    relaunch_pending: bool,
+    relaunch_pending: Option<Relaunch>,
 }
 
 /// Record what a launch with `config` applied, and start the generation's
@@ -1203,6 +1264,7 @@ impl EngineController {
         routes.removals.restore(&directory, &capacity);
         let routes = Arc::new(routes);
         if process.is_some() {
+            routes.gpus.published(process.as_ref());
             routes.publish(
                 config
                     .managed_inference
@@ -1218,7 +1280,7 @@ impl EngineController {
             routes,
             process,
             inhibited,
-            relaunch_pending: false,
+            relaunch_pending: None,
         };
         config.engine_routes = Some(managed.routes.clone());
         Ok((
@@ -1244,7 +1306,7 @@ impl EngineController {
     /// stop` did not inhibit the engine since.
     pub fn needs_relaunch(&self) -> bool {
         self.managed.as_ref().is_some_and(|managed| {
-            managed.relaunch_pending && !managed.inhibited && managed.process.is_none()
+            managed.relaunch_pending.is_some() && !managed.inhibited && managed.process.is_none()
         })
     }
 
@@ -1291,6 +1353,7 @@ impl EngineController {
     pub(crate) fn begin_swap(&self) {
         if let Some(managed) = &self.managed {
             managed.routes.swap_stopped.store(false, Ordering::Release);
+            managed.routes.gpus.begin_swap();
             managed.routes.swapping.store(true, Ordering::Release);
         }
     }
@@ -1299,6 +1362,7 @@ impl EngineController {
     pub(crate) fn ended_swap(&self) {
         if let Some(managed) = &self.managed {
             managed.routes.swapping.store(false, Ordering::Release);
+            managed.routes.gpus.ended_swap();
             managed.routes.swap_stopped.store(false, Ordering::Release);
         }
     }
@@ -1364,9 +1428,14 @@ impl EngineController {
         };
         let routes = managed.routes.clone();
         let _transition = routes.transition.lock().await;
-        if routes.window_check().is_some() {
+        let switch_gpus = !routes.temporary_window() && routes.gpu_check().is_some();
+        if switch_gpus || routes.window_check().is_some() {
             routes.windows.switching.store(true, Ordering::Release);
-            let result = managed.switch_window(paths).await;
+            let result = if switch_gpus {
+                managed.switch_gpus(paths).await
+            } else {
+                managed.switch_window(paths).await
+            };
             routes.windows.switching.store(false, Ordering::Release);
             return result;
         }
@@ -1429,7 +1498,7 @@ impl EngineController {
         }
         managed.process = None;
         let stopped = async |managed: &mut Managed| {
-            managed.relaunch_pending = true;
+            managed.relaunch_pending = Some(Relaunch::Saved);
             managed.show_next_capacity(paths).await;
             Ok(SwapEnd::Stopped)
         };
@@ -1477,6 +1546,9 @@ impl EngineController {
                     process_id: None,
                     activity: None,
                     affected_runs: Vec::new(),
+                    gpus: Vec::new(),
+                    next_gpus: None,
+                    gpu_switch_error: None,
                     gpu_wait: None,
                     probe: None,
                 })
@@ -1523,6 +1595,11 @@ impl Managed {
             )
             .map_err(state_error)?;
         self.inhibited = inhibited;
+        if inhibited {
+            // An explicit stop supersedes any deferred launch. A later
+            // engine start must read the choice saved then.
+            self.relaunch_pending = None;
+        }
         Ok(())
     }
 
@@ -1543,7 +1620,15 @@ impl Managed {
             )
             .into());
         }
-        let (config, process) = self.plan.launch(paths).await?;
+        // Consume the deferred launch even when it fails. An explicit
+        // retry can then use corrected settings.
+        let (config, process) = match (self.plan.as_ref(), self.relaunch_pending.take()) {
+            (EnginePlan::Llama(plan), Some(Relaunch::Probe(expected))) => {
+                let (config, engine) = plan.start_on(paths, false, Some(&expected)).await?;
+                (config, ManagedEngine::Llama(Box::new(engine)))
+            }
+            _ => self.plan.launch(paths).await?,
+        };
         self.process = Some(process);
         if let Err(error) = self.record_intent(false) {
             self.process
@@ -1555,7 +1640,6 @@ impl Managed {
             return Err(error);
         }
         self.publish(paths, config);
-        self.relaunch_pending = false;
         Ok(())
     }
 
@@ -1575,12 +1659,13 @@ impl Managed {
         let (config, process) = self.plan.launch_serving(paths, only).await?;
         self.process = Some(process);
         self.publish(paths, config);
-        self.relaunch_pending = false;
+        self.relaunch_pending = None;
         Ok(())
     }
 
     /// Route chats to a launched generation and record what it applied.
     fn publish(&self, paths: &RuntimePaths, mut config: ExecutionConfig) {
+        self.routes.gpus.published(self.process.as_ref());
         let capacity = Arc::new(GenerationCapacity::new(&config));
         self.routes.publish(
             config
@@ -1632,7 +1717,7 @@ impl Managed {
             None => None,
         };
         let (active, queued) = self.routes.requested_activity();
-        Ok(EngineStatus {
+        let mut status = EngineStatus {
             backend: self.plan.backend(),
             inhibited: self.inhibited,
             process_id: state.map(|(pid, _)| pid),
@@ -1644,7 +1729,12 @@ impl Managed {
             affected_runs,
             gpu_wait: self.process.as_ref().and_then(ManagedEngine::gpu_wait),
             probe: None,
-        })
+            gpus: Vec::new(),
+            next_gpus: None,
+            gpu_switch_error: None,
+        };
+        self.routes.gpus.status(&mut status, self.process.as_ref());
+        Ok(status)
     }
 }
 

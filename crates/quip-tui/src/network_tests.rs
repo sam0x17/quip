@@ -4937,6 +4937,9 @@ fn engine_status_from(backend: EngineBackend, gpu_wait: Option<&str>) -> ServerR
         process_id: Some(4242),
         activity: None,
         affected_runs: Vec::new(),
+        gpus: Vec::new(),
+        next_gpus: None,
+        gpu_switch_error: None,
         gpu_wait: gpu_wait.map(str::to_owned),
         probe: None,
     })

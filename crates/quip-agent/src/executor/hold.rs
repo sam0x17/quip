@@ -32,6 +32,37 @@ pub enum Ceiling {
 /// An inference slot and the engine lease it was granted under.
 pub(super) type Permit<'a> = (tokio::sync::SemaphorePermit<'a>, Option<Box<dyn Send>>);
 
+pub(super) enum Readmission<'a> {
+    Admitted(Permit<'a>),
+    Rerouted(Box<dyn Send>),
+    Ended(TurnOutcome),
+}
+
+enum SettingsWait {
+    Ready,
+    Pause(&'static str),
+    Revoked,
+}
+
+impl SettingsWait {
+    /// Complete the journal write once an interruption wins. Only the
+    /// wait for the settings itself can be abandoned for a GPU switch.
+    async fn finish(
+        self,
+        executor: &Executor,
+        lease: RunLease,
+    ) -> Result<Option<TurnOutcome>, ExecutorError> {
+        match self {
+            Self::Ready => Ok(None),
+            Self::Pause(reason) => executor.pause(lease, reason).await.map(Some),
+            Self::Revoked => executor
+                .block(lease, ENGINE_DISABLED_RUN_REASON)
+                .await
+                .map(Some),
+        }
+    }
+}
+
 /// What ends a hold: the run's cancellation, its boundary-pause token when
 /// the hold is at a boundary, and its engine's revoke.
 pub(super) type Signals<'a> = (
@@ -61,30 +92,34 @@ impl Executor {
     pub(super) async fn hold(
         &self,
         lease: RunLease,
+        keys: String,
+        signals: Signals<'_>,
+        progress: &mut Progress,
+    ) -> Result<Option<TurnOutcome>, ExecutorError> {
+        self.wait_for_settings(keys, signals, progress)
+            .await
+            .finish(self, lease)
+            .await
+    }
+
+    async fn wait_for_settings(
+        &self,
         mut keys: String,
         (cancellation, stop, revoked): Signals<'_>,
         progress: &mut Progress,
-    ) -> Result<Option<TurnOutcome>, ExecutorError> {
+    ) -> SettingsWait {
         loop {
             progress.waiting_for_settings(&keys);
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => {
-                    return self
-                        .pause(lease, "turn cancelled while waiting for settings")
-                        .await
-                        .map(Some);
-                }
-                _ = wait_for_engine_revoke(stop) => {
-                    return self.pause(lease, BOUNDARY_PAUSE).await.map(Some);
-                }
-                _ = wait_for_engine_revoke(revoked) => {
-                    return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Some);
-                }
+                _ = cancellation.cancelled() =>
+                    return SettingsWait::Pause("turn cancelled while waiting for settings"),
+                _ = wait_for_engine_revoke(stop) => return SettingsWait::Pause(BOUNDARY_PAUSE),
+                _ = wait_for_engine_revoke(revoked) => return SettingsWait::Revoked,
                 _ = tokio::time::sleep(RECHECK) => {}
             }
             match self.current_permissions() {
-                Ok(_) => return Ok(None),
+                Ok(_) => return SettingsWait::Ready,
                 Err(next) => keys = next,
             }
         }
@@ -94,7 +129,8 @@ impl Executor {
     /// without it, discovers the external tools the fix allowed, enabled or
     /// switched off as the loop top does, then queues for the slot again
     /// through the same gate, and passes the same dispatch check, as its
-    /// first admission. Returns the new permit, or how the turn ended.
+    /// first admission. Returns the new permit, a GPU ticket for another
+    /// route, or how the turn ended.
     pub(super) async fn hold_and_readmit<'a>(
         &self,
         lease: RunLease,
@@ -103,11 +139,23 @@ impl Executor {
         (gate, admission): (Option<&dyn InferenceGate>, &'a Semaphore),
         signals: Signals<'_>,
         progress: &mut Progress,
-    ) -> Result<Result<Permit<'a>, TurnOutcome>, ExecutorError> {
+    ) -> Result<Readmission<'a>, ExecutorError> {
         let (cancellation, stop, revoked) = signals;
+        // The route stays assigned through readmission. A switch can
+        // interrupt a wait, but must not drop tool discovery, an append
+        // or a run transition that the journal may already have committed.
+        let mut reroute: Reroute<'_> = match gate {
+            Some(gate) => gate.reroute(),
+            None => Box::pin(std::future::pending()),
+        };
         loop {
-            if let Some(outcome) = self.hold(lease, keys, signals, progress).await? {
-                return Ok(Err(outcome));
+            let wait = tokio::select! {
+                biased;
+                wait = self.wait_for_settings(keys, signals, progress) => wait,
+                ticket = &mut reroute => return Ok(Readmission::Rerouted(ticket)),
+            };
+            if let Some(outcome) = wait.finish(self, lease).await? {
+                return Ok(Readmission::Ended(outcome));
             }
             let permissions = match self.current_permissions() {
                 Ok(permissions) => permissions,
@@ -119,7 +167,7 @@ impl Executor {
             let filter = match self.current_tool_filter(loaded.branch.session_id).await {
                 Ok(filter) => filter,
                 Err(ExecutorError::Invariant(reason)) => {
-                    return self.block(lease, reason).await.map(Err);
+                    return self.block(lease, reason).await.map(Readmission::Ended);
                 }
                 Err(error) => return Err(error),
             };
@@ -132,7 +180,7 @@ impl Executor {
                 return self
                     .pause(lease, "turn cancelled before model dispatch")
                     .await
-                    .map(Err);
+                    .map(Readmission::Ended);
             }
             // Settings that broke again during discovery may have hidden
             // tools that are still allowed: nothing is patched.
@@ -154,12 +202,15 @@ impl Executor {
                 return self
                     .pause(lease, "turn cancelled while waiting for model admission")
                     .await
-                    .map(Err);
+                    .map(Readmission::Ended);
             }
             Err(_) if revoked.is_some_and(Cancellation::is_cancelled) => {
-                return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Err);
+                return self
+                    .block(lease, ENGINE_DISABLED_RUN_REASON)
+                    .await
+                    .map(Readmission::Ended);
             }
-            Err(reason) => return self.block(lease, reason).await.map(Err),
+            Err(reason) => return self.block(lease, reason).await.map(Readmission::Ended),
         };
         let slot = tokio::select! {
             biased;
@@ -168,15 +219,16 @@ impl Executor {
                 return self
                     .pause(lease, "turn cancelled while waiting for model admission")
                     .await
-                    .map(Err);
+                    .map(Readmission::Ended);
             }
             _ = wait_for_engine_revoke(stop) => {
                 drop(engine);
-                return self.pause(lease, BOUNDARY_PAUSE).await.map(Err);
+                return self.pause(lease, BOUNDARY_PAUSE).await.map(Readmission::Ended);
             }
             _ = wait_for_engine_revoke(revoked) => {
-                return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Err);
+                return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Readmission::Ended);
             }
+            ticket = &mut reroute => return Ok(Readmission::Rerouted(ticket)),
             slot = waits::queued(progress, admission) => slot
                 .map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
         };
@@ -184,24 +236,28 @@ impl Executor {
             let dispatch = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {
-                    return self.pause(lease, "turn cancelled before model dispatch").await.map(Err);
+                    return self.pause(lease, "turn cancelled before model dispatch").await.map(Readmission::Ended);
                 }
                 _ = wait_for_engine_revoke(stop) => {
-                    return self.pause(lease, BOUNDARY_PAUSE).await.map(Err);
+                    return self.pause(lease, BOUNDARY_PAUSE).await.map(Readmission::Ended);
                 }
                 _ = wait_for_engine_revoke(revoked) => {
-                    return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Err);
+                    return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Readmission::Ended);
                 }
+                ticket = &mut reroute => return Ok(Readmission::Rerouted(ticket)),
                 result = waits::named(progress, TurnWait::Model, gate.check_dispatch()) => result,
             };
             if let Err(reason) = dispatch {
-                return self.block(lease, reason).await.map(Err);
+                return self.block(lease, reason).await.map(Readmission::Ended);
             }
         }
         if stop.is_some_and(Cancellation::is_cancelled) {
             drop((slot, engine));
-            return self.pause(lease, BOUNDARY_PAUSE).await.map(Err);
+            return self
+                .pause(lease, BOUNDARY_PAUSE)
+                .await
+                .map(Readmission::Ended);
         }
-        Ok(Ok((slot, engine)))
+        Ok(Readmission::Admitted((slot, engine)))
     }
 }

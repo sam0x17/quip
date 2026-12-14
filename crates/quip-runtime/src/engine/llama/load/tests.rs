@@ -1879,8 +1879,7 @@ async fn a_split_load_short_on_one_gpu_names_it() {
 /// A context whose split, 20 and 22 layer slots, fits both idle GPUs: the
 /// most two idle RTX 4090s hold.
 const SPLIT_CONTEXT: u32 = 933_888;
-const WITHOUT_GPU_1: &str = "To run without GPU 1, run quip settings set capacity.gpus 0, then \
-                             quip engine restart --force, which ends this turn.";
+const WITHOUT_GPU_1: &str = "To run without GPU 1, uncheck it in /settings → GPUs. This turn then continues on the remaining GPUs.";
 
 #[tokio::test]
 async fn a_compute_job_on_one_gpu_of_a_split_holds_the_load_and_is_named_there() {
@@ -1949,8 +1948,7 @@ async fn a_split_waits_for_each_gpus_share_and_names_a_way_around_only_while_a_g
             assert_eq!(
                 harness.waiting().unwrap(),
                 format!(
-                    "{GPU_0_SHORT} To run without GPU 0, run quip settings set capacity.gpus 1, \
-                     then quip engine restart --force, which ends this turn."
+                    "{GPU_0_SHORT} To run without GPU 0, uncheck it in /settings → GPUs. This turn then continues on the remaining GPUs."
                 )
             );
             // With GPU 1 held too, no GPU is left to run on.

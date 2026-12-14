@@ -1,11 +1,12 @@
 //! Settings persistence and service activation for the terminal settings editor.
 
+mod gpus;
 mod live;
 #[cfg(test)]
 mod live_tests;
 mod machine;
 
-use live::{Rest, Unapplied};
+use live::{Rest, Saved, Unapplied};
 use machine::Machine;
 use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
@@ -455,6 +456,7 @@ fn draft(settings: &Settings) -> Draft {
         ExecutionSettings::JournalOnly => (None, None),
     };
     Draft {
+        gpus: gpus::draft(settings),
         model_alias,
         managed_omlx,
         external_inference_slots: match &settings.execution {
@@ -496,6 +498,10 @@ struct EditSession {
 }
 
 impl Session for EditSession {
+    fn gpus(&self) -> Option<quip_tui::settings::GpuFuture> {
+        gpus::inventory(self.paths.clone(), self.baseline().1)
+    }
+
     fn validate(&self, draft: &Draft) -> Result<(), String> {
         self.candidate(draft).map(|_| ())
     }
@@ -514,8 +520,18 @@ impl Session for EditSession {
 
     fn save_and_probe(self: Arc<Self>, draft: Option<Draft>, control: SaveControl) -> SaveFuture {
         Box::pin(async move {
-            let applied = Arc::clone(&self).save_with_progress(draft, control).await?;
-            Ok(self.probe_saved(applied).await)
+            // update_live keeps concurrent edits to unrelated fields. A model
+            // change can therefore be part of our saved revision.
+            let target = draft
+                .as_ref()
+                .and_then(|edit| Some((edit.model_alias.clone()?, edit.gpus.clone()?)));
+            let (applied, stamp) = self.save_draft(draft, control).await?;
+            if applied.retry.is_some() {
+                // A mixed save may still be waiting for the new model.
+                // Never measure a different one on the user's behalf.
+                return Ok(applied);
+            }
+            Ok(self.probe_saved(applied, stamp, target).await)
         })
     }
 
@@ -529,19 +545,34 @@ impl Session for EditSession {
         control: SaveControl,
     ) -> SaveFuture {
         Box::pin(async move {
-            let settings = draft
-                .as_ref()
-                .map(|draft| self.candidate(draft))
-                .transpose()?;
-            self.save_candidate(settings, &control, |session, settings, control| {
-                Box::pin(session.save_rest(settings, control))
-            })
-            .await
+            self.save_draft(draft, control)
+                .await
+                .map(|(applied, _)| applied)
         })
     }
 }
 
 impl EditSession {
+    async fn save_draft(
+        &self,
+        draft: Option<Draft>,
+        control: SaveControl,
+    ) -> Result<Saved<Applied>, String> {
+        let settings = draft
+            .as_ref()
+            .map(|draft| self.candidate(draft))
+            .transpose()?;
+        if let Some(desired) = &settings
+            && desired.capacity.gpus != self.baseline().1.capacity.gpus
+        {
+            gpus::validate(&self.paths, desired).await?;
+        }
+        self.save_candidate(settings, &control, |session, settings, control| {
+            Box::pin(session.save_rest(settings, control))
+        })
+        .await
+    }
+
     fn new(
         paths: RuntimePaths,
         store: SettingsStore,
@@ -602,13 +633,13 @@ impl EditSession {
         &self,
         settings: Option<Settings>,
         control: &SaveControl,
-    ) -> Result<Rest, Unapplied> {
+    ) -> Result<Saved<Rest>, Unapplied> {
         if self.baseline().1.execution.managed_model().is_some() {
             return self.save_managed(settings, control).await;
         }
         control.begin_apply()?;
         let snapshot = self.persist(settings).await?;
-        Ok(self.apply(&snapshot).await)
+        Ok((self.apply(&snapshot).await, Some(snapshot.stamp)))
     }
 
     async fn persist(&self, settings: Option<Settings>) -> Result<SettingsSnapshot, String> {
@@ -640,14 +671,17 @@ impl EditSession {
         &self,
         settings: Option<Settings>,
         control: &SaveControl,
-    ) -> Result<Rest, Unapplied> {
+    ) -> Result<Saved<Rest>, Unapplied> {
         let current = self.persist(None).await?;
         let edited = settings.is_some();
         let desired = settings.unwrap_or_else(|| current.settings.clone());
         let model = local_managed_model(&desired.execution)?.to_owned();
         let (mut client, status) = connect(&self.paths).await?;
         if !edited && self.is_applied(&status, &current.stamp)? {
-            return Ok(Rest::Applied(display_profile(&mut client).await, None));
+            return Ok((
+                Rest::Applied(display_profile(&mut client).await, None),
+                Some(current.stamp),
+            ));
         }
 
         // Use the setup lock order and keep the model pinned through startup.
@@ -663,8 +697,8 @@ impl EditSession {
 
         control.begin_apply()?;
         if status.identity.service_id.is_none() {
-            self.persist(edited.then_some(desired)).await?;
-            return Ok(Rest::ForegroundRestart);
+            let saved = self.persist(edited.then_some(desired)).await?;
+            return Ok((Rest::ForegroundRestart, Some(saved.stamp)));
         }
 
         let activated = match self
@@ -686,8 +720,12 @@ impl EditSession {
             }
             Err(error) => return Err(error.to_string().into()),
         };
-        // The transaction checked the exact saved revision before committing.
-        // A reconnect is only needed to refresh the terminal's display profile.
+        // The transaction verified the new daemon's startup record under the
+        // settings lock. A later read of the file alone could see another edit.
+        let stamp = activated
+            .daemon
+            .as_ref()
+            .and_then(|daemon| self.activated_stamp(daemon));
         let profile = if let Ok((mut client, live)) = connect(&self.paths).await
             && activated.daemon.as_ref() == Some(&live.identity)
         {
@@ -699,17 +737,29 @@ impl EditSession {
         // ceiling without measuring again; a switch to one it did not runs
         // at the fallback, which the message says.
         let note = match self.store.load() {
-            Ok(saved) => match apply_measured_alternative(&self.paths, &saved.settings).await {
-                Some(note) => Some(note),
-                None => unmeasured_mode_note(&current.settings, &saved.settings, &self.paths),
-            },
-            Err(_) => None,
+            Ok(saved) if stamp.as_ref() == Some(&saved.stamp) => {
+                self.move_baseline(&saved);
+                match apply_measured_alternative(&self.paths, &saved.settings).await {
+                    Some(note) => Some(note),
+                    None => unmeasured_mode_note(&current.settings, &saved.settings, &self.paths),
+                }
+            }
+            _ => None,
         };
-        Ok(Rest::Applied(profile, note))
+        Ok((Rest::Applied(profile, note), stamp))
+    }
+
+    fn activated_stamp(&self, daemon: &quip_types::DaemonIdentity) -> Option<SettingsStamp> {
+        let record = self.store.load_applied(&self.paths.state).ok()??;
+        if record.daemon != *daemon || record.has_overrides {
+            return None;
+        }
+        record.captured
     }
 
     fn candidate(&self, draft: &Draft) -> Result<Settings, String> {
         let (_, mut settings) = self.baseline();
+        gpus::apply(&mut settings, draft.gpus.as_ref())?;
         match (
             &mut settings.execution,
             &draft.model_alias,
@@ -895,28 +945,71 @@ impl EditSession {
     /// context at a saved count, as `quip probe --context-only` does, or a
     /// full probe, which chooses an automatic count. A daemon that does not
     /// run them yet, such as a foreground one, is not probed.
-    async fn probe_saved(&self, applied: Applied) -> Applied {
-        let saved = self.store.load();
-        let scope = saved
-            .as_ref()
-            .map_or(CapacityScope::ContextOnly, |snapshot| {
-                probe_scope(&snapshot.settings)
-            });
+    async fn probe_saved(
+        &self,
+        mut applied: Applied,
+        stamp: Option<SettingsStamp>,
+        target: Option<(String, quip_tui::settings::GpuDraft)>,
+    ) -> Applied {
+        // Inspect first. A second editor can save while we await the daemon.
+        let connection = connect(&self.paths).await;
+        let snapshot = match self.store.load() {
+            Ok(snapshot) if stamp.as_ref() == Some(&snapshot.stamp) => snapshot,
+            Ok(_) if stamp.is_some() => {
+                applied.message.push_str(
+                    " Probe skipped because the settings changed after saving. \
+                     Reopen /settings to review them.",
+                );
+                return applied;
+            }
+            _ => {
+                applied.message.push_str(
+                    " Probe skipped because Quip could not verify the saved settings. \
+                     Reopen /settings to check them.",
+                );
+                return applied;
+            }
+        };
+        if let Some((model, choice)) = target
+            && (snapshot.settings.execution.managed_model() != Some(model.as_str())
+                || gpus::draft(&snapshot.settings) != Some(choice))
+        {
+            applied.message.push_str(
+                " Probe skipped because the model or GPU selection changed during the save. Reopen /settings to review them.",
+            );
+            return applied;
+        }
+        let scope = probe_scope(&snapshot.settings);
         let (command, measuring) = match scope {
             CapacityScope::Full => (
                 "quip probe",
                 "Measuring this Mac's capacity, which chooses the instance count",
             ),
+            _ if matches!(
+                snapshot.settings.execution,
+                ExecutionSettings::ManagedLlamaCpp(_)
+            ) =>
+            {
+                (
+                    "quip probe --context-only",
+                    "Measuring the context for the saved GPUs",
+                )
+            }
             _ => (
                 "quip probe --context-only",
                 "Measuring the context for the new instance count",
             ),
         };
-        let message = match (connect(&self.paths).await, saved) {
-            (Ok((mut client, status)), Ok(snapshot))
+        applied.message = match connection {
+            Ok((mut client, status))
                 if self.is_applied(&status, &snapshot.stamp).unwrap_or(false) =>
             {
-                match start_probe(&mut client, scope).await {
+                let saved = matches!(
+                    snapshot.settings.execution,
+                    ExecutionSettings::ManagedLlamaCpp(_)
+                )
+                .then_some(snapshot.stamp);
+                match start_probe(&mut client, scope, saved).await {
                     Ok(run) => format!(
                         "{} {measuring} (probe run {run}); `quip probe --status` shows its \
                          progress.",
@@ -933,11 +1026,7 @@ impl EditSession {
                 applied.message
             ),
         };
-        Applied {
-            message,
-            profile: applied.profile,
-            retry: applied.retry,
-        }
+        applied
     }
 }
 
@@ -955,17 +1044,26 @@ fn probe_scope(settings: &Settings) -> CapacityScope {
 
 /// Start a probe of `scope` that lets running turns finish first, and
 /// return its run ID.
-async fn start_probe(client: &mut Client, scope: CapacityScope) -> Result<String, String> {
-    let request = CapacityCommand::Start(CapacityProbeRequest {
-        scope,
-        start: CapacityStart::TurnBoundary,
-        dry_run: false,
-        wait_seconds: None,
-        include_offload: false,
-        trigger: CapacityTrigger::Explicit,
-        allow_partial_offload: false,
-        full_context: false,
-    });
+async fn start_probe(
+    client: &mut Client,
+    scope: CapacityScope,
+    saved: Option<SettingsStamp>,
+) -> Result<String, String> {
+    let request = match saved {
+        Some(SettingsStamp { revision, digest }) => {
+            CapacityCommand::ProbeSavedGpus { revision, digest }
+        }
+        None => CapacityCommand::Start(CapacityProbeRequest {
+            scope,
+            start: CapacityStart::TurnBoundary,
+            dry_run: false,
+            wait_seconds: None,
+            include_offload: false,
+            trigger: CapacityTrigger::Explicit,
+            allow_partial_offload: false,
+            full_context: false,
+        }),
+    };
     match client
         .request(ClientAction::Capacity(Box::new(request)))
         .await
@@ -1186,6 +1284,9 @@ fn hardware_probe(settings: &Settings, paths: &RuntimePaths) -> Option<String> {
         return None;
     }
     let target = CapacityTarget::for_installation(settings, paths)?;
+    if target.gpus == quip_runtime::capacity::host::GpuFacts::Unknown && gpus::supported(settings) {
+        return Some("checking GPUs…".into());
+    }
     Some(match target.lookup(&paths.state) {
         ReceiptLookup::Matched(receipt) => format!(
             "measured {}, {} tokens",
@@ -3643,7 +3744,7 @@ url = "https://example.invalid/mcp"
         });
         let mut client = Client::connect(&paths).await.unwrap();
         assert_eq!(
-            start_probe(&mut client, CapacityScope::ContextOnly)
+            start_probe(&mut client, CapacityScope::ContextOnly, None)
                 .await
                 .unwrap(),
             "r9"
@@ -3770,17 +3871,195 @@ url = "https://example.invalid/mcp"
                     1,
                 )
                 .unwrap();
+            let stamp = session.activated_stamp(&identity);
+            assert_eq!(stamp.as_ref(), Some(&snapshot.stamp));
             let daemon = probe_daemon(&session.paths, identity);
             let applied = session
-                .probe_saved(Applied {
-                    message: "Settings applied.".into(),
-                    profile: None,
-                    retry: None,
-                })
+                .probe_saved(
+                    Applied {
+                        message: "Settings applied.".into(),
+                        profile: None,
+                        retry: None,
+                    },
+                    stamp,
+                    None,
+                )
                 .await;
             assert_eq!(applied.message, message);
             assert_eq!(started_scopes(&daemon.await.unwrap()), [scope]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_probe_of_saved_gpus_checks_the_confirmed_model_and_binds_the_revision() {
+        let settings = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        };
+        if !gpus::supported(&settings) {
+            return;
+        }
+        let model = settings.execution.managed_model().unwrap().to_owned();
+        let choice = gpus::draft(&settings).unwrap();
+        for changed in [true, false] {
+            let (_root, session, snapshot) = saved_session(settings.clone());
+            let identity = crate::fake_daemon::identity(&session.paths, true);
+            session
+                .store
+                .record_applied(
+                    &session.paths.state,
+                    Some(&snapshot),
+                    &snapshot.settings,
+                    &identity,
+                    1,
+                )
+                .unwrap();
+            let daemon = probe_daemon(&session.paths, identity);
+            let confirmed = if changed {
+                "different".to_owned()
+            } else {
+                model.clone()
+            };
+            let applied = session
+                .probe_saved(
+                    settings_applied(None, None),
+                    Some(snapshot.stamp.clone()),
+                    Some((confirmed, choice.clone())),
+                )
+                .await;
+            let requests = daemon.await.unwrap();
+            let probes: Vec<_> = requests
+                .into_iter()
+                .filter_map(|request| match request {
+                    ClientAction::Capacity(command) => Some(*command),
+                    _ => None,
+                })
+                .collect();
+            if changed {
+                assert!(applied.message.contains("changed during the save"));
+                assert!(probes.is_empty());
+            } else {
+                assert!(
+                    applied.message.contains("probe run r9"),
+                    "{}",
+                    applied.message
+                );
+                assert_eq!(
+                    probes,
+                    [CapacityCommand::ProbeSavedGpus {
+                        revision: snapshot.stamp.revision,
+                        digest: snapshot.stamp.digest,
+                    }]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_save_does_not_redirect_the_probe_to_another_editors_settings() {
+        let (_root, session, before) = saved_session(omlx_settings(Some(1)));
+        let mut fields = draft(&before.settings);
+        fields.auto_update = !fields.auto_update;
+        let (applied, stamp) = session
+            .save_draft(Some(fields), SaveControl::new().0)
+            .await
+            .unwrap();
+        let ours = session.store.load().unwrap();
+        assert_eq!(stamp.as_ref(), Some(&ours.stamp));
+        assert_ne!(ours.stamp, before.stamp);
+
+        // The daemon is already on the other editor's automatic instance count.
+        let theirs = session
+            .store
+            .update(&ours.stamp, omlx_settings(None))
+            .unwrap();
+        let identity = crate::fake_daemon::identity(&session.paths, true);
+        session
+            .store
+            .record_applied(
+                &session.paths.state,
+                Some(&theirs),
+                &theirs.settings,
+                &identity,
+                1,
+            )
+            .unwrap();
+        let daemon = probe_daemon(&session.paths, identity);
+        let applied = session.probe_saved(applied, stamp, None).await;
+        assert!(
+            applied
+                .message
+                .contains("Probe skipped because the settings changed after saving.")
+        );
+        assert!(started_scopes(&daemon.await.unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hand_edit_during_daemon_inspection_invalidates_the_probe() {
+        let (_root, session, before) = saved_session(omlx_settings(Some(1)));
+        let identity = crate::fake_daemon::identity(&session.paths, true);
+        let paths = session.paths.clone();
+        let store = session.store.clone();
+        let daemon = crate::fake_daemon::serve(&session.paths, move |action| {
+            assert!(matches!(
+                action,
+                ClientAction::Lifecycle(quip_types::LifecycleCommand::Inspect)
+            ));
+            let saved = store.load().unwrap();
+            store
+                .record_applied(&paths.state, Some(&saved), &saved.settings, &identity, 1)
+                .unwrap();
+            std::fs::write(
+                paths.config.join("settings.toml"),
+                format!("# edited\n{}", saved.toml),
+            )
+            .unwrap();
+            let edited = store.load().unwrap();
+            assert_eq!(saved.stamp.revision, edited.stamp.revision);
+            assert_ne!(saved.stamp.digest, edited.stamp.digest);
+            Ok(crate::fake_daemon::lifecycle(identity.clone()))
+        });
+        let mut fields = draft(&before.settings);
+        fields.auto_update = !fields.auto_update;
+        let applied = Arc::new(session)
+            .save_and_probe(Some(fields), SaveControl::new().0)
+            .await
+            .unwrap();
+        assert!(
+            applied
+                .message
+                .contains("Probe skipped because the settings changed after saving.")
+        );
+        assert!(started_scopes(&daemon.await.unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replacement_daemon_cannot_supply_the_activation_stamp() {
+        let (_root, session, snapshot) = saved_session(omlx_settings(None));
+        let activated = crate::fake_daemon::identity(&session.paths, true);
+        let replacement = crate::fake_daemon::identity(&session.paths, true);
+        session
+            .store
+            .record_applied(
+                &session.paths.state,
+                Some(&snapshot),
+                &snapshot.settings,
+                &replacement,
+                1,
+            )
+            .unwrap();
+        let stamp = session.activated_stamp(&activated);
+        assert!(stamp.is_none());
+        let daemon = probe_daemon(&session.paths, replacement);
+        let applied = session
+            .probe_saved(settings_applied(None, None), stamp, None)
+            .await;
+        assert!(
+            applied
+                .message
+                .contains("Probe skipped because Quip could not verify the saved settings.")
+        );
+        assert!(started_scopes(&daemon.await.unwrap()).is_empty());
     }
 
     /// A daemon that still runs the settings saved before, as a foreground
@@ -3800,17 +4079,18 @@ url = "https://example.invalid/mcp"
                 1,
             )
             .unwrap();
-        session
-            .store
-            .update(&before.stamp, omlx_settings(None))
-            .unwrap();
+        let snapshot = session.persist(Some(omlx_settings(None))).await.unwrap();
         let daemon = probe_daemon(&session.paths, identity);
         let applied = session
-            .probe_saved(Applied {
-                message: "Settings saved. Restart the foreground daemon to apply them.".into(),
-                profile: None,
-                retry: None,
-            })
+            .probe_saved(
+                Applied {
+                    message: "Settings saved. Restart the foreground daemon to apply them.".into(),
+                    profile: None,
+                    retry: None,
+                },
+                Some(snapshot.stamp),
+                None,
+            )
             .await;
         assert_eq!(
             applied.message,
@@ -3841,16 +4121,20 @@ url = "https://example.invalid/mcp"
         let session = EditSession::new(
             paths,
             store,
-            Some(snapshot.stamp),
+            Some(snapshot.stamp.clone()),
             snapshot.settings,
             Some(2),
         );
         let applied = session
-            .probe_saved(Applied {
-                message: "Settings saved. Restart the foreground daemon to apply them.".into(),
-                profile: None,
-                retry: None,
-            })
+            .probe_saved(
+                Applied {
+                    message: "Settings saved. Restart the foreground daemon to apply them.".into(),
+                    profile: None,
+                    retry: None,
+                },
+                Some(snapshot.stamp),
+                None,
+            )
             .await;
         assert_eq!(
             applied.message,

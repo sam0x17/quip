@@ -1790,8 +1790,7 @@ pub(crate) mod linux {
             &engine,
             &mut dispatch,
             "Another compute job is using GPU 1 (GPU-00000002…). Process 48213 (python3) uses 600 \
-             MiB on GPU 1. To run without GPU 1, run quip settings set capacity.gpus 0, then quip \
-             engine restart --force, which ends this turn.",
+             MiB on GPU 1. To run without GPU 1, uncheck it in /settings → GPUs. This turn then continues on the remaining GPUs.",
         )
         .await;
         // The job ends, but GPU 1 has less free memory than the estimate of
@@ -1803,8 +1802,7 @@ pub(crate) mod linux {
             "GPU 1 (GPU-00000002…) has 9,000 MiB free; its share of the 4,096-token context \
              needs an estimated 10,075 MiB. No compute process uses GPU 1. Unless a display or \
              other non-compute use releases memory, its share of the context does not fit GPU \
-             1; lower context_tokens. To run without GPU 1, run quip settings set capacity.gpus \
-             0, then quip engine restart --force, which ends this turn.",
+             1; lower context_tokens. To run without GPU 1, uncheck it in /settings → GPUs. This turn then continues on the remaining GPUs.",
         )
         .await;
         // The router never saw a load.

@@ -186,11 +186,16 @@ impl InventoryWatch {
         if self.take_stale() {
             controller.refresh_inventory(paths).await;
         }
+        controller.observe_gpu_wait();
         let swap = self.swap_check();
         Waiting {
             held_stop,
             relaunch: open && controller.needs_relaunch(),
-            swap_pending: swap != SwapCheck::None,
+            swap_pending: swap != SwapCheck::None
+                || self
+                    .routes
+                    .as_ref()
+                    .is_some_and(|routes| routes.suppress_auto_probe()),
             swap_due: open && swap == SwapCheck::Due,
             automatic_probe: false,
         }

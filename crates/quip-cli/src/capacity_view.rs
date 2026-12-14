@@ -824,10 +824,63 @@ pub(crate) fn clock(seconds: u64) -> String {
     }
 }
 
+/// Live devices can differ from the ordinary capacity during a 1M request.
+pub(crate) fn engine_gpus(engine: &quip_types::EngineStatus) -> Option<String> {
+    let mut parts = Vec::new();
+    if !engine.gpus.is_empty() {
+        parts.push(format!("GPUs in use: {}", engine.gpus.join(" and ")));
+    }
+    if let Some(next) = &engine.next_gpus {
+        if let Some(reason) = &next.blocked {
+            parts.push(reason.clone());
+        } else if !next.gpus.is_empty() {
+            let labels = next.gpus.join(" and ");
+            parts.push(if next.waiting_for == quip_types::NextGpus::SWITCHING {
+                format!("Switching the engine to {labels}.")
+            } else if engine.process_id.is_none() {
+                format!("The next engine start will use {labels}.")
+            } else {
+                format!("The engine will switch to {labels} when idle.")
+            });
+        }
+    }
+    if let Some(error) = &engine.gpu_switch_error {
+        parts.push(error.clone());
+    }
+    (!parts.is_empty()).then(|| parts.join("  "))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use quip_runtime::capacity::{CapacityProfile, CapacityReceipt, ProfileChanges};
+
+    #[test]
+    fn live_devices_and_the_pending_choice_are_separate() {
+        let mut engine: quip_types::EngineStatus = serde_json::from_value(serde_json::json!({
+            "backend": "llama_cpp", "process_id": 42, "inhibited": false, "activity": null,
+            "affected_runs": [], "gpus": ["GPU 0", "GPU 1"],
+            "next_gpus": {"gpus": ["GPU 1"], "waiting_for": "nothing to use the engine"}
+        }))
+        .unwrap();
+        let text = engine_gpus(&engine).unwrap();
+        assert!(text.contains("GPU 0 and GPU 1"));
+        assert!(text.contains("switch to GPU 1 when idle"));
+        engine.process_id = None;
+        engine.gpus.clear();
+        engine.next_gpus.as_mut().unwrap().waiting_for = quip_types::NextGpus::SWITCHING.into();
+        assert_eq!(
+            engine_gpus(&engine).unwrap(),
+            "Switching the engine to GPU 1."
+        );
+        engine.next_gpus.as_mut().unwrap().blocked = Some("No usable GPU.".into());
+        let text = engine_gpus(&engine).unwrap();
+        assert!(text.contains("No usable GPU."));
+        assert!(!text.contains("when idle"));
+        engine.next_gpus = None;
+        engine.gpus.clear();
+        assert!(engine_gpus(&engine).is_none());
+    }
 
     // 2026-12-09T00:00:00Z
     pub(crate) const MEASURED_AT: u64 = 1_796_774_400_000;

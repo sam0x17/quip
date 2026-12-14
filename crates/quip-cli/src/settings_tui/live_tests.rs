@@ -88,9 +88,10 @@ async fn save_scripted(
     session
         .save_candidate(Some(candidate), &control, move |session, settings, _| {
             seen.lock().unwrap().push((session.baseline(), settings));
-            Box::pin(async move { answer })
+            Box::pin(async move { answer.map(|outcome| (outcome, None)) })
         })
         .await
+        .map(|(applied, _)| applied)
 }
 
 /// T17. The model change waits for a busy daemon; the permissions do not.
@@ -1024,7 +1025,7 @@ async fn a_save_writes_immediate_and_turn_leaves_first_and_restarts_only_for_the
     let seen = Seen::default();
     let recorder = Arc::clone(&seen);
     let control = SaveControl::new().0;
-    let applied = session
+    let (applied, stamp) = session
         .save_candidate(
             Some(candidate),
             &control,
@@ -1061,6 +1062,7 @@ async fn a_save_writes_immediate_and_turn_leaves_first_and_restarts_only_for_the
         );
     }
     let saved = store.load().unwrap();
+    assert_eq!(stamp.as_ref(), Some(&saved.stamp));
     assert_eq!(saved.settings.revision, initial.settings.revision + 2);
 
     model_reply(

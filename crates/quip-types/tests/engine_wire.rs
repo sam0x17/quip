@@ -50,6 +50,9 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
         process_id: Some(4242),
         activity: None,
         affected_runs: Vec::new(),
+        gpus: Vec::new(),
+        next_gpus: None,
+        gpu_switch_error: None,
         gpu_wait: Some(message.into()),
         probe: None,
     };
@@ -79,4 +82,23 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
     }))
     .unwrap();
     assert_eq!(older, idle);
+    for field in ["gpus", "next_gpus", "gpu_switch_error"] {
+        assert!(value.get(field).is_none());
+    }
+    let changing = EngineStatus {
+        gpus: vec!["GPU 0".into(), "GPU 1".into()],
+        next_gpus: Some(NextGpus {
+            gpus: vec!["GPU 0".into()],
+            waiting_for: "nothing to use the engine".into(),
+            blocked: None,
+        }),
+        ..idle
+    };
+    let value = serde_json::to_value(&changing).unwrap();
+    assert_eq!(value["next_gpus"]["gpus"], json!(["GPU 0"]));
+    assert!(value["next_gpus"].get("blocked").is_none());
+    assert_eq!(
+        serde_json::from_value::<EngineStatus>(value).unwrap(),
+        changing
+    );
 }

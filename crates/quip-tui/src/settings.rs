@@ -20,6 +20,8 @@ pub struct Draft {
     /// Configured slots on the external backend, for the automatic child limits.
     pub external_inference_slots: Option<NonZeroU32>,
     pub managed_omlx: Option<ManagedOmlxDraft>,
+    /// Only managed llama.cpp on an NVIDIA host offers a GPU choice.
+    pub gpus: Option<GpuDraft>,
     pub system_prompt: String,
     /// `[appearance]`. Its `hide_thinking` saves at once, outside the
     /// draft, so a host saves the draft without it.
@@ -47,6 +49,49 @@ pub struct Draft {
     /// transiently. The retry counts and delays stay in the settings file.
     pub auto_retry: bool,
 }
+
+/// The saved choice, independent of the inventory or a running engine.
+/// Listed values are full UUIDs, never device indexes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuDraft {
+    All,
+    Listed(Vec<String>),
+}
+
+pub enum GpuAvailability {
+    Eligible,
+    Ineligible(String),
+    Missing,
+}
+
+pub struct GpuRow {
+    pub uuid: String,
+    /// The driver's current index or a short UUID if it has no index.
+    pub label: String,
+    pub description: String,
+    pub availability: GpuAvailability,
+}
+
+pub struct GpuCapacity {
+    pub note: String,
+    /// Only an unmeasured choice needs a confirmation.
+    pub confirmation: Option<String>,
+}
+
+/// Read once on opening the settings editor. The driver query happens
+/// off the UI thread. Looking up a choice reads only local records.
+pub struct GpuInventoryView {
+    pub rows: Vec<GpuRow>,
+    /// Short device labels. None means unknown, an empty list means stopped.
+    pub active: Option<Vec<String>>,
+    pub pending: Option<String>,
+    pub error: Option<String>,
+    pub hardware_probe: String,
+    pub capacity: Box<GpuLookup>,
+}
+
+pub type GpuLookup = dyn Fn(&GpuDraft, &str) -> GpuCapacity + Send + Sync;
+pub type GpuFuture = Pin<Box<dyn Future<Output = Result<GpuInventoryView, String>> + Send>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ManagedOmlxDraft {
@@ -551,6 +596,12 @@ pub struct Preferences {
 }
 
 pub trait Session: Send + Sync {
+    /// Begin the editor's inventory read against this exact saved
+    /// revision. Opening the startup snapshot alone makes no request.
+    fn gpus(&self) -> Option<GpuFuture> {
+        None
+    }
+
     fn validate(&self, draft: &Draft) -> Result<(), String>;
 
     /// Whether a settings file exists. Without one the draft holds the

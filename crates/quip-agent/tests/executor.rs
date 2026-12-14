@@ -169,7 +169,14 @@ impl Journal for MemoryJournal {
         &self,
         request: CommandRequest,
     ) -> JournalFuture<'_, CommandExecution> {
-        Box::pin(async move {
+        let pausing = matches!(
+            request.command,
+            Command::SetRunState {
+                state: RunState::Paused,
+                ..
+            }
+        );
+        let execute = move || {
             let replay = matches!(request.command, Command::StartTool { .. })
                 && self.replay_next_start.swap(false, Ordering::SeqCst);
             let mut store = self.store.lock().unwrap();
@@ -278,6 +285,15 @@ impl Journal for MemoryJournal {
             } else {
                 Ok(applied)
             }
+        };
+        Box::pin(async move {
+            let result = execute();
+            if pausing {
+                // The pause has committed, but the daemon journal can still
+                // be returning its receipt when a GPU switch becomes ready.
+                tokio::task::yield_now().await;
+            }
+            result
         })
     }
 
@@ -423,6 +439,8 @@ struct InferenceProbe {
     /// Wait in the dispatch check until the check is dropped, like a GPU
     /// wait.
     hold_dispatch: bool,
+    reroute_once: Notify,
+    rerouted: Notify,
     dispatch_waiting: Notify,
     dispatch_dropped: AtomicBool,
     /// The prompt sizes of the capacity errors the executor reported.
@@ -447,6 +465,14 @@ impl Drop for ProbeLease {
 }
 
 impl InferenceGate for InferenceProbe {
+    fn reroute(&self) -> quip_agent::executor::Reroute<'_> {
+        Box::pin(async move {
+            self.reroute_once.notified().await;
+            self.rerouted.notify_one();
+            Box::new(()) as Box<dyn Send>
+        })
+    }
+
     fn acquire(&self) -> Result<Box<dyn Send>, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.deny {

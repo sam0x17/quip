@@ -292,6 +292,430 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     bounded(daemon).await.unwrap().unwrap();
 }
 
+#[cfg(target_arch = "x86_64")]
+mod gpu_edits {
+    use super::*;
+    use crate::{
+        SettingsStore,
+        capacity::host::{
+            GpuChoice,
+            gpu::tests::{FIRST, FakeGpus, SECOND, THIRD, device},
+        },
+        engine::{
+            controller::{EngineController, EnginePlan, ProbeStop, SwapCheck, SwapEnd},
+            linux_managed::GpuChoiceReader,
+        },
+    };
+
+    fn choose(store: &SettingsStore, uuid: &str) {
+        let stamp = store.load().unwrap().stamp;
+        store
+            .set(&stamp, "capacity.gpus", Some(&format!("[\"{uuid}\"]")))
+            .unwrap();
+    }
+
+    fn two_gpu_plan(root: &Path) -> (ManagedLlamaPlan, SettingsStore, RuntimePaths) {
+        let config = private(root.join("config dir"));
+        let state = private(root.join("state dir"));
+        let (plan, settings) = ManagedLlamaPlan::fixture(
+            config.clone(),
+            state.clone(),
+            ManagedLlamaSettings::default(),
+            std::env::current_exe().unwrap(),
+        );
+        let paths = RuntimePaths::new(state.clone(), config).unwrap();
+        linux_provision::sparse_installed_fixture(&state.join("llama-environments"));
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(settings).unwrap();
+        choose(&store, FIRST);
+        let gpu = |id| device(id, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+        let plan = plan
+            .with_gpu_choice(GpuChoiceReader::new(Some(store.clone()), GpuChoice::All))
+            .with_inventory(Arc::new(FakeGpus {
+                devices: vec![gpu(FIRST), gpu(SECOND)],
+                details: Some(Vec::new()),
+                ..Default::default()
+            }));
+        (plan, store, paths)
+    }
+
+    /// Production starts on FIRST. Save another choice while the probe
+    /// holds the lease, then poll the watcher only after the probe ends.
+    async fn edit_during_probe(
+        measured: &str,
+        saved: &str,
+        expected: CapacityPhase,
+        stop: Option<ProbeStop>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let (plan, store, paths) = two_gpu_plan(root.path());
+        let state = paths.state.clone();
+        let runtimes = private(root.path().join("router runtimes"));
+        let previous = crate::capacity::CapacityReceipt::new(
+            plan.probe_target().await.unwrap().0.profile,
+            131_072,
+            crate::now_ms(),
+            "previous measurement on the first GPU",
+        );
+        crate::capacity::write_receipt(&state, &previous).unwrap();
+        let launches = Arc::new(Mutex::new(Vec::new()));
+        let launch: RouterLaunch = {
+            let launches = launches.clone();
+            Arc::new(move |config| {
+                let selected = config.gpu_reading.as_ref().unwrap().facts().used;
+                let mut launches = launches.lock().unwrap();
+                let index = launches.len();
+                // The CPU fixture alone would accept an empty selection.
+                let fail = selected.is_empty() || (index == 1 && expected == CapacityPhase::Failed);
+                launches.push(selected);
+                let runtime = private(runtimes.join(format!("launch {index}")));
+                Box::pin(async move {
+                    if fail {
+                        launch_failing_router(config, runtime).await
+                    } else {
+                        launch_fixture_router(config, runtime).await
+                    }
+                })
+            })
+        };
+        let (mut controller, _) = EngineController::initialize(
+            &paths,
+            Some(EnginePlan::Llama(plan.with_launch(launch))),
+            None,
+        )
+        .await
+        .unwrap();
+        let script = ProbeScript::new(Some(ScriptedResult {
+            context_tokens: 184_320,
+            instances: 1,
+        }));
+        controller.script_probes(script.clone());
+        let mut watch = controller.gpu_watch().unwrap();
+        let routes = controller.routes().unwrap();
+        choose(&store, measured);
+        let stamp = store.load().unwrap().stamp;
+        let (handle, transition) = controller
+            .begin_saved_gpu_probe(&paths, stamp)
+            .await
+            .unwrap_or_else(|error| panic!("probe refused: {:?}", error.1));
+        let edit = async {
+            script.measuring().await;
+            choose(&store, saved);
+            if let Some(stop) = stop {
+                handle.stop(stop);
+            } else {
+                script.release();
+            }
+        };
+        let ((mut controller, end), ()) = bounded(async { tokio::join!(transition, edit) }).await;
+        assert_eq!(end.run.phase, expected, "{:?}", end.run);
+        if stop == Some(ProbeStop::Daemon) {
+            controller.ended_probe(&end);
+            assert!(controller.needs_relaunch());
+            assert!(!controller.has_process());
+            assert_eq!(*launches.lock().unwrap(), [vec![FIRST]]);
+            // The prepared shutdown was aborted. The server schedules
+            // one relaunch when it reopens admission.
+            bounded(controller.relaunch_after_probe(&paths))
+                .await
+                .unwrap();
+            assert!(!controller.needs_relaunch());
+        }
+        assert!(controller.has_process());
+        let applied = read_applied(&state).unwrap().unwrap();
+        let history = read_capacity_history(&state).unwrap();
+        if expected == CapacityPhase::Applied {
+            assert_eq!(applied.gpus, [measured]);
+            assert_eq!(applied.context_tokens, 184_320);
+            assert!(applied.receipt_digest.is_some());
+            assert_eq!(history.unwrap().events[0].after.context_tokens, 184_320);
+            assert_eq!(
+                end.run.after.unwrap().gpus,
+                routes.gpus.ordinary().unwrap().labels
+            );
+        } else {
+            assert_eq!(applied.gpus, [FIRST]);
+            assert_eq!(applied.context_tokens, previous.context_tokens);
+            assert_eq!(applied.receipt_digest, Some(previous.digest()));
+            assert_eq!(
+                crate::capacity::current_receipt(&state, &previous.profile),
+                Some(previous)
+            );
+            assert!(history.is_none());
+        }
+        let mut attempts = vec![vec![FIRST]];
+        if expected != CapacityPhase::Cancelled {
+            attempts.push(vec![measured]);
+        }
+        if expected != CapacityPhase::Applied {
+            attempts.push(vec![FIRST]);
+        }
+        assert_eq!(*launches.lock().unwrap(), attempts);
+
+        // One tick observes the edit, the next poll awaits its inventory.
+        bounded(watch.changed()).await;
+        bounded(watch.changed()).await;
+        let status = controller
+            .command(&paths, EngineCommand::Status)
+            .await
+            .unwrap();
+        let next = status.next_gpus.unwrap();
+        if saved == THIRD {
+            assert!(next.blocked.is_some());
+            assert_eq!(routes.swap_check(), SwapCheck::None);
+        } else {
+            assert!(next.blocked.is_none());
+            assert_eq!(routes.swap_check(), SwapCheck::Due);
+            controller.begin_swap();
+            let swap = bounded(controller.swap_inventory(&paths)).await.unwrap();
+            controller.ended_swap();
+            assert!(matches!(swap, SwapEnd::GpusChanged));
+            attempts.push(vec![saved]);
+            assert_eq!(*launches.lock().unwrap(), attempts);
+            assert_eq!(read_applied(&state).unwrap().unwrap().gpus, [saved]);
+        }
+        controller
+            .command(&paths, EngineCommand::Stop { force: false })
+            .await
+            .unwrap();
+    }
+
+    /// Probe SECOND, starting from a receipt on FIRST. The driver can
+    /// report a different fingerprint for one read at apply, or an
+    /// inhibited engine can have a different choice by the next start.
+    async fn check_measured_launch(inhibited: bool, saved: &str, changed_driver: bool) {
+        use crate::capacity::{
+            CapacityReceipt, current_receipt,
+            host::{HostFacts, LinuxFacts, PlatformFacts, linux::KernelGpu},
+            read_report, write_receipt,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let root = tempfile::tempdir().unwrap();
+        let (plan, store, paths) = two_gpu_plan(root.path());
+        let state = &paths.state;
+        let runtimes = private(root.path().join("router runtimes"));
+        let change_once = Arc::new(AtomicBool::new(false));
+        let driver = change_once.clone();
+        let plan = plan.with_host(Arc::new(move || HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                gpus: [FIRST, SECOND]
+                    .into_iter()
+                    .map(|uuid| KernelGpu {
+                        model: "NVIDIA GeForce RTX 4090".into(),
+                        uuid: Some(uuid.into()),
+                    })
+                    .collect(),
+                driver: Some(
+                    if driver.swap(false, Ordering::SeqCst) {
+                        "600.12.01"
+                    } else {
+                        "595.91.07"
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }),
+        }));
+        let previous = CapacityReceipt::new(
+            plan.probe_target().await.unwrap().0.profile,
+            131_072,
+            crate::now_ms(),
+            "previous measurement on the first GPU",
+        );
+        write_receipt(state, &previous).unwrap();
+        choose(&store, SECOND);
+        let measured = plan.probe_target().await.unwrap().0.profile;
+        choose(&store, FIRST);
+
+        let launches = Arc::new(Mutex::new(Vec::new()));
+        let attempted = launches.clone();
+        let launch: RouterLaunch = Arc::new(move |config| {
+            let mut attempted = attempted.lock().unwrap();
+            let runtime = private(runtimes.join(format!("launch {}", attempted.len())));
+            attempted.push(config.gpu_reading.as_ref().unwrap().facts().used);
+            Box::pin(launch_fixture_router(config, runtime))
+        });
+        let (mut controller, _) = EngineController::initialize(
+            &paths,
+            Some(EnginePlan::Llama(plan.with_launch(launch))),
+            None,
+        )
+        .await
+        .unwrap();
+        let applied = read_applied(state).unwrap().unwrap();
+        assert_eq!(applied.receipt_digest, Some(previous.digest()));
+        if inhibited {
+            controller
+                .command(&paths, EngineCommand::Stop { force: false })
+                .await
+                .unwrap();
+        }
+        let script = ProbeScript::new(Some(ScriptedResult {
+            context_tokens: 184_320,
+            instances: 1,
+        }));
+        controller.script_probes(script.clone());
+        choose(&store, SECOND);
+        let (_handle, transition) = controller
+            .begin_saved_gpu_probe(&paths, store.load().unwrap().stamp)
+            .await
+            .unwrap_or_else(|error| panic!("probe refused: {:?}", error.1));
+        let edit = async {
+            script.measuring().await;
+            if saved != SECOND {
+                choose(&store, saved);
+            }
+            change_once.store(changed_driver, Ordering::SeqCst);
+            script.release();
+        };
+        let ((mut controller, end), ()) = bounded(async { tokio::join!(transition, edit) }).await;
+        let run = end.run;
+        let report = read_report(state, &measured.backend, &measured.model)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.run_id, run.run_id);
+        assert_eq!(report.profile, measured);
+        assert_eq!(report.decision.context_tokens, 184_320);
+        let receipt = current_receipt(state, &measured).unwrap();
+        let history = read_capacity_history(state).unwrap();
+        if inhibited {
+            assert!(!controller.has_process());
+            assert!(
+                controller
+                    .command(&paths, EngineCommand::Status)
+                    .await
+                    .unwrap()
+                    .inhibited
+            );
+            assert_eq!(*launches.lock().unwrap(), [vec![FIRST]]);
+            assert_eq!(read_applied(state).unwrap(), Some(applied));
+        }
+        if changed_driver || saved != SECOND {
+            assert_eq!(run.phase, CapacityPhase::Failed, "{run:?}");
+            assert!(!run.applies_at_next_start);
+            assert!(run.after.is_none());
+            assert!(history.is_none());
+            let detail = run.detail.as_deref().unwrap();
+            assert!(
+                detail.contains(if changed_driver {
+                    "host, model or measurement changed"
+                } else {
+                    "selected GPUs changed"
+                }),
+                "{detail}"
+            );
+            assert_eq!(receipt, previous);
+            if !inhibited {
+                // The old driver is visible again at rollback. A fallback
+                // launch on SECOND must never have reached the router.
+                assert!(controller.has_process());
+                assert_eq!(*launches.lock().unwrap(), [vec![FIRST], vec![FIRST]]);
+                assert_eq!(
+                    read_applied(state).unwrap().unwrap().receipt_digest,
+                    Some(previous.digest())
+                );
+            } else if saved == FIRST {
+                assert_eq!(
+                    controller
+                        .capacity_status(&paths)
+                        .current
+                        .unwrap()
+                        .context_tokens,
+                    131_072
+                );
+            }
+        } else {
+            assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+            assert!(run.applies_at_next_start);
+            assert_eq!(run.after, controller.capacity_status(&paths).current);
+            assert_eq!(run.after.as_ref().unwrap().context_tokens, 184_320);
+            assert_eq!(receipt.profile, measured);
+            let history = history.unwrap();
+            let event = &history.events[0];
+            assert_eq!(event.run_id, run.run_id);
+            assert!(event.applies_at_next_start);
+            assert_eq!(event.after.context_tokens, 184_320);
+            controller
+                .command(&paths, EngineCommand::Start)
+                .await
+                .unwrap();
+            let started = read_applied(state).unwrap().unwrap();
+            assert_eq!(started.gpus, [SECOND]);
+            assert_eq!(started.receipt_digest, Some(receipt.digest()));
+        }
+        if controller.has_process() {
+            controller
+                .command(&paths, EngineCommand::Stop { force: false })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_host_with_the_same_gpu_cannot_apply_a_stale_receipt() {
+        check_measured_launch(false, SECOND, true).await;
+    }
+
+    #[tokio::test]
+    async fn an_inhibited_engine_promises_only_a_matching_measurement() {
+        check_measured_launch(true, SECOND, false).await;
+        check_measured_launch(true, SECOND, true).await;
+        check_measured_launch(true, FIRST, false).await;
+        check_measured_launch(true, THIRD, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_late_choice_is_blocked_after_the_measured_launch() {
+        edit_during_probe(SECOND, THIRD, CapacityPhase::Applied, None).await;
+    }
+
+    #[tokio::test]
+    async fn a_valid_late_choice_is_a_separate_switch() {
+        edit_during_probe(FIRST, SECOND, CapacityPhase::Applied, None).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_restores_the_previous_gpus() {
+        edit_during_probe(
+            SECOND,
+            THIRD,
+            CapacityPhase::Cancelled,
+            Some(ProbeStop::Cancel),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn aborting_shutdown_restores_production_despite_a_missing_late_choice() {
+        edit_during_probe(
+            SECOND,
+            THIRD,
+            CapacityPhase::Cancelled,
+            Some(ProbeStop::Daemon),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn aborting_shutdown_restores_production_before_a_later_gpu_switch() {
+        edit_during_probe(
+            FIRST,
+            SECOND,
+            CapacityPhase::Cancelled,
+            Some(ProbeStop::Daemon),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_measured_launch_restores_the_previous_gpus() {
+        edit_during_probe(SECOND, THIRD, CapacityPhase::Failed, None).await;
+    }
+}
+
 /// Under `auto_probe = "idle"` a daemon with a managed llama.cpp engine
 /// probes an unmeasured host by itself once nothing has run for the idle
 /// window: the run is automatic, its measurement is started with the
@@ -428,4 +852,43 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
     drop(client);
     shutdown.send(()).unwrap();
     bounded(daemon).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_probe_refuses_a_settings_edit_before_or_during_inventory() {
+    let root = tempfile::tempdir().unwrap();
+    let config = private(root.path().join("config"));
+    let state = private(root.path().join("state"));
+    let (plan, settings) = ManagedLlamaPlan::fixture(
+        config.clone(),
+        state.clone(),
+        ManagedLlamaSettings::default(),
+        std::env::current_exe().unwrap(),
+    );
+    let store = crate::SettingsStore::open(&config).unwrap();
+    let first = store.initialize(settings).unwrap();
+    let paths = RuntimePaths::new(state, config).unwrap();
+    let (target, inventory) = plan.probe_target().await.unwrap();
+    let model = target.profile.model;
+    let reading = inventory.reading.as_deref();
+    let accepts = |stamp| super::matches_saved_gpus(&paths, stamp, &model, reading);
+    assert!(accepts(&first.stamp));
+    assert!(!super::matches_saved_gpus(
+        &paths,
+        &first.stamp,
+        "other",
+        reading
+    ));
+    assert!(!super::matches_saved_gpus(
+        &paths,
+        &first.stamp,
+        &model,
+        None
+    ));
+    let mut changed = first.settings;
+    changed.capacity.gpus =
+        crate::capacity::host::GpuChoice::listed([crate::capacity::host::gpu::tests::FIRST]);
+    let second = store.update(&first.stamp, changed).unwrap();
+    assert!(!accepts(&first.stamp));
+    assert!(!accepts(&second.stamp));
 }

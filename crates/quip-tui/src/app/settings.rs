@@ -1,5 +1,6 @@
 mod agents;
 mod context;
+mod gpus;
 pub(super) mod immediate;
 mod info;
 mod levels;
@@ -79,14 +80,15 @@ pub(super) enum Effect {
 
 /// The rows of the main page, in order. Code finds a row by what it is,
 /// never by its position, so adding a row moves no other row's behavior. A
-/// managed engine adds the model memory and hardware probe rows after the
-/// instance count.
+/// managed engine adds its memory, probe and supported GPU controls
+/// after the instance count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainRow {
     Model,
     Instances,
     Memory,
     Probe,
+    Gpus,
     IdleUnload,
     Backend,
     Lightpanda,
@@ -113,11 +115,12 @@ enum MainRow {
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 27] = [
+const MAIN_ROWS: [MainRow; 28] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::Memory,
     MainRow::Probe,
+    MainRow::Gpus,
     MainRow::IdleUnload,
     MainRow::Backend,
     MainRow::Lightpanda,
@@ -265,6 +268,7 @@ pub(super) struct Modal {
     instance_report: Option<InstanceReport>,
     memory: Option<MemoryChoices>,
     hardware_probe: Option<String>,
+    gpus: Option<gpus::Panel>,
     overview: Overview,
     live: Live,
     original: Draft,
@@ -319,6 +323,8 @@ enum Mode {
     Memory,
     /// Confirm a memory mode without a measurement at the draft's count.
     MemoryChange(Box<Draft>),
+    Gpus,
+    GpuChange,
     Unavailable(&'static str, &'static str),
     /// A read-only explanation the host wrote.
     Note(&'static str, String),
@@ -401,6 +407,11 @@ impl Modal {
             shown: Shown::new(&preferences, draft.appearance.hide_thinking),
             interface: Default::default(),
             levels: None,
+            gpus: draft.gpus.as_ref().and_then(|choice| {
+                session
+                    .gpus()
+                    .map(|read| gpus::Panel::new(choice.clone(), read))
+            }),
             original: draft.clone(),
             draft,
             models,
@@ -492,6 +503,7 @@ impl Modal {
             .filter(|row| match row {
                 MainRow::Memory => managed && self.memory.is_some(),
                 MainRow::Probe => managed && self.hardware_probe.is_some(),
+                MainRow::Gpus => managed && self.gpus.is_some(),
                 _ => true,
             })
             .collect()
@@ -631,19 +643,20 @@ impl Modal {
         self.result.is_some()
     }
 
-    /// Whether the app polls the panel while it draws: for a save, and for
+    /// Poll the panel for an outstanding save or inventory read, and for
     /// the daemon's profile while a chat is `attached`. A chat deleted in
-    /// another client asks with none attached, so only a save keeps the
-    /// panel over the picker; nothing would close a panel kept there for
-    /// the profile.
+    /// another client asks with none attached. Waiting for its profile
+    /// could keep the panel over the picker indefinitely.
     pub(super) fn polling(&self, attached: bool) -> bool {
-        self.pending() || attached && self.refreshing()
+        self.pending()
+            || self.gpus.as_ref().is_some_and(gpus::Panel::reading)
+            || attached && self.refreshing()
     }
 
-    /// Whether a save's progress or the daemon's profile changed what the
-    /// panel shows.
+    /// Did the save, inventory read or daemon profile change the panel?
     pub(super) fn progress_changed(&mut self) -> bool {
         let refreshed = self.poll_profile();
+        let inventory = self.poll_gpus();
         let progressed = self.result.as_mut().is_some_and(|save| {
             if save.progress.has_changed().unwrap_or(false) {
                 save.progress.borrow_and_update();
@@ -652,7 +665,7 @@ impl Modal {
                 false
             }
         });
-        refreshed || progressed
+        refreshed || inventory || progressed
     }
 
     fn poll_profile(&mut self) -> bool {
@@ -778,7 +791,10 @@ impl Modal {
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.instance_options().len(),
-            Mode::InstanceChange(_) | Mode::MemoryChange(_) => INSTANCE_CHANGE_CHOICES.len(),
+            Mode::InstanceChange(_) | Mode::MemoryChange(_) | Mode::GpuChange => {
+                INSTANCE_CHANGE_CHOICES.len()
+            }
+            Mode::Gpus => self.gpu_panel().len(),
             Mode::Memory => self
                 .memory
                 .as_ref()
@@ -885,6 +901,9 @@ impl Modal {
     fn activate(&mut self, choose: bool, space: bool) -> Effect {
         // Keep focus on a checkbox after changing it, including on repeated Space.
         if choose || space {
+            if matches!(self.mode, Mode::Gpus) && self.toggle_gpu() {
+                return Effect::Stay;
+            }
             if matches!(self.mode, Mode::Agents(agents::Page::Permissions)) && self.agent_toggle() {
                 return Effect::Stay;
             }
@@ -950,6 +969,7 @@ impl Modal {
                     );
                 }
                 MainRow::Probe => return Effect::Probe,
+                MainRow::Gpus => self.open_gpus(),
                 MainRow::IdleUnload if self.draft.managed_omlx.is_some() => {
                     self.edit(Field::IdleTimeout)
                 }
@@ -1019,6 +1039,8 @@ impl Modal {
             Mode::InstanceChange(_) => self.confirm_instances(),
             Mode::Memory => self.select_memory(),
             Mode::MemoryChange(_) => self.confirm_memory(),
+            Mode::Gpus => self.leave_gpus(),
+            Mode::GpuChange => self.confirm_gpus(),
             Mode::Appearance => match APPEARANCE_ROWS[self.selected] {
                 // The preset row goes from compact to full and back; custom
                 // switches go to compact. The switches change in the draft,
@@ -1123,6 +1145,8 @@ impl Modal {
             Mode::Theme(_) => Mode::Appearance,
             Mode::InstanceChange(_) => Mode::Instances,
             Mode::MemoryChange(_) => Mode::Memory,
+            Mode::Gpus => return self.leave_gpus(),
+            Mode::GpuChange => return self.open_gpus(),
             Mode::Edit(edit) if matches!(edit.field, Field::Budget(_)) => Mode::Context,
             Mode::ModelLevel(_) => Mode::Models,
             _ => Mode::Main,
@@ -1634,6 +1658,7 @@ impl Modal {
                 };
                 format!("Model memory: {memory}")
             }
+            MainRow::Gpus => self.gpu_label(),
             MainRow::Probe => format!(
                 "Hardware probe: {} · Re-run",
                 self.hardware_probe.as_deref().unwrap_or("not measured")
@@ -1763,6 +1788,8 @@ impl Modal {
                 options: change_choices(),
                 note: None,
             },
+            Mode::Gpus => self.gpu_panel().page(),
+            Mode::GpuChange => self.gpu_panel().confirmation(),
             Mode::Memory => page(MEMORY_TITLE, self.memory_options()),
             Mode::MemoryChange(candidate) => ListPage {
                 title: MEMORY_TITLE.into(),
@@ -1986,6 +2013,8 @@ impl Modal {
                 | Mode::InstanceChange(_)
                 | Mode::Memory
                 | Mode::MemoryChange(_)
+                | Mode::Gpus
+                | Mode::GpuChange
                 | Mode::Appearance
                 | Mode::Interface
                 | Mode::Agents(_)
@@ -2620,6 +2649,8 @@ pub(super) fn managed_source() -> Arc<dyn Source> {
 
 #[cfg(test)]
 mod tests {
+    mod gpus;
+
     use super::*;
     use crate::settings::{
         Applied, Backend, BackendMode, Configured, InstanceRow, ManagedOmlxDraft, SaveFuture,
@@ -2643,6 +2674,7 @@ mod tests {
     }
 
     struct HostSession {
+        inventory: Mutex<Option<crate::settings::GpuFuture>>,
         saved: Mutex<Vec<Option<Draft>>>,
         /// Saves that then started a context probe.
         probed: Mutex<Vec<Option<Draft>>>,
@@ -2678,6 +2710,10 @@ mod tests {
     }
 
     impl Session for HostSession {
+        fn gpus(&self) -> Option<crate::settings::GpuFuture> {
+            self.inventory.lock().unwrap().take()
+        }
+
         fn validate(&self, draft: &Draft) -> Result<(), String> {
             if draft
                 .additional_skill_dirs
@@ -2734,6 +2770,7 @@ mod tests {
             hardware_probe: None,
             overview: Overview::default(),
             session: Arc::new(HostSession {
+                inventory: Mutex::new(None),
                 saved: Mutex::new(Vec::new()),
                 probed: Mutex::new(Vec::new()),
                 fail,

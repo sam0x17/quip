@@ -3,6 +3,7 @@
 //! assignment. Only the server's existing transition task changes engines.
 
 use super::*;
+use crate::engine::linux_managed::LaunchedGpus;
 use std::sync::atomic::AtomicU64;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -50,6 +51,10 @@ impl Drop for Waiting<'_> {
 }
 
 impl Windows {
+    pub(super) fn waiters(&self) -> u64 {
+        self.waiters.load(Ordering::Relaxed)
+    }
+
     pub(super) fn waiting(&self) -> impl Drop + '_ {
         self.waiters.fetch_add(1, Ordering::Relaxed);
         Waiting(&self.waiters)
@@ -103,7 +108,7 @@ impl Windows {
         *self.restore_by.lock().expect("window restoration") = None;
     }
 
-    fn pending(&self) -> bool {
+    fn pending(&self) -> Option<(SessionId, Option<RunId>)> {
         let mut pending = self.pending.lock().expect("window queue");
         if pending
             .as_ref()
@@ -111,7 +116,9 @@ impl Windows {
         {
             pending.take();
         }
-        pending.is_some()
+        pending
+            .as_ref()
+            .map(|request| (request.session, request.run))
     }
 }
 
@@ -159,12 +166,15 @@ impl EngineRoutes {
     /// swap or tells a probe to leave production inhibited. The later
     /// controller check alone cannot restore a withdrawn route.
     pub(crate) fn stop_would_interrupt(&self) -> bool {
-        self.requested_activity() != (0, 0)
+        self.requested_activity() != (0, 0) || self.gpus.has_tickets()
     }
 
     pub(super) fn window_check(&self) -> Option<SwapCheck> {
-        if !self.temporary_window() && !self.windows.pending() {
-            return None;
+        if !self.temporary_window() {
+            let owner = self.windows.pending()?;
+            if self.gpus.ahead(owner) {
+                return Some(SwapCheck::Waiting);
+            }
         }
         let deferred = self
             .windows
@@ -183,21 +193,25 @@ impl EngineRoutes {
 impl EnginePlan {
     // Check before disrupting the ordinary engine. Launch checks again
     // against the inventory it will actually use.
-    async fn still_valid(&self, paths: &RuntimePaths) -> bool {
+    async fn still_valid(&self, paths: &RuntimePaths, ordinary: Option<&LaunchedGpus>) -> bool {
         match self {
             Self::Omlx(plan) => plan.full_window_available(&paths.state),
-            Self::Llama(plan) => plan.full_window_available(&paths.state).await,
+            Self::Llama(plan) => plan.full_window_available(&paths.state, ordinary).await,
         }
     }
 
-    async fn launch_full(&self, paths: &RuntimePaths) -> Result<(ExecutionConfig, ManagedEngine)> {
+    async fn launch_full(
+        &self,
+        paths: &RuntimePaths,
+        ordinary: Option<&LaunchedGpus>,
+    ) -> Result<(ExecutionConfig, ManagedEngine)> {
         match self {
             Self::Omlx(plan) => {
                 let (config, process) = plan.start_profile(paths, None, true).await?;
                 Ok((config, ManagedEngine::Omlx(Box::new(process))))
             }
             Self::Llama(plan) => {
-                let (config, process) = plan.start_profile(paths, true).await?;
+                let (config, process) = plan.start_on(paths, true, ordinary).await?;
                 Ok((config, ManagedEngine::Llama(Box::new(process))))
             }
         }
@@ -214,6 +228,7 @@ impl Managed {
             return Ok(SwapEnd::Unchanged);
         }
         let restore = routes.temporary_window();
+        let ordinary = routes.gpus.ordinary();
         let Some(process) = self.process.as_mut() else {
             if restore {
                 // The temporary worker exited on its own. Its route
@@ -267,7 +282,20 @@ impl Managed {
         let request = match pending {
             Some(waiting) if waiting.reply.is_closed() => return Ok(SwapEnd::Unchanged),
             Some(waiting) => {
-                if !self.plan.still_valid(paths).await {
+                // A GPU switch can make the ordinary profile sufficient.
+                if routes.serves_full_window(&waiting.model) {
+                    let route = routes.route_current(
+                        waiting.session,
+                        waiting.run,
+                        waiting.private,
+                        &waiting.model,
+                        Some(FULL_CONTEXT_TOKENS),
+                        waiting.claim,
+                    );
+                    let _ = waiting.reply.send(route.into());
+                    return Ok(SwapEnd::Unchanged);
+                }
+                if !self.plan.still_valid(paths, ordinary.as_ref()).await {
                     routes.windows.stale.store(true, Ordering::Release);
                 }
                 if !routes.offers_full_window(&waiting.model) {
@@ -299,11 +327,11 @@ impl Managed {
         self.process = None;
         if routes.swap_stop_requested() {
             routes.revoke();
-            self.relaunch_pending = true;
+            self.relaunch_pending = Some(Relaunch::Saved);
             return Ok(SwapEnd::Stopped);
         }
         if let Some(request) = request.filter(|request| !request.reply.is_closed()) {
-            match self.plan.launch_full(paths).await {
+            match self.plan.launch_full(paths, ordinary.as_ref()).await {
                 Ok((mut config, process)) => {
                     self.process = Some(process);
                     let capacity = Arc::new(GenerationCapacity::new(&config));
@@ -342,14 +370,21 @@ impl Managed {
         let routes = self.routes.clone();
         if routes.swap_stop_requested() {
             routes.revoke();
-            self.relaunch_pending = true;
+            self.relaunch_pending = Some(Relaunch::Saved);
             return Ok(SwapEnd::Stopped);
         }
-        if let Err(error) = self.relaunch(paths).await {
-            // No request may fall through to the previous endpoint.
-            routes.revoke();
-            self.show_next_capacity(paths).await;
-            return Err(error);
+        match self.restore_gpus(paths).await {
+            Err(error) => {
+                // A double GPU failure already revoked the routes and
+                // recorded why the engine stopped.
+                if !routes.gpus.failed_stopped() {
+                    routes.revoke();
+                }
+                self.show_next_capacity(paths).await;
+                return Err(error);
+            }
+            Ok(end @ (SwapEnd::Stopped | SwapEnd::Reverted)) => return Ok(end),
+            Ok(_) => {}
         }
         Ok(if restore {
             SwapEnd::WindowChanged
