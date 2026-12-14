@@ -243,8 +243,12 @@ fn canonical_future(path: &Path) -> ServiceResult<PathBuf> {
 }
 
 pub(super) fn lock(layout: &Layout) -> ServiceResult<OperationLock> {
-    owned_directory(&layout.directory, true)?;
-    let path = layout.directory.join("operation.lock");
+    lock_directory(&layout.directory)
+}
+
+pub(super) fn lock_directory(directory: &Path) -> ServiceResult<OperationLock> {
+    owned_directory(directory, true)?;
+    let path = directory.join("operation.lock");
     private_if_present(&path)?;
     let file = OpenOptions::new()
         .read(true)
@@ -278,7 +282,7 @@ pub(super) fn lock(layout: &Layout) -> ServiceResult<OperationLock> {
         file.set_len(LOCK_MARKER.len() as u64)?;
     }
     file.sync_all()?;
-    File::open(&layout.directory)?.sync_all()?;
+    File::open(directory)?.sync_all()?;
     Ok(guard)
 }
 

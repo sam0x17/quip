@@ -533,7 +533,17 @@ fn report_service(report: &mut Report, service: Result<ServiceStatus, (Status, S
         ManagerState::Restarting => "restarting",
         ManagerState::Unloaded => "unloaded",
     };
-    let (status, detail) = if service.pending.is_some() {
+    let (status, detail) = if service.pending.as_deref() == Some("awaiting_activation") {
+        let advice = quip_runtime::daemon_state::DaemonTransition::AwaitingActivation.advice();
+        (
+            Status::Notice,
+            format!(
+                "Service generation {} is {state}. {}.",
+                service.generation,
+                sentence(advice)
+            ),
+        )
+    } else if service.pending.is_some() {
         (
             Status::Notice,
             format!(
@@ -1437,6 +1447,45 @@ mod tests {
         assert_eq!(
             detail,
             "Settings were saved by a newer Quip; restart the daemon to use them."
+        );
+    }
+
+    #[test]
+    fn doctor_explains_who_can_finish_a_published_update() {
+        let mut report = Report {
+            version: "test",
+            commit: "unknown",
+            os: "linux",
+            architecture: "x86_64",
+            checks: Vec::new(),
+        };
+        let mut service = ServiceStatus {
+            service_id: "test".into(),
+            platform: quip_runtime::service::ServicePlatform::Systemd,
+            registration: "/private/unit".into(),
+            installed: true,
+            executable: Some("/private/executable".into()),
+            previous_executable: None,
+            enabled: true,
+            inhibited: true,
+            manager_state: ManagerState::Stopped,
+            generation: 2,
+            pending: Some("awaiting_activation".into()),
+            daemon: None,
+        };
+        assert!(report_service(&mut report, Ok(service.clone())));
+        let check = &report.checks[0];
+        assert_eq!(check.status, Status::Notice);
+        assert!(check.detail.contains("generation 2 is stopped"));
+        assert!(check.detail.contains("awaiting activation"));
+        assert!(check.detail.contains("original approval and proof"));
+        assert!(check.detail.contains("--activate-drained"));
+        assert!(!check.detail.contains("private"));
+        service.pending = Some("updating".into());
+        assert!(report_service(&mut report, Ok(service)));
+        assert_eq!(
+            report.checks[1].detail,
+            "Service generation 2 has a pending operation."
         );
     }
 

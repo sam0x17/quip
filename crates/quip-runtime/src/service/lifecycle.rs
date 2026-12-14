@@ -171,6 +171,12 @@ impl ServiceManager {
                                 check_enabled(&view, manifest)?;
                             }
                             require_manager_pid(&view, &status.identity)?;
+                            #[cfg(test)]
+                            if keep_enabled && update::handover::ACTIVATE_AT.get() == 3 {
+                                return Err(ServiceError::Degraded(
+                                    "interrupted before recording activation".into(),
+                                ));
+                            }
                             manifest.pending = None;
                             manifest.operation_before = None;
                             ownership::save(layout, manifest)?;

@@ -23,10 +23,11 @@ pub use linger::{ENABLE_LINGER_COMMAND, Linger, SHOW_LINGER_COMMAND, linger};
 pub use runner::{
     CommandFuture, CommandOutput, CommandRunner, ManagerCommand, SystemCommandRunner,
 };
-pub(crate) use update::handover::migration_entry;
+pub(crate) use update::guard_queue_write;
 pub use update::handover::{
     DrainAction, DrainRecovery, DrainRequest, DrainResponse, DrainUnpin, RecoveryKind,
 };
+pub(crate) use update::handover::{migration_entry, settings_reserved};
 
 use crate::RuntimePaths;
 #[cfg(test)]
@@ -621,7 +622,9 @@ pub fn verify_managed_start(
         && manifest.current.enabled
         && !manifest.current.inhibited
         && !cutover::is_rolling_back(&layout)?
-        && matches!(manifest.pending.as_deref(), None | Some("starting")))
+        && matches!(manifest.pending.as_deref(), None | Some("starting"))
+        && !(manifest.identity.platform == ServicePlatform::Systemd
+            && update::handover::hold_managed_start(paths, &manifest)?))
 }
 
 fn recovery_registration(

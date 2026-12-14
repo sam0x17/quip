@@ -209,6 +209,7 @@ fn process_image(path: &Path, digest: &str, pid: u32) -> ServiceResult<()> {
 std::thread_local! {
     pub(super) static EXPIRE_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static RECOVERY_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    pub(in crate::service) static ACTIVATE_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static CANCEL_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static FAIL_SETTINGS_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -222,6 +223,137 @@ fn queue_error(error: UpdateQueueError) -> ServiceError {
         UpdateQueueError::Busy => ServiceError::Busy(error.to_string()),
         _ => ServiceError::Degraded(error.to_string()),
     }
+}
+
+/// A new reservation can already forbid ordinary rollback while the
+/// original Restoring marker is still on disk. No installer lock here.
+pub(super) fn rollback_reserved(paths: &RuntimePaths) -> ServiceResult<bool> {
+    UpdateQueue::open(paths)
+        .map_err(queue_error)?
+        .ok_or_else(mismatch)?
+        .reserved()
+        .map_err(queue_error)
+}
+
+/// Exit cleanly on a superseded drain before opening the journal. An
+/// error exit here would make systemd keep scheduling a fresh attempt.
+/// This read never retires a decision or authorizes a new generation.
+pub(in crate::service) fn hold_managed_start(
+    paths: &RuntimePaths,
+    owner: &Manifest,
+) -> ServiceResult<bool> {
+    let Some(update) = ownership::read_update_in(&paths.config.join("service"))? else {
+        return Ok(false);
+    };
+    if update.phase == Phase::Restoring {
+        return rollback_reserved(paths);
+    }
+    let Phase::Drain(drain) = &update.phase else {
+        return Ok(false);
+    };
+    let prior = if owner == &update.before && matches!(drain.step, Step::Install | Step::Cancelling)
+    {
+        &drain.settings
+    } else if drain.step == Step::Starting && update.is_candidate(owner)? {
+        drain.target()
+    } else {
+        return Err(mismatch());
+    };
+    let saved = SettingsStore::open(&paths.config)
+        .and_then(|store| store.load())
+        .map_err(setup::settings_error)?;
+    if saved.stamp == *prior {
+        return Ok(false);
+    }
+    let active = generation_digest(&owner.current.executable).ok_or_else(mismatch)?;
+    if saved.stamp.revision <= prior.revision
+        || !UpdateQueue::open(paths)
+            .map_err(queue_error)?
+            .ok_or_else(mismatch)?
+            .drain_matches(
+                drain.approval,
+                &drain.sha256,
+                &drain.install_path,
+                &drain.decision(&update)?,
+                Some(active),
+            )
+            .map_err(queue_error)?
+    {
+        return Err(mismatch());
+    }
+    Ok(true)
+}
+
+/// Ordinary writers call after locking settings. The installer holds that
+/// same lock throughout each decision. Never acquire its queue or service
+/// locks from here. The approved unpin uses SettingsActivation directly.
+pub(crate) fn settings_reserved(config: &Path) -> ServiceResult<bool> {
+    let Some(update) = ownership::read_update_in(&config.join("service"))? else {
+        return Ok(false);
+    };
+    let identity = &update.before.identity;
+    if identity.platform != ServicePlatform::Systemd {
+        return Ok(false);
+    }
+    if identity.config != config {
+        return Err(mismatch());
+    }
+    let paths = RuntimePaths::new(&identity.state, config)?;
+    match update.phase {
+        Phase::Applying => Ok(false),
+        Phase::Restoring => rollback_reserved(&paths),
+        Phase::Drain(drain) => match drain.step {
+            Step::Recovering | Step::Unpinning | Step::Published => Ok(true),
+            // A busy predecessor or a daemon already serving after an
+            // interrupted start must still see permission changes.
+            Step::Install | Step::Cancelling | Step::Starting => {
+                let spec = ServiceSpec {
+                    platform: identity.platform,
+                    home: identity.home.clone(),
+                    executable: update.before.current.executable,
+                    paths,
+                    uid: rustix::process::geteuid().as_raw(),
+                };
+                let layout = ownership::paths(&spec, false)?;
+                if layout.identity != *identity {
+                    return Err(mismatch());
+                }
+                Ok(!active_daemon(&layout)?)
+            }
+        },
+    }
+}
+
+/// A state lock alone could belong to an offline operation. Check the last
+/// applied daemon's image as well. Never wait for the lock, contact the
+/// service manager or start a daemon.
+fn active_daemon(layout: &Layout) -> ServiceResult<bool> {
+    let owner = required(layout)?;
+    if owner.current.inhibited || !owner.current.enabled {
+        return Ok(false);
+    }
+    let identity = &layout.identity;
+    let lock = ownership::open_private(&identity.state.join("daemon.lock"))?;
+    match fs2::FileExt::try_lock_shared(&lock) {
+        Ok(()) => {
+            fs2::FileExt::unlock(&lock)?;
+            return Ok(false);
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        Err(error) => return Err(error.into()),
+    }
+    let Some(applied) = SettingsStore::open(&identity.config)
+        .and_then(|store| store.load_applied(&identity.state))
+        .map_err(setup::settings_error)?
+    else {
+        return Ok(false);
+    };
+    let daemon = applied.daemon;
+    let executable = &owner.current.executable;
+    let digest = generation_digest(executable).ok_or_else(mismatch)?;
+    Ok(daemon.executable == *executable
+        && daemon.service_id.as_deref() == Some(identity.service_id.as_str())
+        && process_image(executable, digest, daemon.pid).is_ok())
 }
 
 fn entry(metadata: &Metadata) -> (u64, u64, i64, i64) {
@@ -345,13 +477,19 @@ impl Drain {
     }
 
     fn verify(&self, layout: &Layout, update: &PendingUpdate) -> ServiceResult<()> {
+        if !self.accepts(&policy(layout)?) {
+            return Err(mismatch());
+        }
+        self.verify_artifacts(layout, update)
+    }
+
+    fn verify_artifacts(&self, layout: &Layout, update: &PendingUpdate) -> ServiceResult<()> {
         verify_candidate(layout, update)?;
         self.check_archive(layout)?;
         if self.pause_sha256.as_ref().is_some_and(|digest| {
             *digest != retry::paused(&update.before.current, self.approval).digest
         }) || layout.generation_executable(&self.sha256) != update.candidate.executable
             || parent_identity(&self.install_path)? != self.directory
-            || !self.accepts(&policy(layout)?)
         {
             return Err(mismatch());
         }
@@ -408,8 +546,8 @@ impl ServiceManager {
         let queue = UpdateQueue::open(&self.spec.paths)
             .map_err(queue_error)?
             .ok_or_else(mismatch)?;
-        let mut claim = if recovery.is_some() {
-            queue.lock_recovery(path)
+        let mut claim = if let Some(recovery) = recovery {
+            queue.lock_recovery(path, recovery.kind == RecoveryKind::Rollback)
         } else {
             queue.lock_drain(approval, digest, path)
         }
@@ -542,10 +680,24 @@ impl ServiceManager {
         let Phase::Drain(drain) = update.phase.clone() else {
             return Err(mismatch());
         };
+        // A serving daemon can accept a permission change after the installer
+        // has exited. The original review may retire a finished operation, but
+        // must never authorize a start, pin edit or publication on new settings.
+        // Before the first marker, only an exact pending reservation
+        // can reconstruct an Install decision for cancellation.
+        let retire = match (action, drain.step) {
+            (DrainAction::Cancel, Step::Install | Step::Cancelling) => {
+                saved.stamp.revision > drain.settings.revision
+            }
+            (DrainAction::Activate, Step::Starting) => {
+                saved.stamp.revision > drain.target().revision
+            }
+            _ => false,
+        };
         if drain.approval != approval
             || (drain.recovery.is_some() && action != DrainAction::Activate)
             || drain.unpin_request() != unpin
-            || !drain.accepts(&saved.stamp)
+            || (!retire && !drain.accepts(&saved.stamp))
             || drain.install_path != path
             || drain.source != running
             || drain.sha256 != digest
@@ -572,7 +724,7 @@ impl ServiceManager {
         if action != DrainAction::Review && expected != Some(proof.as_str()) {
             return Err(mismatch());
         }
-        if unpin.is_some() && action != DrainAction::Cancel {
+        if !retire && unpin.is_some() && action != DrainAction::Cancel {
             let proposed = prepared.as_ref().map_or(&saved, |(_, snapshot)| snapshot);
             if &proposed.stamp != drain.target()
                 || !matches!(&proposed.settings.execution, ExecutionSettings::ManagedLlamaCpp(managed) if managed.context_tokens.is_none())
@@ -622,6 +774,12 @@ impl ServiceManager {
                 if (drain.step == Step::Starting && active == digest)
                     || (drain.step == Step::Cancelling && active == original) => {}
             _ => return Err(mismatch()),
+        }
+        if retire {
+            let status = self
+                .retire_after_edit(&layout, &manifest, &update, &drain, &saved.stamp, &claim)
+                .await?;
+            return Ok(respond(status));
         }
         drain.verify(&layout, &update)?;
         preflight(&self.spec.paths)?;
@@ -774,11 +932,232 @@ impl ServiceManager {
             return Err(mismatch());
         }
         process_image(&update.candidate.executable, digest, identity.pid)?;
+        #[cfg(test)]
+        if ACTIVATE_AT.get() == 1 {
+            return Err(ServiceError::Degraded(
+                "interrupted before closing queue".into(),
+            ));
+        }
         if matches!(claim.state, DrainState::Pending(_)) {
             claim.close(digest).map_err(queue_error)?;
         }
+        #[cfg(test)]
+        if ACTIVATE_AT.get() == 2 {
+            return Err(ServiceError::Degraded(
+                "interrupted after closing queue".into(),
+            ));
+        }
         ownership::remove_update(&layout)?;
         Ok(respond(status))
+    }
+
+    // Only a pre-commit stop can be cancelled. If the installer died
+    // between saving and sending the ticket, consume that generation first.
+    // Otherwise a delayed Prepare could close admission after cancellation.
+    async fn abort_preparation(
+        &self,
+        live: &LifecycleStatus,
+        ticket: &ShutdownTicket,
+    ) -> ServiceResult<()> {
+        let control = self.lifecycle.as_ref().ok_or_else(mismatch)?;
+        let generation = ticket.generation.checked_add(1).ok_or_else(mismatch)?;
+        let phase = |status: &LifecycleStatus| {
+            status
+                .operation
+                .as_ref()
+                .filter(|op| {
+                    status.identity == live.identity
+                        && status.generation == generation
+                        && op.ticket == *ticket
+                })
+                .map(|op| op.phase)
+        };
+        let sent;
+        let observed = if live.generation == ticket.generation
+            && live.admission_open
+            && live.operation.as_ref().is_none_or(|op| {
+                matches!(op.phase, ShutdownPhase::Aborted | ShutdownPhase::Refused)
+            }) {
+            sent = control.prepare(ticket).await?;
+            &sent
+        } else {
+            live
+        };
+        match phase(observed) {
+            Some(ShutdownPhase::Aborted) if observed.admission_open => return Ok(()),
+            // A receipt write may have failed during either preparation or
+            // abort. The daemon alone knows if it attempted a commit. It
+            // refuses an abort in that case, even when the phase is Failed.
+            Some(
+                ShutdownPhase::Refused
+                | ShutdownPhase::Draining
+                | ShutdownPhase::Prepared
+                | ShutdownPhase::Failed,
+            ) => {}
+            _ => return Err(mismatch()),
+        }
+        let reopened = control.abort(ticket).await?;
+        if phase(&reopened) != Some(ShutdownPhase::Aborted) || !reopened.admission_open {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
+    // The settings, queue and service operation locks are held. No startup
+    // or configuration write is permitted here, even if a process exits.
+    async fn retire_after_edit(
+        &self,
+        layout: &Layout,
+        owner: &Manifest,
+        update: &PendingUpdate,
+        drain: &Drain,
+        saved: &SettingsStamp,
+        claim: &crate::update_queue::DrainClaim<'_>,
+    ) -> ServiceResult<ServiceStatus> {
+        let original = drain.step != Step::Starting;
+        let executable = &owner.current.executable;
+        let digest = generation_digest(executable).ok_or_else(mismatch)?;
+        let starting = !original && owner.pending.as_deref() == Some("starting");
+        let ticket = owner.shutdown_ticket.as_ref();
+        let mut settled = owner.clone();
+        if let Some(ticket) = ticket {
+            if drain.step != Step::Install
+                || ticket.force
+                || ticket.instance_id != drain.instance
+                || owner.pending.as_deref() != Some("stopping")
+                || owner.operation_before.as_ref() != Some(&update.before.current)
+            {
+                return Err(mismatch());
+            }
+            settled.shutdown_ticket = None;
+        } else if starting {
+            if owner
+                .operation_before
+                .as_ref()
+                .is_none_or(|prior| prior != &update.candidate && prior != &owner.current)
+            {
+                return Err(mismatch());
+            }
+        } else if owner.pending.is_some() || owner.operation_before.is_some() {
+            return Err(mismatch());
+        }
+        settled.operation_before = None;
+        settled.pending = None;
+        let check = || {
+            drain.verify_artifacts(layout, update)?;
+            if policy(layout)? != *saved
+                || required(layout)? != *owner
+                || owner.current.inhibited
+                || !owner.current.enabled
+            {
+                return Err(mismatch());
+            }
+            if original {
+                if settled != update.before
+                    || entry(&verify_original(
+                        layout,
+                        &owner.current,
+                        &drain.install_path,
+                    )?) != drain.entry
+                {
+                    return Err(mismatch());
+                }
+            } else if !update.is_candidate(owner)? || !drain.published(executable)? {
+                return Err(mismatch());
+            }
+            ownership::check_registration(layout, owner)
+        };
+        check()?;
+        preflight(&self.spec.paths)?;
+        let record = SettingsStore::open(&layout.identity.config)
+            .and_then(|store| store.load_applied(&layout.identity.state))
+            .map_err(setup::settings_error)?
+            .ok_or_else(mismatch)?;
+        let identity = &record.daemon;
+        let prior = if original {
+            &drain.settings
+        } else {
+            drain.target()
+        };
+        // Before the first service marker, systemd may have restarted the
+        // original executable on an edited document. A later live edit can
+        // advance the revision again. Only allow retirement of an untouched
+        // decision. No ticket, start or publication can cross instances.
+        let captured = record.captured.as_ref().ok_or_else(mismatch)?;
+        let restarted = original
+            && ticket.is_none()
+            && identity.instance_id != drain.instance
+            && captured.revision > prior.revision
+            && (captured == saved || captured.revision < saved.revision);
+        if record.has_overrides
+            || (captured != prior && !restarted)
+            || identity.service_id.as_deref() != Some(layout.identity.service_id.as_str())
+            || identity.executable != *executable
+            || identity.state_dir != layout.identity.state
+            || identity.config_dir != layout.identity.config
+            || (!original && identity.instance_id == drain.instance)
+        {
+            return Err(mismatch());
+        }
+        let view = self.inspect_manager(layout, Some(owner)).await?;
+        lifecycle::check_enabled(&view, owner)?;
+        let live = self.live(layout, Some(owner)).await?;
+        let _offline = if let Some(live) = &live {
+            if live.identity != *identity {
+                return Err(mismatch());
+            }
+            require_manager_pid(&view, identity)?;
+            process_image(executable, digest, identity.pid)?;
+            if let Some(ticket) = ticket {
+                if identity.instance_id != ticket.instance_id {
+                    return Err(mismatch());
+                }
+                self.abort_preparation(live, ticket).await?;
+            } else if !live.admission_open
+                || live.operation.as_ref().is_some_and(|op| {
+                    !matches!(op.phase, ShutdownPhase::Aborted | ShutdownPhase::Refused)
+                })
+            {
+                return Err(mismatch());
+            }
+            None
+        } else {
+            if ticket.is_some() {
+                return Err(mismatch());
+            }
+            let lock = crate::StateGuard::acquire(&self.spec.paths)
+                .map_err(|error| ServiceError::Busy(error.to_string()))?;
+            self.require_settled(layout, owner).await?;
+            Some(lock)
+        };
+        let mut status = self.status_from(layout, owner).await?;
+        if !status.enabled
+            || status.daemon.as_ref() != live.as_ref().map(|s| &s.identity)
+            || (live.is_none() && status.manager_state != ManagerState::Stopped)
+        {
+            return Err(mismatch());
+        }
+        check()?;
+        applied(layout, identity, captured)?;
+        if settled != *owner {
+            // Finish recording readiness or a verified abort before queue
+            // closure. An interrupted retry can then use the clean owner.
+            ownership::save(layout, &settled)?;
+            status.pending = None;
+        }
+        if drain.step == Step::Install {
+            let mut retiring = update.clone();
+            retiring.phase = Phase::Drain(Box::new(Drain {
+                step: Step::Cancelling,
+                ..drain.clone()
+            }));
+            ownership::save_update(layout, &retiring)?;
+        }
+        if matches!(claim.state, DrainState::Pending(_)) {
+            claim.close(digest).map_err(queue_error)?;
+        }
+        ownership::remove_update(layout)?;
+        Ok(status)
     }
 
     async fn publish_drained(
@@ -956,6 +1335,12 @@ pub(crate) fn migration_entry(
     let Some(update) = ownership::read_update_in(&paths.config.join("service"))? else {
         return Ok(false);
     };
+    if update.phase == Phase::Restoring
+        && update.before.identity.platform == ServicePlatform::Systemd
+        && rollback_reserved(paths)?
+    {
+        return Err(mismatch());
+    }
     let Phase::Drain(drain) = &update.phase else {
         return Ok(false);
     };

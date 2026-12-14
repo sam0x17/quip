@@ -5,7 +5,7 @@
 
 use super::{App, retry::INTERRUPT_KEY_LABEL};
 use crate::network::ConnectionView;
-use quip_runtime::daemon_state::elapsed_label;
+use quip_runtime::daemon_state::{DaemonTransition, elapsed_label};
 use quip_types::{RunLease, TURN_WAIT_GRACE_MS, TurnPreview, TurnWait};
 use std::{mem::Discriminant, time::Duration};
 
@@ -26,6 +26,9 @@ impl App {
     /// unavailable, and the status line says what to do.
     pub(super) fn connection_progress(&self) -> Option<(&'static str, String)> {
         let view: &ConnectionView = self.connection.as_ref()?;
+        if view.transition == DaemonTransition::AwaitingActivation {
+            return Some(("warning", view.label()));
+        }
         let elapsed = self.since(view.since_ms);
         let waited = Duration::from_millis(self.clock.now_ms().saturating_sub(view.since_ms));
         if !view.draining && waited >= view.transition.patience() {
@@ -116,7 +119,6 @@ mod tests {
     use super::super::render::Clock;
     use super::*;
     use crate::network::Update;
-    use quip_runtime::daemon_state::DaemonTransition;
     use quip_types::*;
 
     const NOW: u64 = 1_800_000_000_000;
@@ -194,6 +196,16 @@ mod tests {
         );
         app.update(Update::Connection(None));
         assert_eq!(app.connection_progress(), None);
+    }
+
+    #[test]
+    fn a_published_update_names_the_operator_until_activation_begins() {
+        let mut app = app();
+        app.update(outage(DaemonTransition::AwaitingActivation, 0));
+        assert!(document(&mut app).contains("Awaiting activation by the approving operator"));
+        app.update(outage(DaemonTransition::Updating { revision: None }, 2));
+        let dock = document(&mut app);
+        assert!(dock.contains("Updating Quip") && !dock.contains("Awaiting activation"));
     }
 
     /// The owner's report after the first fix, drawn: Enter during an

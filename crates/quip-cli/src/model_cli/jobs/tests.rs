@@ -21,6 +21,29 @@ const MISMATCH: &str = "protocol 13 is unsupported; daemon uses 12; upgrade clie
                         together; the daemon is older than this client: if Quip was updated, run \
                         `quip restart`";
 
+#[test]
+fn a_published_update_keeps_job_history_but_cannot_start_a_foreground_download() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    std::fs::create_dir_all(paths.config.join("service")).unwrap();
+    std::fs::write(
+        paths.config.join("service/update.json"),
+        r#"{"phase":{"drain":{"step":"published"}}}"#,
+    )
+    .unwrap();
+    let service = Service::new(&paths);
+    let Unanswered::Failed(error) = service.gone(&ModelCommand::Install(request())) else {
+        panic!("a published update requires activation");
+    };
+    assert!(error.to_string().contains("awaiting activation"));
+    assert!(matches!(
+        service.gone(&ModelCommand::Jobs {
+            since_revision: None
+        }),
+        Unanswered::Gone { coming_back: false }
+    ));
+}
+
 /// A service that answers from a script and counts the requests.
 struct Fake {
     replies: VecDeque<std::result::Result<ModelReply, Unanswered>>,

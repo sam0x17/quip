@@ -1,5 +1,5 @@
-//! Two offline decisions after a failed drain. Abandonment cannot publish.
-//! Repair cannot run a predecessor. Neither branch writes the journal.
+//! Offline recovery of a failed drain or ordinary rollback. Abandonment
+//! cannot publish. Repairs cannot run a predecessor or write the journal.
 use super::*;
 
 pub(super) mod retry;
@@ -10,13 +10,28 @@ use crate::{settings::AppliedSettings, update_queue::DrainClaim};
 pub enum RecoveryKind {
     Abandon,
     Repair,
+    /// The predecessor is back in place but cannot reopen the journal.
+    Rollback,
 }
 
 #[derive(Clone, Copy)]
 pub struct DrainRecovery<'a> {
     pub kind: RecoveryKind,
     pub prior: CommandId,
+    /// For rollback recovery this is the failed ordinary candidate's digest.
+    /// Only drained updates have a prior drain proof.
     pub proof: &'a str,
+}
+
+/// An ordinary update carries no drain decision. Archive its exact queue
+/// identity alongside the original service update, without inventing a
+/// shutdown ticket, instance or drain approval.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ordinary {
+    approval: CommandId,
+    launcher: PathBuf,
+    directory: (u64, u64),
 }
 
 /// The recovery reservation binds the complete failed decision and owner,
@@ -25,6 +40,8 @@ pub struct DrainRecovery<'a> {
 #[serde(deny_unknown_fields)]
 struct Archive {
     kind: RecoveryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ordinary: Option<Ordinary>,
     approval: CommandId,
     sha256: String,
     source: PathBuf,
@@ -126,6 +143,18 @@ impl Archive {
                 return Err(mismatch());
             }
             let previous = prior.archive(layout)?;
+            if previous.kind == RecoveryKind::Rollback {
+                // A later repair must not reintroduce the failed ordinary
+                // candidate or the incompatible original generation.
+                if previous.before()? != update.before
+                    || (!known && self.applied != previous.applied)
+                    || layout.generation_executable(&self.sha256)
+                        == previous.update.candidate.executable
+                {
+                    return Err(mismatch());
+                }
+                return Ok(());
+            }
             if previous.kind != RecoveryKind::Repair
                 || previous.update.destination()? != update.before.generation
             {
@@ -146,10 +175,21 @@ impl Archive {
     /// This never normalizes an unrelated or partially published operation.
     fn before(&self) -> ServiceResult<Manifest> {
         let old = &self.update;
-        let drain = self.prior()?;
         let mut expected = old.before.clone();
         match self.kind {
+            RecoveryKind::Rollback => {
+                if self.ordinary.is_none()
+                    || self.closed
+                    || !old.restart
+                    || old.phase != Phase::Restoring
+                    || self.owner != expected
+                {
+                    return Err(mismatch());
+                }
+                Ok(expected)
+            }
             RecoveryKind::Abandon => {
+                let drain = self.prior()?;
                 let ticket = self.owner.shutdown_ticket.as_ref().ok_or_else(mismatch)?;
                 if drain.step != Step::Install
                     || drain.recovery.is_some()
@@ -178,6 +218,7 @@ impl Archive {
                 Ok(old.before.clone())
             }
             RecoveryKind::Repair => {
+                let drain = self.prior()?;
                 if drain.step != Step::Starting || self.source == drain.source {
                     return Err(mismatch());
                 }
@@ -206,7 +247,24 @@ impl Archive {
         manager: &ServiceManager,
         layout: &Layout,
     ) -> ServiceResult<PendingUpdate> {
-        let prior = self.prior()?;
+        let (stamp, install_path, directory, instance) = match (&self.ordinary, self.kind) {
+            (Some(record), RecoveryKind::Rollback) => (
+                record.approval,
+                record.launcher.clone(),
+                record.directory,
+                self.applied.daemon.instance_id,
+            ),
+            (None, RecoveryKind::Abandon | RecoveryKind::Repair) => {
+                let prior = self.prior()?;
+                (
+                    prior.approval,
+                    prior.install_path.clone(),
+                    prior.directory,
+                    prior.instance,
+                )
+            }
+            _ => return Err(mismatch()),
+        };
         let executable = layout.generation_executable(&self.sha256);
         let contents = manager.render(layout, &executable)?;
         let update = PendingUpdate {
@@ -227,12 +285,14 @@ impl Archive {
                 sha256: self.sha256.clone(),
                 source: self.source.clone(),
                 entry: self.entry,
-                stamp: Some(prior.approval),
+                stamp: Some(stamp),
+                install_path,
+                directory,
+                instance,
                 settings: policy(layout)?,
                 unpin: None,
                 recovery: Some(ownership::hash(&serde_json::to_vec(self)?)),
                 pause_sha256: self.pause_sha256.clone(),
-                ..prior.clone()
             })),
         };
         update.validate(manager, layout)?;
@@ -265,7 +325,7 @@ impl ServiceManager {
             expected,
             ..
         } = request;
-        let repair = recovery.kind == RecoveryKind::Repair;
+        let repair = recovery.kind != RecoveryKind::Abandon;
         let source = &self.spec.executable;
         let control = self.lifecycle.as_ref().ok_or_else(mismatch)?;
         let offline = crate::StateGuard::acquire(&self.spec.paths)
@@ -292,6 +352,15 @@ impl ServiceManager {
             Ok(bytes) => serde_json::from_slice::<Archive>(&bytes)?,
             Err(ServiceError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Archive {
                 kind: recovery.kind,
+                ordinary: if recovery.kind == RecoveryKind::Rollback {
+                    Some(Ordinary {
+                        approval: recovery.prior,
+                        launcher: launcher.into(),
+                        directory: parent_identity(launcher)?,
+                    })
+                } else {
+                    None
+                },
                 approval,
                 sha256: digest.into(),
                 source: source.clone(),
@@ -311,36 +380,82 @@ impl ServiceManager {
         };
         let old = &archive.update;
         old.validate(self, layout)?;
-        let prior = archive.prior()?;
-        let original = prior.decision(old)?;
         if archive.kind != recovery.kind
             || archive.approval != approval
             || approval == recovery.prior
-            || Some(approval) == prior.stamp
             || archive.sha256 != digest
             || archive.source != *source
             || archive.applied != applied
             || archive.journal != journal
             || archive.receipt.as_ref() != receipt
-            || prior.approval != recovery.prior
-            || prior.install_path != launcher
-            || ownership::hash(original.as_bytes()) != recovery.proof
-            || old.restart
             || !old.before.current.enabled
             || old.before.current.inhibited
             || self.render(layout, &old.before.current.executable)? != old.before.current.contents
         {
             return Err(mismatch());
         }
-        prior.verify(layout, old)?;
-        archive.check_history(layout)?;
-        ownership::verify_recovery_cli(&prior.source, &prior.sha256)?;
         let predecessor = generation_digest(&old.before.current.executable).ok_or_else(mismatch)?;
         if ownership::verify_staged_executable(layout, predecessor)?
             != old.before.current.executable
         {
             return Err(mismatch());
         }
+        let previous_claim = if recovery.kind == RecoveryKind::Rollback {
+            let ordinary = archive.ordinary.as_ref().ok_or_else(mismatch)?;
+            let failed = generation_digest(&old.candidate.executable).ok_or_else(mismatch)?;
+            let daemon = &applied.daemon;
+            if ordinary.approval != recovery.prior
+                || ordinary.launcher != launcher
+                || ordinary.directory != parent_identity(launcher)?
+                || failed != recovery.proof
+                || digest == failed
+                || digest == predecessor
+                || applied.has_overrides
+                || applied.captured.as_ref() != Some(&policy(layout)?)
+                || daemon.service_id.as_deref() != Some(layout.identity.service_id.as_str())
+                || daemon.state_dir != layout.identity.state
+                || daemon.config_dir != layout.identity.config
+                || (daemon.executable != old.before.current.executable
+                    && daemon.executable != old.candidate.executable)
+            {
+                return Err(mismatch());
+            }
+            verify_candidate(layout, old)?;
+            claim.matches_approval(recovery.prior, failed)
+                && matches!(claim.state, DrainState::Ordinary)
+        } else {
+            let prior = archive.prior()?;
+            let original = prior.decision(old)?;
+            if old.restart
+                || Some(approval) == prior.stamp
+                || prior.approval != recovery.prior
+                || prior.install_path != launcher
+                || ownership::hash(original.as_bytes()) != recovery.proof
+            {
+                return Err(mismatch());
+            }
+            // Only an offline abandonment of a pre-commit stop can
+            // supersede an edited policy. The old decision and applied
+            // history still have to match. The replacement proof binds
+            // the saved document and can only leave the owner inhibited.
+            if recovery.kind == RecoveryKind::Abandon
+                && archive.owner.pending.as_deref() == Some("stopping")
+                && !archive.owner.current.inhibited
+                && policy(layout)?.revision > prior.settings.revision
+            {
+                prior.verify_artifacts(layout, old)?;
+            } else {
+                prior.verify(layout, old)?;
+            }
+            archive.check_history(layout)?;
+            ownership::verify_recovery_cli(&prior.source, &prior.sha256)?;
+            claim.matches_approval(prior.approval, &prior.sha256)
+                && match &claim.state {
+                    DrainState::Pending(recorded) => !archive.closed && *recorded == original,
+                    DrainState::Closed(active) => archive.closed && *active == prior.sha256,
+                    DrainState::Fresh(_) | DrainState::Ordinary => false,
+                }
+        };
         let next = archive.replacement(self, layout)?;
         let Phase::Drain(mut drain) = next.phase.clone() else {
             return Err(mismatch());
@@ -358,12 +473,6 @@ impl ServiceManager {
             step: Step::Published,
             ..(*drain).clone()
         }));
-        let previous_claim = claim.matches_approval(prior.approval, &prior.sha256)
-            && match &claim.state {
-                DrainState::Pending(recorded) => !archive.closed && *recorded == original,
-                DrainState::Closed(active) => archive.closed && *active == prior.sha256,
-                DrainState::Fresh(_) => false,
-            };
         let transferred = claim.matches_approval(approval, digest)
             && matches!(&claim.state, DrainState::Pending(recorded) if *recorded == decision);
         let retired = !repair
@@ -427,7 +536,8 @@ impl ServiceManager {
             }
         } else if marker == published
             || entry(&verify_original(layout, &next.before.current, launcher)?) != archive.entry
-            || (repair && !prior.published(&old.candidate.executable)?)
+            || (recovery.kind == RecoveryKind::Repair
+                && !archive.prior()?.published(&old.candidate.executable)?)
         {
             return Err(mismatch());
         }
@@ -452,7 +562,7 @@ impl ServiceManager {
             drain_proof: proof.clone(),
             recovery_proof: Some(proof.clone()),
             pause_sha256: drain.pause_sha256.clone(),
-            prior_stamp: Some(prior.approval),
+            prior_stamp: Some(recovery.prior),
             settings_before: drain.settings.clone(),
             settings_target: drain.settings.clone(),
             unpin_context: None,

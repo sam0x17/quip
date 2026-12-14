@@ -7,7 +7,7 @@
 
 use super::super::{
     MAX_SETTINGS_BYTES, SETTINGS_SCHEMA_VERSION, Settings, SettingsError, SettingsStore,
-    store::{SETTINGS_FILE, SETTINGS_LOCK},
+    store::{SETTINGS_FILE, SETTINGS_LOCK, require_writable},
 };
 use quip_types::{AgentFileAccess, AgentPermissions, AgentSettings};
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
@@ -141,6 +141,7 @@ impl SettingsStore {
             let Some(document) = document else {
                 return Ok(written(previous, false, read.as_deref()));
             };
+            require_writable(&directory)?;
             // An editor that ignores the lock can save between the read and
             // the rename; its save is kept and this one tried again on it.
             let saved = directory.write(SETTINGS_FILE, document.as_bytes(), || {

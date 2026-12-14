@@ -131,10 +131,20 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn gone(&self) -> Unanswered {
+    fn gone(&self, command: &ModelCommand) -> Unanswered {
+        let transition = daemon_transition(self.paths);
+        // Keep offline job listings available. An approved migration must
+        // never send an install down the foreground download fallback.
+        if transition == DaemonTransition::AwaitingActivation
+            && !matches!(command, ModelCommand::Jobs { .. })
+        {
+            return Unanswered::Failed(
+                CliExit::new(ExitCode::Unreachable, transition.advice()).into(),
+            );
+        }
         Unanswered::Gone {
             coming_back: matches!(
-                daemon_transition(self.paths),
+                transition,
                 DaemonTransition::Updating { .. }
                     | DaemonTransition::Restarting
                     | DaemonTransition::Starting
@@ -155,7 +165,7 @@ impl JobService for Service<'_> {
                 Some(client) => client,
                 None => match Client::connect(self.paths).await {
                     Ok(client) => self.client.insert(client),
-                    Err(error) if is_no_daemon(&error) => return Err(self.gone()),
+                    Err(error) if is_no_daemon(&error) => return Err(self.gone(&command)),
                     Err(error) => return Err(Unanswered::Failed(connect_error(self.paths, error))),
                 },
             };
@@ -188,7 +198,7 @@ impl JobService for Service<'_> {
                 },
             }
         }
-        Err(self.gone())
+        Err(self.gone(&command))
     }
 }
 

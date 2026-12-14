@@ -2068,6 +2068,9 @@ switches the executable on PATH after the replacement daemon starts. If you
 interrupt the wait, run `quip update --wait` to continue the queued update.
 Quip finds the installed `quip` command on PATH, including Cargo installations.
 Use `--install-path` to choose a different entry. Queued updates remember that path.
+On systemd, once the service starts applying or restoring an update, retry
+with `quip update --wait` without `--from-binary`. Quip keeps the queued
+approval, digest and launcher until that transaction finishes.
 
 When the activated daemon runs an automatic context without a measurement,
 `quip update` prints the conservative ceiling and the compaction it causes on
@@ -2077,6 +2080,185 @@ terminal, so a redirected status stays JSON. The update's exit status stays
 0 whatever the probe does. While `quip engine stop` keeps the engine stopped,
 it offers no probe and says why. Automatic updates print nothing; the
 terminal chat names the ceiling instead.
+
+### Explicit service migration on Linux
+
+Use this procedure for an approved systemd user service migration when the
+new daemon may write a journal its predecessor cannot open. Automatic
+updates keep their existing behavior. Preserve the journal and any later
+writes throughout the migration. After activation begins, recovery proceeds
+with a compatible build. Do not roll back the journal or run the old daemon.
+
+Start with a healthy, enabled service running the saved settings without
+overrides. Let work and probes finish, stop the engine with `quip engine
+stop` and keep it stopped. Confirm the launcher names the installed build.
+Keep other updates and settings changes out of this window. The installer
+can reload the **whole systemd user manager**, including changes to other
+units on disk. When systemd is between retries it may temporarily pause
+restarts of the exact reviewed unit, reload the manager and restore the unit.
+The review includes the temporary unit's `pause_sha256`.
+
+Run each command from the verified candidate at a fixed absolute path
+outside the launcher and generation store. Use a private copy owned by the
+service user with mode 0700 and one link. Keep it there, unchanged, through
+activation and any recovery. Use the same state and config directories
+throughout. In these Bash examples `$candidate` is that copy, `$digest` its
+approved lowercase SHA-256, `$launcher` the absolute PATH entry and `$id` a
+fresh approval UUID. Keep the review and proofs private. Manual staging
+does not record a Git revision.
+
+```bash
+update=( "$candidate" update --from-binary "$candidate" --sha256 "$digest" --install-path "$launcher" )
+"${update[@]}" --review-drained "$id"
+```
+
+Check the running instance, launcher, settings stamps and candidate against
+the approved change. To remove an existing managed llama.cpp context pin
+as part of the migration, include `--unpin-context TOKENS --expected-revision
+REVISION --expected-digest SETTINGS_SHA256` in the array **before review**.
+Keep those original values for install, activation, cancellation and retries,
+even after the settings change. The settings digest covers the exact file.
+
+Set `$proof` to the reviewed `drain_proof`. Install when ready to stop the
+daemon. This replaces the service registration and launcher and leaves
+startup inhibited.
+
+```bash
+"${update[@]}" --install-drained "$id" --drain-proof "$proof"
+```
+
+Verify `pending` is `awaiting_activation`, the daemon is stopped and the
+service remains enabled and inhibited. Check the launcher and settings.
+Only the operator holding the approval and proof can now start the new
+daemon and authorize journal migration. Run the next command separately.
+
+```bash
+"${update[@]}" --activate-drained "$id" --drain-proof "$proof"
+```
+
+Verify `quip daemon status` shows the approved generation running, no pending
+operation and startup allowed. Check the settings and journal before
+resuming inference. If a command was interrupted, inspect status before
+retrying. If systemd is still settling, wait until it has no pending job
+or retry and repeat the same command with the same approval and proof.
+Keep the service files intact. An untouched drain with a healthy original
+daemon and no shutdown ticket can be cancelled with `--cancel-drained "$id"
+--drain-proof "$proof"`.
+
+A live permission edit can advance the settings revision while a busy
+daemon is still serving or after the new daemon reached readiness.
+Keep the newer settings. If the updater exited, use the original approval
+and proof to finish the interrupted operation.
+
+- Before installation, use `--cancel-drained`. The reservation may exist
+  even if the installer exited before writing the service marker. A
+  restarted original executable can have loaded a newer revision in
+  that interval. Cancellation checks the registered generation and its
+  applied settings. For a pending shutdown, Quip must verify the original
+  live daemon and its exact nonforced ticket, cancel preparation and
+  confirm open admission. If writing a receipt failed, resolve the
+  storage error and repeat cancellation with the same proof. The daemon
+  refuses cancellation once it has attempted a commit.
+  If that daemon is gone or shutdown may have committed, preserve the
+  records for offline review.
+- After activation reached readiness, repeat `--activate-drained`. Quip
+  checks the applied startup settings, executable, registration, launcher
+  and journal. It can finish recording startup and close the queue
+  without changing settings or launching another process.
+- If the daemon has exited, verify that systemd has settled. This version
+  exits cleanly on a managed restart when it confirms a superseded drain.
+  An older daemon may keep retrying. If a retry persists, keep the
+  reservation and service files for review. Quip leaves a stopped service
+  stopped. Check status before starting it separately.
+
+The earlier approval cannot publish a replacement or start a daemon
+on edited settings.
+
+#### Offline recovery
+
+Recovery needs a separate decision with a fresh UUID. Preserve the previous
+candidate and proof. Confirm no daemon owns the journal. Choose one action
+for both review and recovery, with the previous approval ID as its argument.
+
+- `--abandon-drain "$id"` handles an unresolved shutdown ticket before
+  publication when a matching stopped receipt is missing. Run the original
+  candidate with its digest. If the original daemon exited after a live
+  edit during shutdown preparation, check the saved settings and their
+  stamp in the fresh review. A further edit invalidates that review.
+  The previous generation stays inhibited.
+- `--repair-drain "$id"` replaces a generation that repeatedly failed during
+  activation. Run a different, verified, journal-compatible private executable
+  at a new path, with its own digest. Retain both executables during repair.
+
+The example shows repair. For abandonment use the original candidate and
+digest and change `action` to `--abandon-drain`. Omit all unpin arguments.
+Keep `$proof` as the failed decision's proof and set `$new_id` to the fresh UUID.
+
+```bash
+recovery=( "$repair" update --from-binary "$repair" --sha256 "$repair_digest" --install-path "$launcher" )
+action=--repair-drain
+"${recovery[@]}" --review-recovery "$new_id" "$action" "$id" --drain-proof "$proof"
+```
+
+Review the new decision and save its `recovery_proof` as `$new_proof`.
+Use **both** proofs to apply it.
+
+```bash
+"${recovery[@]}" --recover-drained "$new_id" "$action" "$id" --drain-proof "$proof" --recovery-proof "$new_proof"
+```
+
+Abandonment ends here. For repair, repeat the publication checks above.
+When ready to activate the repaired generation, use the new approval ID and
+pass the new proof as `--drain-proof`.
+
+```bash
+"${recovery[@]}" --activate-drained "$new_id" --drain-proof "$new_proof"
+```
+
+#### When an ordinary rollback cannot start the old daemon
+
+Use `--repair-rollback` only if an ordinary systemd update restored its
+previous enabled registration and the previous daemon repeatedly fails to
+open the migrated journal. Confirm that incompatibility on a separate,
+consistent SQLite backup including WAL commits. Preserve the live journal,
+both executables, settings and all service and queue records. A transient
+startup failure calls for an ordinary retry.
+
+Check that the daemon is down and the engine is inhibited. The original
+version-2 queue must still be pending at its recorded launcher. Its
+`latest.id` and `latest.sha256` are `$old_id` and `$failed` below. Confirm them
+against the original approval and failed executable. The applied startup
+record must match the current settings with no overrides. Even an earlier
+live edit can leave an older startup stamp and prevent this repair.
+Preserve the edit and seek a separate recovery decision if the stamps differ.
+
+Use a third, verified, compatible executable as `$repair` under the same
+private-copy rules above. Choose a fresh UUID for `$new_id`. Keep other
+installers and writers away throughout. Older executables and hand edits
+can bypass the safeguards. Quip refuses conflicting saves while the
+offline repair holds the settings for activation.
+
+```bash
+recovery=( "$repair" update --from-binary "$repair" --sha256 "$repair_digest" --install-path "$launcher" )
+rollback=( --repair-rollback "$old_id" --failed-sha256 "$failed" )
+"${recovery[@]}" "${rollback[@]}" --review-recovery "$new_id"
+```
+
+Check the recorded service, launcher, settings and candidate. Save the
+reviewed `recovery_proof` as `$new_proof` and authorize publication separately.
+Repeat this exact publication command if interrupted.
+
+```bash
+"${recovery[@]}" "${rollback[@]}" --publish-recovery "$new_id" --recovery-proof "$new_proof"
+```
+
+Verify `awaiting_activation`, the enabled, stopped and inhibited service,
+the new launcher and unchanged settings and journal. When ready to allow
+startup and any forward migration, activate and verify as above.
+
+```bash
+"${recovery[@]}" --activate-drained "$new_id" --drain-proof "$new_proof"
+```
 
 ### Updates, restarts and queued turns
 
@@ -2095,7 +2277,8 @@ The service's tests pin the fields read
 
 | Records say | Shown as | Waits for |
 | --- | --- | --- |
-| `update.json` exists | `Updating Quip to 1e0240e8`, from the candidate's `source-update-<sha256>.rev`, or `Updating Quip` | 150 s |
+| explicit migration published and awaiting activation | `Awaiting activation by the approving operator` | no wait |
+| any other `update.json` | `Updating Quip to 1e0240e8`, from the candidate's `source-update-<sha256>.rev`, or `Updating Quip` | 150 s |
 | a `pending` step, or an activation record | `Restarting the daemon` | 150 s |
 | installed and enabled | `Starting the daemon` | 90 s |
 | installed but stopped | `Reconnecting to the daemon` | 5 s |
@@ -2107,6 +2290,12 @@ hence 150 s. A start can take as long as an engine launch. A stopped service
 gets the moment a restart spends between its stop and its start. A daemon
 that refuses a turn with `daemon admission is closed for shutdown` counts as
 restarting while it drains.
+
+During the pause before explicit activation, new chats report who must
+finish the update. `quip doctor` gives the same advice. An open chat keeps
+reconnecting with the operator notice in its progress row. RPC reports
+`stopped` during this pause. The ordinary update wait resumes when the
+operator starts activation.
 
 What a terminal chat shows:
 

@@ -396,17 +396,22 @@ impl Wait {
         if !matches!(trouble, Trouble::Absent { stale: false } | Trouble::Other) {
             self.seen = true;
         }
-        let service = |wait: &mut Self| {
+        let service = |wait: &mut Self, floor: Duration| {
             let state = transition();
-            let patience = state.patience();
+            let patience = if state == DaemonTransition::AwaitingActivation {
+                Duration::ZERO
+            } else {
+                state.patience().max(floor)
+            };
             wait.transition = Some(state);
             patience
         };
         let allowed = match trouble {
             Trouble::Absent { .. } => {
-                service(self).max(if self.seen { ANSWER_WAIT } else { SOCKET_WAIT })
+                let floor = if self.seen { ANSWER_WAIT } else { SOCKET_WAIT };
+                service(self, floor)
             }
-            Trouble::Leaving | Trouble::Outdated => service(self).max(ANSWER_WAIT),
+            Trouble::Leaving | Trouble::Outdated => service(self, ANSWER_WAIT),
             Trouble::Busy | Trouble::Stuck { answered: false } => ANSWER_WAIT,
             // The attempt itself waited the whole answer wait.
             Trouble::Stuck { answered: true } | Trouble::Other => Duration::ZERO,
@@ -636,6 +641,19 @@ mod tests {
             assert!(wait.next_after(seen, Duration::ZERO, none()).is_some());
             assert!(wait.next_after(absent, 19 * second, none()).is_some());
             assert!(wait.next_after(absent, 20 * second, none()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_delivery_can_be_retried_after_operator_activation() {
+        for trouble in [Trouble::Absent { stale: false }, Trouble::Leaving] {
+            let mut wait = Wait::default();
+            let pending = DaemonTransition::AwaitingActivation;
+            assert!(
+                wait.next_after(trouble, Duration::ZERO, state(pending.clone()))
+                    .is_none()
+            );
+            assert_eq!(wait.transition, Some(pending));
         }
     }
 

@@ -193,6 +193,9 @@ impl UpdateQueue {
         let id = if let Some(reused) = reused {
             reused.latest.id
         } else {
+            // A caller can supply an already-staged executable. Check again
+            // before replacing any approval under the queue lock.
+            let _operation = crate::service::guard_queue_write(self.config.path())?;
             let id = CommandId::new();
             self.write(
                 before.as_ref().map(|(bytes, _)| bytes.as_slice()),
@@ -354,6 +357,8 @@ struct Reservation {
 
 pub(crate) enum DrainState {
     Fresh(Option<CommandId>),
+    /// A pending version-2 approval, visible only to rollback repair.
+    Ordinary,
     Pending(String),
     Closed(String),
 }
@@ -368,6 +373,21 @@ pub(crate) struct DrainClaim<'a> {
 }
 
 impl UpdateQueue {
+    /// Lock-free read for the interval after transfer and before updating
+    /// the ordinary service marker. A malformed queue never grants a start.
+    pub(crate) fn reserved(&self) -> Result<bool> {
+        let bytes = self.config.read(RECORD, MAX_RECORD_BYTES)?;
+        if let Some(bytes) = bytes.as_deref()
+            && let Ok(record) = serde_json::from_slice::<Reservation>(bytes)
+        {
+            return match self.drain_snapshot(&record.latest, Some(bytes))? {
+                DrainState::Pending(_) => Ok(true),
+                _ => Err(UpdateQueueError::Stale),
+            };
+        }
+        self.decode(bytes.as_deref()).map(|_| false)
+    }
+
     fn drain_snapshot(&self, approval: &Approval, before: Option<&[u8]>) -> Result<DrainState> {
         if let Some(bytes) = before
             && let Ok(record) = serde_json::from_slice::<Reservation>(bytes)
@@ -421,15 +441,16 @@ impl UpdateQueue {
         })
     }
 
-    /// A recovering installer can find either side of an interrupted
-    /// reservation change. This read selects a key only. Re-read under both
-    /// locks and require the exact authorized decision before writing.
-    pub(crate) fn lock_recovery(&self, path: &Path) -> Result<DrainClaim<'_>> {
+    /// Accept a version-2 queue only for explicit repair of an ordinary
+    /// rollback. After transfer, retries must match the new reservation.
+    pub(crate) fn lock_recovery(&self, path: &Path, ordinary: bool) -> Result<DrainClaim<'_>> {
+        let source = self.try_lock(SOURCE_CHECK_LOCK)?;
+        let lock = self.lock()?;
         let bytes = self
             .config
             .read(RECORD, MAX_RECORD_BYTES)?
             .ok_or(UpdateQueueError::Stale)?;
-        let approval = match serde_json::from_slice::<Reservation>(&bytes) {
+        let mut approval = match serde_json::from_slice::<Reservation>(&bytes) {
             Ok(record) => record.latest,
             Err(_) => {
                 self.decode(Some(&bytes))?
@@ -437,7 +458,27 @@ impl UpdateQueue {
                     .latest
             }
         };
-        self.lock_drain(approval.id, &approval.sha256, path)
+        validate_digest(&approval.sha256)?;
+        let state = if ordinary && let Ok(record) = serde_json::from_slice::<Record>(&bytes) {
+            if record.version != VERSION
+                || !record.pending
+                || approval.install_path.as_deref() != Some(path)
+            {
+                return Err(UpdateQueueError::Stale);
+            }
+            DrainState::Ordinary
+        } else {
+            approval.install_path = Some(path.to_owned());
+            self.drain_snapshot(&approval, Some(&bytes))?
+        };
+        Ok(DrainClaim {
+            _source: source,
+            _lock: lock,
+            queue: self,
+            before: Some(bytes),
+            approval,
+            state,
+        })
     }
 
     // A starting child must never try to take its installer's lock. Only
@@ -459,7 +500,7 @@ impl UpdateQueue {
         Ok(match self.drain_snapshot(&approval, bytes.as_deref())? {
             DrainState::Pending(recorded) => recorded == decision,
             DrainState::Closed(active) => current == Some(active.as_str()),
-            DrainState::Fresh(_) => false,
+            DrainState::Fresh(_) | DrainState::Ordinary => false,
         })
     }
 }
@@ -536,6 +577,7 @@ impl UpdateClaim<'_> {
 
     /// Call only after both the daemon and command on PATH have been updated.
     pub fn complete(self) -> Result<()> {
+        let _operation = crate::service::guard_queue_write(self.queue.config.path())?;
         self.queue.write(
             Some(&self.before),
             Approval {
