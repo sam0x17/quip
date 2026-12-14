@@ -54,6 +54,10 @@ pub(super) struct Manifest {
     pub version: u32,
     pub identity: Identity,
     pub generation: u64,
+    /// Only an explicit drained migration introduces version 2. Older managers
+    /// must reject this record before they can restore a pre-migration binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drained_generation: Option<u64>,
     pub current: Registration,
     pub previous: Option<Registration>,
     pub pending: Option<String>,
@@ -290,8 +294,17 @@ pub(super) fn read(layout: &Layout) -> ServiceResult<Option<Manifest>> {
 }
 
 pub(super) fn validate(layout: &Layout, manifest: &Manifest) -> ServiceResult<()> {
+    let supported = match (manifest.version, manifest.drained_generation) {
+        (1, None) => true,
+        (2, Some(barrier)) => {
+            layout.identity.platform == ServicePlatform::Systemd
+                && (2..=manifest.generation).contains(&barrier)
+                && (barrier != manifest.generation || manifest.previous.is_some())
+        }
+        _ => false,
+    };
     if manifest.application != layout.name.as_str()
-        || manifest.version != 1
+        || !supported
         || manifest.identity != layout.identity
         || manifest.current.digest != hash(manifest.current.contents.as_bytes())
         || manifest
@@ -313,7 +326,11 @@ pub(super) fn validate(layout: &Layout, manifest: &Manifest) -> ServiceResult<()
 }
 
 pub(super) fn read_update(layout: &Layout) -> ServiceResult<Option<update::PendingUpdate>> {
-    let path = layout.directory.join("update.json");
+    read_update_in(&layout.directory)
+}
+
+pub(super) fn read_update_in(directory: &Path) -> ServiceResult<Option<update::PendingUpdate>> {
+    let path = directory.join("update.json");
     let bytes = match read_private(&path, MAX_MANIFEST_BYTES) {
         Ok(bytes) => bytes,
         Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -725,6 +742,62 @@ pub(super) fn verify_staged_executable(layout: &Layout, digest: &str) -> Service
     Ok(path)
 }
 
+/// Recovery uses the running candidate's own journal preflight. Check that a
+/// private copy of the candidate was invoked, including when outside the store.
+pub(super) fn verify_recovery_cli(path: &Path, expected: &str) -> ServiceResult<()> {
+    verify_open_executable(open_private(path)?, expected, None)
+}
+
+pub(super) fn verify_launcher(path: &Path, expected: &str) -> ServiceResult<()> {
+    let file =
+        File::from(rustix::fs::open(path, READ_FLAGS, Mode::empty()).map_err(io::Error::from)?);
+    verify_open_executable(file, expected, None)
+}
+
+/// Compare the open executable we actually hash with the process image.
+/// A replacement at the same pathname must never attest the previous inode.
+pub(super) fn verify_process(path: &Path, digest: &str, pid: u32) -> ServiceResult<()> {
+    let executable = format!("/proc/{pid}/exe");
+    let image = fs::metadata(&executable)?;
+    verify_open_executable(open_private(path)?, digest, Some(&image))?;
+    if !same_contents(&image, &fs::metadata(&executable)?)
+        || !same_contents(&image, &fs::metadata(path)?)
+    {
+        return Err(ServiceError::Ownership(
+            "the running executable changed during verification".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_open_executable(
+    mut file: File,
+    expected: &str,
+    image: Option<&Metadata>,
+) -> ServiceResult<()> {
+    let before = file.metadata()?;
+    if !before.is_file()
+        || before.uid() != rustix::process::geteuid().as_raw()
+        || before.mode() & 0o022 != 0
+    {
+        return Err(ServiceError::Ownership(
+            "untrusted update executable".into(),
+        ));
+    }
+    let (digest, length) = copy_and_hash(&mut file, &mut io::sink())?;
+    if image.is_some_and(|image| image.dev() != before.dev() || image.ino() != before.ino())
+        || before.mode() & 0o111 == 0
+        || digest != expected
+        || length != before.len()
+        || !same_contents(&before, &file.metadata()?)
+    {
+        return Err(ServiceError::Ownership(
+            "the update executable differs from the approved generation".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_digest(digest: &str) -> ServiceResult<()> {
     if digest.len() == 64
         && digest
@@ -863,7 +936,7 @@ fn private_metadata(metadata: &Metadata) -> ServiceResult<()> {
     }
 }
 
-fn open_private(path: &Path) -> ServiceResult<File> {
+pub(super) fn open_private(path: &Path) -> ServiceResult<File> {
     private_if_present(path)?;
     let file =
         File::from(rustix::fs::open(path, READ_FLAGS, Mode::empty()).map_err(io::Error::from)?);
@@ -886,6 +959,30 @@ pub(super) fn read_private(path: &Path, limit: usize) -> ServiceResult<Vec<u8>> 
         ));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static FAIL_SYNC:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+
+pub(super) fn sync_registration(layout: &Layout, manifest: &Manifest) -> ServiceResult<()> {
+    check_registration(layout, manifest)?;
+    let parent = layout
+        .identity
+        .registration
+        .parent()
+        .ok_or_else(|| ServiceError::Invalid("missing unit directory".into()))?;
+    let directory = File::from(
+        rustix::fs::open(parent, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
+            .map_err(io::Error::from)?,
+    );
+    #[cfg(test)]
+    if FAIL_SYNC.replace(false) {
+        return Err(io::Error::other("interrupted registration sync").into());
+    }
+    directory.sync_all()?;
+    Ok(())
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], create_new: bool) -> ServiceResult<()> {
@@ -947,6 +1044,24 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
+#[test]
+fn equal_bytes_at_another_inode_cannot_verify_the_process() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().join("original");
+    let replacement = root.path().join("replacement");
+    for path in [&original, &replacement] {
+        fs::write(path, b"same executable").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let image = fs::metadata(&original).unwrap();
+    let digest = hash(b"same executable");
+    verify_open_executable(open_private(&original).unwrap(), &digest, Some(&image)).unwrap();
+    assert!(
+        verify_open_executable(open_private(&replacement).unwrap(), &digest, Some(&image)).is_err()
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
@@ -977,6 +1092,7 @@ mod tests {
         Manifest {
             application: "strapon".into(),
             version: 1,
+            drained_generation: None,
             identity: layout.identity.clone(),
             generation: 1,
             current: Registration {

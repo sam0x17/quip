@@ -464,8 +464,14 @@ impl SettingsActivation {
     }
 
     pub(crate) fn desired_stamp(&self, setup: &SetupSettings) -> SettingsResult<SettingsStamp> {
+        self.desired_snapshot(setup).map(|snapshot| snapshot.stamp)
+    }
+
+    pub(crate) fn desired_snapshot(
+        &self,
+        setup: &SetupSettings,
+    ) -> SettingsResult<SettingsSnapshot> {
         snapshot_from_document(self.directory.path(), setup.desired.clone())
-            .map(|snapshot| snapshot.stamp)
     }
 
     pub(crate) fn applied(&self, setup: &SetupSettings) -> SettingsResult<bool> {

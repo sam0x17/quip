@@ -654,6 +654,7 @@ mod tests {
         let mut manifest = Manifest {
             application: "strapon".into(),
             version: 1,
+            drained_generation: None,
             identity: layout.identity.clone(),
             generation: 2,
             current: registration("/opt/tools/current/quip"),

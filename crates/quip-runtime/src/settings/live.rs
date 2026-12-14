@@ -39,6 +39,13 @@ pub struct SettingsBaseline {
 }
 
 impl SettingsBaseline {
+    pub(crate) fn unmodified_stamp(&self) -> Option<&SettingsStamp> {
+        self.captured
+            .as_ref()
+            .filter(|saved| saved.settings == self.effective)
+            .map(|saved| &saved.stamp)
+    }
+
     /// `captured` is the snapshot the daemon loaded, if a file existed, and
     /// `effective` the settings it runs with, including overrides. Overrides
     /// change only `[execution]`, so the turn settings come from `effective`.

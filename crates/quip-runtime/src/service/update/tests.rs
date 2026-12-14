@@ -17,13 +17,21 @@ impl Fixture {
     }
 
     async fn with_name(running: bool, name: InstallationName) -> Self {
+        Self::with_platform(running, name, ServicePlatform::Launchd).await
+    }
+
+    async fn with_platform(
+        running: bool,
+        name: InstallationName,
+        platform: ServicePlatform,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path();
         let executable = home.join("executable");
         fs::write(&executable, BEFORE).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let spec = ServiceSpec {
-            platform: ServicePlatform::Launchd,
+            platform,
             executable,
             home: home.to_owned(),
             paths: RuntimePaths::new(home.join("state"), home.join("config")).unwrap(),
@@ -46,6 +54,20 @@ impl Fixture {
         let manager = ServiceManager::new(spec, daemon.clone())
             .unwrap()
             .with_lifecycle(daemon.clone());
+        if platform == ServicePlatform::Systemd {
+            let paths = &manager.spec.paths;
+            for (path, data) in [
+                (
+                    paths.config.join("settings.toml"),
+                    "schema_version = 1\nrevision = 1\nauto_update = false\n[execution]\nmode = \"journal_only\"\n",
+                ),
+                (paths.state.join("inference-engine"), "inhibited-v1\n"),
+            ] {
+                fs::write(&path, data).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            drop(quip_store::Store::open(paths.database()).unwrap());
+        }
         manager.install().await.unwrap();
         if running {
             manager.start().await.unwrap();
@@ -105,6 +127,8 @@ pub(in crate::service) struct FakeState {
     actions: Vec<Action>,
     pub(in crate::service) busy: bool,
     pub(in crate::service) fail_candidate: bool,
+    fail_reload: bool,
+    fail_unpinned_preflight: bool,
     failed_process_polls: usize,
     pid_counter: u32,
 }
@@ -122,7 +146,15 @@ enum Action {
 impl CommandRunner for FakeDaemon {
     fn run(&self, command: ManagerCommand) -> CommandFuture<'_> {
         Box::pin(async move {
-            assert_eq!(command.program, Path::new("/bin/launchctl"));
+            let systemd = self.layout.identity.platform == ServicePlatform::Systemd;
+            assert_eq!(
+                command.program,
+                Path::new(if systemd {
+                    "/usr/bin/systemctl"
+                } else {
+                    "/bin/launchctl"
+                })
+            );
             let mut output = CommandOutput {
                 code: Some(0),
                 stdout: Vec::new(),
@@ -130,8 +162,27 @@ impl CommandRunner for FakeDaemon {
             };
             let mut state = self.state.lock().unwrap();
             let identity = &self.layout.identity;
-            let name = command.arguments[0].to_str().unwrap();
+            let name = command.arguments[usize::from(systemd)].to_str().unwrap();
             match name {
+                "show" => {
+                    let loaded = state.loaded.is_some();
+                    let pid = state.daemon.as_ref().map_or(0, |d| d.identity.pid);
+                    let file = if loaded {
+                        identity.registration.to_string_lossy().into_owned()
+                    } else {
+                        String::new()
+                    };
+                    let load = if loaded { "loaded" } else { "not-found" };
+                    let active = if pid > 0 { "active" } else { "inactive" };
+                    let enabled = if state.enabled { "enabled" } else { "disabled" };
+                    output.stdout=format!("LoadState={load}\nActiveState={active}\nUnitFileState={enabled}\nMainPID={pid}\nControlPID=0\nFragmentPath={file}\nDropInPaths=\nNeedDaemonReload=no\n").into_bytes();
+                }
+                "daemon-reload" => {
+                    state.loaded = ownership::read(&self.layout)?.map(|m| m.current.executable);
+                    if std::mem::take(&mut state.fail_reload) {
+                        output.code = Some(1);
+                    }
+                }
                 "print-disabled" => {
                     let enabled = if state.enabled { "enabled" } else { "disabled" };
                     output.stdout = format!(
@@ -171,7 +222,7 @@ impl CommandRunner for FakeDaemon {
                         state.actions.push(Action::Enabled(enabled));
                     }
                 }
-                "bootstrap" | "kickstart" => {
+                "bootstrap" | "kickstart" | "start" => {
                     assert!(state.enabled);
                     assert!(state.daemon.is_none());
                     assert_eq!(state.loaded.is_none(), name == "bootstrap");
@@ -203,6 +254,21 @@ impl CommandRunner for FakeDaemon {
                             settings: None,
                             goals_paused_at_startup: 0,
                         });
+                        if systemd {
+                            let store =
+                                crate::settings::SettingsStore::open(&identity.config).unwrap();
+                            let snapshot = store.load().unwrap();
+                            let daemon = state.daemon.as_ref().unwrap();
+                            store
+                                .record_applied(
+                                    &identity.state,
+                                    Some(&snapshot),
+                                    &snapshot.settings,
+                                    &daemon.identity,
+                                    crate::now_ms(),
+                                )
+                                .unwrap();
+                        }
                     }
                 }
                 "bootout" => {
@@ -264,7 +330,10 @@ impl LifecycleControl for FakeDaemon {
     fn commit<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
-            assert!(!state.enabled);
+            assert_eq!(
+                state.enabled,
+                self.layout.identity.platform == ServicePlatform::Systemd
+            );
             assert!(!state.busy);
             state.actions.push(Action::Commit(ticket.clone()));
             let mut daemon = state.daemon.take().unwrap();
@@ -626,4 +695,816 @@ async fn clients_read_each_step_of_an_update_from_the_service_records() {
     ownership::save(layout, &manifest).unwrap();
     fixture.manager.stop(false).await.unwrap();
     assert_eq!(daemon_transition(paths), DaemonTransition::Stopped);
+}
+
+async fn drain_fixture() -> (Fixture, CommandId, PathBuf, String) {
+    let fixture =
+        Fixture::with_platform(true, InstallationName::Quip, ServicePlatform::Systemd).await;
+    let path = fixture.daemon.layout.identity.home.join("launcher");
+    fs::write(&path, BEFORE).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.add_candidate();
+    let id = CommandId::new();
+    let proof = drain_call(&fixture, id, &path, DrainAction::Review, None)
+        .await
+        .unwrap()
+        .drain_proof;
+    (fixture, id, path, proof)
+}
+
+async fn drain_call(
+    fixture: &Fixture,
+    id: CommandId,
+    path: &Path,
+    action: DrainAction,
+    expected: Option<&str>,
+) -> ServiceResult<DrainResponse> {
+    request_drain(fixture, id, path, action, expected, None).await
+}
+
+async fn request_drain(
+    fixture: &Fixture,
+    id: CommandId,
+    path: &Path,
+    action: DrainAction,
+    expected: Option<&str>,
+    unpin: Option<DrainUnpin<'_>>,
+) -> ServiceResult<DrainResponse> {
+    let manager = &fixture.manager;
+    let digest = ownership::hash(&fs::read(&manager.spec.executable)?);
+    manager
+        .update_drained_from(
+            DrainRequest {
+                approval: id,
+                digest: &digest,
+                launcher: path,
+                action,
+                expected,
+                unpin,
+            },
+            &manager.spec.executable,
+            |settings| {
+                assert!(unpin.is_some() && action != DrainAction::Cancel);
+                assert!(matches!(&settings.execution,
+                    crate::settings::ExecutionSettings::ManagedLlamaCpp(m) if m.context_tokens.is_none()));
+                let store = crate::settings::SettingsStore::open(&manager.spec.paths.config).unwrap();
+                assert!(store.lock_activation().is_err());
+                if fixture.daemon.state.lock().unwrap().fail_unpinned_preflight {
+                    return Err(ServiceError::Invalid("unavailable unpinned profile".into()));
+                }
+                Ok(())
+            },
+            |candidate, _| {
+                assert!(action == DrainAction::Install);
+                let temp = path.with_extension("link");
+                std::os::unix::fs::symlink(candidate, &temp)?;
+                fs::rename(temp, path)
+            },
+        )
+        .await
+}
+
+async fn migrate(
+    fixture: &Fixture,
+    id: CommandId,
+    path: &Path,
+    proof: &str,
+    activate: bool,
+) -> ServiceResult<ServiceStatus> {
+    let action = if activate {
+        DrainAction::Activate
+    } else {
+        DrainAction::Install
+    };
+    drain_call(fixture, id, path, action, Some(proof))
+        .await
+        .map(|response| response.status)
+}
+
+#[tokio::test]
+async fn drain_preserves_enablement_and_requires_explicit_activation_on_retry() {
+    let (fixture, id, path, proof) = drain_fixture().await;
+    let manager = &fixture.manager;
+    let layout = &fixture.daemon.layout;
+    let queue = crate::update_queue::UpdateQueue::open(&manager.spec.paths)
+        .unwrap()
+        .unwrap();
+    let original = manager.status().await.unwrap().daemon.unwrap();
+    assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    fixture.daemon.state.lock().unwrap().busy = true;
+    assert!(matches!(
+        migrate(&fixture, id, &path, &proof, false).await,
+        Err(ServiceError::Busy(_))
+    ));
+    assert_eq!(
+        manager.status().await.unwrap().daemon,
+        Some(original.clone())
+    );
+    assert!(queue.claim(|_| panic!()).is_err());
+    assert!(manager.update().await.is_err());
+    assert!(
+        migrate(&fixture, CommandId::new(), &path, &proof, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        migrate(&fixture, id, &path.with_extension("wrong"), &proof, false)
+            .await
+            .is_err()
+    );
+    {
+        let mut state = fixture.daemon.state.lock().unwrap();
+        state.busy = false;
+        state.fail_reload = true;
+    }
+    assert!(migrate(&fixture, id, &path, &proof, false).await.is_err());
+    assert_eq!(fixture.manifest().pending.as_deref(), Some("installing"));
+    let state = manager.status().await.unwrap();
+    assert!(state.enabled && state.inhibited && state.daemon.is_none());
+    assert_eq!(fs::read(&path).unwrap(), BEFORE);
+    assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    // The rename already happened. A second sync failure still blocks
+    // reload, publication and clearing the installing flag.
+    for _ in 0..2 {
+        ownership::FAIL_SYNC.set(true);
+        assert!(migrate(&fixture, id, &path, &proof, false).await.is_err());
+        assert!(!ownership::FAIL_SYNC.get());
+        assert_eq!(fixture.manifest().pending.as_deref(), Some("installing"));
+        assert_eq!(fs::read(&path).unwrap(), BEFORE);
+    }
+    let status = migrate(&fixture, id, &path, &proof, false).await.unwrap();
+    assert!(status.enabled && status.inhibited && status.daemon.is_none());
+    assert_eq!(status.pending.as_deref(), Some("awaiting_activation"));
+    assert_eq!(
+        fs::read_link(&path).unwrap(),
+        fixture.manifest().current.executable
+    );
+    assert!(manager.start().await.is_err());
+    assert!(manager.stop(false).await.is_err());
+    assert!(manager.update().await.is_err());
+    {
+        let mut state = fixture.daemon.state.lock().unwrap();
+        state.enabled = false;
+    }
+    assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    {
+        let mut state = fixture.daemon.state.lock().unwrap();
+        assert!(!state.enabled);
+        state.enabled = true;
+        state.fail_candidate = true;
+    }
+    assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    assert_eq!(fixture.manifest().pending.as_deref(), Some("starting"));
+    assert!(migrate(&fixture, id, &path, &proof, false).await.is_err());
+    assert!(manager.update().await.is_err());
+    let transaction = ownership::read_update(layout).unwrap().unwrap();
+    fixture.daemon.state.lock().unwrap().fail_candidate = false;
+    let status = migrate(&fixture, id, &path, &proof, true).await.unwrap();
+    assert!(status.enabled && !status.inhibited && status.pending.is_none());
+    assert_ne!(original, status.daemon.clone().unwrap());
+    assert_eq!(queue.stamp().unwrap(), Some(id));
+    assert!(!queue.has_pending().unwrap());
+    assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    // Crash after completing the queue and before removing the transaction.
+    ownership::save_update(layout, &transaction).unwrap();
+    assert!(manager.stage_update(&ownership::hash(CANDIDATE)).is_err());
+    assert_eq!(
+        migrate(&fixture, id, &path, &proof, true)
+            .await
+            .unwrap()
+            .daemon,
+        status.daemon
+    );
+    assert!(ownership::read_update(layout).unwrap().is_none());
+    // Lose the daemon in the same completion interval. The failed retry
+    // starts from the active candidate flags and must itself remain retryable.
+    ownership::save_update(layout, &transaction).unwrap();
+    {
+        let mut state = fixture.daemon.state.lock().unwrap();
+        state.daemon = None;
+        state.fail_candidate = true;
+    }
+    assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    assert_eq!(fixture.manifest().pending.as_deref(), Some("starting"));
+    fixture.daemon.state.lock().unwrap().fail_candidate = false;
+    let retry = migrate(&fixture, id, &path, &proof, true).await.unwrap();
+    assert!(retry.enabled && !retry.inhibited && retry.daemon != status.daemon);
+    assert!(ownership::read_update(layout).unwrap().is_none());
+    let state = fixture.daemon.state.lock().unwrap();
+    assert!(state.enabled);
+    assert!(state.actions.iter().all(|a| match a {
+        Action::Enabled(_) | Action::Unload => false,
+        Action::Start(bytes) => bytes == CANDIDATE,
+        Action::Commit(t) | Action::Prepare(t) | Action::Abort(t) =>
+            !t.force && t.instance_id == original.instance_id,
+    }));
+}
+
+#[tokio::test]
+async fn publication_failure_cannot_start_the_new_daemon() {
+    let (fixture, id, path, proof) = drain_fixture().await;
+    let manager = &fixture.manager;
+    let layout = &fixture.daemon.layout;
+    let digest = ownership::hash(CANDIDATE);
+    let intent = layout.identity.state.join("inference-engine");
+    fs::write(&intent, b"enabled-v1\n").unwrap();
+    assert!(migrate(&fixture, id, &path, &proof, false).await.is_err());
+    assert!(ownership::read_update(layout).unwrap().is_none());
+    fs::write(&intent, b"inhibited-v1\n").unwrap();
+    for renamed in [false, true] {
+        assert!(
+            manager
+                .update_drained_from(
+                    DrainRequest {
+                        approval: id,
+                        digest: &digest,
+                        launcher: &path,
+                        action: DrainAction::Install,
+                        expected: Some(&proof),
+                        unpin: None,
+                    },
+                    &manager.spec.executable,
+                    |_| panic!("unchanged settings need no unpin"),
+                    |candidate, _| {
+                        assert!(ownership::lock(layout).is_err());
+                        assert!(
+                            crate::update_queue::UpdateQueue::open(&manager.spec.paths)
+                                .unwrap()
+                                .unwrap()
+                                .claim(|_| panic!())
+                                .is_err()
+                        );
+                        if renamed {
+                            fs::remove_file(&path)?;
+                            std::os::unix::fs::symlink(candidate, &path)?;
+                        }
+                        Err(std::io::Error::other("interrupted publication"))
+                    }
+                )
+                .await
+                .is_err()
+        );
+        let status = manager.status().await.unwrap();
+        assert!(status.inhibited && status.enabled && status.daemon.is_none());
+        assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    }
+    migrate(&fixture, id, &path, &proof, false).await.unwrap();
+    let target = fs::read_link(&path).unwrap();
+    fs::write(&target, BEFORE).unwrap();
+    assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    fs::write(&target, CANDIDATE).unwrap();
+    fs::write(&intent, b"enabled-v1\n").unwrap();
+    assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    fs::write(&intent, b"inhibited-v1\n").unwrap();
+    let settings = layout.identity.config.join("settings.toml");
+    let saved = fs::read(&settings).unwrap();
+    fs::write(&settings, [saved.as_slice(), b"\n"].concat()).unwrap();
+    assert!(migrate(&fixture, id, &path, &proof, true).await.is_err());
+    fs::write(&settings, saved).unwrap();
+    assert!(fixture.daemon.state.lock().unwrap().daemon.is_none());
+    migrate(&fixture, id, &path, &proof, true).await.unwrap();
+}
+
+async fn replace_before(fixture: &Fixture) {
+    let manager = &fixture.manager;
+    let layout = &fixture.daemon.layout;
+    fixture.daemon.state.lock().unwrap().daemon = None;
+    manager
+        .activate_manager(layout, &fixture.manifest())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn drained_approval_is_bound_to_the_reviewed_instance_and_directories() {
+    let (fixture, id, path, proof) = drain_fixture().await;
+    let (other, _, other_launcher, _) = drain_fixture().await;
+    assert!(
+        migrate(&other, id, &other_launcher, &proof, false)
+            .await
+            .is_err()
+    );
+    replace_before(&fixture).await;
+    assert!(migrate(&fixture, id, &path, &proof, false).await.is_err());
+    for f in [&fixture, &other] {
+        assert!(ownership::read_update(&f.daemon.layout).unwrap().is_none());
+        assert!(
+            !f.manager
+                .spec
+                .paths
+                .config
+                .join("pending-update.json")
+                .exists()
+        );
+        assert_eq!(f.manifest().generation, 1);
+    }
+}
+
+#[tokio::test]
+async fn drained_install_replay_after_intervening_generation_is_rejected() {
+    let (fixture, id, path, proof) = drain_fixture().await;
+    let source = &fixture.manager.spec.executable;
+    migrate(&fixture, id, &path, &proof, false).await.unwrap();
+    migrate(&fixture, id, &path, &proof, true).await.unwrap();
+    fs::write(source, BEFORE).unwrap();
+    let next = CommandId::new();
+    let second = drain_call(&fixture, next, &path, DrainAction::Review, None)
+        .await
+        .unwrap();
+    assert_eq!(second.prior_stamp, Some(id));
+    migrate(&fixture, next, &path, &second.drain_proof, false)
+        .await
+        .unwrap();
+    migrate(&fixture, next, &path, &second.drain_proof, true)
+        .await
+        .unwrap();
+    let before = fixture.manifest();
+    let live = fixture.manager.status().await.unwrap().daemon;
+    fs::write(source, CANDIDATE).unwrap();
+    for activate in [false, true] {
+        assert!(
+            migrate(&fixture, id, &path, &proof, activate)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(fixture.manifest(), before);
+    assert_eq!(fixture.manager.status().await.unwrap().daemon, live);
+    assert!(
+        ownership::read_update(&fixture.daemon.layout)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn untouched_drain_can_retire_after_restart_and_after_reservation_interruption() {
+    for lost_marker in [false, true] {
+        let (fixture, id, path, proof) = drain_fixture().await;
+        let layout = &fixture.daemon.layout;
+        let manager = &fixture.manager;
+        let before = fixture.manifest();
+        fixture.daemon.state.lock().unwrap().busy = true;
+        assert!(matches!(
+            migrate(&fixture, id, &path, &proof, false).await,
+            Err(ServiceError::Busy(_))
+        ));
+        fixture.daemon.state.lock().unwrap().busy = false;
+        assert_eq!(fixture.manifest(), before);
+        if lost_marker {
+            // Reconstruct the interval after reservation and before saving authority.
+            ownership::remove_update(layout).unwrap();
+        }
+        let queue = crate::update_queue::UpdateQueue::open(&manager.spec.paths)
+            .unwrap()
+            .unwrap();
+        assert!(
+            queue
+                .stage_for_install(None, &ownership::hash(CANDIDATE), Some(&path), |_| panic!())
+                .is_err()
+        );
+        replace_before(&fixture).await;
+        let replacement = manager.status().await.unwrap().daemon;
+        if !lost_marker {
+            assert!(migrate(&fixture, id, &path, &proof, false).await.is_err());
+        }
+        assert!(
+            drain_call(&fixture, id, &path, DrainAction::Cancel, Some("wrong"))
+                .await
+                .is_err()
+        );
+        for boundary in [1, 2] {
+            handover::CANCEL_AT.set(boundary);
+            let result = drain_call(&fixture, id, &path, DrainAction::Cancel, Some(&proof)).await;
+            handover::CANCEL_AT.set(0);
+            assert!(matches!(result, Err(ServiceError::Degraded(_))));
+            assert!(ownership::read_update(layout).unwrap().is_some());
+            assert_eq!(fixture.manifest(), before);
+            assert!(migrate(&fixture, id, &path, &proof, false).await.is_err());
+        }
+        let status = drain_call(&fixture, id, &path, DrainAction::Cancel, Some(&proof))
+            .await
+            .unwrap();
+        assert_eq!(status.status.daemon, replacement);
+        assert_eq!(queue.stamp().unwrap(), Some(id));
+        assert!(!queue.has_pending().unwrap());
+        assert!(ownership::read_update(layout).unwrap().is_none());
+        assert_eq!(fixture.manifest(), before);
+        assert!(migrate(&fixture, id, &path, &proof, false).await.is_err());
+        let fresh = CommandId::new();
+        let new = drain_call(&fixture, fresh, &path, DrainAction::Review, None)
+            .await
+            .unwrap();
+        migrate(&fixture, fresh, &path, &new.drain_proof, false)
+            .await
+            .unwrap();
+        assert!(
+            drain_call(
+                &fixture,
+                fresh,
+                &path,
+                DrainAction::Cancel,
+                Some(&new.drain_proof)
+            )
+            .await
+            .is_err()
+        );
+        migrate(&fixture, fresh, &path, &new.drain_proof, true)
+            .await
+            .unwrap();
+    }
+}
+
+const PINNED: &str = r#"schema_version = 1
+revision = 7
+auto_update = false
+[execution]
+mode = "managed_llama_cpp"
+context_tokens = 184320
+output_tokens = 8192
+[capacity]
+# Preserve this order.
+gpus = ["GPU-12345678-0000-0000-0000-000000000002", "GPU-12345678-0000-0000-0000-000000000001"]
+"#;
+
+struct PinnedDrain {
+    fixture: Fixture,
+    path: PathBuf,
+    store: crate::settings::SettingsStore,
+    stamp: crate::settings::SettingsStamp,
+    id: CommandId,
+}
+
+impl PinnedDrain {
+    async fn new(original: &str) -> Self {
+        let fixture =
+            Fixture::with_platform(false, InstallationName::Quip, ServicePlatform::Systemd).await;
+        let layout = &fixture.daemon.layout;
+        let path = layout.identity.home.join("launcher");
+        fs::write(&path, BEFORE).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let store = crate::settings::SettingsStore::open(&layout.identity.config).unwrap();
+        fs::write(layout.identity.config.join("settings.toml"), original).unwrap();
+        let stamp = store.load().unwrap().stamp;
+        fixture.manager.start().await.unwrap();
+        fixture.daemon.state.lock().unwrap().actions.clear();
+        fixture.add_candidate();
+        Self {
+            fixture,
+            path,
+            store,
+            stamp,
+            id: CommandId::new(),
+        }
+    }
+
+    fn edit(&self) -> DrainUnpin<'_> {
+        DrainUnpin {
+            context_tokens: 184_320,
+            expected: &self.stamp,
+        }
+    }
+
+    async fn call(&self, action: DrainAction, proof: Option<&str>) -> ServiceResult<DrainResponse> {
+        request_drain(
+            &self.fixture,
+            self.id,
+            &self.path,
+            action,
+            proof,
+            Some(self.edit()),
+        )
+        .await
+    }
+
+    async fn proof(&self) -> String {
+        self.call(DrainAction::Review, None)
+            .await
+            .unwrap()
+            .drain_proof
+    }
+
+    fn document(&self) -> PathBuf {
+        self.fixture
+            .daemon
+            .layout
+            .identity
+            .config
+            .join("settings.toml")
+    }
+
+    fn offline(&self, expected: &str) {
+        let layout = &self.fixture.daemon.layout;
+        let saved = ownership::read_update(layout).unwrap().unwrap();
+        assert_eq!(saved.activity(), "unpinning");
+        let manifest = self.fixture.manifest();
+        assert!(manifest.current.enabled && manifest.current.inhibited);
+        assert!(manifest.pending.is_none() && manifest.shutdown_ticket.is_none());
+        assert_eq!(manifest.version, 2);
+        assert_eq!(manifest.drained_generation, Some(2));
+        assert_eq!(
+            fs::read_link(&self.path).unwrap(),
+            manifest.current.executable
+        );
+        let state = self.fixture.daemon.state.lock().unwrap();
+        assert!(state.daemon.is_none() && state.enabled && state.receipt.is_some());
+        assert_eq!(fs::read_to_string(self.document()).unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn one_drained_replacement_changes_only_the_reviewed_pin_and_revision() {
+    use quip_types::fault::{Action as Fault, Errno, FaultPlan};
+    let test = PinnedDrain::new(PINNED).await;
+    let manager = &test.fixture.manager;
+    let initial = manager.status().await.unwrap().daemon.unwrap();
+    let target = PINNED
+        .replace("revision = 7", "revision = 8")
+        .replace("context_tokens = 184320\n", "");
+    let review = test.call(DrainAction::Review, None).await.unwrap();
+    assert_eq!(review.settings_before, test.stamp);
+    assert_eq!(review.settings_target.revision, 8);
+    assert_eq!(
+        review.settings_target.digest,
+        ownership::hash(target.as_bytes())
+    );
+    assert_eq!(review.unpin_context, Some(184320));
+    assert_eq!(review.candidate_sha256, ownership::hash(CANDIDATE));
+    assert_eq!(test.proof().await, review.drain_proof);
+    let plain = drain_call(
+        &test.fixture,
+        test.id,
+        &test.path,
+        DrainAction::Review,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plain.settings_before, plain.settings_target);
+    assert_ne!(plain.drain_proof, review.drain_proof);
+    let proof = Some(review.drain_proof.as_str());
+    assert!(
+        drain_call(
+            &test.fixture,
+            test.id,
+            &test.path,
+            DrainAction::Install,
+            proof
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        test.call(DrainAction::Install, Some(&plain.drain_proof))
+            .await
+            .is_err()
+    );
+    let lock = test.store.lock_activation().unwrap();
+    assert!(matches!(
+        test.call(DrainAction::Install, proof).await,
+        Err(ServiceError::Busy(_))
+    ));
+    drop(lock);
+    assert_eq!(test.store.load().unwrap().stamp, test.stamp);
+    assert!(test.fixture.daemon.state.lock().unwrap().actions.is_empty());
+
+    for (point, expected) in [
+        ("settings.write.before_rename/settings.toml", PINNED),
+        ("settings.write.after_rename/settings.toml", target.as_str()),
+    ] {
+        let guard = FaultPlan::new()
+            .at(point, Fault::Error(Errno::Enospc))
+            .scoped(&test.fixture.daemon.layout.identity.config)
+            .install();
+        let failure = test.call(DrainAction::Install, proof).await;
+        drop(guard);
+        assert!(matches!(failure, Err(ServiceError::Invalid(_))));
+        test.offline(expected);
+        assert!(test.call(DrainAction::Activate, proof).await.is_err());
+        assert!(test.call(DrainAction::Cancel, proof).await.is_err());
+        // A different document at the same revision never gets replaced.
+        let changed = format!("{expected}# another writer\n");
+        fs::write(test.document(), &changed).unwrap();
+        assert!(test.call(DrainAction::Install, proof).await.is_err());
+        test.offline(&changed);
+        fs::write(test.document(), expected).unwrap();
+    }
+    for _ in 0..2 {
+        handover::FAIL_SETTINGS_SYNC.set(true);
+        let result = test.call(DrainAction::Install, proof).await;
+        assert!(matches!(result, Err(ServiceError::Io(_))));
+        assert!(!handover::FAIL_SETTINGS_SYNC.get());
+        test.offline(&target);
+    }
+    let ready = test.call(DrainAction::Install, proof).await.unwrap();
+    assert_eq!(ready.drain_proof, review.drain_proof);
+    assert_eq!(ready.status.pending.as_deref(), Some("awaiting_activation"));
+    assert_eq!(
+        manager.status().await.unwrap().pending,
+        ready.status.pending
+    );
+    assert_eq!(test.store.load().unwrap().stamp, review.settings_target);
+    fs::write(test.document(), PINNED).unwrap();
+    for action in [
+        DrainAction::Install,
+        DrainAction::Activate,
+        DrainAction::Cancel,
+    ] {
+        assert!(test.call(action, proof).await.is_err());
+    }
+    assert!(test.fixture.daemon.state.lock().unwrap().daemon.is_none());
+    fs::write(test.document(), &target).unwrap();
+    let active = test.call(DrainAction::Activate, proof).await.unwrap();
+    let new = active.status.daemon.unwrap();
+    assert_ne!(initial, new);
+    let applied = test
+        .store
+        .load_applied(&manager.spec.paths.state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.daemon, new);
+    assert!(!applied.has_overrides);
+    assert_eq!(applied.captured, Some(review.settings_target));
+    assert_eq!(fs::read_to_string(test.document()).unwrap(), target);
+    let actions = &test.fixture.daemon.state.lock().unwrap().actions;
+    assert!(matches!(actions.as_slice(), [
+        Action::Prepare(prepared), Action::Commit(committed), Action::Start(bytes)
+    ] if prepared == committed && prepared.instance_id == initial.instance_id && bytes.as_slice() == CANDIDATE));
+}
+
+#[tokio::test]
+async fn drained_preflight_refuses_stale_stamps_wrong_pins_and_invalid_unpinned_profiles() {
+    let test = PinnedDrain::new(PINNED).await;
+    let mut revision = test.stamp.clone();
+    revision.revision += 1;
+    let mut digest = test.stamp.clone();
+    digest.digest = "0".repeat(64);
+    for edit in [
+        DrainUnpin {
+            context_tokens: 184_319,
+            ..test.edit()
+        },
+        DrainUnpin {
+            expected: &revision,
+            ..test.edit()
+        },
+        DrainUnpin {
+            expected: &digest,
+            ..test.edit()
+        },
+    ] {
+        assert!(
+            request_drain(
+                &test.fixture,
+                test.id,
+                &test.path,
+                DrainAction::Review,
+                None,
+                Some(edit)
+            )
+            .await
+            .is_err()
+        );
+    }
+    let proof = test.proof().await;
+    test.fixture
+        .daemon
+        .state
+        .lock()
+        .unwrap()
+        .fail_unpinned_preflight = true;
+    assert!(test.call(DrainAction::Install, Some(&proof)).await.is_err());
+    assert!(test.fixture.daemon.state.lock().unwrap().actions.is_empty());
+    assert!(
+        ownership::read_update(&test.fixture.daemon.layout)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !test
+            .fixture
+            .manager
+            .spec
+            .paths
+            .config
+            .join("pending-update.json")
+            .exists()
+    );
+    assert_eq!(test.store.load().unwrap().stamp, test.stamp);
+    let invalid =
+        PinnedDrain::new(&PINNED.replace("output_tokens = 8192", "output_tokens = 32768")).await;
+    assert!(invalid.call(DrainAction::Review, None).await.is_err());
+    assert!(
+        invalid
+            .fixture
+            .daemon
+            .state
+            .lock()
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn untouched_unpin_can_only_be_cancelled_against_the_original_settings() {
+    let test = PinnedDrain::new(PINNED).await;
+    let token = test.proof().await;
+    let proof = Some(token.as_str());
+    test.fixture.daemon.state.lock().unwrap().busy = true;
+    assert!(matches!(
+        test.call(DrainAction::Install, proof).await,
+        Err(ServiceError::Busy(_))
+    ));
+    test.fixture.daemon.state.lock().unwrap().busy = false;
+    fs::write(test.document(), format!("{PINNED}# intervening edit\n")).unwrap();
+    assert!(test.call(DrainAction::Cancel, proof).await.is_err());
+    fs::write(test.document(), PINNED).unwrap();
+    assert!(
+        drain_call(
+            &test.fixture,
+            test.id,
+            &test.path,
+            DrainAction::Cancel,
+            proof
+        )
+        .await
+        .is_err()
+    );
+    let cancelled = test.call(DrainAction::Cancel, proof).await.unwrap();
+    assert_eq!(cancelled.status.generation, 1);
+    assert_eq!(test.store.load().unwrap().stamp, test.stamp);
+    assert_eq!(test.fixture.manifest().version, 1);
+    assert!(
+        ownership::read_update(&test.fixture.daemon.layout)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn drained_generation_cannot_roll_back_to_the_pre_migration_executable() {
+    let (fixture, id, path, proof) = drain_fixture().await;
+    migrate(&fixture, id, &path, &proof, false).await.unwrap();
+    migrate(&fixture, id, &path, &proof, true).await.unwrap();
+    // No live child can be the reason for refusing this rollback.
+    fixture.daemon.state.lock().unwrap().daemon = None;
+    let before = fixture.manifest();
+    assert_eq!(before.drained_generation, Some(before.generation));
+    let layout = &fixture.daemon.layout;
+    let unit = fs::read(&layout.identity.registration).unwrap();
+    let error = fixture.manager.rollback().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("a drained migration requires forward recovery")
+    );
+    assert_eq!(fixture.manifest(), before);
+    assert_eq!(fs::read(&layout.identity.registration).unwrap(), unit);
+    for (version, drained_generation) in [(1, Some(2)), (2, None), (2, Some(3))] {
+        let malformed = Manifest {
+            version,
+            drained_generation,
+            ..before.clone()
+        };
+        assert!(ownership::validate(layout, &malformed).is_err());
+    }
+}
+
+#[tokio::test]
+async fn missing_drain_receipt_keeps_original_pin_ticket_and_approval() {
+    let test = PinnedDrain::new(PINNED).await;
+    let token = test.proof().await;
+    let proof = Some(token.as_str());
+    test.fixture.daemon.state.lock().unwrap().busy = true;
+    assert!(matches!(
+        test.call(DrainAction::Install, proof).await,
+        Err(ServiceError::Busy(_))
+    ));
+    let layout = &test.fixture.daemon.layout;
+    let mut pending = test.fixture.manifest();
+    let live = test
+        .fixture
+        .daemon
+        .state
+        .lock()
+        .unwrap()
+        .daemon
+        .take()
+        .unwrap();
+    pending.operation_before = Some(pending.current.clone());
+    pending.shutdown_ticket = Some(ShutdownTicket::new(&live, false));
+    pending.pending = Some("stopping".into());
+    ownership::save(layout, &pending).unwrap();
+    let error = test.call(DrainAction::Install, proof).await.err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("drain lacks a verified stopped receipt")
+    );
+    assert_eq!(test.fixture.manifest(), pending);
+    assert!(test.call(DrainAction::Cancel, proof).await.is_err());
+    assert!(test.call(DrainAction::Activate, proof).await.is_err());
+    assert!(ownership::read_update(layout).unwrap().is_some());
+    assert_eq!(test.store.load().unwrap().stamp, test.stamp);
 }

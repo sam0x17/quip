@@ -95,6 +95,7 @@ impl Fixture {
         let manifest = Manifest {
             application: self.layout.name.as_str().into(),
             version: 1,
+            drained_generation: None,
             identity: self.layout.identity.clone(),
             generation: if previous.is_some() { 2 } else { 1 },
             previous,

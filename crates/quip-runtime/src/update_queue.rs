@@ -63,7 +63,7 @@ struct Record {
     pending: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Approval {
     id: CommandId,
@@ -271,7 +271,15 @@ impl UpdateQueue {
         let Some(bytes) = self.config.read(RECORD, MAX_RECORD_BYTES)? else {
             return Ok(None);
         };
-        let record: Record = serde_json::from_slice(&bytes)
+        let record = self.decode(Some(&bytes))?.expect("provided queue record");
+        Ok(Some((bytes, record)))
+    }
+
+    fn decode(&self, bytes: Option<&[u8]>) -> Result<Option<Record>> {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let record: Record = serde_json::from_slice(bytes)
             .map_err(|_| UpdateQueueError::Invalid("malformed queue record"))?;
         if !(1..=VERSION).contains(&record.version)
             || record.state != self.state
@@ -282,7 +290,7 @@ impl UpdateQueue {
             ));
         }
         validate_digest(&record.latest.sha256)?;
-        Ok(Some((bytes, record)))
+        Ok(Some(record))
     }
 
     fn write(&self, before: Option<&[u8]>, latest: Approval, pending: bool) -> Result<()> {
@@ -299,10 +307,14 @@ impl UpdateQueue {
         };
         let bytes = serde_json::to_vec(&record)
             .map_err(|_| UpdateQueueError::Invalid("queue record cannot be encoded"))?;
+        self.write_bytes(before, &bytes)
+    }
+
+    fn write_bytes(&self, before: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
         if bytes.len() > MAX_RECORD_BYTES {
             return Err(UpdateQueueError::Invalid("queue record exceeds its limit"));
         }
-        self.config.write(RECORD, &bytes, || {
+        self.config.write(RECORD, bytes, || {
             if self.config.read(RECORD, MAX_RECORD_BYTES)?.as_deref() != before {
                 return Err(SettingsError::Conflict);
             }
@@ -323,6 +335,152 @@ impl UpdateQueue {
             ));
         }
         Ok(())
+    }
+}
+
+// Old updaters must reject outstanding approvals they cannot interpret.
+// A reservation contains the initial decision so a crash before the service
+// marker can be resumed, even if the predecessor subsequently restarted.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reservation {
+    version: u32,
+    state: PathBuf,
+    config: PathBuf,
+    latest: Approval,
+    pending: bool,
+    decision: String,
+}
+
+pub(crate) enum DrainState {
+    Fresh(Option<CommandId>),
+    Pending(String),
+    Closed(String),
+}
+
+pub(crate) struct DrainClaim<'a> {
+    _source: Lock,
+    _lock: Lock,
+    queue: &'a UpdateQueue,
+    before: Option<Vec<u8>>,
+    approval: Approval,
+    pub state: DrainState,
+}
+
+impl UpdateQueue {
+    fn drain_snapshot(&self, approval: &Approval, before: Option<&[u8]>) -> Result<DrainState> {
+        if let Some(bytes) = before
+            && let Ok(record) = serde_json::from_slice::<Reservation>(bytes)
+        {
+            if record.version == 3
+                && record.pending
+                && record.state == self.state
+                && record.config == self.config.path()
+                && record.latest == *approval
+            {
+                return Ok(DrainState::Pending(record.decision));
+            }
+            return Err(UpdateQueueError::Stale);
+        }
+        match self.decode(before)? {
+            None => Ok(DrainState::Fresh(None)),
+            Some(record) if record.pending => Err(UpdateQueueError::Stale),
+            Some(record) if record.latest.id != approval.id => {
+                Ok(DrainState::Fresh(Some(record.latest.id)))
+            }
+            Some(record) if record.version == 1 && record.latest.install_path.is_none() => {
+                Ok(DrainState::Closed(record.latest.sha256))
+            }
+            _ => Err(UpdateQueueError::Stale),
+        }
+    }
+
+    pub(crate) fn lock_drain(
+        &self,
+        id: CommandId,
+        digest: &str,
+        path: &Path,
+    ) -> Result<DrainClaim<'_>> {
+        validate_digest(digest)?;
+        let source = self.try_lock(SOURCE_CHECK_LOCK)?;
+        let lock = self.lock()?;
+        let before = self.config.read(RECORD, MAX_RECORD_BYTES)?;
+        let approval = Approval {
+            id,
+            sha256: digest.into(),
+            install_path: Some(path.into()),
+        };
+        let state = self.drain_snapshot(&approval, before.as_deref())?;
+        Ok(DrainClaim {
+            _source: source,
+            _lock: lock,
+            queue: self,
+            before,
+            approval,
+            state,
+        })
+    }
+
+    // A starting child must never try to take its installer's lock.
+    pub(crate) fn drain_matches(
+        &self,
+        id: CommandId,
+        digest: &str,
+        path: &Path,
+        decision: &str,
+        current: &str,
+    ) -> Result<bool> {
+        let approval = Approval {
+            id,
+            sha256: digest.into(),
+            install_path: Some(path.into()),
+        };
+        let bytes = self.config.read(RECORD, MAX_RECORD_BYTES)?;
+        Ok(match self.drain_snapshot(&approval, bytes.as_deref())? {
+            DrainState::Pending(recorded) => recorded == decision,
+            DrainState::Closed(active) => active == current,
+            DrainState::Fresh(_) => false,
+        })
+    }
+}
+
+impl DrainClaim<'_> {
+    pub(crate) fn reserve(&mut self, decision: String) -> Result<()> {
+        if !matches!(self.state, DrainState::Fresh(_)) {
+            return Err(UpdateQueueError::Stale);
+        }
+        let record = Reservation {
+            version: 3,
+            pending: true,
+            state: self.queue.state.clone(),
+            config: self.queue.config.path().into(),
+            latest: self.approval.clone(),
+            decision,
+        };
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|_| UpdateQueueError::Invalid("cannot encode drain reservation"))?;
+        self.queue.write_bytes(self.before.as_deref(), &bytes)?;
+        self.before = Some(bytes);
+        self.state = DrainState::Pending(record.decision);
+        Ok(())
+    }
+
+    /// On cancellation advance the stamp but retain the running predecessor's
+    /// digest. A source build begun against the prior stamp is now stale.
+    pub(crate) fn close(&self, active: &str) -> Result<()> {
+        if !matches!(self.state, DrainState::Pending(_)) {
+            return Err(UpdateQueueError::Stale);
+        }
+        validate_digest(active)?;
+        self.queue.write(
+            self.before.as_deref(),
+            Approval {
+                id: self.approval.id,
+                sha256: active.to_owned(),
+                install_path: None,
+            },
+            false,
+        )
     }
 }
 

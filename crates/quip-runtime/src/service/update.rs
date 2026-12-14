@@ -2,19 +2,22 @@
 
 use super::*;
 
+pub(super) mod handover;
+
 #[cfg(test)]
 pub(super) mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
     Applying,
     Restoring,
+    Drain(Box<handover::Drain>),
 }
 
 /// Keep the original manager policy and exact registrations until readiness
 /// succeeds. The manifest separately records individual stop and start steps.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PendingUpdate {
     version: u32,
@@ -25,6 +28,13 @@ pub(super) struct PendingUpdate {
 }
 
 impl PendingUpdate {
+    pub(super) fn activity(&self) -> &'static str {
+        match &self.phase {
+            Phase::Drain(drain) => drain.activity(),
+            _ => "updating",
+        }
+    }
+
     fn destination(&self) -> ServiceResult<u64> {
         self.before
             .generation
@@ -45,7 +55,7 @@ impl PendingUpdate {
             || !self.before.current.installed
             || (self.restart && (!self.before.current.enabled || self.before.current.inhibited))
             || !self.candidate.installed
-            || self.candidate.enabled
+            || self.candidate.enabled != matches!(self.phase, Phase::Drain(_))
             || !self.candidate.inhibited
             || *executable != layout.generation_executable(digest)
             || self.candidate.contents != manager.render(layout, executable)?
@@ -67,6 +77,8 @@ impl PendingUpdate {
 
     fn is_candidate(&self, manifest: &Manifest) -> ServiceResult<bool> {
         Ok(manifest.generation == self.destination()?
+            && (!matches!(self.phase, Phase::Drain(_))
+                || manifest.drained_generation == Some(manifest.generation))
             && same_registration(&manifest.current, &self.candidate)
             && manifest.previous.as_ref() == Some(&self.before.current))
     }
@@ -89,7 +101,12 @@ fn generation_digest(path: &Path) -> Option<&str> {
 }
 
 pub(super) fn require_no_update(layout: &Layout) -> ServiceResult<()> {
-    if ownership::read_update(layout)?.is_some() {
+    if let Some(update) = ownership::read_update(layout)? {
+        if matches!(update.phase, Phase::Drain(_)) {
+            return Err(ServiceError::Degraded(
+                "finish the explicit drained update with its original approval and proof before changing the service".into(),
+            ));
+        }
         return Err(ServiceError::Degraded(
             "retry the pending service update before changing registration or lifecycle".into(),
         ));
@@ -102,6 +119,13 @@ impl ServiceManager {
     pub fn stage_update(&self, expected_sha256: &str) -> ServiceResult<PathBuf> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
+        if ownership::read_update(&layout)?
+            .is_some_and(|update| matches!(update.phase, Phase::Drain(_)))
+        {
+            return Err(ServiceError::Degraded(
+                "finish the explicit drained update first".into(),
+            ));
+        }
         let manifest = required(&layout)?;
         if !manifest.current.installed {
             return Err(ServiceError::Ownership(
@@ -140,6 +164,11 @@ impl ServiceManager {
             ));
         }
         let mut update = if let Some(update) = ownership::read_update(&layout)? {
+            if matches!(update.phase, Phase::Drain(_)) {
+                return Err(ServiceError::Degraded(
+                    "finish the explicit drained update first".into(),
+                ));
+            }
             update.validate(self, &layout)?;
             update
         } else {

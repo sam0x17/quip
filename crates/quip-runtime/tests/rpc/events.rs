@@ -440,15 +440,45 @@ async fn a_daemon_restart_mid_stream_loses_and_restores_the_connection_without_l
     // The user service says it is restarting the daemon, as `quip restart`
     // does while the old daemon stops.
     let service = fixture.paths.config.join("service");
-    std::fs::create_dir_all(&service).unwrap();
-    let owner = |pending: &str| {
-        json!({
-            "current": {"installed": true, "enabled": true, "inhibited": false},
-            "pending": pending,
-        })
-        .to_string()
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&service)
+        .unwrap();
+    let write_record = |name: &str, value: &Value| {
+        let temporary = service.join("record.tmp");
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)
+            .unwrap();
+        serde_json::to_writer(file, value).unwrap();
+        fs::rename(temporary, service.join(name)).unwrap();
     };
-    std::fs::write(service.join("owner.json"), owner("stopping")).unwrap();
+    let registration = |generation: &str| {
+        json!({
+            "executable": service.join("bin").join(generation).join("quip"),
+            "contents": "", "digest": generation,
+            "installed": true, "enabled": true, "inhibited": false,
+        })
+    };
+    // Startup now reads the entire pending update before opening the
+    // journal. Keep the ordinary update in place through reconnection.
+    let before = json!({
+        "application": "quip", "version": 1, "generation": 1,
+        "identity": {
+            "service_id": "test", "platform": "systemd",
+            "uid": rustix::process::geteuid().as_raw(),
+            "state": fixture.paths.state, "config": fixture.paths.config,
+            "home": fixture.home, "registration": service.join("test.service"),
+        },
+        "current": registration("previous"),
+    });
+    let mut stopping = before.clone();
+    stopping["pending"] = json!("stopping");
+    write_record("owner.json", &stopping);
     drop(client);
     daemon.stop().await;
     drop(stream);
@@ -459,11 +489,13 @@ async fn a_daemon_restart_mid_stream_loses_and_restores_the_connection_without_l
     );
     records.extend(lost);
     // The update that follows is written as it begins.
-    std::fs::write(
-        service.join("update.json"),
-        json!({"candidate": {"executable": service.join("bin/digest/quip")}}).to_string(),
-    )
-    .unwrap();
+    write_record(
+        "update.json",
+        &json!({
+            "version": 1, "phase": "applying", "restart": true,
+            "before": before, "candidate": registration("digest"),
+        }),
+    );
     let (updating, _) = until(&mut host, |record| record["type"] == "connection_state").await;
     assert_eq!(
         updating.last().unwrap(),
