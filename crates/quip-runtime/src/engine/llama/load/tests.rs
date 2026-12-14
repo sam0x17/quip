@@ -2393,7 +2393,7 @@ async fn paired_q8_admission_keeps_per_device_reserves_after_calibration() {
     let need = loader.need().unwrap();
     assert_eq!(need.source, NeedSource::Estimated);
     // The variable-cache planner alone predicts only 19,670 and 18,668.
-    assert_eq!(need.mib, [21_792, 20_768]);
+    assert_eq!(need.mib, [22_048, 20_768]);
     let mut gpu = loader.gpu_state().await.unwrap();
     let host = loader.minimum_ram_kib(true);
     for (card, &floor) in gpu.devices.iter_mut().zip(&need.mib) {
@@ -2427,5 +2427,5 @@ async fn paired_q8_admission_keeps_per_device_reserves_after_calibration() {
     let need = loader.need().unwrap();
     assert_eq!(need.source, NeedSource::Measured);
     // Keep the peak on GPU 0 and the higher measured worker on GPU 1.
-    assert_eq!(need.mib, [21_792, 21_556]);
+    assert_eq!(need.mib, [22_048, 21_556]);
 }

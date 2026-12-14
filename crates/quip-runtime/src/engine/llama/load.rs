@@ -341,12 +341,12 @@ pub(super) fn lower_bound_mib(weights: WeightPlacement, split: Option<&SplitLoad
 }
 
 /// On b13085 with the 20/22 Q8 split, peak VRAM growth on two 4090s
-/// reached 20,637 and 19,627 MiB, including the projector and allocations
+/// reached 20,738 and 19,627 MiB, including the projector and allocations
 /// outside the memory report. Round each peak up to 256 MiB before adding
 /// the usual margins. A warm reading can miss the peak of the first load.
 pub(super) fn apply_q8_pair_floor(mib: &mut [u64]) {
     let margin = RESERVE_MIB + GPU_CREEP_BYTES.div_ceil(MIB);
-    for (need, peak) in mib.iter_mut().zip([20_637_u64, 19_627]) {
+    for (need, peak) in mib.iter_mut().zip([20_738_u64, 19_627]) {
         *need = (*need).max(peak.next_multiple_of(256) + margin);
     }
 }

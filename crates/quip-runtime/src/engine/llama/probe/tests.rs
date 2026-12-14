@@ -1366,7 +1366,7 @@ fn paired_q8_probe_requires_the_peak_on_each_device_before_load() {
     use crate::capacity::elastic::KvCache;
     let split = split_load(&[20, 22], 1_048_576, PIPELINE_MODE);
     let need = ProbeNeed::new(EXPECTED, Some(&split)).with_cache(KvCache::Q8);
-    assert_eq!(need.gpu_mib, [21_792, 20_768]);
+    assert_eq!(need.gpu_mib, [22_048, 20_768]);
     let mut state = GpuState {
         available_ram_kib: need.ram_kib,
         devices: need
