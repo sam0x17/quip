@@ -94,6 +94,7 @@ pub trait ProbeSession: Send {
     fn load(&mut self) -> impl Future<Output = Result<Loaded, OracleError>> + Send;
 
     /// Send a recall prompt of `prompt_tokens` tokens with fresh markers.
+    /// Zero repeats the calibrated short request shape on the loaded worker.
     fn ask(
         &mut self,
         prompt_tokens: u64,

@@ -375,6 +375,7 @@ fn mac_probe(script: MacScript, instances: InstancePolicy, include_offload: bool
 #[derive(Clone)]
 struct LinuxScript {
     split_warmup: Option<Answer>,
+    replies: Vec<Answer>,
     idle_free_mib: u64,
     /// The worker's real VRAM as a share of the planning prediction.
     truth_percent: u64,
@@ -499,6 +500,7 @@ impl Default for LinuxScript {
     fn default() -> Self {
         Self {
             split_warmup: None,
+            replies: Vec::new(),
             idle_free_mib: 24_066,
             truth_percent: 100,
             shallow_decode: 120.0,
@@ -768,6 +770,10 @@ impl ProbeSession for Router {
         };
         apply(twist, &clock, &cancel).await;
         let world = lock(&self.0);
+        if let Some(answer) = world.script.replies.get(world.asks.len() - 1) {
+            world.clock.advance(answer.elapsed);
+            return Ok(answer.clone());
+        }
         world
             .clock
             .advance(Duration::from_secs_f64(prompt as f64 / 7_000.0));
@@ -2541,30 +2547,270 @@ async fn split_decode_is_only_for_the_current_ordinary_load() {
 }
 
 #[tokio::test]
+async fn split_decode_replaces_only_the_missed_sample_on_the_same_worker() {
+    let (_root, state) = state();
+    let target = split_speed_target();
+    let mut probe = linux_probe(LinuxScript {
+        split_warmup: Some(answer(6_101, false, 4_000.0, 240.0)),
+        replies: vec![
+            answer(6_112, true, 4_000.0, 120.0),
+            answer(932_860, false, 4_200.0, 100.0),
+            answer(932_852, true, 4_200.0, 65.0),
+        ],
+        ..two_gpus([1_000, 1_000])
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("split-retry", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let receipt = applied_receipt(&state, &target, 1);
+    assert!(
+        receipt.method.contains("decode 65 of 120 tokens/s"),
+        "{}",
+        receipt.method
+    );
+    let world = lock(&probe.world);
+    assert_eq!(world.starts, 1);
+    assert_eq!(world.asks, [0, 932_864, 932_864]);
+    let report = read_report(&state, &target.profile.backend, &target.profile.model)
+        .unwrap()
+        .unwrap();
+    let [load, missed, retry, failed, passed] = report.steps.as_slice() else {
+        panic!("unexpected steps: {:?}", report.steps);
+    };
+    assert_eq!(load.prompt_tokens, Some(6_101));
+    assert_eq!(load.decode_tokens_per_second, Some(240));
+    assert_eq!(missed.outcome, ProbeStepOutcome::RecallFailed);
+    assert_eq!(missed.duration_ms, None);
+    assert!(
+        missed
+            .detail
+            .as_deref()
+            .unwrap()
+            .ends_with("(255 in 1062500000 ns at 6,101 input tokens)")
+    );
+    assert_eq!(retry.kind, ProbeStepKind::Calibrate);
+    assert_eq!(retry.outcome, ProbeStepOutcome::Passed);
+    assert_eq!(retry.prompt_tokens, Some(6_112));
+    assert_eq!(retry.decode_tokens_per_second, Some(120));
+    assert!(retry.duration_ms.unwrap() >= 3_653);
+    assert_eq!(
+        retry.detail.as_deref(),
+        Some("short retry passed (255 in 2125000000 ns at 6,112 input tokens)")
+    );
+    assert_eq!(failed.outcome, ProbeStepOutcome::RecallFailed);
+    assert!(
+        failed
+            .detail
+            .as_deref()
+            .unwrap()
+            .ends_with("(255 in 2550000000 ns at 932,860 input tokens)")
+    );
+    assert_eq!(passed.outcome, ProbeStepOutcome::Passed);
+    assert!(
+        passed
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("120.00 near the start (255 in 2125000000 ns at 6,112 input tokens)")
+    );
+    let progress = |prefix: &str| {
+        &run.progress
+            .iter()
+            .find(|p| p.step.detail.starts_with(prefix))
+            .unwrap()
+            .step
+    };
+    let validating = progress("Validating");
+    assert_eq!(progress("Retrying short").step, validating.step);
+    assert_eq!(progress("Retrying recall").step, validating.step);
+    assert_eq!(validating.eta.unwrap().as_secs(), 232);
+}
+
+#[tokio::test]
+async fn split_decode_stops_after_one_failed_short_retry_per_load() {
+    let target = split_speed_target();
+    let miss = answer(6_144, false, 4_000.0, 120.0);
+    for (retry, reason) in [
+        (miss.clone(), "all four markers"),
+        (
+            Answer {
+                recalled: true,
+                output_tokens: Some(255),
+                ..miss.clone()
+            },
+            "expected 256",
+        ),
+        (
+            Answer {
+                recalled: true,
+                prompt_tokens: None,
+                ..miss.clone()
+            },
+            "prompt token count",
+        ),
+    ] {
+        let (_root, state) = state();
+        let mut probe = linux_probe(LinuxScript {
+            split_warmup: Some(miss.clone()),
+            replies: vec![retry; 2],
+            ..two_gpus([1_000, 1_000])
+        });
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("failed-retry", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed);
+        let detail = read_probe_run(&state).unwrap().unwrap().detail.unwrap();
+        assert_eq!(detail.matches("short retry failed").count(), 2, "{detail}");
+        assert!(detail.contains(reason), "{detail}");
+        assert_eq!(lock(&probe.world).asks, [0, 0]);
+        assert_eq!(current_receipt(&state, &target.profile), None);
+    }
+}
+
+#[tokio::test]
+async fn split_decode_retry_respects_cancellation_and_the_existing_deadline() {
+    let target = split_speed_target();
+    for (cancel, phase) in [(true, ProbePhase::Cancelled), (false, ProbePhase::Failed)] {
+        let (_root, state) = state();
+        let previous = previous_receipt(&state, &target);
+        let mut probe = linux_probe(LinuxScript {
+            split_warmup: Some(answer(6_101, false, 4_000.0, 120.0)),
+            ask_twists: vec![(
+                0,
+                Twist {
+                    cancel,
+                    slow: Some(Duration::from_secs(if cancel { 5 } else { 2700 })),
+                },
+            )],
+            ..two_gpus([1_000, 1_000])
+        });
+        let token = lock(&probe.world).cancel.clone();
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("interrupt-retry", target.clone()),
+            &mut probe.measurement,
+            Some(token),
+        )
+        .await;
+        assert_eq!(run.outcome.phase, phase, "{:?}", run.outcome);
+        assert_eq!(lock(&probe.world).asks, [0]);
+        assert_eq!(lock(&probe.world).running, None);
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    }
+}
+
+#[tokio::test]
+async fn split_decode_never_retries_a_speed_miss_or_an_unqualified_warmup() {
+    let target = split_speed_target();
+    let miss = answer(6_101, false, 4_000.0, 60.0);
+    let valid = answer(6_101, true, 4_000.0, 140.0);
+    for qualified in [true, false] {
+        let (_root, state) = state();
+        let mut probe = linux_probe_on(
+            LinuxScript {
+                split_warmup: Some(miss.clone()),
+                replies: if qualified {
+                    vec![
+                        valid.clone(),
+                        answer(932_864, true, 4_200.0, 60.0),
+                        valid.clone(),
+                        answer(928_768, true, 4_200.0, 60.0),
+                    ]
+                } else {
+                    Vec::new()
+                },
+                ..two_gpus([1_000, 1_000])
+            },
+            qualified,
+        );
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("retry-floor", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        if qualified {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed);
+            assert_eq!(lock(&probe.world).asks, [0, 932_864, 0, 928_768]);
+            let detail = read_probe_run(&state).unwrap().unwrap().detail.unwrap();
+            assert_eq!(detail.matches("missed split floor").count(), 2, "{detail}");
+            assert_eq!(
+                detail.matches("140.00 near the start").count(),
+                2,
+                "{detail}"
+            );
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Applied);
+            assert_eq!(lock(&probe.world).asks, [932_864]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn split_decode_rejects_unusable_warmups_without_a_deep_request() {
     let target = split_speed_target();
     let good = answer(11_264, true, 7_000.0, 120.0);
+    let miss = Answer {
+        recalled: false,
+        ..good.clone()
+    };
     for (warmup, reason) in [
         (
             Answer {
-                recalled: false,
-                ..good.clone()
+                complete: false,
+                ..miss.clone()
             },
-            "all four markers",
+            "incomplete",
         ),
         (
             Answer {
                 prompt_tokens: None,
-                ..good.clone()
+                ..miss.clone()
             },
             "prompt token count",
         ),
         (
             Answer {
-                first_token: Some(good.elapsed),
-                ..good
+                output_tokens: Some(255),
+                ..miss.clone()
+            },
+            "expected 256",
+        ),
+        (
+            Answer {
+                first_token: None,
+                ..miss.clone()
             },
             "invalid timing",
+        ),
+        (
+            Answer {
+                first_token: Some(good.elapsed),
+                ..good.clone()
+            },
+            "invalid timing",
+        ),
+        (
+            answer(959, false, 7_000.0, 120.0),
+            "unexpected short input size",
+        ),
+        (
+            answer(32_769, false, 7_000.0, 120.0),
+            "unexpected short input size",
         ),
     ] {
         let (_root, state) = state();

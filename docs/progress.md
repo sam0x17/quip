@@ -109,6 +109,8 @@ The ordinary two-card probe now allows for the measured cost of additional input
 
 On December 13, `711200c5` predicted 933,888 tokens on two RTX 4090s with pipeline parallelism off. The [managed split probes](linux-feasibility.md#managed-split-probes) applied 929,792 tokens in 277.706 seconds and 925,696 in 247.244 seconds. Both exceeded the 97% target and recalled all four markers at the accepted size. The warm run rejected its first short reply at 929,792. Its next worker passed the speed check by about three microseconds over 255 timed tokens. Both devices returned to idle and the production service stayed unchanged. The [GPU switching and recovery checks](linux-feasibility.md#gpu-switching-and-recovery) also passed on that build. One GPU measured 180,224 tokens. Switching back to both restored 925,696 without another probe. A short fitted turn showed the CPU offload notice. A competing job interrupted a probe and the previous limits survived. Full-window chat, multi-agent load and Linux catalog qualification remain separate checks.
 
+The next [two-card trial](linux-feasibility.md#managed-split-probes) on `1a2d3a04` passed the first probe and failed the warm speed check. Both warm trials missed a marker on their first short request. The qualified split now retries that short request once with fresh markers when every other check passes. The report keeps both attempts and compares the deep reply only with the valid short reply. Progress shows retries and estimates the near-full prefill from 4,200 tokens/s. The speed and memory requirements are unchanged.
+
 ### Daemon crashes and storage errors
 
 The journal checker follows final responses, node parents, nested run

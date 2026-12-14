@@ -146,6 +146,8 @@ journal format or the library APIs.
   (`pins.gpus` in JSON).
 - On two RTX 4090s with the pinned `qwen4-abliterated` Q3_K_M split,
   Quip checks a short reply before sending the long probe prompt.
+  If the only problem is a missed marker, Quip tries the short request
+  once more on the same worker and shows the retry in probe progress.
   The speed check allows for decoding above 262,144 input tokens.
   The [measurements](docs/linux-feasibility.md#managed-split-probes)
   include the input counts and the margin over the speed threshold.

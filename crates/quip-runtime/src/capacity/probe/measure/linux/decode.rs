@@ -1,6 +1,6 @@
 //! Decode validation on one running Linux worker.
 
-use super::{LinuxProbeInputs, SplitGpu};
+use super::{LinuxProbeInputs, SplitGpu, record_answer};
 use crate::{
     capacity::{
         CapacityProfile, PlacementSignal, PlacementVerdict, ProbeDeviceMemory, ProbeStep,
@@ -205,9 +205,14 @@ impl Rule {
         }
     }
 
-    /// Only check a load selected for validation. A failed warmup cannot
-    /// supply the short half of a pair, even if a deep retry succeeds.
-    pub(super) fn rejected_warmup(self, short: Option<&Answer>, context: u64) -> Option<ProbeStep> {
+    /// Check only the load selected for validation. A short answer that
+    /// missed the markers may be replaced once, but only if its counts
+    /// and timing would otherwise have qualified.
+    pub(super) fn rejected_warmup(
+        self,
+        short: Option<&Answer>,
+        context: u64,
+    ) -> Option<(ProbeStep, bool)> {
         if self == Self::Ratio {
             return None;
         }
@@ -217,11 +222,26 @@ impl Rule {
         };
         let mut step = ProbeStep::new(ProbeStepKind::Validate, outcome);
         step.context_tokens = Some(context);
-        step.prompt_tokens = short.map(|answer| answer.counted_tokens);
-        step.detail = Some(format!(
-            "short request failed before deep validation: {reason}"
-        ));
-        Some(step)
+        let mut detail = format!("short request failed before deep validation: {reason}");
+        let mut retry = false;
+        if let Some(answer) = short {
+            // Elapsed time is already charged to the load.
+            record_answer(&mut step, answer);
+            retry = marker_miss(answer, true);
+            if retry {
+                append_sample(&mut detail, answer);
+            }
+        }
+        step.detail = Some(detail);
+        Some((step, retry))
+    }
+
+    pub(super) fn recall_detail(self, answer: &Answer, reason: &str) -> String {
+        let mut detail = reason.to_owned();
+        if self == Self::Split && marker_miss(answer, false) {
+            append_sample(&mut detail, answer);
+        }
+        detail
     }
 
     /// Keep the exact sample numerators and durations on passes and
@@ -290,22 +310,59 @@ impl Rule {
     }
 }
 
-fn sample_failure(answer: &Answer, short: bool) -> Option<(ProbeStepOutcome, &'static str)> {
-    use ProbeStepOutcome::{DecodeSlow, RecallFailed};
-    if let Some(reason) = answer.recall_failure() {
-        return Some((RecallFailed, reason));
+pub(super) fn check_retry(step: &mut ProbeStep, answer: &Answer) -> bool {
+    let failure = sample_failure(answer, true);
+    let mut detail = if let Some((outcome, reason)) = failure {
+        step.outcome = outcome;
+        format!("short retry failed: {reason}")
+    } else {
+        "short retry passed".to_owned()
+    };
+    if failure.is_none() || marker_miss(answer, true) {
+        append_sample(&mut detail, answer);
     }
+    step.detail = Some(detail);
+    failure.is_none()
+}
+
+fn append_sample(detail: &mut String, answer: &Answer) {
+    if let Some((tokens, elapsed)) = answer.decode_sample() {
+        detail.push_str(&format!(
+            " ({tokens} in {} ns at {} input tokens)",
+            elapsed.as_nanos(),
+            grouped(answer.counted_tokens),
+        ));
+    }
+}
+
+fn marker_miss(answer: &Answer, short: bool) -> bool {
+    answer.complete
+        && answer.prompt_confirmed()
+        && !answer.recalled
+        && sample_shape_error(answer, short).is_none()
+}
+
+fn sample_failure(answer: &Answer, short: bool) -> Option<(ProbeStepOutcome, &'static str)> {
+    if let Some(reason) = sample_shape_error(answer, short) {
+        return Some((ProbeStepOutcome::DecodeSlow, reason));
+    }
+    answer
+        .recall_failure()
+        .map(|reason| (ProbeStepOutcome::RecallFailed, reason))
+}
+
+fn sample_shape_error(answer: &Answer, short: bool) -> Option<&'static str> {
     // The short prompt includes variable tool and image overhead. Keep it
     // within the range of the measured controls.
     let minimum = WARMUP_FILLER_TOKENS.saturating_sub(SIZING_WINDOW_TOKENS);
     if short && !(minimum..=MINIMUM_CONTEXT).contains(&answer.counted_tokens) {
-        return Some((DecodeSlow, "unexpected short input size"));
+        return Some("unexpected short input size");
     }
     if answer.output_tokens != Some(u64::from(RECALL_OUTPUT_TOKENS)) {
-        return Some((DecodeSlow, "expected 256 generated tokens"));
+        return Some("expected 256 generated tokens");
     }
     if answer.first_token.is_none_or(|time| time.is_zero()) || answer.decode_sample().is_none() {
-        return Some((DecodeSlow, "missing or invalid timing"));
+        return Some("missing or invalid timing");
     }
     None
 }

@@ -113,7 +113,7 @@ pub(super) fn validation_failure(mut message: String, steps: &[ProbeStep]) -> St
     use ProbeStepOutcome as Outcome;
 
     for step in steps {
-        if step.kind == ProbeStepKind::Calibrate || step.outcome == Outcome::Passed {
+        if step.outcome == Outcome::Passed {
             continue;
         }
         let Some(tokens) = step.context_tokens else {
@@ -266,11 +266,19 @@ where
     }
 
     fn progress(&mut self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
-        let steps = self.steps();
-        self.state.progress = (self.state.progress + 1).min(steps);
+        self.state.progress = (self.state.progress + 1).min(self.steps());
+        self.update_progress(cx, detail, eta);
+    }
+
+    fn update_progress(
+        &mut self,
+        cx: &mut MeasureContext<'_>,
+        detail: String,
+        eta: Option<Duration>,
+    ) {
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
-            steps,
+            steps: self.steps(),
             detail,
             eta,
             notice: self.state.notice.take(),
@@ -471,6 +479,9 @@ where
                 // memory report including its row count and CUDA indices.
                 self.state.decode =
                     decode::Rule::ordinary(&self.inputs, cx.profile, &step, &loaded.device_memory);
+                if self.state.decode == decode::Rule::Split {
+                    record_answer(&mut step, &loaded.warmup);
+                }
                 self.state.steps.push(step);
                 self.state.loaded_at = Some(context);
                 self.state.shallow = Some(loaded.warmup);
@@ -541,95 +552,135 @@ where
         cx: &mut MeasureContext<'_>,
         context: u64,
     ) -> Result<bool, End> {
-        if let Some(step) = self
+        let prompt = context - VALIDATION_MARGIN_TOKENS;
+        // The qualified pair prefilled about 4,200 tokens/s near its ceiling.
+        let prefill = if self.state.decode == decode::Rule::Split {
+            4_200.0
+        } else {
+            7_000.0
+        };
+        let eta = Duration::from_secs_f64(prompt as f64 / prefill + 10.0);
+        let validating = format!("Validating {} tokens", grouped(context));
+        if let Some((step, retry)) = self
             .state
             .decode
             .rejected_warmup(self.state.shallow.as_ref(), context)
         {
             self.state.steps.push(step);
-            return Ok(false);
-        }
-        let prompt = context - VALIDATION_MARGIN_TOKENS;
-        let eta = Duration::from_secs_f64(prompt as f64 / 7_000.0 + 10.0);
-        self.progress(
-            cx,
-            format!("Validating {} tokens", grouped(context)),
-            Some(eta),
-        );
-        let mut retried = false;
-        loop {
-            let mut watch = LinuxWatch::new(LinuxContract::V1, stepper.sample().await);
-            let started = self.clock.now();
-            let Some(session) = self.state.session.as_mut() else {
+            if !retry {
+                return Ok(false);
+            }
+            self.progress(
+                cx,
+                "Retrying short recall with fresh markers".into(),
+                Some(eta),
+            );
+            let Some((mut step, answer)) = self
+                .validation_request(stepper, cx, context, ProbeStepKind::Calibrate, 0)
+                .await?
+            else {
                 return Ok(false);
             };
-            let stepped = stepper.step(&mut watch, session.ask(prompt)).await;
-            let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
-            step.context_tokens = Some(context);
-            step.prompt_tokens = Some(prompt);
-            step.duration_ms = Some(millis(self.clock.now().saturating_sub(started)));
-            match stepped {
-                Stepped::Done(Ok(answer)) => {
-                    step.prompt_tokens = Some(answer.counted_tokens);
-                    step.first_token_ms = answer.first_token.map(millis);
-                    step.prefill_tokens_per_second = rate(prefill_rate(&answer));
-                    let deep = answer.decode_tokens_per_second();
-                    step.decode_tokens_per_second = rate(deep);
-                    if let Some(reason) = answer.recall_failure() {
-                        step.outcome = ProbeStepOutcome::RecallFailed;
-                        step.detail = Some(reason.into());
-                        self.state.steps.push(step);
-                        if !retried {
-                            retried = true;
-                            continue;
-                        }
-                        return Ok(false);
-                    }
-                    let holds = self.state.decode.check(
-                        &mut step,
-                        self.state.shallow.as_ref(),
-                        &answer,
-                        context,
-                    );
-                    self.state.steps.push(step);
-                    return Ok(holds);
-                }
-                Stepped::Done(Err(error)) => {
-                    step.detail = Some(error.to_string());
-                    step.outcome = ProbeStepOutcome::Error;
-                    self.state.steps.push(step);
-                    return match error {
-                        OracleError::Gpu(GpuRefusal::ForeignCompute { .. }) => {
-                            Err(foreign(&error, self.gpus()))
-                        }
-                        OracleError::OutOfMemory(_)
-                        | OracleError::WorkerExited { .. }
-                        | OracleError::Evicted
-                        | OracleError::Disconnected => {
-                            self.stop_engine(cx).await;
-                            Ok(false)
-                        }
-                        error => Err(End::Failed(format!(
-                            "the validation at {} tokens failed: {error}",
-                            grouped(context)
-                        ))),
-                    };
-                }
-                Stepped::Aborted { abort, stop_engine } => {
-                    step.outcome = abort.outcome();
-                    step.detail = Some(abort.to_string());
-                    self.state.steps.push(step);
-                    if stop_engine {
-                        self.stop_engine(cx).await;
-                    }
-                    return match abort {
-                        Abort::GpuReserve { .. } => Ok(false),
-                        abort => Err(deferral(&abort, self.gpus())),
-                    };
-                }
-                Stepped::Cancelled => return Err(End::Cancelled),
-                Stepped::OutOfTime => return Err(End::OutOfTime),
+            let passed = decode::check_retry(&mut step, &answer);
+            self.state.steps.push(step);
+            if !passed {
+                return Ok(false);
             }
+            self.state.shallow = Some(answer);
+            self.update_progress(cx, validating, Some(eta));
+        } else {
+            self.progress(cx, validating, Some(eta));
+        }
+
+        for attempt in 0..2 {
+            let Some((mut step, answer)) = self
+                .validation_request(stepper, cx, context, ProbeStepKind::Validate, prompt)
+                .await?
+            else {
+                return Ok(false);
+            };
+            if let Some(reason) = answer.recall_failure() {
+                step.outcome = ProbeStepOutcome::RecallFailed;
+                step.detail = Some(self.state.decode.recall_detail(&answer, reason));
+                self.state.steps.push(step);
+                if attempt == 0 && self.state.decode == decode::Rule::Split {
+                    self.update_progress(
+                        cx,
+                        format!("Retrying recall at {} tokens", grouped(context)),
+                        Some(eta),
+                    );
+                }
+                continue;
+            }
+            let holds =
+                self.state
+                    .decode
+                    .check(&mut step, self.state.shallow.as_ref(), &answer, context);
+            self.state.steps.push(step);
+            return Ok(holds);
+        }
+        Ok(false)
+    }
+
+    /// Both halves of a retry use the original session, guard and deadline.
+    async fn validation_request(
+        &mut self,
+        stepper: &Stepper<S>,
+        cx: &mut MeasureContext<'_>,
+        context: u64,
+        kind: ProbeStepKind,
+        prompt: u64,
+    ) -> Result<Option<(ProbeStep, Answer)>, End> {
+        let mut watch = LinuxWatch::new(LinuxContract::V1, stepper.sample().await);
+        let started = self.clock.now();
+        let Some(session) = self.state.session.as_mut() else {
+            return Ok(None);
+        };
+        let stepped = stepper.step(&mut watch, session.ask(prompt)).await;
+        let mut step = ProbeStep::new(kind, ProbeStepOutcome::Passed);
+        step.context_tokens = Some(context);
+        step.prompt_tokens = (prompt != 0).then_some(prompt);
+        step.duration_ms = Some(millis(self.clock.now().saturating_sub(started)));
+        match stepped {
+            Stepped::Done(Ok(answer)) => {
+                record_answer(&mut step, &answer);
+                Ok(Some((step, answer)))
+            }
+            Stepped::Done(Err(error)) => {
+                step.detail = Some(error.to_string());
+                step.outcome = ProbeStepOutcome::Error;
+                self.state.steps.push(step);
+                match error {
+                    OracleError::Gpu(GpuRefusal::ForeignCompute { .. }) => {
+                        Err(foreign(&error, self.gpus()))
+                    }
+                    OracleError::OutOfMemory(_)
+                    | OracleError::WorkerExited { .. }
+                    | OracleError::Evicted
+                    | OracleError::Disconnected => {
+                        self.stop_engine(cx).await;
+                        Ok(None)
+                    }
+                    error => Err(End::Failed(format!(
+                        "the validation at {} tokens failed: {error}",
+                        grouped(context)
+                    ))),
+                }
+            }
+            Stepped::Aborted { abort, stop_engine } => {
+                step.outcome = abort.outcome();
+                step.detail = Some(abort.to_string());
+                self.state.steps.push(step);
+                if stop_engine {
+                    self.stop_engine(cx).await;
+                }
+                match abort {
+                    Abort::GpuReserve { .. } => Ok(None),
+                    abort => Err(deferral(&abort, self.gpus())),
+                }
+            }
+            Stepped::Cancelled => Err(End::Cancelled),
+            Stepped::OutOfTime => Err(End::OutOfTime),
         }
     }
 
@@ -915,7 +966,8 @@ where
                 .iter()
                 .rev()
                 .find(|step| {
-                    step.kind == ProbeStepKind::Load && step.context_tokens == Some(context)
+                    matches!(step.kind, ProbeStepKind::Load | ProbeStepKind::Calibrate)
+                        && step.context_tokens == Some(context)
                 })
                 .and_then(|step| step.decode_tokens_per_second),
         ) {
@@ -999,6 +1051,13 @@ where
             pipeline: split.pipeline,
         })
     }
+}
+
+fn record_answer(step: &mut ProbeStep, answer: &Answer) {
+    step.prompt_tokens = Some(answer.counted_tokens);
+    step.first_token_ms = answer.first_token.map(millis);
+    step.prefill_tokens_per_second = rate(prefill_rate(answer));
+    step.decode_tokens_per_second = rate(answer.decode_tokens_per_second());
 }
 
 /// Another compute job on a GPU of the probe's `gpus`: the probe yields.
