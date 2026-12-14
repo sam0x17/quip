@@ -1161,6 +1161,10 @@ run until it ends and prints the context and instances before and after:
   the Mac and allows llama.cpp to place part of the model on the CPU on
   Linux. Linux checks that available RAM covers the model files, estimated
   cache and compute buffers, the host graph mask and an 8 GiB reserve.
+  Before the trial and each subsequent load, Quip also checks available
+  memory under each visible cgroup v2 limit, including sibling usage.
+  It refuses the full window when a cgroup v1 controller manages memory,
+  even on a hybrid system. Ordinary windows remain available.
   For a fitted 1M window Quip requests 1,280 MiB of headroom on each
   GPU, pins the minimum fit context and checks the worker's actual slot.
   Every GPU must keep at least 1,024 MiB free during load and recall.

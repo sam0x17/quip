@@ -193,6 +193,37 @@ fn cgroup_headroom_counts_siblings_at_the_level_that_limits_them() {
 }
 
 #[test]
+fn a_legacy_memory_controller_never_grants_unlimited_headroom() {
+    let tmp = tempfile::tempdir().unwrap();
+    let linux = LinuxRoot::at(tmp.path());
+    let membership = tmp.path().join("proc/1/cgroup");
+    fs::create_dir_all(membership.parent().unwrap()).unwrap();
+    let root = tmp.path().join("sys/fs/cgroup");
+    fs::create_dir_all(&root).unwrap();
+    for text in [
+        "5:memory:/jobs\n",
+        "5:cpu,memory,cpuset:/jobs\n0::/\n",
+        "0::/\n5:memory,cpu:/jobs\n",
+    ] {
+        fs::write(&membership, text).unwrap();
+        assert_eq!(
+            linux.cgroup_headroom(1).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+    for text in ["", "0::/\n0::/jobs\n", "0::/\n5:memory\n", "1::/jobs\n"] {
+        fs::write(&membership, text).unwrap();
+        assert!(linux.cgroup_headroom(1).is_err());
+    }
+    // Neither a named hierarchy nor a path component owns the controller.
+    fs::write(&membership, "5:name=memory:/jobs:memory\n0::/\n").unwrap();
+    fs::write(root.join("memory.max"), "64").unwrap();
+    fs::write(root.join("memory.high"), "max").unwrap();
+    fs::write(root.join("memory.current"), "5").unwrap();
+    assert_eq!(linux.cgroup_headroom(1).unwrap(), CgroupLimit::Bytes(59));
+}
+
+#[test]
 fn a_visible_limit_needs_its_own_valid_usage_counter() {
     let tmp = tempfile::tempdir().unwrap();
     let linux = LinuxRoot::at(tmp.path());

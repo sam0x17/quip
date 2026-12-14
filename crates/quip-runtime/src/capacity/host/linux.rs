@@ -169,14 +169,26 @@ impl LinuxRoot {
     /// own group's usage, including siblings. Do not credit swap or cache.
     pub(crate) fn cgroup_headroom(&self, pid: u32) -> io::Result<CgroupLimit> {
         let membership = self.read(&format!("{pid}/cgroup"))?;
-        // A legacy hierarchy has only positive controller IDs.
-        if !membership.is_empty()
-            && membership.lines().all(|line| {
-                line.split_once(':').is_some_and(|(id, rest)| {
-                    id.parse::<u32>().is_ok_and(|id| id > 0) && rest.contains(":/")
-                })
-            })
-        {
+        // On a hybrid host a v2 membership can coexist with a v1 memory
+        // controller. An empty v2 tree then says nothing about the cap.
+        let mut unified = false;
+        for line in membership.lines() {
+            let (id, rest) = line.split_once(':').ok_or_else(|| unparsable("cgroup"))?;
+            let (controllers, path) = rest.split_once(':').ok_or_else(|| unparsable("cgroup"))?;
+            if !path.starts_with('/') {
+                return Err(unparsable("cgroup"));
+            }
+            match id.parse::<u32>() {
+                Ok(0) if id == "0" && controllers.is_empty() && !unified => unified = true,
+                Ok(1..) if !controllers.is_empty() => {
+                    if controllers.split(',').any(|name| name == "memory") {
+                        return Err(io::ErrorKind::Unsupported.into());
+                    }
+                }
+                _ => return Err(unparsable("cgroup")),
+            }
+        }
+        if !unified && !membership.is_empty() {
             return Ok(CgroupLimit::Unlimited);
         }
         let path = cgroup_path(&membership).ok_or_else(|| unparsable("cgroup"))?;

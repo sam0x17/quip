@@ -202,11 +202,17 @@ pub(crate) async fn admit_full_window_load(
 ) -> Result<(), String> {
     check_full_window_memory(required, available_kib)?;
     let root = root.clone();
-    let room = tokio::task::spawn_blocking(move || root.cgroup_headroom(pid))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or("The 1M window needs readable Linux cgroup memory limits and usage.")?;
+    let room = match tokio::task::spawn_blocking(move || root.cgroup_headroom(pid)).await {
+        Ok(Ok(room)) => room,
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+            return Err("Quip cannot verify cgroup v1 memory limits for the 1M window. Use a smaller window or run with the cgroup v2 memory controller.".into());
+        }
+        _ => {
+            return Err(
+                "The 1M window needs readable Linux cgroup memory limits and usage.".into(),
+            );
+        }
+    };
     if let CgroupLimit::Bytes(available) = room
         && available < required
     {

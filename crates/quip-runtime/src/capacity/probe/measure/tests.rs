@@ -5099,6 +5099,33 @@ async fn a_full_context_recall_miss_retries_once_and_reports_the_reason() {
 }
 
 #[tokio::test]
+async fn a_legacy_memory_limit_stops_the_full_trial_before_router_start() {
+    let (_root, dir) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        available_gib: 80,
+        ..Default::default()
+    });
+    let pid = std::process::id();
+    let membership = probe.cgroups.path().join(format!("proc/{pid}/cgroup"));
+    std::fs::write(membership, "5:memory:/jobs\n0::/\n").unwrap();
+    let mut trial = request("legacy-cap", target.clone());
+    trial.mode = ProbeMode::FullContext;
+    let run = probe_run(
+        &dir,
+        Production::default(),
+        trial,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert!(run.outcome.detail.unwrap().contains("cgroup v1"));
+    assert_eq!(lock(&probe.world).starts, 0);
+    assert!(target.full_window(&dir).is_none());
+}
+
+#[tokio::test]
 async fn the_full_context_trial_checks_the_container_before_starting_a_router() {
     let (_root, dir) = state();
     let target = linux_target();
