@@ -3,6 +3,7 @@ use super::{
     config::{OmlxModel, ReviewedCode, Staging, check_capacity, maximum_instances_for_memory},
     verified_model::ready_model_path_for,
 };
+use crate::engine::weight_removal::Serving;
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
     capacity::{
@@ -46,6 +47,7 @@ use tokio::sync::Semaphore;
 const PREVIOUS_GENERATIONS_KEPT: usize = 3;
 
 /// Validated before registration and activated under the daemon's state lock.
+#[derive(Clone)]
 pub struct ManagedOmlxPlan {
     settings: Settings,
     managed: ManagedOmlxSettings,
@@ -159,6 +161,37 @@ impl OtherModel {
 }
 
 impl ManagedOmlxPlan {
+    /// A hot default change does not restart the engine. If the original
+    /// primary model is removed, the next generation must use the new one.
+    pub(crate) fn replacing(
+        &self,
+        removed: &str,
+        default: Option<&str>,
+    ) -> Result<Option<Self>, OmlxError> {
+        if self.catalog.id != removed {
+            return Ok(None);
+        }
+        let Some(next) = default.filter(|id| *id != removed) else {
+            return Err(OmlxError::Invalid("Choose another default first."));
+        };
+        let (installed, _) =
+            installed_others(&self.settings, &self.config_dir, removed, self.review);
+        let replacement = installed
+            .into_iter()
+            .find(|model| model.entry.id == next)
+            .ok_or(OmlxError::Invalid(
+                "The new default model is not ready. Verify it before removing this one.",
+            ))?;
+        let mut plan = self.clone();
+        plan.catalog = replacement.entry;
+        plan.managed.model = next.into();
+        plan.settings.execution =
+            crate::settings::ExecutionSettings::ManagedOmlx(plan.managed.clone());
+        plan.weights = replacement.weights;
+        plan.reviewed = replacement.reviewed;
+        Ok(Some(plan))
+    }
+
     /// The `[capacity]` settings the plan was built with.
     pub(crate) fn capacity_settings(&self) -> &crate::settings::CapacitySettings {
         &self.settings.capacity
@@ -353,6 +386,7 @@ impl ManagedOmlxPlan {
                 "managed oMLX preflight belongs to another config directory".into(),
             ));
         }
+        let serving = Serving::acquire(&self.weights).map_err(engine_error)?;
         let weights = self.ready_weights()?;
         let root = paths.state.join("managed-omlx");
         owned_directory(&root).map_err(engine_error)?;
@@ -385,6 +419,20 @@ impl ManagedOmlxPlan {
         if let Some(only) = only {
             others.retain(|other| only.iter().any(|id| id == other.id()));
         }
+        let mut stores = std::collections::BTreeMap::from([(self.catalog.id, serving)]);
+        for other in &others {
+            let installed = &other.installed;
+            let lease = Serving::acquire(&installed.weights).map_err(engine_error)?;
+            // A remover may have won between discovery and taking the lease.
+            ready_model_path_for(
+                &self.config_dir,
+                other.id(),
+                &installed.weights,
+                &installed.reviewed,
+            )
+            .map_err(engine_error)?;
+            stores.insert(other.id(), lease);
+        }
         let instances = NonZeroU32::new(capacity.instances).unwrap_or(NonZeroU32::MIN);
         let context_tokens = u32::try_from(capacity.limit).unwrap_or(u32::MAX);
 
@@ -392,7 +440,7 @@ impl ManagedOmlxPlan {
         // data is kept by model revision and the single engine lease excludes
         // overlap.
         let mut attempts = 0;
-        let (engine, generation) = loop {
+        let (mut engine, generation) = loop {
             attempts += 1;
             let port = match self.managed.port {
                 Some(port) => port,
@@ -431,12 +479,17 @@ impl ManagedOmlxPlan {
                 {
                     eprintln!("quip: the engine does not serve {model}: {error}");
                     others.retain(|other| other.id() != model);
+                    stores.remove(model);
                     continue;
                 }
                 Err(error) => return Err(engine_error(error)),
             };
             match prepared
-                .launch_with_lease(&self.managed.python, Some(process_lease.try_clone()?))
+                .launch_with_lease(
+                    &self.managed.python,
+                    Some(process_lease.try_clone()?),
+                    &stores.values().collect::<Vec<_>>(),
+                )
                 .await
             {
                 Ok(engine) => break (engine, generation),
@@ -447,6 +500,7 @@ impl ManagedOmlxPlan {
                 Err(error) => return Err(engine_error(error)),
             }
         };
+        engine.stores = stores;
         // The healthy child holds the lease, so no other generation can
         // belong to a running server, and no probe can be running.
         generations::prune_previous(&root, &generation, PREVIOUS_GENERATIONS_KEPT, "oMLX");
@@ -536,6 +590,7 @@ impl ManagedOmlxPlan {
         // One engine at a time: the lease keeps production out, not an
         // earlier probe engine that has not stopped.
         let claim = probe.claim_engine().map_err(engine_error)?;
+        let serving = Serving::acquire(&self.weights).map_err(engine_error)?;
         let weights = self.ready_weights()?;
         let mut attempts = 0;
         loop {
@@ -560,10 +615,11 @@ impl ManagedOmlxPlan {
                 )
                 .map_err(engine_error)?;
             match prepared
-                .launch_with_lease(&self.managed.python, Some(probe.lease()?))
+                .launch_with_lease(&self.managed.python, Some(probe.lease()?), &[&serving])
                 .await
             {
                 Ok(mut engine) => {
+                    engine.stores.insert(self.catalog.id, serving);
                     engine.probe = Some(claim);
                     return Ok(engine);
                 }
@@ -1370,6 +1426,29 @@ mod tests {
         );
         engine.stop(true).await.unwrap();
         probe.finish().unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn removal_after_switching_default_changes_the_next_launch_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        fs::DirBuilder::new().mode(0o700).create(&config).unwrap();
+        let plan = ManagedOmlxPlan::fixture(
+            ManagedOmlxSettings::new("/fixture/python".into()),
+            &config,
+            128 << 30,
+        );
+        let old = plan.catalog.id;
+        let next = "qwen4-standard";
+        assert!(plan.replacing(old, Some(old)).is_err());
+        assert!(plan.replacing(old, Some(next)).is_err());
+        plan.install(next);
+        let replaced = plan.replacing(old, Some(next)).unwrap().unwrap();
+        assert_eq!(replaced.catalog.id, next);
+        assert_eq!(replaced.settings.execution.managed_model(), Some(next));
+        assert!(replaced.weights.ends_with(next));
+        assert!(replaced.replacing(old, Some(next)).unwrap().is_none());
     }
 
     /// A launch serves every installed model: the configured one as the

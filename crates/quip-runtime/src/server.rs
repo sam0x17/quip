@@ -457,6 +457,7 @@ async fn serve_inner(
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
+        let mut removal_recovery = crate::models::remove::Recovery::start(&paths).await?;
         let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
             .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
         #[cfg_attr(not(test), allow(unused_mut))]
@@ -562,7 +563,9 @@ async fn serve_inner(
                 Some(Transition::EngineStart) => {
                     engine_change = Some(relaunch(engine.take().expect("engine controller"), &paths));
                 }
-                Some(Transition::Inventory) => {
+                // Pending explicit changes (notably removal of a model
+                // waiting to be added) run before a background swap.
+                Some(Transition::Inventory) if engine_controls.is_empty() && lifecycle_controls.is_empty() => {
                     engine_change = Some(swap_inventory(engine.take().expect("engine controller"), &paths));
                 }
                 _ => {}
@@ -685,7 +688,7 @@ async fn serve_inner(
                                 handle.stop(ProbeStop::Cancel);
                                 Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
                             }
-                            EngineRequest::Engine(_) => Err(handle.busy()),
+                            EngineRequest::Engine(_) | EngineRequest::Remove { .. } => Err(handle.busy()),
                         };
                         let _ = control.reply.send(reply);
                         continue;
@@ -696,6 +699,16 @@ async fn serve_inner(
                     }
                     let command = match control.request.clone() {
                         EngineRequest::Engine(command) => command,
+                        EngineRequest::Remove { model, keep_files } => {
+                            let result = if admission.is_open() {
+                                engine.as_mut().expect("engine controller")
+                                    .remove_model(&paths, &models, supervisor.as_mut(), &model, keep_files).await
+                            } else {
+                                Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED))
+                            };
+                            let _ = control.reply.send(result);
+                            continue;
+                        }
                         EngineRequest::Capacity(request @ (CapacityCommand::Status | CapacityCommand::Cancel)) => {
                             let status = engine.as_ref().expect("engine controller").capacity_status(&paths);
                             // A client plans a probe from the chats it would
@@ -816,6 +829,11 @@ async fn serve_inner(
                 },
                 () = admission.changed() => {},
                 () = inventory.changed() => {},
+                () = removal_recovery.wait(), if admission.is_open() && engine_change.is_none() => {
+                    if let Err(error) = removal_recovery.attempt(&paths).await {
+                        break Err(error);
+                    }
+                },
                 () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },
                     if agent_signal.is_some() && admission.is_open() => {
                     if !admission.is_open() { continue; }
@@ -989,6 +1007,20 @@ async fn hung_up(stream: &mut BufReader<UnixStream>) {
     }
 }
 
+async fn engine_request(
+    engine: &mpsc::Sender<EngineControl>,
+    request: EngineRequest,
+) -> Result<std::result::Result<ServerResult, ProtocolError>> {
+    let (reply, response) = oneshot::channel();
+    match engine.try_send(EngineControl { request, reply }) {
+        Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped),
+        Err(_) => Ok(Err(protocol(
+            ErrorCode::Busy,
+            "engine control queue is full or closing",
+        ))),
+    }
+}
+
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
         resources,
@@ -1089,7 +1121,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 SessionTransferAction::Commit { .. } | SessionTransferAction::CommitForeign(_)
             ))
             || matches!(&request.action, ClientAction::Models(command)
-                if matches!(command.as_ref(), ModelCommand::Install(_)))
+                if matches!(command.as_ref(), ModelCommand::Install(_) | ModelCommand::Remove { .. }))
         {
             admission.enter().map(Some)
         } else {
@@ -1114,8 +1146,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             let activity = activity.as_mut().ok().and_then(Option::take);
             transfer.handle(&transfer_services, *action, activity).await
         } else if let ClientAction::Models(command) = request.action {
-            // Model jobs belong to the daemon, not to a chat.
-            models.handle(*command).await
+            match *command {
+                ModelCommand::Remove { model, keep_files } => {
+                    engine_request(&engine, EngineRequest::Remove { model, keep_files }).await?
+                }
+                command => models.handle(command).await,
+            }
         } else if let ClientAction::Environments(action) = request.action {
             // Snapshot files belong to the persistent store, even on a
             // connection bound to an ephemeral chat.
@@ -1251,14 +1287,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ClientAction::Capacity(command) => EngineRequest::Capacity(*command),
                 _ => unreachable!("engine request"),
             };
-            let (reply, response) = oneshot::channel();
-            match engine.try_send(EngineControl { request, reply }) {
-                Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
-                Err(_) => Err(protocol(
-                    ErrorCode::Busy,
-                    "engine control queue is full or closing",
-                )),
-            }
+            engine_request(&engine, request).await?
         } else if let ClientAction::Lifecycle(command) = &request.action {
             let (reply, response) = oneshot::channel();
             let (after_write, write_complete) = oneshot::channel();

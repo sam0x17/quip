@@ -360,6 +360,9 @@ pub(crate) struct Control {
 }
 
 struct ActiveRun {
+    /// A managed model chosen when this turn began. The saved default
+    /// may change while it runs.
+    default_model: Option<String>,
     ephemeral: Option<Arc<EphemeralChat>>,
     lease: RunLease,
     session_id: SessionId,
@@ -1451,6 +1454,7 @@ impl Supervisor {
             external,
             secrets,
         } = prepared;
+        let default_model = turn.default_model.clone();
         let directory = tool_context.cwd.clone();
         // An answer run reads and sends mail only, so it writes nothing to a
         // shared checkout.
@@ -1692,6 +1696,7 @@ impl Supervisor {
         self.active.insert(
             run.id,
             ActiveRun {
+                default_model,
                 ephemeral,
                 lease,
                 session_id: run.session_id,

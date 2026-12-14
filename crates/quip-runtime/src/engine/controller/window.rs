@@ -11,6 +11,7 @@ struct Request {
     run: Option<RunId>,
     private: bool,
     model: String,
+    claim: removal::Claim,
     reply: oneshot::Sender<Routing>,
 }
 
@@ -81,6 +82,7 @@ impl Windows {
         run: Option<RunId>,
         private: bool,
         model: &str,
+        claim: removal::Claim,
     ) -> oneshot::Receiver<Routing> {
         let (reply, receive) = oneshot::channel();
         let replaced = self.pending.lock().expect("window queue").replace(Request {
@@ -88,6 +90,7 @@ impl Windows {
             run,
             private,
             model: model.into(),
+            claim,
             reply,
         });
         debug_assert!(replaced.is_none_or(|request| request.reply.is_closed()));
@@ -116,6 +119,7 @@ impl EngineRoutes {
     pub(crate) fn offers_full_window(&self, model: &str) -> bool {
         let capacity = self.capacity();
         capacity.full_window
+            && !self.removals.withdrawn(model)
             && !self.windows.stale.load(Ordering::Acquire)
             && (model.is_empty() || (capacity.serves(model) && capacity.is_configured(model)))
             && self.health.cap().is_none()
@@ -318,6 +322,7 @@ impl Managed {
                             request.private,
                             &request.model,
                             Some(FULL_CONTEXT_TOKENS),
+                            request.claim,
                         );
                         let _ = request.reply.send(route.into());
                     }

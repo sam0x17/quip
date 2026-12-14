@@ -152,6 +152,12 @@ impl Directory {
         })
     }
 
+    /// The pinned descriptor for operations spanning two directories.
+    #[cfg(feature = "server")]
+    pub(crate) fn descriptor(&self) -> &File {
+        &self.file
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

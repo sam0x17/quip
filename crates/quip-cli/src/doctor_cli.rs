@@ -205,6 +205,15 @@ pub(crate) async fn run(
         credential_mode,
         live,
     );
+    for finding in quip_runtime::models::remove::inspect(paths) {
+        use quip_runtime::models::remove::StoreCheck;
+        let (status, detail) = match finding {
+            StoreCheck::Verified(line) => (Status::Ok, line),
+            StoreCheck::Notice(line) => (Status::Notice, line),
+            StoreCheck::Failed(line) => (Status::Failed, line),
+        };
+        report.record("model_storage", status, detail);
+    }
     check_goals(&mut report, status.as_ref());
     check_providers(&mut report, paths).await;
     environments::check(&mut report, paths).await;

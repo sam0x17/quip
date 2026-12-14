@@ -120,6 +120,7 @@ impl ProbePreset {
 
 /// A running probe router. Nothing routes chats to it.
 pub struct ProbeRouter {
+    pub(crate) store_lease: Option<crate::engine::weight_removal::Serving>,
     child: Child,
     pid: u32,
     control: Arc<Control>,
@@ -208,7 +209,7 @@ impl ProbeRouter {
             control,
             endpoint,
             owned,
-        } = Spawned::start(command, api_key)?;
+        } = Spawned::start(command, api_key, &config.weights)?;
         let mut router = Self {
             child,
             pid,
@@ -221,6 +222,7 @@ impl ProbeRouter {
             gpu,
             partial_offload: config.allow_partial_offload,
             kv_cache: config.kv_cache,
+            store_lease: None,
             claim: probe_claim,
         };
         // The router leads its own process group, which its measure child

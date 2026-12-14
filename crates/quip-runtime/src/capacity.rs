@@ -29,6 +29,7 @@ pub mod host;
 pub mod plan;
 pub mod probe;
 mod records;
+pub(crate) use records::full_profile_files;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use records::write_full_context_report;
 mod stale;

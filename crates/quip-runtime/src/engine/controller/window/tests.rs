@@ -300,7 +300,10 @@ async fn a_manual_1m_ceiling_without_a_measurement_still_uses_the_tested_profile
     fixture.swap().await.unwrap();
     let long = ready(full, FULL_CONTEXT_TOKENS).await;
     assert!(fixture.routes.temporary_window());
+    let removal = fixture.routes.removal_guard(&fixture.model);
+    assert_eq!(removal.unwrap_err().code, ErrorCode::Busy);
     drop(long);
+    assert!(fixture.routes.removal_guard(&fixture.model).is_ok());
     fixture.swap().await.unwrap();
     assert!(!fixture.routes.temporary_window());
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
@@ -312,9 +315,12 @@ async fn cancellation_or_an_expired_report_leaves_the_running_router_alone() {
     let mut fixture = Fixture::start().await;
     let cancelled = fixture.request(true);
     bounded(fixture.routes.wanted()).await;
+    let removal = fixture.routes.removal_guard(&fixture.model);
+    assert_eq!(removal.unwrap_err().code, ErrorCode::Busy);
     cancelled.abort();
     assert!(cancelled.await.is_err());
     assert_eq!(fixture.routes.swap_check(), SwapCheck::None);
+    assert!(fixture.routes.removal_guard(&fixture.model).is_ok());
     let stale = fixture.request(true);
     fs::remove_file(&fixture.report).unwrap();
     assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Unchanged));

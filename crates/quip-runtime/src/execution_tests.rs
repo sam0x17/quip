@@ -192,6 +192,7 @@ impl Fixture {
         self.supervisor.active.insert(
             lease.run_id,
             ActiveRun {
+                default_model: None,
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -246,6 +247,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
         fixture.supervisor.active.insert(
             run.id,
             ActiveRun {
+                default_model: None,
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -367,6 +369,7 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
         fixture.supervisor.active.insert(
             run.id,
             ActiveRun {
+                default_model: None,
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -449,6 +452,7 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
         fixture.supervisor.active.insert(
             lease.run_id,
             ActiveRun {
+                default_model: None,
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,

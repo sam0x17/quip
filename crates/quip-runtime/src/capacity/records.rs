@@ -1237,6 +1237,33 @@ fn full_profile_name(profile: &CapacityProfile) -> String {
     format!("full-profile-{}.json", key.trim_start_matches("sha256:"))
 }
 
+/// Each device selection can have its own 1M report. Its filename
+/// contains only a digest. Remove a profile only when both the stored
+/// identity and the digest identify this backend and model.
+pub(crate) fn full_profile_files(
+    directory: &Directory,
+    backend: &str,
+    model: &str,
+) -> io::Result<Vec<String>> {
+    let mut matching = Vec::new();
+    for item in std::fs::read_dir(directory.path())? {
+        let Ok(name) = item?.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with("full-profile-")
+            && name.ends_with(".json")
+            && let Ok(Some(bytes)) = directory.read(&name, MAX_CAPACITY_REPORT_BYTES)
+            && let Ok(report) = decode_record(&bytes, CapacityProbeReport::validate)
+            && report.profile.backend == backend
+            && report.profile.model == model
+            && full_profile_name(&report.profile) == name
+        {
+            matching.push(name);
+        }
+    }
+    Ok(matching)
+}
+
 pub(super) fn read_full_context_profile(
     state_dir: &Path,
     profile: &CapacityProfile,
@@ -1998,6 +2025,40 @@ mod tests {
         let latest =
             read_full_context_report(&state, &other.profile.backend, &other.profile.model).unwrap();
         assert_eq!(latest, Some(other));
+    }
+
+    #[test]
+    fn removal_matches_all_device_profiles_only_for_the_selected_model() {
+        let (_root, state) = super::super::tests::state();
+        let first = linux_full_report();
+        let mut second = first.clone();
+        second.profile.backend_revision.push_str(" gpus:1-01234567");
+        let mut other = first.clone();
+        other.profile.model = "qwen4-standard".into();
+        for trial in [&first, &second, &other] {
+            write_full_context_report(&state, trial).unwrap();
+        }
+        let directory = Directory::open(&state.join(RECEIPT_DIRECTORY))
+            .unwrap()
+            .unwrap();
+        let copy = format!("full-profile-{}.json", "0".repeat(64));
+        directory
+            .write(&copy, &serde_json::to_vec(&first).unwrap(), || Ok(()))
+            .unwrap();
+        let model = &first.profile.model;
+        let mut matches = full_profile_files(&directory, "llama.cpp", model).unwrap();
+        matches.sort();
+        let mut expected = [
+            full_profile_name(&first.profile),
+            full_profile_name(&second.profile),
+        ];
+        expected.sort();
+        assert_eq!(matches, expected);
+        assert!(
+            full_profile_files(&directory, "omlx", model)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

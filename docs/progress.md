@@ -204,6 +204,31 @@ The Linux tests used 128 GiB of host memory. The one-card profile
 requires at least 70 GiB available. The fitted F16 profile also
 requires more than 64 GiB. A smaller host needs separate proof.
 
+### Model removal checks
+
+Linux tests on 13 December 2026 covered removal and retention, shared
+files, legacy locations, changed paths, concurrent installs and active
+engines. A child process held both model stores after its controller
+released its handles. Restart tests covered interrupted file moves,
+reinstallation followed by `--keep-files` and fallback notices while
+the settings, download or engine lock blocked cleanup. When a notice
+write failed after the rename, Quip restored the previous notice or
+removed the new one and left the model registered. A failed directory
+sync after receipt withdrawal left the measurements and weights intact
+until startup could sync the removal plan and finish cleanup.
+
+The startup test held the settings and download locks until a temporary
+daemon signaled readiness, then released them separately. The daemon
+completed an interrupted removal and marked the new installation without
+a restart. It retries only stores blocked by a lock, up to 60 times at
+one-second intervals. A new removal after reinstallation cleaned up the
+old verified trash first. An unreadable plan left the current registration,
+capacity measurement and fallback notices intact. Retaining files after
+a reinstall cleared only verified old trash. Restart tests showed that
+pending cleanup leaves a newer installation’s measurements alone, even
+for an unmarked or legacy store. The tests used temporary
+stores and simulated engines. Live removal on Apple Silicon remains open.
+
 ### Daemon crashes and storage errors
 
 The journal checker follows final responses, node parents, nested run

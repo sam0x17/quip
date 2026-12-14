@@ -15,12 +15,14 @@
 //!    and the daemon's shutdown end a running probe or inventory swap
 //!    early ([`preempt`]); nothing else is preempted, and every other
 //!    arrival is refused as busy while a transition runs.
-//! 2. An inventory swap, which relaunches the engine to serve models
+//! 2. A model removal, sent as an engine control. It excludes new routes
+//!    through the transition lock and drops a pending addition of its model.
+//! 3. An inventory swap, which relaunches the engine to serve models
 //!    installed since it started. It waits for a drain point and coalesces:
 //!    one swap adds every model installed by then. Ended early while it
 //!    waits for the requests in flight, it changes nothing and stays
 //!    pending; ended once it stopped the engine, it launches nothing.
-//! 3. A capacity probe. An automatic one waits while a swap is pending. An
+//! 4. A capacity probe. An automatic one waits while a swap is pending. An
 //!    explicit one runs, and the production engine it starts again serves
 //!    every installed model, so it takes the pending swap's place.
 
