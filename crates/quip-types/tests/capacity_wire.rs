@@ -14,6 +14,23 @@ fn capacity_commands_have_stable_wire_forms() {
     round_trip(&CapacityCommand::Status, json!({"type": "status"}));
     round_trip(&CapacityCommand::Cancel, json!({"type": "cancel"}));
     round_trip(
+        &CapacityCommand::CancelRun {
+            model: "qwen4-standard".into(),
+            run_id: "r1".into(),
+        },
+        json!({"type": "cancel_run", "data": {"model": "qwen4-standard", "run_id": "r1"}}),
+    );
+    round_trip(
+        &CapacityCommand::ProbeModel {
+            model: "qwen4-standard".into(),
+            request: CapacityProbeRequest::default(),
+        },
+        json!({"type": "probe_model", "data": {
+            "model": "qwen4-standard",
+            "request": CapacityProbeRequest::default(),
+        }}),
+    );
+    round_trip(
         &CapacityCommand::FullContext {
             start: CapacityStart::Idle,
             wait_seconds: Some(120),
@@ -103,6 +120,49 @@ fn capacity_commands_have_stable_wire_forms() {
 }
 
 #[test]
+fn whole_probe_estimates_are_optional_and_age_together() {
+    let estimate = CapacityProbeEta {
+        seconds: 301,
+        with_retries_seconds: 850,
+    };
+    let progress = CapacityProgress {
+        step: 5,
+        steps: 7,
+        detail: "Validating".into(),
+        eta_seconds: Some(290),
+        probe_eta: Some(estimate),
+        ..Default::default()
+    };
+    let mut wire = json!({"step":5,"steps":7,"detail":"Validating","eta_seconds":290,
+        "probe_eta":{"seconds":301,"with_retries_seconds":850}});
+    round_trip(&progress, wire.clone());
+    wire.as_object_mut().unwrap().remove("probe_eta");
+    assert_eq!(
+        serde_json::from_value::<CapacityProgress>(wire)
+            .unwrap()
+            .probe_eta,
+        None
+    );
+    assert_eq!(
+        estimate.remaining(300),
+        Some(CapacityProbeEta {
+            seconds: 1,
+            with_retries_seconds: 550
+        })
+    );
+    assert_eq!(estimate.remaining(301), None);
+    assert_eq!(estimate.remaining(u64::MAX), None);
+    assert_eq!(
+        CapacityProbeEta {
+            seconds: 90,
+            with_retries_seconds: 60
+        }
+        .remaining(0),
+        None
+    );
+}
+
+#[test]
 fn progress_can_report_one_prompts_live_counters() {
     round_trip(
         &CapacityProgress {
@@ -110,6 +170,7 @@ fn progress_can_report_one_prompts_live_counters() {
             steps: 7,
             detail: "Validating".into(),
             eta_seconds: Some(240),
+            probe_eta: None,
             prefill: Some(CapacityPrefill {
                 processed: 120_000,
                 total: 600_000,
@@ -127,6 +188,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
     let session = SessionId::new();
     let status = CapacityStatus {
         backend: EngineBackend::Omlx,
+        probe_model: Some("qwen4-abliterated".into()),
         current: Some(CapacitySummary {
             context_tokens: 262_144,
             instances: 2,
@@ -148,6 +210,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
                 steps: 7,
                 detail: "validating 524,288 tokens".into(),
                 eta_seconds: Some(420),
+                probe_eta: None,
                 prefill: None,
                 notice: None,
             }),
@@ -171,6 +234,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
         &status,
         json!({
             "backend": "omlx",
+            "probe_model": "qwen4-abliterated",
             "current": {
                 "context_tokens": 262_144,
                 "instances": 2,
@@ -222,6 +286,13 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
     let later: CapacityStatus =
         serde_json::from_value(json!({"backend": "omlx", "auto_probe": "nightly"})).unwrap();
     assert_eq!(later.auto_probe, AutoProbe::Unknown);
+    assert_eq!(later.probe_model, None);
+    assert!(
+        serde_json::to_value(&later)
+            .unwrap()
+            .get("probe_model")
+            .is_none()
+    );
     let result = ServerResult::Capacity(Box::new(status.clone()));
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(value["type"], "capacity");

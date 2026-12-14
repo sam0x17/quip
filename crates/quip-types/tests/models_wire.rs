@@ -20,6 +20,34 @@ fn job_id() -> ModelJobId {
 }
 
 #[test]
+fn a_removal_preview_names_the_verified_directory_and_defaults_to_no_location() {
+    let mut wire = json!({"type": "removal_preview", "data": {
+        "model": "qwen4-standard", "location": "/Local Models/qwen4-standard",
+        "removable_bytes": 100, "kept_files": [], "owned": true, "revision": "reviewed"
+    }});
+    let reply = ModelReply::RemovalPreview(Box::new(models::RemovalPreview {
+        model: "qwen4-standard".into(),
+        location: "/Local Models/qwen4-standard".into(),
+        removable_bytes: 100,
+        kept_files: vec![],
+        owned: true,
+        revision: "reviewed".into(),
+    }));
+    round_trip(&reply, wire.clone());
+    assert!(
+        wire["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("location")
+            .is_some()
+    );
+    let ModelReply::RemovalPreview(older) = serde_json::from_value(wire).unwrap() else {
+        panic!("expected a removal preview");
+    };
+    assert!(older.location.as_os_str().is_empty());
+}
+
+#[test]
 fn model_commands_have_stable_wire_forms() {
     round_trip(
         &ModelCommand::Jobs {
@@ -58,6 +86,26 @@ fn model_commands_have_stable_wire_forms() {
             model: "qwen4-standard".into(),
         }),
         json!({"type": "install", "data": {"command_id": COMMAND, "model": "qwen4-standard"}}),
+    );
+    round_trip(
+        &ModelCommand::RetryInstall {
+            request: ModelInstallRequest {
+                command_id: COMMAND.parse().unwrap(),
+                model: "qwen4-standard".into(),
+            },
+            job: job_id(),
+            destination: "/Local Models/qwen4-standard".into(),
+        },
+        json!({"type": "retry_install", "data": {
+            "request": {"command_id": COMMAND, "model": "qwen4-standard"}, "job": JOB,
+            "destination": "/Local Models/qwen4-standard"
+        }}),
+    );
+    assert!(
+        serde_json::from_value::<ModelCommand>(json!({"type": "retry_install", "data": {
+            "request": {"command_id": COMMAND, "model": "qwen4-standard"}, "job": JOB
+        }}))
+        .is_err()
     );
     // The family is a client action tagged by name like any other, and no
     // handshake gates it: a newer client sends it at the protocol version

@@ -15,6 +15,8 @@ use crate::settings::{
 use quip_types::ThinkingLevel;
 use std::collections::BTreeMap;
 
+mod installed;
+
 /// Each palette role as a color of its own, which the model controls draw
 /// with in unit tests.
 pub(in crate::app) fn role(name: &str) -> ratatui::style::Style {
@@ -356,6 +358,40 @@ pub(in crate::app) fn managed_state(app: &App) -> ChatModelState {
     local.name = "Qwen4 35B A3B Uncensored (8-bit)".into();
     local.provider = "oMLX".into();
     state.display.model = "qwen4-abliterated".into();
+    state
+}
+
+/// Two routable models with different context choices and a provider.
+pub(in crate::app) fn installed_state(app: &App) -> ChatModelState {
+    let mut state = managed_state(app);
+    let first = &mut state.models[0];
+    first.local = Some(quip_types::LocalModelInfo {
+        resident: true,
+        receipt: quip_types::LocalReceipt::Measured,
+    });
+    first.context_tokens = state.context_limit;
+    first.context = Some(quip_types::ModelContext {
+        choices: state.context_choices.clone(),
+        default: 262_144,
+        reason: "measured on this host".into(),
+    });
+    state.display.context_tokens = 262_144;
+    state.context_reason = "measured on this host".into();
+    state.context_hint.clear();
+    let mut next = first.clone();
+    next.id = "qwen4-standard".into();
+    next.name = "Qwen4 35B A3B Standard (8-bit)".into();
+    next.local = Some(Default::default());
+    next.context_tokens = 65_536;
+    next.context = Some(quip_types::ModelContext {
+        choices: vec![16_384, 32_768, 65_536],
+        default: 65_536,
+        reason: "not measured on this host".into(),
+    });
+    state
+        .switch_thinking
+        .insert(next.id.clone(), ReasoningLevel::Low);
+    state.models.push(next);
     state
 }
 

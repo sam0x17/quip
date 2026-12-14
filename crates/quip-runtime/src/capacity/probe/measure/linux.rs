@@ -1,19 +1,22 @@
 //! The Linux measurement (design section 5.5).
 
 mod decode;
+#[cfg(test)]
+mod forecast_tests;
 
 use super::{
-    DeferReason, End, EngineSpec, MeasureContext, Measured, Measurement, ProbeEngines, ProbeResult,
-    ProbeSampler, ProbeSession, SplitFacts, StepProgress, Stepped, Stepper, Watched, millis,
-    prefill_rate, rate,
+    DeferReason, End, EngineSpec, MeasureContext, Measured, Measurement, ProbeEngines,
+    ProbeEstimate, ProbeResult, ProbeSampler, ProbeSession, SplitFacts, StepProgress, Stepped,
+    Stepper, Watched, millis, prefill_rate, rate,
 };
 use crate::capacity::{
-    OverheadPoint, PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementVerdict, ProbeAlternative,
-    ProbeConditions, ProbeDevice, ProbeDeviceMemory, ProbeMeasurements, ProbeStep, ProbeStepKind,
-    ProbeStepOutcome, QuantizationCandidate, VramFit, grouped,
+    OverheadPoint, PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementVerdict, PredictedLoad,
+    ProbeAlternative, ProbeConditions, ProbeDevice, ProbeDeviceMemory, ProbeMeasurements,
+    ProbeStep, ProbeStepKind, ProbeStepOutcome, QuantizationCandidate, VramFit, grouped,
     host::{LinuxRoot, eligibility::and_list, linux::CgroupLimit},
     plan::{
-        GPU_CREEP_BYTES, GPU_RESERVE_BYTES, MIB, VramModel, plan_linux_instances,
+        GPU_CREEP_BYTES, GPU_RESERVE_BYTES, GRANULARITY, MIB, MINIMUM_CONTEXT, VramModel,
+        plan_linux_instances,
         split::{LayerLayout, PipelineMode},
         vram::DeviceLoad,
     },
@@ -41,6 +44,88 @@ const LINUX_MAX_OUTPUT_TOKENS: u64 = 32_768;
 /// The partial-offload step loads at a multiple of this above the
 /// ceiling.
 const PARTIAL_OFFLOAD_STEP_TOKENS: u64 = 65_536;
+const REPLY_SECONDS: u64 = 10;
+
+/// The ordinary search can step down once. A fitted alternative or
+/// explicit 1M trial only retries recall on its own worker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trial {
+    Ceiling,
+    Lower,
+    Fitted,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Load(Duration),
+    ShortRetry(u64),
+    Validate,
+    RecallRetry,
+}
+
+impl Trial {
+    fn estimate(
+        self,
+        prompt: u64,
+        stage: Stage,
+        speed: u64,
+        warm: u64,
+        partial_limit: Option<u64>,
+        budget: Duration,
+    ) -> ProbeEstimate {
+        let active = match stage {
+            Stage::Load(_) => prompt, // Validation follows the load and warmup.
+            Stage::ShortRetry(short) => short,
+            Stage::Validate | Stage::RecallRetry => prompt,
+        };
+        let mut estimate = ProbeEstimate::new(active, speed, budget);
+        match stage {
+            Stage::Load(time) => estimate = estimate.loading(time.as_secs()),
+            Stage::ShortRetry(_) => estimate.remaining.add(prompt, REPLY_SECONDS),
+            Stage::Validate | Stage::RecallRetry => {}
+        }
+        estimate.remaining.add(0, REPLY_SECONDS);
+        if !matches!(stage, Stage::RecallRetry) {
+            estimate.retries.add(prompt, REPLY_SECONDS);
+        }
+        if self == Self::Fitted {
+            return estimate;
+        }
+
+        let context = prompt + VALIDATION_MARGIN_TOKENS;
+        let mut retry_context = context;
+        if self == Self::Ceiling && context >= MINIMUM_CONTEXT + GRANULARITY {
+            retry_context -= GRANULARITY;
+            // One warm reload and up to two tries on the lower worker.
+            estimate.retries.add(
+                2 * (retry_context - VALIDATION_MARGIN_TOKENS),
+                warm + 2 * REPLY_SECONDS,
+            );
+        }
+        if let Some(limit) = partial_limit {
+            let fitted = |ceiling| {
+                partial_offload_context(ceiling, limit)
+                    .map(|context| context - VALIDATION_MARGIN_TOKENS)
+            };
+            let normal = fitted(context);
+            if let Some(tokens) = normal {
+                estimate.remaining.add(tokens, warm + REPLY_SECONDS);
+            }
+            // The alternative runs once, above whichever ceiling passed.
+            // Charge only the difference from the ordinary path.
+            if let Some(tokens) = fitted(retry_context) {
+                let extra = (2 * tokens).saturating_sub(normal.unwrap_or_default());
+                let overhead = if normal.is_some() {
+                    REPLY_SECONDS
+                } else {
+                    warm + 2 * REPLY_SECONDS
+                };
+                estimate.retries.add(extra, overhead);
+            }
+        }
+        estimate
+    }
+}
 
 /// The context `--allow-partial-offload` measures above the full-offload
 /// `ceiling`: a third more, rounded up to a multiple of 65,536 and at most
@@ -362,10 +447,46 @@ where
         Self::STEPS + if self.inputs.partial_offload { 2 } else { 0 }
     }
 
-    fn progress(&mut self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
+    fn estimate(
+        &self,
+        stepper: &Stepper<S>,
+        trial: Trial,
+        prompt: u64,
+        stage: Stage,
+    ) -> ProbeEstimate {
+        // Fitting can move work onto the CPU. Use this worker's own
+        // warmup, or wait for live counters if there is no usable rate.
+        let speed = if trial == Trial::Fitted {
+            rate(self.state.shallow.as_ref().and_then(prefill_rate)).unwrap_or_default()
+        } else if !self.inputs.qualified_gpu {
+            0
+        } else if self.inputs.split.is_some() {
+            4_200
+        } else {
+            7_000
+        };
+        trial.estimate(
+            prompt,
+            stage,
+            u64::from(speed),
+            self.state.costs.estimate(PredictedLoad::Warm).as_secs(),
+            self.inputs
+                .partial_offload
+                .then_some(self.inputs.model_limit),
+            stepper.budget.remaining(),
+        )
+    }
+
+    fn progress(
+        &mut self,
+        cx: &mut MeasureContext<'_>,
+        detail: String,
+        eta: Option<Duration>,
+        estimate: Option<ProbeEstimate>,
+    ) {
         let steps = if cx.full_context { 3 } else { self.steps() };
         self.state.progress = (self.state.progress + 1).min(steps);
-        self.update_progress(cx, detail, eta);
+        self.update_progress(cx, detail, eta, estimate);
     }
 
     fn update_progress(
@@ -373,12 +494,14 @@ where
         cx: &mut MeasureContext<'_>,
         detail: String,
         eta: Option<Duration>,
+        estimate: Option<ProbeEstimate>,
     ) {
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
             steps: if cx.full_context { 3 } else { self.steps() },
             detail,
             eta,
+            estimate,
             notice: self.state.notice.take(),
         });
     }
@@ -388,6 +511,9 @@ where
         self.state.shallow = None;
         self.state.decode = decode::Rule::Ratio;
         if self.state.session.take().is_some() {
+            let notice = self.state.notice.take();
+            self.update_progress(cx, "Stopping the probe engine".into(), None, None);
+            self.state.notice = notice;
             self.engines.stop().await;
             let _ = cx.recorder.engine(None);
         }
@@ -420,10 +546,25 @@ where
         context: u64,
         purpose: LoadPurpose,
         expected_vram: u64,
+        trial: Trial,
     ) -> Result<LinuxLoad, End> {
         self.stop_engine(cx).await;
         let prediction = self.prediction();
         let eta = self.state.costs.estimate(prediction.kind());
+        // A refit point doesn't predict the next ceiling. A fitted
+        // worker's throughput is unknown until it answers the warmup.
+        let estimate = (!matches!(
+            purpose,
+            LoadPurpose::SecondPoint | LoadPurpose::PartialOffload
+        ))
+        .then(|| {
+            self.estimate(
+                stepper,
+                trial,
+                context - VALIDATION_MARGIN_TOKENS,
+                Stage::Load(eta),
+            )
+        });
         self.progress(
             cx,
             format!(
@@ -432,6 +573,7 @@ where
                 purpose.as_str()
             ),
             Some(eta),
+            estimate,
         );
         let partial = purpose == LoadPurpose::PartialOffload;
         let started = self
@@ -687,6 +829,7 @@ where
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
         context: u64,
+        trial: Trial,
     ) -> Result<bool, End> {
         let prompt = if cx.full_context {
             quip_types::FULL_CONTEXT_MAX_INPUT
@@ -711,7 +854,9 @@ where
         // A CPU-heavy warmup can be much slower than the sustained
         // prefill. Omit estimates beyond the trial's hard deadline.
         let eta = prefill
-            .map(|speed| Duration::from_secs_f64(prompt as f64 / f64::from(speed) + 10.0))
+            .map(|speed| {
+                Duration::from_secs_f64(prompt as f64 / f64::from(speed) + REPLY_SECONDS as f64)
+            })
             .filter(|eta| !cx.full_context || *eta <= stepper.budget.remaining());
         let validating = format!("Validating {} tokens", grouped(context));
         if let Some((step, retry)) = self
@@ -719,11 +864,17 @@ where
             .decode
             .rejected_warmup(self.state.shallow.as_ref(), context)
         {
+            let short = step.prompt_tokens.unwrap_or_default();
             self.state.steps.push(step);
             if !retry {
                 return Ok(false);
             }
-            self.progress(cx, "Retrying short recall with fresh markers".into(), eta);
+            self.progress(
+                cx,
+                "Retrying short recall with fresh markers".into(),
+                eta,
+                Some(self.estimate(stepper, trial, prompt, Stage::ShortRetry(short))),
+            );
             let Some((mut step, answer)) = self
                 .validation_request(stepper, cx, context, ProbeStepKind::Calibrate, 0)
                 .await?
@@ -736,9 +887,19 @@ where
                 return Ok(false);
             }
             self.state.shallow = Some(answer);
-            self.update_progress(cx, validating, eta);
+            self.update_progress(
+                cx,
+                validating,
+                eta,
+                Some(self.estimate(stepper, trial, prompt, Stage::Validate)),
+            );
         } else {
-            self.progress(cx, validating, eta);
+            self.progress(
+                cx,
+                validating,
+                eta,
+                Some(self.estimate(stepper, trial, prompt, Stage::Validate)),
+            );
         }
 
         for attempt in 0..2 {
@@ -757,6 +918,7 @@ where
                         cx,
                         format!("Retrying recall at {} tokens", grouped(context)),
                         eta,
+                        Some(self.estimate(stepper, trial, prompt, Stage::RecallRetry)),
                     );
                 }
                 continue;
@@ -866,12 +1028,19 @@ where
         let tokens = grouped(context);
         let measured = async {
             let load = self
-                .load(stepper, cx, context, LoadPurpose::PartialOffload, 0)
+                .load(
+                    stepper,
+                    cx,
+                    context,
+                    LoadPurpose::PartialOffload,
+                    0,
+                    Trial::Fitted,
+                )
                 .await?;
             if !matches!(load, LinuxLoad::Measured(_)) {
                 return Ok(format!("{tokens} did not load"));
             }
-            if !self.validate(stepper, cx, context).await? {
+            if !self.validate(stepper, cx, context, Trial::Fitted).await? {
                 let why = self
                     .state
                     .steps
@@ -964,7 +1133,7 @@ where
         } else {
             "Checking that the GPU is idle"
         };
-        self.progress(cx, checking.into(), None);
+        self.progress(cx, checking.into(), None, None);
         let gate = stepper
             .collect(GATE_WINDOW)
             .await
@@ -1017,10 +1186,17 @@ where
             .await
             .map_err(End::Failed)?;
             let load = self
-                .load(stepper, cx, context, LoadPurpose::PartialOffload, 0)
+                .load(
+                    stepper,
+                    cx,
+                    context,
+                    LoadPurpose::PartialOffload,
+                    0,
+                    Trial::Fitted,
+                )
                 .await?;
             if !matches!(load, LinuxLoad::Measured(_))
-                || !self.validate(stepper, cx, context).await?
+                || !self.validate(stepper, cx, context, Trial::Fitted).await?
             {
                 let detail = self
                     .state
@@ -1090,7 +1266,9 @@ where
         let searched = async {
             while let Some((context, purpose)) = search.next_load() {
                 let expected = search.predict(context);
-                let load = self.load(stepper, cx, context, purpose, expected).await?;
+                let load = self
+                    .load(stepper, cx, context, purpose, expected, Trial::Ceiling)
+                    .await?;
                 search.record_load(load);
                 self.record_points(cx, &search, measured_at_ms)?;
                 let keep = search.next_load().is_none()
@@ -1100,18 +1278,31 @@ where
                     self.stop_engine(cx).await;
                 }
             }
+            let ceiling = search.validation();
             while let Some(context) = search.validation() {
+                let trial = if Some(context) == ceiling {
+                    Trial::Ceiling
+                } else {
+                    Trial::Lower
+                };
                 if self.state.loaded_at != Some(context) {
                     let expected = search.predict(context);
                     let load = self
-                        .load(stepper, cx, context, LoadPurpose::Validation, expected)
+                        .load(
+                            stepper,
+                            cx,
+                            context,
+                            LoadPurpose::Validation,
+                            expected,
+                            trial,
+                        )
                         .await?;
                     if !search.record_validation_load(context, load) {
                         self.stop_engine(cx).await;
                         continue;
                     }
                 }
-                let passed = self.validate(stepper, cx, context).await?;
+                let passed = self.validate(stepper, cx, context, trial).await?;
                 search.record_validation(context, passed);
                 if !passed {
                     self.stop_engine(cx).await;

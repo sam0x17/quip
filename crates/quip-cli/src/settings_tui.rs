@@ -53,6 +53,10 @@ static PREFERENCE_QUEUE: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<
     std::sync::Mutex::new(None);
 
 impl Source for SettingsSource {
+    fn terminal_download(&self) -> Option<&dyn quip_tui::settings::TerminalDownload> {
+        Some(self)
+    }
+
     fn model_catalog(&self, paths: &RuntimePaths) -> Option<quip_tui::settings::ModelCatalog> {
         crate::model_cli::inventory(&paths.config, &crate::model_cli::Host::current()).catalog()
     }
@@ -3716,6 +3720,7 @@ url = "https://example.invalid/mcp"
                 result: Ok(ServerResult::Capacity(Box::new(
                     quip_types::CapacityStatus {
                         backend: quip_types::EngineBackend::Omlx,
+                        probe_model: None,
                         current: None,
                         run: Some(quip_types::CapacityRun {
                             run_id: "r9".into(),
@@ -3802,6 +3807,7 @@ url = "https://example.invalid/mcp"
             ClientAction::Capacity(_) => Ok(ServerResult::Capacity(Box::new(
                 quip_types::CapacityStatus {
                     backend: quip_types::EngineBackend::Omlx,
+                    probe_model: None,
                     current: None,
                     run: Some(quip_types::CapacityRun {
                         run_id: "r9".into(),

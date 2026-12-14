@@ -3,7 +3,7 @@
 //! reinstall, until a new generation has actually staged the model.
 
 use super::{Directory, EngineController, EnginePlan, EngineRoutes};
-use crate::models::remove::{ActiveStore, notice_file as file};
+use crate::models::remove::{ActiveStore, Removal, notice_file as file};
 use crate::{
     RuntimePaths,
     execution::{GenerationCapacity, Supervisor, protocol},
@@ -235,7 +235,7 @@ impl EngineController {
         service: &ModelService,
         supervisor: Option<&mut Supervisor>,
         model: &str,
-        keep: bool,
+        action: Removal,
     ) -> Result<ServerResult, ProtocolError> {
         let routes = self.routes();
         let _transition = routes
@@ -263,7 +263,9 @@ impl EngineController {
                             .iter()
                             .any(|row| Some(&row.id) == default.as_ref())
                     {
-                        managed.routes.request_reread();
+                        if action != Removal::Preview {
+                            managed.routes.request_reread();
+                        }
                         return Err(protocol(
                             ErrorCode::Busy,
                             "The new default has not started yet. Use it in a chat first, then retry.",
@@ -317,7 +319,10 @@ impl EngineController {
                 lease,
             })
         });
-        let reply = service.remove(paths, model, keep, local).await?;
+        let reply = service.remove(paths, model, action, local).await?;
+        if !matches!(reply, quip_types::ModelReply::Removed { .. }) {
+            return Ok(ServerResult::Models(Box::new(reply)));
+        }
         if let Some(managed) = &mut self.managed {
             if let Some(plan) = replacement {
                 managed.plan = Arc::new(EnginePlan::Omlx(plan));

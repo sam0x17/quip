@@ -75,6 +75,46 @@ impl Fixture {
     fn records(&self) -> Directory {
         Directory::open(&self.paths.config).unwrap().unwrap()
     }
+
+    fn set_other_location(&self, path: Option<PathBuf>) {
+        let store = SettingsStore::open(&self.paths.config).unwrap();
+        let mut saved = store.load().unwrap();
+        let locations = &mut saved.settings.model_storage.locations;
+        if let Some(path) = path {
+            locations.insert(OTHER.into(), path);
+        } else {
+            locations.remove(OTHER);
+        }
+        store.update(&saved.stamp, saved.settings).unwrap();
+    }
+}
+
+// These storage fixtures have no service jobs.
+fn apply(
+    paths: &RuntimePaths,
+    entry: &CatalogEntry,
+    action: Removal,
+    local: Option<&ActiveStore>,
+) -> RemovalResult<ModelReply> {
+    super::apply(paths, entry, action, local, |_, _| Ok(()))
+}
+
+fn begin_removal(
+    paths: &RuntimePaths,
+    records: &Directory,
+    id: &str,
+    weights: &Directory,
+) -> io::Result<Retirement> {
+    retire_with_notice(paths, id, || Retirement::begin(records, id, weights))
+}
+
+fn remove(
+    paths: &RuntimePaths,
+    entry: &CatalogEntry,
+    keep_files: bool,
+    local: Option<&ActiveStore>,
+) -> RemovalResult<ModelReply> {
+    apply(paths, entry, Removal::Direct { keep_files }, local)
 }
 
 fn recover(paths: &RuntimePaths) {
@@ -249,6 +289,81 @@ fn a_failed_retirement_sync_preserves_measurements_and_weights_until_recovery() 
     assert!(!f.paths.config.join(&pending).exists());
     assert!(capacity.read(&profile, 100).unwrap().is_none());
     assert!(f.files.iter().all(|file| !file.exists()));
+}
+
+#[tokio::test]
+async fn a_shared_store_stays_kept_after_retirement_and_a_settings_change() {
+    for confirm in [false, true] {
+        let f = Fixture::new(Settings::default(), false);
+        recover(&f.paths);
+        let alias = f.paths.state.join("other model");
+        symlink(&f.weights, &alias).unwrap();
+        f.set_other_location(Some(if confirm { alias } else { f.weights.clone() }));
+        let action = if confirm {
+            let preview = plan(&f);
+            assert!(preview.owned);
+            assert_eq!(preview.removable_bytes, 0);
+            assert_eq!(preview.kept_files.len(), f.files.len());
+            Removal::Confirm(preview.revision)
+        } else {
+            Removal::Direct { keep_files: false }
+        };
+        let kept = weight_removal::kept(ID, &f.weights);
+        let guard = FaultPlan::new()
+            .at(
+                &format!("settings.write.after_rename/{kept}"),
+                Action::Error(Errno::Eio),
+            )
+            .scoped(&f.paths.config)
+            .install();
+        let result = apply(&f.paths, entry(), action, None).unwrap();
+        assert_eq!(guard.hits("settings.write.after_rename"), 1);
+        drop(guard);
+        assert!(matches!(result, ModelReply::Removed {
+            removed_bytes: 0, kept_files: true, message, ..
+        } if message.contains("could not sync")));
+        assert!(weight_removal::pending_keep(&f.records(), ID, &f.weights).unwrap());
+        assert!(!Retirement::exists(&f.records(), ID, &f.weights).unwrap());
+        assert!(!f.verified());
+        f.set_other_location(None);
+        for _ in 0..2 {
+            Recovery::start(&f.paths).await.unwrap();
+            assert!(!weight_removal::pending_keep(&f.records(), ID, &f.weights).unwrap());
+            assert!(!f.verified());
+            assert!(f.files.iter().all(|path| path.is_file()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_protects_a_store_that_became_shared_after_retirement() {
+    let f = Fixture::new(Settings::default(), false);
+    recover(&f.paths);
+    let original = plan(&f);
+    f.set_other_location(Some(f.weights.clone()));
+    let shared = plan(&f);
+    assert_eq!(shared.removable_bytes, 0);
+    assert_eq!(
+        apply(&f.paths, entry(), Removal::Confirm(original.revision), None)
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    f.set_other_location(None);
+    assert_eq!(
+        apply(&f.paths, entry(), Removal::Confirm(shared.revision), None)
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert!(f.verified());
+    begin_removal(&f.paths, &f.records(), ID, &f.owned().weights).unwrap();
+    f.set_other_location(Some(f.weights.clone()));
+    Recovery::start(&f.paths).await.unwrap();
+    assert!(!Retirement::exists(&f.records(), ID, &f.weights).unwrap());
+    f.set_other_location(None);
+    Recovery::start(&f.paths).await.unwrap();
+    assert!(f.files.iter().all(|path| path.is_file()));
 }
 
 #[test]
@@ -582,7 +697,7 @@ fn a_shared_projector_survives_the_last_move_of_an_unshared_weight() {
     let trash = owned.trash(ID).unwrap();
     let mut storage = ModelStorage::default();
     storage.locations.insert(OTHER.into(), f.weights.clone());
-    let mut shared = shared_files(&f.paths.config, &storage, ID, &f.weights).unwrap();
+    let mut shared = shared_files(&f.paths.config, &storage, entry(), &owned.weights).unwrap();
     assert!(!shared.is_empty());
     // The two catalog models currently pin separate Linux projectors.
     // Stand in a second tier naming the last file of this manifest.
@@ -1022,4 +1137,122 @@ async fn a_backend_keeps_all_store_leases_after_losing_its_controller() {
             }
         }
     }
+}
+
+fn plan(f: &Fixture) -> Box<RemovalPreview> {
+    let ModelReply::RemovalPreview(plan) =
+        apply(&f.paths, entry(), Removal::Preview, None).unwrap()
+    else {
+        panic!("expected a removal preview");
+    };
+    plan
+}
+
+#[test]
+fn a_removal_preview_never_withdraws_a_receipt_or_changes_ownership() {
+    for legacy in [false, true] {
+        let f = Fixture::new(Settings::default(), legacy);
+        let initial = plan(&f);
+        assert_eq!(initial.location, f.weights);
+        assert!(!initial.owned);
+        assert_eq!(initial.removable_bytes, 0);
+        assert_eq!(initial.kept_files.len(), f.files.len());
+        for name in &initial.kept_files {
+            assert!(f.files.contains(&f.weights.join(name)));
+        }
+        assert!(!f.marker().exists());
+        assert!(f.verified());
+        assert_eq!(initial, plan(&f));
+        assert!(!f.paths.state.join(notice_file(ID)).exists());
+        assert!(!f.weights.parent().unwrap().join(TRASH).exists());
+        recover(&f.paths);
+        let result = apply(&f.paths, entry(), Removal::Confirm(initial.revision), None);
+        if legacy {
+            assert!(matches!(
+                result.unwrap(),
+                ModelReply::Removed {
+                    kept_files: true,
+                    removed_bytes: 0,
+                    ..
+                }
+            ));
+            assert!(!f.verified());
+        } else {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+            assert!(f.verified());
+            assert!(plan(&f).owned);
+        }
+        assert!(f.files.iter().all(|file| file.is_file()));
+    }
+}
+
+#[test]
+fn registering_the_same_kept_weights_invalidates_an_earlier_removal_preview() {
+    let f = Fixture::new(Settings::default(), false);
+    recover(&f.paths);
+    let original = plan(&f);
+    let name = weight_removal::kept(ID, &f.weights);
+    let name = name.strip_prefix("kept-").unwrap();
+    let receipt = f.records().read(name, 65536).unwrap().unwrap();
+    remove(&f.paths, entry(), true, None).unwrap();
+    assert!(!f.verified());
+    assert!(f.files.iter().all(|path| path.exists()));
+    // Re-verification of the very same artifacts publishes identical bytes.
+    f.records().write(name, &receipt, || Ok(())).unwrap();
+    assert!(f.verified());
+    let fresh = plan(&f);
+    assert_eq!(original.removable_bytes, fresh.removable_bytes);
+    assert_ne!(original.revision, fresh.revision);
+    assert_eq!(
+        apply(&f.paths, entry(), Removal::Confirm(original.revision), None)
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert!(f.verified());
+    assert!(f.files.iter().all(|path| path.exists()));
+    assert_eq!(plan(&f).revision, fresh.revision);
+}
+
+#[test]
+fn a_reinstall_or_changed_plan_invalidates_the_removal_confirmation() {
+    let f = Fixture::new(Settings::default(), false);
+    recover(&f.paths);
+    let original = plan(&f);
+    let manifest = platform_manifest(entry()).unwrap();
+    assert!(original.owned);
+    assert_eq!(original.removable_bytes, manifest.total_bytes());
+    assert!(original.kept_files.is_empty());
+    let last = manifest.artifacts().last().unwrap();
+    let shared = BTreeSet::from([last.path().to_owned()]);
+    let receipt = weight_removal::receipt_digest(&f.records(), ID, &f.weights).unwrap();
+    let elsewhere = f.paths.config.join("another copy");
+    let moved = preview(ID, &elsewhere, receipt, &manifest, true, &BTreeSet::new()).unwrap();
+    assert_eq!(moved.location, elsewhere);
+    assert_ne!(original.revision, moved.revision);
+    let partial = preview(ID, &f.weights, receipt, &manifest, true, &shared).unwrap();
+    assert_eq!(partial.kept_files, [last.path()]);
+    assert_eq!(
+        partial.removable_bytes,
+        manifest.total_bytes() - last.size()
+    );
+    assert_ne!(original.revision, partial.revision);
+    f.reinstall();
+    let current = plan(&f);
+    assert_ne!(original.revision, current.revision);
+    for stale in [partial.revision, original.revision] {
+        assert_eq!(
+            apply(&f.paths, entry(), Removal::Confirm(stale), None)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert!(f.verified());
+        assert!(!f.paths.state.join(notice_file(ID)).exists());
+    }
+    let reply = apply(&f.paths, entry(), Removal::Confirm(current.revision), None).unwrap();
+    assert!(
+        matches!(reply, ModelReply::Removed { removed_bytes, .. } if removed_bytes == current.removable_bytes)
+    );
+    assert!(f.files.iter().all(|path| !path.exists()));
 }

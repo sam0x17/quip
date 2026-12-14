@@ -22,7 +22,9 @@ journal format or the library APIs.
 
 - See how many input tokens a managed local model has read and the
   estimated time left for the prompt, both in chat and during a hardware
-  probe. The estimate adjusts when a long prompt slows down. For up to
+  probe. The estimate adjusts when a long prompt slows down. Probes also
+  estimate how much time remains if the current check passes and how
+  long the whole probe could take with retries. For up to
   seven days after a measured memory overrun, repeat Mac probes can
   skip the larger sizes and revalidate the last size that passed.
   When a Mac probe tries another size or repeats a validation, it shows
@@ -90,15 +92,13 @@ journal format or the library APIs.
   second Ctrl+C quits and leaves the job running. The job belongs to the
   service, so quitting the terminal leaves it running; the footer shows
   `models: qwen4-standard 23% · 9m`, and `/model` shows the job on its row,
-  where Enter opens its progress. **Model installed** offers **Use for all
-  agents**, which opens `/settings` on the Model row with the model selected
-  (saving there makes it every agent's default from the next turn on a Mac,
-  and restarts the service to load it on Linux), and, for the model the
-  settings already run, **Measure capacity**. **Install failed** gives the
-  reason and next step with **Try again**, and where Hugging Face failed,
-  **Copy download command** copies `quip model download ID` to run in
-  another terminal, which can use the Pirate Face mirror that the service
-  never uses. A job that ends while no screen shows it, as one kept in the
+  where Enter opens its progress. Choose **Switch this chat** once the
+  engine serves the model, or **Set as default** to open its settings.
+  **Measure capacity** appears when the saved default and the engine's
+  measurement target agree. After a failed service download, you can retry
+  or, when offered, **Download in this terminal**. Quip waits for the
+  complete mirror privacy notice to appear before starting the five-second
+  countdown. A job that ends while no screen shows it, as one kept in the
   background or started elsewhere, leaves a notice with how it ended and
   what to do next, and a failed one shows on its `/model` row. A restarting
   or stopped service is a state on the screen and in the footer, and an
@@ -186,19 +186,11 @@ journal format or the library APIs.
   `quip probe --plan` and `/probe` estimate about 5 minutes for a split
   probe, plus 80 seconds if the weights are read from disk. The hard
   limit stays at 40 minutes.
-- `/model` lists the curated models for this platform: the daemon's model
-  under **Installed**, each external provider's models under its name, and
-  under **Available** the models not installed, with their download size and
-  a partial download's progress. Highlighting one says how to get it for the
-  saved engine: with a managed engine (oMLX on a Mac, llama.cpp on Linux)
-  `quip model download ID` comes first and then `/settings` on the Model
-  row, and without a managed engine `quip setup --model ID` sets one up with
-  it. Enter installs it (above); with a service from before model
-  installs, or for an installed model, Enter copies the command and leaves
-  the advice as a notice. A model with every file present but no receipt
-  needs only verifying, and on a Mac one the earlier install has is reused.
-  With an external endpoint the panel lists the server's models under
-  **Inference server** and says it manages its models instead.
+- `/model` groups installed and available models around the external
+  providers. Ctrl+S on a selectable managed model applies the chat's choices
+  and opens that model in settings. Use `/model remove ID` to review the
+  location, files to keep and estimated space before confirming removal.
+  Quip keeps the files when two installed models have overlapping stores.
 - `quip model list [--json]` prints the installed curated models, where they
   are and whether they are in use, and `quip model available [--json]` the
   ones that are not, with their size, any partial download and the command

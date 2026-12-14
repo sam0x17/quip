@@ -27,7 +27,7 @@
   Claude
     claude-opus-5-5  Claude Opus 5.5  [Claude]
   Available
-→   qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · downloading 19%
+→   qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · downloading 19% · Apache-2.0
 
   Effort   off · low · ●high · xhigh
   Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)

@@ -30,6 +30,11 @@ pub(super) struct JobRecord {
     /// The requests answered with this job, so a repeated one gets it again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) command_ids: Vec<CommandId>,
+    /// Keep a retry bound to its location across queue waits and restarts.
+    /// Older daemons reject unfamiliar record fields, so a rollback cannot
+    /// resume this job without checking its destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retry_destination: Option<PathBuf>,
     pub(super) job: ModelJob,
 }
 
@@ -38,6 +43,7 @@ impl JobRecord {
         Self {
             schema_version: JOB_SCHEMA_VERSION,
             command_ids: vec![command_id],
+            retry_destination: None,
             job,
         }
     }

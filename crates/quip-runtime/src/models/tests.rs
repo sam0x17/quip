@@ -5,6 +5,8 @@
 //! chat running beside a download.
 
 mod hub;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+mod retirement;
 
 use super::{
     Entry, KEPT_FINISHED_JOBS, ModelEnvironment, ModelService, Next, Outcome,
@@ -707,6 +709,57 @@ async fn a_queued_job_pauses_at_once_and_a_paused_one_can_be_cancelled() {
     service.shutdown().await;
 }
 
+/// Keep both jobs queued so the worker cannot race this test and replace a
+/// stale waiting message with a download update.
+#[tokio::test]
+async fn queued_jobs_name_only_the_model_still_ahead() {
+    let fixture = fixture().await;
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let worker = super::lock(&service.0.worker).take().unwrap();
+    worker.abort();
+    let _ = worker.await;
+    let first = install(&service, request(MODEL)).await;
+    let other = request(OTHER);
+    let second = install(&service, other.clone()).await;
+    assert!(
+        second
+            .message
+            .starts_with("Waiting for Fixture qwen4-standard")
+    );
+    let ModelReply::Jobs(before) = list(&service, None).await else {
+        panic!("expected the jobs");
+    };
+
+    pause(&service, first.id).await;
+    let ModelReply::Jobs(after) = list(&service, Some(before.revision)).await else {
+        panic!("expected a changed queue");
+    };
+    let ready = &after.jobs[0];
+    assert_eq!(ready.phase, ModelJobPhase::Queued);
+    assert_eq!(ready.message, "Starting.");
+    assert_eq!(&service.job(second.id).unwrap(), ready);
+    assert_eq!(&install(&service, other).await, ready);
+    assert_eq!(
+        record(&fixture.paths, ready)["job"]["message"],
+        ready.message
+    );
+
+    // A resume restores the older job's place. A lock held by another
+    // process leaves the slot free and keeps its own explanation.
+    resume(&service, first.id).await;
+    assert_eq!(service.job(second.id).unwrap().message, second.message);
+    service.finish(first.id, Outcome::Busy, None).await;
+    assert!(
+        service
+            .job(first.id)
+            .unwrap()
+            .message
+            .starts_with("Another Quip process")
+    );
+    assert_eq!(service.job(second.id).unwrap().message, "Starting.");
+    service.shutdown().await;
+}
+
 /// Waits until a plan of a held model waits for the hold to end.
 async fn plan_waits(fixture: &Fixture) {
     bounded_for(DEFAULT, "a plan to wait for the hold", async {
@@ -1389,6 +1442,274 @@ fn write_private(path: &Path, bytes: &[u8]) {
         .unwrap();
 }
 
+/// The user saw a terminal handoff, but the last durable record still
+/// tells the next daemon to resume the ordinary job.
+async fn retry_after_failed_final_write(
+    f: &Fixture,
+    service: &ModelService,
+) -> (ModelJobId, ModelCommand) {
+    let store = service.0.store.as_ref().unwrap();
+    let mut downloading = recorded_job(MODEL, ModelJobPhase::Downloading, 1);
+    downloading.destination = Some(private_directory(&f.destination(MODEL)));
+    let id = downloading.id;
+    let record = JobRecord::new(downloading, CommandId::new());
+    store.save(&record).unwrap();
+    service.state().jobs.push(Entry::new(record));
+    store.fail_writes.store(true, Ordering::SeqCst);
+    service
+        .finish(
+            id,
+            Outcome::NeedsTerminal {
+                reason: "Source unavailable.".into(),
+                transient: false,
+            },
+            None,
+        )
+        .await;
+    let reviewed = service.job(id).unwrap();
+    assert_eq!(reviewed.phase, ModelJobPhase::NeedsTerminal);
+    assert_eq!(
+        read_jobs(&f.paths.state).unwrap()[0].phase,
+        ModelJobPhase::Downloading
+    );
+    let command = ModelCommand::RetryInstall {
+        request: request(MODEL),
+        job: id,
+        destination: reviewed.destination.unwrap(),
+    };
+    (id, command)
+}
+
+fn change_retry_location(f: &Fixture) -> PathBuf {
+    let changed = f.paths.config.join("new target");
+    let mut settings = crate::Settings::default();
+    settings
+        .model_storage
+        .locations
+        .insert(MODEL.into(), changed.clone());
+    SettingsStore::open(&f.paths.config)
+        .unwrap()
+        .initialize(settings)
+        .unwrap();
+    changed
+}
+
+#[tokio::test]
+async fn a_retry_sent_during_restart_rejects_the_same_job_at_a_different_location() {
+    let f = fixture().await;
+    let service = f.start(FakeDisk::free(PLENTY)).await;
+    let (id, command) = retry_after_failed_final_write(&f, &service).await;
+    service.shutdown().await;
+    assert_eq!(
+        refused(&service, command.clone()).await.code,
+        ErrorCode::Busy
+    );
+
+    // The ordinary job follows the new setting and fails its disk check
+    // before the pending retry reaches the replacement service.
+    let changed = change_retry_location(&f);
+    let restarted = f.start(FakeDisk::answers([0, PLENTY])).await;
+    let resumed = settled(&restarted, id).await;
+    assert_eq!(resumed.phase, ModelJobPhase::Failed);
+    assert!(resumed.failure.as_ref().unwrap().resumable);
+    assert_eq!(resumed.destination, Some(changed));
+    assert_eq!(refused(&restarted, command).await.code, ErrorCode::Conflict);
+    assert_eq!(restarted.state().jobs.len(), 1);
+    restarted.shutdown().await;
+    assert!(f.hub.http.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_retry_first_saves_the_ended_job_even_after_a_failed_final_write() {
+    let f = fixture().await;
+    let service = f.start(FakeDisk::free(PLENTY)).await;
+    let (id, command) = retry_after_failed_final_write(&f, &service).await;
+    assert_eq!(
+        refused(&service, command.clone()).await.code,
+        ErrorCode::Internal
+    );
+    assert_eq!(service.state().jobs.len(), 1);
+    assert_eq!(
+        read_jobs(&f.paths.state).unwrap()[0].phase,
+        ModelJobPhase::Downloading
+    );
+
+    let changed = change_retry_location(&f);
+    let store = service.0.store.as_ref().unwrap();
+    store.fail_writes.store(false, Ordering::SeqCst);
+    let retry = job(reply(service.handle(command).await.unwrap()));
+    let failed = settled(&service, retry.id).await;
+    assert!(failed.message.contains("location changed"));
+    service.shutdown().await;
+    let saved = read_jobs(&f.paths.state).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].phase, ModelJobPhase::NeedsTerminal);
+    let restarted = f.start(FakeDisk::free(PLENTY)).await;
+    assert_eq!(
+        restarted.job(id).unwrap().phase,
+        ModelJobPhase::NeedsTerminal
+    );
+    restarted.shutdown().await;
+    assert!(!changed.exists());
+    assert!(f.hub.http.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_legacy_pause_survives_a_backward_clock_change() {
+    for phase in [ModelJobPhase::Paused, ModelJobPhase::Downloading] {
+        let f = fixture().await;
+        let mut cancelled = recorded_job(MODEL, ModelJobPhase::Cancelled, 2_000);
+        cancelled.destination = Some(private_directory(&f.destination(MODEL)));
+        write_record(&f.paths, &cancelled);
+        // Older services used wall time even if it moved backwards.
+        let paused = recorded_job(MODEL, phase, 1_000);
+        write_record(&f.paths, &paused);
+        let service = f.start(FakeDisk::free(PLENTY)).await;
+        assert_eq!(service.job(paused.id).unwrap().phase, ModelJobPhase::Paused);
+        let retry = ModelCommand::RetryInstall {
+            request: request(MODEL),
+            job: cancelled.id,
+            destination: cancelled.destination.unwrap(),
+        };
+        assert_eq!(refused(&service, retry).await.code, ErrorCode::Conflict);
+        assert_eq!(service.job(paused.id).unwrap().phase, ModelJobPhase::Paused);
+        service.shutdown().await;
+        assert!(f.hub.http.requests().is_empty());
+        assert_eq!(
+            read_jobs(&f.paths.state).unwrap()[0].phase,
+            ModelJobPhase::Paused
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_superseded_retry_stays_stopped_after_a_rollback_and_upgrade() {
+    let f = fixture().await;
+    let older = recorded_job(MODEL, ModelJobPhase::Downloading, 1);
+    let mut record = JobRecord::new(older.clone(), CommandId::new());
+    record.retry_destination = Some(f.destination(MODEL));
+    JobStore::open(&f.paths.state)
+        .unwrap()
+        .save(&record)
+        .unwrap();
+    // The intervening daemon skipped the unfamiliar retry record.
+    let newer = recorded_job(MODEL, ModelJobPhase::Cancelled, 2);
+    write_record(&f.paths, &newer);
+    let service = f.start(FakeDisk::free(PLENTY)).await;
+    let prior = service.job(older.id).unwrap();
+    assert_eq!(prior.phase, ModelJobPhase::Cancelled);
+    assert!(prior.message.contains("newer"));
+    assert_eq!(service.job(newer.id).unwrap(), newer);
+    service.shutdown().await;
+    assert!(f.hub.http.requests().is_empty());
+    assert_eq!(
+        read_jobs(&f.paths.state).unwrap()[0].phase,
+        ModelJobPhase::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn a_picker_retry_cannot_follow_a_changed_destination_even_after_a_restart() {
+    for queued in [false, true] {
+        let f = fixture().await;
+        let initial = f.start(FakeDisk::free(0)).await;
+        let previous = install(&initial, request(MODEL)).await;
+        let previous = settled(&initial, previous.id).await;
+        assert_eq!(previous.phase, ModelJobPhase::Failed);
+        assert!(previous.failure.as_ref().unwrap().resumable);
+        let reviewed = f.destination(MODEL);
+        assert_eq!(previous.destination.as_ref(), Some(&reviewed));
+        initial.shutdown().await;
+
+        let store = SettingsStore::open(&f.paths.config).unwrap();
+        let changed = f.paths.config.join("other destination");
+        let relocate = || {
+            let mut settings = crate::Settings::default();
+            settings
+                .model_storage
+                .locations
+                .insert(MODEL.into(), changed.clone());
+            store.initialize(settings).unwrap();
+        };
+        let command = ModelCommand::RetryInstall {
+            request: request(MODEL),
+            job: previous.id,
+            destination: reviewed.clone(),
+        };
+        let service = f.start(FakeDisk::free(PLENTY)).await;
+        let lock = store.lock_model_download(MODEL).unwrap();
+        if !queued {
+            relocate();
+        }
+        let started = job(reply(service.handle(command.clone()).await.unwrap()));
+        let service = if queued {
+            until(&service, started.id, "retry waiting for lock", |job| {
+                job.message.starts_with("Another Quip process")
+            })
+            .await;
+            service.shutdown().await;
+            assert_eq!(
+                record(&f.paths, &started)["retry_destination"],
+                serde_json::json!(reviewed)
+            );
+            relocate();
+            f.start(FakeDisk::free(PLENTY)).await
+        } else {
+            service
+        };
+        drop(lock);
+        let stopped = settled(&service, started.id).await;
+        assert_eq!(stopped.phase, ModelJobPhase::Failed, "{stopped:?}");
+        assert!(!stopped.failure.as_ref().unwrap().resumable);
+        assert!(stopped.message.contains("location changed"));
+        assert!(
+            stopped
+                .next_step
+                .as_ref()
+                .unwrap()
+                .contains("/model install")
+        );
+        assert_eq!(
+            job(reply(service.handle(command).await.unwrap())).id,
+            stopped.id
+        );
+        assert!(!changed.exists());
+        assert!(f.hub.http.requests().is_empty());
+        service.shutdown().await;
+        assert!(
+            record(&f.paths, &stopped)
+                .get("retry_destination")
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_retry_uses_its_reviewed_job_once_and_rejects_an_outdated_result() {
+    let f = fixture().await;
+    let mut previous = recorded_job(MODEL, ModelJobPhase::Cancelled, 1);
+    previous.destination = Some(private_directory(&f.destination(MODEL)));
+    write_record(&f.paths, &previous);
+    let service = f.start(FakeDisk::free(PLENTY)).await;
+    let retry = || ModelCommand::RetryInstall {
+        request: request(MODEL),
+        job: previous.id,
+        destination: previous.destination.clone().unwrap(),
+    };
+    let command = retry();
+    let started = job(reply(service.handle(command.clone()).await.unwrap()));
+    let installed = settled(&service, started.id).await;
+    assert_eq!(installed.phase, ModelJobPhase::Installed, "{installed:?}");
+    assert_eq!(installed.destination, previous.destination);
+    f.assert_files(MODEL);
+    assert_eq!(
+        job(reply(service.handle(command).await.unwrap())).id,
+        installed.id
+    );
+    assert_eq!(refused(&service, retry()).await.code, ErrorCode::Conflict);
+    service.shutdown().await;
+}
+
 /// A job takes the location saved when it runs and never writes the
 /// settings. A download in a terminal that installed the model elsewhere
 /// while the job waited leaves the job nothing to download.
@@ -1613,6 +1934,39 @@ async fn a_cancel_whose_record_cannot_be_written_says_it_may_not_last() {
         record(&fixture.paths, &running)["job"]["phase"],
         "cancelled"
     );
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cancel_that_cannot_be_saved_preserves_a_recorded_pause_after_restart() {
+    let fixture = fixture().await;
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let _held = store.lock_model_download(MODEL).unwrap();
+    let mut service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let id = install(&service, request(MODEL)).await.id;
+    let paused = pause(&service, id).await;
+    assert_eq!(paused.phase, ModelJobPhase::Paused);
+    // The original service remembers its successful write. The next one
+    // learns of the pause from the saved record.
+    for _ in 0..2 {
+        let store = service.0.store.as_ref().unwrap();
+        store.fail_writes.store(true, Ordering::SeqCst);
+        let cancelled = cancel(&service, paused.id).await;
+        assert_eq!(cancelled.phase, ModelJobPhase::Cancelled);
+        let step = cancelled.next_step.as_deref().unwrap();
+        assert!(
+            step.contains("stays paused if the Quip service restarts"),
+            "{step}"
+        );
+        assert!(
+            step.contains(&format!("quip model cancel {}", paused.id)),
+            "{step}"
+        );
+        assert_eq!(cancel(&service, id).await, cancelled);
+        service.shutdown().await;
+        service = fixture.start(FakeDisk::free(PLENTY)).await;
+        assert_eq!(service.job(paused.id).unwrap(), paused);
+    }
     service.shutdown().await;
 }
 
@@ -1972,4 +2326,80 @@ fn plan_files(model: &str) -> Vec<quip_models::download::Artifact> {
         .manifest
         .artifacts()
         .to_vec()
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[tokio::test]
+async fn the_service_checks_the_displayed_removal_revision_before_withdrawal() {
+    use crate::models::storage::{platform_manifest, platform_weights};
+    let f = fixture().await;
+    let config = &f.paths.config;
+    let weights = config.join("models").join(MODEL);
+    platform_weights::sparse_verified_fixture(config, MODEL, &weights);
+    let (daemon, mut client) = f.daemon(FakeDisk::free(PLENTY)).await;
+    let query = ModelCommand::PreviewRemoval {
+        model: MODEL.into(),
+    };
+    let ModelReply::RemovalPreview(plan) = ask(&mut client, query.clone()).await else {
+        panic!("expected a preview");
+    };
+    assert_eq!(plan.model, MODEL);
+    assert!(plan.owned);
+    let manifest = platform_manifest(catalog_entry(MODEL).unwrap()).unwrap();
+    assert_eq!(plan.removable_bytes, manifest.total_bytes());
+    let rejected = client
+        .request(ClientAction::Models(Box::new(
+            ModelCommand::ConfirmRemoval {
+                model: MODEL.into(),
+                revision: "stale".into(),
+            },
+        )))
+        .await;
+    assert!(
+        matches!(rejected, Err(crate::RuntimeError::Remote(error)) if error.code == ErrorCode::Conflict)
+    );
+    assert!(platform_weights::verified_model_path(config, MODEL, &weights).is_ok());
+    assert_eq!(
+        ask(&mut client, query).await,
+        ModelReply::RemovalPreview(plan.clone())
+    );
+    let result = ask(
+        &mut client,
+        ModelCommand::ConfirmRemoval {
+            model: MODEL.into(),
+            revision: plan.revision,
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, ModelReply::Removed { removed_bytes, .. } if removed_bytes == manifest.total_bytes())
+    );
+    assert!(platform_weights::verified_model_path(config, MODEL, &weights).is_err());
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_older_clock_cannot_restart_a_retry_over_a_legacy_pause() {
+    for phase in [ModelJobPhase::Paused, ModelJobPhase::Downloading] {
+        let f = fixture().await;
+        let guarded = recorded_job(MODEL, ModelJobPhase::Downloading, 2_000);
+        let mut record = JobRecord::new(guarded.clone(), CommandId::new());
+        record.retry_destination = Some(private_directory(&f.destination(MODEL)));
+        JobStore::open(&f.paths.state)
+            .unwrap()
+            .save(&record)
+            .unwrap();
+        let legacy = recorded_job(MODEL, phase, 1_000);
+        write_record(&f.paths, &legacy);
+        for _ in 0..2 {
+            let service = f.start(FakeDisk::free(PLENTY)).await;
+            let prior = service.job(guarded.id).unwrap();
+            let saved = service.job(legacy.id).unwrap();
+            service.shutdown().await;
+            assert_eq!(prior.phase, ModelJobPhase::Cancelled);
+            assert_eq!(saved.phase, ModelJobPhase::Paused);
+            assert!(f.hub.http.requests().is_empty());
+        }
+    }
 }

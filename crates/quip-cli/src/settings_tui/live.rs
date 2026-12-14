@@ -135,7 +135,10 @@ impl EditSession {
             };
             if let Some(message) = message {
                 control.begin_apply()?;
-                let stamp = self.save_live(&baseline, &candidate).await?.stamp;
+                let (saved, partial) = self.save_live(&baseline, &candidate).await?;
+                if let Some(applied) = partial {
+                    return Ok((applied, None));
+                }
                 // A daemon from before the default model applied at the next
                 // turn lists it as waiting for a restart, which the rest
                 // applies as before.
@@ -144,7 +147,7 @@ impl EditSession {
                     .any(|change| change.path == "execution.model")
                     && self.daemon_restarts_for("execution.model").await
                 {
-                    return whole(rest(self, None, control).await);
+                    return Ok(after_live(&saved, rest(self, None, control).await));
                 }
                 let profile = if refresh {
                     current_profile(&self.paths).await
@@ -157,7 +160,7 @@ impl EditSession {
                         profile,
                         retry: None,
                     },
-                    Some(stamp),
+                    Some(saved.stamp),
                 ));
             }
         }
@@ -174,7 +177,10 @@ impl EditSession {
         let live_settings = baseline
             .with_changes(&baseline, &candidate, live)
             .map_err(|error| error.to_string())?;
-        let saved = self.save_live(&baseline, &live_settings).await?;
+        let (saved, partial) = self.save_live(&baseline, &live_settings).await?;
+        if let Some(applied) = partial {
+            return Ok((applied, None));
+        }
         let summary = LiveChanges::new(&baseline, &live_settings, &applied);
         let model = candidate.execution.managed_model() != live_settings.execution.managed_model()
             && candidate
@@ -205,23 +211,91 @@ impl EditSession {
     /// Writes the changes `edited` makes to `baseline` onto the current
     /// file, keeping other changes saved since the editor opened, and moves
     /// the baseline there.
-    async fn save_live(
+    pub(super) async fn save_live(
         &self,
         baseline: &Settings,
         edited: &Settings,
-    ) -> Result<SettingsSnapshot, String> {
+    ) -> Result<(SettingsSnapshot, Option<Applied>), String> {
         let (stamp, store) = (self.baseline().0, self.store.clone());
         let (baseline, edited) = (baseline.clone(), edited.clone());
-        let saved = tokio::task::spawn_blocking(move || match stamp {
-            Some(_) => store.update_live(&baseline, &edited),
-            None => store.initialize(edited),
+        let machine = self.machine.clone();
+        let config = self.paths.config.clone();
+        let (saved, partial) = tokio::task::spawn_blocking(move || {
+            let write = |settings: &Settings| {
+                match stamp {
+                    Some(_) => store.update_live(&baseline, settings),
+                    None => store.initialize(settings.clone()),
+                }
+                .map_err(|error| error.to_string())
+            };
+            let Some(model) = edited.execution.managed_model()
+                .filter(|id| Some(*id) != baseline.execution.managed_model())
+            else {
+                return write(&edited).map(|saved| (saved, None));
+            };
+
+            // Take the download lock before the settings lock, just like
+            // removal. Check the merged destination, then publish only
+            // against that exact revision while withdrawal is excluded.
+            let save_model = || -> Result<SettingsSnapshot, String> {
+                let _lock = store.lock_model_download(model).map_err(|error| {
+                    if matches!(&error, quip_runtime::SettingsError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock) {
+                        "Settings application deferred. Wait for the running setup or model download, then retry.".to_owned()
+                    } else {
+                        error.to_string()
+                    }
+                })?;
+                if stamp.is_none() {
+                    machine.check_model(&config, &edited, model)?;
+                    return write(&edited);
+                }
+                let current = store.load().map_err(|error| error.to_string())?;
+                let merged = current.settings.with_changes(&baseline, &edited, |_| true)
+                    .map_err(|error| error.to_string())?;
+                machine.check_model(&config, &merged, model)?;
+                store.update(&current.stamp, merged).map_err(|error| error.to_string())
+            };
+            match save_model() {
+                Ok(saved) => Ok((saved, None)),
+                Err(error) => {
+                    // A missing model must not hold back live permission
+                    // changes. Keep the editor open for the model retry.
+                    let other = baseline.with_changes(&baseline, &edited, |change| change.path != "execution.model")
+                        .map_err(|error| error.to_string())?;
+                    let applied = changes(&baseline, &other).map_err(|error| error.to_string())?;
+                    if applied.is_empty() {
+                        return Err(error);
+                    }
+                    let saved = write(&other)?;
+                    let message = LiveChanges::new(&baseline, &other, &applied)
+                        .with_rest(Err(Unapplied::Failed(error)), true, &saved);
+                    Ok((saved, Some(message)))
+                }
+            }
         })
         .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())??;
         self.move_baseline(&saved);
-        Ok(saved)
+        Ok((saved, partial))
     }
+}
+
+/// The live write has already moved the editor to the merged revision.
+/// Even a refused restart must bring that revision back to the panel.
+pub(super) fn after_live(
+    saved: &SettingsSnapshot,
+    result: Result<Saved<Rest>, Unapplied>,
+) -> Saved<Applied> {
+    whole(result).unwrap_or_else(|reason| {
+        (
+            Applied {
+                message: format!("Settings saved. {reason}"),
+                profile: None,
+                retry: Some(draft(&saved.settings)),
+            },
+            None,
+        )
+    })
 }
 
 /// The messages of a save with no live part, or with its live part saved

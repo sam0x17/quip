@@ -114,6 +114,10 @@ async fn probe(client: &mut Client) -> CapacityRun {
         }),
     )
     .await;
+    finished(client).await
+}
+
+async fn finished(client: &mut Client) -> CapacityRun {
     bounded(async {
         loop {
             if let Some(run) = capacity(client, CapacityCommand::Status).await.run
@@ -139,12 +143,14 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     let config = private(root.path().join("config dir"));
     let state = private(root.path().join("state dir"));
     let runtimes = private(root.path().join("router runtimes"));
-    let (plan, _) = ManagedLlamaPlan::fixture(
+    let (plan, settings) = ManagedLlamaPlan::fixture(
         config.clone(),
         state.clone(),
         ManagedLlamaSettings::default(),
         std::env::current_exe().unwrap(),
     );
+    let store = crate::SettingsStore::open(&config).unwrap();
+    let initial = store.initialize(settings).unwrap();
     let paths = RuntimePaths::new(state.clone(), config).unwrap();
     // A daemon run makes the state directory Quip's before the fixture
     // writes into it.
@@ -180,7 +186,6 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
         context_tokens: 184_320,
         instances: 1,
     }));
-    script.release();
     let (shutdown, stopped) = oneshot::channel::<()>();
     let options = ServeOptions {
         managed_llama: Some(plan.with_launch(launch)),
@@ -218,7 +223,54 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     assert_eq!(first.backend, EngineBackend::LlamaCpp);
     assert!(first.process_id.is_some());
 
-    let run = probe(&mut client).await;
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(status.probe_model.as_ref(), Some(&profile.model));
+    let probe_model = |model: &str| CapacityCommand::ProbeModel {
+        model: model.into(),
+        request: CapacityProbeRequest {
+            start: CapacityStart::Idle,
+            ..Default::default()
+        },
+    };
+    // A settings edit and a different daemon target must each invalidate
+    // a plan before it stops production.
+    let mut changed = initial.settings.clone();
+    let crate::ExecutionSettings::ManagedLlamaCpp(managed) = &mut changed.execution else {
+        unreachable!()
+    };
+    managed.model = "qwen4-standard".into();
+    assert_ne!(managed.model, profile.model);
+    let changed = store.update(&initial.stamp, changed).unwrap();
+    for model in [profile.model.as_str(), "qwen4-standard"] {
+        let command = ClientAction::Capacity(Box::new(probe_model(model)));
+        let error = ask(&mut client, command).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+    assert_eq!(
+        engine(&mut client, EngineCommand::Status).await.process_id,
+        first.process_id
+    );
+    store.update(&changed.stamp, initial.settings).unwrap();
+    let started = capacity(&mut client, probe_model(&profile.model)).await;
+    assert_eq!(started.probe_model, status.probe_model);
+    bounded(script.measuring()).await;
+    // A delayed cancellation from an earlier run cannot stop this one.
+    let active = &started.run.as_ref().unwrap().run_id;
+    for (model, run_id) in [
+        (profile.model.as_str(), "previous"),
+        ("other", active.as_str()),
+    ] {
+        let stale = CapacityCommand::CancelRun {
+            model: model.into(),
+            run_id: run_id.into(),
+        };
+        let error = ask(&mut client, ClientAction::Capacity(Box::new(stale)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+    script.release();
+    let run = finished(&mut client).await;
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
     assert_eq!(run.before.unwrap().context_tokens, 32_768);
     assert_eq!(run.after.as_ref().unwrap().context_tokens, 184_320);

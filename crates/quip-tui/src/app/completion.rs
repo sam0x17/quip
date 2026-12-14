@@ -27,7 +27,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("settings", "Open settings menu"),
     (
         "model",
-        "<provider/model> — Select model (opens selector UI)",
+        "<provider/model> — Select model, install ID or remove ID",
     ),
     ("tree", "Navigate session tree (switch branches)"),
     ("thinking", "<level> — Set thinking level"),
@@ -974,7 +974,7 @@ mod tests {
             rows,
             [
                 "→ settings       Open settings menu",
-                "  model          <provider/model> — Select model (opens selector UI)",
+                "  model          <provider/model> — Select model, install ID or remove ID",
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",

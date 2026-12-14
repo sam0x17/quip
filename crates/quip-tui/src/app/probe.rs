@@ -23,7 +23,9 @@ use super::{
 };
 use crate::keymap::{Action::*, Keymap};
 use crate::{
+    PROBE_QUIET_SECONDS as QUIET_SECONDS,
     palette::role,
+    probe_eta_text,
     settings::InstancesCheck,
     transcript::{safe_text, text_lines, text_rows},
 };
@@ -88,6 +90,8 @@ pub(super) struct Modal {
     dry_run: bool,
     request_boundary: bool,
     include_offload: bool,
+    /// Only a plan opened for a particular model binds Start to that ID.
+    expected_model: Option<String>,
     /// Why the plan opened, shown above its choices.
     note: Option<&'static str>,
 }
@@ -217,20 +221,30 @@ impl Probe {
         if run.phase != CapacityPhase::Measuring {
             return Some(format!("probe {}", phase_label(run.phase)));
         }
-        let Some((input, percent)) = run.progress.as_ref().and_then(prompt) else {
-            return Some(format!("probe {} elapsed", elapsed(run, age)));
+        let progress = run.progress.as_ref();
+        let mut text = "probe".to_owned();
+        if let Some(eta) = progress.and_then(|p| probe_eta_text(p, age)) {
+            text.push_str(&format!(" {eta} ·"));
+        }
+        let Some((input, percent)) = progress.and_then(prompt) else {
+            return Some(format!("{text} {} elapsed", elapsed(run, age)));
         };
         if input.processed == input.total {
             return Some("probe checking reply".into());
         }
-        let mut text = format!("probe prompt {percent}%");
+        text.push_str(&format!(" prompt {percent}%"));
         let quiet = input.last_update_seconds.saturating_add(age);
         if quiet >= QUIET_SECONDS {
             text.push_str(&format!(" · last update {} ago", clock(quiet)));
-        } else if let Some(eta) = eta_left(run.progress.as_ref(), age) {
+        } else if let Some(eta) = eta_left(progress, age) {
             text.push_str(&format!(" · ETA {}", clock(eta)));
         }
         Some(text)
+    }
+
+    /// Which model the daemon would measure, if it confirmed one.
+    pub(super) fn model(&self) -> Option<&str> {
+        self.status.as_ref()?.probe_model.as_deref()
     }
 
     /// The memory mode production runs, when the daemon says.
@@ -287,6 +301,13 @@ impl Probe {
         self.command("");
     }
 
+    pub(super) fn model_plan(&mut self, model: String) {
+        self.plan();
+        if let Some(modal) = &mut self.modal {
+            modal.expected_model = Some(model);
+        }
+    }
+
     /// `/probe instances` once `check`, `quip probe --instances-only`'s
     /// decision, says whether a full probe must measure a new automatic
     /// count. Without a decision the plan opens with a note, and Enter runs
@@ -332,6 +353,32 @@ impl Probe {
         requested: bool,
         now: Duration,
     ) -> Option<Said> {
+        // Never retarget a picker plan when a newer status arrives.
+        // The daemon checks again at Start in case it changed since then.
+        if status.is_err()
+            && let Some(previous) = &mut self.status
+        {
+            previous.probe_model = None;
+        }
+        let invalid_plan = self.modal.as_ref().is_some_and(|modal| {
+            // A replacement daemon can already be probing a different model.
+            // Never show that run's progress or controls under the old plan.
+            let Some(model) = &modal.expected_model else {
+                return false;
+            };
+            let Ok(next) = &status else { return true };
+            // Two runs of the same model can follow one another between
+            // frames. Do not transfer the previous screen's cancel key.
+            next.probe_model.as_ref() != Some(model)
+                || self.running().is_some_and(|previous| {
+                    next.run
+                        .as_ref()
+                        .is_none_or(|new| new.run_id != previous.run_id)
+                })
+        });
+        if invalid_plan {
+            self.modal = None;
+        }
         let status = match status {
             Ok(status) => *status,
             Err(error) if requested => {
@@ -405,6 +452,11 @@ impl Probe {
         self.received = now;
         self.status = Some(status);
         self.refresh_banner();
+        if invalid_plan {
+            return Some(Said::Notice(
+                "The probe target changed. Reopen /model to review the selection.".into(),
+            ));
+        }
         notice.filter(|_| self.modal.is_none()).map(Said::Notice)
     }
 
@@ -526,7 +578,11 @@ impl Probe {
     /// A key while the modal shows.
     pub(super) fn key(&mut self, key: KeyEvent, keys: &Keymap) -> Effect {
         let backend = self.status.as_ref().map(|status| status.backend);
-        let running = self.running().is_some();
+        let running = self
+            .status
+            .as_ref()
+            .and_then(|s| s.run.as_ref())
+            .filter(|run| !run.phase.is_finished());
         let Some(modal) = &mut self.modal else {
             return Effect::Stay;
         };
@@ -534,7 +590,7 @@ impl Probe {
         match &effect {
             Effect::Close => self.modal = None,
             Effect::Hide => self.modal = None,
-            Effect::Send(CapacityCommand::Start(_)) => {
+            Effect::Send(CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. }) => {
                 if let Some(modal) = &mut self.modal {
                     modal.view = View::Progress;
                 }
@@ -579,6 +635,7 @@ impl Modal {
             dry_run: false,
             request_boundary: false,
             include_offload: false,
+            expected_model: None,
             note: None,
         }
     }
@@ -593,7 +650,7 @@ impl Modal {
     }
 
     fn request(&self) -> CapacityCommand {
-        CapacityCommand::Start(CapacityProbeRequest {
+        let request = CapacityProbeRequest {
             scope: self.scope,
             start: if self.request_boundary {
                 CapacityStart::RequestBoundary
@@ -606,14 +663,21 @@ impl Modal {
             trigger: CapacityTrigger::Explicit,
             allow_partial_offload: false,
             full_context: false,
-        })
+        };
+        match &self.expected_model {
+            Some(model) => CapacityCommand::ProbeModel {
+                model: model.clone(),
+                request,
+            },
+            None => CapacityCommand::Start(request),
+        }
     }
 
     fn key(
         &mut self,
         key: KeyEvent,
         backend: Option<EngineBackend>,
-        running: bool,
+        running: Option<&CapacityRun>,
         keys: &Keymap,
     ) -> Effect {
         let plain = key.modifiers.is_empty();
@@ -655,7 +719,14 @@ impl Modal {
             }
             View::Progress => match key.code {
                 _ if cancel => Effect::Hide,
-                KeyCode::Char('c') if plain && running => Effect::Send(CapacityCommand::Cancel),
+                KeyCode::Char('c') if plain => match (running, &self.expected_model) {
+                    (Some(run), Some(model)) => Effect::Send(CapacityCommand::CancelRun {
+                        model: model.clone(),
+                        run_id: run.run_id.clone(),
+                    }),
+                    (Some(_), None) => Effect::Send(CapacityCommand::Cancel),
+                    (None, _) => Effect::Stay,
+                },
                 _ => Effect::Stay,
             },
             View::Result if cancel || action == Some(TuiSelectConfirm) => Effect::Close,
@@ -693,6 +764,15 @@ impl Modal {
             View::Plan => {
                 if let Some(note) = self.note {
                     push_text(&mut rows, note, " ", width, muted);
+                }
+                if let Some(model) = status.and_then(|s| s.probe_model.as_deref()) {
+                    push_text(
+                        &mut rows,
+                        &format!("Model: {}", safe_text(model)),
+                        " ",
+                        width,
+                        accent,
+                    );
                 }
                 let backend = backend.unwrap_or(EngineBackend::None);
                 if !matches!(backend, EngineBackend::Omlx | EngineBackend::LlamaCpp) {
@@ -887,6 +967,9 @@ impl Modal {
                         timing.push_str(&format!(" · Step ETA {}", clock(eta)));
                     }
                     rows.extend(text_rows(&timing, width, muted));
+                    if let Some(eta) = progress.and_then(|p| probe_eta_text(p, age)) {
+                        rows.extend(text_rows(&format!("Probe {eta}"), width, muted));
+                    }
                     if let Some(notice) = progress.and_then(|progress| progress.notice.as_deref()) {
                         push_text(&mut rows, notice, " ", width, muted);
                     }
@@ -1040,8 +1123,6 @@ fn eta_left(progress: Option<&CapacityProgress>, age: u64) -> Option<u64> {
         .checked_sub(age)
         .filter(|eta| *eta > 0)
 }
-
-const QUIET_SECONDS: u64 = 15;
 
 fn prompt(progress: &CapacityProgress) -> Option<(CapacityPrefill, u128)> {
     let input = progress

@@ -21,7 +21,8 @@
 //! The service never writes the settings. A job takes the model's location
 //! saved when it runs, so a client that wants another directory saves it
 //! first, as `quip model download --destination` does, and a location the
-//! user changed while the job waited is the one it uses.
+//! user changed while the job waited is the one it uses. Retrying from a
+//! result in the picker also requires the original reviewed location.
 //!
 //! Clients reach the service through [`quip_types::ClientAction::Models`]
 //! and poll it. A removal runs through the engine controller to exclude
@@ -158,6 +159,8 @@ struct State {
 
 struct Entry {
     record: JobRecord,
+    /// Whether a restart would restore a pause if the next write fails.
+    saved_pause: bool,
     /// A queued job waits until then for a lock another process holds.
     retry_at: Option<Instant>,
     /// Why the last write of the record failed, while it has.
@@ -170,6 +173,7 @@ struct Entry {
 impl Entry {
     fn new(record: JobRecord) -> Self {
         Self {
+            saved_pause: record.job.phase == ModelJobPhase::Paused,
             record,
             retry_at: None,
             unsaved: None,
@@ -237,12 +241,88 @@ impl State {
         self.salt.wrapping_add(self.counter)
     }
 
+    /// The service appends jobs in creation order. Keep that order on disk
+    /// too, even across a clock adjustment or two jobs in one millisecond.
+    fn next_created_at(&self) -> u64 {
+        let last = self
+            .jobs
+            .last()
+            .map_or(0, |entry| entry.record.job.created_at);
+        now_ms().max(last.saturating_add(1))
+    }
+
+    /// Resolve the job the user reviewed while admitting the retry. A
+    /// removal or another attempt can supersede an open results screen.
+    fn retry_destination(
+        &self,
+        model: &str,
+        previous: ModelJobId,
+        reviewed: &std::path::Path,
+    ) -> Result<PathBuf, ProtocolError> {
+        self.jobs
+            .iter()
+            .rev()
+            .map(|entry| &entry.record.job)
+            .find(|job| job.model == model)
+            .filter(|job| job.id == previous)
+            // A legacy pause may predate this result on the wall clock.
+            // Never attach a reviewed retry to a different unfinished job.
+            .filter(|_| !self.jobs.iter().any(|entry| {
+                let job = &entry.record.job;
+                job.model == model && !finished(job.phase)
+            }))
+            .filter(|job| match job.phase {
+                ModelJobPhase::Cancelled | ModelJobPhase::NeedsTerminal => true,
+                ModelJobPhase::Failed => job.failure.as_ref().is_some_and(|failure| failure.resumable),
+                _ => false,
+            })
+            .and_then(|job| job.destination.clone())
+            .filter(|path| path.is_absolute() && path.as_path() == reviewed)
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "This install result is no longer current. Reopen /model to review the location.",
+                )
+            })
+    }
+
     fn entry(&self, id: ModelJobId) -> Option<&Entry> {
         self.jobs.iter().find(|entry| entry.record.job.id == id)
     }
 
     fn entry_mut(&mut self, id: ModelJobId) -> Option<&mut Entry> {
         self.jobs.iter_mut().find(|entry| entry.record.job.id == id)
+    }
+
+    /// Resolve the job ahead when reporting the queue. A pause, cancel or
+    /// resume can change it without a write to the waiting job's record.
+    fn snapshot(&self, entry: &Entry) -> ModelJob {
+        let mut job = entry.record.job.clone();
+        if job.phase != ModelJobPhase::Queued || entry.retry_at.is_some() {
+            return job;
+        }
+        // The worker keeps its slot even when an older job resumes.
+        // A job waiting for another process's lock holds no slot.
+        let ahead = self
+            .running
+            .iter()
+            .filter_map(|running| self.entry(running.id))
+            .chain(&self.jobs)
+            .find(|entry| {
+                let phase = entry.record.job.phase;
+                !finished(phase)
+                    && phase != ModelJobPhase::Paused
+                    && (phase != ModelJobPhase::Queued || entry.retry_at.is_none())
+            });
+        if let Some(ahead) = ahead
+            && ahead.record.job.id != job.id
+        {
+            job.message = format!(
+                "Waiting for {} to finish; one model downloads at a time.",
+                ahead.record.job.name
+            );
+        }
+        job
     }
 }
 
@@ -368,10 +448,43 @@ impl ModelService {
         };
         records.sort_by_key(|record| record.job.created_at);
         let now = now_ms();
-        let mut resumed = Vec::new();
-        for record in &mut records {
+        let mut changed = Vec::new();
+        // A rollback can skip a guarded retry and start a second
+        // download. Wall time cannot tell which one came first. In
+        // that case cancel the retry and keep an ordinary job paused.
+        let mut open = std::collections::HashSet::new();
+        let mut unfinished = std::collections::HashMap::new();
+        for record in &records {
+            let job = &record.job;
+            if !finished(job.phase) && !open.insert(&job.model) {
+                unfinished.insert(job.model.clone(), false);
+            }
+        }
+        for record in records.iter_mut().rev() {
             let job = &mut record.job;
-            if matches!(
+            if finished(job.phase) {
+                unfinished.entry(job.model.clone()).or_insert(false);
+                continue;
+            }
+            let later = unfinished.get(&job.model).copied();
+            let replaced =
+                later == Some(true) || (later.is_some() && record.retry_destination.is_some());
+            if !replaced {
+                unfinished.insert(job.model.clone(), true);
+            }
+            if replaced {
+                record.retry_destination = None;
+                job.phase = ModelJobPhase::Cancelled;
+                job.message = "A newer install replaced this download.".into();
+            } else if later.is_some() {
+                // An older service used wall time. A clock correction
+                // can place a valid pause before a finished job.
+                if job.phase == ModelJobPhase::Paused {
+                    continue;
+                }
+                job.phase = ModelJobPhase::Paused;
+                job.message = "Install order is uncertain. Resume or cancel this download.".into();
+            } else if matches!(
                 job.phase,
                 ModelJobPhase::Queued
                     | ModelJobPhase::Checking
@@ -380,12 +493,14 @@ impl ModelService {
             ) {
                 job.phase = ModelJobPhase::Queued;
                 job.message = "Resuming after the Quip service restarted.".into();
-                job.next_step = None;
-                job.progress.bytes_per_second = 0;
-                job.progress.eta_seconds = None;
-                job.updated_at = now;
-                resumed.push(job.id);
+            } else {
+                continue;
             }
+            job.next_step = None;
+            job.progress.bytes_per_second = 0;
+            job.progress.eta_seconds = None;
+            job.updated_at = now.max(job.updated_at);
+            changed.push(job.id);
         }
         // A revision is only compared for equality, so any number that
         // differs between two starts in the same second will do.
@@ -408,7 +523,7 @@ impl ModelService {
             stopping: DownloadCancellation::new(),
             worker: Mutex::new(None),
         }));
-        for id in resumed {
+        for id in changed {
             let _ = service.save(id).await;
         }
         let worker = tokio::spawn(service.clone().work());
@@ -434,7 +549,7 @@ impl ModelService {
                             .jobs
                             .iter()
                             .rev()
-                            .map(|entry| entry.record.job.clone())
+                            .map(|entry| state.snapshot(entry))
                             .collect(),
                     })
                 }
@@ -443,9 +558,15 @@ impl ModelService {
                 ModelReply::Job(Box::new(self.job(job).ok_or_else(|| not_found(job))?))
             }
             ModelCommand::Install(request) => {
-                let _changes = self.0.changes.lock().await;
-                ModelReply::Job(Box::new(self.install(request).await?))
+                ModelReply::Job(Box::new(self.install(request, None).await?))
             }
+            ModelCommand::RetryInstall {
+                request,
+                job,
+                destination,
+            } => ModelReply::Job(Box::new(
+                self.install(request, Some((job, destination))).await?,
+            )),
             ModelCommand::Cancel { job } => {
                 ModelReply::Job(Box::new(self.halt(job, Halt::Cancel).await?))
             }
@@ -453,7 +574,9 @@ impl ModelService {
                 ModelReply::Job(Box::new(self.halt(job, Halt::Pause).await?))
             }
             ModelCommand::Resume { job } => ModelReply::Job(Box::new(self.resume(job).await?)),
-            ModelCommand::Remove { .. } => {
+            ModelCommand::Remove { .. }
+            | ModelCommand::PreviewRemoval { .. }
+            | ModelCommand::ConfirmRemoval { .. } => {
                 return Err(ProtocolError::new(
                     ErrorCode::InvalidRequest,
                     "Model removal requires the engine controller.",
@@ -482,7 +605,8 @@ impl ModelService {
     }
 
     fn job(&self, id: ModelJobId) -> Option<ModelJob> {
-        self.state().entry(id).map(|entry| entry.record.job.clone())
+        let state = self.state();
+        state.entry(id).map(|entry| state.snapshot(entry))
     }
 
     /// Change a job, stamp it and move the revision on.
@@ -501,7 +625,10 @@ impl ModelService {
         let mut state = self.state();
         let entry = state.entry_mut(id).filter(|entry| current(entry))?;
         change(entry);
-        entry.record.job.updated_at = now_ms();
+        if entry.record.job.phase.is_finished() {
+            entry.record.retry_destination = None;
+        }
+        entry.record.job.updated_at = now_ms().max(entry.record.job.updated_at);
         let job = entry.record.job.clone();
         state.counter += 1;
         self.0.changed.send_replace(state.revision());
@@ -529,6 +656,9 @@ impl ModelService {
             });
             // Under the write lock, so the outcome of the last write stays.
             if let Some(entry) = service.state().entry_mut(id) {
+                if result.is_ok() {
+                    entry.saved_pause = record.job.phase == ModelJobPhase::Paused;
+                }
                 entry.unsaved = result.as_ref().err().cloned();
             }
             result
@@ -541,7 +671,12 @@ impl ModelService {
         result
     }
 
-    async fn install(&self, request: ModelInstallRequest) -> Result<ModelJob, ProtocolError> {
+    async fn install(
+        &self,
+        request: ModelInstallRequest,
+        retry: Option<(ModelJobId, PathBuf)>,
+    ) -> Result<ModelJob, ProtocolError> {
+        let _changes = self.0.changes.lock().await;
         if self.0.stopping.is_cancelled() {
             // Worded as the daemon's own drain refusal, so a client waits
             // for the next daemon and sends the same request to it.
@@ -573,15 +708,36 @@ impl ModelService {
                     ProtocolError::new(ErrorCode::InvalidRequest, reason)
                 }
             })?;
-        let (id, existing) = {
-            let mut state = self.state();
+        let retry_destination = {
+            let state = self.state();
             if let Some(entry) = state
                 .jobs
                 .iter()
                 .find(|entry| entry.record.command_ids.contains(&request.command_id))
             {
-                return Ok(entry.record.job.clone());
+                return Ok(state.snapshot(entry));
             }
+            retry
+                .as_ref()
+                .map(|(job, destination)| {
+                    state.retry_destination(&request.model, *job, destination)
+                })
+                .transpose()?
+        };
+        if let Some((previous, _)) = retry {
+            // The worker publishes its final phase before saving it. A
+            // failed write may leave a runnable job on disk. Checkpoint
+            // it under the save lock before admitting a retry, so even
+            // an older service cannot resume it at a new location.
+            self.save(previous).await.map_err(|reason| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    format!("The previous install result could not be saved: {reason}"),
+                )
+            })?;
+        }
+        let (id, existing) = {
+            let mut state = self.state();
             if let Some(entry) = state.jobs.iter_mut().rev().find(|entry| {
                 entry.record.job.model == request.model && !finished(entry.record.job.phase)
             }) {
@@ -592,14 +748,13 @@ impl ModelService {
                 }
                 (entry.record.job.id, true)
             } else {
-                let ahead = ahead_of(&state, None);
-                let now = now_ms();
+                let now = state.next_created_at();
                 let job = ModelJob {
                     id: ModelJobId::new(),
                     model: request.model.clone(),
                     name: plan.name.clone(),
                     phase: ModelJobPhase::Queued,
-                    message: waiting_message(ahead, "Starting."),
+                    message: "Starting.".into(),
                     next_step: None,
                     failure: None,
                     progress: ModelJobProgress {
@@ -612,9 +767,9 @@ impl ModelService {
                     updated_at: now,
                 };
                 let id = job.id;
-                state
-                    .jobs
-                    .push(Entry::new(JobRecord::new(job, request.command_id)));
+                let mut record = JobRecord::new(job, request.command_id);
+                record.retry_destination = retry_destination;
+                state.jobs.push(Entry::new(record));
                 state.counter += 1;
                 self.0.changed.send_replace(state.revision());
                 (id, false)
@@ -718,7 +873,12 @@ impl ModelService {
         {
             // Said in this answer only: the job itself is stopped.
             let command = halt.command();
+            let saved_pause = self
+                .state()
+                .entry(id)
+                .is_some_and(|entry| entry.saved_pause);
             let (then, does) = match halt {
+                Halt::Cancel if saved_pause => ("stays paused", "ends"),
                 Halt::Cancel => ("starts again", "stops"),
                 Halt::Pause => ("continues", "pauses"),
             };
@@ -747,15 +907,14 @@ impl ModelService {
                 .job
                 .phase;
             if phase == ModelJobPhase::Paused {
-                let ahead = ahead_of(&state, Some(id));
                 let entry = state.entry_mut(id).expect("found above");
                 entry.retry_at = None;
                 entry.resumes += 1;
                 let job = &mut entry.record.job;
                 job.phase = ModelJobPhase::Queued;
-                job.message = waiting_message(ahead, "Resuming.");
+                job.message = "Resuming.".into();
                 job.next_step = None;
-                job.updated_at = now_ms();
+                job.updated_at = now_ms().max(job.updated_at);
                 state.counter += 1;
                 self.0.changed.send_replace(state.revision());
             }
@@ -944,10 +1103,11 @@ impl ModelService {
 
     /// One run of a job: lock, place, check, download and verify.
     async fn attempt(&self, id: ModelJobId, token: &DownloadCancellation) -> Outcome {
-        let Some((model, name)) = self.state().entry(id).map(|entry| {
+        let Some((model, name, expected)) = self.state().entry(id).map(|entry| {
             (
                 entry.record.job.model.clone(),
                 entry.record.job.name.clone(),
+                entry.record.retry_destination.clone(),
             )
         }) else {
             return Outcome::Cancelled;
@@ -986,11 +1146,21 @@ impl ModelService {
         let config = self.0.config.clone();
         let placed = {
             let (plan, config) = (Arc::clone(&plan), config.clone());
-            blocking(move || take_directory(&config, &plan)).await
+            blocking(move || take_directory(&config, &plan, expected.as_deref())).await
         };
         let (_lock, destination) = match placed {
             Some(Ok(placed)) => placed,
             Some(Err(Placement::Busy)) => return Outcome::Busy,
+            Some(Err(Placement::Changed)) => {
+                return failed(
+                    ModelFailureKind::Storage,
+                    false,
+                    "The download location changed or is unavailable.".into(),
+                    Some(format!(
+                        "Review the location and free space with /model install {model}."
+                    )),
+                );
+            }
             Some(Err(Placement::Unusable(reason))) => {
                 return failed(
                     ModelFailureKind::Storage,
@@ -1390,6 +1560,7 @@ impl ModelService {
 enum Placement {
     /// Another process holds the model's lock.
     Busy,
+    Changed,
     Unusable(String),
 }
 
@@ -1399,6 +1570,7 @@ enum Placement {
 fn take_directory(
     config: &std::path::Path,
     plan: &ModelPlan,
+    expected: Option<&std::path::Path>,
 ) -> Result<(Box<dyn Any + Send>, PathBuf), Placement> {
     let store =
         SettingsStore::open(config).map_err(|error| Placement::Unusable(error.to_string()))?;
@@ -1409,8 +1581,11 @@ fn take_directory(
         }
         Err(error) => return Err(Placement::Unusable(error.to_string())),
     };
-    let (destination, _) = storage::model_destination(&store, config, plan.entry, None)
-        .map_err(|error| Placement::Unusable(error.to_string()))?;
+    let (destination, _) = storage::resolve_destination(&store, config, plan.entry, None, expected)
+        .map_err(|error| match error {
+            storage::StorageError::Changed => Placement::Changed,
+            error => Placement::Unusable(error.to_string()),
+        })?;
     Ok((lock, destination))
 }
 
@@ -1421,28 +1596,6 @@ fn take_directory(
 /// not finished.
 fn finished(phase: ModelJobPhase) -> bool {
     phase.is_finished() || phase == ModelJobPhase::Unknown
-}
-
-/// The name of the oldest job, other than `except`, that runs or waits to:
-/// the one a new or resumed job waits for. Paused jobs wait for nobody.
-fn ahead_of(state: &State, except: Option<ModelJobId>) -> Option<String> {
-    state
-        .jobs
-        .iter()
-        .find(|entry| {
-            Some(entry.record.job.id) != except
-                && !finished(entry.record.job.phase)
-                && entry.record.job.phase != ModelJobPhase::Paused
-        })
-        .map(|entry| entry.record.job.name.clone())
-}
-
-/// What a queued job says: that it waits for `ahead`, or `alone`.
-fn waiting_message(ahead: Option<String>, alone: &str) -> String {
-    match ahead {
-        Some(other) => format!("Waiting for {other} to finish; one model downloads at a time."),
-        None => alone.into(),
-    }
 }
 
 /// Whether a download failed because the disk is full.

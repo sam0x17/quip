@@ -17,18 +17,18 @@
 //! and `/model` shows it again: its row says how far it is, and Enter opens
 //! its progress.
 //!
-//! The result offers what applies. "Use for all agents" opens `/settings`
+//! The result can switch this chat once the service lists the new model.
+//! "Set as default" opens `/settings`
 //! on the Model row with the model selected. On a Mac its save makes the
 //! model every agent's default from the next turn, as the managed engine
 //! serves every installed model without a restart (MIA4); on Linux the
 //! save restarts the service to load it. Without a managed engine the setup
-//! command is copied instead. "Measure
-//! capacity" is offered for the model the settings run only, as a probe
-//! measures that one. When Hugging Face failed in a way the download in a
-//! terminal may get around through the Pirate Face mirror, which the
-//! service never uses, "Try again" asks the service again and "Copy
-//! download command" copies `quip model download ID` to run in another
-//! terminal; running that download inside this terminal waits for MIA6b.
+//! command is copied instead. "Measure capacity" requires the engine's
+//! probe target to match the saved default. When a terminal download can
+//! work around a Hugging Face failure through the Pirate Face mirror, which the
+//! service never uses, "Try again" asks the service again. "Download in
+//! this terminal" runs the host's cancellable fetch with its privacy notice
+//! and countdown. "Copy download command" leaves that choice for later.
 //! A job that ends with no screen showing it, as one kept in the
 //! background, leaves a notice with how it ended and what to do next, and
 //! `/model` shows a failed one on its row, where Enter opens its result. A
@@ -49,20 +49,22 @@ use crate::{
         settings::{hint, push_choices, push_text},
     },
     network::{Action, ModelJobs, ModelJobsUpdate, older_service_note},
-    settings::CatalogModelState,
+    settings::{CatalogModel, CatalogModelState, InstallFacts},
     transcript::safe_text,
 };
 use crossterm::event::KeyEvent;
 #[cfg(test)]
 use crossterm::event::{KeyCode, KeyModifiers};
 use quip_types::{
-    CommandId, ModelFailureKind, ModelInstallRequest, ModelJob, ModelJobPhase,
+    ChatModelChange, CommandId, LocalReceipt, ModelFailureKind, ModelInstallRequest, ModelJob,
+    ModelJobPhase,
     models::{human_bytes, human_duration},
 };
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use std::cell::Cell;
 use tokio::sync::mpsc;
 
 #[cfg(test)]
@@ -70,6 +72,7 @@ use super::tests::role;
 #[cfg(not(test))]
 use crate::palette::role;
 
+mod terminal;
 #[cfg(test)]
 pub(in crate::app) mod tests;
 
@@ -124,15 +127,29 @@ pub(super) struct PanelView {
     pub(super) failed: Vec<ModelJob>,
 }
 
+/// Jobs without a destination can still be waiting for the model lock.
+/// A terminal download must always have a reviewed destination.
+fn matches_job(job: &ModelJob, model: &str, facts: &InstallFacts) -> bool {
+    job.model == model
+        && match &job.destination {
+            Some(directory) => facts.destination.as_ref() == Some(directory),
+            None => job.phase != ModelJobPhase::NeedsTerminal,
+        }
+}
+
 impl PanelView {
     /// The newest job that still runs for `model`.
-    pub(super) fn job(&self, model: &str) -> Option<&ModelJob> {
-        self.jobs.iter().find(|job| job.model == model)
+    pub(super) fn job(&self, model: &CatalogModel) -> Option<&ModelJob> {
+        self.jobs
+            .iter()
+            .find(|job| matches_job(job, &model.id, &model.install))
     }
 
     /// `model`'s newest job, when it failed.
-    pub(super) fn failed(&self, model: &str) -> Option<&ModelJob> {
-        self.failed.iter().find(|job| job.model == model)
+    pub(super) fn failed(&self, model: &CatalogModel) -> Option<&ModelJob> {
+        self.failed
+            .iter()
+            .find(|job| matches_job(job, &model.id, &model.install))
     }
 }
 
@@ -143,6 +160,10 @@ pub(in crate::app) struct Screen {
     selected: usize,
     /// The job the screen follows, as last read.
     job: Option<ModelJob>,
+    /// A terminal transfer belongs to this screen. It never changes the
+    /// service's job or takes the service's background path.
+    transfer: Option<terminal::Transfer>,
+    installed_here: Option<String>,
     /// The install sent and not answered yet.
     request: Option<ModelInstallRequest>,
     /// Yes was chosen: the job is stopping.
@@ -159,12 +180,40 @@ pub(in crate::app) struct Screen {
     note_clears: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum View {
     Confirm,
     Progress,
     Stop,
-    Result,
+    // Remember the first highlighted action even before the user moves.
+    Result(Cell<Option<Choice>>),
+}
+
+/// What the daemon serves and what the host's current settings allow.
+/// An installed job alone says neither.
+#[derive(Clone, Copy, Default)]
+struct Installed {
+    terminal: TerminalAction,
+    switch_chat: bool,
+    context: Option<(u64, LocalReceipt)>,
+    default: Option<DefaultAction>,
+    probe_hint: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TerminalAction {
+    #[default]
+    CopyOnly,
+    Download,
+    ReviewDestination,
+    Superseded,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultAction {
+    Set { restart: bool },
+    Measure,
+    Setup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,10 +223,12 @@ enum Choice {
     Yes,
     No,
     Background,
-    UseForAll,
+    SwitchChat,
+    SetDefault,
     CopySetup,
     Measure,
     TryAgain,
+    DownloadHere,
     CopyDownload,
     Resume,
     Done,
@@ -194,10 +245,13 @@ enum Effect {
     /// Keep in background, or Ctrl+C: the screen closed while the job
     /// runs.
     Hide,
+    /// Apply only this model to this chat.
+    SwitchChat(String),
     /// Open `/settings` on the Model row with this model.
-    UseForAll(String),
-    /// Open the hardware probe's plan.
-    Measure,
+    SetDefault(String),
+    DownloadHere,
+    /// Open the hardware probe's plan for this model.
+    Measure(String),
     /// Copy `command` and leave `notice` in the transcript.
     Copy {
         command: String,
@@ -223,6 +277,18 @@ fn running(phase: ModelJobPhase) -> bool {
 }
 
 impl Installs {
+    pub(super) fn installed_result(&self) -> Option<&str> {
+        let screen = self.screen.as_ref()?;
+        if screen.installed_here.is_some() {
+            return Some(&screen.row.id);
+        }
+        let job = screen.job.as_ref()?;
+        (matches!(screen.view, View::Result(_))
+            && job.phase == ModelJobPhase::Installed
+            && job.model == screen.row.id)
+            .then_some(job.model.as_str())
+    }
+
     /// The service may take installs.
     pub(super) fn supported(&self) -> bool {
         self.support != Support::Older
@@ -316,13 +382,13 @@ impl Installs {
         let running_job = row.job.clone().or_else(|| {
             self.jobs
                 .iter()
-                .find(|job| job.model == row.id && running(job.phase))
+                .find(|job| matches_job(job, &row.id, &row.install) && running(job.phase))
                 .cloned()
         });
         let (view, job) = match running_job {
             Some(job) => (View::Progress, Some(job)),
             None => match row.failed.clone().filter(|_| failed) {
-                Some(job) => (View::Result, Some(job)),
+                Some(job) => (View::Result(Cell::new(None)), Some(job)),
                 None => (View::Confirm, None),
             },
         };
@@ -331,6 +397,8 @@ impl Installs {
             view,
             selected: 0,
             job,
+            transfer: None,
+            installed_here: None,
             request: None,
             stopping: false,
             resuming: false,
@@ -407,7 +475,7 @@ impl Installs {
                     && screen.row.id == model
                 {
                     screen.request = None;
-                    screen.view = View::Result;
+                    screen.view = View::Result(Cell::new(None));
                     screen.selected = 0;
                     screen.note = Some(reason);
                     screen.note_clears = false;
@@ -474,20 +542,31 @@ impl Installs {
             return Some(Said::Status(said));
         }
         let asked = screen.view == View::Stop;
-        screen.view = View::Result;
+        screen.view = View::Result(Cell::new(asked.then_some(Choice::Done)));
         screen.stopping = false;
         screen.note = None;
         screen.note_clears = false;
-        screen.selected = if asked {
-            screen.choices().len().saturating_sub(1)
-        } else {
-            0
-        };
+        screen.selected = 0;
         None
     }
 }
 
 impl Screen {
+    /// The row belongs to this screen. Both the live catalog and the
+    /// service's job can move together while a result stays open.
+    fn reviewed_destination(&self, job: &ModelJob) -> Option<&std::path::Path> {
+        let path = self.row.install.destination.as_deref()?;
+        (path.is_absolute() && job.model == self.row.id && job.destination.as_deref() == Some(path))
+            .then_some(path)
+    }
+
+    fn review_destination(&self) -> String {
+        format!(
+            "The download location changed or is unavailable. Review the location and free space with /model install {}.",
+            safe_text(&self.row.id)
+        )
+    }
+
     fn name(&self) -> &str {
         &self.row.name
     }
@@ -499,7 +578,7 @@ impl Screen {
             .is_some_and(|job| job.phase == ModelJobPhase::Paused)
     }
 
-    fn choices(&self) -> Vec<Choice> {
+    fn choices(&self, installed: Installed) -> Vec<Choice> {
         match self.view {
             View::Confirm => vec![Choice::Install, Choice::Back],
             View::Progress if self.paused() && !self.stopping => {
@@ -507,34 +586,48 @@ impl Screen {
             }
             View::Progress => Vec::new(),
             View::Stop => vec![Choice::Yes, Choice::No, Choice::Background],
-            View::Result => {
+            View::Result(_) if installed.terminal == TerminalAction::Superseded => {
+                vec![Choice::Done]
+            }
+            View::Result(_) => {
                 let mut choices = Vec::new();
                 match self.job.as_ref() {
-                    Some(job) if job.phase == ModelJobPhase::Installed => {
-                        if !self.row.install.configured {
-                            choices.push(match self.row.switch {
-                                ModelSwitch::Setup => Choice::CopySetup,
-                                _ => Choice::UseForAll,
-                            });
+                    Some(job)
+                        if job.phase == ModelJobPhase::Installed
+                            || self.installed_here.is_some() =>
+                    {
+                        if installed.switch_chat {
+                            choices.push(Choice::SwitchChat);
                         }
-                        if self.row.install.configured {
-                            choices.push(Choice::Measure);
+                        if let Some(action) = installed.default {
+                            choices.push(match action {
+                                DefaultAction::Setup => Choice::CopySetup,
+                                DefaultAction::Measure => Choice::Measure,
+                                DefaultAction::Set { .. } => Choice::SetDefault,
+                            });
                         }
                     }
                     // Hugging Face may answer the service next time, as after
                     // a dropped connection; else the terminal's download may
                     // get around it.
                     Some(job) if job.phase == ModelJobPhase::NeedsTerminal => {
+                        if installed.terminal == TerminalAction::ReviewDestination {
+                            return vec![Choice::Done];
+                        }
                         choices.push(Choice::TryAgain);
+                        if installed.terminal == TerminalAction::Download {
+                            choices.push(Choice::DownloadHere);
+                        }
                         choices.push(Choice::CopyDownload);
                     }
                     Some(job)
-                        if job.phase == ModelJobPhase::Cancelled
-                            || (job.phase == ModelJobPhase::Failed
-                                && job
-                                    .failure
-                                    .as_ref()
-                                    .is_some_and(|failure| failure.resumable)) =>
+                        if installed.terminal != TerminalAction::ReviewDestination
+                            && (job.phase == ModelJobPhase::Cancelled
+                                || (job.phase == ModelJobPhase::Failed
+                                    && job
+                                        .failure
+                                        .as_ref()
+                                        .is_some_and(|failure| failure.resumable))) =>
                     {
                         choices.push(Choice::TryAgain);
                     }
@@ -553,7 +646,8 @@ impl Screen {
             Choice::Yes => "Yes",
             Choice::No => "No",
             Choice::Background => "Keep in background",
-            Choice::UseForAll => "Use for all agents",
+            Choice::SwitchChat => "Switch this chat",
+            Choice::SetDefault => "Set as default",
             Choice::CopySetup => "Copy setup command",
             Choice::Measure => "Measure capacity",
             Choice::TryAgain
@@ -565,6 +659,7 @@ impl Screen {
                 "Install again"
             }
             Choice::TryAgain => "Try again",
+            Choice::DownloadHere => "Download in this terminal",
             Choice::CopyDownload => "Copy download command",
             Choice::Resume => "Resume",
             Choice::Done => "Done",
@@ -578,7 +673,18 @@ impl Screen {
             command_id: CommandId::new(),
             model: self.row.id.clone(),
         };
-        outbox.push(Action::ModelJobs(ModelJobs::Install(request.clone())));
+        let retry = if let Some(job) = &self.job {
+            let Some(destination) = self.reviewed_destination(job) else {
+                return;
+            };
+            Some((job.id, destination.to_owned()))
+        } else {
+            None
+        };
+        outbox.push(Action::ModelJobs(ModelJobs::Install(
+            request.clone(),
+            retry,
+        )));
         self.request = Some(request);
         self.job = None;
         self.view = View::Progress;
@@ -590,12 +696,36 @@ impl Screen {
         self.note_clears = false;
     }
 
-    fn key(&mut self, key: KeyEvent, outbox: &mut Vec<Action>, keys: &Keymap) -> Effect {
+    /// The first layout and subsequent keys share one selection. If that
+    /// action disappears, stay on Done even if it comes back later.
+    fn selected_index(&self, choices: &[Choice]) -> usize {
+        let last = choices.len().saturating_sub(1);
+        let View::Result(selected) = &self.view else {
+            return self.selected.min(last);
+        };
+        let index = match selected.get() {
+            None => 0,
+            Some(choice) => choices
+                .iter()
+                .position(|item| *item == choice)
+                .unwrap_or(last),
+        };
+        selected.set(Some(choices[index]));
+        index
+    }
+
+    fn key(
+        &mut self,
+        key: KeyEvent,
+        outbox: &mut Vec<Action>,
+        keys: &Keymap,
+        installed: Installed,
+    ) -> Effect {
         let action = keys.selection_with_letters(&key);
         let interrupt = keys.matches(AppClear, &key);
         if action == Some(TuiSelectCancel) || interrupt {
             return match self.view {
-                View::Confirm | View::Result => Effect::Close,
+                View::Confirm | View::Result(_) => Effect::Close,
                 // Ctrl+C keeps the job, so a second one quits Quip and
                 // leaves it to the service.
                 View::Progress | View::Stop if interrupt => Effect::Hide,
@@ -610,18 +740,21 @@ impl Screen {
                 }
             };
         }
-        let choices = self.choices();
+        let choices = self.choices(installed);
         if choices.is_empty() {
             return Effect::Stay;
         }
-        let selected = self.selected.min(choices.len() - 1);
+        let selected = self.selected_index(&choices);
         match action {
             Some(TuiSelectUp) => self.selected = (selected + choices.len() - 1) % choices.len(),
             Some(TuiSelectDown) => self.selected = (selected + 1) % choices.len(),
             Some(TuiSelectPageUp) => self.selected = 0,
             Some(TuiSelectPageDown) => self.selected = choices.len() - 1,
             Some(TuiSelectConfirm) => return self.choose(choices[selected], outbox),
-            _ => {}
+            _ => return Effect::Stay,
+        }
+        if let View::Result(choice) = &self.view {
+            choice.set(Some(choices[self.selected]));
         }
         Effect::Stay
     }
@@ -662,8 +795,10 @@ impl Screen {
                 }
             }
             Choice::Background => return Effect::Hide,
-            Choice::UseForAll => return Effect::UseForAll(row.id.clone()),
-            Choice::Measure => return Effect::Measure,
+            Choice::SwitchChat => return Effect::SwitchChat(row.id.clone()),
+            Choice::SetDefault => return Effect::SetDefault(row.id.clone()),
+            Choice::DownloadHere => return Effect::DownloadHere,
+            Choice::Measure => return Effect::Measure(row.id.clone()),
             Choice::CopySetup => {
                 return Effect::Copy {
                     command: row.setup.clone(),
@@ -692,6 +827,9 @@ impl Screen {
     /// The title, which names what the job does: it may wait in the
     /// queue, check its files, download or verify.
     fn title(&self) -> &'static str {
+        if self.installed_here.is_some() {
+            return "Model installed";
+        }
         let phase = self.job.as_ref().map(|job| job.phase);
         match self.view {
             View::Confirm => "Install model",
@@ -706,7 +844,7 @@ impl Screen {
                 Some(ModelJobPhase::Paused) => "Install paused",
                 _ => "Installing model",
             },
-            View::Result => match phase {
+            View::Result(_) => match phase {
                 Some(ModelJobPhase::Installed) => "Model installed",
                 Some(ModelJobPhase::Cancelled) => "Install stopped",
                 Some(ModelJobPhase::Unknown) => "Installing model",
@@ -753,6 +891,7 @@ impl Screen {
         height: u16,
         away: Option<&str>,
         keys: &Keymap,
+        installed: Installed,
     ) -> Vec<Line<'static>> {
         let accent = role("accent");
         let muted = role("muted");
@@ -782,10 +921,10 @@ impl Screen {
             }
             View::Progress => self.progress_rows(&mut rows, width, away),
             View::Stop => push_words(&mut rows, &self.stop_text(), " ", width, muted),
-            View::Result => self.result_rows(&mut rows, width),
+            View::Result(_) => self.result_rows(&mut rows, width, installed),
         }
         let height = usize::from(height);
-        let choices = self.choices();
+        let choices = self.choices(installed);
         // Each choice, a blank row between two, and one before them.
         let choice_rows = choices.len() * 2;
         // The hint and the blank row before it.
@@ -799,7 +938,7 @@ impl Screen {
                 .iter()
                 .map(|choice| self.label(*choice).to_owned())
                 .collect();
-            let selected = self.selected.min(options.len() - 1);
+            let selected = self.selected_index(&choices);
             let available = height.saturating_sub(rows.len() + hint_rows).max(1);
             push_choices(
                 &mut rows, &options, selected, width, available, accent, muted,
@@ -810,7 +949,7 @@ impl Screen {
         let label = match self.view {
             View::Progress => "stop",
             View::Stop => "back",
-            View::Confirm | View::Result => "close",
+            View::Confirm | View::Result(_) => "close",
         };
         rows.push(if choices.is_empty() {
             hint(&[(cancel, label)], muted)
@@ -952,7 +1091,7 @@ impl Screen {
         }
     }
 
-    fn result_rows(&self, rows: &mut Vec<Line<'static>>, width: u16) {
+    fn result_rows(&self, rows: &mut Vec<Line<'static>>, width: u16, installed: Installed) {
         let muted = role("muted");
         let row = &self.row;
         let Some(job) = &self.job else {
@@ -962,30 +1101,62 @@ impl Screen {
             }
             return;
         };
-        push_words(rows, &job.message, " ", width, role("text"));
-        let next = match job.phase {
-            ModelJobPhase::Installed if row.install.configured => Some(
-                "The saved settings already run it for every agent. Measure capacity opens \
-                 /probe, which measures the largest context this host holds with it."
-                    .to_owned(),
+        let (message, phase) = match &self.installed_here {
+            Some(message) => (message, ModelJobPhase::Installed),
+            None => (&job.message, job.phase),
+        };
+        push_words(rows, message, " ", width, role("text"));
+        if let Some(note) = &self.note {
+            push_words(rows, note, " ", width, role("warning"));
+        }
+        if let Some((tokens, receipt)) = installed.context {
+            let tag = if receipt == LocalReceipt::Fallback {
+                " (not measured)"
+            } else {
+                ""
+            };
+            push_words(
+                rows,
+                &format!("Context {} tokens{tag}.", super::grouped(tokens)),
+                " ",
+                width,
+                muted,
+            );
+        }
+        if let Some(hint) = installed.probe_hint {
+            push_words(rows, hint, " ", width, muted);
+        }
+        let next = match phase {
+            _ if installed.terminal == TerminalAction::Superseded => Some(
+                "A newer install replaced this result. Check /model for the current state.".into(),
             ),
-            ModelJobPhase::Installed => Some(match row.switch {
-                ModelSwitch::Setup => format!(
+            ModelJobPhase::Installed => installed.default.map(|action| match action {
+                DefaultAction::Measure => {
+                    "This is the default model. Measure capacity opens the /probe plan.".into()
+                }
+                DefaultAction::Setup => format!(
                     "No managed engine is set up: `{}` in a terminal sets one up with it. Copy \
                      setup command copies it.",
                     row.setup
                 ),
-                ModelSwitch::SettingsNextTurn => "Use for all agents opens /settings on the Model \
-                                                  row with it selected. Saving there makes it \
-                                                  every agent's default from its next turn, with \
-                                                  no restart; a chat can also pick it in /model \
-                                                  now."
-                    .to_owned(),
-                _ => "Use for all agents opens /settings on the Model row with it selected. \
-                      Saving there switches every agent to it and restarts the Quip service to \
-                      load it."
-                    .to_owned(),
+                DefaultAction::Set { restart: false } => "Set as default opens /settings. Saving \
+                    there changes the default for every agent from its next turn."
+                    .into(),
+                DefaultAction::Set { restart: true } => "Set as default opens /settings. Saving \
+                    there changes the default for every agent and restarts the Quip service."
+                    .into(),
             }),
+            ModelJobPhase::NeedsTerminal | ModelJobPhase::Cancelled | ModelJobPhase::Failed
+                if installed.terminal == TerminalAction::ReviewDestination =>
+            {
+                Some(self.review_destination())
+            }
+            ModelJobPhase::NeedsTerminal if installed.terminal == TerminalAction::Download => Some(
+                "Try again uses the service. Download in this terminal keeps the partial files \
+                 and can use Pirate Face if enabled. A privacy notice and five-second countdown \
+                 precede any swarm connection. Esc cancels."
+                    .into(),
+            ),
             ModelJobPhase::NeedsTerminal => Some(format!(
                 "Try again asks the Quip service again. Copy download command copies `{}` to \
                  run in another terminal; if Hugging Face fails there too, it can continue from \
@@ -1207,14 +1378,136 @@ impl App {
         self.enter_catalog_row(row, false);
     }
 
+    /// Both the reviewed row and the latest catalog must still point at
+    /// the job's store. The host checks the settings again under the lock.
+    fn terminal_action(&self) -> TerminalAction {
+        let Some(screen) = &self.models.installs.screen else {
+            return TerminalAction::CopyOnly;
+        };
+        let Some(job) = &screen.job else {
+            return TerminalAction::CopyOnly;
+        };
+        // A second terminal can finish the install and remove it while
+        // this result is open. Never retry a superseded job from here.
+        if self
+            .models
+            .installs
+            .jobs
+            .iter()
+            .find(|known| known.model == job.model)
+            .is_some_and(|latest| latest.id != job.id && latest.created_at >= job.created_at)
+        {
+            return TerminalAction::Superseded;
+        }
+        let Some(Some(crate::settings::ModelCatalog::Managed(catalog))) =
+            &self.models.catalog.latest
+        else {
+            return TerminalAction::ReviewDestination;
+        };
+        if screen.reviewed_destination(job).is_none()
+            || !catalog
+                .models
+                .iter()
+                .any(|model| matches_job(job, &model.id, &model.install))
+        {
+            return TerminalAction::ReviewDestination;
+        }
+        if self.paths.is_some()
+            && self
+                .settings_source
+                .as_ref()
+                .is_some_and(|source| source.terminal_download().is_some())
+        {
+            TerminalAction::Download
+        } else {
+            TerminalAction::CopyOnly
+        }
+    }
+
+    /// Use the live inventory for both the visible actions and Enter. A
+    /// long download can outlive a settings edit in another terminal.
+    fn install_result(&self) -> Installed {
+        let Some(id) = self.models.installs.installed_result() else {
+            return Installed {
+                terminal: self.terminal_action(),
+                ..Installed::default()
+            };
+        };
+        let mut result = Installed::default();
+        if let Some(state) = self.models.state()
+            && let Some(model) = state
+                .models
+                .iter()
+                .find(|model| model.id == id && model.external.is_none())
+            && let Some(local) = model.local
+        {
+            result.switch_chat = state.display.model != id;
+            if let Some(context) = &model.context {
+                result.context = Some((context.default, local.receipt));
+            }
+        }
+        // A download can outlive a default change or a service restart.
+        if self.models.catalog.reading.is_none()
+            && let Some(Some(crate::settings::ModelCatalog::Managed(catalog))) =
+                &self.models.catalog.latest
+            && let Some(model) = catalog.models.iter().find(|model| model.id == id)
+        {
+            result.default = match catalog.switch {
+                ModelSwitch::Setup => Some(DefaultAction::Setup),
+                ModelSwitch::UnreadableSettings { .. } => None,
+                _ if model.install.configured => match self.probe.model() {
+                    Some(target) if target == id => Some(DefaultAction::Measure),
+                    target => {
+                        result.probe_hint = Some(if target.is_some() {
+                            "The engine would measure a different model. Run quip restart, then reopen /model to measure this default."
+                        } else {
+                            "The service has not confirmed its probe target. Check the plan with /probe."
+                        });
+                        None
+                    }
+                },
+                _ => Some(DefaultAction::Set {
+                    restart: catalog.switch == ModelSwitch::Settings,
+                }),
+            };
+        }
+        result
+    }
+
     /// A key while an install screen shows.
     pub(in crate::app) fn install_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
+        let installed = self.install_result();
         let installs = &mut self.models.installs;
         let Some(screen) = &mut installs.screen else {
             return;
         };
-        match screen.key(key, &mut installs.outbox, &self.keymap) {
+        if let Some(transfer) = &screen.transfer {
+            transfer.key(key, &self.keymap);
+            return;
+        }
+        match screen.key(key, &mut installs.outbox, &self.keymap, installed) {
             Effect::Stay => {}
+            Effect::DownloadHere => {
+                if let Some(paths) = &self.paths
+                    && let Some(destination) = screen
+                        .job
+                        .as_ref()
+                        .and_then(|job| job.destination.as_deref())
+                    && let Some(host) = self
+                        .settings_source
+                        .as_ref()
+                        .and_then(|source| source.terminal_download())
+                {
+                    screen.transfer = Some(terminal::Transfer::start(
+                        host,
+                        paths,
+                        &screen.row.id,
+                        destination,
+                    ));
+                    screen.note = None;
+                    screen.note_clears = false;
+                }
+            }
             Effect::Close => {
                 installs.screen = None;
                 self.status.clear();
@@ -1247,15 +1540,26 @@ impl App {
                     String::new()
                 };
             }
-            Effect::UseForAll(model) => {
+            Effect::SwitchChat(model) => {
+                if self.chat_change_pending() {
+                    self.status = "Waiting for the current command receipt.".into();
+                } else {
+                    self.set_chat_model(actions, ChatModelChange::Model(model));
+                    if self.models.saving {
+                        self.models.installs.screen = None;
+                        self.models.modal = None;
+                    }
+                }
+            }
+            Effect::SetDefault(model) => {
                 if self.open_settings_model(&model) {
                     self.models.installs.screen = None;
                 }
             }
-            Effect::Measure => {
+            Effect::Measure(model) => {
                 self.models.installs.screen = None;
                 self.models.modal = None;
-                self.open_probe_plan(actions);
+                self.open_model_probe_plan(model, actions);
             }
             Effect::Copy { command, notice } => {
                 // `/model` closes too, so the notice shows, as Enter's copy
@@ -1270,15 +1574,36 @@ impl App {
         self.send_install_requests(actions);
     }
 
-    /// The install screen's rows, when one shows.
+    #[cfg(test)]
     pub(in crate::app) fn install_rows(
         &self,
         width: u16,
         height: u16,
     ) -> Option<Vec<Line<'static>>> {
+        self.install_frame(width, height).map(|(rows, _)| rows)
+    }
+
+    /// The install screen's rows and whether they include a full privacy notice.
+    pub(in crate::app) fn install_frame(
+        &self,
+        width: u16,
+        height: u16,
+    ) -> Option<(Vec<Line<'static>>, bool)> {
         let installs = &self.models.installs;
         let screen = installs.screen.as_ref()?;
-        Some(screen.rows(width, height, installs.away.as_deref(), &self.keymap))
+        if let Some(transfer) = &screen.transfer {
+            return Some(transfer.rows(&screen.row.id, width, height));
+        }
+        Some((
+            screen.rows(
+                width,
+                height,
+                installs.away.as_deref(),
+                &self.keymap,
+                self.install_result(),
+            ),
+            false,
+        ))
     }
 
     /// The jobs, or what became of a request about them. A job this
@@ -1286,6 +1611,7 @@ impl App {
     /// kept in the background or started elsewhere, says how it ended.
     pub(in crate::app) fn model_jobs_update(&mut self, update: ModelJobsUpdate) {
         let installs = &self.models.installs;
+        let was_installed = installs.installed_result().is_some();
         let before: Vec<_> = installs
             .jobs
             .iter()
@@ -1314,9 +1640,21 @@ impl App {
             .as_ref()
             .and_then(|screen| screen.job.as_ref())
             .map(|job| job.id);
-        // A job that ended changed the files: the panel reads them again.
-        if (gone || !ended.is_empty()) && self.models.modal.is_some() {
+        // A service may answer Install with the finished job directly,
+        // including for /model install ID with no panel underneath.
+        let installed = !was_installed && installs.installed_result().is_some();
+        if installed || (gone || !ended.is_empty()) && self.models.modal.is_some() {
             self.read_model_catalog();
+        }
+        if (installed
+            || ended
+                .iter()
+                .any(|job| job.phase == ModelJobPhase::Installed))
+            && let Some(session) = &self.session
+        {
+            self.models
+                .installs
+                .queue(Action::ReadChatModels(session.id));
         }
         let notices: Vec<String> = ended
             .iter()

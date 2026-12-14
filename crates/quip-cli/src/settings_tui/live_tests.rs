@@ -94,6 +94,50 @@ async fn save_scripted(
         .map(|(applied, _)| applied)
 }
 
+#[tokio::test]
+async fn a_refused_restart_after_a_live_write_returns_the_merged_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = paths(&root.path().canonicalize().unwrap());
+    let store = SettingsStore::open(&paths.config).unwrap();
+    let initial = store.initialize(managed(AgentPermissions::FULL)).unwrap();
+    let (session, mut edited) = session(&paths);
+    edited.auto_update = !edited.auto_update;
+    let mut concurrent = initial.settings.clone();
+    concurrent.agents.permissions = AgentPermissions::RESEARCH;
+    store.update(&initial.stamp, concurrent).unwrap();
+
+    let candidate = session.candidate(&edited).unwrap();
+    let (saved, partial) = session
+        .save_live(&initial.settings, &candidate)
+        .await
+        .unwrap();
+    assert!(partial.is_none());
+    for error in [
+        Unapplied::Staging,
+        Unapplied::Busy,
+        Unapplied::Failed("Conflict".into()),
+    ] {
+        let (outcome, stamp) = live::after_live(&saved, Err(error));
+        assert!(
+            stamp.is_none(),
+            "a refused activation cannot authorize a probe"
+        );
+        let retry = outcome.retry.expect("merged revision");
+        assert_eq!(retry.auto_update, edited.auto_update);
+        assert_eq!(retry.agents.permissions, AgentPermissions::RESEARCH);
+        assert_eq!(
+            session.candidate(&retry).unwrap().agents.permissions,
+            AgentPermissions::RESEARCH
+        );
+    }
+    let (outcome, stamp) = live::after_live(
+        &saved,
+        Ok((Rest::Applied(None, None), Some(saved.stamp.clone()))),
+    );
+    assert!(outcome.retry.is_none());
+    assert_eq!(stamp, Some(saved.stamp));
+}
+
 /// T17. The model change waits for a busy daemon; the permissions do not.
 #[tokio::test]
 async fn permissions_and_a_model_on_a_busy_managed_daemon_save_the_permissions_and_retry_the_model()
@@ -187,12 +231,23 @@ async fn a_managed_omlx_default_model_saves_live_without_a_restart() {
         ),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
+        let paths = paths(&root.path().canonicalize().unwrap());
         let store = SettingsStore::open(&paths.config).unwrap();
         let initial = store
             .initialize(managed(AgentPermissions::RESEARCH))
             .unwrap();
-        let (session, mut edited) = session(&paths);
+        let (mut session, mut edited) = session(&paths);
+        let model = "qwen4-standard";
+        let dir = initial
+            .settings
+            .model_storage
+            .destination(&paths.config, model)
+            .unwrap();
+        crate::model_cli::platform_weights::sparse_verified_fixture(&paths.config, model, &dir);
+        session.machine = Arc::new(BusyService {
+            store: store.clone(),
+            activations: Mutex::default(),
+        });
         edited.agents.permissions = permissions;
         edited.model_alias = Some("qwen4-standard".into());
         let seen = Seen::default();
@@ -230,6 +285,15 @@ struct BusyService {
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 impl super::machine::Machine for BusyService {
+    fn check_model(&self, config: &Path, desired: &Settings, model: &str) -> Result<(), String> {
+        assert!(matches!(self.store.lock_model_download(model),
+            Err(SettingsError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock));
+        let directory = desired.model_storage.destination(config, model).unwrap();
+        crate::model_cli::platform_weights::verified_model_path(config, model, &directory)
+            .map(|_| ())
+            .map_err(|_| "Missing model in the selected directory.".to_owned())
+    }
+
     fn ready<'a>(
         &'a self,
         _: &'a EditSession,
@@ -267,6 +331,65 @@ impl super::machine::Machine for BusyService {
                 "the daemon has running work".into(),
             )))
         })
+    }
+}
+
+/// Exercise the live writer independently of the host's apply class.
+/// A managed Linux engine still changes defaults only at daemon startup.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[tokio::test]
+async fn a_live_default_rechecks_the_merged_destination_and_keeps_permissions_on_refusal() {
+    for (move_store, permissions) in [(true, false), (false, false), (true, true), (false, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(&root.path().canonicalize().unwrap());
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store
+            .initialize(managed(AgentPermissions::RESEARCH))
+            .unwrap();
+        let id = "qwen4-standard";
+        let dir = initial
+            .settings
+            .model_storage
+            .destination(&paths.config, id)
+            .unwrap();
+        crate::model_cli::platform_weights::sparse_verified_fixture(&paths.config, id, &dir);
+        let (mut session, mut edited) = session(&paths);
+        session.machine = Arc::new(BusyService {
+            store: store.clone(),
+            activations: Mutex::default(),
+        });
+        edited.model_alias = Some(id.into());
+        if permissions {
+            edited.agents.permissions = AgentPermissions::FULL;
+        }
+        let desired = session.candidate(&edited).unwrap();
+        let mut changed = initial.settings.clone();
+        if move_store {
+            changed.model_storage.locations.insert(
+                id.into(),
+                root.path().canonicalize().unwrap().join("relocated"),
+            );
+            store.update(&initial.stamp, changed.clone()).unwrap();
+        } else {
+            std::fs::rename(&dir, dir.with_file_name("removed")).unwrap();
+        }
+        let result = session.save_live(&initial.settings, &desired).await;
+        if permissions {
+            let (_, Some(partial)) = result.unwrap() else {
+                panic!("expected a partial save")
+            };
+            assert!(partial.message.contains("Missing model"));
+            assert!(partial.retry.is_some());
+        } else {
+            assert!(matches!(result, Err(why) if why.contains("Missing model")));
+        }
+        let saved = store.load().unwrap().settings;
+        assert!(saved.model_storage == changed.model_storage);
+        assert_eq!(saved.execution, initial.settings.execution);
+        assert_eq!(saved.agents.permissions, desired.agents.permissions);
     }
 }
 
@@ -737,10 +860,9 @@ async fn a_combined_save_without_a_daemon_saves_the_permissions_and_names_the_re
             SettingsSource.agent_permissions(&paths),
             Some(AgentPermissions::FULL)
         );
-        // Managed oMLX runs on Apple silicon only; elsewhere its model waits
-        // with the rest, which cannot activate it, as llama.cpp's here.
-        let omlx_here = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-        if backend == Backend::Llama || backend == Backend::Omlx && !omlx_here {
+        // No managed model has a verified installation in this fixture.
+        // The default must stay usable even when it could be saved live.
+        if backend != Backend::External {
             assert!(
                 applied
                     .message
@@ -750,18 +872,6 @@ async fn a_combined_save_without_a_daemon_saves_the_permissions_and_names_the_re
             );
             assert!(applied.retry.unwrap() == draft(&saved));
             assert_ne!(saved.execution.managed_model(), Some("qwen4-standard"));
-        } else if backend == Backend::Omlx {
-            // The next daemon reads the default model when it starts, and a
-            // running one at its next turn.
-            assert_eq!(
-                applied.message,
-                "Settings saved. Agent permissions apply at the next tool call; new turns use the \
-                 other changes. A chat without a model of its own moves to the new default once \
-                 the engine serves it; a chat that chose a model keeps it."
-            );
-            assert!(applied.retry.is_none());
-            assert_eq!(saved.execution.managed_model(), Some("qwen4-standard"));
-            assert_eq!(saved.revision, 1, "one live write");
         } else {
             assert!(
                 applied

@@ -92,6 +92,32 @@ pub(crate) fn exclusive<'a>(
     Ok(permit)
 }
 
+/// Bind a confirmation to the exact verified receipt. It names the
+/// directory and records the identity of every pinned weight.
+pub(crate) fn receipt_digest(config: &Directory, model: &str, path: &Path) -> io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    // Keeping and then re-registering unchanged weights produces identical
+    // receipt bytes. Bind the preview to this publication as well, using
+    // metadata taken from the same open descriptor as the verified bytes.
+    let (key, bytes) = config
+        .read_unless(
+            &receipt_name(FORMAT, model, path),
+            MAX_RECEIPT_BYTES,
+            |_| false,
+        )
+        .map_err(io::Error::other)?
+        .ok_or_else(invalid)?;
+    let mut digest = Sha256::new();
+    digest.update(key.dev.to_le_bytes());
+    digest.update(key.ino.to_le_bytes());
+    digest.update(key.ctime.0.to_le_bytes());
+    digest.update(key.ctime.1.to_le_bytes());
+    digest.update(key.mtime.0.to_le_bytes());
+    digest.update(key.mtime.1.to_le_bytes());
+    digest.update(bytes.ok_or_else(invalid)?);
+    Ok(digest.finalize().into())
+}
+
 pub(crate) fn registered(config: &Directory, model: &str, path: &Path) -> io::Result<bool> {
     config
         .read(&receipt_name(FORMAT, model, path), MAX_RECEIPT_BYTES)
@@ -130,14 +156,20 @@ pub(crate) fn forget(config: &Directory, model: &str, path: &Path) -> io::Result
         return Err(invalid());
     }
     config.descriptor().sync_all()?;
+    let name = kept(model, path);
     rustix::fs::renameat_with(
         config.descriptor(),
         receipt_name(FORMAT, model, path),
         config.descriptor(),
-        kept(model, path),
+        &name,
         RenameFlags::NOREPLACE,
     )?;
-    Ok(config.descriptor().sync_all().is_ok())
+    Ok(sync_withdrawal(config, &name).is_ok())
+}
+
+fn sync_withdrawal(config: &Directory, name: &str) -> io::Result<()> {
+    quip_types::fault_io!("settings.write.after_rename", name, scope = config.path());
+    config.descriptor().sync_all()
 }
 
 /// Only a receipt retired by a removal can authorize trash cleanup. A
@@ -209,12 +241,7 @@ impl Retirement {
     /// The new name is already visible. Make it durable before discarding
     /// any measurement, even when startup resumes an interrupted removal.
     pub(crate) fn sync(&self, config: &Directory) -> io::Result<()> {
-        quip_types::fault_io!(
-            "settings.write.after_rename",
-            self.name,
-            scope = config.path()
-        );
-        config.descriptor().sync_all()
+        sync_withdrawal(config, &self.name)
     }
 
     /// Iterate the pinned manifest, never arbitrary paths from the record.

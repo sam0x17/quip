@@ -1,15 +1,18 @@
-use super::{asset_download, check_model_destination, existing_location};
+use super::{
+    asset_download, check_model_destination, existing_location, platform_manifest, platform_weights,
+};
 use crate::asset_download::{COUNTDOWN, Countdown, ModelFetch, Route, countdown_line, fetch_on};
 use quip_models::{
-    catalog::{CatalogEntry, catalog_entry, mac_download_manifest},
+    catalog::{CatalogEntry, catalog_entry},
     download::{ArtifactManifest, DownloadCancellation, DownloadError, DownloadProgress},
     mirror::{Fallback, FetchOptions, FetchUpdate, NoticeDecision, SwarmNotice},
 };
 use quip_runtime::{
-    engine::omlx::{verified_model_path, verify_model_for_setup},
+    RuntimePaths, SettingsError, SettingsStore,
     migration::{ExistingModel, LegacySource},
-    settings::{ExecutionSettings, Settings},
+    settings::Settings,
 };
+use quip_tui::settings::{DownloadFailure, DownloadFuture, SaveControl, TerminalDownload};
 use rustix::fs::{Mode, OFlags};
 use serde::Deserialize;
 use std::{
@@ -19,14 +22,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// What `/settings` shows while it stages a model.
-#[derive(Clone, Debug)]
+/// What `/model` shows while it downloads in this terminal.
+#[derive(Debug)]
 pub(crate) enum Stage {
     /// Progress of the named phase: verifying, downloading, or downloading
     /// from Pirate Face.
     Progress(&'static str, DownloadProgress),
-    /// A message for the rest of the transfer, such as the privacy notice.
+    /// A message for the rest of the transfer.
     Notice(String),
+    /// The countdown cannot start until this notice has a frame.
+    Privacy(String, tokio::sync::watch::Sender<bool>),
     /// The detail line until the next progress, such as the countdown.
     Detail(String),
 }
@@ -34,59 +39,111 @@ pub(crate) enum Stage {
 pub(crate) const DOWNLOADING: &str = "Downloading";
 pub(crate) const DOWNLOADING_FROM_PIRATE_FACE: &str = "Downloading from Pirate Face";
 
-/// Stage the selected Mac model. The caller owns setup and model locks, and
-/// publishes any returned legacy location with the settings transaction. The
-/// download continues from the Pirate Face swarm when `settings` allow it,
-/// after the privacy notice and a five-second countdown that cancelling the
-/// save ends.
-pub(crate) async fn stage_settings_model(
+impl TerminalDownload for crate::settings_tui::SettingsSource {
+    fn download(
+        &self,
+        paths: &RuntimePaths,
+        model: &str,
+        destination: &Path,
+        control: SaveControl,
+    ) -> DownloadFuture {
+        let paths = paths.clone();
+        let model = model.to_owned();
+        let destination = destination.to_owned();
+        Box::pin(async move {
+            super::jobs::check_terminal_install(&paths).map_err(|error| error.to_string())?;
+            // Jobs can be listed through another configuration. Only a
+            // terminal bound to the original service can take over a job,
+            // including when the daemon has exited since the last poll.
+            if !matches!(
+                quip_runtime::binding::check(&paths),
+                quip_runtime::binding::BindingCheck::Bound
+            ) {
+                return Err(DownloadFailure::Failed(
+                    "Open /model with the service’s state and config directories to continue this download.".into(),
+                ));
+            }
+            let progress = control.clone();
+            download_here(
+                &paths.config,
+                &model,
+                &destination,
+                control.cancellation(),
+                move |stage| match stage {
+                    Stage::Progress(phase, sample) => {
+                        let (percent, detail) = asset_download::progress_summary(sample);
+                        progress.transfer(phase, percent, detail);
+                    }
+                    Stage::Notice(text) => progress.notice(&text),
+                    Stage::Privacy(text, shown) => {
+                        progress.privacy_notice(&text, countdown_line(COUNTDOWN.seconds), shown)
+                    }
+                    Stage::Detail(text) => progress.detail(text),
+                },
+            )
+            .await
+        })
+    }
+}
+
+/// Hold the same model lock as the service and `quip model download` from
+/// reading the destination through verifying the last byte. Neither the
+/// destination nor the default model is written into settings here.
+async fn download_here(
+    config: &Path,
+    id: &str,
+    expected: &Path,
+    cancellation: &DownloadCancellation,
+    progress: impl Fn(Stage) + Clone + Send + Sync + 'static,
+) -> Result<PathBuf, DownloadFailure> {
+    check_cancelled(cancellation)?;
+    let store = SettingsStore::open(config).map_err(|error| error.to_string())?;
+    let _lock = store.lock_model_download(id).map_err(|error| match error {
+        SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            format!("Another Quip process is downloading {id}. Check /model and try again.")
+        }
+        error => error.to_string(),
+    })?;
+    let settings = match store.load() {
+        Ok(snapshot) => snapshot.settings,
+        Err(SettingsError::Missing) => Settings::default(),
+        Err(error) => return Err(error.to_string().into()),
+    };
+    let verified = stage_model(config, &settings, id, expected, cancellation, progress).await?;
+    quip_runtime::models::remove::adopt_verified(config, id);
+    Ok(verified)
+}
+
+/// Only the configured model directory can be resumed. Legacy locations
+/// remain protected and are still adopted by setup.
+async fn stage_model(
     config: &Path,
     settings: &Settings,
     id: &str,
+    expected: &Path,
     cancellation: &DownloadCancellation,
     progress: impl Fn(Stage) + Clone + Send + Sync + 'static,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, DownloadFailure> {
     check_cancelled(cancellation)?;
-    if !matches!(settings.execution, ExecutionSettings::ManagedOmlx(_)) {
-        return Err("Model transfer requires managed oMLX settings.".into());
-    }
     let model = catalog_entry(id).ok_or_else(|| "Unknown managed model.".to_owned())?;
     let requested = settings
         .model_storage
         .destination(config, model.id)
         .map_err(|error| error.to_string())?;
+    // The service already created this directory and recorded its canonical
+    // path. Resolve only the current setting, never redirect the recorded path.
+    if !matches!(fs::canonicalize(&requested), Ok(path) if path == expected) {
+        return Err(DownloadFailure::DestinationChanged);
+    }
     check_model_destination(settings, config, model.id, &requested)
         .map_err(|error| error.to_string())?;
-    if let Ok(verified) = verified_model_path(config, model.id, &requested) {
+    if let Ok(verified) = platform_weights::ready_model_path(config, model.id, &requested) {
         check_cancelled(cancellation)?;
         return Ok(verified);
     }
 
-    let manifest = mac_download_manifest(model).map_err(|error| error.to_string())?;
+    let manifest = platform_manifest(model).map_err(|error| error.to_string())?;
     let legacy = legacy_sources().map_err(|error| error.to_string())?;
-    let explicit_location = settings.model_storage.directory.is_some()
-        || settings.model_storage.locations.contains_key(model.id);
-    if !explicit_location
-        && !requested.try_exists().map_err(|error| error.to_string())?
-        && let Some(candidate) = legacy
-            .as_ref()
-            .and_then(|(_, models)| models.iter().find(|entry| entry.id == model.id))
-    {
-        check_model_destination(settings, config, model.id, &candidate.canonical_directory)
-            .map_err(|error| error.to_string())?;
-        let result = verify(
-            config,
-            model.id,
-            &candidate.canonical_directory,
-            cancellation,
-            progress.clone(),
-        )
-        .await;
-        check_cancelled(cancellation)?;
-        if let Ok(available) = result {
-            return Ok(available);
-        }
-    }
 
     let resolved = existing_location(&requested).map_err(|error| error.to_string())?;
     let protected = protected_model_path(config, &resolved, legacy.as_ref())
@@ -102,7 +159,7 @@ pub(crate) async fn stage_settings_model(
                     requested.display(),
                     model.id,
                     error,
-                ));
+                ).into());
             }
             Err(_) => {}
         }
@@ -111,6 +168,9 @@ pub(crate) async fn stage_settings_model(
     check_cancelled(cancellation)?;
     let destination =
         asset_download::prepare_destination(&requested).map_err(|error| error.to_string())?;
+    if destination != expected {
+        return Err(DownloadFailure::DestinationChanged);
+    }
     // Recheck the canonical path returned after creation before writing files.
     check_model_destination(settings, config, model.id, &destination)
         .map_err(|error| error.to_string())?;
@@ -121,7 +181,7 @@ pub(crate) async fn stage_settings_model(
             "The download destination {} is an existing model location. Choose a separate location for {}.",
             destination.display(),
             model.id,
-        ));
+        ).into());
     }
     download(
         &Route::Public,
@@ -133,7 +193,9 @@ pub(crate) async fn stage_settings_model(
         progress.clone(),
     )
     .await?;
-    verify(config, model.id, &destination, cancellation, progress).await
+    verify(config, model.id, &destination, cancellation, progress)
+        .await
+        .map_err(Into::into)
 }
 
 async fn verify(
@@ -148,7 +210,7 @@ async fn verify(
     let directory = directory.to_owned();
     let token = cancellation.clone();
     let result = tokio::task::spawn_blocking(move || {
-        verify_model_for_setup(&config, model, &directory, &token, |sample| {
+        platform_weights::verify_model_for_setup(&config, model, &directory, &token, |sample| {
             progress(Stage::Progress("Verifying", sample));
         })
     })
@@ -183,7 +245,7 @@ async fn download(
         if needed > free {
             return Err(format!(
                 "{} needs {needed} more bytes, with {free} free in {}",
-                model.name,
+                super::model_name(model),
                 destination.display()
             ));
         }
@@ -193,9 +255,9 @@ async fn download(
     fetch_staged(route, fetch, COUNTDOWN, cancellation, progress).await
 }
 
-/// Fetch a model for `/settings`: Pirate Face's messages become notices
+/// Fetch a model for `/model`: Pirate Face's messages become notices
 /// above the bar, and the countdown after the privacy notice runs in the
-/// detail line. Cancelling the save during the countdown ends the download
+/// detail line. Cancelling during the countdown ends the download
 /// before any swarm contact.
 pub(crate) async fn fetch_staged(
     route: &Route,
@@ -229,19 +291,37 @@ pub(crate) async fn fetch_staged(
     result.map(|_| ()).map_err(|error| error.to_string())
 }
 
-/// The `/settings` notice gate: the notice above the bar, then the
+/// The terminal notice gate: the notice above the bar, then the
 /// countdown in the detail line.
 async fn announce(
     progress: impl Fn(Stage),
     notice: String,
     countdown: Countdown,
 ) -> NoticeDecision {
-    progress(Stage::Notice(notice));
-    for left in (1..=countdown.seconds).rev() {
-        progress(Stage::Detail(countdown_line(left)));
-        tokio::time::sleep(countdown.tick).await;
+    let (shown, mut rendered) = tokio::sync::watch::channel(false);
+    progress(Stage::Privacy(notice, shown));
+    'display: loop {
+        if rendered.wait_for(|visible| *visible).await.is_err() {
+            return NoticeDecision::Cancel;
+        }
+        for left in (1..=countdown.seconds).rev() {
+            progress(Stage::Detail(countdown_line(left)));
+            tokio::select! {
+                biased;
+                // A resize or a hidden panel invalidates the entire interval,
+                // even when visibility changed twice between ticks.
+                change = rendered.changed() => {
+                    if change.is_err() {
+                        return NoticeDecision::Cancel;
+                    }
+                    progress(Stage::Detail(countdown_line(countdown.seconds)));
+                    continue 'display;
+                }
+                _ = tokio::time::sleep(countdown.tick) => {}
+            }
+        }
+        return NoticeDecision::Proceed;
     }
-    NoticeDecision::Proceed
 }
 
 fn available_disk_bytes(directory: &Path) -> io::Result<u64> {
@@ -300,10 +380,10 @@ fn protected_model_path(
     for entry in fs::read_dir(config)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| name.starts_with("verified-omlx-") && name.ends_with(".json"))
-        {
+        if name.to_str().is_some_and(|name| {
+            (name.starts_with("verified-omlx-") || name.starts_with("verified-llama-gguf-"))
+                && name.ends_with(".json")
+        }) {
             let path = receipt_location(&entry.path())?;
             if overlaps(destination, &existing_location(&path)?) {
                 return Ok(true);
@@ -329,20 +409,20 @@ fn receipt_location(path: &Path) -> io::Result<PathBuf> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.uid() != rustix::process::geteuid().as_raw() {
         return Err(io::Error::other(
-            "could not inspect an oMLX verification receipt",
+            "could not inspect a model verification receipt",
         ));
     }
     let mut bytes = Vec::new();
     file.take(MAX_RECEIPT_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_RECEIPT_BYTES {
         return Err(io::Error::other(
-            "oMLX verification receipt exceeds its byte limit",
+            "model verification receipt exceeds its byte limit",
         ));
     }
     let location: Location = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if !location.canonical_path.is_absolute() {
         return Err(io::Error::other(
-            "oMLX verification receipt path must be absolute",
+            "model verification receipt path must be absolute",
         ));
     }
     Ok(location.canonical_path)
@@ -355,7 +435,7 @@ mod tests {
         LABEL, LONG, Model, QUICK, SERIAL, SOURCE, private_directory, refused_notice,
     };
     use quip_models::mirror::testing::{LoopbackMirror, Seeder, Seeding};
-    use quip_runtime::settings::ManagedOmlxSettings;
+    use quip_runtime::settings::{ExecutionSettings, ManagedOmlxSettings};
     use std::{
         os::unix::fs::symlink,
         sync::{Arc, Mutex},
@@ -372,21 +452,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_terminal_host_refuses_a_busy_model_without_writing_settings_or_partials() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().canonicalize().unwrap().join("config");
+        let paths = RuntimePaths::new(root.path().join("state"), config.clone()).unwrap();
+        let store = SettingsStore::open(&config).unwrap();
+        drop(quip_runtime::StateGuard::acquire(&paths).unwrap());
+        let _lock = store.lock_model_download("qwen4-standard").unwrap();
+        let (control, progress) = SaveControl::new();
+        let error = crate::settings_tui::SettingsSource
+            .download(
+                &paths,
+                "qwen4-standard",
+                &config.join("models/qwen4-standard"),
+                control,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DownloadFailure::Failed(reason) if reason.contains("Another Quip process is downloading"))
+        );
+        assert_eq!(
+            *progress.borrow(),
+            quip_tui::settings::SaveStatus::Preparing
+        );
+        assert!(!config.join("settings.toml").exists());
+        assert!(!config.join("models").exists());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_handoff_requires_the_bound_configuration_even_for_shared_weights() {
+        let root = private_directory();
+        let root = root.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let id = "qwen4-standard";
+        let original = RuntimePaths::new(state.clone(), root.join("a")).unwrap();
+        let other = RuntimePaths::new(state.clone(), root.join("b")).unwrap();
+        let shared = root.join("weights");
+        fs::create_dir(&shared).unwrap();
+        let mut settings = Settings::default();
+        settings
+            .model_storage
+            .locations
+            .insert(id.into(), shared.clone());
+        for paths in [&original, &other] {
+            SettingsStore::open(&paths.config)
+                .unwrap()
+                .initialize(settings.clone())
+                .unwrap();
+        }
+        let accept = |paths: &RuntimePaths| {
+            let (control, _) = SaveControl::new();
+            crate::settings_tui::SettingsSource.download(paths, id, &shared, control)
+        };
+        let refused = |err: DownloadFailure| {
+            assert!(
+                matches!(err, DownloadFailure::Failed(reason) if reason.contains("state and config"))
+            );
+        };
+        refused(accept(&other).await.unwrap_err());
+        drop(quip_runtime::StateGuard::acquire(&original).unwrap());
+        fs::create_dir_all(original.config.join("service")).unwrap();
+        fs::write(original.config.join("service/update.json"), b"{}").unwrap();
+        refused(accept(&other).await.unwrap_err());
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+        assert!(!fs::read_dir(&other.config).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("verified-")
+        }));
+        fs::remove_file(original.config.join("service/update.json")).unwrap();
+        symlink(&original.config, root.join("alias")).unwrap();
+        let alias = RuntimePaths::new(state, root.join("alias")).unwrap();
+        let _lock = SettingsStore::open(&original.config)
+            .unwrap()
+            .lock_model_download(id)
+            .unwrap();
+        assert!(
+            matches!(accept(&alias).await, Err(DownloadFailure::Failed(why)) if why.contains("Another Quip process"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_destination_stops_before_checking_files_or_downloading() {
+        let root = private_directory();
+        let config = root.path().canonicalize().unwrap();
+        let paths = RuntimePaths::new(config.join("state"), config.clone()).unwrap();
+        let id = "qwen4-standard";
+        let expected = config.join("models").join(id);
+        let other = config.join("new store").join(id);
+        for directory in [&expected, &other] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("partial"), b"keep").unwrap();
+        }
+        let (control, progress) = SaveControl::new();
+        drop(quip_runtime::StateGuard::acquire(&paths).unwrap());
+        let transfer = crate::settings_tui::SettingsSource.download(&paths, id, &expected, control);
+        let store = SettingsStore::open(&config).unwrap();
+        let mut settings = Settings::default();
+        settings
+            .model_storage
+            .locations
+            .insert(id.into(), other.clone());
+        store.initialize(settings).unwrap();
+        assert!(matches!(
+            transfer.await,
+            Err(DownloadFailure::DestinationChanged)
+        ));
+        assert_eq!(
+            *progress.borrow(),
+            quip_tui::settings::SaveStatus::Preparing
+        );
+        for directory in [expected, other] {
+            assert_eq!(fs::read(directory.join("partial")).unwrap(), b"keep");
+            assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+        }
+        assert!(store.lock_model_download(id).is_ok());
+    }
+
+    // The sparse GGUF receipt verifies without a fetch. Sparse Mac
+    // fixtures lack the reviewed repository code required for readiness.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn terminal_download_reuses_verified_files_without_initializing_settings() {
+        let root = private_directory();
+        let config = root.path().canonicalize().unwrap();
+        let id = "qwen4-standard";
+        let weights = config.join("models").join(id);
+        platform_weights::sparse_verified_fixture(&config, id, &weights);
+        platform_weights::ready_model_path(&config, id, &weights).unwrap();
+        let verified = download_here(&config, id, &weights, &DownloadCancellation::new(), |_| {
+            panic!("unexpected transfer")
+        })
+        .await
+        .unwrap();
+        assert_eq!(verified, weights);
+        assert!(!config.join("settings.toml").exists());
+        let store = SettingsStore::open(&config).unwrap();
+        assert!(store.lock_model_download(id).is_ok());
+    }
+
+    #[tokio::test]
     async fn cancelled_transfer_does_not_create_the_selected_destination() {
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config");
         let token = DownloadCancellation::new();
         token.cancel();
-        let error = stage_settings_model(
+        let error = stage_model(
             &config,
             &managed_settings(),
             "qwen4-standard",
+            &config.join("models/qwen4-standard"),
             &token,
             |_| panic!("cancelled transfer emitted progress"),
         )
         .await
         .unwrap_err();
-        assert_eq!(error, DownloadError::Cancelled.to_string());
+        assert!(
+            matches!(error, DownloadFailure::Failed(reason) if reason == DownloadError::Cancelled.to_string())
+        );
         assert!(!config.exists());
     }
 
@@ -407,21 +632,24 @@ mod tests {
             .model_storage
             .locations
             .insert("qwen4-standard".into(), alias);
-        let error = stage_settings_model(
+        let error = stage_model(
             root.path(),
             &settings,
             "qwen4-standard",
+            &active.canonicalize().unwrap(),
             &DownloadCancellation::new(),
             |_| panic!("unsafe transfer emitted progress"),
         )
         .await
         .unwrap_err();
-        assert!(error.contains("overlaps the location for qwen4-abliterated"));
+        assert!(
+            matches!(error, DownloadFailure::Failed(reason) if reason.contains("overlaps the location for qwen4-abliterated"))
+        );
         assert_eq!(fs::read(active.join("config.json")).unwrap(), b"active");
         assert_eq!(fs::read_dir(active).unwrap().count(), 1);
     }
 
-    /// The stages `/settings` saw, as text.
+    /// The stages the terminal saw, as text.
     fn staged(stages: &Mutex<Vec<Stage>>) -> Vec<String> {
         stages
             .lock()
@@ -432,10 +660,61 @@ mod tests {
                     "progress {phase}: {}",
                     crate::asset_download::progress_summary(*sample).1
                 ),
-                Stage::Notice(text) => format!("notice {text}"),
+                Stage::Notice(text) | Stage::Privacy(text, _) => format!("notice {text}"),
                 Stage::Detail(text) => format!("detail {text}"),
             })
             .collect()
+    }
+
+    fn displayed(stage: Stage) -> Stage {
+        if let Stage::Privacy(_, shown) = &stage {
+            shown.send(true).unwrap();
+        }
+        stage
+    }
+
+    #[tokio::test]
+    async fn the_countdown_waits_for_visibility_and_restarts_after_a_resize() {
+        let (tx, mut stages) = tokio::sync::mpsc::unbounded_channel();
+        let decision = tokio::spawn(announce(
+            move |stage| tx.send(stage).unwrap(),
+            "privacy notice".into(),
+            QUICK,
+        ));
+        let Some(Stage::Privacy(_, shown)) = stages.recv().await else {
+            panic!("missing privacy notice");
+        };
+        let interval = QUICK.tick * 6;
+        assert!(tokio::time::timeout(interval, stages.recv()).await.is_err());
+        shown.send(true).unwrap();
+        for left in [5, 4] {
+            assert!(
+                matches!(stages.recv().await, Some(Stage::Detail(line)) if line == countdown_line(left))
+            );
+        }
+        shown.send(false).unwrap();
+        assert!(
+            matches!(stages.recv().await, Some(Stage::Detail(line)) if line == countdown_line(5))
+        );
+        assert!(tokio::time::timeout(interval, stages.recv()).await.is_err());
+        shown.send(true).unwrap();
+        for left in (1..=5).rev() {
+            assert!(
+                matches!(stages.recv().await, Some(Stage::Detail(line)) if line == countdown_line(left))
+            );
+        }
+        assert_eq!(decision.await.unwrap(), NoticeDecision::Proceed);
+    }
+
+    #[tokio::test]
+    async fn a_lost_notice_cancels_before_the_countdown() {
+        let decision = announce(
+            |stage| assert!(matches!(stage, Stage::Privacy(..))),
+            "privacy notice".into(),
+            QUICK,
+        )
+        .await;
+        assert_eq!(decision, NoticeDecision::Cancel);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -460,7 +739,7 @@ mod tests {
             fetch,
             QUICK,
             &DownloadCancellation::new(),
-            move |stage| seen.lock().unwrap().push(stage),
+            move |stage| seen.lock().unwrap().push(displayed(stage)),
         )
         .await
         .unwrap();
@@ -529,7 +808,7 @@ mod tests {
                 if matches!(&stage, Stage::Detail(_)) {
                     cancel.cancel();
                 }
-                seen.lock().unwrap().push(stage);
+                seen.lock().unwrap().push(displayed(stage));
             },
         )
         .await
@@ -554,7 +833,9 @@ mod tests {
     async fn staging_with_the_setting_off_reports_the_hugging_face_error() {
         let model = Model::served_with(403).await;
         let entry = catalog_entry("qwen4-standard").unwrap();
-        let site = model.listed_as(entry.mac_artifact.repository).await;
+        let site = model
+            .listed_as(crate::model_cli::platform_source(entry).repository)
+            .await;
         let mirror = LoopbackMirror::new(&site, &[], LONG);
         let destination = private_directory();
         let settings = Settings {
@@ -589,12 +870,14 @@ mod tests {
 
     /// With the default settings, staging falls back to the model's own
     /// repository and counts down five seconds, one a second, in the detail
-    /// line; cancelling the save at the last count joins no swarm.
+    /// line; cancelling at the last count joins no swarm.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn staging_with_the_default_settings_counts_down_five_seconds() {
         let model = Model::served_with(403).await;
         let entry = catalog_entry("qwen4-standard").unwrap();
-        let site = model.listed_as(entry.mac_artifact.repository).await;
+        let site = model
+            .listed_as(crate::model_cli::platform_source(entry).repository)
+            .await;
         let mirror = LoopbackMirror::new(&site, &[], LONG);
         let destination = private_directory();
         let token = DownloadCancellation::new();
@@ -617,7 +900,7 @@ mod tests {
                         cancel.cancel();
                     }
                 }
-                seen.lock().unwrap().push(stage);
+                seen.lock().unwrap().push(displayed(stage));
             },
         )
         .await
@@ -645,7 +928,7 @@ mod tests {
             .position(|stage| {
                 stage.starts_with(&format!(
                     "notice Hugging Face refused access to this model (HTTP 403), so Quip is downloading {} (",
-                    entry.name
+                    crate::model_cli::model_name(entry)
                 ))
             })
             .unwrap_or_else(|| panic!("no privacy notice in {stages:#?}"));
@@ -658,7 +941,12 @@ mod tests {
         );
         assert_eq!(
             site.listing_requests(),
-            vec![(entry.mac_artifact.repository.to_owned(), None)]
+            vec![(
+                crate::model_cli::platform_source(entry)
+                    .repository
+                    .to_owned(),
+                None
+            )]
         );
     }
 

@@ -863,11 +863,13 @@ pub(crate) async fn follow_command(
                     "Cancelling the probe; production comes back with its limits. Press Ctrl-C \
                      again to stop waiting.",
                 )?;
-                client.request(CapacityCommand::Cancel).await?;
+                output.wait_for_update(client.request(CapacityCommand::Cancel), &mut clock).await?;
             }
             () = clock.sleep(POLL) => {}
         }
-        let status = client.request(CapacityCommand::Status).await?;
+        let status = output
+            .wait_for_update(client.request(CapacityCommand::Status), &mut clock)
+            .await?;
         let Some(run) = status.run.as_ref() else {
             return Err("the daemon no longer reports the probe run".into());
         };
@@ -940,8 +942,8 @@ fn specific_request(args: &ProbeArgs) -> Option<&'static str> {
 pub(crate) struct Output {
     mode: Mode,
     writer: Box<dyn Write + Send>,
-    /// The last line's phase, step and detail, and when it was written.
-    last: Option<((CapacityPhase, u32, String), Duration)>,
+    /// The last status shown to the user and when it arrived.
+    last: Option<(CapacityRun, Duration)>,
     notices: HashSet<String>,
     /// The JSON of the last event written.
     last_event: Option<String>,
@@ -959,6 +961,14 @@ enum Mode {
     Json,
     Lines,
     Terminal,
+}
+
+/// Changing estimates and counters do not start another step.
+fn step_key(run: &CapacityRun) -> (CapacityPhase, u32, &str) {
+    match &run.progress {
+        Some(progress) => (run.phase, progress.step, &progress.detail),
+        None => (run.phase, 0, ""),
+    }
 }
 
 impl Output {
@@ -1086,6 +1096,36 @@ impl Output {
         ))
     }
 
+    /// A delayed response must not leave a stale estimate on the spinning
+    /// line. Keep the original request in flight while redrawing it.
+    async fn wait_for_update(
+        &mut self,
+        response: impl Future<Output = Result<CapacityStatus>>,
+        clock: &mut impl Clock,
+    ) -> Result<CapacityStatus> {
+        let (Some(spinner), Some((run, at))) = (&self.spinner, &self.last) else {
+            return response.await;
+        };
+        if run.phase != CapacityPhase::Measuring {
+            return response.await;
+        }
+        tokio::pin!(response);
+        for second in 1..=quip_tui::PROBE_QUIET_SECONDS {
+            let delay = Duration::from_secs(second).saturating_sub(clock.now().saturating_sub(*at));
+            tokio::select! {
+                biased;
+                result = &mut response => return result,
+                () = clock.sleep(delay) => {}
+            }
+            let age = clock.now().saturating_sub(*at).as_secs();
+            spinner.set_message(step_text(run, age));
+            if age >= quip_tui::PROBE_QUIET_SECONDS {
+                break;
+            }
+        }
+        response.await
+    }
+
     /// One poll's status: a JSON line when it changed, a `probe:` line when
     /// the step changed or [`LINE_INTERVAL`] passed, or the spinner.
     fn event(&mut self, status: &CapacityStatus, now: Duration) -> io::Result<()> {
@@ -1105,13 +1145,7 @@ impl Output {
             }
             return Ok(());
         }
-        let key = (
-            run.phase,
-            run.progress.as_ref().map_or(0, |progress| progress.step),
-            run.progress
-                .as_ref()
-                .map_or_else(String::new, |progress| progress.detail.clone()),
-        );
+        let key = step_key(run);
         // Finish the old spinner line before announcing the next attempt.
         // A new notice can mark a retry at the same size and step.
         let notice = run
@@ -1121,11 +1155,11 @@ impl Output {
             .filter(|text| self.notices.insert((*text).to_owned()));
         if self.spinner.is_some()
             && !run.phase.is_finished()
-            && let Some((last, _)) = &self.last
-            && (*last != key || notice.is_some())
-            && !last.2.is_empty()
+            && let Some(previous) = self.last.as_ref().map(|(last, _)| step_key(last))
+            && (previous != key || notice.is_some())
+            && !previous.2.is_empty()
         {
-            self.line(&format!("  {}", last.2))?;
+            self.line(&format!("  {}", previous.2))?;
         }
         if let Some(text) = notice {
             self.line(text)?;
@@ -1133,7 +1167,6 @@ impl Output {
         if run.phase.is_finished() {
             return Ok(());
         }
-        let text = step_text(run);
         if self.mode == Mode::Terminal {
             // A follower may join an existing probe without starting it.
             let spinner = self.spinner.get_or_insert_with(|| {
@@ -1148,14 +1181,14 @@ impl Output {
                 }
                 spinner
             });
-            spinner.set_message(text);
-            self.last = Some((key, now));
+            spinner.set_message(step_text(run, 0));
+            self.last = Some((run.clone(), now));
             return Ok(());
         }
         let due = match &self.last {
             None => true,
             Some((last, at)) => {
-                *last != key
+                step_key(last) != key
                     || notice.is_some()
                     // A long prefill can outlast the initial estimate.
                     // Continue to show activity after the ETA disappears.
@@ -1165,8 +1198,8 @@ impl Output {
             }
         };
         if due {
-            self.line(&text)?;
-            self.last = Some((key, now));
+            self.line(&step_text(run, 0))?;
+            self.last = Some((run.clone(), now));
         }
         Ok(())
     }

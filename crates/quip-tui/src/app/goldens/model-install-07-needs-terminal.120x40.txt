@@ -17,17 +17,17 @@
 
 
 
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
  Install failed
 
  Hugging Face did not answer (connection timed out). The Quip service downloads models from Hugging Face only.
- Try again asks the Quip service again. Copy download command copies `quip model download qwen4-standard` to run in
- another terminal; if Hugging Face fails there too, it can continue from the Pirate Face mirror after a privacy notice,
- when that fallback is on. The files already downloaded are kept.
+ Try again uses the service. Download in this terminal keeps the partial files and can use Pirate Face if enabled. A
+ privacy notice and five-second countdown precede any swarm connection. Esc cancels.
 
  ▸ Try again
+
+   Download in this terminal
 
    Copy download command
 

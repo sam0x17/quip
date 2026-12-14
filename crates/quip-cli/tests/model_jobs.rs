@@ -72,6 +72,10 @@ impl Fixture {
     }
 
     fn command(&self, arguments: &[&str]) -> Command {
+        self.with_config(&self.path("config"), arguments)
+    }
+
+    fn with_config(&self, config: &std::path::Path, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_quip"));
         command
             .env_clear()
@@ -79,7 +83,7 @@ impl Fixture {
             .arg("--state-dir")
             .arg(self.path("state"))
             .arg("--config-dir")
-            .arg(self.path("config"))
+            .arg(config)
             .args(arguments)
             .current_dir(self.path("work"))
             .stdin(Stdio::null());
@@ -144,6 +148,66 @@ impl Fixture {
 
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn model_changes_require_the_services_configuration_but_accept_an_alias() {
+    use quip_runtime::models::storage::platform_weights;
+    let fixture = Fixture::new();
+    let config = fixture.path("config");
+    let other = fixture.path("work");
+    let alias = fixture.root.path().join("config alias");
+    std::os::unix::fs::symlink(&config, &alias).unwrap();
+    let id = "qwen4-standard";
+    for root in [&config, &other] {
+        platform_weights::sparse_verified_fixture(root, id, &root.join("models").join(id));
+    }
+    let store = SettingsStore::open(&config).unwrap();
+    let installing = "qwen4-abliterated";
+    let _lock = store.lock_model_download(installing).unwrap();
+    let _daemon = fixture.daemon();
+    let blocked = |args: &[&str]| {
+        let output = fixture.with_config(&other, args).output().unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(
+            text(&output.stderr).contains("state and config directories"),
+            "{output:?}"
+        );
+    };
+    blocked(&["model", "remove", id]);
+    for root in [&config, &other] {
+        assert!(
+            platform_weights::verified_model_path(root, id, &root.join("models").join(id)).is_ok()
+        );
+    }
+    let install = ["model", "install", installing, "--detach"];
+    blocked(&install);
+    let destination = other.join("new destination");
+    blocked(&[
+        "model",
+        "install",
+        installing,
+        "--detach",
+        "--destination",
+        destination.to_str().unwrap(),
+    ]);
+    assert!(!destination.exists());
+    assert!(!other.join("settings.toml").exists());
+    assert_eq!(fixture.jobs()["jobs"], serde_json::json!([]));
+    if SUPPORTED {
+        let started = fixture.with_config(&alias, &install).output().unwrap();
+        assert!(started.status.success(), "{started:?}");
+        blocked(&["model", "pause", installing]);
+        blocked(&["model", "cancel", installing]);
+        assert!(
+            fixture
+                .quip(&["model", "pause", installing])
+                .status
+                .success()
+        );
+        blocked(&["model", "resume", installing]);
+        assert_eq!(fixture.jobs()["jobs"][0]["phase"], "paused");
+    }
 }
 
 #[test]
@@ -354,12 +418,10 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     );
 }
 
-/// `quip status` asks for the model jobs before the engine, whose status
-/// waits while the engine starts or loads a model. An engine that does not
-/// answer in time closes the connection, and the Models block is still
-/// there.
+/// A timeout reading the engine closes the connection. Both the model jobs
+/// and the live capacity must already be in hand.
 #[test]
-fn a_slow_engine_status_leaves_the_models_block_in_the_status() {
+fn a_slow_engine_status_leaves_the_models_block_and_live_capacity_in_the_status() {
     let fixture = Fixture::new();
     let listener = UnixListener::bind(fixture.path("state").join("daemon.sock")).unwrap();
     let downloading = ModelJob {
@@ -408,6 +470,17 @@ fn a_slow_engine_status_leaves_the_models_block_in_the_status() {
                 ClientAction::Models(_) => Ok(ServerResult::Models(Box::new(ModelReply::Jobs(
                     jobs.clone(),
                 )))),
+                ClientAction::Capacity(_) => Ok(serde_json::from_value(serde_json::json!({
+                    "type": "capacity",
+                    "data": {
+                        "backend": "external",
+                        "current": {
+                            "context_tokens": 65536, "instances": 2,
+                            "automatic": false, "reason": "live limit"
+                        }
+                    }
+                }))
+                .unwrap()),
                 ClientAction::Engine(_) => {
                     asked.push("engine");
                     continue;
@@ -420,6 +493,7 @@ fn a_slow_engine_status_leaves_the_models_block_in_the_status() {
             asked.push(match &request.action {
                 ClientAction::Status => "status",
                 ClientAction::Models(_) => "models",
+                ClientAction::Capacity(_) => "capacity",
                 _ => "other",
             });
             let response = ServerResponse {
@@ -443,8 +517,15 @@ fn a_slow_engine_status_leaves_the_models_block_in_the_status() {
         serde_json::to_value([&downloading]).unwrap()
     );
     assert_eq!(data.get("gpu_wait"), None);
+    assert_eq!(
+        data["capacity"],
+        "Capacity: 65,536 tokens (live limit) · 2 instances · no probe running"
+    );
     // The engine's status timed out, and nothing was asked after it.
-    assert_eq!(daemon.join().unwrap(), ["status", "models", "engine"]);
+    assert_eq!(
+        daemon.join().unwrap(),
+        ["status", "models", "capacity", "engine"]
+    );
 }
 
 #[test]

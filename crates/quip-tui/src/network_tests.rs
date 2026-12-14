@@ -5103,6 +5103,7 @@ async fn an_engine_status_that_does_not_answer_is_dropped_after_two_seconds() {
 fn capacity_status(phase: Option<CapacityPhase>) -> ServerResult {
     ServerResult::Capacity(Box::new(CapacityStatus {
         backend: EngineBackend::Omlx,
+        probe_model: None,
         current: None,
         run: phase.map(|phase| CapacityRun {
             run_id: "r1".into(),

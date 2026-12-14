@@ -657,6 +657,7 @@ async fn a_capacity_status_waits_for_the_journal_off_the_daemon_loop() {
     let (reply, mut answer) = oneshot::channel();
     let status = CapacityStatus {
         backend: EngineBackend::Omlx,
+        probe_model: None,
         current: None,
         run: None,
         work: None,

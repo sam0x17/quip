@@ -1362,6 +1362,43 @@ mod tests {
         }
     }
 
+    /// The shared cache directory names the default revision only. Check
+    /// the other input to prefix reuse, the discovered instance ID. When
+    /// a pin changes, invalidate old blocks before accepting a new mapping.
+    #[test]
+    fn shared_ssd_cache_ids_still_name_the_same_weights() {
+        for (id, repository, revision) in [
+            (
+                "qwen4-abliterated",
+                "zviratko/Qwen4-35B-A3B-Uncensored-oQ8e-mtp",
+                "8bc9462d38ad77ac86149115145712cccc5f51d3",
+            ),
+            (
+                "qwen4-standard",
+                "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+                "a6ecad024f2202ba0f0969d5f98d2e4498494619",
+            ),
+        ] {
+            let entry = catalog_entry(id).unwrap();
+            let staged = StagedModel {
+                entry,
+                default: false,
+                instances: NonZeroU32::MIN,
+                context_tokens: 262_144,
+                output_tokens: 32_768,
+                qwen4_ple_ssd_offload: false,
+                trust_remote_code: false,
+            };
+            let cache_id = &staged.instances()[0].directory;
+            assert_eq!(cache_id, &format!("{id}-instance-1"));
+            assert_eq!(
+                (entry.mac_artifact.repository, entry.mac_artifact.revision),
+                (repository, revision),
+                "invalidate existing SSD blocks for {cache_id} before reusing this name",
+            );
+        }
+    }
+
     #[test]
     fn the_catalog_pins_each_curated_model_s_reviewed_code() {
         for model in ["qwen4-abliterated", "qwen4-standard"] {

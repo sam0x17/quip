@@ -12,9 +12,10 @@ use crate::{
     app::{
         App,
         models::{
-            install::tests::job,
-            tests::{FIXTURE_BYTES, catalog_model, curated},
+            install::tests::{job, terminal::enable_download},
+            tests::{FIXTURE_BYTES, catalog_model, curated, installed_state},
         },
+        tests::chat_model_update,
     },
     network::{Action, ModelJobsUpdate, Update},
     palette::TestPalette,
@@ -83,6 +84,8 @@ fn model_install_screens_match_their_goldens() {
             ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Installed)]),
             &actions,
         );
+        let state = installed_state(&app);
+        chat_model_update(&mut app, &state, None);
         goldens.check("model-install-05-installed", &mut app, width, height);
 
         let (mut app, id) = installing(ModelJobPhase::Downloading, &actions);
@@ -99,6 +102,7 @@ fn model_install_screens_match_their_goldens() {
             ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::NeedsTerminal)]),
             &actions,
         );
+        let _download = enable_download(&mut app);
         goldens.check("model-install-07-needs-terminal", &mut app, width, height);
 
         // The service restarts before it takes the install.

@@ -86,6 +86,7 @@ impl App {
             let question = self.trust_open()
                 || self.directory_prompt.is_some()
                 || self.import_prompt.is_some()
+                || self.models.removal.is_some()
                 || self.delete_dialog.is_some()
                 || self.picker_delete.is_some();
             if (question && !clear && self.keymap.first_match(order::SELECT, &key).is_none())
@@ -141,6 +142,13 @@ impl App {
         }
         // The picker draws over both modals, so it also takes their keys.
         let picker = self.screen == Screen::Picker;
+        if self.models.removal.is_some() && !picker {
+            if clear && self.input.press_clear(Instant::now()) {
+                return true;
+            }
+            self.removal_key(key, actions);
+            return false;
+        }
         if self.probe.modal.is_some() && !picker {
             match self.probe.key(key, &self.keymap) {
                 super::probe::Effect::Send(command) => {
@@ -156,7 +164,7 @@ impl App {
         // closes it, or keeps its job in the background, so a second one
         // quits as from the editor.
         if self.models.installs.screen.is_some() && !picker {
-            if clear && self.input.press_clear(Instant::now()) {
+            if clear && !self.downloading_in_terminal() && self.input.press_clear(Instant::now()) {
                 return true;
             }
             self.install_key(key, actions);
@@ -514,8 +522,7 @@ impl App {
             || self.delete_dialog.is_some()
             || self.picker_delete.is_some()
             || self.settings.is_some()
-            || self.models.modal.is_some()
-            || self.models.installs.screen.is_some()
+            || self.models.shown()
             || self.permissions.selector.is_some()
             || self.tree.is_some()
     }

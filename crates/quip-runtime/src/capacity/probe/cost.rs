@@ -362,6 +362,11 @@ impl TimeBudget {
         self.elapsed().saturating_add(cost) <= self.soft
     }
 
+    /// Time still available to plan optional measurements.
+    pub(super) fn soft_remaining(&self) -> Duration {
+        self.soft.saturating_sub(self.elapsed())
+    }
+
     /// The time left before the hard budget.
     pub fn remaining(&self) -> Duration {
         self.hard.saturating_sub(self.elapsed())

@@ -1,8 +1,11 @@
 //! The Mac measurement (design section 5.4).
 
+mod estimate;
+
 use super::{
-    End, EngineSpec, MeasureContext, Measured, Measurement, ProbeEngines, ProbeResult,
-    ProbeSampler, ProbeSession, StepProgress, Stepped, Stepper, millis, prefill_rate, rate,
+    End, EngineSpec, MeasureContext, Measured, Measurement, ProbeEngines, ProbeEstimate,
+    ProbeResult, ProbeSampler, ProbeSession, StepProgress, Stepped, Stepper, millis, prefill_rate,
+    rate,
 };
 use crate::capacity::{
     CalibrationPoint, InstancePolicy, MemoryModel, ProbeAlternative, ProbeConditions,
@@ -108,6 +111,15 @@ fn abort_reason(abort: &Abort) -> &'static str {
     }
 }
 
+/// What may follow a request. The search is cloned for timing only.
+#[derive(Clone, Copy)]
+enum MacStage<'a> {
+    Calibration,
+    Search(&'a MacSearch, Option<u64>),
+    Fallback(&'a [u64]),
+    Single,
+}
+
 /// How one recall step ended.
 enum Asked {
     Passed { answer: Answer, peak: Option<u64> },
@@ -210,19 +222,32 @@ where
     /// three validations.
     const STEPS: u32 = 7;
 
-    fn progress(&mut self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
+    fn progress(
+        &mut self,
+        cx: &mut MeasureContext<'_>,
+        detail: String,
+        eta: Option<Duration>,
+        estimate: Option<ProbeEstimate>,
+    ) {
         let steps = if cx.full_context { 3 } else { Self::STEPS };
         self.state.progress = (self.state.progress + 1).min(steps);
-        self.update_progress(cx, detail, eta);
+        self.update_progress(cx, detail, eta, estimate);
     }
 
-    fn update_progress(&self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
+    fn update_progress(
+        &self,
+        cx: &mut MeasureContext<'_>,
+        detail: String,
+        eta: Option<Duration>,
+        estimate: Option<ProbeEstimate>,
+    ) {
         let steps = if cx.full_context { 3 } else { Self::STEPS };
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
             steps,
             detail,
             eta,
+            estimate,
             notice: self.state.notice.clone(),
         });
     }
@@ -232,13 +257,17 @@ where
         Duration::from_secs_f64(context as f64 / self.state.prefill.max(1.0) + 30.0)
     }
 
+    fn comparison_time(&self, context: u64) -> Duration {
+        Duration::from_secs(60) + self.validation_time(context)
+    }
+
     async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) {
         self.state.loaded = false;
         if self.state.session.take().is_some() {
             // A stop can wait for the process to exit. Clear the previous
             // prompt and its estimate before the first wait, even on cancel.
             let notice = self.state.notice.take();
-            self.update_progress(cx, "Stopping the probe engine".into(), None);
+            self.update_progress(cx, "Stopping the probe engine".into(), None, None);
             self.state.notice = notice;
             self.engines.stop().await;
             // The engine is gone: crash recovery has nothing to stop, and a
@@ -255,7 +284,7 @@ where
         offload: bool,
     ) -> Result<(), End> {
         self.stop_engine(cx).await;
-        self.update_progress(cx, "Starting the probe engine".into(), None);
+        self.update_progress(cx, "Starting the probe engine".into(), None, None);
         let started = self
             .engines
             .start(EngineSpec {
@@ -294,6 +323,7 @@ where
                 abort_reason(abort)
             ),
             Some(MAC_RETRY_WAIT),
+            None,
         );
         self.state.notice = notice;
         let samples = stepper
@@ -329,6 +359,7 @@ where
         &mut self,
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
+        estimate: Option<ProbeEstimate>,
     ) -> Result<(), End> {
         let mut retried = false;
         while !self.state.loaded {
@@ -337,14 +368,14 @@ where
                     .await?;
             }
             if self.state.resident_bytes.is_none() && !retried {
-                self.progress(cx, "Loading the model".into(), None);
+                self.progress(cx, "Loading the model".into(), None, estimate);
             } else {
                 let detail = if self.state.offload {
                     "Reloading the model with SSD backing"
                 } else {
                     "Reloading the model"
                 };
-                self.update_progress(cx, detail.into(), None);
+                self.update_progress(cx, detail.into(), None, estimate);
             }
             let mut watch = MacWatch::new(
                 MacContract {
@@ -422,11 +453,16 @@ where
         kind: ProbeStepKind,
         context: u64,
         prompt: u64,
+        stage: MacStage<'_>,
     ) -> Result<Asked, End> {
         let (mut recall_retried, mut foreign_retried, mut evict_retried) = (false, false, false);
         loop {
             self.state.begin_request(kind);
-            self.ensure_loaded(stepper, cx).await?;
+            if !self.state.loaded {
+                let loading = self.forecast(stage, prompt, &stepper.budget, recall_retried);
+                self.ensure_loaded(stepper, cx, Some(self.loading(loading)))
+                    .await?;
+            }
             // Loading can interrupt any request. Publish the actual work after
             // the reload, including retries and optional SSD measurements.
             let retry = recall_retried || foreign_retried || evict_retried;
@@ -444,10 +480,11 @@ where
             };
             let detail = format!("{action} {} tokens{backing}", grouped(context));
             let eta = Some(self.validation_time(context));
+            let estimate = Some(self.forecast(stage, prompt, &stepper.budget, recall_retried));
             if retry {
-                self.update_progress(cx, detail, eta);
+                self.update_progress(cx, detail, eta, estimate);
             } else {
-                self.progress(cx, detail, eta);
+                self.progress(cx, detail, eta, estimate);
             }
             let mut watch = MacWatch::new(
                 MacContract {
@@ -621,7 +658,14 @@ where
                 break;
             }
             match self
-                .ask(stepper, cx, ProbeStepKind::Calibrate, tokens, tokens)
+                .ask(
+                    stepper,
+                    cx,
+                    ProbeStepKind::Calibrate,
+                    tokens,
+                    tokens,
+                    MacStage::Calibration,
+                )
                 .await?
             {
                 Asked::Passed { answer, peak } => {
@@ -656,6 +700,7 @@ where
                     ProbeStepKind::Calibrate,
                     MAC_EXTRA_CALIBRATION_TOKENS,
                     MAC_EXTRA_CALIBRATION_TOKENS,
+                    MacStage::Calibration,
                 )
                 .await?
         {
@@ -679,9 +724,16 @@ where
         let mut sizes: Vec<u64> = points.iter().map(|point| point.prompt_tokens).collect();
         sizes.sort_unstable_by(|a, b| b.cmp(a));
         sizes.dedup();
-        for tokens in sizes {
+        for (index, &tokens) in sizes.iter().enumerate() {
             if let Asked::Passed { .. } = self
-                .ask(stepper, cx, ProbeStepKind::Calibrate, tokens, tokens)
+                .ask(
+                    stepper,
+                    cx,
+                    ProbeStepKind::Calibrate,
+                    tokens,
+                    tokens,
+                    MacStage::Fallback(&sizes[index + 1..]),
+                )
                 .await?
             {
                 return Ok(tokens);
@@ -700,7 +752,12 @@ where
         cx: &mut MeasureContext<'_>,
     ) -> Result<ProbeResult, End> {
         let inputs = self.inputs;
-        self.progress(cx, "Checking that memory is free".into(), Some(GATE_WINDOW));
+        self.progress(
+            cx,
+            "Checking that memory is free".into(),
+            Some(GATE_WINDOW),
+            None,
+        );
         let gate = stepper
             .collect(GATE_WINDOW)
             .await
@@ -730,7 +787,22 @@ where
         let budget = mac_probe_budget(inputs.memory_bytes, free_start.unwrap_or(0), unloaded);
         self.state.budget_bytes = budget.bytes;
         self.state.conditions.others_bytes = Some(budget.others_bytes);
-        self.ensure_loaded(stepper, cx).await?;
+        let initial = if cx.full_context {
+            Some((MacStage::Single, quip_types::FULL_CONTEXT_MAX_INPUT))
+        } else if cx
+            .reusable
+            .as_ref()
+            .is_some_and(|m| m.calibrations.len() >= 2)
+        {
+            // The recheck size depends on the measured resident footprint.
+            None
+        } else {
+            Some((MacStage::Calibration, MAC_CALIBRATION_TOKENS[0]))
+        };
+        let estimate = initial.map(|(stage, prompt)| {
+            self.loading(self.forecast(stage, prompt, &stepper.budget, false))
+        });
+        self.ensure_loaded(stepper, cx, estimate).await?;
 
         if cx.full_context {
             let context = quip_types::FULL_CONTEXT_TOKENS;
@@ -741,6 +813,7 @@ where
                     ProbeStepKind::Validate,
                     context,
                     quip_types::FULL_CONTEXT_MAX_INPUT,
+                    MacStage::Single,
                 )
                 .await?;
             if let Asked::Failed(why) = trial {
@@ -813,7 +886,7 @@ where
         let instances = inputs.choose(plan.recommended);
         if instances != self.state.instances {
             self.launch(stepper, cx, instances, offload).await?;
-            self.ensure_loaded(stepper, cx).await?;
+            self.ensure_loaded(stepper, cx, None).await?;
         }
         let resident_bytes = self.state.resident_bytes.unwrap_or_default();
 
@@ -839,6 +912,10 @@ where
                     ProbeStepKind::Validate,
                     context,
                     context - VALIDATION_MARGIN_TOKENS,
+                    MacStage::Search(
+                        &search,
+                        (reused_calibrations || instances != first).then_some(calibrated),
+                    ),
                 )
                 .await
             {
@@ -945,10 +1022,7 @@ where
         if !self.inputs.include_offload {
             return Ok(vec![alternative]);
         }
-        if !stepper
-            .budget
-            .allows(Duration::from_secs(60) + self.validation_time(validated))
-        {
+        if !stepper.budget.allows(self.comparison_time(validated)) {
             alternative.reason = Some("not measured: the soft time budget ran out".into());
             return Ok(vec![alternative]);
         }
@@ -959,7 +1033,14 @@ where
         let mut resident_one = None;
         let measured = async {
             self.launch(stepper, cx, instances, true).await?;
-            self.ensure_loaded(stepper, cx).await?;
+            let estimate = self.forecast(
+                MacStage::Single,
+                validated.saturating_sub(VALIDATION_MARGIN_TOKENS),
+                &stepper.budget,
+                false,
+            );
+            self.ensure_loaded(stepper, cx, Some(self.loading(estimate)))
+                .await?;
             let resident = self.state.resident_bytes.unwrap_or_default() / u64::from(instances);
             resident_one = Some(resident);
             let context = instance_context(
@@ -986,6 +1067,7 @@ where
                     ProbeStepKind::Validate,
                     context,
                     context - VALIDATION_MARGIN_TOKENS,
+                    MacStage::Single,
                 )
                 .await?
             {

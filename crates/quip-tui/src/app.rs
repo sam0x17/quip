@@ -440,6 +440,7 @@ pub(crate) async fn run(
             frames.resumed();
         }
     }
+    app.hide_terminal_notice();
     app.finish_preference_writes(&actions).await;
     if layout == TerminalMode::Fullscreen {
         app.release_images();
@@ -670,6 +671,9 @@ struct App {
     /// The live layout: the standalone picker stays on the main screen
     /// until it attaches, even when the chat will be fullscreen.
     fullscreen: bool,
+    /// Terminals may report focus changes. Until the first event, treat the
+    /// terminal as active so prompts also work without focus reporting.
+    terminal_unfocused: bool,
     /// The terminal's last known columns and rows. A zero width during a resize keeps the
     /// previous size.
     screen_size: Option<(u16, u16)>,
@@ -830,6 +834,7 @@ impl Default for App {
             logo_frame: 0,
             logo_visible: false,
             fullscreen: false,
+            terminal_unfocused: false,
             screen_size: None,
             search: None,
             view: render::TranscriptView::default(),
@@ -975,10 +980,7 @@ impl App {
         self.probe.modal.is_some() && self.probe.running().is_some()
     }
 
-    /// Open the probe's plan, as `/probe` does, for the re-probe actions of
-    /// /settings and /model: it shows the disruption, and only Enter starts
-    /// the probe. /model stays open beneath it, so Escape returns to the
-    /// panel as it was.
+    /// Open the hardware probe plan from /settings. Only Enter starts it.
     fn open_probe_plan(&mut self, actions: &mpsc::Sender<Action>) {
         self.probe.plan();
         self.send_probe_requests(actions);
@@ -1269,8 +1271,10 @@ impl App {
                     }
                 } else if self.login.dialog.is_some() && self.screen != Screen::Picker {
                     self.paste_login_search(&text);
-                } else if self.models.installs.screen.is_some() && self.screen != Screen::Picker {
-                    // The install screens take no text.
+                } else if (self.models.installs.screen.is_some() || self.models.removal.is_some())
+                    && self.screen != Screen::Picker
+                {
+                    // Model install and removal screens take no text.
                 } else if self.models.modal.is_some() && self.screen != Screen::Picker {
                     self.paste_model_search(&text);
                 } else if self.permissions.selector.is_some() && self.screen != Screen::Picker {
@@ -1312,11 +1316,23 @@ impl App {
                 (false, redraw)
             }
             Event::Resize(width, height) => {
+                self.hide_terminal_notice();
+                self.removal_visible(false);
                 self.note_size(width, height);
                 self.measure_cells();
                 (false, true)
             }
-            Event::FocusLost => (false, self.focus_lost()),
+            Event::FocusLost => {
+                self.terminal_unfocused = true;
+                self.hide_terminal_notice();
+                self.removal_visible(false);
+                (false, self.focus_lost())
+            }
+            Event::FocusGained => {
+                let redraw = std::mem::take(&mut self.terminal_unfocused)
+                    && (self.models.removal.is_some() || self.terminal_notice().is_some());
+                (false, redraw)
+            }
             _ => (false, false),
         }
     }
@@ -1325,6 +1341,8 @@ impl App {
     /// before the terminal leaves fullscreen for a suspend or an external
     /// editor.
     fn before_terminal_stop(&mut self) {
+        self.hide_terminal_notice();
+        self.removal_visible(false);
         self.search = None;
         self.reset_pointer();
         if self.fullscreen {
@@ -1689,8 +1707,12 @@ impl App {
                 }
                 self.models.probing = self.probe.running().is_some();
                 self.models.memory = self.probe.memory();
+                if let Some(modal) = &mut self.models.modal {
+                    modal.probe_model = self.probe.model().map(str::to_owned);
+                }
             }
             Update::ModelJobs(update) => self.model_jobs_update(update),
+            Update::ModelRemoval { request, result } => self.model_removal_update(request, result),
             Update::Preview(preview) => {
                 let Some(run) = self.run.as_ref().filter(|run| run.lease() == preview.lease) else {
                     return;
@@ -2557,6 +2579,9 @@ impl App {
             }
             "/model" if argument == "install" || argument.starts_with("install ") => {
                 self.model_install_command(argument["install".len()..].trim(), actions);
+            }
+            "/model" if argument.split_whitespace().next() == Some("remove") => {
+                self.model_remove_command(argument["remove".len()..].trim(), actions);
             }
             "/model" => {
                 self.request_chat_model(actions, models::Request::Model(argument.into()));

@@ -1032,12 +1032,11 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Status => {
             let mut client = exit::connect(&paths).await?;
             let mut status = serde_json::to_value(client.request(ClientAction::Status).await?)?;
-            // Only while a model job has not ended. Asked before the engine,
-            // whose status waits while it starts or loads a model: a read
-            // that times out closes the connection for the reads after it.
-            let models = model_cli::jobs::status_models(&mut client).await;
-            let engine = engine_status(&mut client).await;
+            // Read jobs and live capacity before the engine. Its status
+            // can wait on a model load and a timeout closes the connection.
+            let models = model_cli::jobs::status_models(&mut client, &paths).await;
             let capacity = capacity_line(&paths, &mut client).await;
+            let engine = engine_status(&mut client).await;
             if let Some(data) = status
                 .get_mut("data")
                 .and_then(serde_json::Value::as_object_mut)

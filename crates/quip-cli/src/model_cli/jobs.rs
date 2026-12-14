@@ -191,6 +191,29 @@ impl<'a> Service<'a> {
             ),
         }
     }
+
+    /// An explicit destination changes local settings before the install
+    /// request. Check a running service first, keeping the same connection.
+    /// Without a daemon the command still supports a local download.
+    async fn check_destination(&mut self, model: &str) -> Result<()> {
+        let mut client = match Client::connect(self.paths).await {
+            Ok(client) => client,
+            Err(error) if is_no_daemon(&error) => return Ok(()),
+            Err(error) => return Err(connect_error(self.paths, error)),
+        };
+        match tokio::time::timeout(self.wait, client.check_model_binding()).await {
+            Ok(Ok(())) => {
+                self.client = Some(client);
+                Ok(())
+            }
+            Ok(Err(RuntimeError::Remote(error))) => Err(refusal(error, Some(model))),
+            _ => Err(CliExit::new(
+                ExitCode::Unreachable,
+                "The Quip service could not confirm its directories. Try again when it is ready.",
+            )
+            .into()),
+        }
+    }
 }
 
 impl JobService for Service<'_> {
@@ -626,6 +649,26 @@ pub(crate) async fn start(
     }
 }
 
+/// Check both the command-line fallback and the terminal transfer a
+/// user can accept after the service has gone away.
+pub(super) fn check_terminal_install(paths: &RuntimePaths) -> std::result::Result<(), CliExit> {
+    // An interrupted drain can outlive the restart wait. It may still
+    // hold the approval even before publication or after a failed start.
+    match quip_runtime::service::drain_pending(paths) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(CliExit::new(
+            ExitCode::Unreachable,
+            "A drained update is pending. The operator with the original approval and proof must finish it before retrying the install.",
+        )),
+        Err(error) => Err(CliExit::new(
+            ExitCode::Unreachable,
+            format!(
+                "Cannot check for a drained update ({error}). Run `quip doctor` before retrying the install."
+            ),
+        )),
+    }
+}
+
 /// What `install` does when no service answered: download in this
 /// terminal, or with `--detach`, which asked for the background, stop
 /// with the state. The text says why.
@@ -635,25 +678,7 @@ pub(crate) fn without_service(
     detach: bool,
     entry: &CatalogEntry,
 ) -> std::result::Result<String, CliExit> {
-    // An interrupted drain can outlive the restart wait. It may still
-    // hold the approval even before publication or after a failed start.
-    match quip_runtime::service::drain_pending(paths) {
-        Ok(false) => {}
-        Ok(true) => {
-            return Err(CliExit::new(
-                ExitCode::Unreachable,
-                "A drained update is pending. The operator with the original approval and proof must finish it before retrying the install.",
-            ));
-        }
-        Err(error) => {
-            return Err(CliExit::new(
-                ExitCode::Unreachable,
-                format!(
-                    "Cannot check for a drained update ({error}). Run `quip doctor` before retrying the install."
-                ),
-            ));
-        }
-    }
+    check_terminal_install(paths)?;
     let why = if waited {
         "The Quip service did not come back"
     } else {
@@ -688,14 +713,15 @@ async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
         .as_deref()
         .map(super::absolute)
         .transpose()?;
+    let mut service = Service::new(paths);
     if let Some(destination) = &destination {
+        service.check_destination(entry.id).await?;
         super::save_location(paths, entry, destination).await?;
     }
     let request = ModelInstallRequest {
         command_id: CommandId::new(),
         model: entry.id.into(),
     };
-    let mut service = Service::new(paths);
     let mut screen = Screen::terminal();
     let mut job = match start(&mut service, &request, &mut screen, SystemClock).await? {
         Started::Job(job) => *job,
@@ -742,6 +768,8 @@ async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
 pub(crate) enum Source {
     Running,
     NotRunning,
+    /// A timeout or a service transition left only the recorded jobs.
+    Unanswered,
     /// The service is older than this client; the state says how.
     Older(String),
 }
@@ -751,6 +779,7 @@ impl Source {
         match self {
             Self::Running => "running",
             Self::NotRunning => "not_running",
+            Self::Unanswered => "unanswered",
             Self::Older(_) => "older",
         }
     }
@@ -759,6 +788,9 @@ impl Source {
     fn note(&self) -> Option<String> {
         match self {
             Self::Running => None,
+            Self::Unanswered => Some(
+                "The Quip service did not answer in time. These are the jobs it recorded.".into(),
+            ),
             Self::NotRunning => Some(
                 "The Quip service is not running; these are the jobs it recorded, and the \
                  unfinished ones continue when it starts, a paused one once it is resumed."
@@ -769,8 +801,8 @@ impl Source {
     }
 }
 
-/// The service's jobs, newest first, or the recorded ones when it is not
-/// running.
+/// The service's jobs, newest first, or the recorded ones when it is
+/// unavailable.
 pub(crate) async fn listed(
     service: &mut impl JobService,
     paths: &RuntimePaths,
@@ -783,10 +815,15 @@ pub(crate) async fn listed(
     {
         Ok(ModelReply::Jobs(list)) => Ok((Source::Running, list.jobs)),
         Ok(_) => Err("the Quip service answered with something other than its jobs".into()),
-        Err(Unanswered::Gone { .. }) => {
+        Err(Unanswered::Gone { coming_back }) => {
             let mut jobs = read_jobs(&paths.state)?;
             jobs.reverse();
-            Ok((Source::NotRunning, jobs))
+            let source = if coming_back {
+                Source::Unanswered
+            } else {
+                Source::NotRunning
+            };
+            Ok((source, jobs))
         }
         Err(Unanswered::Refused(error)) => match older_state(&error, None) {
             Some(state) => Ok((Source::Older(state), Vec::new())),
@@ -825,7 +862,11 @@ async fn listing_jobs_from(service: &mut impl JobService, paths: &RuntimePaths) 
             JobSource::Unanswered("it answered with something other than its jobs".into()),
             recorded(),
         ),
-        Err(Unanswered::Gone { .. }) => (JobSource::NotRunning, recorded()),
+        Err(Unanswered::Gone { coming_back: true }) => (
+            JobSource::Unanswered("it may be busy or restarting".into()),
+            recorded(),
+        ),
+        Err(Unanswered::Gone { coming_back: false }) => (JobSource::NotRunning, recorded()),
         Err(Unanswered::Refused(error)) => match older_state(&error, None) {
             Some(_) => (JobSource::Older, Vec::new()),
             None => (JobSource::Unanswered(error.message), recorded()),
@@ -951,6 +992,13 @@ async fn target_job(
         Source::Running => {}
         Source::NotRunning => {
             return Err(CliExit::new(ExitCode::Unreachable, not_running).into());
+        }
+        Source::Unanswered => {
+            return Err(CliExit::new(
+                ExitCode::Unreachable,
+                "The Quip service did not answer in time. Try again when it is ready.",
+            )
+            .into());
         }
         Source::Older(state) => return Err(CliExit::new(ExitCode::Blocked, state).into()),
     }
@@ -1258,25 +1306,35 @@ pub(crate) async fn lock_holder(paths: Option<&RuntimePaths>, entry: &CatalogEnt
     lock_held(job.as_ref(), entry)
 }
 
-/// `quip status`'s Models block (design section 6.4): the jobs that have not
-/// ended, paused ones included, newest first. Finished jobs stay in `quip
-/// model jobs`, so a status with none of these is as it was before.
+/// `quip status`'s Models block (design section 6.4): unfinished installs
+/// and failures the user can continue, newest first.
 #[derive(Debug, PartialEq)]
 pub(crate) struct StatusModels {
     /// `data.models`: the revision and the jobs as the protocol sends them.
     pub(crate) value: serde_json::Value,
     /// What a terminal shows: `Models:`, then each job's model, state and
-    /// progress, with why a queued or paused job waits and its next step.
+    /// progress, with why it waits or stopped and its next step.
     pub(crate) lines: Vec<String>,
 }
 
-/// The Models block for the jobs in `list`, or `None` when every job has
-/// ended.
-pub(crate) fn status_block(list: ModelJobList) -> Option<StatusModels> {
-    let jobs: Vec<ModelJob> = list
+/// Only the newest job of each model can still need attention. A later
+/// attempt supersedes a failure even if that attempt was cancelled.
+fn status_block(list: ModelJobList, obsolete: impl Fn(&ModelJob) -> bool) -> Option<StatusModels> {
+    let mut seen = std::collections::HashSet::new();
+    let jobs: Vec<&ModelJob> = list
         .jobs
-        .into_iter()
-        .filter(|job| !ends(job.phase))
+        .iter()
+        .filter(|job| seen.insert(job.model.as_str()))
+        .filter(|job| match job.phase {
+            ModelJobPhase::Failed => {
+                job.failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.resumable)
+                    && !obsolete(job)
+            }
+            ModelJobPhase::NeedsTerminal => !obsolete(job),
+            phase => !ends(phase),
+        })
         .collect();
     if jobs.is_empty() {
         return None;
@@ -1289,7 +1347,13 @@ pub(crate) fn status_block(list: ModelJobList) -> Option<StatusModels> {
             job.short_state(),
             job.progress_line()
         )));
-        if matches!(job.phase, ModelJobPhase::Queued | ModelJobPhase::Paused) {
+        if matches!(
+            job.phase,
+            ModelJobPhase::Queued
+                | ModelJobPhase::Paused
+                | ModelJobPhase::Failed
+                | ModelJobPhase::NeedsTerminal
+        ) {
             lines.push(crate::terminal_safe(&format!("    {}", job.message)));
         }
         if let Some(step) = &job.next_step {
@@ -1304,7 +1368,10 @@ pub(crate) fn status_block(list: ModelJobList) -> Option<StatusModels> {
 
 /// [`status_block`] for the service `client` reaches. A service that does
 /// not answer in time, or from before model jobs, has no block.
-pub(crate) async fn status_models(client: &mut Client) -> Option<StatusModels> {
+pub(crate) async fn status_models(
+    client: &mut Client,
+    paths: &RuntimePaths,
+) -> Option<StatusModels> {
     let request = client.request(ClientAction::Models(Box::new(ModelCommand::Jobs {
         since_revision: None,
     })));
@@ -1313,7 +1380,9 @@ pub(crate) async fn status_models(client: &mut Client) -> Option<StatusModels> {
         return None;
     };
     match *reply {
-        ModelReply::Jobs(list) => status_block(list),
+        ModelReply::Jobs(list) => status_block(list, |job| {
+            super::inventory::obsolete_failure(&paths.config, job)
+        }),
         _ => None,
     }
 }

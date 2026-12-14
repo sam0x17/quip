@@ -37,6 +37,15 @@ pub enum ModelCommand {
     /// model's location first, as `quip model download --destination` does,
     /// and a job takes the location saved when it runs.
     Install(ModelInstallRequest),
+    /// Retry the latest failed or cancelled job only at its original
+    /// location. An older daemon must refuse this request unread.
+    RetryInstall {
+        request: ModelInstallRequest,
+        job: ModelJobId,
+        /// The absolute location the user reviewed. A resumed job can
+        /// retain its ID while its location changes.
+        destination: PathBuf,
+    },
     /// Stop a job that has not finished. Its partial files are kept, and a
     /// later install continues from them. Answered with the job once it has
     /// stopped, or as it is after a few seconds.
@@ -53,6 +62,11 @@ pub enum ModelCommand {
     /// Put a paused job back in the queue, to continue from its files. A job
     /// in another phase is answered as it is.
     Resume { job: ModelJobId },
+    /// Read the current removal plan without withdrawing the model.
+    PreviewRemoval { model: String },
+    /// Remove only if the installation still matches the displayed plan.
+    /// Keep this distinct from Remove so an older service refuses it.
+    ConfirmRemoval { model: String, revision: String },
     /// Deregister a curated model. The service removes only files it owns
     /// and no other model references, unless asked to leave all files.
     Remove {
@@ -60,6 +74,23 @@ pub enum ModelCommand {
         #[serde(default)]
         keep_files: bool,
     },
+}
+
+/// What a removal would do to this installation's pinned model files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalPreview {
+    pub model: String,
+    /// Verified, canonical directory. A client must decline a plan from a
+    /// service that did not name the installation.
+    #[serde(default)]
+    pub location: PathBuf,
+    /// Estimated file bytes, independent of filesystem block sharing.
+    pub removable_bytes: u64,
+    /// Relative names from the manifest, including shared files.
+    pub kept_files: Vec<String>,
+    pub owned: bool,
+    /// Opaque identity of the installation and its removal plan.
+    pub revision: String,
 }
 
 /// One install request.
@@ -81,6 +112,8 @@ pub enum ModelReply {
         revision: u64,
     },
     Job(Box<ModelJob>),
+    /// Only returned in response to a removal preview.
+    RemovalPreview(Box<RemovalPreview>),
     /// Only returned in response to a removal request.
     Removed {
         model: String,

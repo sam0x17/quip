@@ -198,7 +198,7 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
                         "data": {"journal_version": 7, "last_event": 12, "daemon_pid": 99}
                     }))
                     .unwrap();
-                    // The model jobs go before the engine, which can be slow.
+                    // Model jobs and capacity go before the engine, which can be slow.
                     for (expected, result) in [
                         (ClientAction::Status, Ok(status)),
                         (
@@ -208,6 +208,10 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
                             Ok(ServerResult::Models(Box::new(ModelReply::Jobs(
                                 ModelJobList::default(),
                             )))),
+                        ),
+                        (
+                            ClientAction::Capacity(Box::new(quip_types::CapacityCommand::Status)),
+                            Err(ProtocolError::new(ErrorCode::InvalidRequest, "no capacity")),
                         ),
                         (
                             ClientAction::Engine(EngineCommand::Status),

@@ -119,7 +119,10 @@ pub(crate) struct EngineControl {
 pub(crate) enum EngineRequest {
     Engine(EngineCommand),
     Capacity(CapacityCommand),
-    Remove { model: String, keep_files: bool },
+    Remove {
+        model: String,
+        action: crate::models::remove::Removal,
+    },
 }
 
 pub(crate) enum EnginePlan {
@@ -1924,6 +1927,7 @@ mod tests {
             steps: 5,
             detail: "validate 262,144".into(),
             eta,
+            estimate: None,
             notice: None,
         };
         assert_eq!(

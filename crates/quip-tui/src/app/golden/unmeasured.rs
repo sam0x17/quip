@@ -84,6 +84,7 @@ fn inventory() -> ResourceInventory {
 fn unmeasured(auto_probe: AutoProbe) -> CapacityStatus {
     CapacityStatus {
         backend: EngineBackend::Omlx,
+        probe_model: None,
         current: Some(CapacitySummary {
             context_tokens: 262_144,
             instances: 1,

@@ -179,6 +179,9 @@ async fn streaming_status(reply: bool) {
         assert_eq!((input.processed, input.total), (16_384, 32_768));
         // 8,192 new tokens in ten seconds with twice that much still to read.
         assert_eq!(reading.eta_seconds.unwrap() + input.last_update_seconds, 20);
+        let total = reading.probe_eta.unwrap();
+        assert!(total.seconds > 20);
+        assert!(total.with_retries_seconds >= total.seconds);
 
         if reply {
             // The backend skips the final progress sample.
@@ -187,6 +190,7 @@ async fn streaming_status(reply: bool) {
             let reply = handle.run().progress.unwrap();
             assert_eq!(reply.detail, "Checking reply");
             assert!(reply.prefill.is_none() && reply.eta_seconds.is_none());
+            assert!(reply.probe_eta.is_none());
         }
         handle.stop(ProbeStop::Cancel);
         stopped_reading.await.unwrap();
@@ -194,6 +198,7 @@ async fn streaming_status(reply: bool) {
         assert_eq!(stopping.detail, "Stopping the probe engine");
         assert!(stopping.prefill.is_none());
         assert!(stopping.eta_seconds.is_none());
+        assert!(stopping.probe_eta.is_none());
         assert!(stopping.notice.is_none());
         allow_stop.send(()).unwrap();
         assert_eq!(stream.read(&mut [0]).await.unwrap_or(0), 0);
@@ -210,4 +215,157 @@ async fn streaming_status(reply: bool) {
     assert_eq!(result.unwrap().phase, ProbePhase::Cancelled);
     assert!(handle.run().progress.is_none());
     assert!(current_receipt(&state, &mac_target(instances, None).profile).is_none());
+}
+
+#[tokio::test]
+async fn two_reserve_misses_shorten_the_remaining_probe_forecast() {
+    let (_root, state) = state();
+    let instances = InstancePolicy::Pinned(1);
+    let mut script = MacScript {
+        abort_above: Some(800_000),
+        prefill: 1_400.0,
+        ..MacScript::default()
+    };
+    // Reproduce a long resident search with two full reserve misses.
+    script.resident =
+        script.budget() - script.unloaded - 1_003_520 * script.calibration_bytes_per_token;
+    let mut probe = mac_probe(script, instances, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("long", mac_target(instances, None)),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied);
+    assert_eq!(validations(&probe.world), [1_003_520, 876_544, 765_952]);
+    let forecasts: Vec<_> = run
+        .progress
+        .iter()
+        .filter(|p| p.step.detail.starts_with("Validating "))
+        .map(|p| p.probe_eta(p.step_started.unwrap()).unwrap())
+        .collect();
+    assert_eq!(forecasts.len(), 3);
+    // With a 21s reload per miss, about 12 min on a first pass or
+    // 32 min with both retries. Earlier work drops out on each miss.
+    for (eta, ordinary, retry) in [
+        (forecasts[0], 730..=755, 1_930..=1_980),
+        (forecasts[1], 635..=663, 1_195..=1_235),
+        (forecasts[2], 555..=583, 555..=583),
+    ] {
+        assert!(ordinary.contains(&eta.seconds), "{eta:?}");
+        assert!(retry.contains(&eta.with_retries_seconds), "{eta:?}");
+    }
+    assert_eq!(forecasts[2].seconds, forecasts[2].with_retries_seconds);
+}
+
+#[tokio::test]
+async fn only_the_first_pass_leaves_time_for_the_optional_ssd_check() {
+    let mut estimates = Vec::new();
+    for comparison in [false, true] {
+        let (_root, state) = state();
+        let instances = InstancePolicy::Pinned(1);
+        let mut script = MacScript {
+            abort_above: Some(520_000),
+            ..MacScript::default()
+        };
+        script.resident =
+            script.budget() - script.unloaded - 655_360 * script.calibration_bytes_per_token;
+        let mut probe = mac_probe(script, instances, comparison);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("comparison", mac_target(instances, None)),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        let validation = run
+            .progress
+            .iter()
+            .find(|p| p.step.detail == "Validating 655,360 tokens")
+            .unwrap();
+        estimates.push(
+            validation
+                .probe_eta(validation.step_started.unwrap())
+                .unwrap(),
+        );
+    }
+    assert!(
+        estimates[1].seconds > estimates[0].seconds + 400,
+        "{estimates:?}"
+    );
+    assert_eq!(
+        estimates[0].with_retries_seconds, estimates[1].with_retries_seconds,
+        "{estimates:?}"
+    );
+}
+
+#[tokio::test]
+async fn linux_clears_the_previous_forecast_before_stopping() {
+    let (_root, state) = state();
+    let mut controller = ProbeController::new(&state, Production::default());
+    let trial = request("cancel-validation", linux_target());
+    let mut probe = linux_probe(LinuxScript {
+        ask_twists: vec![(
+            0,
+            Twist {
+                cancel: true,
+                slow: Some(Duration::from_secs(5)),
+            },
+        )],
+        ..Default::default()
+    });
+    lock(&probe.world).cancel = trial.cancel.clone();
+    lock(&probe.world).check_stopping = Some(controller.progress());
+    let outcome = controller.run(trial, &mut probe.measurement).await.unwrap();
+    assert_eq!(outcome.phase, ProbePhase::Cancelled);
+    assert!(lock(&probe.world).check_stopping.is_none());
+}
+
+#[tokio::test]
+async fn live_speed_changes_ssd_cost_but_not_its_admission() {
+    let (_root, state) = state();
+    let instances = InstancePolicy::Pinned(1);
+    let mut script = MacScript::default();
+    script.resident =
+        script.budget() - script.unloaded - 655_360 * script.calibration_bytes_per_token;
+    let mut probe = mac_probe(script, instances, true);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("comparison", mac_target(instances, None)),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    let estimate = run
+        .progress
+        .iter()
+        .find(|p| p.step.detail == "Validating 655,360 tokens")
+        .unwrap()
+        .step
+        .estimate
+        .unwrap();
+    // The soft deadline precedes the hard one by 25 minutes. Admission
+    // needs about 527 seconds after the current prompt and reply, based
+    // on calibration at 1,500 tokens/s regardless of live throughput.
+    let forecast = |soft: u64, speed: u64| {
+        let elapsed = estimate.budget - Duration::from_secs(25 * 60 + soft);
+        let reading = quip_models::PromptProgress {
+            total: 600_000,
+            cache: 0,
+            processed: 600_000 - speed * 20,
+            time_ms: (600_000 / speed - 20) * 1000,
+        };
+        estimate
+            .at(elapsed, Some((reading, 20, 20)))
+            .unwrap()
+            .seconds
+    };
+    assert_eq!(forecast(450, 3_000), 30);
+    assert_eq!(forecast(450, 1_000), 30);
+    assert!(forecast(600, 1_000) > forecast(600, 3_000) + 400);
+    assert!(forecast(600, 3_000) > 230);
 }

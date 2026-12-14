@@ -11,6 +11,9 @@ use crate::{
 };
 use quip_types::{ModelFailureKind, ModelJobFailure, ModelJobId, ModelJobProgress};
 
+mod result;
+pub(in crate::app) mod terminal;
+
 const NAME: &str = "Qwen4 35B A3B Standard (8-bit)";
 
 /// What the app sent the worker of the model jobs, and the text it copied.
@@ -267,7 +270,7 @@ fn enter_on_an_available_row_opens_the_install_confirmation() {
     press(&mut app, KeyCode::Enter, &actions);
     press(&mut app, KeyCode::Enter, &actions);
     let jobs = sent(&mut messages).jobs;
-    let [ModelJobs::Install(request), ModelJobs::Watch(true)] = jobs.as_slice() else {
+    let [ModelJobs::Install(request, None), ModelJobs::Watch(true)] = jobs.as_slice() else {
         panic!("{jobs:?}");
     };
     assert_eq!(request.model, "qwen4-standard");
@@ -392,7 +395,7 @@ fn the_progress_screen_follows_the_job_to_its_result() {
     for row in [
         " Model installed",
         " Qwen4 35B A3B Standard (8-bit) is installed in /Users/fixture/.quip/models/qwen4-standard.",
-        " ▸ Use for all agents",
+        " ▸ Set as default",
         "   Done",
         " ↑↓ navigate  enter select  esc close",
     ] {
@@ -403,9 +406,8 @@ fn the_progress_screen_follows_the_job_to_its_result() {
     }
     assert!(
         flat(&text).contains(
-            "Use for all agents opens /settings on the Model row with it selected. Saving there \
-             makes it every agent's default from its next turn, with no restart; a chat can also \
-             pick it in /model now."
+            "Set as default opens /settings. Saving there changes the default for every agent \
+             from its next turn."
         ),
         "{text}"
     );
@@ -425,11 +427,11 @@ fn the_progress_screen_follows_the_job_to_its_result() {
     assert!(app.models.modal.is_some());
 }
 
-/// Use for all agents opens `/settings` on the Model row with the model
+/// Set as default opens `/settings` on the Model row with the model
 /// selected; its save makes the model every agent's default, from the next
 /// turn on a Mac and with a service restart on Linux.
 #[tokio::test]
-async fn use_for_all_agents_opens_settings_on_the_model() {
+async fn set_as_default_opens_settings_on_the_model() {
     let (mut app, actions, _messages, id) = installing(ModelJobPhase::Downloading);
     update(
         &mut app,
@@ -464,6 +466,55 @@ async fn use_for_all_agents_opens_settings_on_the_model() {
     assert_eq!(app.status, "Global settings are unavailable.");
 }
 
+pub(in crate::app) fn report_target(app: &mut App, target: Option<&str>) {
+    app.update(Update::Capacity {
+        status: Ok(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "backend": "omlx",
+                "probe_model": target,
+            }))
+            .unwrap(),
+        )),
+        generation: None,
+        requested: false,
+    });
+}
+
+#[test]
+fn installing_the_saved_default_does_not_offer_a_probe_for_another_or_unknown_model() {
+    for target in [Some("qwen4-abliterated"), None] {
+        let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
+        let mut standard = catalog_model("qwen4-standard", NAME, CatalogModelState::Installed);
+        standard.install.configured = true;
+        app.set_model_catalog(Some(ModelCatalog::Managed(CuratedModels {
+            models: vec![standard],
+            switch: ModelSwitch::SettingsNextTurn,
+        })));
+        report_target(&mut app, target);
+        update(
+            &mut app,
+            ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Installed)]),
+            &actions,
+        );
+        let text = screen(&app, 110);
+        assert!(
+            !text.contains("Measure capacity") && !text.contains("Set as default"),
+            "{text}"
+        );
+        assert!(
+            text.contains(if target.is_some() {
+                "quip restart"
+            } else {
+                "/probe"
+            }),
+            "{text}"
+        );
+        sent(&mut messages);
+        press(&mut app, KeyCode::Enter, &actions);
+        assert!(app.probe.modal.is_none() && messages.try_recv().is_err());
+    }
+}
+
 /// The model the settings already run offers Measure capacity, which
 /// opens the probe's plan; without a managed engine the result copies the
 /// setup command instead.
@@ -472,6 +523,7 @@ fn the_result_offers_what_applies_to_the_model() {
     let mut standard = catalog_model("qwen4-standard", NAME, CatalogModelState::NotDownloaded);
     standard.install.configured = true;
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    report_target(&mut app, Some("qwen4-standard"));
     app.set_model_catalog(Some(ModelCatalog::Managed(CuratedModels {
         models: vec![standard],
         switch: ModelSwitch::SettingsNextTurn,
@@ -487,15 +539,20 @@ fn the_result_offers_what_applies_to_the_model() {
     );
     let text = screen(&app, 110);
     assert_rows(&text, &[" ▸ Measure capacity", "", "   Done"]);
-    assert!(!text.contains("Use for all agents"), "{text}");
-    assert!(
-        flat(&text).contains("The saved settings already run it for every agent."),
-        "{text}"
-    );
+    assert!(!text.contains("Set as default"), "{text}");
+    assert!(flat(&text).contains("This is the default model."), "{text}");
     sent(&mut messages);
     press(&mut app, KeyCode::Enter, &actions);
     assert!(app.install_rows(110, 40).is_none());
     assert!(app.models.modal.is_none());
+    assert!(matches!(
+        messages.try_recv(),
+        Ok(Action::Capacity(quip_types::CapacityCommand::Status))
+    ));
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(matches!(messages.try_recv(),
+        Ok(Action::Capacity(quip_types::CapacityCommand::ProbeModel { model, .. })) if model == "qwen4-standard"
+    ));
 
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
     app.set_model_catalog(Some(curated_with(
@@ -672,6 +729,52 @@ fn keep_in_background_leaves_the_job_running() {
     assert_eq!(sent(&mut messages).jobs, [ModelJobs::Watch(true)]);
 }
 
+fn assert_retry(jobs: &[ModelJobs], id: ModelJobId) {
+    let [
+        ModelJobs::Install(request, Some((previous, destination))),
+        ModelJobs::Watch(true),
+    ] = jobs
+    else {
+        panic!("expected a retry, got {jobs:?}");
+    };
+    assert_eq!(request.model, "qwen4-standard");
+    assert_eq!(*previous, id);
+    assert_eq!(
+        destination,
+        std::path::Path::new("/Users/fixture/.quip/models/qwen4-standard")
+    );
+}
+
+#[test]
+fn refreshing_both_job_and_catalog_cannot_replace_the_reviewed_location() {
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::NeedsTerminal);
+    assert!(screen(&app, 110).contains(" ▸ Try again"));
+    let mut latest = job(id, ModelJobPhase::Failed);
+    latest.destination = Some("/other/models/qwen4-standard".into());
+    let ModelCatalog::Managed(mut catalog) = curated_with(
+        CatalogModelState::NotDownloaded,
+        ModelSwitch::SettingsNextTurn,
+    ) else {
+        unreachable!()
+    };
+    catalog.models[1]
+        .install
+        .destination
+        .clone_from(&latest.destination);
+    app.set_model_catalog(Some(ModelCatalog::Managed(catalog)));
+    update(&mut app, ModelJobsUpdate::Jobs(vec![latest]), &actions);
+
+    // Enter was pressed on the old result, before the next draw.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.models.installs.screen.is_none());
+    assert!(
+        !sent(&mut messages)
+            .jobs
+            .iter()
+            .any(|job| matches!(job, ModelJobs::Install(..)))
+    );
+}
+
 /// A job another client stops shows its result; a failure says why and
 /// offers to try again, and Hugging Face's failure offers to try again or
 /// to copy the command that downloads in another terminal.
@@ -692,14 +795,7 @@ fn a_job_that_ends_shows_why_and_what_to_do() {
     assert_rows(&text, &[" ▸ Install again", "", "   Done"]);
     sent(&mut messages);
     press(&mut app, KeyCode::Enter, &actions);
-    let jobs = sent(&mut messages).jobs;
-    assert!(
-        matches!(
-            jobs.as_slice(),
-            [ModelJobs::Install(request), ModelJobs::Watch(true)] if request.model == "qwen4-standard"
-        ),
-        "{jobs:?}"
-    );
+    assert_retry(&sent(&mut messages).jobs, id);
 
     let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
     update(
@@ -800,14 +896,7 @@ fn a_job_that_ends_shows_why_and_what_to_do() {
     );
     sent(&mut messages);
     press(&mut app, KeyCode::Enter, &actions);
-    let jobs = sent(&mut messages).jobs;
-    assert!(
-        matches!(
-            jobs.as_slice(),
-            [ModelJobs::Install(request), ModelJobs::Watch(true)] if request.model == "qwen4-standard"
-        ),
-        "{jobs:?}"
-    );
+    assert_retry(&sent(&mut messages).jobs, id);
 }
 
 /// An install the service refused, or that waited for a service that did
@@ -843,7 +932,7 @@ fn an_install_that_waits_or_fails_says_so() {
     press(&mut app, KeyCode::Enter, &actions);
     press(&mut app, KeyCode::Enter, &actions);
     let jobs = sent(&mut messages).jobs;
-    let ModelJobs::Install(request) = &jobs[0] else {
+    let ModelJobs::Install(request, None) = &jobs[0] else {
         panic!("{jobs:?}");
     };
     press(&mut app, KeyCode::Esc, &actions);
@@ -1200,14 +1289,7 @@ fn a_job_that_ends_in_the_background_says_how() {
     assert!(text.contains(" Install failed"), "{text}");
     assert_rows(&text, &[" ▸ Try again", "", "   Done"]);
     press(&mut app, KeyCode::Enter, &actions);
-    let jobs = sent(&mut messages).jobs;
-    assert!(
-        matches!(
-            jobs.as_slice(),
-            [ModelJobs::Install(request), ModelJobs::Watch(true)] if request.model == "qwen4-standard"
-        ),
-        "{jobs:?}"
-    );
+    assert_retry(&sent(&mut messages).jobs, id);
 
     // `/model install ID` asks to install, so it opens the confirmation.
     let mut app = managed_panel(CatalogModelState::Partial("12.3 GB".into()));
@@ -1470,7 +1552,7 @@ fn a_job_that_ends_under_the_stop_question_starts_on_done() {
         !sent(&mut messages)
             .jobs
             .iter()
-            .any(|job| matches!(job, ModelJobs::Install(_)))
+            .any(|job| matches!(job, ModelJobs::Install(..)))
     );
 }
 

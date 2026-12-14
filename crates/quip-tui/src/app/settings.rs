@@ -531,11 +531,8 @@ impl Modal {
         }
     }
 
-    /// Opens the Model row's list on `model`, for Use for all agents after
-    /// `/model` installed it. Enter there chooses it for the draft, and the
-    /// save makes it every agent's default from the next turn, without a
-    /// restart. Without a list, as without a managed engine, the main page
-    /// shows the row.
+    /// Opens the Model row on `model`. Enter chooses it for the draft.
+    /// The settings save applies it according to the engine's restart policy.
     pub(super) fn open_model(&mut self, model: &str) {
         self.selected = self.main_index(MainRow::Model);
         if self.draft.managed_omlx.is_none() || self.model_choice_count() == 0 {
@@ -718,6 +715,7 @@ impl Modal {
             saved.context.auto_compaction = self.draft.context.auto_compaction;
             outcome.appearance =
                 (saved.appearance != self.original.appearance).then(|| saved.appearance.clone());
+            self.draft.refresh_unchanged(&self.original, &saved);
             self.original = saved;
             self.sync_preferences();
         }
@@ -1940,71 +1938,21 @@ impl Modal {
         self.hit_rows.clear();
         let mut rows = vec![Line::raw("")];
         let mut cursor = None;
-        // Blank rows around the body that a transfer's notice takes when
-        // the panel is short: first the one below, then the one above.
-        let mut padding_taken = 0;
         if let Some(save) = &self.result {
-            let state = save.progress.borrow();
-            match &*state {
-                SaveStatus::Preparing => {
-                    push_text(&mut rows, "Preparing settings...", " ", width, accent)
-                }
-                SaveStatus::Applying => push_text(
-                    &mut rows,
-                    "Applying shared Quip settings...",
-                    " ",
-                    width,
-                    accent,
-                ),
-                SaveStatus::Cancelling => push_text(&mut rows, "Cancelling...", " ", width, muted),
-                SaveStatus::Transfer {
-                    phase,
-                    percent,
-                    detail,
-                    notices,
-                } => {
-                    let model = self.draft.model_alias.as_deref().unwrap_or_default();
-                    let mut title = Vec::new();
-                    push_text(&mut title, &format!("{phase} {model}"), " ", width, accent);
-                    let cells = usize::from(width.saturating_sub(10).min(40));
-                    let filled = cells * usize::from(*percent) / 100;
-                    let bar = format!(
-                        "[{}{}] {percent:>3}%",
-                        "━".repeat(filled),
-                        "─".repeat(cells - filled)
-                    );
-                    let mut progress = Vec::new();
-                    push_text(&mut progress, &bar, " ", width, accent);
-                    push_text(&mut progress, detail, " ", width, muted);
-                    // The title, bar, detail and cancel hint always show,
-                    // with any error; the notice gets the rest of `height`.
-                    // The renderer drops the dock's top rows when it is
-                    // taller than the screen, which would cut the title and
-                    // then the start of the privacy notice.
-                    let fixed = 2
-                        + title.len()
-                        + progress.len()
-                        + 1
-                        + error_height(self.error.as_deref(), width, muted);
-                    let (notice, taken) = notice_rows(
-                        notices,
-                        width,
-                        usize::from(height).saturating_sub(fixed),
-                        2,
-                        muted,
-                    );
-                    padding_taken = taken;
-                    if padding_taken == 2 {
-                        rows.clear();
-                    }
-                    rows.extend(title);
-                    rows.extend(notice);
-                    rows.extend(progress);
-                }
-            }
-            if matches!(*state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
-                rows.push(hint(&[(cancel, "cancel")], muted));
-            }
+            let model = self.draft.model_alias.as_deref().unwrap_or_default();
+            let progress = save.progress.borrow();
+            return (
+                progress_rows(
+                    &progress,
+                    model,
+                    (width, height),
+                    (accent, muted),
+                    cancel,
+                    self.error.as_deref(),
+                )
+                .0,
+                None,
+            );
         } else {
             match &self.mode {
                 Mode::Main
@@ -2178,9 +2126,7 @@ impl Modal {
             rows.push(Line::raw(""));
             push_text(&mut rows, error, " ", width, muted);
         }
-        if padding_taken == 0 {
-            rows.push(Line::raw(""));
-        }
+        rows.push(Line::raw(""));
         (rows, cursor)
     }
 
@@ -2255,6 +2201,66 @@ impl Modal {
             };
             let _ = sender.send(outcome);
         });
+    }
+}
+
+impl Draft {
+    /// A partial save advances the host's baseline to the merged file. A
+    /// second save must retry only our edits. Sending an unchanged row from
+    /// the old draft could otherwise undo a permission restriction saved
+    /// by another terminal.
+    fn refresh_unchanged(&mut self, before: &Self, saved: &Self) {
+        macro_rules! refresh {
+            ($($field:ident $(.$part:ident)*),+ $(,)?) => {
+                $(if self.$field$(.$part)* == before.$field$(.$part)* {
+                    self.$field$(.$part)*.clone_from(&saved.$field$(.$part)*);
+                })+
+            };
+        }
+        refresh!(
+            model_alias,
+            lightpanda,
+            auto_update,
+            external_inference_slots,
+            gpus,
+            agents.permissions,
+            agents.max_depth,
+            agents.max_fan_out,
+            agents.root_fan_out,
+            agents.default_workspace,
+            agents.mail,
+            system_prompt,
+            appearance,
+            skills_enabled,
+            codex_skills,
+            claude_skills,
+            user_skills,
+            project_skills,
+            additional_skill_dirs,
+            context.keep_recent_tokens,
+            context.reserve_tokens,
+            thinking_default,
+            goals,
+            auto_retry,
+        );
+        if let (Some(edit), Some(old), Some(new)) = (
+            &mut self.managed_omlx,
+            before.managed_omlx,
+            saved.managed_omlx,
+        ) {
+            if (edit.automatic, edit.instances) == (old.automatic, old.instances) {
+                edit.automatic = new.automatic;
+                edit.instances = new.instances;
+            }
+            if edit.idle_timeout_seconds == old.idle_timeout_seconds {
+                edit.idle_timeout_seconds = new.idle_timeout_seconds;
+            }
+            if edit.memory == old.memory {
+                edit.memory = new.memory;
+            }
+        } else {
+            refresh!(managed_omlx);
+        }
     }
 }
 
@@ -2336,8 +2342,89 @@ fn error_height(error: Option<&str>, width: u16, muted: Style) -> usize {
     })
 }
 
+/// Shared by settings saves and a terminal model download. The second
+/// result says whether the newest notice, detail and cancel hint fit.
+pub(super) fn progress_rows(
+    state: &SaveStatus,
+    model: &str,
+    (width, height): (u16, u16),
+    (accent, muted): (Style, Style),
+    cancel: &str,
+    error: Option<&str>,
+) -> (Vec<Line<'static>>, bool) {
+    let mut rows = vec![Line::raw("")];
+    let mut padding_taken = 0;
+    let mut complete = false;
+    match state {
+        SaveStatus::Preparing => push_text(&mut rows, "Preparing settings...", " ", width, accent),
+        SaveStatus::Applying => push_text(
+            &mut rows,
+            "Applying shared Quip settings...",
+            " ",
+            width,
+            accent,
+        ),
+        SaveStatus::Cancelling => push_text(&mut rows, "Cancelling...", " ", width, muted),
+        SaveStatus::Transfer {
+            phase,
+            percent,
+            detail,
+            notices,
+        } => {
+            let mut title = Vec::new();
+            push_text(&mut title, &format!("{phase} {model}"), " ", width, accent);
+            let cells = usize::from(width.saturating_sub(10).min(40));
+            let filled = cells * usize::from(*percent) / 100;
+            let bar = format!(
+                "[{}{}] {percent:>3}%",
+                "━".repeat(filled),
+                "─".repeat(cells - filled)
+            );
+            let mut progress = Vec::new();
+            push_text(&mut progress, &bar, " ", width, accent);
+            push_text(&mut progress, detail, " ", width, muted);
+            // The title, bar, detail and cancel hint always show,
+            // with any error; the notice gets the rest of `height`.
+            // The renderer drops the dock's top rows when it is
+            // taller than the screen, which would cut the title and
+            // then the start of the privacy notice.
+            let fixed = 2 + title.len() + progress.len() + 1 + error_height(error, width, muted);
+            let (notice, taken, whole) = notice_rows(
+                notices,
+                width,
+                usize::from(height).saturating_sub(fixed),
+                2,
+                muted,
+            );
+            complete = whole && !detail.is_empty();
+            padding_taken = taken;
+            if padding_taken == 2 {
+                rows.clear();
+            }
+            rows.extend(title);
+            rows.extend(notice);
+            rows.extend(progress);
+        }
+    }
+    if matches!(state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
+        rows.push(hint(&[(cancel, "cancel")], muted));
+    }
+
+    if let Some(error) = error {
+        rows.push(Line::raw(""));
+        push_text(&mut rows, error, " ", width, muted);
+    }
+    if padding_taken == 0 {
+        rows.push(Line::raw(""));
+    }
+    complete &= rows.len() <= usize::from(height)
+        && rows.iter().all(|line| line.width() <= usize::from(width));
+    (rows, complete)
+}
+
 /// A transfer's `notices` in at most `budget` rows, and how many of the
-/// body's `padding` blank rows they also take. The newest message comes
+/// body's `padding` blank rows they also take, plus whether the newest
+/// notice is present in full. The newest message comes
 /// first: it may take the blank rows, and if even they are not enough it
 /// keeps its first rows and ends in "…", so the privacy notice never loses
 /// its first line to the messages before it. Earlier messages follow, newest
@@ -2349,13 +2436,14 @@ fn notice_rows(
     budget: usize,
     padding: usize,
     style: Style,
-) -> (Vec<Line<'static>>, usize) {
+) -> (Vec<Line<'static>>, usize, bool) {
     let Some((newest, earlier)) = notices.split_last() else {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, false);
     };
     let mut last = Vec::new();
     push_words(&mut last, newest, " ", width, style);
     let room = (budget + padding).max(1);
+    let whole = !last.is_empty() && last.len() <= room;
     if last.len() > room {
         last.truncate(room);
         if let Some(row) = last.last_mut() {
@@ -2376,7 +2464,7 @@ fn notice_rows(
     }
     let mut rows: Vec<Line<'static>> = before.into_iter().rev().flatten().collect();
     rows.extend(last);
-    (rows, taken)
+    (rows, taken, whole)
 }
 
 /// The row `row`, which [`push_text`] laid out, cut to end in "…" within
@@ -2564,15 +2652,28 @@ impl super::App {
         true
     }
 
-    /// Use for all agents after `/model` installed `model`: opens
-    /// `/settings` on the Model row with it selected, whose save makes it
-    /// every agent's default from the next turn, and says whether it
-    /// opened. When it did not, the status says why.
+    /// Set as default in the panel or after installation opens `/settings`
+    /// on the requested model. The status explains a refusal.
     pub(super) fn open_settings_model(&mut self, model: &str) -> bool {
         self.open_settings();
         let Some(modal) = &mut self.settings else {
             return false;
         };
+        // The saved backend or installed files can change while the chat
+        // waits for its model receipt. Never preselect a different default.
+        if modal.draft.managed_omlx.is_none()
+            || !modal
+                .models
+                .iter()
+                .any(|entry| entry.id == model && entry.installed)
+        {
+            self.settings = None;
+            self.status = format!(
+                "{} is unavailable as a default. Check /settings.",
+                safe_text(model)
+            );
+            return false;
+        }
         self.models.modal = None;
         modal.open_model(model);
         true
@@ -2987,6 +3088,55 @@ mod tests {
             Some("qwen4-abliterated")
         );
         assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_model_shortcut_saves_the_new_default_only_on_settings_save() {
+        use crate::app::{
+            models::tests::installed_state,
+            tests::{attached, chat_model_update, sent_change},
+        };
+        let (host, _) = memory_modal(&[2], &[2]);
+        let session = host.session.clone();
+        let mut app = attached();
+        let mut state = installed_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        app.command("/model standard", &tx);
+        app.paths = Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap());
+        app.settings_source = Some(Arc::new(host));
+        app.key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        let change = sent_change(&mut rx);
+        assert_eq!(
+            change,
+            quip_types::ChatModelChange::Model("qwen4-standard".into())
+        );
+        state.display.model = "qwen4-standard".into();
+        state.preferences.revision += 1;
+        chat_model_update(&mut app, &state, Some(change));
+        let modal = app.settings.as_mut().unwrap();
+        assert_eq!(
+            modal.draft.model_alias.as_deref(),
+            Some("qwen4-abliterated")
+        );
+        let mut expected = modal.draft.clone();
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        expected.model_alias = Some("qwen4-standard".into());
+        assert!(modal.draft == expected);
+        assert!(session.saved.lock().unwrap().is_empty());
+        select_row(modal, MainRow::Save);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while modal.take_outcome().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(session.saved.lock().unwrap().as_slice() == [Some(expected)]);
+        assert!(session.probed.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -3888,6 +4038,79 @@ mod tests {
         let managed = modal.draft.managed_omlx.unwrap();
         assert_eq!((managed.instances.get(), managed.automatic), (3, false));
         assert!(matches!(modal.mode, Mode::Main));
+    }
+
+    #[tokio::test]
+    async fn retrying_a_partial_save_keeps_permissions_narrowed_in_another_terminal() {
+        struct Partial {
+            saved: Draft,
+            requests: Mutex<Vec<Draft>>,
+        }
+
+        impl Session for Partial {
+            fn validate(&self, _: &Draft) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
+                Box::pin(async move {
+                    let mut requests = self.requests.lock().unwrap();
+                    requests.push(draft.expect("pending edits"));
+                    let retry = requests.len() < 3;
+                    Ok(Applied {
+                        message: if retry {
+                            "Model unavailable."
+                        } else {
+                            "Saved."
+                        }
+                        .into(),
+                        profile: None,
+                        retry: retry.then(|| self.saved.clone()),
+                    })
+                })
+            }
+        }
+
+        let (_, mut modal) = fixture(false);
+        let mut saved = modal.original.clone();
+        saved.auto_update = !saved.auto_update;
+        saved.agents.permissions = quip_types::AgentPermissions::RESEARCH;
+        saved.system_prompt = "Updated from another terminal".into();
+        let host = Arc::new(Partial {
+            saved,
+            requests: Mutex::new(Vec::new()),
+        });
+        modal.session = host.clone();
+        modal.draft.auto_update = host.saved.auto_update;
+        modal.draft.model_alias = Some("qwen4-standard".into());
+        for finished in [false, false, true] {
+            select_row(&mut modal, MainRow::Save);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.close, finished);
+        }
+        let requests = host.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[0].agents.permissions,
+            quip_types::AgentPermissions::FULL
+        );
+        assert_eq!(
+            requests[1].agents.permissions,
+            quip_types::AgentPermissions::RESEARCH
+        );
+        assert_eq!(requests[1].system_prompt, host.saved.system_prompt);
+        assert_eq!(requests[1].auto_update, host.saved.auto_update);
+        assert_eq!(requests[1].model_alias.as_deref(), Some("qwen4-standard"));
+        assert!(modal.draft == requests[1] && requests[1] == requests[2]);
     }
 
     /// A save that wrote only its live part, such as the agent permissions

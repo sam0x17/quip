@@ -13,7 +13,7 @@ use crate::{
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::{LivePreviews, WaitEvents, wait_events},
-    models::{ModelEnvironment, ModelService},
+    models::{ModelEnvironment, ModelService, remove::Removal},
     settings::{LiveSettings, SettingsBaseline},
     transfer::{Transfer, TransferServices},
 };
@@ -702,10 +702,15 @@ async fn serve_inner(
                             // One probe runs at a time. The refusal names it,
                             // so a client asking for something else, such as
                             // a dry run, does not take it for its own.
-                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_)) => {
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_)) => {
                                 Err(handle.busy())
                             }
-                            EngineRequest::Capacity(CapacityCommand::Cancel) => {
+                            EngineRequest::Capacity(CapacityCommand::CancelRun { model, run_id })
+                                if !handle.matches_run(model, run_id) =>
+                            {
+                                Err(protocol(ErrorCode::Conflict, "The displayed probe has ended. Check /probe status before cancelling another run."))
+                            }
+                            EngineRequest::Capacity(CapacityCommand::Cancel | CapacityCommand::CancelRun { .. }) => {
                                 handle.stop(ProbeStop::Cancel);
                                 Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
                             }
@@ -727,14 +732,18 @@ async fn serve_inner(
                     }
                     let command = match control.request.clone() {
                         EngineRequest::Engine(command) => command,
-                        EngineRequest::Remove { model, keep_files } => {
+                        EngineRequest::Remove { model, action } => {
                             let result = if admission.is_open() {
                                 engine.as_mut().expect("engine controller")
-                                    .remove_model(&paths, &models, supervisor.as_mut(), &model, keep_files).await
+                                    .remove_model(&paths, &models, supervisor.as_mut(), &model, action).await
                             } else {
                                 Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED))
                             };
                             let _ = control.reply.send(result);
+                            continue;
+                        }
+                        EngineRequest::Capacity(CapacityCommand::CancelRun { .. }) => {
+                            let _ = control.reply.send(Err(protocol(ErrorCode::Conflict, "The displayed probe has ended.")));
                             continue;
                         }
                         EngineRequest::Capacity(request @ (CapacityCommand::Status | CapacityCommand::Cancel)) => {
@@ -751,7 +760,7 @@ async fn serve_inner(
                             }
                             continue;
                         }
-                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_))) => {
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
                                 let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                                 continue;
@@ -760,6 +769,9 @@ async fn serve_inner(
                             let begun = match command {
                                 CapacityCommand::Apply(request) => controller.begin_apply(&paths, request).await,
                                 CapacityCommand::Start(request) => controller.begin_probe(&paths, request).await,
+                                CapacityCommand::ProbeModel { model, request } => {
+                                    controller.begin_model_probe(&paths, model, request).await
+                                }
                                 CapacityCommand::ProbeSavedGpus { revision, digest } => {
                                     controller.begin_saved_gpu_probe(&paths, crate::SettingsStamp { revision, digest }).await
                                 }
@@ -773,7 +785,7 @@ async fn serve_inner(
                                     };
                                     controller.begin_probe(&paths, request).await
                                 }
-                                CapacityCommand::Status | CapacityCommand::Cancel => unreachable!("matched above"),
+                                CapacityCommand::Status | CapacityCommand::Cancel | CapacityCommand::CancelRun { .. } => unreachable!("matched above"),
                             };
                             match begun {
                                 Ok((handle, transition)) => {
@@ -1154,7 +1166,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 SessionTransferAction::Commit { .. } | SessionTransferAction::CommitForeign(_)
             ))
             || matches!(&request.action, ClientAction::Models(command)
-                if matches!(command.as_ref(), ModelCommand::Install(_) | ModelCommand::Remove { .. }))
+                if matches!(command.as_ref(), ModelCommand::Install(_) | ModelCommand::RetryInstall { .. } | ModelCommand::Remove { .. } | ModelCommand::ConfirmRemoval { .. }))
         {
             admission.enter().map(Some)
         } else {
@@ -1181,7 +1193,34 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         } else if let ClientAction::Models(command) = request.action {
             match *command {
                 ModelCommand::Remove { model, keep_files } => {
-                    engine_request(&engine, EngineRequest::Remove { model, keep_files }).await?
+                    engine_request(
+                        &engine,
+                        EngineRequest::Remove {
+                            model,
+                            action: Removal::Direct { keep_files },
+                        },
+                    )
+                    .await?
+                }
+                ModelCommand::PreviewRemoval { model } => {
+                    engine_request(
+                        &engine,
+                        EngineRequest::Remove {
+                            model,
+                            action: Removal::Preview,
+                        },
+                    )
+                    .await?
+                }
+                ModelCommand::ConfirmRemoval { model, revision } => {
+                    engine_request(
+                        &engine,
+                        EngineRequest::Remove {
+                            model,
+                            action: Removal::Confirm(revision),
+                        },
+                    )
+                    .await?
                 }
                 command => models.handle(command).await,
             }

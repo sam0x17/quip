@@ -5,7 +5,7 @@ use quip_runtime::{
     capacity::{CapacityProfile, CapacityReceipt},
     settings::{ManagedLlamaSettings, ManagedOmlxSettings},
 };
-use quip_types::{CapacityProgress, EngineBackend};
+use quip_types::{CapacityProbeEta, CapacityProgress, EngineBackend};
 use std::{
     collections::VecDeque,
     num::NonZeroU32,
@@ -268,6 +268,7 @@ fn run(phase: CapacityPhase, step: Option<(u32, &str, Option<u64>)>) -> Capacity
             steps: 5,
             detail: detail.into(),
             eta_seconds: eta,
+            probe_eta: None,
             prefill: None,
             notice: None,
         }),
@@ -282,6 +283,7 @@ fn run(phase: CapacityPhase, step: Option<(u32, &str, Option<u64>)>) -> Capacity
 fn status(run: Option<CapacityRun>) -> CapacityStatus {
     CapacityStatus {
         backend: EngineBackend::Omlx,
+        probe_model: None,
         current: Some(summary(
             262_144,
             "conservative automatic limit; not measured on this host",
@@ -382,10 +384,14 @@ fn exit_status(result: &Result<Option<CapacityStatus>>) -> Option<i32> {
 /// the last line; repeated polls of an unchanged run write nothing.
 #[tokio::test]
 async fn json_prints_one_event_per_change_and_the_final_status_last() {
-    let measuring = run(
+    let mut measuring = run(
         CapacityPhase::Measuring,
         Some((3, "Validating 589,824 tokens", Some(120))),
     );
+    measuring.progress.as_mut().unwrap().probe_eta = Some(CapacityProbeEta {
+        seconds: 540,
+        with_retries_seconds: 1560,
+    });
     let replies = vec![
         status(None),
         status(Some(run(CapacityPhase::Pending, None))),
@@ -422,6 +428,10 @@ async fn json_prints_one_event_per_change_and_the_final_status_last() {
         })
         .collect();
     assert_eq!(phases, ["pending", "measuring", "applied"]);
+    assert_eq!(
+        values[1]["run"]["progress"]["probe_eta"],
+        serde_json::json!({"seconds": 540, "with_retries_seconds": 1560})
+    );
     let last = values.last().unwrap();
     assert_eq!(last["backend"], "omlx");
     assert_eq!(last["run"]["phase"], "applied");
@@ -485,7 +495,12 @@ async fn prompt_counts_change_on_every_poll_but_lines_stay_on_the_existing_caden
             Some((5, "Validating 240,000 tokens", Some(90))),
         );
         current.updated_at += poll * 500;
-        current.progress.as_mut().unwrap().prefill = Some(quip_types::CapacityPrefill {
+        let progress = current.progress.as_mut().unwrap();
+        progress.probe_eta = Some(CapacityProbeEta {
+            seconds: 525 - poll / 2,
+            with_retries_seconds: 1545 - poll / 2,
+        });
+        progress.prefill = Some(quip_types::CapacityPrefill {
             processed: poll * 1_000,
             total: 240_000,
             last_update_seconds: 0,
@@ -501,14 +516,51 @@ async fn prompt_counts_change_on_every_poll_but_lines_stay_on_the_existing_caden
         .collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("prompt 0% (0/240,000 tokens)"));
-    assert!(
-        lines[1].ends_with("prompt 25% (60,000/240,000 tokens), prompt ETA 1:30, 0:30 elapsed")
+    assert!(lines[0].ends_with("Probe ~9m · ~26m with retries"));
+    assert!(lines[1].ends_with(
+        "prompt 25% (60,000/240,000 tokens), prompt ETA 1:30, 0:30 elapsed · \
+             Probe ~8m · ~25m with retries"
+    ));
+}
+
+#[test]
+fn probe_estimates_work_without_a_step_timer_and_ignore_invalid_times() {
+    let mut current = run(CapacityPhase::Measuring, Some((1, "Loading", None)));
+    current.updated_at += 740_000;
+    for (seconds, with_retries_seconds, expected) in [
+        (120, 120, "loading, 12:20 elapsed · Probe ~2m"),
+        (120, 121, "loading, 12:20 elapsed · Probe ~2m"),
+        (
+            30,
+            120,
+            "loading, 12:20 elapsed · Probe ~30s · ~2m with retries",
+        ),
+        (0, 120, "loading, 12:20 elapsed"),
+        (120, 30, "loading, 12:20 elapsed"),
+    ] {
+        current.progress.as_mut().unwrap().probe_eta = Some(CapacityProbeEta {
+            seconds,
+            with_retries_seconds,
+        });
+        assert_eq!(step_text(&current, 0), expected);
+    }
+    current.progress = Some(
+        serde_json::from_str(r#"{"step":1,"steps":3,"detail":"Loading","eta_seconds":30}"#)
+            .unwrap(),
+    );
+    assert_eq!(
+        step_text(&current, 0),
+        "loading, step ETA 0:30, 12:20 elapsed"
     );
 }
 
 #[test]
 fn prompt_estimates_end_when_the_counts_go_quiet_or_the_prompt_finishes() {
     let mut current = run(CapacityPhase::Measuring, Some((5, "Validating", Some(100))));
+    current.progress.as_mut().unwrap().probe_eta = Some(CapacityProbeEta {
+        seconds: 540,
+        with_retries_seconds: 1560,
+    });
     let mut input = quip_types::CapacityPrefill {
         processed: 1_024,
         total: 4_096,
@@ -516,17 +568,70 @@ fn prompt_estimates_end_when_the_counts_go_quiet_or_the_prompt_finishes() {
     };
     current.progress.as_mut().unwrap().prefill = Some(input);
     assert_eq!(
-        step_text(&current),
+        step_text(&current, 0),
         "validating, prompt 25% (1,024/4,096 tokens), no new tokens for 0:18"
     );
     input.processed = input.total;
+    input.last_update_seconds = 0;
     current.progress.as_mut().unwrap().prefill = Some(input);
     assert_eq!(
-        step_text(&current),
+        step_text(&current, 0),
         "validating, read 4,096 prompt tokens, checking reply"
     );
+    current.progress.as_mut().unwrap().prefill = None;
     current.phase = CapacityPhase::Restoring;
-    assert_eq!(step_text(&current), "restoring production");
+    assert_eq!(step_text(&current, 0), "restoring production");
+}
+
+#[tokio::test]
+async fn a_delayed_status_expires_both_spinner_estimates_without_sending_another_poll() {
+    let mut current = run(CapacityPhase::Measuring, Some((5, "Validating", Some(10))));
+    let progress = current.progress.as_mut().unwrap();
+    progress.probe_eta = Some(CapacityProbeEta {
+        seconds: 15,
+        with_retries_seconds: 45,
+    });
+    progress.prefill = Some(quip_types::CapacityPrefill {
+        processed: 10,
+        total: 100,
+        last_update_seconds: 8,
+    });
+    let mut output = Output::to(Mode::Terminal, Box::new(Buffer::default()));
+    let mut clock = FakeClock::default();
+    let live = status(Some(current));
+    output.event(&live, clock.now()).unwrap();
+    let spinner = output.spinner.clone().unwrap();
+    let response = async {
+        // The fake clock advances once for each pending poll of this future.
+        for age in 0..15 {
+            let text = spinner.message();
+            if age == 5 {
+                assert!(
+                    text.contains("prompt ETA 0:05, 0:05 elapsed · Probe ~10s · ~40s with retries"),
+                    "{text}"
+                );
+            }
+            if age == 7 {
+                assert!(
+                    text.ends_with("no new tokens for 0:15, 0:07 elapsed"),
+                    "{text}"
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(live.clone())
+    };
+    let fresh = output.wait_for_update(response, &mut clock).await.unwrap();
+    assert_eq!(
+        spinner.message(),
+        "waiting for a daemon update, 0:15 elapsed"
+    );
+    output.event(&fresh, clock.now()).unwrap();
+    assert!(
+        spinner
+            .message()
+            .ends_with("Probe ~15s · ~45s with retries")
+    );
 }
 
 /// At a terminal each step the run moves on from stays as a line, without
@@ -1390,6 +1495,10 @@ async fn joining_a_live_probe_shows_the_current_attempt_before_the_next_poll() {
     let reason = "Attempt 2 · Memory limit reached at 262,144 tokens";
     let p = current.progress.as_mut().unwrap();
     p.notice = Some(reason.into());
+    p.probe_eta = Some(CapacityProbeEta {
+        seconds: 540,
+        with_retries_seconds: 1560,
+    });
     p.prefill = Some(quip_types::CapacityPrefill {
         processed: 60_000,
         total: 240_000,
@@ -1418,7 +1527,8 @@ async fn joining_a_live_probe_shows_the_current_attempt_before_the_next_poll() {
     let buffer = Buffer::default();
     let mut output = Output::to(Mode::Terminal, Box::new(buffer.clone()));
     output.event(&live, Duration::ZERO).unwrap();
-    let prompt = "prompt 25% (60,000/240,000 tokens), prompt ETA 1:30";
+    let prompt =
+        "prompt 25% (60,000/240,000 tokens), prompt ETA 1:30 · Probe ~9m · ~26m with retries";
     assert!(output.spinner.as_ref().unwrap().message().contains(prompt));
     output.status(&live).unwrap();
     let summary = buffer.lines().pop().unwrap();

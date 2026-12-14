@@ -466,6 +466,11 @@ pub(crate) enum Update {
     /// The service's model install jobs, or what became of a request about
     /// them.
     ModelJobs(ModelJobsUpdate),
+    /// One preview or confirmation, matched to the open removal dialog.
+    ModelRemoval {
+        request: CommandId,
+        result: Result<Box<ModelReply>, String>,
+    },
     SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
         branch_id: BranchId,

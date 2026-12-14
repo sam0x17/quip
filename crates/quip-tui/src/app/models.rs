@@ -6,7 +6,8 @@
 //! `/thinking` opens the thinking selector, where Ctrl+S sets the chat's
 //! level, as Enter does, and opens the default thinking level for new chats
 //! in `/settings` on that level. Enter on a curated model that is not
-//! installed opens the install screens of [`install`].
+//! installed opens the install screens of [`install`]. Ctrl+S on a managed
+//! model applies the panel and opens that model in the settings picker.
 
 use super::{App, input::dialog_key, probe::compaction_trigger, render::format_tokens};
 use crate::keymap::{
@@ -49,6 +50,7 @@ use crate::palette::role;
 use tests::role;
 
 pub(super) mod install;
+mod removal;
 
 const VISIBLE_ITEMS: usize = 10;
 /// Rows the panel draws besides its model list, plus the surrounding dock.
@@ -78,6 +80,7 @@ pub(super) struct Controls {
     catalog: CatalogRead,
     /// The service's model install jobs and the screen that shows one.
     pub(super) installs: install::Installs,
+    pub(super) removal: Option<removal::Removal>,
 }
 
 /// `/model`'s curated models, which the host reads again off the UI thread
@@ -133,6 +136,11 @@ pub(super) struct Modal {
     checking: Checking,
     /// The service's install jobs, for the curated rows.
     installs: install::PanelView,
+    /// The engine plan's target can differ from the catalog's saved default.
+    pub(super) probe_model: Option<String>,
+    /// Open the default picker only after this chat's edit succeeds. Closing
+    /// the panel while the edit is in flight cancels the shortcut.
+    pending_default: Option<String>,
 }
 
 enum Mode {
@@ -172,10 +180,12 @@ enum Effect {
     Close,
     Change(ChatModelChange),
     /// Re-run the hardware probe from the context row.
-    Probe,
+    Probe(String),
     /// Ctrl+S in the thinking selector: the chat's level or effort, and
     /// where `/settings` saves it as a default.
     OpenDefault(ChatModelChange),
+    /// Apply the same drafts as Enter and preselect this model in settings.
+    ModelDefault(String, Option<ChatModelChange>),
     /// Enter on a curated model the daemon does not serve: say how to get
     /// it, since the panel cannot install or switch to it.
     Catalog(Box<CatalogRow>),
@@ -353,9 +363,9 @@ impl Item {
 }
 
 impl Controls {
-    /// Whether `/model`'s panel or an install screen shows.
+    /// Whether the panel or one of its model management dialogs shows.
     pub(super) fn shown(&self) -> bool {
-        self.modal.is_some() || self.installs.screen.is_some()
+        self.modal.is_some() || self.installs.screen.is_some() || self.removal.is_some()
     }
 
     pub(super) fn profile(&self) -> Option<&DisplayProfile> {
@@ -597,9 +607,18 @@ impl App {
             modal.select_current(state);
             modal.choose_highlighted(state);
         }
-        // The rows show the service's install jobs as they are now.
+        // Residency and the set the daemon can serve may have changed
+        // since attachment, including an install in another terminal.
         if self.models.modal.is_some() {
             self.check_model_jobs();
+            if self.paths.is_some()
+                && let Some(state) = &self.models.state
+                && state.models.iter().any(|model| model.local.is_some())
+            {
+                self.models
+                    .installs
+                    .queue(Action::ReadChatModels(state.session_id));
+            }
         }
     }
 
@@ -644,7 +663,9 @@ impl App {
     /// finishes does not keep the loop awake.
     pub(super) fn model_catalog_reading(&self) -> bool {
         self.models.catalog.reading.is_some()
-            && (self.models.modal.is_some() || self.models.installs.pending_open.is_some())
+            && (self.models.modal.is_some()
+                || self.models.installs.pending_open.is_some()
+                || self.models.installs.installed_result().is_some())
     }
 
     /// Show the curated models the host read, in the panel when it is
@@ -745,6 +766,8 @@ impl App {
             catalog: None,
             checking: Checking::Done,
             installs: self.models.installs.panel_view(),
+            probe_model: self.probe.model().map(str::to_owned),
+            pending_default: None,
         };
         let _ = modal.search.set_text(query);
         modal.select_current(state);
@@ -876,9 +899,15 @@ impl App {
         let refused = change
             .as_ref()
             .and_then(|_| self.models.default_refused.take());
-        if change.is_some() {
+        let pending_default = if change.is_some() {
             self.models.saving = false;
-        }
+            self.models
+                .modal
+                .as_mut()
+                .and_then(|modal| modal.pending_default.take())
+        } else {
+            None
+        };
         if let Some(error) = error {
             let revised = self
                 .models
@@ -946,6 +975,14 @@ impl App {
             }
             None => {}
         }
+        if let Some(model) = pending_default
+            && state.display.model == model
+        {
+            let applied = self.status.clone();
+            if !self.open_settings_model(&model) {
+                self.status = format!("{applied} · {}", self.status);
+            }
+        }
     }
 
     /// Say once per ceiling that the daemon runs an unmeasured host's
@@ -997,6 +1034,11 @@ impl App {
         }
     }
 
+    fn open_model_probe_plan(&mut self, model: String, actions: &mpsc::Sender<Action>) {
+        self.probe.model_plan(model);
+        self.send_probe_requests(actions);
+    }
+
     pub(super) fn model_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
         let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state) else {
             return;
@@ -1011,7 +1053,7 @@ impl App {
             &self.keymap,
         ) {
             Effect::Stay => {}
-            Effect::Probe => self.open_probe_plan(actions),
+            Effect::Probe(model) => self.open_model_probe_plan(model, actions),
             Effect::Close => {
                 self.models.modal = None;
                 if !self.models.saving {
@@ -1019,6 +1061,18 @@ impl App {
                 }
             }
             Effect::OpenDefault(change) => self.set_default_thinking(actions, change),
+            Effect::ModelDefault(model, None) => {
+                self.open_settings_model(&model);
+            }
+            Effect::ModelDefault(model, Some(change)) => {
+                self.set_chat_model(actions, change);
+                if self.models.saving
+                    && let Some(modal) = &mut self.models.modal
+                {
+                    modal.pending_default = Some(model);
+                    self.models.effort_alias = true;
+                }
+            }
             Effect::Catalog(row) => self.catalog_enter(actions, *row),
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
@@ -1336,7 +1390,9 @@ fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<Con
         Some(_) if model.is_some_and(|model| model.id == state.display.model) => {
             state.display.context_tokens
         }
-        Some(requested) => requested.min(last),
+        // Only an explicit 1M pin can exceed the ordinary window.
+        Some(FULL_CONTEXT_TOKENS) => FULL_CONTEXT_TOKENS.min(last),
+        Some(requested) => requested.min(default),
     };
     Some(ContextView {
         choices,
@@ -1443,15 +1499,21 @@ impl Modal {
             _ => None,
         };
         let catalog = catalog_row.and_then(|id| {
-            items
-                .iter()
-                .position(|item| item.catalog().is_some_and(|row| row.id == id))
+            items.iter().position(|item| {
+                item.catalog().is_some_and(|row| row.id == id)
+                    || model_id(item).is_some_and(|model| model == id)
+            })
         });
         self.selected = catalog
             .or_else(|| {
                 target.and_then(|id| items.iter().position(|item| model_id(item) == Some(id)))
             })
             .unwrap_or_else(|| self.selected.min(items.len().saturating_sub(1)));
+        // A catalog row can become selectable when the daemon publishes
+        // a new generation. Its effort and context must follow it too.
+        if catalog.is_some() && model_id(&items[self.selected]).is_some() {
+            self.choose_highlighted(state);
+        }
     }
 
     /// The model ID at the selected list row.
@@ -1477,6 +1539,45 @@ impl Modal {
             Mode::Panel(panel) => panel.target(state),
             _ => None,
         }
+    }
+
+    /// Only a selectable managed model can become the local default.
+    /// The highlighted row may instead be a provider, a pending download,
+    /// or absent because the search has no matches.
+    fn default_target<'a>(&self, state: &'a ChatModelState) -> Option<&'a ChatModel> {
+        let target = self.panel_target(state)?;
+        if target.external.is_some()
+            || target.provider == INFERENCE_SERVER
+            || self.highlighted_id(state).as_deref() != Some(&target.id)
+        {
+            return None;
+        }
+        match &self.catalog {
+            Some(ModelCatalog::Managed(models))
+                if matches!(
+                    models.switch,
+                    ModelSwitch::Settings | ModelSwitch::SettingsNextTurn
+                ) && models.models.iter().any(|row| row.id == target.id) =>
+            {
+                Some(target)
+            }
+            None if target.local.is_some() => Some(target),
+            _ => None,
+        }
+    }
+
+    fn is_saved_default(&self, model: Option<&ChatModel>) -> bool {
+        model.is_some_and(|model| {
+            model.external.is_none()
+                && model.provider != INFERENCE_SERVER
+                && self.catalog.as_ref().and_then(configured_model) == Some(model.id.as_str())
+        })
+    }
+
+    /// The daemon can still measure the previous default after a hot save.
+    fn probe_targets(&self, model: Option<&ChatModel>) -> bool {
+        self.is_saved_default(model)
+            && self.probe_model.as_deref() == model.map(|model| model.id.as_str())
     }
 
     /// The curated model the panel's list highlights, when the list has
@@ -1535,13 +1636,17 @@ impl Modal {
     /// the sections keep their order, best match first within each.
     fn items(&self, state: &ChatModelState) -> Vec<Item> {
         let mut items: Vec<_> = match &self.mode {
-            Mode::Panel(panel) => match self.catalog.as_ref().filter(|_| !panel.scoped) {
-                Some(catalog) => sectioned_items(state, catalog, &self.installs),
-                None => model_pool(state, panel.scoped)
-                    .into_iter()
-                    .map(|model| model_item(model, model.id == state.display.model, Section::Plain))
-                    .collect(),
-            },
+            Mode::Panel(panel)
+                if !panel.scoped
+                    && (self.catalog.is_some()
+                        || state.models.iter().any(|model| model.local.is_some())) =>
+            {
+                sectioned_items(state, self.catalog.as_ref(), &self.installs)
+            }
+            Mode::Panel(panel) => model_pool(state, panel.scoped)
+                .into_iter()
+                .map(|model| model_item(model, model.id == state.display.model, Section::Plain))
+                .collect(),
             Mode::Scope { enabled } => enabled
                 .iter()
                 .filter_map(|id| state.models.iter().find(|model| model.id == *id))
@@ -1731,9 +1836,17 @@ impl Modal {
         let count = self.items(state).len();
         let selected = self.selected.min(count.saturating_sub(1));
         let target = self.panel_target(state).cloned();
+        // On a provider or older daemon Save still applies this chat's
+        // choices. Only a managed model can also open the default picker.
+        let save_default = if action == Some(AppModelsSave) {
+            self.default_target(state)
+        } else {
+            None
+        };
         let has_context = context_view(state, target.as_ref()).is_some();
         // A probe measures the local engine only.
         let local_context = target.as_ref().is_none_or(|model| model.external.is_none());
+        let probe_target = self.probe_targets(target.as_ref());
         // The effort and context rows do not apply to a curated model the
         // daemon does not serve, so the list keeps focus on one.
         let catalog = self.highlighted_catalog(state);
@@ -1833,12 +1946,16 @@ impl Modal {
             // typed, it types.
             KeyCode::Char('p')
                 if plain
+                    && action.is_none()
                     && local_context
                     && panel.focus == Focus::Context
                     && self.search.is_empty() =>
             {
-                if !probing {
-                    return Effect::Probe;
+                if !probing
+                    && probe_target
+                    && let Some(model) = target
+                {
+                    return Effect::Probe(model.id);
                 }
             }
             _ if action == Some(TuiSelectConfirm) && catalog.is_some() => {
@@ -1859,10 +1976,15 @@ impl Modal {
                     panel.context = None;
                 }
                 let mut changes = panel.changes(state);
-                return match changes.len() {
-                    0 => Effect::Close,
-                    1 => Effect::Change(changes.remove(0)),
-                    _ => Effect::Change(ChatModelChange::Batch(changes)),
+                let change = match changes.len() {
+                    0 => None,
+                    1 => Some(changes.remove(0)),
+                    _ => Some(ChatModelChange::Batch(changes)),
+                };
+                return if let Some(model) = save_default {
+                    Effect::ModelDefault(model.id.clone(), change)
+                } else {
+                    change.map_or(Effect::Close, Effect::Change)
                 };
             }
             _ => {
@@ -1883,6 +2005,20 @@ impl Modal {
         dialog_key(&mut self.search, key, keymap, true);
         if self.search.text() != previous {
             self.search_changed(state);
+        }
+    }
+
+    fn apply_hint(&self, state: &ChatModelState, keymap: &Keymap) -> String {
+        use super::dialog::compact_selector_hint;
+        let binding = keymap.text(AppModelsSave);
+        if binding.is_empty() || self.default_target(state).is_none() {
+            return compact_selector_hint(keymap, "", "apply");
+        }
+        let save = format!("{binding} set as default");
+        if keymap.text(TuiSelectConfirm).is_empty() {
+            compact_selector_hint(keymap, &save, "apply")
+        } else {
+            compact_selector_hint(keymap, "", &format!("apply · {save}"))
         }
     }
 
@@ -1907,21 +2043,22 @@ impl Modal {
             .is_none_or(|model| model.external.is_none());
         let catalog = self.highlighted_catalog(state);
         let (title, context, hint) = match &self.mode {
-            Mode::Panel(panel) => (
-                "Select Model",
-                if panel.scoped {
-                    "Scoped models · tab to show all"
-                } else if !state.preferences.scoped_models.is_empty() {
-                    "All models · tab for scoped models"
-                } else {
-                    "Models available from this daemon"
-                }
-                .to_owned(),
-                {
-                    let hint = |prefix, confirm| {
-                        super::dialog::compact_selector_hint(keymap, prefix, confirm)
-                    };
-                    Line::styled(
+            Mode::Panel(panel) => {
+                (
+                    "Select Model",
+                    if panel.scoped {
+                        "Scoped models · tab to show all"
+                    } else if !state.preferences.scoped_models.is_empty() {
+                        "All models · tab for scoped models"
+                    } else {
+                        "Models available from this daemon"
+                    }
+                    .to_owned(),
+                    {
+                        let hint = |prefix, confirm| {
+                            super::dialog::compact_selector_hint(keymap, prefix, confirm)
+                        };
+                        Line::styled(
                         match panel.focus {
                             Focus::List
                                 if catalog.as_ref().is_some_and(|row| row.job.is_some()) =>
@@ -1946,17 +2083,36 @@ impl Modal {
                                 hint("", "how to switch")
                             }
                             Focus::List if catalog.is_some() => hint("", "copy command"),
-                            Focus::List => hint("", "apply"),
+                            Focus::List => self.apply_hint(state, keymap),
                             Focus::Context if local_context && probing => hint("probing…", "apply"),
-                            Focus::Context if local_context => {
+                            Focus::Context
+                                if local_context
+                                    && keymap.matches(AppModelsSave, &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)) =>
+                            {
+                                self.apply_hint(state, keymap)
+                            }
+                            Focus::Context
+                                if local_context && self.probe_targets(panel.target(state)) =>
+                            {
                                 " ←/→ ceiling · Home automatic · p re-probe hardware".to_owned()
+                            }
+                            Focus::Context if local_context && self.probe_model.is_some()
+                                && self.is_saved_default(panel.target(state)) =>
+                            {
+                                " ←/→ ceiling · Home automatic · quip restart before measuring"
+                                    .to_owned()
+                            }
+                            Focus::Context if local_context => {
+                                " ←/→ ceiling · Home automatic · /probe to review the engine plan"
+                                    .to_owned()
                             }
                             Focus::Context | Focus::Effort => hint("←→ adjust", "apply"),
                         },
                         muted,
                     )
-                },
-            ),
+                    },
+                )
+            }
             // Both lines are built from the keybindings.
             Mode::Thinking => (
                 "Thinking Level",
@@ -2015,7 +2171,18 @@ impl Modal {
         } else {
             10
         };
-        let limit = usize::from(height.saturating_sub(chrome)).clamp(1, VISIBLE_ITEMS);
+        let mut limit = usize::from(height.saturating_sub(chrome)).clamp(1, VISIBLE_ITEMS);
+        let mut lines = list_lines(&items);
+        // On a short terminal trade the blank lines beside the list for
+        // headers, so Installed, providers and Available are still distinct.
+        let compact = panel.is_some_and(|panel| !panel.scoped)
+            && items.iter().any(|item| item.section == Section::Installed)
+            && limit < VISIBLE_ITEMS
+            && lines.len() > limit;
+        if compact {
+            rows.pop();
+            limit = (limit + 2).min(VISIBLE_ITEMS);
+        }
         let total = items.len();
         let selected = self.selected.min(total.saturating_sub(1));
         // The panel marks only the model its rows apply to, which may be
@@ -2030,7 +2197,11 @@ impl Modal {
             None => Some(selected),
         };
         let list_focused = panel.is_none_or(|panel| panel.focus == Focus::List);
-        let lines = list_lines(&items, limit);
+        // If the headers alone would force a scroll even now, prefer
+        // showing every model. Their descriptions still identify them.
+        if lines.len() > limit && items.len() <= limit {
+            lines.retain(|line| matches!(line, ListLine::Item(_)));
+        }
         let at = lines
             .iter()
             .position(|line| matches!(line, ListLine::Item(index) if *index == selected))
@@ -2064,6 +2235,20 @@ impl Modal {
             };
             let mark = if item.marked { "✓ " } else { "  " };
             let mark = Span::styled(mark, accent);
+            // Preserve size, progress and license when the long catalog
+            // name also appears in the selected model's description below.
+            let description = item
+                .catalog()
+                .filter(|_| {
+                    item.section == Section::Available
+                        && item.label.width() + item.description.width() + 6 > usize::from(width)
+                })
+                .and_then(|row| {
+                    item.description
+                        .strip_prefix(&row.name)?
+                        .strip_prefix(" · ")
+                })
+                .unwrap_or(&item.description);
             rows.push(Line::from(vec![
                 select,
                 mark,
@@ -2075,7 +2260,7 @@ impl Modal {
                         role("text")
                     },
                 ),
-                Span::styled(format!("  {}", safe_text(&item.description)), muted),
+                Span::styled(format!("  {}", safe_text(description)), muted),
             ]));
         }
         if total == 0 {
@@ -2095,7 +2280,9 @@ impl Modal {
             ));
         }
         if let Some(panel) = panel {
-            rows.push(Line::raw(""));
+            if !compact {
+                rows.push(Line::raw(""));
+            }
             self.panel_rows(panel, state, width, (probing, memory), &mut rows, keymap);
         }
         rows.push(Line::raw(""));
@@ -2173,7 +2360,15 @@ impl Modal {
                 slider.push(Span::styled("probing…", muted));
             } else {
                 let tag = (!view.external)
-                    .then(|| measurement_tag(&state.context_reason))
+                    .then(|| {
+                        measurement_tag(
+                            if model.is_some_and(|model| model.id != state.display.model) {
+                                &view.reason
+                            } else {
+                                &state.context_reason
+                            },
+                        )
+                    })
                     .flatten();
                 let tag_width = tag.as_ref().map_or(0, |tag| tag.width() + 1);
                 slider.extend(context_slider(
@@ -2261,7 +2456,10 @@ impl Modal {
                     (view.default, view.reason.as_str())
                 };
                 let mut note = format!("Effective ceiling {} tokens ({reason}).", grouped(limit));
-                if current && !state.context_hint.is_empty() {
+                if current
+                    && (model.is_none_or(|m| m.local.is_none()) || self.probe_targets(model))
+                    && !state.context_hint.is_empty()
+                {
                     note.push(' ');
                     note.push_str(&state.context_hint);
                 }
@@ -2324,11 +2522,8 @@ enum ListLine<'a> {
     Item(usize),
 }
 
-/// The list's lines: each section's header above its first row. When the
-/// headers alone would push rows out of a window of `limit` lines, as on a
-/// 24-row terminal, the rows go without them; each row's description still
-/// says whether its model is installed.
-fn list_lines(items: &[Item], limit: usize) -> Vec<ListLine<'_>> {
+/// Put each section's header above its first row.
+fn list_lines(items: &[Item]) -> Vec<ListLine<'_>> {
     let mut lines = Vec::new();
     let mut section = None;
     for (index, item) in items.iter().enumerate() {
@@ -2339,9 +2534,6 @@ fn list_lines(items: &[Item], limit: usize) -> Vec<ListLine<'_>> {
             }
         }
         lines.push(ListLine::Item(index));
-    }
-    if lines.len() > limit && items.len() <= limit {
-        lines.retain(|line| matches!(line, ListLine::Item(_)));
     }
     lines
 }
@@ -2768,6 +2960,17 @@ fn external_endpoint(state: &ChatModelState, catalog: &ModelCatalog) -> bool {
             .any(|model| model.external.is_none() && model.provider == INFERENCE_SERVER)
 }
 
+fn configured_model(catalog: &ModelCatalog) -> Option<&str> {
+    let ModelCatalog::Managed(curated) = catalog else {
+        return None;
+    };
+    curated
+        .models
+        .iter()
+        .find(|entry| entry.install.configured)
+        .map(|entry| entry.id.as_str())
+}
+
 /// The panel's rows with a catalog: the daemon's local models, then the
 /// downloaded curated models it does not serve, under Installed, or an
 /// inference server's models under its own header; each external
@@ -2775,7 +2978,7 @@ fn external_endpoint(state: &ChatModelState, catalog: &ModelCatalog) -> bool {
 /// the curated models not installed under Available.
 fn sectioned_items(
     state: &ChatModelState,
-    catalog: &ModelCatalog,
+    catalog: Option<&ModelCatalog>,
     installs: &install::PanelView,
 ) -> Vec<Item> {
     let mut installed = Vec::new();
@@ -2789,7 +2992,26 @@ fn sectioned_items(
             } else {
                 Section::Installed
             };
-            installed.push(model_item(model, marked, section));
+            let mut item = model_item(model, marked, section);
+            if let Some(local) = model.local {
+                // Keep the load notice visible at 80 columns. The selected
+                // row also gives the full model name below the slider.
+                let mut labels = Vec::new();
+                if catalog.and_then(configured_model) == Some(model.id.as_str()) {
+                    labels.push("default");
+                }
+                if local.receipt == quip_types::LocalReceipt::Fallback {
+                    labels.push("not measured");
+                }
+                if !local.resident {
+                    labels.push("loads on first use (about 20 s)");
+                    item.description = labels.join(" · ");
+                } else if !labels.is_empty() {
+                    item.description.push_str(" · ");
+                    item.description.push_str(&labels.join(" · "));
+                }
+            }
+            installed.push(item);
             continue;
         };
         let name = info.provider_id.label().to_owned();
@@ -2803,7 +3025,7 @@ fn sectioned_items(
         external.push(model_item(model, marked, Section::Provider(index, name)));
     }
     let mut available = Vec::new();
-    if let ModelCatalog::Managed(curated) = catalog
+    if let Some(catalog @ ModelCatalog::Managed(curated)) = catalog
         && !external_endpoint(state, catalog)
     {
         let served = |id: &str| {
@@ -2875,8 +3097,8 @@ fn catalog_row(
         switch: switch.clone(),
         install: model.install.clone(),
         installs: installs.installs,
-        job: installs.job(&model.id).cloned(),
-        failed: installs.failed(&model.id).cloned(),
+        job: installs.job(model).cloned(),
+        failed: installs.failed(model).cloned(),
     }
 }
 
@@ -2922,7 +3144,13 @@ fn catalog_item(row: CatalogRow, section: Section) -> Item {
         CatalogModelState::EarlierInstall => "in earlier install".to_owned(),
         CatalogModelState::Unknown(_) => "could not check".to_owned(),
     };
-    let description = format!("{} · {} · {state}", row.name, row.size);
+    let mut description = format!("{} · {} · {state}", row.name, row.size);
+    if section == Section::Available
+        && let Some(license) = &row.install.license
+    {
+        description.push_str(" · ");
+        description.push_str(license);
+    }
     Item {
         label: row.id.clone(),
         search: format!("{} {}", row.id, row.name).to_lowercase(),

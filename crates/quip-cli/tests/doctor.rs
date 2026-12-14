@@ -251,6 +251,7 @@ fn fake_daemon(paths: &RuntimePaths, wait: &str, cap: Option<u64>) -> thread::Jo
                 }),
                 ClientAction::Capacity(_) => ServerResult::Capacity(Box::new(CapacityStatus {
                     backend: EngineBackend::External,
+                    probe_model: None,
                     current: None,
                     run: None,
                     work: None,

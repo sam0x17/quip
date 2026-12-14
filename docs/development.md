@@ -1173,10 +1173,22 @@ run until it ends and prints the context and instances before and after:
   uncached tokens, Quip can adjust for slowing reads after observing at
   least 30 seconds and a fifth of the input. It compares two intervals
   and limits the increase to half the original estimate. Each retry
-  starts its own clock. The terminal keeps each step
-  the run moved on from as a line. The progress does not say how a step
-  ended, so the line has no outcome: a size the backend rejected is followed
-  by a smaller one, and a failed load by the failure. Elsewhere each step
+  starts its own clock.
+  A separate estimate covers the rest of the probe. For example,
+  `Probe ~9m · ~26m with retries` means about nine minutes if the
+  current check passes or about 26 minutes in total if Quip needs the
+  fallback checks. Both times include the current prompt. Quip uses
+  planned speeds and load costs until it can measure them, then revises
+  the estimates as input advances. The retry time is one possible path.
+  A pause, different memory limit or slower engine can change it.
+  Quip omits estimates when the counters go quiet or the predicted
+  work would exceed the remaining time budget. In JSON, the optional
+  `progress.probe_eta` reports `seconds` and `with_retries_seconds`.
+  When only one estimate is available, both fields have the same value.
+  On Mac, each validation
+  shows the attempt number and context size. When Quip retries, it names
+  the previous size and explains why, even when it tries the same size again.
+  A terminal keeps earlier steps on separate lines. Elsewhere each step
   prints a `probe:` line when it starts and again every 30 seconds while it
   measures the engine, even when the estimate has expired. `--json` prints
   one `{"event":"run","run":…}` line each
@@ -4179,6 +4191,16 @@ agent. An idle chat that used the removed model gets a notice when its
 next turn falls back to the default. If the connection drops, check
 `quip model list` before retrying.
 
+In a chat, `/model remove ID` requests a preview. Check the model,
+absolute location, estimated bytes and files to keep. The selector starts
+on **Cancel**. Confirmation sends the revision of that preview. The service
+checks the directory and protected files again under the model lock.
+If the location or plan changed, start a fresh review. The separate
+`PreviewRemoval` and `ConfirmRemoval` requests let an older daemon reject
+an unfamiliar action without receiving an unconditional remove command.
+When two registered stores overlap, Quip keeps all files and records that
+decision so recovery can honor it even if an alias disappears later.
+
 Only verified catalog files in an owned directory under the configured
 model root are eligible for deletion. Quip identifies these stores by a
 `.quip-store` marker inside `.quip-download`. Files at legacy locations,
@@ -4262,19 +4284,21 @@ prints how the job ended once the service has written its record; a cancel
 whose record could not be written says so, since the service would resume
 the job at its next start.
 
-`quip status` adds a Models block while a job has not ended (queued,
-checking, downloading, verifying or paused): `data.models` holds the jobs
-list's `revision` and those jobs as the protocol sends them, newest first,
-and at a terminal stderr adds `Models:` with a line per job, such as
-`  qwen4-standard  downloading 23%  14.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m
-50s`, then for a queued or paused job its message, and its next step. A
-status with no such job is as it was, since finished jobs stay in `quip model
-jobs`; so is one from a service that does not answer within two seconds or
-is from before model jobs. The jobs are asked for before the engine's status,
-which waits while the engine starts or loads a model, so a slow engine does
-not hide them. `quip status` prints JSON, so it has no `--json` of its own. `quip model list` and `quip model available` show the same jobs
-beside their models, from the records when the service is not running
-([Prepare model files](#prepare-model-files)).
+`quip status` shows unfinished jobs and failures you can still act on.
+Only the newest job for a model can appear. A resumable failure or a
+request for a terminal download disappears when you change the destination
+or verify the model there. Removing that verified copy records the completed
+installation before withdrawing the receipt, so restarting the service
+cannot revive the old failure. The original job and its message remain in
+`quip model jobs` under the usual history limit.
+
+The JSON field `data.models` holds the revision and matching jobs, newest
+first. At a terminal, stderr also shows the model, state, progress and any
+next step. Quip skips the block if there is nothing to show or the service
+does not answer within two seconds. It requests jobs before engine status,
+so a slow model load cannot hide them. `quip model list` and
+`quip model available` show unfinished jobs alongside their models and
+can read the saved records offline ([Prepare model files](#prepare-model-files)).
 
 `quip model pause JOB` and `quip model resume JOB` take a job the same way.
 `pause` prints the paused job's message and next step (`Paused. 12.3 GB of
@@ -4374,10 +4398,19 @@ CUDA order. Without either field the writer keeps schema 1. The reader
 accepts both versions, including early schema 1 GPU records. A build from before schema 2
 reports a record of schema 2 as unreadable until a launch of its own
 rewrites it.
-The generation's SSD cache stays `managed-omlx/cache-VERSION-ID-REVISION` of
-the configured model, shared by every model in the generation under its one
-64 GB cap; oMLX keys its entries by each model's path in the generation, so
-no directory is renamed.
+
+All models in a generation share the configured model's SSD cache at
+`managed-omlx/cache-VERSION-ID-REVISION` and its 64 GB cap. In oMLX 0.8.5,
+discovery uses the instance directory name, such as
+`qwen4-standard-instance-1`, as the model ID. The scheduler passes that ID
+to the paged cache. Each block hash includes the ID, the parent hash or
+initial seed, the token IDs and any extra keys. The SSD file name comes
+from the hash. Changing the absolute generation path leaves this ID intact.
+
+The cache directory includes the default model's revision. When updating
+another curated model's weights under the same ID, give its blocks a new
+cache identity before shipping the change. Otherwise an old prefix could
+be reused after the update. The staging tests check the existing mappings.
 
 The engine keeps one model loaded at a time, since each curated model takes
 most of the memory budget and a receipt measures a model alone. The residency
@@ -8913,41 +8946,24 @@ chat is shown, as the paragraphs below say.
 `.local/verification/quip-cli-flags-pty.py` drives them in a real terminal
 (see [Terminal screen tests](#terminal-screen-tests)).
 
-Where Quip manages an engine (Apple Silicon macOS and x86_64 Linux), the panel
-also lists the curated models, in sections with plain headers: the daemon's own
-model under **Installed**, each external provider's models under the provider's
-name, then **Available**, the curated models for this platform that are not
-installed, with the size of the platform's download: the 8-bit MLX snapshots on
-the Mac, the Q3_K_M GGUF files on Linux. A row says `not installed`, `partial
-12.3 GB` after a stopped download, `not verified` when every file is present
-without a matching receipt, `in earlier install` when a Mac's earlier install
-has the model, or `could not check` when its directory or the settings cannot
-be read, as `quip model available` reports them. A curated model that is
-installed but that the daemon does not serve is listed under **Installed** as
-`downloaded`. Highlighting a curated row dims the **Effort** and **Context**
-rows, which do not apply to it and cannot take focus, and the line under them
-says what to do for the saved engine. The terminal downloads first, since
-`/settings` offers only installed models: "Run `quip model download
-qwen4-standard` in a terminal to download Qwen4 35B A3B Standard (Q3_K_M),
-30.6 GB, then choose it in /settings on the Model row." On a Mac with managed
-oMLX an installed one says "Qwen4 35B A3B Standard (8-bit) is downloaded.
-Choose it in /settings on the Model row to make it the default for every chat
-from its next turn, with no restart.", and an earlier install's copy names
-`quip setup --model ID`, which verifies and reuses its files. Without a
-managed engine, or with an external endpoint, the line names `quip setup
---model ID` (on Linux with `--linux-candidate`) besides the download, and
-when the settings cannot be read it names `quip doctor`. A
-partial download is finished, files without a receipt are verified with no
-download, and an earlier install's files are verified and reused by setup,
-each as the line says. Commands for a chat started with `--config-dir` name
-that directory.
+On Apple Silicon macOS and x86_64 Linux, `/model` groups local models
+under **Installed**, then lists external providers and the curated models
+you can get under **Available**. A model the daemon serves can be selected
+for this chat. Enter applies the model, effort and context. Ctrl+S applies
+the same drafts and opens the managed model in `/settings`. Save there to
+change the default. A verified model the daemon cannot serve yet appears
+as `downloaded`. Follow its settings or setup hint. The settings picker
+offers installed models only.
 
-Enter on an Available row that is not installed, partly downloaded, not
-verified or could not be checked installs it through the Quip service
-([Model install jobs](#model-install-jobs)), and the line under the rows says
-so: "Enter installs Qwen4 35B A3B Standard (8-bit) through the Quip service,
-which downloads 62.1 GB from Hugging Face and verifies it. Then choose it in
-/settings on the Model row to switch every chat to it." The hint reads
+The available rows show the download size and any partial files. Quip
+can resume a partial download or verify a complete set without fetching
+it again. The platform uses 8-bit MLX snapshots on Mac and Q3_K_M GGUF
+files on Linux. An earlier Mac installation can supply files through
+`quip setup --model ID`. If the settings are unreadable, run
+`quip doctor`. Commands for a chat using `--config-dir` name that directory.
+
+Enter on an available model opens the review for a service job
+([Model install jobs](#model-install-jobs)). The hint reads
 `enter install`. Enter opens **Install model** over the panel: the model's
 name, then `ID`, `Repository` and `Commit` (the pinned revision), `Download`
 (what is left, as `49.8 GB (12.3 GB of 62.1 GB already here)`, or `nothing:
@@ -8994,23 +9010,42 @@ paused; Resume tries again.` The TUI offers no pause of its own: Esc's
 **Keep in background** already hides a running download, and the service
 keeps going. A paused job does not change by itself, so the worker reads the
 jobs at the idle pace while only paused ones are left. When the job ends the
-screen shows its result: **Model installed** offers **Use for all agents**,
-which opens `/settings` on the Model row with the model selected, where the
-save makes it every agent's default from the next turn without a restart on
-a Mac, and on Linux switches every agent and restarts the Quip service to
-load it (without a managed engine, **Copy setup command** instead), and, for
-the model the settings already run, **Measure capacity**, which opens
-`/probe`'s plan; **Install failed** shows the job's reason with this
-screen's next step, such
-as "Free space there, then choose Try again; the files already downloaded are
-kept.", and **Try again** when installing again would continue; a
-`needs_terminal` job offers **Try again**, since a dropped connection may
-pass, and **Copy download command**, which copies `quip model download ID`
-and leaves a notice to run it in another terminal, where, if Hugging Face
-fails again, it can continue from the Pirate Face mirror after its privacy
-notice when that fallback is on; the service never uses the mirror. Running
-that download inside the TUI's own process, as design decision D1(a) asks,
-waits for MIA6b, which moves `/settings`' in-terminal fetch behind the host.
+screen shows its result. **Switch this chat** appears once the service
+lists the model as selectable. **Set as default** opens the Model row of
+`/settings` with the model selected. Save there to make it the default.
+On managed oMLX the change applies to chats following the default on their
+next turn. Linux restarts the service to load the new model. Without a
+managed engine, use **Copy setup command**.
+
+**Measure capacity** requires both the saved default and the engine's
+probe target to match the model. The optional `probe_model` field in
+capacity status identifies that target. Older services can omit it.
+The daemon checks the selected model again at start. Cancelling from
+the picker requires the same model, run ID and service directories.
+A different run closes that progress screen. A change
+of default can require a restart before the new default can be measured.
+A refresh preserves the selected action when possible and selects **Done**
+if the action disappears.
+
+**Install failed** explains the next step. **Try again** asks the service
+to resume from the files already present. For a `needs_terminal` job,
+**Download in this terminal** starts a cancellable transfer in the client.
+The service and terminal must use the same state and configuration
+directories. A retry requires the destination from the original review.
+The picker sends both the job ID and the reviewed folder, including
+when it reconnects. The service checks both before accepting a retry
+and checks the folder again when the download starts, even after a
+queue wait or restart. If the folder
+changed or disappeared, reopen `/model install ID` to check the new
+location and free space. An older service that cannot check the original
+job requires a restart. The terminal checks for a pending service migration
+and verifies the destination again under the model lock. The service never contacts the Pirate Face mirror. If the
+terminal can use it, the five-second countdown begins once the complete
+privacy notice, countdown and cancel hint have appeared on screen. A
+clipped notice cannot authorize contact. In terminals that report focus
+changes, losing focus resets the countdown. **Copy download command** gives
+you the shell command for a separate terminal.
+
 **Install stopped** offers **Install again**. A result that replaces the stop
 question starts on **Done**, so an Enter meant for the question starts
 nothing. A job that ends with no screen showing it, as one kept in the
@@ -9042,16 +9077,17 @@ installs refuses the request as unread: Enter then does what it did before,
 closing the panel, copying the command the line names and leaving the line as
 a notice, with "This Quip service is older than model installs; it updates at
 its next restart. Run quip restart to install from /model." added; an install
-kept in the background then leaves a notice that it did not install. Rows an install does not change keep that behaviour too: an
-installed model, an earlier install's copy, and a model whose settings cannot
-be read. The copy works as a copy key on a fullscreen selection: one copy runs
+kept in the background then leaves a notice that it did not install. An installed model the daemon serves uses
+the chat selection behavior above. A row that offers a setup command can
+copy it. The copy works as a copy key on a fullscreen selection: one copy runs
 at a time, so while another runs it copies nothing and fullscreen flashes
 ` Copy already in progress `, and otherwise fullscreen shows the same ` Copying… `,
 ` Copied N chars `, ` Copy sent to terminal · paste to verify ` or ` Copy failed ·
 try again ` flash. The notice names the command either way. Where the next
 step is in `/settings` it copies nothing.
-The protocol does not change: the requests are the additive
-`ClientAction::Models` family of protocol 11. The search filters
+The new requests use separate variants under the current protocol.
+An older daemon can refuse them without interpreting a different operation.
+The search filters
 every section and keeps their order. The selection goes to the best match among
 the models the chat can use, and to a curated download only when that row alone
 holds every search word as typed (words split at spaces and `/`): `/model qwen4`

@@ -149,6 +149,7 @@ impl App {
             || self.compaction.is_some()
             || probe.needs_tick()
             || self.settings_pending()
+            || self.downloading_in_terminal()
             || self.model_catalog_reading()
             || self.preference_writes.saving()
             || self.reloading()

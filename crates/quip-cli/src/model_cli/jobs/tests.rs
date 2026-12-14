@@ -412,6 +412,8 @@ async fn a_service_that_does_not_answer_in_time_is_waited_for() {
         }
     );
     assert!(service.client.is_none());
+    let listing = listing_jobs_from(&mut service, &paths).await;
+    assert!(matches!(listing.source, JobSource::Unanswered(_)));
     held.abort();
 }
 
@@ -627,6 +629,23 @@ async fn a_timed_out_drain_never_falls_back_to_a_foreground_install() {
             panic!("the service never returned");
         };
         assert!(waited);
+        // A job that requested a terminal transfer before the update
+        // must check the same reservation when the user accepts.
+        use quip_tui::settings::{DownloadFailure, SaveControl, TerminalDownload};
+        let (control, _) = SaveControl::new();
+        let error = crate::settings_tui::SettingsSource
+            .download(
+                &paths,
+                "qwen4-standard",
+                &paths.config.join("models/qwen4-standard"),
+                control,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, DownloadFailure::Failed(why) if why.contains("drained update is pending")),
+            "{step}: {error:?}"
+        );
         for detach in [false, true] {
             let error = without_service(&paths, waited, detach, entry()).unwrap_err();
             assert_eq!(error.code(), ExitCode::Unreachable);
@@ -1177,10 +1196,64 @@ async fn an_install_resumes_a_paused_job_of_its_model() {
     );
 }
 
-/// `quip status` shows a Models block only while a job has not ended,
-/// paused ones included; finished jobs stay in `quip model jobs`.
+/// Active and paused jobs report progress. Completed, cancelled and
+/// unrecognized jobs do not need attention here.
+fn without_receipts(list: ModelJobList) -> Option<StatusModels> {
+    status_block(list, |_| false)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn the_status_block_lists_only_jobs_that_have_not_ended() {
+fn status_shows_failures_only_at_the_current_location_until_verified() {
+    use super::super::inventory::obsolete_failure;
+    #[cfg(target_os = "linux")]
+    use quip_runtime::engine::llama_weights::sparse_verified_fixture;
+    #[cfg(target_os = "macos")]
+    use quip_runtime::engine::omlx::sparse_verified_fixture;
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().canonicalize().unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rejected = job(ModelJobPhase::NeedsTerminal, "Use the terminal.", 0);
+    let store = config.join("models").join(&rejected.model);
+    rejected.destination = Some(store.clone());
+    let status = |job| {
+        status_block(
+            ModelJobList {
+                revision: 1,
+                jobs: vec![job],
+            },
+            |job| obsolete_failure(&config, job),
+        )
+    };
+    assert!(status(rejected.clone()).is_some());
+    sparse_verified_fixture(&config, &rejected.model, &store);
+    assert!(status(rejected.clone()).is_none());
+    rejected.phase = ModelJobPhase::Paused;
+    assert!(status(rejected.clone()).is_some());
+    rejected.phase = ModelJobPhase::Failed;
+    rejected.failure = Some(ModelJobFailure {
+        kind: ModelFailureKind::DiskSpace,
+        resumable: true,
+        needed_bytes: Some(200),
+        free_bytes: Some(100),
+    });
+    assert!(status(rejected.clone()).is_none());
+    rejected.destination = Some(config.join("another-store"));
+    assert!(status(rejected.clone()).is_none());
+    std::fs::rename(&store, config.join("moved")).unwrap();
+    assert!(status(rejected.clone()).is_none());
+    rejected.phase = ModelJobPhase::NeedsTerminal;
+    assert!(status(rejected.clone()).is_none());
+    rejected.phase = ModelJobPhase::Paused;
+    assert!(status(rejected.clone()).is_some());
+    rejected.phase = ModelJobPhase::Failed;
+    rejected.destination = Some(store.clone());
+    assert!(status(rejected).is_some());
+}
+
+#[test]
+fn the_status_block_shows_running_and_paused_jobs() {
     let finished = ModelJobList {
         revision: 4,
         jobs: vec![
@@ -1189,8 +1262,8 @@ fn the_status_block_lists_only_jobs_that_have_not_ended() {
             job(ModelJobPhase::Unknown, "Unpacking.", 0),
         ],
     };
-    assert_eq!(status_block(finished), None);
-    assert_eq!(status_block(ModelJobList::default()), None);
+    assert_eq!(without_receipts(finished), None);
+    assert_eq!(without_receipts(ModelJobList::default()), None);
 
     let downloading = ModelJob {
         model: "qwen4-abliterated".into(),
@@ -1207,7 +1280,7 @@ fn the_status_block_lists_only_jobs_that_have_not_ended() {
         revision: 9,
         jobs: vec![downloading.clone(), paused(), installed()],
     };
-    let block = status_block(list).unwrap();
+    let block = without_receipts(list).unwrap();
     assert_eq!(
         block.lines,
         [
@@ -1223,6 +1296,66 @@ fn the_status_block_lists_only_jobs_that_have_not_ended() {
     assert_eq!(
         block.value["jobs"],
         serde_json::to_value([downloading, paused()]).unwrap()
+    );
+}
+
+#[test]
+fn status_shows_how_to_continue_a_failure_until_the_next_attempt() {
+    let mut failed = ModelJob {
+        failure: Some(ModelJobFailure {
+            kind: ModelFailureKind::DiskSpace,
+            resumable: true,
+            needed_bytes: Some(200),
+            free_bytes: Some(100),
+        }),
+        next_step: Some("Run quip model install qwen4-standard again.".into()),
+        ..job(ModelJobPhase::Failed, "Free 100 B.", 10)
+    };
+    let terminal = ModelJob {
+        id: ModelJobId::new(),
+        model: "qwen4-abliterated".into(),
+        next_step: Some("Run quip model download qwen4-abliterated.".into()),
+        ..job(
+            ModelJobPhase::NeedsTerminal,
+            "Hugging Face refused access.",
+            0,
+        )
+    };
+    let block = without_receipts(ModelJobList {
+        revision: 6,
+        jobs: vec![terminal.clone(), failed.clone()],
+    })
+    .unwrap();
+    assert_eq!(
+        block.lines,
+        [
+            "Models:",
+            "  qwen4-abliterated  needs_terminal  0 B of 1.0 MB",
+            "    Hugging Face refused access.",
+            "    Next: Run quip model download qwen4-abliterated.",
+            "  qwen4-standard  failed  10 B of 1.0 MB",
+            "    Free 100 B.",
+            "    Next: Run quip model install qwen4-standard again.",
+        ]
+    );
+    assert_eq!(
+        block.value["jobs"],
+        serde_json::to_value([terminal, failed.clone()]).unwrap()
+    );
+    assert_eq!(
+        without_receipts(ModelJobList {
+            revision: 7,
+            jobs: vec![installed(), failed.clone()],
+        }),
+        None
+    );
+    failed.failure.as_mut().unwrap().resumable = false;
+    assert_eq!(
+        without_receipts(ModelJobList {
+            revision: 8,
+            jobs: vec![failed]
+        }),
+        None
     );
 }
 
@@ -1256,6 +1389,17 @@ async fn listings_take_the_unfinished_jobs_from_the_service_or_its_records() {
     let jobs = listing_jobs_from(&mut gone, &paths).await;
     assert_eq!(jobs.source, JobSource::NotRunning);
     assert!(jobs.jobs.is_empty());
+
+    let mut restarting = Fake::new([draining(), draining(), draining()]);
+    let jobs = listing_jobs_from(&mut restarting, &paths).await;
+    assert!(matches!(jobs.source, JobSource::Unanswered(_)));
+    let (source, recorded) = listed(&mut restarting, &paths).await.unwrap();
+    let data: serde_json::Value = serde_json::from_str(&written(source, &recorded, true)).unwrap();
+    assert_eq!(data["service"], "unanswered");
+    assert!(data["message"].as_str().unwrap().contains("recorded"));
+    let error = cancel_job(&mut restarting, &paths, ID).await.unwrap_err();
+    assert_eq!(exit_code(error.as_ref()), ExitCode::Unreachable);
+    assert!(error.to_string().contains("did not answer"));
 
     let mut older = Fake::new([Err(Unanswered::Refused(ProtocolError::new(
         ErrorCode::InvalidRequest,

@@ -140,6 +140,7 @@ impl ProbeProgress {
                 self.prefill = None;
                 *timer = Default::default();
                 self.step.eta = None;
+                self.step.estimate = None;
                 self.step.detail = "Checking reply".into();
             }
         }
@@ -152,6 +153,26 @@ impl ProbeProgress {
             total: counts.total,
             last_update_seconds: now.saturating_duration_since(at).as_secs(),
         })
+    }
+
+    pub(crate) fn probe_eta(&self, now: Instant) -> Option<quip_types::CapacityProbeEta> {
+        let estimate = self.step.estimate?;
+        let age = now.saturating_duration_since(self.step_started?);
+        let reading = match self.prefill {
+            Some((counts, at)) => Some((
+                counts,
+                self.remaining_seconds(at)?,
+                self.remaining_seconds(now)?,
+            )),
+            None => None,
+        };
+        let mut total = estimate.at(age, reading)?;
+        // Some step timers include additional start-up allowance.
+        if let Some(left) = self.remaining_seconds(now) {
+            total.seconds = total.seconds.max(left);
+            total.with_retries_seconds = total.with_retries_seconds.max(total.seconds);
+        }
+        (total.seconds <= estimate.budget.saturating_sub(age).as_secs()).then_some(total)
     }
 
     /// Prefer the observed uncached rate over an initial step estimate.

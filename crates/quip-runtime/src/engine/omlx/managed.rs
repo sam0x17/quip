@@ -248,6 +248,11 @@ impl ManagedOmlxPlan {
         })
     }
 
+    /// The model used by this plan's probe, independent of chat defaults.
+    pub(crate) fn probe_model(&self) -> &str {
+        &self.managed.model
+    }
+
     /// The capacity profile of these settings on this Mac as it is now,
     /// whose memory bounds an automatic instance count.
     pub(crate) fn capacity_target(&self) -> Option<CapacityTarget> {

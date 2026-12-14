@@ -359,6 +359,20 @@ fn an_installed_model_is_listed_at_its_verified_directory() {
             ..Settings::default()
         },
     );
+    // The picker must be able to match a job's canonical destination both
+    // before creation and after the service has left partial files.
+    let platform = Platform::LinuxGguf;
+    let catalog = || managed_catalog(&inventory(&config, &host(platform, &config)));
+    let expected = shared.join("qwen4-standard");
+    assert_eq!(
+        catalog().models[1].install.destination.as_ref(),
+        Some(&expected)
+    );
+    fs::DirBuilder::new().mode(0o700).create(&expected).unwrap();
+    assert_eq!(
+        catalog().models[1].install.destination.as_ref(),
+        Some(&expected)
+    );
     llama_weights::sparse_verified_fixture(
         &config,
         "qwen4-standard",

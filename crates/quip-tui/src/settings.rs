@@ -7,7 +7,13 @@ use quip_runtime::RuntimePaths;
 use quip_types::{
     AgentPermissions, AgentSettings, DisplayProfile, McpServerRef, MemoryMode, Revision,
 };
-use std::{future::Future, num::NonZeroU32, path::PathBuf, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -261,8 +267,8 @@ pub struct InstallFacts {
     /// verified files and partial ones. `None` when they could not be
     /// counted.
     pub present_bytes: Option<u64>,
-    /// Where the files go: the model's saved location. `None` when the
-    /// settings that say so cannot be read.
+    /// Where the files go, with existing components resolved as for a
+    /// service job. `None` when the location cannot be determined.
     pub destination: Option<PathBuf>,
     /// The bytes free on the file system that holds the destination, or
     /// its nearest existing parent. `None` when they could not be read.
@@ -314,7 +320,40 @@ pub struct InstancesCheck {
     pub probe: bool,
 }
 
+/// An explicit terminal download after a service job requested one. The
+/// host checks the job's destination under its local model lock, verifies
+/// the result and leaves chat preferences and shared settings unchanged.
+pub trait TerminalDownload: Send + Sync {
+    fn download(
+        &self,
+        paths: &RuntimePaths,
+        model: &str,
+        destination: &Path,
+        control: SaveControl,
+    ) -> DownloadFuture;
+}
+
+#[derive(Debug)]
+pub enum DownloadFailure {
+    /// Review the new location and disk estimate before trying again.
+    DestinationChanged,
+    Failed(String),
+}
+
+impl From<String> for DownloadFailure {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+pub type DownloadFuture = Pin<Box<dyn Future<Output = Result<PathBuf, DownloadFailure>> + Send>>;
+
 pub trait Source: Send + Sync {
+    /// Hosts without a terminal downloader can still copy the CLI command.
+    fn terminal_download(&self) -> Option<&dyn TerminalDownload> {
+        None
+    }
+
     fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String>;
 
     /// `quip probe --instances-only`'s decision for the saved settings, or
@@ -677,6 +716,22 @@ pub enum SaveStatus {
 pub struct SaveControl {
     status: watch::Sender<SaveStatus>,
     cancellation: CancellationToken,
+    /// A terminal download must show its privacy notice before starting
+    /// the countdown, even if the UI was busy or hidden.
+    notice_shown: Arc<std::sync::Mutex<Option<NoticeVisibility>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NoticeVisibility(watch::Sender<bool>);
+
+impl NoticeVisibility {
+    pub(crate) fn set(&self, visible: bool) {
+        self.0.send_if_modified(|shown| {
+            let changed = *shown != visible;
+            *shown = visible;
+            changed
+        });
+    }
 }
 
 impl SaveControl {
@@ -686,6 +741,7 @@ impl SaveControl {
             Self {
                 status,
                 cancellation: CancellationToken::new(),
+                notice_shown: Arc::default(),
             },
             receiver,
         )
@@ -730,6 +786,16 @@ impl SaveControl {
 
     /// Add the message `text` below the transfer's earlier ones.
     pub fn notice(&self, text: &str) {
+        self.push_notice(text, None);
+    }
+
+    /// Publish the first countdown line with the notice so the terminal
+    /// can check that both fit before the host starts the clock.
+    pub fn privacy_notice(&self, text: &str, countdown: String, shown: watch::Sender<bool>) {
+        self.push_notice(text, Some((countdown, NoticeVisibility(shown))));
+    }
+
+    fn push_notice(&self, text: &str, privacy: Option<(String, NoticeVisibility)>) {
         self.status.send_if_modified(|state| {
             if matches!(state, SaveStatus::Preparing) {
                 *state = SaveStatus::Transfer {
@@ -739,12 +805,34 @@ impl SaveControl {
                     notices: Vec::new(),
                 };
             }
-            let SaveStatus::Transfer { notices, .. } = state else {
+            let SaveStatus::Transfer {
+                notices, detail, ..
+            } = state
+            else {
                 return false;
             };
             notices.push(text.to_owned());
+            // Only the newest notice is guaranteed room. Superseding an
+            // unanswered privacy notice closes its channel and cancels it.
+            *self
+                .notice_shown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                privacy.map(|(countdown, shown)| {
+                    *detail = countdown;
+                    shown
+                });
             true
         });
+    }
+
+    pub(crate) fn notice_visibility(&self) -> Option<NoticeVisibility> {
+        self.notice_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|shown| !shown.0.is_closed())
+            .cloned()
     }
 
     /// Replace the transfer's detail line until its next progress, such as
@@ -763,6 +851,10 @@ impl SaveControl {
         self.status.send_if_modified(|state| {
             if matches!(state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
                 self.cancellation.cancel();
+                self.notice_shown
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
                 *state = SaveStatus::Cancelling;
                 return true;
             }

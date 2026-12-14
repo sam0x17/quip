@@ -10,6 +10,7 @@ pub struct Client {
     stream: Option<BufReader<UnixStream>>,
     /// The daemon socket, which connection errors name.
     socket: PathBuf,
+    paths: RuntimePaths,
 }
 
 impl Client {
@@ -30,6 +31,7 @@ impl Client {
         Ok(Self {
             stream: Some(BufReader::new(stream)),
             socket,
+            paths: paths.clone(),
         })
     }
 
@@ -127,7 +129,59 @@ impl Client {
         }
     }
 
+    /// Check the running service before saving an install destination. The
+    /// model request itself checks again, including after any reconnect.
+    pub async fn check_model_binding(&mut self) -> Result<()> {
+        let inspect = ClientRequest {
+            version: LIFECYCLE_PROTOCOL_VERSION,
+            request_id: CommandId::new(),
+            action: ClientAction::Lifecycle(LifecycleCommand::Inspect),
+        };
+        let status = self
+            .exchange_traced(inspect, crate::perf_trace::get())
+            .await?;
+        let matches = |path: &Path, expected: &Path| {
+            path.canonicalize().is_ok_and(|actual| actual == expected)
+        };
+        if let ServerResult::Lifecycle(status) = status.result?
+            && matches(&self.paths.state, &status.identity.state_dir)
+            && matches(&self.paths.config, &status.identity.config_dir)
+        {
+            return Ok(());
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            "Cannot verify the model location. Reconnect with the Quip service's state and config directories.",
+        ).into())
+    }
+
     pub async fn exchange(&mut self, request: ClientRequest) -> Result<ServerResponse> {
+        // A socket identifies only the state directory. Verify both roots
+        // on this very stream before a change or its preview. Two different
+        // configurations can even have the same model as their probe target.
+        let check_binding = match &request.action {
+            ClientAction::Models(command) => !matches!(
+                **command,
+                ModelCommand::Jobs { .. } | ModelCommand::Job { .. }
+            ),
+            ClientAction::Capacity(command) => {
+                matches!(
+                    **command,
+                    CapacityCommand::ProbeModel { .. } | CapacityCommand::CancelRun { .. }
+                )
+            }
+            _ => false,
+        };
+        if check_binding && let Err(error) = self.check_model_binding().await {
+            let RuntimeError::Remote(error) = error else {
+                return Err(error);
+            };
+            return Ok(ServerResponse {
+                version: request.version,
+                request_id: request.request_id,
+                result: Err(error),
+            });
+        }
         self.exchange_traced(request, crate::perf_trace::get())
             .await
     }

@@ -18,11 +18,8 @@ use std::{
 
 mod inventory;
 pub(crate) mod jobs;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod settings_transfer;
 pub(crate) use inventory::{Host, ModelState, Platform, inventory};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use settings_transfer::{Stage, stage_settings_model};
 
 pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
     storage::model_name(entry)

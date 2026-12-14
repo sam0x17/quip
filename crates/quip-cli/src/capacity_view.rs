@@ -743,7 +743,7 @@ fn health_markers(status: &CapacityStatus) -> String {
 
 /// The status commands and the probe follower describe the same request.
 pub(crate) fn running(run: &CapacityRun) -> String {
-    let mut text = format!("probe {}", step_text(run));
+    let mut text = format!("probe {}", step_text(run, 0));
     if run.phase == CapacityPhase::Measuring
         && let Some(notice) = run.progress.as_ref().and_then(|p| p.notice.as_deref())
     {
@@ -754,13 +754,22 @@ pub(crate) fn running(run: &CapacityRun) -> String {
 }
 
 /// Steps can repeat, so only show a percentage for a measured prompt.
-pub(crate) fn step_text(run: &CapacityRun) -> String {
+/// Only a spinner waiting for a new poll ages the previous status.
+pub(crate) fn step_text(run: &CapacityRun, age: u64) -> String {
     let mut text = phase_label(run.phase).to_owned();
-    if let Some(progress) = run
+    let elapsed = (run.updated_at.saturating_sub(run.started_at) / 1_000).saturating_add(age);
+    if age >= quip_tui::PROBE_QUIET_SECONDS {
+        return format!("waiting for a daemon update, {} elapsed", clock(elapsed));
+    }
+    let progress = run
         .progress
         .as_ref()
-        .filter(|_| run.phase == CapacityPhase::Measuring)
-    {
+        .filter(|_| run.phase == CapacityPhase::Measuring);
+    if let Some(progress) = progress {
+        let step_eta = progress
+            .eta_seconds
+            .and_then(|seconds| seconds.checked_sub(age))
+            .filter(|seconds| *seconds > 0);
         let mut detail = progress.detail.chars();
         if let Some(first) = detail.next() {
             text = first.to_lowercase().chain(detail).collect();
@@ -781,22 +790,22 @@ pub(crate) fn step_text(run: &CapacityRun) -> String {
                     grouped(input.processed),
                     grouped(input.total)
                 ));
-                if input.last_update_seconds >= 15 {
-                    text.push_str(&format!(
-                        ", no new tokens for {}",
-                        clock(input.last_update_seconds)
-                    ));
-                } else if let Some(eta) = progress.eta_seconds {
+                let quiet = input.last_update_seconds.saturating_add(age);
+                if quiet >= quip_tui::PROBE_QUIET_SECONDS {
+                    text.push_str(&format!(", no new tokens for {}", clock(quiet)));
+                } else if let Some(eta) = step_eta {
                     text.push_str(&format!(", prompt ETA {}", clock(eta)));
                 }
             }
-        } else if let Some(eta) = progress.eta_seconds {
+        } else if let Some(eta) = step_eta {
             text.push_str(&format!(", step ETA {}", clock(eta)));
         }
     }
-    let elapsed = run.updated_at.saturating_sub(run.started_at) / 1_000;
     if elapsed > 0 {
         text.push_str(&format!(", {} elapsed", clock(elapsed)));
+    }
+    if let Some(eta) = progress.and_then(|p| quip_tui::probe_eta_text(p, age)) {
+        text.push_str(&format!(" · Probe {eta}"));
     }
     text
 }
@@ -1065,6 +1074,7 @@ pub(crate) mod tests {
         use quip_types::{CapacityProgress, CapacitySummary, EngineBackend};
         let measured = CapacityStatus {
             backend: EngineBackend::Omlx,
+            probe_model: None,
             current: Some(CapacitySummary {
                 context_tokens: 589_824,
                 instances: 1,
@@ -1136,6 +1146,10 @@ pub(crate) mod tests {
                     steps: 5,
                     detail: "Validating 589,824 tokens".into(),
                     eta_seconds: Some(102),
+                    probe_eta: Some(quip_types::CapacityProbeEta {
+                        seconds: 540,
+                        with_retries_seconds: 1560,
+                    }),
                     prefill: Some(quip_types::CapacityPrefill {
                         processed: 147_456,
                         total: 589_824,
@@ -1153,7 +1167,8 @@ pub(crate) mod tests {
         };
         assert_eq!(
             status_line(Some(&running), None).unwrap(),
-            "Capacity: probe validating 589,824 tokens, prompt 25% (147,456/589,824 tokens), prompt ETA 1:42"
+            "Capacity: probe validating 589,824 tokens, prompt 25% (147,456/589,824 tokens), \
+             prompt ETA 1:42 · Probe ~9m · ~26m with retries"
         );
         // Without an answer from the daemon, the saved settings and
         // receipts give the line.
@@ -1232,6 +1247,7 @@ pub(crate) mod tests {
         use quip_types::{CapacitySummary, EngineBackend};
         let split = CapacityStatus {
             backend: EngineBackend::LlamaCpp,
+            probe_model: None,
             current: Some(CapacitySummary {
                 context_tokens: 765_952,
                 instances: 1,

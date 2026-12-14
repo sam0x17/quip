@@ -12,10 +12,33 @@ fn answer(
     Box::new(reply)
 }
 
-/// A service that answers the requests of every connection, in the order
-/// they arrive, from `answers`, and reports each request with the number
+fn lifecycle(paths: &RuntimePaths) -> ServerResult {
+    ServerResult::Lifecycle(LifecycleStatus {
+        identity: DaemonIdentity {
+            instance_id: CommandId::new(),
+            pid: std::process::id(),
+            state_dir: paths.state.canonicalize().unwrap(),
+            config_dir: paths.config.canonicalize().unwrap(),
+            executable: "/fixture/quip".into(),
+            service_id: None,
+        },
+        generation: 0,
+        admission_open: true,
+        operation: None,
+        settings: None,
+        goals_paused_at_startup: 0,
+    })
+}
+
+/// A service that answers the model requests of every connection, in the order
+/// they arrive, from `answers`, and reports each model request with the number
 /// of its connection. A request with no answer left closes its connection.
 fn serve_models(listener: UnixListener, answers: Vec<Answer>) -> Seen {
+    let address = listener.local_addr().unwrap();
+    let state = address.as_pathname().unwrap().parent().unwrap();
+    let paths = RuntimePaths::new(state, state.join("config")).unwrap();
+    std::fs::create_dir(&paths.config).unwrap();
+    let status = lifecycle(&paths);
     let (seen, requests) = mpsc::unbounded_channel();
     let answers = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::from(answers)));
     tokio::spawn(async move {
@@ -24,6 +47,7 @@ fn serve_models(listener: UnixListener, answers: Vec<Answer>) -> Seen {
                 return;
             };
             let (seen, answers) = (seen.clone(), answers.clone());
+            let status = status.clone();
             tokio::spawn(async move {
                 let mut stream = BufReader::new(socket);
                 loop {
@@ -32,6 +56,13 @@ fn serve_models(listener: UnixListener, answers: Vec<Answer>) -> Seen {
                         return;
                     }
                     let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                    if matches!(
+                        request.action,
+                        ClientAction::Lifecycle(LifecycleCommand::Inspect)
+                    ) {
+                        reply(&mut stream, &request, status.clone()).await;
+                        continue;
+                    }
                     let _ = seen.send((connection, request.action.clone()));
                     let Some(answer) = answers.lock().unwrap().pop_front() else {
                         return;
@@ -130,6 +161,72 @@ fn model_updates(rx: &mut mpsc::Receiver<Update>) -> Vec<ModelJobsUpdate> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn wrong_config_blocks_model_changes_and_measurement_but_still_lists_jobs() {
+    let (_directory, mut paths, listener) = fixture();
+    paths.config = paths.state.join("another config");
+    std::fs::create_dir(&paths.config).unwrap();
+    let mut seen = serve_models(listener, vec![expect_jobs(None, jobs_reply(1, vec![]))]);
+    let (mut worker, mut rx) = model_worker(paths);
+    worker.model_jobs(ModelJobs::Check).await;
+    assert_eq!(model_updates(&mut rx), [ModelJobsUpdate::Jobs(vec![])]);
+    let install = ModelJobs::Install(
+        ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: "qwen4-standard".into(),
+        },
+        None,
+    );
+    let job = ModelJobId::new();
+    for request in [install, ModelJobs::Resume(job), ModelJobs::Cancel(job)] {
+        worker.model_jobs(request.clone()).await;
+        let update = tokio::time::timeout(Duration::from_secs(5), next_model_update(&mut rx))
+            .await
+            .unwrap();
+        let reason = match (request, update) {
+            (ModelJobs::Install(..), ModelJobsUpdate::InstallFailed { reason, .. })
+            | (
+                ModelJobs::Resume(_),
+                ModelJobsUpdate::ResumeFailed {
+                    reason,
+                    away: false,
+                },
+            )
+            | (
+                ModelJobs::Cancel(_),
+                ModelJobsUpdate::CancelFailed {
+                    reason,
+                    away: false,
+                },
+            ) => reason,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(reason.contains("state and config directories"), "{reason}");
+    }
+    worker.model_jobs.age_pending(AFTER_SLOW);
+    worker.poll_model_jobs().await;
+    assert!(model_updates(&mut rx).is_empty());
+
+    for command in [
+        CapacityCommand::ProbeModel {
+            model: "qwen4-standard".into(),
+            request: Default::default(),
+        },
+        CapacityCommand::CancelRun {
+            model: "qwen4-standard".into(),
+            run_id: "r1".into(),
+        },
+    ] {
+        worker.capacity(command, true).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::Capacity { status: Err(reason), requested: true, .. })
+                if reason.contains("state and config directories")
+        ));
+    }
+    assert_eq!(drain_requests(&mut seen).len(), 1);
 }
 
 async fn next_model_update(rx: &mut mpsc::Receiver<Update>) -> ModelJobsUpdate {
@@ -242,7 +339,9 @@ async fn an_older_service_is_a_state_and_is_not_read_again() {
         );
         assert_eq!(worker.model_jobs.interval(), None);
 
-        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        worker
+            .model_jobs(ModelJobs::Install(request.clone(), None))
+            .await;
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::Older {
@@ -255,7 +354,9 @@ async fn an_older_service_is_a_state_and_is_not_read_again() {
 
         // A build older than this client may have model jobs, so its
         // state names only the older build.
-        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        worker
+            .model_jobs(ModelJobs::Install(request.clone(), None))
+            .await;
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::Older {
@@ -265,6 +366,59 @@ async fn an_older_service_is_a_state_and_is_not_read_again() {
         );
         assert!(!older_service_note().contains("quip model download"));
         assert_eq!(drain_requests(&mut seen).len(), 3);
+    })
+    .await
+    .unwrap();
+}
+
+/// A guarded retry stays guarded across restart waits. An old service
+/// cannot turn it into a fresh install at the current configured location.
+#[tokio::test]
+async fn a_retry_is_never_downgraded_to_an_ordinary_install() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let request = ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: "qwen4-standard".into(),
+        };
+        let previous = ModelJobId::new();
+        let destination = PathBuf::from("/Local Models/qwen4-standard");
+        let mut seen = serve_models(
+            listener,
+            vec![
+                answer(|_| {
+                    Err(ProtocolError::new(
+                        ErrorCode::Busy,
+                        SHUTDOWN_ADMISSION_CLOSED,
+                    ))
+                }),
+                answer(|_| unread()),
+            ],
+        );
+        let (mut worker, mut rx) = model_worker(paths);
+        worker
+            .model_jobs(ModelJobs::Install(
+                request.clone(),
+                Some((previous, destination.clone())),
+            ))
+            .await;
+        worker.model_jobs.age_pending(AFTER_SLOW);
+        worker.poll_model_jobs().await;
+        assert!(matches!(
+            model_updates(&mut rx).last(),
+            Some(ModelJobsUpdate::InstallFailed { reason, .. })
+                if reason.contains("previous download location")
+        ));
+        let requests = drain_requests(&mut seen);
+        assert_eq!(requests.len(), 2);
+        let expected = ModelCommand::RetryInstall {
+            request,
+            job: previous,
+            destination,
+        };
+        for (_, action) in requests {
+            assert!(matches!(action, ClientAction::Models(command) if *command == expected));
+        }
     })
     .await
     .unwrap();
@@ -294,7 +448,9 @@ async fn an_install_waits_for_a_restarting_service_with_the_same_command() {
             ],
         );
         let (mut worker, mut rx) = model_worker(paths);
-        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        worker
+            .model_jobs(ModelJobs::Install(request.clone(), None))
+            .await;
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::Away(Some(
@@ -407,7 +563,9 @@ async fn a_forgotten_install_is_not_sent_again() {
             model: "qwen4-standard".into(),
         };
         let (mut worker, mut rx) = model_worker(paths);
-        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        worker
+            .model_jobs(ModelJobs::Install(request.clone(), None))
+            .await;
         let updates = model_updates(&mut rx);
         assert!(
             matches!(
@@ -488,7 +646,9 @@ async fn an_install_waiting_for_the_service_ends_while_the_chat_cannot_refresh()
         ));
         let mut seen = serve_models(listener, vec![expect_install(&request, draining)]);
         let (mut worker, mut rx) = model_worker(paths.clone());
-        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        worker
+            .model_jobs(ModelJobs::Install(request.clone(), None))
+            .await;
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::Away(Some(
@@ -567,8 +727,12 @@ async fn installs_of_two_models_wait_on_their_own() {
             ],
         );
         let (mut worker, mut rx) = model_worker(paths);
-        worker.model_jobs(ModelJobs::Install(first.clone())).await;
-        worker.model_jobs(ModelJobs::Install(second.clone())).await;
+        worker
+            .model_jobs(ModelJobs::Install(first.clone(), None))
+            .await;
+        worker
+            .model_jobs(ModelJobs::Install(second.clone(), None))
+            .await;
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::Away(Some(
@@ -625,7 +789,9 @@ async fn forgetting_an_answered_install_stops_its_job() {
             ],
         );
         let (mut worker, mut rx) = model_worker(paths);
-        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        worker
+            .model_jobs(ModelJobs::Install(request.clone(), None))
+            .await;
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::Job(Box::new(queued))]
@@ -691,7 +857,9 @@ async fn forgetting_an_unanswered_install_stops_the_job_it_made() {
             ],
         );
         let (mut worker, mut rx) = model_worker(paths);
-        worker.model_jobs(ModelJobs::Install(request.clone())).await;
+        worker
+            .model_jobs(ModelJobs::Install(request.clone(), None))
+            .await;
         model_updates(&mut rx);
         worker
             .model_jobs(ModelJobs::Forget(request.command_id))
@@ -748,8 +916,8 @@ async fn a_refused_read_after_a_reconnect_waits_for_its_turn() {
     .unwrap();
 }
 
-/// A paused job changes only when someone resumes it, so it is read at the
-/// idle pace. A resume answers on the worker's connection with the job
+/// A paused job is read once a second on screen and at the idle pace in
+/// the background. A resume answers on the worker's connection with the job
 /// queued again, which is followed; a service from before pausing refuses
 /// it unread, which is a note on the screen, not an error.
 #[tokio::test]
@@ -794,6 +962,11 @@ async fn a_paused_job_is_read_slowly_and_a_resume_queues_it() {
         );
         assert_eq!(worker.model_jobs.interval(), Some(Duration::from_secs(30)));
 
+        worker.model_jobs(ModelJobs::Watch(true)).await;
+        assert_eq!(worker.model_jobs.interval(), Some(Duration::from_secs(1)));
+        worker.model_jobs(ModelJobs::Watch(false)).await;
+        assert_eq!(worker.model_jobs.interval(), Some(Duration::from_secs(30)));
+
         worker.model_jobs(ModelJobs::Resume(id)).await;
         assert_eq!(
             model_updates(&mut rx),
@@ -817,3 +990,6 @@ async fn a_paused_job_is_read_slowly_and_a_resume_queues_it() {
     .await
     .unwrap();
 }
+
+#[path = "models_removal_tests.rs"]
+mod removal;

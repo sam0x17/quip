@@ -86,6 +86,7 @@ async fn a_daemon_without_a_managed_engine_answers_capacity_requests() {
         *status,
         CapacityStatus {
             backend: EngineBackend::None,
+            probe_model: None,
             current: None,
             run: None,
             work: None,

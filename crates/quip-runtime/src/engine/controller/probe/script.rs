@@ -207,6 +207,7 @@ impl Measurement for ScriptedMeasurement {
             steps: 2,
             detail: "scripted measurement".into(),
             eta: None,
+            estimate: None,
             notice: None,
         });
         self.script.engine.send_replace(Some(pid));

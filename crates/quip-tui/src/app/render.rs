@@ -104,6 +104,10 @@ pub(super) struct TranscriptView {
     composer_dock: Option<(u16, u16)>,
     /// The frame drew the editor taking keys: no dialog, picker or focus replaced it.
     pub editor_keys: bool,
+    /// First row of a complete privacy panel in the composed document.
+    pub notice_start: Option<usize>,
+    /// First row of the complete removal confirmation, before inline clipping.
+    pub removal_start: Option<usize>,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -482,7 +486,7 @@ impl App {
         let prompt = match (&self.directory_prompt, &self.import_prompt) {
             (Some(prompt), _) => Some(prompt.rows(width, &self.keymap)),
             (None, Some(prompt)) => Some(prompt.rows(width, &self.keymap)),
-            (None, None) => None,
+            (None, None) => self.removal_rows(width, height, document.len() + 1),
         };
         if let Some(rows) = prompt {
             let mut dock = vec![Line::raw("")];
@@ -529,7 +533,10 @@ impl App {
         }
         // An install screen draws over `/model`, which shows again when it
         // closes.
-        if let Some(body) = self.install_rows(width, height.saturating_sub(5)) {
+        if let Some((body, complete)) = self.install_frame(width, height.saturating_sub(5)) {
+            if complete && self.search.is_none() && self.flashes.is_empty() {
+                self.view.notice_start = Some(document.len() + 2);
+            }
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(
@@ -1044,6 +1051,10 @@ impl App {
     /// `first_visible`. After the document shrinks the screen shows fewer
     /// than `height - 1` of its rows, and the rest are in scrollback.
     pub(super) fn inline_drawn(&mut self, width: u16, first_visible: usize) {
+        // A shrink can leave more rows in scrollback than the size implies.
+        for start in [&mut self.view.notice_start, &mut self.view.removal_start] {
+            *start = start.filter(|row| *row >= first_visible);
+        }
         let end = self.view.shown.end;
         self.view.shown = first_visible.clamp(self.view.shown.start, end)..end;
         self.logo_visible &= self.logo_in_view(width, first_visible);

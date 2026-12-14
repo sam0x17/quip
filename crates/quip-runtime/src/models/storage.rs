@@ -42,6 +42,8 @@ pub enum StorageError {
     Io(#[from] io::Error),
     #[error("model destination overlaps the location for {0}")]
     Overlap(&'static str),
+    #[error("the download location changed or is unavailable")]
+    Changed,
 }
 
 /// The name of `entry` on this operating system.
@@ -73,6 +75,18 @@ pub fn model_destination(
     model: &CatalogEntry,
     override_path: Option<&Path>,
 ) -> Result<(PathBuf, Settings), StorageError> {
+    resolve_destination(store, config, model, override_path, None)
+}
+
+/// A service retry must use the same configured copy as the reviewed
+/// job. Check the location before creating a directory or using any files.
+pub(super) fn resolve_destination(
+    store: &SettingsStore,
+    config: &Path,
+    model: &CatalogEntry,
+    override_path: Option<&Path>,
+    expected: Option<&Path>,
+) -> Result<(PathBuf, Settings), StorageError> {
     if override_path.is_some_and(|path| !path.is_absolute()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -96,12 +110,20 @@ pub fn model_destination(
             Some(path) => path.to_owned(),
             None => settings.model_storage.destination(config, model.id)?,
         };
+        if let Some(expected) = expected
+            && fs::canonicalize(&selected).ok().as_deref() != Some(expected)
+        {
+            return Err(StorageError::Changed);
+        }
         check_model_destination(&settings, config, model.id, &selected)?;
 
         let selected = match platform_weights::verified_model_path(config, model.id, &selected) {
             Ok(verified) => verified,
             Err(_) => prepare_destination(&selected)?,
         };
+        if expected.is_some_and(|expected| selected != expected) {
+            return Err(StorageError::Changed);
+        }
         if override_path.is_none()
             || settings.model_storage.locations.get(model.id) == Some(&selected)
         {

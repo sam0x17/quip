@@ -21,6 +21,7 @@ mod markdown;
 mod network;
 mod palette;
 pub mod presentation;
+mod probe_eta;
 mod row_source;
 pub mod settings;
 mod terminal;
@@ -31,6 +32,7 @@ mod transcript;
 pub mod update_prompt;
 
 pub use agent_lines::resume_badges;
+pub use probe_eta::{PROBE_QUIET_SECONDS, probe_eta_text};
 pub use theme::setting::parse_use_theme;
 
 use quip_runtime::{RuntimePaths, chat_setup::PreparedSetup};

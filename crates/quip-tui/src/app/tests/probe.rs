@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::settings::InstancesCheck;
+use quip_types::CapacityProbeEta;
 
 const GENERATION: &str = "0193a0b0-0000-7000-8000-00000000000a";
 
@@ -26,6 +27,7 @@ fn summary(tokens: u64, measured: bool) -> CapacitySummary {
 fn status(run: Option<CapacityRun>) -> CapacityStatus {
     CapacityStatus {
         backend: EngineBackend::Omlx,
+        probe_model: None,
         current: Some(summary(262_144, false)),
         run,
         work: Some(CapacityWork {
@@ -56,6 +58,7 @@ fn run(phase: CapacityPhase, step: u32) -> CapacityRun {
             steps: 6,
             detail: "Validating 524,288 tokens".into(),
             eta_seconds: Some(102),
+            probe_eta: None,
             prefill: None,
             notice: None,
         }),
@@ -354,6 +357,67 @@ fn probe_progress_cancels_with_c_and_escape_keeps_the_footer_segment() {
 }
 
 #[test]
+fn probe_estimates_age_once_between_polls_even_without_a_step_timer() {
+    let mut app = attached();
+    let (actions, _messages) = mpsc::channel(8);
+    app.command("/probe status", &actions);
+    let mut current = run(CapacityPhase::Measuring, 6);
+    current.updated_at = current.started_at + 740_000;
+    let step = current.progress.as_mut().unwrap();
+    step.eta_seconds = None;
+    step.probe_eta = Some(CapacityProbeEta {
+        seconds: 10,
+        with_retries_seconds: 45,
+    });
+    let set_clock = |app: &mut App, age| {
+        app.clock = super::super::render::Clock::Fixed {
+            since_start: Duration::from_secs(age),
+            now_ms: app.clock.now_ms(),
+        };
+    };
+    set_clock(&mut app, 0);
+    capacity(&mut app, status(Some(current.clone())));
+    set_clock(&mut app, 5);
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(screen.contains("Probe ~5s · ~40s with retries"), "{screen}");
+    assert!(
+        screen.contains("• probe ~5s · ~40s with retries · 12:25 elapsed"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Step ETA"), "{screen}");
+
+    set_clock(&mut app, 10);
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        screen.contains("Elapsed 12:30")
+            && !screen.to_ascii_lowercase().contains("probe ~")
+            && !screen.contains("with retries"),
+        "{screen}"
+    );
+
+    let step = current.progress.as_mut().unwrap();
+    step.eta_seconds = Some(102);
+    step.probe_eta = Some(CapacityProbeEta {
+        seconds: 120,
+        with_retries_seconds: 120,
+    });
+    capacity(&mut app, status(Some(current.clone())));
+    let screen = drawn_screen(&mut app, 36, 24);
+    assert!(
+        screen.contains("Step ETA 1:42") && screen.contains("Probe ~2m"),
+        "{screen}"
+    );
+    assert!(!screen.contains("with retries"), "{screen}");
+    current.phase = CapacityPhase::Restoring;
+    capacity(&mut app, status(Some(current)));
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        !screen.contains("~2m") && !screen.contains("Step ETA"),
+        "{screen}"
+    );
+}
+
+#[test]
 fn the_last_probe_step_tracks_the_current_prompt_and_stops_showing_a_stale_estimate() {
     let mut app = attached();
     let (actions, _messages) = mpsc::channel(8);
@@ -365,7 +429,12 @@ fn the_last_probe_step_tracks_the_current_prompt_and_stops_showing_a_stale_estim
         total: 524_288,
         last_update_seconds: 1,
     };
-    last.progress.as_mut().unwrap().prefill = Some(input);
+    let progress = last.progress.as_mut().unwrap();
+    progress.prefill = Some(input);
+    progress.probe_eta = Some(CapacityProbeEta {
+        seconds: 540,
+        with_retries_seconds: 1560,
+    });
     capacity(&mut app, status(Some(last.clone())));
     let screen = drawn_screen(&mut app, 110, 40);
     assert!(
@@ -376,7 +445,11 @@ fn the_last_probe_step_tracks_the_current_prompt_and_stops_showing_a_stale_estim
         screen.contains("Elapsed 19:32 · Prompt ETA 1:42"),
         "{screen}"
     );
-    assert!(screen.contains("• probe prompt 25% · ETA 1:42"), "{screen}");
+    assert!(screen.contains("Probe ~9m · ~26m with retries"), "{screen}");
+    assert!(
+        screen.contains("• probe ~9m · ~26m with retries · prompt 25% · ETA 1:42"),
+        "{screen}"
+    );
 
     // A dropped connection is different from a responding engine whose
     // input counters have stalled. No new status has arrived.
@@ -390,25 +463,41 @@ fn the_last_probe_step_tracks_the_current_prompt_and_stops_showing_a_stale_estim
     assert!(screen.contains("probe · waiting for update"), "{screen}");
     assert!(screen.contains("Elapsed 19:50"), "{screen}");
     assert!(
-        !screen.contains("ETA") && !screen.contains("No new tokens"),
+        !screen.contains("ETA") && !screen.contains("~9m") && !screen.contains("No new tokens"),
         "{screen}"
     );
     capacity(&mut app, status(Some(last.clone())));
     let screen = drawn_screen(&mut app, 110, 40);
     assert!(
-        screen.contains("Prompt ETA 1:42") && !screen.contains("waiting for update"),
+        screen.contains("Prompt ETA 1:42")
+            && screen.contains("Probe ~9m")
+            && !screen.contains("waiting for update"),
         "{screen}"
     );
 
-    input.last_update_seconds = 15;
-    last.updated_at += 14_000;
+    input.last_update_seconds = 14;
+    last.updated_at += 13_000;
     last.progress.as_mut().unwrap().prefill = Some(input);
     capacity(&mut app, status(Some(last.clone())));
+    app.clock = super::super::render::Clock::Fixed {
+        since_start: start + Duration::from_secs(19),
+        now_ms: app.clock.now_ms(),
+    };
     let screen = drawn_screen(&mut app, 36, 40);
     assert!(screen.contains("No new tokens for 0:15"), "{screen}");
-    assert!(!screen.contains("ETA"), "{screen}");
+    assert!(
+        !screen.contains("ETA") && !screen.contains("~9m"),
+        "{screen}"
+    );
+    assert!(
+        app.probe
+            .footer(app.clock.since(app.started))
+            .unwrap()
+            .contains("last update 0:15 ago")
+    );
 
     input.processed = input.total;
+    input.last_update_seconds = 0;
     last.progress.as_mut().unwrap().prefill = Some(input);
     capacity(&mut app, status(Some(last.clone())));
     let screen = drawn_screen(&mut app, 110, 40);
@@ -417,7 +506,10 @@ fn the_last_probe_step_tracks_the_current_prompt_and_stops_showing_a_stale_estim
         "{screen}"
     );
     assert!(
-        !screen.contains("100%") && !screen.contains("ETA") && !screen.contains("No new tokens"),
+        !screen.contains("100%")
+            && !screen.contains("ETA")
+            && !screen.contains("~9m")
+            && !screen.contains("No new tokens"),
         "{screen}"
     );
 
@@ -1088,9 +1180,13 @@ fn startup_after_the_banner_was_dismissed_stays_quiet_unless_the_chat_compacts()
 /// where to change it.
 #[test]
 fn the_context_row_names_an_unmeasured_ceiling_and_offers_a_re_probe() {
+    use crate::app::models::tests::{curated, managed_state};
     let mut app = attached();
-    capacity(&mut app, status(None));
-    let mut state = model_state(&app);
+    let mut state = managed_state(&app);
+    let mut plan = status(None);
+    plan.probe_model = Some(state.display.model.clone());
+    capacity(&mut app, plan);
+    app.set_model_catalog(Some(curated(crate::settings::CatalogModelState::Installed)));
     state.context_reason =
         "conservative automatic limit; not measured on this host; configured 1,048,576".into();
     chat_model_update(&mut app, &state, None);
@@ -1140,6 +1236,120 @@ fn the_context_row_names_an_unmeasured_ceiling_and_offers_a_re_probe() {
     press(&mut app, &actions, KeyCode::Char('p'));
     assert!(app.probe.modal.is_none());
     assert!(sent(&mut messages).is_empty());
+}
+
+#[test]
+fn a_hot_default_waits_for_the_engine_probe_target_to_catch_up() {
+    use crate::app::models::tests::{curated, installed_state};
+    use crate::settings::{CatalogModelState, ModelCatalog};
+    let mut app = attached();
+    let state = installed_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let ModelCatalog::Managed(mut catalog) = curated(CatalogModelState::Installed) else {
+        unreachable!()
+    };
+    catalog.models[0].install.configured = false;
+    catalog.models[1].install.configured = true;
+    app.set_model_catalog(Some(ModelCatalog::Managed(catalog)));
+    let (actions, mut messages) = mpsc::channel(16);
+    app.command("/model", &actions);
+    press(&mut app, &actions, KeyCode::Up);
+    let mut old = status(None);
+    old.probe_model = Some("qwen4-abliterated".into());
+    capacity(&mut app, old.clone());
+    // The old engine target is no longer the saved default.
+    press(&mut app, &actions, KeyCode::Char('p'));
+    assert!(app.probe.modal.is_none());
+    for code in [KeyCode::Down, KeyCode::Down, KeyCode::Tab, KeyCode::Tab] {
+        press(&mut app, &actions, code);
+    }
+    assert!(panel_text(&app, 110).contains("quip restart"));
+    // The new default is not the probe target. Older replies cannot
+    // establish the target either.
+    for reply in [old.clone(), status(None)] {
+        capacity(&mut app, reply);
+        assert!(!panel_text(&app, 110).contains("p re-probe"));
+        press(&mut app, &actions, KeyCode::Char('p'));
+        assert!(app.probe.modal.is_none());
+        assert!(sent(&mut messages).is_empty());
+    }
+
+    // A restart gives the engine the new plan. A second replacement
+    // must invalidate an already open plan without retargeting it.
+    let mut new = status(None);
+    new.probe_model = Some("qwen4-standard".into());
+    for replace in [true, false] {
+        capacity(&mut app, new.clone());
+        assert!(panel_text(&app, 110).contains("p re-probe"));
+        press(&mut app, &actions, KeyCode::Char('p'));
+        assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+        assert!(drawn_screen(&mut app, 110, 40).contains("Model: qwen4-standard"));
+        if replace {
+            capacity(&mut app, old.clone());
+            assert!(app.probe.modal.is_none());
+            assert!(sent(&mut messages).is_empty());
+        }
+    }
+    press(&mut app, &actions, KeyCode::Enter);
+    assert_eq!(
+        sent(&mut messages),
+        [CapacityCommand::ProbeModel {
+            model: "qwen4-standard".into(),
+            request: CapacityProbeRequest::default(),
+        }]
+    );
+}
+
+#[test]
+fn a_replacement_probe_of_the_same_model_cannot_inherit_the_cancel_key() {
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    let model = "qwen4-standard";
+    let mut active = status(Some(run(CapacityPhase::Measuring, 1)));
+    active.probe_model = Some(model.into());
+    capacity(&mut app, active.clone());
+    app.probe.model_plan(model.into());
+    app.send_probe_requests(&actions);
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    capacity(&mut app, active.clone());
+    assert!(app.probe.modal.is_some());
+    active.run.as_mut().unwrap().run_id = "r2".into();
+    capacity(&mut app, active);
+    assert!(app.probe.modal.is_none());
+    press(&mut app, &actions, KeyCode::Char('c'));
+    assert!(sent(&mut messages).is_empty());
+}
+
+#[test]
+fn a_model_probe_does_not_follow_another_models_run_after_reconnection() {
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    let model = "qwen4-standard";
+    let mut plan = status(None);
+    plan.probe_model = Some(model.into());
+    capacity(&mut app, plan.clone());
+    app.probe.model_plan(model.into());
+    app.send_probe_requests(&actions);
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    plan.run = Some(run(CapacityPhase::Measuring, 1));
+    capacity(&mut app, plan);
+    assert!(app.probe.modal.is_some());
+
+    // The daemon could replace a run before the next status reaches us.
+    press(&mut app, &actions, KeyCode::Char('c'));
+    assert_eq!(
+        sent(&mut messages),
+        [CapacityCommand::CancelRun {
+            model: "qwen4-standard".into(),
+            run_id: "r1".into()
+        }]
+    );
+    let mut replacement = status(Some(run(CapacityPhase::Measuring, 2)));
+    replacement.probe_model = Some("qwen4-abliterated".into());
+    capacity(&mut app, replacement);
+    assert!(app.probe.modal.is_none());
+    press(&mut app, &actions, KeyCode::Char('c'));
+    assert!(!sent(&mut messages).contains(&CapacityCommand::Cancel));
 }
 
 /// While a probe runs, the context row reads `probing…` and cannot change;
@@ -1473,6 +1683,10 @@ fn a_probe_retry_keeps_the_current_prompt_and_the_previous_limit_distinct() {
     let mut current = run(CapacityPhase::Measuring, 6);
     let step = current.progress.as_mut().unwrap();
     step.notice = Some("Attempt 3 · Memory limit reached at 876,544 tokens".into());
+    step.probe_eta = Some(CapacityProbeEta {
+        seconds: 540,
+        with_retries_seconds: 1560,
+    });
     step.prefill = Some(quip_types::CapacityPrefill {
         processed: 131_072,
         total: 524_288,
@@ -1485,6 +1699,7 @@ fn a_probe_retry_keeps_the_current_prompt_and_the_previous_limit_distinct() {
             "Validating 524,288",
             "Prompt 25%",
             "Prompt ETA 1:42",
+            "Probe ~9m · ~26m with retries",
             "Attempt 3",
             "Memory limit reached",
             "876,544",

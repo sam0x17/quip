@@ -8,6 +8,8 @@
 //! [`crate::engine::omlx::OmlxOracle`] and
 //! [`crate::engine::llama::LlamaOracle`] through a [`RecallSession`].
 
+mod estimate;
+pub use estimate::ProbeEstimate;
 mod linux;
 #[cfg(test)]
 pub(crate) use linux::check_full_window_memory;
@@ -440,6 +442,8 @@ pub struct StepProgress {
     /// Initial step estimate, replaced during prefill by the estimated
     /// time left on the prompt at the latest counter update.
     pub eta: Option<Duration>,
+    /// Remaining probe work, independent of the active step's timer.
+    pub estimate: Option<ProbeEstimate>,
     /// A line the client shows once, such as what a cold load costs.
     pub notice: Option<String>,
 }

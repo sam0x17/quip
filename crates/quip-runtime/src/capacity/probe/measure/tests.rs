@@ -557,6 +557,7 @@ fn q3() -> VramModel {
 }
 
 struct LinuxWorld {
+    check_stopping: Option<tokio::sync::watch::Receiver<ProbeProgress>>,
     script: LinuxScript,
     caches: Vec<crate::capacity::elastic::KvCache>,
     clock: Arc<ManualClock>,
@@ -715,6 +716,14 @@ impl ProbeEngines for Routers {
 
     async fn stop(&mut self) {
         let mut world = lock(&self.0);
+        if world.cancel.is_cancelled()
+            && let Some(updates) = world.check_stopping.take()
+        {
+            let status = updates.borrow();
+            assert_eq!(status.step.detail, "Stopping the probe engine");
+            assert!(status.step.eta.is_none() && status.step.estimate.is_none());
+            assert!(status.prefill.is_none());
+        }
         world.running = None;
         world.worker_vram = None;
         world.shares = None;
@@ -909,6 +918,7 @@ fn linux_probe(script: LinuxScript) -> LinuxProbe {
 fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
     let clock = Arc::new(ManualClock::at(Duration::from_secs(1_000)));
     let world = Arc::new(Mutex::new(LinuxWorld {
+        check_stopping: None,
         script: script.clone(),
         caches: Vec::new(),
         clock: Arc::clone(&clock),

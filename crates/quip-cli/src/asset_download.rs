@@ -69,7 +69,7 @@ impl<'a> ModelFetch<'a> {
     /// The fetch of `model` into `destination` that `settings` allow: from
     /// the model's pin on this platform, continuing from Pirate Face only
     /// when `pirate_face_fallback` is on. `quip model download`, `quip setup`
-    /// and `/settings` staging all build their fetch here, from the settings
+    /// and a terminal download in `/model` all build their fetch here, from the settings
     /// they loaded when the download starts.
     pub(crate) fn for_settings(
         settings: &Settings,

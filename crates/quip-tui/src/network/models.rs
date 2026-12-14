@@ -24,9 +24,9 @@
 //! may have started a job all the same: the service's answer, or the first
 //! list that shows a job it made, is stopped. A stop can take the service
 //! up to ten seconds, so it goes on a connection of its own. A resume of a
-//! paused job answers at once, on the worker's connection. A paused job
-//! does not count as running for the pace: nothing changes until someone
-//! resumes it. A service from before model jobs refuses the requests as
+//! paused job answers at once, on the worker's connection. A paused screen
+//! still checks once a second for a resume or cancel from another client.
+//! A service from before model jobs refuses the requests as
 //! unread, and one from before pausing refuses a resume so, which are
 //! states the app shows, never errors.
 
@@ -62,11 +62,19 @@ pub(crate) enum ModelJobs {
     /// Whether a progress screen shows, which reads a running job faster.
     Watch(bool),
     /// Start an install, or get the job a model already has.
-    Install(ModelInstallRequest),
+    /// A retry names the previous job and its reviewed location.
+    Install(ModelInstallRequest, Option<(ModelJobId, PathBuf)>),
     /// Stop a job; its files are kept.
     Cancel(ModelJobId),
     /// Put a paused job back in the queue.
     Resume(ModelJobId),
+    /// Read a plan, or apply exactly the plan approved by the user.
+    PreviewRemoval { request: CommandId, model: String },
+    ConfirmRemoval {
+        request: CommandId,
+        model: String,
+        revision: String,
+    },
     /// The user stopped an install before the service answered it: it is
     /// not sent again, and a job it started all the same is stopped.
     Forget(CommandId),
@@ -123,11 +131,13 @@ pub(super) struct Poll {
     answered: VecDeque<(CommandId, ModelJobId)>,
     /// What the app was last told of the service being away.
     away: Option<String>,
-    cancels: JoinSet<()>,
+    /// Cancels and removals run on separate connections.
+    controls: JoinSet<()>,
 }
 
 struct Pending {
     request: ModelInstallRequest,
+    retry: Option<(ModelJobId, PathBuf)>,
     /// When the app asked for it.
     since: Instant,
     /// When it was last sent.
@@ -167,7 +177,7 @@ impl Poll {
         if self.follow {
             return Some(if self.fast { FAST } else { SLOW });
         }
-        if !self.forgotten.is_empty() {
+        if self.fast || !self.forgotten.is_empty() {
             return Some(SLOW);
         }
         self.asked.then_some(IDLE)
@@ -276,7 +286,7 @@ impl Worker {
                 self.read_model_jobs().await;
             }
             ModelJobs::Watch(fast) => self.model_jobs.fast = fast,
-            ModelJobs::Install(request) => {
+            ModelJobs::Install(request, retry) => {
                 self.model_jobs.asked = true;
                 let command_id = request.command_id;
                 // One install per model waits: a new one for the same model
@@ -298,6 +308,7 @@ impl Worker {
                 };
                 pending.push(Pending {
                     request,
+                    retry,
                     since,
                     sent: None,
                     first_sent_ms: None,
@@ -306,6 +317,16 @@ impl Worker {
             }
             ModelJobs::Cancel(job) => self.cancel_model_job(job),
             ModelJobs::Resume(job) => self.resume_model_job(job).await,
+            ModelJobs::PreviewRemoval { request, model } => {
+                self.remove_model(request, ModelCommand::PreviewRemoval { model });
+            }
+            ModelJobs::ConfirmRemoval {
+                request,
+                model,
+                revision,
+            } => {
+                self.remove_model(request, ModelCommand::ConfirmRemoval { model, revision });
+            }
             ModelJobs::Forget(command_id) => self.forget_install(command_id),
         }
     }
@@ -344,7 +365,7 @@ impl Worker {
     /// each, or read the jobs when a read is due. The tick calls this
     /// whether or not the chat's refresh reached the service.
     pub(super) async fn poll_model_jobs(&mut self) {
-        while self.model_jobs.cancels.try_join_next().is_some() {}
+        while self.model_jobs.controls.try_join_next().is_some() {}
         if !self.model_jobs.pending.is_empty() {
             let due: Vec<CommandId> = self
                 .model_jobs
@@ -392,7 +413,9 @@ impl Worker {
                     ModelReply::Unchanged { .. } => {
                         self.model_jobs.forgotten_jobs(&[]);
                     }
-                    ModelReply::Job(_) | ModelReply::Removed { .. } => {}
+                    ModelReply::Job(_)
+                    | ModelReply::Removed { .. }
+                    | ModelReply::RemovalPreview(_) => {}
                 }
             }
             // A background read says nothing of an answer it cannot use.
@@ -441,13 +464,19 @@ impl Worker {
             .first_sent_ms
             .get_or_insert_with(|| quip_runtime::now_ms().saturating_sub(1_000));
         let (request, since) = (pending.request.clone(), pending.since);
-        let answer = self
-            .ask_within(
-                ClientAction::Models(Box::new(ModelCommand::Install(request.clone()))),
-                INSTALL_TIMEOUT,
-            )
-            .await;
         let model = request.model.clone();
+        let retry = pending.retry.is_some();
+        let command = match pending.retry.clone() {
+            Some((job, destination)) => ModelCommand::RetryInstall {
+                request,
+                job,
+                destination,
+            },
+            None => ModelCommand::Install(request),
+        };
+        let answer = self
+            .ask_within(ClientAction::Models(Box::new(command)), INSTALL_TIMEOUT)
+            .await;
         let settle = |poll: &mut Poll| {
             poll.pending
                 .retain(|pending| pending.request.command_id != command_id);
@@ -483,7 +512,13 @@ impl Worker {
             }
             Err(error) => {
                 let remote = matches!(error, TuiError::Runtime(RuntimeError::Remote(_)));
-                if let Some(state) = older(&error) {
+                if retry && older(&error).is_some() {
+                    settle(&mut self.model_jobs);
+                    ModelJobsUpdate::InstallFailed {
+                        model,
+                        reason: "This Quip service cannot check the previous download location. Run quip restart and reopen /model.".into(),
+                    }
+                } else if let Some(state) = older(&error) {
                     // No install of this service's can go through.
                     self.model_jobs.pending.clear();
                     self.model_jobs.older = true;
@@ -533,12 +568,12 @@ impl Worker {
     /// Stop `job` on a connection of its own; the job it ends in, or why
     /// it did not stop, arrives as an update.
     fn cancel_model_job(&mut self, job: ModelJobId) {
-        while self.model_jobs.cancels.try_join_next().is_some() {}
+        while self.model_jobs.controls.try_join_next().is_some() {}
         let paths = self.paths.clone();
         let updates = self.updates.clone();
         // The stopped job is read once it has stopped.
         self.model_jobs.follow = true;
-        self.model_jobs.cancels.spawn(async move {
+        self.model_jobs.controls.spawn(async move {
             let answer = async {
                 let mut client = connect(&paths).await?;
                 tokio::time::timeout(
@@ -583,6 +618,53 @@ impl Worker {
                 },
             };
             let _ = updates.send(Update::ModelJobs(update)).await;
+        });
+    }
+
+    /// Use a single exchange on a fresh connection. The service can still
+    /// finish a removal after a timeout, so never resend a confirmation.
+    fn remove_model(&mut self, request: CommandId, command: ModelCommand) {
+        let paths = self.paths.clone();
+        let updates = self.updates.clone();
+        self.model_jobs.controls.spawn(async move {
+            let confirming = matches!(command, ModelCommand::ConfirmRemoval { .. });
+            let answer = async {
+                let mut client = connect(&paths).await?;
+                exchange_within(
+                    &mut client,
+                    ClientAction::Models(Box::new(command)),
+                    Duration::from_secs(15),
+                )
+                .await
+            }
+            .await;
+            let result = match answer {
+                Ok(ServerResult::Models(reply)) => Ok(reply),
+                Err(TuiError::Runtime(RuntimeError::Remote(error))) => {
+                    if quip_runtime::refused_unread(&error)
+                        && !quip_runtime::refused_as_older(&error)
+                    {
+                        Err(
+                            "This Quip service cannot confirm model removal. Update Quip and run \
+                             quip restart."
+                                .into(),
+                        )
+                    } else {
+                        Err(refusal(&error))
+                    }
+                }
+                _ if confirming => Err(
+                    "The Quip service did not confirm removal. Check quip model list before \
+                     trying again."
+                        .into(),
+                ),
+                _ => Err(
+                    "The Quip service could not preview removal. Try again when the service is \
+                     ready."
+                        .into(),
+                ),
+            };
+            let _ = updates.send(Update::ModelRemoval { request, result }).await;
         });
     }
 

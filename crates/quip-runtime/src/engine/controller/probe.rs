@@ -99,6 +99,7 @@ pub(crate) struct ProbeHandle {
     flags: Arc<Flags>,
     /// The engine status when the probe started.
     engine: EngineStatus,
+    probe_model: String,
     before: Option<CapacitySummary>,
     auto_probe: AutoProbe,
     /// The daemon started the run by itself.
@@ -121,10 +122,16 @@ impl ProbeHandle {
                 "backend": "omlx", "inhibited": false, "affected_runs": []
             }))
             .unwrap(),
+            probe_model: request.target.profile.model.clone(),
             before: None,
             auto_probe: AutoProbe::Off,
             automatic: false,
         }
+    }
+
+    /// The server checks this on the same handle that receives cancellation.
+    pub fn matches_run(&self, model: &str, run_id: &str) -> bool {
+        self.probe_model == model && self.run_id == run_id
     }
 
     /// Cancel the probe for `stop`. The run ends through `Restoring` and
@@ -143,6 +150,7 @@ impl ProbeHandle {
         let progress = self.progress.borrow().clone();
         let now = std::time::Instant::now();
         let eta_seconds = progress.remaining_seconds(now);
+        let probe_eta = progress.probe_eta(now);
         let prefill = progress.prompt_status(now);
         let step = progress.step;
         CapacityRun {
@@ -157,6 +165,7 @@ impl ProbeHandle {
                 steps: step.steps,
                 detail: step.detail,
                 eta_seconds,
+                probe_eta,
                 prefill,
                 notice: step.notice,
             }),
@@ -191,6 +200,7 @@ impl ProbeHandle {
     pub fn capacity_status(&self) -> CapacityStatus {
         CapacityStatus {
             backend: self.engine.backend,
+            probe_model: Some(self.probe_model.clone()),
             current: self.before.clone(),
             run: Some(self.run()),
             work: None,
@@ -372,6 +382,7 @@ impl EngineController {
                 } else {
                     EngineBackend::None
                 },
+                probe_model: None,
                 current: None,
                 run: None,
                 work: None,
@@ -394,10 +405,17 @@ impl EngineController {
                 .is_some_and(|automatic| automatic.run_id == run.run_id);
             run
         });
+        // An idle alias can be withdrawn without restarting the generation.
+        // The plan then measures a different model from the original primary.
+        let model = match managed.plan.as_ref() {
+            EnginePlan::Omlx(plan) => plan.probe_model(),
+            EnginePlan::Llama(plan) => plan.installed().0.id,
+        };
         CapacityStatus {
             backend: managed.plan.backend(),
+            probe_model: Some(model.to_owned()),
             current: Some(summary(
-                &managed.routes.capacity().capacity,
+                managed.routes.capacity().of(model).0,
                 managed.plan.memory_mode(),
             )),
             run: run.map(ended_run),
@@ -523,6 +541,20 @@ impl EngineController {
         self.begin_run(paths, RunKind::Install(request), None).await
     }
 
+    pub(crate) async fn begin_model_probe(
+        self,
+        paths: &RuntimePaths,
+        model: String,
+        request: CapacityProbeRequest,
+    ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
+        self.begin_run(
+            paths,
+            RunKind::Measure(request),
+            Some(ProbeCheck::Model(model)),
+        )
+        .await
+    }
+
     pub(crate) async fn begin_saved_gpu_probe(
         self,
         paths: &RuntimePaths,
@@ -532,15 +564,19 @@ impl EngineController {
             scope: CapacityScope::ContextOnly,
             ..Default::default()
         };
-        self.begin_run(paths, RunKind::Measure(request), Some(saved))
-            .await
+        self.begin_run(
+            paths,
+            RunKind::Measure(request),
+            Some(ProbeCheck::Gpus(saved)),
+        )
+        .await
     }
 
     async fn begin_run(
         mut self,
         paths: &RuntimePaths,
         kind: RunKind,
-        saved: Option<crate::SettingsStamp>,
+        check: Option<ProbeCheck>,
     ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
         let trigger = match &kind {
             RunKind::Measure(request) => request.trigger,
@@ -581,8 +617,24 @@ impl EngineController {
         };
         // Check after taking the inventory. An editor can save a new choice
         // while the request is queued or the driver is still answering.
-        if let Some(saved) = saved
-            && !matches_saved_gpus(paths, &saved, &target.profile.model, gpus.as_deref())
+        if let Some(ProbeCheck::Model(model)) = &check
+            && (model != &target.profile.model
+                || !crate::SettingsStore::open(&paths.config)
+                    .and_then(|store| store.load())
+                    .is_ok_and(|snapshot| {
+                        snapshot.settings.execution.managed_model() == Some(model.as_str())
+                    }))
+        {
+            return Err(Box::new((
+                self,
+                protocol(
+                    ErrorCode::Conflict,
+                    "The saved default or the probe target could not be confirmed. Reopen /model to review the selection.",
+                ),
+            )));
+        }
+        if let Some(ProbeCheck::Gpus(saved)) = &check
+            && !matches_saved_gpus(paths, saved, &target.profile.model, gpus.as_deref())
         {
             return Err(Box::new((
                 self,
@@ -620,7 +672,7 @@ impl EngineController {
             },
         };
         let before = Some(summary(
-            &managed.routes.capacity().capacity,
+            managed.routes.capacity().of(&target.profile.model).0,
             managed.plan.memory_mode(),
         ));
         let routes = managed.routes.clone();
@@ -731,6 +783,7 @@ impl EngineController {
             progress: controller.progress(),
             flags,
             engine,
+            probe_model: probe_request.target.profile.model.clone(),
             before: before.clone(),
             auto_probe,
             automatic,
@@ -759,6 +812,12 @@ fn matches_saved_gpus(
     snapshot.stamp == *saved
         && matches!(snapshot.settings.execution, crate::ExecutionSettings::ManagedLlamaCpp(managed) if managed.model == model)
         && snapshot.settings.capacity.gpus == reading.choice
+}
+
+/// A choice the user confirmed before the daemon acquired the controller.
+enum ProbeCheck {
+    Model(String),
+    Gpus(crate::SettingsStamp),
 }
 
 /// What a run does once production has stopped.

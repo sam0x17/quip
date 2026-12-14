@@ -29,6 +29,13 @@ pub enum CapacityCommand {
     /// refuses the request as busy and names the running run, which
     /// [`CapacityCommand::Status`] reports.
     Start(CapacityProbeRequest),
+    /// Start only if the engine would probe the named saved default.
+    /// A separate command makes an older daemon refuse this request even
+    /// if the service changed after the client obtained its plan.
+    ProbeModel {
+        model: String,
+        request: CapacityProbeRequest,
+    },
     /// Measure the context for the GPU selection just saved in /settings.
     /// A separate command keeps an older daemon from silently measuring a
     /// different selection if another editor changed the file.
@@ -46,6 +53,9 @@ pub enum CapacityCommand {
     /// Cancel the running probe. Production comes back with the limits it
     /// had.
     Cancel,
+    /// Cancel only the run shown by a model picker. A delayed request
+    /// must never cancel a replacement run, even for the same model.
+    CancelRun { model: String, run_id: String },
     /// Apply a dry run's candidate receipt without measuring again, while
     /// it still matches the host and profile. It stops and relaunches
     /// production as a probe does and is reported as a run, and it is
@@ -335,6 +345,29 @@ pub struct CapacityPrefill {
     pub last_update_seconds: u64,
 }
 
+/// Estimated time left in the probe at the time of the status poll.
+/// Both scenarios include the active step. The longer one models likely
+/// retries, without promising a deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityProbeEta {
+    pub seconds: u64,
+    pub with_retries_seconds: u64,
+}
+
+impl CapacityProbeEta {
+    /// Age both estimates together between status polls. A missing or
+    /// expired estimate should never read as a completed probe.
+    pub fn remaining(self, age_seconds: u64) -> Option<Self> {
+        if self.seconds <= age_seconds || self.with_retries_seconds < self.seconds {
+            return None;
+        }
+        Some(Self {
+            seconds: self.seconds - age_seconds,
+            with_retries_seconds: self.with_retries_seconds - age_seconds,
+        })
+    }
+}
+
 /// Where a running probe is.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityProgress {
@@ -343,6 +376,9 @@ pub struct CapacityProgress {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_seconds: Option<u64>,
+    /// Whole-probe timing, separate from the current prompt or step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_eta: Option<CapacityProbeEta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill: Option<CapacityPrefill>,
     /// A line to show once, such as what a cold load costs.
@@ -413,6 +449,10 @@ pub struct CapacityHealth {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityStatus {
     pub backend: crate::EngineBackend,
+    /// The model the engine plan measures. A new default for chats can
+    /// differ. Older daemons and unmanaged engines omit the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<CapacitySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

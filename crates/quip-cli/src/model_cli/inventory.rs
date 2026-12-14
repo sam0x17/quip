@@ -307,6 +307,21 @@ pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
     }
 }
 
+/// A failed install at another location stays in job history. At the
+/// current location, a terminal install can finish outside the service.
+pub(super) fn obsolete_failure(config: &Path, job: &ModelJob) -> bool {
+    let (Some(platform), Ok(settings)) = (Platform::current(), read_settings(config)) else {
+        return false;
+    };
+    let Ok(path) = settings.model_storage.destination(config, &job.model) else {
+        return false;
+    };
+    job.destination
+        .as_ref()
+        .is_some_and(|dest| !same_place(dest, &path))
+        || platform.verified(config, &job.model, &path).is_some()
+}
+
 /// The saved settings, the defaults when there are none, or why they
 /// cannot be read, in a few words that name what to fix.
 fn read_settings(config: &Path) -> Result<Settings, String> {
@@ -511,7 +526,12 @@ impl Inventory {
             revision: artifact.revision.into(),
             total_bytes: model.size_bytes,
             present_bytes,
-            destination: model.location.clone(),
+            // Match the service's canonical job path even when a parent is
+            // a link and the job has yet to create the model directory.
+            destination: model
+                .location
+                .as_deref()
+                .and_then(|path| super::existing_location(path).ok()),
             free_bytes: space.map(|space| space.free_bytes),
             margin_bytes: space.map_or(0, |space| space.margin_bytes),
             license: Some(model.entry.license.label().to_owned()),

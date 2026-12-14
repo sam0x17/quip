@@ -1252,7 +1252,15 @@ async fn an_ended_probe_restores_the_old_receipt_and_production() {
             .pid,
         pid
     );
-    capacity(&mut client, CapacityCommand::Cancel).await;
+    let active = capacity(&mut client, CapacityCommand::Status).await;
+    capacity(
+        &mut client,
+        CapacityCommand::CancelRun {
+            model: active.probe_model.unwrap(),
+            run_id: active.run.unwrap().run_id,
+        },
+    )
+    .await;
     let run = finished(&mut client).await;
     assert_eq!(run.phase, CapacityPhase::Cancelled, "{run:?}");
     assert!(!alive(pid));
@@ -2511,6 +2519,31 @@ async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_rest
     .await;
     assert!(!status.inhibited);
     assert_eq!(staged(&harness.newest_generation()).0, 2);
+    // The hot default has moved on but the engine still measures its
+    // original model. Neither a stale picker nor the new default may
+    // interrupt work on the strength of just one of the two IDs.
+    let capacity_status = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(
+        capacity_status.probe_model.as_deref(),
+        Some("qwen4-abliterated")
+    );
+    for model in ["qwen4-abliterated", "qwen4-standard"] {
+        let command = CapacityCommand::ProbeModel {
+            model: model.into(),
+            request: CapacityProbeRequest::default(),
+        };
+        let error = ask(&mut client, ClientAction::Capacity(Box::new(command)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+    assert_eq!(
+        engine(&mut client, EngineCommand::Status)
+            .await
+            .unwrap()
+            .process_id,
+        status.process_id
+    );
     // A new terminal's footer names the new default, as a chat on it does,
     // at that model's ceiling.
     let catalog = chat_model_catalog(&mut client).await;
@@ -2541,5 +2574,42 @@ async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_rest
         panic!("expected the lifecycle status");
     };
     assert!(lifecycle.settings.unwrap().restart_pending.is_empty());
+
+    // Retiring the original default leaves the same backend generation
+    // serving the new one. Both the plan and a new run must use its limits.
+    let removed = ask(
+        &mut client,
+        ClientAction::Models(Box::new(ModelCommand::Remove {
+            model: "qwen4-abliterated".into(),
+            keep_files: true,
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(removed, ServerResult::Models(reply) if matches!(*reply, ModelReply::Removed { .. }))
+    );
+    let now = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(now.probe_model.as_deref(), Some("qwen4-standard"));
+    assert_eq!(now.current.unwrap().context_tokens, row.context_tokens);
+    let started = capacity(
+        &mut client,
+        CapacityCommand::ProbeModel {
+            model: "qwen4-standard".into(),
+            request: CapacityProbeRequest::default(),
+        },
+    )
+    .await;
+    let running = started.run.unwrap();
+    assert_eq!(running.before.unwrap().context_tokens, row.context_tokens);
+    capacity(
+        &mut client,
+        CapacityCommand::CancelRun {
+            model: "qwen4-standard".into(),
+            run_id: running.run_id,
+        },
+    )
+    .await;
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Cancelled);
     harness.stop().await;
 }

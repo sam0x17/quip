@@ -47,6 +47,7 @@ impl App {
         dirty |= self.poll_settings(actions);
         frames.receive(Cause::Settings, dirty);
         dirty |= self.poll_model_catalog();
+        dirty |= self.poll_terminal_download();
         // `/model install ID` may have opened a screen on the catalog read.
         self.send_install_requests(actions);
         // A reload finishes when the daemon's and the background read's
@@ -64,7 +65,19 @@ impl App {
             || self.branch_summary_working()
             || self.compaction.is_some()
         {
-            draw(self, frames, dirty)?;
+            // Bind the acknowledgment to the pending notice before building
+            // the frame. A debug composition or a failed synchronized write
+            // cannot start the countdown.
+            let notice = self.terminal_notice();
+            self.view.notice_start = None;
+            self.view.removal_start = None;
+            let result = draw(self, frames, dirty);
+            let visible = result.is_ok() && !self.terminal_unfocused;
+            self.removal_visible(visible && self.view.removal_start.is_some());
+            if let Some(notice) = notice {
+                notice.set(visible && self.view.notice_start.is_some());
+            }
+            result?;
             // What is on screen decides which patches come first, and which images to read.
             self.sync_patches(actions);
             self.fetch_images(actions);

@@ -8,7 +8,7 @@
 use super::{super::*, Goldens};
 use crate::{
     app::{
-        models::tests::{curated, managed_state},
+        models::tests::{curated, installed_state, managed_state},
         render::Clock,
         tests::chat_model_update,
     },
@@ -83,6 +83,13 @@ fn model_panel_screens_match_their_goldens() {
     for (width, height) in SIZES {
         let (actions, _messages) = mpsc::channel(4);
         let mut app = attached(curated(CatalogModelState::Partial("12.3 GB".into())), false);
+        let mut state = managed_state(&app);
+        state.models[0].local = Some(quip_types::LocalModelInfo {
+            resident: true,
+            receipt: quip_types::LocalReceipt::Measured,
+        });
+        chat_model_update(&mut app, &state, None);
+        models::install::tests::report_target(&mut app, Some(&state.display.model));
         app.command("/model", &actions);
         goldens.check("model-panel-01-sections", &mut app, width, height);
         app.key(
@@ -98,6 +105,12 @@ fn model_panel_screens_match_their_goldens() {
         let mut app = attached(ModelCatalog::ExternalEndpoint, true);
         app.command("/model", &actions);
         goldens.check("model-panel-03-external-endpoint", &mut app, width, height);
+
+        let mut app = attached(curated(CatalogModelState::Installed), false);
+        let state = installed_state(&app);
+        chat_model_update(&mut app, &state, None);
+        app.command("/model standard", &actions);
+        goldens.check("model-panel-04-installed", &mut app, width, height);
     }
     goldens.finish("model-panel");
 }
