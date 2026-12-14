@@ -21,6 +21,36 @@ const MISMATCH: &str = "protocol 13 is unsupported; daemon uses 12; upgrade clie
                         together; the daemon is older than this client: if Quip was updated, run \
                         `quip restart`";
 
+#[test]
+fn a_published_update_keeps_job_history_but_cannot_start_a_foreground_download() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    std::fs::create_dir_all(paths.config.join("service")).unwrap();
+    std::fs::write(
+        paths.config.join("service/update.json"),
+        r#"{"phase":{"drain":{"step":"published"}}}"#,
+    )
+    .unwrap();
+    let service = Service::new(&paths);
+    let Unanswered::Failed(error) = service.gone(&ModelCommand::Install(request())) else {
+        panic!("a published update requires activation");
+    };
+    assert!(error.to_string().contains("awaiting activation"));
+    let Unanswered::Failed(error) = service.gone(&ModelCommand::Remove {
+        model: "qwen4-standard".into(),
+        keep_files: false,
+    }) else {
+        panic!("a pending activation must also be visible after a lost removal reply");
+    };
+    assert!(error.to_string().contains("awaiting activation"));
+    assert!(matches!(
+        service.gone(&ModelCommand::Jobs {
+            since_revision: None
+        }),
+        Unanswered::Gone { coming_back: false }
+    ));
+}
+
 /// A service that answers from a script and counts the requests.
 struct Fake {
     replies: VecDeque<std::result::Result<ModelReply, Unanswered>>,
@@ -548,21 +578,89 @@ async fn an_install_waits_for_a_restarting_service_and_sends_the_same_request_ag
     );
 }
 
+#[tokio::test]
+async fn a_timed_out_drain_never_falls_back_to_a_foreground_install() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    fs::create_dir_all(paths.config.join("service")).unwrap();
+    fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = paths.config.join("service/update.json");
+    let registration = serde_json::json!({
+        "executable": "/quip", "contents": "", "digest": "", "installed": true,
+        "enabled": true, "inhibited": true,
+    });
+    let mut update = serde_json::json!({
+        "version": 1, "restart": false, "candidate": registration,
+        "before": {
+            "application": "quip", "version": 1, "generation": 1, "current": registration,
+            "identity": {
+                "service_id": "quip", "platform": "systemd", "uid": 1000,
+                "state": paths.state, "config": paths.config, "home": "/", "registration": "/unit"
+            }
+        },
+        "phase": {"drain": {
+            "approval": ID, "sha256": "", "install_path": "/quip", "source": "/candidate",
+            "directory": [1,2], "entry": [1,2,3,4], "instance": ID,
+            "settings": {"revision": 1, "digest": ""}
+        }}
+    });
+    let service = Service::new(&paths);
+    for step in [
+        "install",
+        "unpinning",
+        "starting",
+        "recovering",
+        "cancelling",
+    ] {
+        update["phase"]["drain"]["step"] = step.into();
+        fs::write(&marker, update.to_string()).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let install = request();
+        let Unanswered::Gone { coming_back } =
+            service.gone(&ModelCommand::Install(install.clone()))
+        else {
+            panic!("a stalled {step} should wait for a restart");
+        };
+        let mut fake = Fake::new((0..1000).map(|_| Err(Unanswered::Gone { coming_back })));
+        let Started::NoService { waited } = started(&mut fake, &install).await.0.unwrap() else {
+            panic!("the service never returned");
+        };
+        assert!(waited);
+        for detach in [false, true] {
+            let error = without_service(&paths, waited, detach, entry()).unwrap_err();
+            assert_eq!(error.code(), ExitCode::Unreachable);
+            assert!(
+                error.to_string().contains("drained update is pending"),
+                "{error}"
+            );
+        }
+    }
+    update["phase"] = "applying".into();
+    fs::write(&marker, update.to_string()).unwrap();
+    assert!(without_service(&paths, true, false, entry()).is_ok());
+    fs::write(&marker, "{").unwrap();
+    let error = without_service(&paths, false, false, entry()).unwrap_err();
+    assert!(error.to_string().contains("quip doctor"), "{error}");
+}
+
 #[test]
 fn without_a_service_an_install_downloads_here_unless_it_was_to_run_in_the_background() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
     assert_eq!(
-        without_service(false, false, entry()).unwrap(),
+        without_service(&paths, false, false, entry()).unwrap(),
         format!(
             "No Quip service is running, so {} downloads in this terminal.",
             model_name(entry())
         )
     );
     assert!(
-        without_service(true, false, entry())
+        without_service(&paths, true, false, entry())
             .unwrap()
             .starts_with("The Quip service did not come back, so ")
     );
-    let detached = without_service(false, true, entry()).unwrap_err();
+    let detached = without_service(&paths, false, true, entry()).unwrap_err();
     assert_eq!(detached.code(), ExitCode::Unreachable);
     let text = detached.to_string();
     assert!(text.contains("nothing can install"), "{text}");

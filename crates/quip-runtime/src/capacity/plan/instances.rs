@@ -2,7 +2,10 @@
 
 use super::{GIB, GRANULARITY, MINIMUM_CONTEXT, mib_floor, mib_round, round_down, vram::VramModel};
 use crate::{
-    capacity::{ProbeAlternative, grouped},
+    capacity::{
+        CapacityProbeReport, CapacityTarget, InstancePolicy, ProbeAlternative, grouped,
+        probe::search::PROBE_VERSION,
+    },
     engine::omlx::maximum_instances_for_memory,
 };
 
@@ -29,6 +32,60 @@ pub const QWEN4_MAC_INSTANCE_ESTIMATE: InstanceCost = InstanceCost {
     bytes_per_token: 45 * 1024,
     measured: false,
 };
+
+impl InstanceCost {
+    /// The plan and the daemon start from the same compatible per-instance
+    /// cost. A context-only probe can pin a count after resolving the target.
+    /// This guides planning only. The probe still checks the chosen size.
+    pub(crate) fn for_mac(
+        target: &CapacityTarget,
+        instances: InstancePolicy,
+        memory: u64,
+        report: Option<&CapacityProbeReport>,
+    ) -> Self {
+        let Some(report) = report else {
+            return QWEN4_MAC_INSTANCE_ESTIMATE;
+        };
+        let profile = &report.profile;
+        let decision = &report.decision;
+        let count = profile.instances;
+        if profile.backend != "omlx"
+            || report.probe_version != PROBE_VERSION
+            || !report.facts_match_profile()
+            || !target.instances.accepts(count)
+            || !instances.accepts(count)
+            || decision.instances != count
+            || decision.parallel != 1
+            || decision.ple_ssd_offload != profile.ple_ssd_offload
+            || *profile
+                != (crate::capacity::CapacityProfile {
+                    instances: count,
+                    ..target.profile.clone()
+                })
+        {
+            return QWEN4_MAC_INSTANCE_ESTIMATE;
+        }
+        let Some(cost) = &report.memory_model else {
+            return QWEN4_MAC_INSTANCE_ESTIMATE;
+        };
+        if cost.resident_bytes == 0
+            || cost.resident_bytes > memory
+            || cost.bytes_per_token == 0
+            || cost.bytes_per_token > memory
+        {
+            return QWEN4_MAC_INSTANCE_ESTIMATE;
+        }
+        Self {
+            resident_bytes: cost.resident_bytes,
+            bytes_per_token: cost.bytes_per_token,
+            // A report can also contain the estimate used after a bad fit.
+            // Only the ordinary count row records whether the slope was fitted.
+            measured: report.alternatives.iter().any(|row| {
+                row.instances == Some(count) && row.ple_ssd_offload.is_none() && row.measured
+            }),
+        }
+    }
+}
 
 /// The memory budget of the oMLX process: total memory less the 16 GiB OS
 /// reserve and a 5% margin.

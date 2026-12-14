@@ -23,6 +23,12 @@ pub use linger::{ENABLE_LINGER_COMMAND, Linger, SHOW_LINGER_COMMAND, linger};
 pub use runner::{
     CommandFuture, CommandOutput, CommandRunner, ManagerCommand, SystemCommandRunner,
 };
+pub(crate) use update::guard_queue_write;
+pub use update::handover::{
+    DrainAction, DrainRecovery, DrainRequest, DrainResponse, DrainUnpin, RecoveryKind,
+    drain_pending,
+};
+pub(crate) use update::handover::{migration_entry, settings_reserved};
 
 use crate::RuntimePaths;
 #[cfg(test)]
@@ -121,6 +127,8 @@ pub enum ManagerState {
     Unloaded,
     Stopped,
     Running,
+    /// Only explicit recovery can inspect the delay between systemd retries.
+    Restarting,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -249,7 +257,8 @@ impl ServiceManager {
         }
         let mut manifest = Manifest {
             application: layout.name.as_str().into(),
-            version: 1,
+            version: old.as_ref().map_or(1, |m| m.version),
+            drained_generation: old.as_ref().and_then(|m| m.drained_generation),
             identity: layout.identity.clone(),
             generation: old
                 .as_ref()
@@ -337,8 +346,10 @@ impl ServiceManager {
             Some(manifest) => self.status_from(&layout, &manifest).await,
             None => Ok(empty_status(&layout)),
         }?;
-        if status.pending.is_none() && ownership::read_update(&layout)?.is_some() {
-            status.pending = Some("updating".into());
+        if status.pending.is_none()
+            && let Some(update) = ownership::read_update(&layout)?
+        {
+            status.pending = Some(update.activity().into());
         }
         if status.pending.is_none() && ownership::setup_pending(&layout)? {
             status.pending = Some("setting_up".into());
@@ -362,6 +373,11 @@ impl ServiceManager {
         chat_import::require_no_chat_import(&layout)?;
         cutover::require_no_rollback(&layout)?;
         let manifest = required(&layout)?;
+        if manifest.drained_generation == Some(manifest.generation) {
+            return Err(ServiceError::Degraded(
+                "a drained migration requires forward recovery. Preserve the journal and verify a compatible replacement.".into(),
+            ));
+        }
         // The attempted installation may have stopped after saving its manifest
         // and before publishing its registration. Both recorded bytes are owned.
         let interrupted = matches!(
@@ -469,9 +485,21 @@ impl ServiceManager {
                 "manager reports a running service but its owned daemon is unavailable".into(),
             ));
         }
-        Ok(ServiceStatus {
+        Ok(Self::observed_status(
+            layout, manifest, manager, executable, daemon,
+        ))
+    }
+
+    fn observed_status(
+        layout: &Layout,
+        manifest: &Manifest,
+        manager: manager::ManagerView,
+        executable: Option<PathBuf>,
+        daemon: Option<DaemonIdentity>,
+    ) -> ServiceStatus {
+        ServiceStatus {
             service_id: layout.identity.service_id.clone(),
-            platform: self.spec.platform,
+            platform: layout.identity.platform,
             registration: layout.identity.registration.clone(),
             installed: executable.is_some(),
             executable,
@@ -485,7 +513,7 @@ impl ServiceManager {
             generation: manifest.generation,
             pending: manifest.pending.clone(),
             daemon,
-        })
+        }
     }
 
     async fn live(
@@ -595,7 +623,9 @@ pub fn verify_managed_start(
         && manifest.current.enabled
         && !manifest.current.inhibited
         && !cutover::is_rolling_back(&layout)?
-        && matches!(manifest.pending.as_deref(), None | Some("starting")))
+        && matches!(manifest.pending.as_deref(), None | Some("starting"))
+        && !(manifest.identity.platform == ServicePlatform::Systemd
+            && update::handover::hold_managed_start(paths, &manifest)?))
 }
 
 fn recovery_registration(

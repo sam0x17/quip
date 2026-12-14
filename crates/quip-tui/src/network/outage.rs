@@ -55,6 +55,7 @@ impl ConnectionView {
     /// `error` and what to do. Never the bare connection error.
     pub(crate) fn away(&self, error: &str) -> String {
         match self.transition {
+            DaemonTransition::AwaitingActivation => format!("{}.", self.label()),
             DaemonTransition::Stopped | DaemonTransition::NoService
                 if !self.draining && !error.is_empty() =>
             {
@@ -124,17 +125,10 @@ struct Outage {
 }
 
 impl Link {
-    /// Whether the service the worker waits for is expected back: it
-    /// drains to stop, or its manager is starting, restarting or updating
-    /// it. Without an outage, as after one dropped connection, it is.
-    pub(super) fn coming_back(&self) -> bool {
-        self.outage.as_ref().is_none_or(|outage| {
-            outage.view.draining
-                || !matches!(
-                    outage.view.transition,
-                    DaemonTransition::Stopped | DaemonTransition::NoService
-                )
-        })
+    /// A disconnected screen can distinguish an automatic restart from
+    /// a service that needs the user or the approving operator.
+    pub(super) fn connection(&self) -> Option<&ConnectionView> {
+        self.outage.as_ref().map(|outage| &outage.view)
     }
 
     /// Whether the worker should wait before it connects again. The error
@@ -244,6 +238,13 @@ impl Worker {
         if let Some(transition) = transition {
             outage.read = now;
             changed |= outage.view.transition != transition;
+            if outage.view.transition == DaemonTransition::AwaitingActivation
+                && transition != outage.view.transition
+            {
+                // The activation command can arrive long after publication.
+                // Give it the usual startup wait.
+                outage.view.since_ms = quip_runtime::now_ms();
+            }
             outage.view.transition = transition;
         }
         changed |= outage.view.draining != draining;
@@ -256,7 +257,12 @@ impl Worker {
         }
         let waited =
             Duration::from_millis(quip_runtime::now_ms().saturating_sub(outage.view.since_ms));
-        let announce = !outage.announced
+        // The progress row carries the operator instruction throughout
+        // publication. Keep a socket error out of the status line.
+        let awaiting = outage.view.transition == DaemonTransition::AwaitingActivation;
+        let clear = awaiting && std::mem::take(&mut outage.announced);
+        let announce = !awaiting
+            && !outage.announced
             && !outage.error.is_empty()
             && waited >= outage.view.transition.patience();
         if announce {
@@ -275,6 +281,8 @@ impl Worker {
         }
         if let Some(status) = status {
             self.emit(Update::Status(status)).await;
+        } else if clear {
+            self.emit(Update::Status(String::new())).await;
         }
     }
 
@@ -305,6 +313,7 @@ impl Worker {
         }
         self.link.polled = Some(now);
         let notice = match daemon_transition(&self.paths) {
+            DaemonTransition::AwaitingActivation => Some("update awaiting activation".into()),
             DaemonTransition::Updating { revision } => Some(match revision {
                 Some(revision) => format!("installing update {revision}"),
                 None => "installing an update".into(),

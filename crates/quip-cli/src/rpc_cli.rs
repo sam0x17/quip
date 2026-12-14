@@ -208,6 +208,7 @@ impl RpcSettings for SavedSettings {
 
 fn settings_error(error: SettingsError) -> RpcError {
     match error {
+        SettingsError::OfflineUpdate => RpcError::new(RpcErrorCode::Conflict, error.to_string()),
         SettingsError::AlreadyExists | SettingsError::Conflict => RpcError::new(
             RpcErrorCode::Conflict,
             "Settings changed during this request",

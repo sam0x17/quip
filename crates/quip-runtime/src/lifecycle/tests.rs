@@ -149,6 +149,41 @@ async fn failed_preparation_can_be_explicitly_aborted() {
 }
 
 #[tokio::test]
+async fn failure_saving_an_abort_can_be_retried_on_the_same_ticket() {
+    let (_directory, mut lifecycle, journal) = fixture();
+    let ticket = ShutdownTicket::new(&lifecycle.status(), false);
+    let prepared = lifecycle
+        .command(
+            LifecycleCommand::Prepare {
+                ticket: ticket.clone(),
+            },
+            &journal,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.operation.unwrap().phase, ShutdownPhase::Prepared);
+    lifecycle.receipt_writer = fail_after_rename;
+    let abort = LifecycleCommand::Abort {
+        ticket: ticket.clone(),
+    };
+    let failed = lifecycle
+        .command(abort, &journal, None, None)
+        .await
+        .unwrap();
+    assert_eq!(failed.operation.unwrap().phase, ShutdownPhase::Failed);
+    assert!(!lifecycle.admission.is_open());
+    lifecycle.receipt_writer = persist_receipt;
+    let reopened = lifecycle
+        .command(LifecycleCommand::Abort { ticket }, &journal, None, None)
+        .await
+        .unwrap();
+    assert_eq!(reopened.operation.unwrap().phase, ShutdownPhase::Aborted);
+    assert!(reopened.admission_open && lifecycle.admission.is_open());
+}
+
+#[tokio::test]
 async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committed() {
     use crate::engine::omlx::{OmlxError, tests::start_mock};
     let (directory, mut lifecycle, journal) = fixture();

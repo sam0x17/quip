@@ -289,6 +289,54 @@ A store test checks that a pending external reply cannot move
 the cursor past unread child mail when a page fills its byte limit.
 A live mail run still needs verification.
 
+### Mac probe calibration and shutdown
+
+The plan and the running probe now check the same profile and host facts
+before using a report's memory costs. An estimated slope stays labeled as
+an estimate. A new slope is checked against the original planning estimate.
+Calibrations use the number of instances actually loaded. If a probe changes
+that count and fails every validation, it checks the fallback size again
+at the new count. The status clears the old prompt and its time estimate
+when the probe stops its engine.
+
+Simulated probes on 14 December 2026 reproduced a fallback measured with
+one instance but applied to two, reuse of the wrong calibration during a
+context-only probe and the incorrect estimate label. The corrected cases
+passed. The duration of a fresh automatic probe still needs measurement
+on a Mac.
+
+### Linux service migration
+
+The [explicit migration procedure](development.md#explicit-service-migration-on-linux)
+separates review, installation and activation. The service stays offline
+between installation and activation. A permission edit during shutdown
+continues to take effect and can invalidate a pending decision. Review
+again before proceeding. Once activation has begun, a compatible daemon
+must open the current journal.
+
+On 14 December 2026, three fresh offline Linux guests with systemd 259
+tested the release-mode build of `d22cd480`. A normal migration completed.
+When the installer was interrupted during publication and the service was
+restarting, Quip refused the unsettled state. The same decision worked
+after the manager finished its restart attempt.
+
+The third case started from an ordinary update. Its replacement failed
+after migrating a journal with a child agent from schema 11 to 16. The
+previous daemon could no longer start. Recovery rejected an obsolete
+approval and a mismatched proof, kept the new build offline until explicit
+activation and preserved a session edit committed after review. The
+original backup stayed intact. The database passed integrity and foreign
+key checks after shutdown.
+
+A separate isolated run with a simulated service manager passed 87 checks,
+including recovery from an interrupted approval transfer with later writes
+still in the SQLite write-ahead log. These runs used private fixtures.
+Integration tests also cover retirement after a settings edit that
+prevents the next start, refusal of a foreground model install during an
+interrupted migration and a stopped retry with a queued job or a changed
+restart policy. Qualification of a live service with managed inference
+remains open.
+
 ### Process handling
 
 The daemon uses a common lock

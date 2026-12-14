@@ -783,8 +783,8 @@ pub struct ProbeRun {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeMeasurements {
-    /// [`CapacityProfile::digest`] of the profile measured, which covers
-    /// the host facts, backend identity, weights and instance count.
+    /// Identity of the measured profile, including the loaded instance count
+    /// and, for Mac calibrations, the measurement format.
     pub profile_digest: String,
     pub measured_at_ms: TimestampMs,
     /// The Mac's calibration peaks, by prompt size.
@@ -800,12 +800,27 @@ pub struct ProbeMeasurements {
 pub const RESUME_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 impl ProbeMeasurements {
+    pub(crate) fn digest_for(profile: &CapacityProfile) -> String {
+        let identity = profile.digest();
+        if profile.backend == "omlx" {
+            // Earlier automatic probes could label a multi-instance calibration
+            // with the configured count. Only invalidate those calibration keys.
+            super::digest(&["quip-omlx-calibration-v2", &identity])
+        } else {
+            identity
+        }
+    }
+
     /// Whether a run of `profile` at `now_ms` may reuse these measurements.
     pub fn reusable_for(&self, profile: &CapacityProfile, now_ms: TimestampMs) -> bool {
-        self.profile_digest == profile.digest()
+        self.profile_digest == Self::digest_for(profile)
             && now_ms >= self.measured_at_ms
             && now_ms - self.measured_at_ms < RESUME_LIFETIME_MS
-            && (!self.calibrations.is_empty() || !self.vram.is_empty())
+            && if profile.backend == "omlx" {
+                self.calibrations.len() >= 2
+            } else {
+                !self.vram.is_empty()
+            }
     }
 }
 
@@ -2490,10 +2505,54 @@ mod tests {
     }
 
     #[test]
+    fn only_mac_calibrations_need_the_measured_instance_count_after_an_upgrade() {
+        // Older automatic runs recorded one instance even when they loaded two.
+        let mac = profile();
+        let old = ProbeMeasurements {
+            profile_digest: mac.digest(),
+            measured_at_ms: AT,
+            calibrations: vec![
+                CalibrationPoint {
+                    prompt_tokens: 32_768,
+                    peak_bytes: 64_400_000_000,
+                },
+                CalibrationPoint {
+                    prompt_tokens: 131_072,
+                    peak_bytes: 69_000_000_000,
+                },
+            ],
+            vram: Vec::new(),
+        };
+        assert!(!old.reusable_for(&mac, AT));
+        let mut current = ProbeMeasurements {
+            profile_digest: ProbeMeasurements::digest_for(&mac),
+            ..old
+        };
+        assert!(current.reusable_for(&mac, AT));
+        current.calibrations.truncate(1);
+        assert!(!current.reusable_for(&mac, AT));
+        let linux = CapacityProfile {
+            backend: "llama.cpp".into(),
+            ..mac
+        };
+        let unchanged = ProbeMeasurements {
+            profile_digest: linux.digest(),
+            measured_at_ms: AT,
+            calibrations: Vec::new(),
+            vram: vec![VramPoint {
+                context_tokens: 32_768,
+                bytes: 16_000_000_000,
+                cuda_index: None,
+            }],
+        };
+        assert!(unchanged.reusable_for(&linux, AT));
+    }
+
+    #[test]
     fn a_run_record_starts_pending_and_its_measurements_are_reused_for_a_week() {
         let (_root, state) = super::super::tests::state();
         let measurements = ProbeMeasurements {
-            profile_digest: profile().digest(),
+            profile_digest: ProbeMeasurements::digest_for(&profile()),
             measured_at_ms: AT,
             calibrations: vec![
                 CalibrationPoint {

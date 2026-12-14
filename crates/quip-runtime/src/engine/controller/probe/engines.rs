@@ -15,7 +15,7 @@ use crate::{
         host::{DetectedGpus, GpuInventory, NvidiaSmi, linux::Fincore},
         plan::{
             DeviceFree, InstanceCost, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement,
-            QWEN4_MAC_INSTANCE_ESTIMATE, QuantizationInputs, VramModel, plan_quantization,
+            QuantizationInputs, VramModel, plan_quantization,
         },
         probe::{
             EngineSpec, LinuxMeasurement, LinuxProbeInputs, LinuxSampler, LoadPrediction,
@@ -51,6 +51,13 @@ pub(in crate::engine) enum DaemonMeasurement {
 }
 
 impl Measurement for DaemonMeasurement {
+    fn calibration_instances(&self, configured: u32) -> u32 {
+        match self {
+            Self::Mac(mac) => mac.calibration_instances(configured),
+            _ => configured,
+        }
+    }
+
     async fn measure(&mut self, context: &mut MeasureContext<'_>) -> Measured {
         match self {
             Self::Mac(measurement) => measurement.measure(context).await,
@@ -108,17 +115,16 @@ impl DaemonMeasurement {
                         InstancePolicy::Pinned(target.resolve(&paths.state).instances)
                     }
                 };
-                let estimate =
+                let report =
                     read_report(&paths.state, &target.profile.backend, &target.profile.model)
                         .ok()
-                        .flatten()
-                        .filter(|report| report.profile.host == target.profile.host)
-                        .and_then(|report| report.memory_model)
-                        .map_or(QWEN4_MAC_INSTANCE_ESTIMATE, |model| InstanceCost {
-                            resident_bytes: model.resident_bytes,
-                            bytes_per_token: model.bytes_per_token,
-                            measured: true,
-                        });
+                        .flatten();
+                let estimate = InstanceCost::for_mac(
+                    target,
+                    instances,
+                    omlx.host_memory_bytes(),
+                    report.as_ref(),
+                );
                 let inputs = MacProbeInputs {
                     memory_bytes: omlx.host_memory_bytes(),
                     model_limit: omlx.model_limit(),

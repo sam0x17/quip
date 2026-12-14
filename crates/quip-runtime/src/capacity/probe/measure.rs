@@ -479,6 +479,12 @@ pub struct MeasureContext<'a> {
 
 /// A backend's measurement.
 pub trait Measurement: Send {
+    /// The count loaded for calibration can differ from the configured
+    /// count on a Mac with automatic sizing or a context-only request.
+    fn calibration_instances(&self, configured: u32) -> u32 {
+        configured
+    }
+
     fn measure(
         &mut self,
         context: &mut MeasureContext<'_>,

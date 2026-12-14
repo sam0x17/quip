@@ -107,6 +107,7 @@ struct MacScript {
     free_percent: u8,
     unloaded: u64,
     resident: u64,
+    prior: crate::capacity::plan::InstanceCost,
     calibration_bytes_per_token: u64,
     validation_bytes_per_token: u64,
     /// The guard's bytes per token and limit.
@@ -131,6 +132,7 @@ impl Default for MacScript {
             unloaded: 256 * MIB,
             // `R` is 58 GiB with the engine's own footprint.
             resident: 58 * GIB - 256 * MIB,
+            prior: QWEN4_MAC_INSTANCE_ESTIMATE,
             calibration_bytes_per_token: 64 * 1024,
             validation_bytes_per_token: 64 * 1024,
             guard: None,
@@ -372,7 +374,7 @@ fn mac_probe(script: MacScript, instances: InstancePolicy, include_offload: bool
             memory_bytes: script.memory_bytes,
             model_limit: MODEL_LIMIT,
             instances,
-            estimate: QWEN4_MAC_INSTANCE_ESTIMATE,
+            estimate: script.prior,
             include_offload,
         },
     );
@@ -2033,6 +2035,125 @@ async fn a_pinned_mac_offload_is_measured_and_the_resident_profile_is_the_altern
             .unwrap();
         assert_eq!(resident.ple_ssd_offload, Some(false));
         assert!(!resident.measured);
+    }
+}
+
+#[tokio::test]
+async fn a_low_previous_estimate_does_not_reject_a_fresh_mac_slope() {
+    let (_root, state) = state();
+    let policy = InstancePolicy::Pinned(1);
+    let mut probe = mac_probe(
+        MacScript {
+            prior: crate::capacity::plan::InstanceCost {
+                bytes_per_token: 8 * 1024,
+                measured: true,
+                ..QWEN4_MAC_INSTANCE_ESTIMATE
+            },
+            ..MacScript::default()
+        },
+        policy,
+        false,
+    );
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("fresh-slope", mac_target(policy, None)),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(
+        lock(&probe.world).asks,
+        [32_768, 131_072, 581_632 - VALIDATION_MARGIN_TOKENS]
+    );
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.memory_model.unwrap().bytes_per_token, 64 * 1024);
+}
+
+#[tokio::test]
+async fn a_mac_fallback_rechecks_the_size_after_a_change_of_instance_count() {
+    let (_root, state) = state();
+    let policy = InstancePolicy::Automatic { max: 2 };
+    let target = mac_target(policy, None);
+    // The initial estimate fits one. A smaller measured slope suggests
+    // two. Only the calibration sizes work in this fixture.
+    let script = MacScript {
+        memory_bytes: 184 * GIB,
+        calibration_bytes_per_token: 32 * 1024,
+        abort_above: Some(131_072),
+        ..MacScript::default()
+    };
+    let mut probe = mac_probe(script, policy, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-change", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let world = lock(&probe.world);
+    assert_eq!(world.starts.first().unwrap().instances, 1);
+    assert_eq!(world.starts.last().unwrap().instances, 2);
+    assert_eq!(world.asks.last(), Some(&131_072));
+    assert_eq!(applied_receipt(&state, &target, 2).context_tokens, 131_072);
+}
+
+#[tokio::test]
+async fn mac_calibrations_follow_the_loaded_count_even_with_an_automatic_target() {
+    let (_root, state) = state();
+    let policy = InstancePolicy::Automatic { max: 2 };
+    let target = mac_target(policy, None);
+    for (id, count, fresh) in [
+        ("old", 2, true),
+        ("single", 1, true),
+        ("pair", 2, true),
+        ("again", 2, false),
+    ] {
+        let mut probe = mac_probe(
+            MacScript {
+                memory_bytes: 256 * GIB,
+                ..MacScript::default()
+            },
+            InstancePolicy::Pinned(count),
+            false,
+        );
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request(id, target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        assert_eq!(
+            lock(&probe.world).asks.starts_with(&[32_768, 131_072]),
+            fresh,
+            "{id}"
+        );
+        let saved = read_probe_run(&state)
+            .unwrap()
+            .unwrap()
+            .measurements
+            .unwrap();
+        let mut profile = target.profile.clone();
+        profile.instances = count;
+        assert!(saved.reusable_for(&profile, saved.measured_at_ms));
+        if id == "old" {
+            // Earlier automatic probes labeled these two-instance points
+            // with the configured count of one. Upgrading must remeasure.
+            let mut record = read_probe_run(&state).unwrap().unwrap();
+            let points = record.measurements.as_mut().unwrap();
+            assert!(points.calibrations.len() >= 2);
+            assert_eq!(target.profile.instances, 1);
+            points.profile_digest = target.profile.digest();
+            write_probe_run(&state, &record).unwrap();
+        }
     }
 }
 

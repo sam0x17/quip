@@ -16,6 +16,13 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK);
 
+#[cfg(test)]
+std::thread_local! {
+    /// Let a publisher continue only once a real settings save has hit its lock.
+    pub(crate) static SAVE_WAITING: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The metadata that changes whenever a private file's bytes may have
 /// changed: an atomic replacement changes the inode, and an in-place write
 /// changes the size or a timestamp.
@@ -231,6 +238,19 @@ impl Directory {
     /// it. The lock lasts until the returned [`Lock`] is dropped. It blocks
     /// until the lock is free, so the daemon takes it on a blocking thread.
     pub(crate) fn lock(&self, name: &str) -> SettingsResult<Lock> {
+        #[cfg(test)]
+        if name == super::store::SETTINGS_LOCK
+            && let Some(waiting) = SAVE_WAITING.take()
+        {
+            return self.lock_with(name, |file| {
+                assert_eq!(
+                    fs2::FileExt::try_lock_exclusive(file).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                waiting.send(()).unwrap();
+                fs2::FileExt::lock_exclusive(file)
+            });
+        }
         self.lock_with(name, fs2::FileExt::lock_exclusive)
     }
 

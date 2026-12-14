@@ -115,6 +115,20 @@ impl DaemonRun {
     }
 }
 
+pub(crate) fn preflight_start(paths: &RuntimePaths) -> Result<()> {
+    let (_, snapshot) = load_settings(paths)?;
+    let settings = snapshot
+        .map(|snapshot| snapshot.settings)
+        .unwrap_or_default();
+    prepare_execution(
+        paths,
+        &settings,
+        std::env::current_exe()?,
+        CredentialMode::Service,
+    )?;
+    Ok(())
+}
+
 pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
     match action {
         DaemonAction::Run(options) => {
@@ -141,16 +155,7 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
                 action,
                 DaemonAction::Install | DaemonAction::Start | DaemonAction::Restart { .. }
             ) {
-                let (_, snapshot) = load_settings(&paths)?;
-                let settings = snapshot
-                    .map(|snapshot| snapshot.settings)
-                    .unwrap_or_default();
-                prepare_execution(
-                    &paths,
-                    &settings,
-                    std::env::current_exe()?,
-                    CredentialMode::Service,
-                )?;
+                preflight_start(&paths)?;
             }
             // Settings this build reads may hold a table the build a
             // rollback restores refuses.

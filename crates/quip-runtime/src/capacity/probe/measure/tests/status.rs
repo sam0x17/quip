@@ -37,7 +37,12 @@ async fn request_body(listener: &TcpListener, path: &str) -> (TcpStream, serde_j
 
 /// Keep the simulated load and sampler, but size and stream the actual
 /// calibration request through the provider.
-struct StreamingEngines(MacEngines, OpenAiProvider);
+struct StreamingEngines {
+    engines: MacEngines,
+    provider: OpenAiProvider,
+    stopping: Option<tokio::sync::oneshot::Sender<()>>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
 struct StreamingOracle(MacSession, OpenAiProvider);
 
 impl ProbeEngines for StreamingEngines {
@@ -47,10 +52,10 @@ impl ProbeEngines for StreamingEngines {
         &mut self,
         spec: EngineSpec,
     ) -> Result<StartedEngine<Self::Session>, OracleError> {
-        let started = self.0.start(spec).await?;
+        let started = self.engines.start(spec).await?;
         Ok(StartedEngine {
             session: RecallSession::new(
-                StreamingOracle(started.session, self.1.clone()),
+                StreamingOracle(started.session, self.provider.clone()),
                 RecallSpec {
                     system: String::new(),
                     tools: Vec::new(),
@@ -64,7 +69,9 @@ impl ProbeEngines for StreamingEngines {
     }
 
     async fn stop(&mut self) {
-        self.0.stop().await;
+        self.stopping.take().unwrap().send(()).unwrap();
+        (&mut self.resume).await.unwrap();
+        self.engines.stop().await;
     }
 }
 
@@ -86,6 +93,15 @@ impl Oracle for StreamingOracle {
 
 #[tokio::test]
 async fn live_probe_status_tracks_input_until_the_first_reply_token() {
+    streaming_status(true).await;
+}
+
+#[tokio::test]
+async fn cancelling_during_prompt_processing_clears_the_estimate_before_shutdown() {
+    streaming_status(false).await;
+}
+
+async fn streaming_status(reply: bool) {
     let (_root, state) = state();
     let instances = InstancePolicy::Pinned(1);
     let request = request("live-probe", mac_target(instances, None));
@@ -112,8 +128,15 @@ async fn live_probe_status_tracks_input_until_the_first_reply_token() {
     .unwrap();
     let world = mac_probe(MacScript::default(), instances, false).world;
     let clock = lock(&world).clock.clone();
+    let (stopping, stopped_reading) = tokio::sync::oneshot::channel();
+    let (allow_stop, resume) = tokio::sync::oneshot::channel();
     let mut measurement = MacMeasurement::new(
-        StreamingEngines(MacEngines(world.clone()), provider),
+        StreamingEngines {
+            engines: MacEngines(world.clone()),
+            provider,
+            stopping: Some(stopping),
+            resume,
+        },
         MacSampler(world.clone()),
         clock,
         MacProbeInputs {
@@ -157,14 +180,22 @@ async fn live_probe_status_tracks_input_until_the_first_reply_token() {
         // 8,192 new tokens in ten seconds with twice that much still to read.
         assert_eq!(reading.eta_seconds.unwrap() + input.last_update_seconds, 20);
 
-        // The backend skips the final progress sample.
-        stream.write_all(first.as_bytes()).await.unwrap();
-        updates.changed().await.unwrap();
-        let reply = handle.run().progress.unwrap();
-        assert_eq!(reply.detail, "Checking reply");
-        assert!(reply.prefill.is_none() && reply.eta_seconds.is_none());
-
+        if reply {
+            // The backend skips the final progress sample.
+            stream.write_all(first.as_bytes()).await.unwrap();
+            updates.changed().await.unwrap();
+            let reply = handle.run().progress.unwrap();
+            assert_eq!(reply.detail, "Checking reply");
+            assert!(reply.prefill.is_none() && reply.eta_seconds.is_none());
+        }
         handle.stop(ProbeStop::Cancel);
+        stopped_reading.await.unwrap();
+        let stopping = handle.run().progress.unwrap();
+        assert_eq!(stopping.detail, "Stopping the probe engine");
+        assert!(stopping.prefill.is_none());
+        assert!(stopping.eta_seconds.is_none());
+        assert!(stopping.notice.is_none());
+        allow_stop.send(()).unwrap();
         assert_eq!(stream.read(&mut [0]).await.unwrap_or(0), 0);
     });
 

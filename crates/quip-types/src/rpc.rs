@@ -772,7 +772,7 @@ pub enum DaemonActivity {
     Restarting,
     /// The service is enabled, and its manager is starting the daemon.
     Starting,
-    /// The service is installed but stopped: `quip start` starts it.
+    /// The service is stopped. A drained update may need explicit activation.
     Stopped,
     /// An activity from a newer build. Never written.
     #[serde(other, skip_serializing)]

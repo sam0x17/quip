@@ -3,9 +3,8 @@
 
 use super::{
     DeviceFree, FallbackHost, GpuHolding, InstanceCost, MacInstanceInputs, PIPELINE_MODE,
-    PipelineMode, ProjectorPlacement, QWEN4_MAC_INSTANCE_ESTIMATE, QuantizationInputs,
-    conservative_fallback, instance_context, mib_floor, plan_linux_instances, plan_mac_instances,
-    plan_quantization,
+    PipelineMode, ProjectorPlacement, QuantizationInputs, conservative_fallback, instance_context,
+    mib_floor, plan_linux_instances, plan_mac_instances, plan_quantization,
     vram::{OverheadEstimate, available_vram},
 };
 use crate::{
@@ -1008,15 +1007,12 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
         None,
     );
     let model_limit = u64::from(entry.mac_profile.context_tokens);
-    let cost = report
-        .as_ref()
-        .filter(|report| report.profile.host == target.profile.host)
-        .and_then(|report| report.memory_model.as_ref())
-        .map_or(QWEN4_MAC_INSTANCE_ESTIMATE, |model| InstanceCost {
-            resident_bytes: model.resident_bytes,
-            bytes_per_token: model.bytes_per_token,
-            measured: true,
-        });
+    let cost = InstanceCost::for_mac(
+        &target,
+        target.instances,
+        memory.unwrap_or(0),
+        report.as_ref(),
+    );
     let instances = plan_mac_instances(&MacInstanceInputs {
         memory_bytes: memory.unwrap_or(0),
         cost,

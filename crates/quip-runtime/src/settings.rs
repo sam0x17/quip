@@ -62,6 +62,10 @@ pub enum SettingsError {
     AlreadyExists,
     #[error("settings changed since they were read; reload before updating")]
     Conflict,
+    #[error(
+        "Quip saved no changes. Finish the approved offline service update before editing settings."
+    )]
+    OfflineUpdate,
     #[error("settings schema {0} is unsupported")]
     UnsupportedVersion(u32),
     #[error("invalid settings: {0}")]

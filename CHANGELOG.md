@@ -10,6 +10,12 @@ journal format or the library APIs.
 
 ### Added
 
+- On Linux, you can review a service migration, install the replacement
+  while inference stays stopped, and activate it separately. If an
+  earlier daemon cannot reopen a migrated journal, you can [recover
+  with a compatible build](docs/development.md#offline-recovery) while
+  preserving later work. Automatic updates keep their existing behavior.
+
 - Choose which GPUs to use for local inference on Linux in `/settings`.
   Active requests finish before Quip switches. A chat still waiting for
   GPU memory can move to the new selection without losing its place.
@@ -20,7 +26,9 @@ journal format or the library APIs.
   seven days after a measured memory overrun, repeat Mac probes can
   skip the larger sizes and revalidate the last size that passed.
   When a Mac probe tries another size or repeats a validation, it shows
-  the attempt number and the reason for the retry.
+  the attempt number and the reason for the retry. After upgrading,
+  run a fresh Mac probe before using `--resume`. Older calibrations
+  could record the wrong number of model instances.
 
 - The local context picker can pin a 1,048,576-token window to one chat.
   Run `quip probe --full-context` to test a separate single-request
@@ -1053,6 +1061,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Mac probes check the fallback size again if the number of loaded
+  instances changes. They reuse calibrations only at the matching count
+  and stop showing the last prompt's progress while the engine shuts down.
 - On Mac, a capacity probe that runs out of time during a memory abort
   or an optional SSD test keeps the previous limits if it has no validated
   result. A calibration alone can no longer replace them after the deadline.

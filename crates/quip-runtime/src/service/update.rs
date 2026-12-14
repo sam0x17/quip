@@ -2,19 +2,22 @@
 
 use super::*;
 
+pub(super) mod handover;
+
 #[cfg(test)]
 pub(super) mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
     Applying,
     Restoring,
+    Drain(Box<handover::Drain>),
 }
 
 /// Keep the original manager policy and exact registrations until readiness
 /// succeeds. The manifest separately records individual stop and start steps.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PendingUpdate {
     version: u32,
@@ -25,6 +28,13 @@ pub(super) struct PendingUpdate {
 }
 
 impl PendingUpdate {
+    pub(super) fn activity(&self) -> &'static str {
+        match &self.phase {
+            Phase::Drain(drain) => drain.activity(),
+            _ => "updating",
+        }
+    }
+
     fn destination(&self) -> ServiceResult<u64> {
         self.before
             .generation
@@ -45,7 +55,7 @@ impl PendingUpdate {
             || !self.before.current.installed
             || (self.restart && (!self.before.current.enabled || self.before.current.inhibited))
             || !self.candidate.installed
-            || self.candidate.enabled
+            || self.candidate.enabled != matches!(self.phase, Phase::Drain(_))
             || !self.candidate.inhibited
             || *executable != layout.generation_executable(digest)
             || self.candidate.contents != manager.render(layout, executable)?
@@ -67,6 +77,8 @@ impl PendingUpdate {
 
     fn is_candidate(&self, manifest: &Manifest) -> ServiceResult<bool> {
         Ok(manifest.generation == self.destination()?
+            && (!matches!(self.phase, Phase::Drain(_))
+                || manifest.drained_generation == Some(manifest.generation))
             && same_registration(&manifest.current, &self.candidate)
             && manifest.previous.as_ref() == Some(&self.before.current))
     }
@@ -89,12 +101,63 @@ fn generation_digest(path: &Path) -> Option<&str> {
 }
 
 pub(super) fn require_no_update(layout: &Layout) -> ServiceResult<()> {
-    if ownership::read_update(layout)?.is_some() {
+    if let Some(update) = ownership::read_update(layout)? {
+        if matches!(update.phase, Phase::Drain(_)) {
+            return Err(ServiceError::Degraded(
+                "finish the explicit drained update with its original approval and proof before changing the service".into(),
+            ));
+        }
         return Err(ServiceError::Degraded(
             "retry the pending service update before changing registration or lifecycle".into(),
         ));
     }
+    require_no_reservation(layout)
+}
+
+// The immutable approval is reserved just before the service marker is
+// saved. An interrupted installer can leave only the reservation behind.
+fn require_no_reservation(layout: &Layout) -> ServiceResult<()> {
+    let id = &layout.identity;
+    if id.platform == ServicePlatform::Systemd
+        && handover::rollback_reserved(&RuntimePaths::new(&id.state, &id.config)?)?
+    {
+        return Err(ServiceError::Degraded(
+            "resume or cancel the reserved drain before changing the service".into(),
+        ));
+    }
     Ok(())
+}
+
+/// Staging can change the approval ID even for the same executable. The
+/// launcher is part of that approval. A systemd service transaction keeps
+/// its original queue entry until the service marker has been retired.
+fn check_ordinary_queue_write(config: &Path) -> ServiceResult<()> {
+    let Some(update) = ownership::read_update_in(&config.join("service"))? else {
+        return Ok(());
+    };
+    let reason = if matches!(update.phase, Phase::Drain(_)) {
+        "finish the explicit drained update first"
+    } else if update.before.identity.platform == ServicePlatform::Systemd {
+        "an update is already in progress. Retry with `quip update --wait` without `--from-binary`"
+    } else {
+        return Ok(());
+    };
+    Err(ServiceError::Degraded(reason.into()))
+}
+
+/// The queue lock is already held. A direct ServiceManager::update call
+/// takes only the operation lock, so keep that lock from the final marker
+/// check through the queue rename. Staging has released its own lock.
+pub(crate) fn guard_queue_write(config: &Path) -> ServiceResult<Option<impl Drop + use<>>> {
+    let directory = config.join("service");
+    let lock =
+        if ServicePlatform::current() == ServicePlatform::Systemd && directory.try_exists()? {
+            Some(ownership::lock_directory(&directory)?)
+        } else {
+            None
+        };
+    check_ordinary_queue_write(config)?;
+    Ok(lock)
 }
 
 impl ServiceManager {
@@ -102,6 +165,8 @@ impl ServiceManager {
     pub fn stage_update(&self, expected_sha256: &str) -> ServiceResult<PathBuf> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
+        check_ordinary_queue_write(&layout.identity.config)?;
+        require_no_reservation(&layout)?;
         let manifest = required(&layout)?;
         if !manifest.current.installed {
             return Err(ServiceError::Ownership(
@@ -140,9 +205,15 @@ impl ServiceManager {
             ));
         }
         let mut update = if let Some(update) = ownership::read_update(&layout)? {
+            if matches!(update.phase, Phase::Drain(_)) {
+                return Err(ServiceError::Degraded(
+                    "finish the explicit drained update first".into(),
+                ));
+            }
             update.validate(self, &layout)?;
             update
         } else {
+            require_no_reservation(&layout)?;
             if manifest.pending.is_some() {
                 return Err(ServiceError::Degraded(
                     "recover the pending lifecycle operation before updating the service".into(),
@@ -178,7 +249,27 @@ impl ServiceManager {
             update
         };
         if update.phase == Phase::Restoring {
-            self.restore_update(&layout, &update).await?;
+            // A forward repair may already hold the version-3 reservation
+            // after an interruption before the service marker was replaced.
+            // Even a direct service API call must leave that handoff intact.
+            if self.spec.platform == ServicePlatform::Systemd
+                && handover::rollback_reserved(&self.spec.paths)?
+            {
+                return Err(ServiceError::Degraded(
+                    "finish the approved forward repair before retrying rollback".into(),
+                ));
+            }
+            if let Err(error) = self.restore_update(&layout, &update).await {
+                if self.spec.platform == ServicePlatform::Systemd
+                    && update.restart
+                    && !matches!(error, ServiceError::Busy(_))
+                {
+                    return Err(ServiceError::Degraded(format!(
+                        "restoring the previous service failed again ({error}). Preserve the journal. If the old daemon cannot read it, see the `--repair-rollback` procedure in the development guide."
+                    )));
+                }
+                return Err(error);
+            }
             return Err(ServiceError::Degraded(
                 "previous service generation restored after an interrupted update".into(),
             ));
@@ -343,12 +434,81 @@ impl ServiceManager {
             ));
         }
         if update.restart {
+            if self.spec.platform == ServicePlatform::Systemd {
+                self.resume_predecessor(layout, update, &mut manifest)
+                    .await?;
+            }
             self.start_inner(layout, &mut manifest).await?;
         } else {
             self.restore_policy(layout, &mut manifest, &update.before.current)
                 .await?;
         }
         ownership::remove_update(layout)
+    }
+
+    // A failed restart can itself be interrupted between recording the
+    // inhibition, stopping the process and putting back the original flags.
+    // The update marker outlives all three operations.
+    async fn resume_predecessor(
+        &self,
+        layout: &Layout,
+        update: &PendingUpdate,
+        manifest: &mut Manifest,
+    ) -> ServiceResult<()> {
+        let original = &update.before;
+        let mut stopped = original.current.clone();
+        stopped.enabled = false;
+        stopped.inhibited = true;
+        let expected = Manifest {
+            current: manifest.current.clone(),
+            pending: manifest.pending.clone(),
+            operation_before: manifest.operation_before.clone(),
+            shutdown_ticket: manifest.shutdown_ticket.clone(),
+            ..original.clone()
+        };
+        let valid = match manifest.pending.as_deref() {
+            None => manifest.operation_before.is_none() && manifest.shutdown_ticket.is_none(),
+            Some("starting") => {
+                manifest.current == original.current
+                    && manifest.operation_before.is_some()
+                    && manifest.shutdown_ticket.is_none()
+            }
+            Some("start_failed") => {
+                manifest.current == stopped
+                    && manifest.operation_before.is_some()
+                    && manifest.shutdown_ticket.is_none()
+            }
+            Some("stopping" | "committing_stop" | "restoring_stop") => {
+                manifest.operation_before.as_ref() == Some(&stopped)
+                    && manifest.current == stopped
+                    && (manifest.pending.as_deref() == Some("stopping")
+                        || manifest.shutdown_ticket.is_some())
+            }
+            _ => false,
+        };
+        if *manifest != expected
+            || (manifest.current != original.current && manifest.current != stopped)
+            || manifest
+                .operation_before
+                .as_ref()
+                .is_some_and(|prior| prior != &stopped && prior != &original.current)
+            || !valid
+        {
+            return Err(ServiceError::Ownership(
+                "the pending restart differs from the previous service generation".into(),
+            ));
+        }
+        if matches!(
+            manifest.pending.as_deref(),
+            Some("start_failed" | "stopping" | "committing_stop" | "restoring_stop")
+        ) {
+            // Never discard a shutdown ticket or skip checking its receipt.
+            self.stop_inner(layout, manifest, false).await?;
+        }
+        // A stop clears operation_before. Preserve the approved restart
+        // policy across another failed start, even after that durable save.
+        manifest.operation_before = Some(original.current.clone());
+        Ok(())
     }
 }
 

@@ -31,6 +31,7 @@
 //! states the app shows, never errors.
 
 use super::*;
+use quip_runtime::daemon_state::DaemonTransition;
 use tokio::task::JoinSet;
 
 /// How often a running job is read while a progress screen shows: at most
@@ -496,15 +497,19 @@ impl Worker {
                     // with its job.
                     if since.elapsed() >= RESTART_WAIT {
                         settle(&mut self.model_jobs);
-                        ModelJobsUpdate::InstallFailed {
-                            reason: format!(
+                        let reason = if let Some(view) = self.link.connection()
+                            && view.transition == DaemonTransition::AwaitingActivation
+                        {
+                            format!("{} Check /model after activation.", view.away(""))
+                        } else {
+                            format!(
                                 "The Quip service did not come back, so nothing installs \
                                  {model}. Start it with quip start, then install the model \
                                  again from /model, or run quip model download {model} in \
                                  another terminal to download it there."
-                            ),
-                            model,
-                        }
+                            )
+                        };
+                        ModelJobsUpdate::InstallFailed { reason, model }
                     } else {
                         let state = self.away_state("the install starts");
                         self.model_jobs_away(state).await;
@@ -656,11 +661,18 @@ impl Worker {
     /// What a screen waiting for the service says: `what` happens when it
     /// is back, or once it starts again when nothing is starting it.
     fn away_state(&self, what: &str) -> String {
-        if self.link.coming_back() {
-            format!("The Quip service is restarting; {what} when it is back.")
-        } else {
-            format!("The Quip service is not running; {what} when it starts again (quip start).")
+        if let Some(view) = self.link.connection() {
+            match view.transition {
+                DaemonTransition::AwaitingActivation => return view.away(""),
+                DaemonTransition::Stopped | DaemonTransition::NoService if !view.draining => {
+                    return format!(
+                        "The Quip service is not running; {what} when it starts again (quip start)."
+                    );
+                }
+                _ => {}
+            }
         }
+        format!("The Quip service is restarting; {what} when it is back.")
     }
 
     /// Tell the app the service is away, unless it was told just that: a

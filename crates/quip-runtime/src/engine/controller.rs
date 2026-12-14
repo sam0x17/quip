@@ -1213,6 +1213,15 @@ impl EngineController {
         plan: Option<EnginePlan>,
         external: Option<ExecutionConfig>,
     ) -> Result<(Self, Option<ExecutionConfig>)> {
+        Self::initialize_with_policy(paths, plan, external, false).await
+    }
+
+    pub(crate) async fn initialize_with_policy(
+        paths: &RuntimePaths,
+        plan: Option<EnginePlan>,
+        external: Option<ExecutionConfig>,
+        draining: bool,
+    ) -> Result<(Self, Option<ExecutionConfig>)> {
         let Some(plan) = plan else {
             return Ok((
                 Self {
@@ -1232,7 +1241,20 @@ impl EngineController {
         let inhibited = read_intent(&directory)?.is_inhibited();
         // A probe the previous daemon did not finish holds production's
         // lease or replaced its receipt (design section 8.4).
-        let last_probe = probe::recover(paths).await;
+        let last_probe = if draining {
+            if !inhibited
+                || crate::capacity::read_probe_run(&paths.state)
+                    .map_err(state_error)?
+                    .is_some_and(|run| !run.phase.is_finished())
+            {
+                return Err(state_error(
+                    "a managed migration requires inhibited inference and an idle probe",
+                ));
+            }
+            None
+        } else {
+            probe::recover(paths).await
+        };
         let health = Arc::new(HealthMonitor::new(&paths.state));
         let mut plan = plan;
         plan.observe_health(&health);

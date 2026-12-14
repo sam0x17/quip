@@ -406,6 +406,18 @@ async fn serve_inner(
             }
         }
     }
+    let service_id = options.service_id.clone();
+    let startup_stamp = options
+        .settings
+        .as_ref()
+        .and_then(SettingsBaseline::unmodified_stamp)
+        .cloned();
+    let migration_check = || {
+        crate::service::migration_entry(&paths, service_id.as_deref(), startup_stamp.as_ref())
+            .map_err(|error| RuntimeError::State(error.to_string()))
+    };
+    // State ownership excludes another daemon through the journal open.
+    let migrating = migration_check()?;
     let identity = DaemonIdentity {
         instance_id: CommandId::new(),
         pid: std::process::id(),
@@ -462,7 +474,14 @@ async fn serve_inner(
         let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
             .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
         #[cfg_attr(not(test), allow(unused_mut))]
-        let (mut engine, mut execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        let (mut engine, mut execution) = if migrating {
+            if !migration_check()? {
+                return Err(RuntimeError::State("service approval changed during startup".into()));
+            }
+            EngineController::initialize_with_policy(&paths, plan, options.execution.take(), true).await?
+        } else {
+            EngineController::initialize(&paths, plan, options.execution.take()).await?
+        };
         #[cfg(test)]
         if let Some(script) = options.probe_script.take() {
             engine.script_probes(script);

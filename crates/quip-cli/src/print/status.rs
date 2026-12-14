@@ -84,7 +84,11 @@ impl State {
                 ("daemon_reconnecting", None)
             }
             Self::Reconnected => ("daemon_reconnected", None),
-            Self::Wait(_) | Self::Retry { .. } => return None,
+            // An operator must activate this update. Report the error
+            // immediately without announcing a wait.
+            Self::Daemon(DaemonTransition::AwaitingActivation)
+            | Self::Wait(_)
+            | Self::Retry { .. } => return None,
         };
         let mut record = json!({"version": 1, "type": "status", "state": state});
         if let Some(revision) = revision {

@@ -171,10 +171,20 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn gone(&self) -> Unanswered {
+    fn gone(&self, command: &ModelCommand) -> Unanswered {
+        let transition = daemon_transition(self.paths);
+        // Keep offline job listings available. An approved migration must
+        // never send an install down the foreground download fallback.
+        if transition == DaemonTransition::AwaitingActivation
+            && !matches!(command, ModelCommand::Jobs { .. })
+        {
+            return Unanswered::Failed(
+                CliExit::new(ExitCode::Unreachable, transition.advice()).into(),
+            );
+        }
         Unanswered::Gone {
             coming_back: matches!(
-                daemon_transition(self.paths),
+                transition,
                 DaemonTransition::Updating { .. }
                     | DaemonTransition::Restarting
                     | DaemonTransition::Starting
@@ -195,7 +205,7 @@ impl JobService for Service<'_> {
                 Some(client) => client,
                 None => match Client::connect(self.paths).await {
                     Ok(client) => self.client.insert(client),
-                    Err(error) if is_no_daemon(&error) => return Err(self.gone()),
+                    Err(error) if is_no_daemon(&error) => return Err(self.gone(&command)),
                     Err(error) => return Err(Unanswered::Failed(connect_error(self.paths, error))),
                 },
             };
@@ -221,7 +231,7 @@ impl JobService for Service<'_> {
                 Err(error) => match lost(error) {
                     // Never repeat a destructive command after a lost reply.
                     Lost::Dropped if matches!(command, ModelCommand::Remove { .. }) => {
-                        return Err(self.gone());
+                        return Err(self.gone(&command));
                     }
                     Lost::Dropped => self.client = None,
                     Lost::Draining => {
@@ -232,7 +242,7 @@ impl JobService for Service<'_> {
                 },
             }
         }
-        Err(self.gone())
+        Err(self.gone(&command))
     }
 }
 
@@ -620,10 +630,30 @@ pub(crate) async fn start(
 /// terminal, or with `--detach`, which asked for the background, stop
 /// with the state. The text says why.
 pub(crate) fn without_service(
+    paths: &RuntimePaths,
     waited: bool,
     detach: bool,
     entry: &CatalogEntry,
 ) -> std::result::Result<String, CliExit> {
+    // An interrupted drain can outlive the restart wait. It may still
+    // hold the approval even before publication or after a failed start.
+    match quip_runtime::service::drain_pending(paths) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(CliExit::new(
+                ExitCode::Unreachable,
+                "A drained update is pending. The operator with the original approval and proof must finish it before retrying the install.",
+            ));
+        }
+        Err(error) => {
+            return Err(CliExit::new(
+                ExitCode::Unreachable,
+                format!(
+                    "Cannot check for a drained update ({error}). Run `quip doctor` before retrying the install."
+                ),
+            ));
+        }
+    }
     let why = if waited {
         "The Quip service did not come back"
     } else {
@@ -670,7 +700,7 @@ async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
     let mut job = match start(&mut service, &request, &mut screen, SystemClock).await? {
         Started::Job(job) => *job,
         Started::NoService { waited } => {
-            eprintln!("{}", without_service(waited, args.detach, entry)?);
+            eprintln!("{}", without_service(paths, waited, args.detach, entry)?);
             let download = ModelAction::Download(ModelDownload {
                 model: Some(entry.id.into()),
                 model_flag: None,

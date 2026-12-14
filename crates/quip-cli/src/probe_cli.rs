@@ -244,7 +244,7 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         return Ok(());
     }
     if args.resume {
-        check_resumable(paths)?;
+        check_resumable(paths, args.context_only)?;
     }
     if args.allow_partial_offload && !runs_llama(&load_settings(paths)?) {
         return Err(PARTIAL_OFFLOAD_LLAMA_ONLY.into());
@@ -610,10 +610,19 @@ fn instances_need_probe(paths: &RuntimePaths, json: bool) -> Result<bool> {
 
 /// `--resume` is strict: the last run must have kept a load and calibration
 /// of this profile from the last week.
-fn check_resumable(paths: &RuntimePaths) -> Result<()> {
+fn check_resumable(paths: &RuntimePaths, context_only: bool) -> Result<()> {
     let settings = load_settings(paths)?;
-    let target = CapacityTarget::for_installation(&settings, paths)
+    let mut target = CapacityTarget::for_installation(&settings, paths)
         .ok_or("no managed backend is saved; run `quip setup` first")?;
+    if target.profile.backend == "omlx" {
+        // Match the daemon's first load. A context-only probe uses the
+        // current count even when the plan recommends a different one.
+        target.profile.instances = if context_only {
+            target.resolve(&paths.state).instances
+        } else {
+            build_plan(paths, &settings).prediction.instances.max(1)
+        };
+    }
     let run = read_probe_run(&paths.state)?;
     let reusable = run
         .as_ref()

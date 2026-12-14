@@ -7,7 +7,10 @@ use super::{
 use crate::capacity::{
     CalibrationPoint, InstancePolicy, MemoryModel, ProbeAlternative, ProbeConditions,
     ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome, grouped,
-    plan::{GIB, InstanceCost, MacInstanceInputs, instance_context, plan_mac_instances},
+    plan::{
+        GIB, InstanceCost, InstancePlan, MacInstanceInputs, QWEN4_MAC_INSTANCE_ESTIMATE,
+        instance_context, plan_mac_instances,
+    },
     probe::{
         Abort, Answer, Clock, GuardRejection, MacContract, MacSample, MacWatch, OracleError,
         TimeBudget,
@@ -45,6 +48,31 @@ pub struct MacProbeInputs {
     /// Also validate PLE SSD offload as an alternative, when the profile
     /// does not pin it already.
     pub include_offload: bool,
+}
+
+impl MacProbeInputs {
+    fn planned(self, cost: InstanceCost) -> InstancePlan {
+        plan_mac_instances(&MacInstanceInputs {
+            memory_bytes: self.memory_bytes,
+            cost,
+            model_limit: self.model_limit,
+            pinned: match self.instances {
+                InstancePolicy::Pinned(count) => Some(count),
+                InstancePolicy::Automatic { .. } => None,
+            },
+        })
+    }
+
+    fn choose(self, recommended: u32) -> u32 {
+        match self.instances {
+            InstancePolicy::Pinned(count) => count.max(1),
+            InstancePolicy::Automatic { max } => recommended.clamp(1, max.max(1)),
+        }
+    }
+
+    fn initial_count(self) -> u32 {
+        self.choose(self.planned(self.estimate).recommended)
+    }
 }
 
 /// How a contract abort counts on a Mac.
@@ -109,7 +137,7 @@ struct MacState<Session> {
     prefill: f64,
     guard_bytes_per_token: Option<u64>,
     progress: u32,
-    // Count actual validation prompts, including retries at the same size.
+    // Count validation attempts, including retries at the same size.
     attempts: u32,
     previous: Option<(u64, &'static str)>,
     notice: Option<String>,
@@ -207,6 +235,11 @@ where
     async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) {
         self.state.loaded = false;
         if self.state.session.take().is_some() {
+            // A stop can wait for the process to exit. Clear the previous
+            // prompt and its estimate before the first wait, even on cancel.
+            let notice = self.state.notice.take();
+            self.update_progress(cx, "Stopping the probe engine".into(), None);
+            self.state.notice = notice;
             self.engines.stop().await;
             // The engine is gone: crash recovery has nothing to stop, and a
             // record still naming it only costs a start-time check.
@@ -221,8 +254,8 @@ where
         instances: u32,
         offload: bool,
     ) -> Result<(), End> {
-        self.update_progress(cx, "Starting the probe engine".into(), None);
         self.stop_engine(cx).await;
+        self.update_progress(cx, "Starting the probe engine".into(), None);
         let started = self
             .engines
             .start(EngineSpec {
@@ -253,7 +286,6 @@ where
         // A validation's notice explains the previous attempt. While paused,
         // show what interrupted this one and time only the sampling window.
         let notice = self.state.notice.take();
-        self.update_progress(cx, "Stopping the probe engine".into(), None);
         self.stop_engine(cx).await;
         self.update_progress(
             cx,
@@ -609,7 +641,8 @@ where
             }
         }
         if points.len() == MAC_CALIBRATION_TOKENS.len()
-            && plausible_bytes_per_token(&points, self.inputs.estimate.bytes_per_token).is_none()
+            && plausible_bytes_per_token(&points, QWEN4_MAC_INSTANCE_ESTIMATE.bytes_per_token)
+                .is_none()
             && stepper
                 .budget
                 .allows(self.validation_time(MAC_EXTRA_CALIBRATION_TOKENS))
@@ -635,7 +668,7 @@ where
         Ok(points)
     }
 
-    /// Ask the calibration sizes of an earlier run again, largest first,
+    /// Ask the earlier calibration sizes again, largest first,
     /// and return the first that passes in this run.
     async fn calibrate_again(
         &mut self,
@@ -655,7 +688,7 @@ where
             }
         }
         Err(End::Failed(
-            "no validation passed, and no calibration size of an earlier run passed again, so \
+            "no validation passed, and no calibration size passed again at this load, so \
              the probe has nothing to stand on"
                 .into(),
         ))
@@ -677,21 +710,6 @@ where
         self.state.conditions.free_percent_start = free_start;
         self.state.conditions.swap_bytes = gate.last().and_then(|sample| sample.swap_used_bytes);
 
-        let planned = |cost: InstanceCost| {
-            plan_mac_instances(&MacInstanceInputs {
-                memory_bytes: inputs.memory_bytes,
-                cost,
-                model_limit: inputs.model_limit,
-                pinned: match inputs.instances {
-                    InstancePolicy::Pinned(count) => Some(count),
-                    InstancePolicy::Automatic { .. } => None,
-                },
-            })
-        };
-        let choose = |recommended: u32| match inputs.instances {
-            InstancePolicy::Pinned(count) => count.max(1),
-            InstancePolicy::Automatic { max } => recommended.clamp(1, max.max(1)),
-        };
         // The profile's PLE SSD offload, off unless pinned.
         let (offload, first) = if cx.full_context {
             if inputs.model_limit < quip_types::FULL_CONTEXT_TOKENS {
@@ -701,10 +719,7 @@ where
             }
             (true, 1)
         } else {
-            (
-                cx.profile.ple_ssd_offload,
-                choose(planned(inputs.estimate).recommended),
-            )
+            (cx.profile.ple_ssd_offload, inputs.initial_count())
         };
         self.launch(stepper, cx, first, offload).await?;
         let unloaded = stepper
@@ -761,7 +776,12 @@ where
                 let points = self.calibrate(stepper, cx).await?;
                 cx.recorder
                     .measurements(ProbeMeasurements {
-                        profile_digest: cx.profile.digest(),
+                        profile_digest: ProbeMeasurements::digest_for(
+                            &crate::capacity::CapacityProfile {
+                                instances: first,
+                                ..cx.profile.clone()
+                            },
+                        ),
                         measured_at_ms: crate::now_ms(),
                         calibrations: points.clone(),
                         vram: Vec::new(),
@@ -777,7 +797,8 @@ where
                 grouped(MAC_CALIBRATION_TOKENS[0])
             )));
         };
-        let measured_slope = plausible_bytes_per_token(&points, inputs.estimate.bytes_per_token);
+        let measured_slope =
+            plausible_bytes_per_token(&points, QWEN4_MAC_INSTANCE_ESTIMATE.bytes_per_token);
         let bytes_per_token = measured_slope.unwrap_or(inputs.estimate.bytes_per_token);
 
         // With R and s measured, an automatic count may change.
@@ -788,8 +809,8 @@ where
             bytes_per_token,
             measured: measured_slope.is_some(),
         };
-        let plan = planned(measured(resident_one));
-        let instances = choose(plan.recommended);
+        let plan = inputs.planned(measured(resident_one));
+        let instances = inputs.choose(plan.recommended);
         if instances != self.state.instances {
             self.launch(stepper, cx, instances, offload).await?;
             self.ensure_loaded(stepper, cx).await?;
@@ -842,16 +863,16 @@ where
         } else {
             search.result()
         };
-        // A validation is never reused across runs (design section 5.8),
-        // and neither is a calibration standing in for one: with nothing
-        // validated, the earlier run's calibrations are asked again.
-        if reused_calibrations && !result.validated {
+        // A calibration can stand in for validation only on the same
+        // run and under the same load. A new count needs its own pass.
+        if !result.validated && (reused_calibrations || instances != first) {
             let calibrated = self.calibrate_again(stepper, cx, &points).await?;
             result = search.fallback(calibrated);
         }
 
-        let mut alternatives =
-            planned(measured(resident_bytes / u64::from(instances))).alternatives;
+        let mut alternatives = inputs
+            .planned(measured(resident_bytes / u64::from(instances)))
+            .alternatives;
         if offload {
             // Pinned offload: the resident profile is the alternative, which
             // would load more than the pin set out to save.
@@ -882,7 +903,7 @@ where
         if !result.validated && stepper.budget.exhausted() {
             return Err(End::OutOfTime);
         }
-        let plan = planned(measured(resident_bytes / u64::from(instances)));
+        let plan = inputs.planned(measured(resident_bytes / u64::from(instances)));
         Ok(self.result(
             result,
             instances,
@@ -1105,6 +1126,10 @@ where
     E: ProbeEngines,
     S: ProbeSampler<Sample = MacSample> + 'static,
 {
+    fn calibration_instances(&self, _configured: u32) -> u32 {
+        self.inputs.initial_count()
+    }
+
     async fn measure(&mut self, cx: &mut MeasureContext<'_>) -> Measured {
         // An engine left by a run that was dropped mid-way stops first.
         self.stop_engine(cx).await;

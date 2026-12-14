@@ -2414,3 +2414,110 @@ fn a_plan_names_a_carried_over_or_restored_measurement_in_place_of_a_stale_recei
         ],
     );
 }
+
+#[test]
+fn the_mac_plan_uses_only_a_compatible_per_instance_cost() {
+    use crate::capacity::{InstancePolicy, MemoryModel};
+
+    let state = tempfile::tempdir().unwrap();
+    let memory = 128 * GIB;
+    let facts = HostFacts {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        platform: PlatformFacts::Mac(MacFacts {
+            model: Some("Mac17,1".into()),
+            chip: Some("Apple M5 Max".into()),
+            memory_bytes: Some(memory),
+            os_version: Some("26.2".into()),
+            wired_limit_mb: Some(0),
+            translated: false,
+        }),
+    };
+    let managed = ManagedOmlxSettings::new("/opt/python".into());
+    let target = CapacityTarget::omlx_with_maximum(&managed, 1, &facts).unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedOmlx(managed),
+        ..Settings::default()
+    };
+    let prediction = || build(&settings, &facts, &FakeGpus::default(), state.path()).prediction;
+    let unmeasured = prediction().context_tokens;
+    let receipt = CapacityReceipt::new(target.profile.clone(), 524_288, 1_765_324_800_000, "test");
+    let mut report = report_for(&receipt, &facts);
+    report.probe_version = crate::capacity::probe::search::PROBE_VERSION;
+    report.decision.quantization = None;
+    report.memory_model = Some(MemoryModel {
+        resident_bytes: 64 * GIB,
+        bytes_per_token: 64 * 1024,
+        guard_bytes_per_token: None,
+    });
+    report.alternatives = plan_mac_instances(&MacInstanceInputs {
+        memory_bytes: memory,
+        cost: InstanceCost {
+            measured: true,
+            ..QWEN4_MAC_INSTANCE_ESTIMATE
+        },
+        model_limit: target.model_limit.unwrap(),
+        pinned: None,
+    })
+    .alternatives;
+    write_report(state.path(), &report).unwrap();
+    let measured = prediction();
+    assert!(measured.context_tokens < unmeasured);
+    assert!(measured.limited_by.unwrap().contains("measured cost"));
+    let estimate = |candidate: &CapacityProbeReport, count| {
+        InstanceCost::for_mac(&target, count, memory, Some(candidate))
+    };
+    assert!(estimate(&report, InstancePolicy::Pinned(1)).measured);
+    let mut predicted = report.clone();
+    predicted.alternatives[0].measured = false;
+    write_report(state.path(), &predicted).unwrap();
+    assert!(!estimate(&predicted, target.instances).measured);
+    assert!(!prediction().limited_by.unwrap().contains("measured cost"));
+    predicted.alternatives.clear();
+    assert!(!estimate(&predicted, target.instances).measured);
+    let mut pair = report.clone();
+    pair.profile.instances = 2;
+    pair.decision.instances = 2;
+    let mut multi = target.clone();
+    multi.instances = InstancePolicy::Automatic { max: 2 };
+    assert!(InstanceCost::for_mac(&multi, multi.instances, memory, Some(&pair)).measured);
+    assert_eq!(
+        InstanceCost::for_mac(&multi, InstancePolicy::Pinned(1), memory, Some(&pair)),
+        QWEN4_MAC_INSTANCE_ESTIMATE
+    );
+    assert_eq!(
+        estimate(&report, InstancePolicy::Pinned(2)),
+        QWEN4_MAC_INSTANCE_ESTIMATE
+    );
+    let incompatible = |change: fn(&mut CapacityProbeReport)| {
+        let mut candidate = report.clone();
+        change(&mut candidate);
+        assert_eq!(
+            estimate(&candidate, target.instances),
+            QWEN4_MAC_INSTANCE_ESTIMATE
+        );
+    };
+    incompatible(|r| r.host_facts.clear());
+    incompatible(|r| r.profile.host.push('x'));
+    incompatible(|r| r.profile.backend_revision.push('x'));
+    incompatible(|r| r.profile.model.push('x'));
+    incompatible(|r| r.probe_version += 1);
+    incompatible(|r| r.decision.instances = 2);
+    incompatible(|r| {
+        r.profile.instances = 2;
+        r.decision.instances = 2;
+    });
+    incompatible(|r| r.decision.parallel = 2);
+    incompatible(|r| r.decision.ple_ssd_offload = true);
+    incompatible(|r| {
+        r.profile.ple_ssd_offload = true;
+        r.decision.ple_ssd_offload = true;
+    });
+    incompatible(|r| r.memory_model = None);
+    incompatible(|r| r.memory_model.as_mut().unwrap().bytes_per_token = 0);
+    incompatible(|r| r.memory_model.as_mut().unwrap().resident_bytes = 0);
+    incompatible(|r| r.memory_model.as_mut().unwrap().resident_bytes = u64::MAX);
+    report.profile.weights.push('x');
+    write_report(state.path(), &report).unwrap();
+    assert_eq!(prediction().context_tokens, unmeasured);
+}

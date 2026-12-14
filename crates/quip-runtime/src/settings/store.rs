@@ -20,6 +20,18 @@ pub(super) const SETTINGS_LOCK: &str = "settings.lock";
 const APPLIED_FILE: &str = "applied-settings.json";
 const APPLIED_LOCK: &str = "applied-settings.lock";
 
+/// The caller holds settings.lock. Recheck after waiting for publication,
+/// including live edits that would otherwise merge into the new document.
+pub(super) fn require_writable(directory: &Directory) -> SettingsResult<()> {
+    match crate::service::settings_reserved(directory.path()) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(SettingsError::OfflineUpdate),
+        Err(_) => Err(SettingsError::Invalid(
+            "cannot verify the service update. Check the installation with `quip doctor` before saving settings",
+        )),
+    }
+}
+
 /// A private configuration directory, pinned once it exists. Opening and
 /// reading a store never create files or directories.
 #[derive(Clone)]
@@ -175,6 +187,7 @@ impl SettingsStore {
             Ok(())
         };
         require_absent()?;
+        require_writable(&directory)?;
         directory.write(SETTINGS_FILE, document.as_bytes(), require_absent)?;
         snapshot_from_document(directory.path(), document)
     }
@@ -223,7 +236,8 @@ impl SettingsStore {
     /// `baseline` to other settings are kept; one to a setting this save
     /// changes is a `Conflict`. So a save that waits while an activation
     /// holds the settings lock lands on the settings the activation leaves,
-    /// applied or restored.
+    /// applied or restored. A pending offline service update that needs
+    /// those exact settings refuses the save until the operator finishes.
     pub fn update_live(
         &self,
         baseline: &Settings,
@@ -287,6 +301,7 @@ impl SettingsStore {
         expected: &SettingsStamp,
         document: String,
     ) -> SettingsResult<SettingsSnapshot> {
+        require_writable(directory)?;
         let result = snapshot_from_document(directory.path(), document)?;
         // Advisory locking serializes cooperating writers. Rechecking the exact
         // bytes also detects manual edits made before the rename; filesystem
@@ -464,8 +479,14 @@ impl SettingsActivation {
     }
 
     pub(crate) fn desired_stamp(&self, setup: &SetupSettings) -> SettingsResult<SettingsStamp> {
+        self.desired_snapshot(setup).map(|snapshot| snapshot.stamp)
+    }
+
+    pub(crate) fn desired_snapshot(
+        &self,
+        setup: &SetupSettings,
+    ) -> SettingsResult<SettingsSnapshot> {
         snapshot_from_document(self.directory.path(), setup.desired.clone())
-            .map(|snapshot| snapshot.stamp)
     }
 
     pub(crate) fn applied(&self, setup: &SetupSettings) -> SettingsResult<bool> {

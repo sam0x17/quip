@@ -43,6 +43,9 @@ pub enum DaemonTransition {
     /// daemon with it. `revision` is the build's Git revision, cut to eight
     /// digits, when a source update built it.
     Updating { revision: Option<String> },
+    /// The operator installed a generation with startup inhibited. Only the
+    /// matching activation decision can start it.
+    AwaitingActivation,
     /// The service is stopping or starting the daemon, as `quip restart`, a
     /// settings activation or a rollback does.
     Restarting,
@@ -65,14 +68,14 @@ impl DaemonTransition {
     /// failure takes as long again to bring the old build back, so a client
     /// waits two and a half minutes for one. A start can take as long as a
     /// managed engine's launch. A stopped service gets a few seconds, the
-    /// moment a restart spends between its stop and its start. Without a
-    /// service there is nothing to wait for.
+    /// moment a restart spends between its stop and its start. A missing
+    /// service or an update awaiting an operator has no automatic start.
     pub fn patience(&self) -> Duration {
         match self {
             Self::Updating { .. } | Self::Restarting => Duration::from_secs(150),
             Self::Starting => Duration::from_secs(90),
             Self::Stopped => Duration::from_secs(5),
-            Self::NoService => Duration::ZERO,
+            Self::AwaitingActivation | Self::NoService => Duration::ZERO,
         }
     }
 
@@ -84,6 +87,7 @@ impl DaemonTransition {
                 revision: Some(revision),
             } => format!("Updating Quip to {revision}"),
             Self::Updating { revision: None } => "Updating Quip".into(),
+            Self::AwaitingActivation => "Awaiting activation by the approving operator".into(),
             Self::Restarting => "Restarting the daemon".into(),
             Self::Starting => "Starting the daemon".into(),
             Self::Stopped | Self::NoService => "Reconnecting to the daemon".into(),
@@ -97,6 +101,9 @@ impl DaemonTransition {
                 "the Quip daemon did not come back; run `quip doctor` to see why"
             }
             Self::Stopped => "the Quip daemon is stopped; run `quip start`",
+            Self::AwaitingActivation => {
+                "the Quip update is awaiting activation. The operator with the original approval and proof must finish it with `--activate-drained`"
+            }
             Self::NoService => "start `quip daemon run --endpoint <chat-completions-url>` first",
         }
     }
@@ -109,7 +116,7 @@ impl DaemonTransition {
             Self::Updating { revision } => (Some(DaemonActivity::Updating), revision.clone()),
             Self::Restarting => (Some(DaemonActivity::Restarting), None),
             Self::Starting => (Some(DaemonActivity::Starting), None),
-            Self::Stopped => (Some(DaemonActivity::Stopped), None),
+            Self::AwaitingActivation | Self::Stopped => (Some(DaemonActivity::Stopped), None),
             Self::NoService => (None, None),
         }
     }
@@ -123,6 +130,16 @@ pub fn daemon_transition(paths: &RuntimePaths) -> DaemonTransition {
     // An update keeps its record from before it stops the daemon until the
     // new one answers, or until it has put the old build back.
     if let Some(update) = read_record(&service.join("update.json")) {
+        // A drained update publishes the launcher before a separate command
+        // permits startup. Once activation begins the ordinary wait applies
+        // again. Manual staging carries no source revision.
+        if let Some(step) = update.pointer("/phase/drain/step").and_then(Value::as_str) {
+            return if step == "published" {
+                DaemonTransition::AwaitingActivation
+            } else {
+                DaemonTransition::Updating { revision: None }
+            };
+        }
         let revision = update
             .pointer("/candidate/executable")
             .and_then(Value::as_str)
@@ -566,6 +583,47 @@ mod tests {
         // A damaged record counts as missing.
         fs::write(paths.config.join("service/update.json"), "{").unwrap();
         assert_eq!(daemon_transition(&paths), DaemonTransition::Restarting);
+    }
+
+    #[test]
+    fn a_published_drain_ends_the_wait_until_the_operator_activates_it() {
+        let (_root, paths) = directories();
+        let step = |step| {
+            let update = json!({
+                "phase": {"drain": {"step": step, "approval": "private"}},
+                "candidate": {"executable": paths.config.join("service/bin").join(DIGEST).join("quip")},
+            });
+            fs::write(paths.config.join("service/update.json"), update.to_string()).unwrap();
+        };
+        fs::write(
+            paths.config.join(format!("source-update-{DIGEST}.rev")),
+            "12345678",
+        )
+        .unwrap();
+        let absent = || RuntimeError::Io(io::ErrorKind::NotFound.into());
+        let updating = DaemonTransition::Updating { revision: None };
+        let mut wait = DaemonWait::default();
+        step("install");
+        assert_eq!(
+            wait.failed(&paths, absent()).unwrap().show,
+            Some(updating.clone())
+        );
+        step("published");
+        let transition = daemon_transition(&paths);
+        assert_eq!(transition, DaemonTransition::AwaitingActivation);
+        assert_eq!(transition.patience(), Duration::ZERO);
+        assert_eq!(
+            transition.rpc_activity(),
+            (Some(DaemonActivity::Stopped), None)
+        );
+        for mut client in [wait, DaemonWait::default()] {
+            let error = client.failed(&paths, absent()).unwrap_err().to_string();
+            assert!(error.contains("awaiting activation"), "{error}");
+            assert!(error.contains("original approval and proof"), "{error}");
+            assert!(!error.contains("private") && !error.contains("quip start"));
+        }
+        step("starting");
+        assert_eq!(daemon_transition(&paths), updating);
     }
 
     #[test]

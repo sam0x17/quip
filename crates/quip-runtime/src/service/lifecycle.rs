@@ -103,6 +103,15 @@ impl ServiceManager {
         layout: &Layout,
         manifest: &mut Manifest,
     ) -> ServiceResult<ServiceStatus> {
+        self.start_managed(layout, manifest, false).await
+    }
+
+    pub(super) async fn start_managed(
+        &self,
+        layout: &Layout,
+        manifest: &mut Manifest,
+        keep_enabled: bool,
+    ) -> ServiceResult<ServiceStatus> {
         ownership::check_registration(layout, manifest)?;
         if manifest
             .pending
@@ -114,6 +123,9 @@ impl ServiceManager {
             ));
         }
         let view = self.inspect_manager(layout, Some(manifest)).await?;
+        if keep_enabled {
+            check_enabled(&view, manifest)?;
+        }
         if let Some(status) = self.live(layout, Some(manifest)).await? {
             require_manager_pid(&view, &status.identity)?;
             if !status.admission_open || manifest.current.inhibited {
@@ -131,6 +143,12 @@ impl ServiceManager {
                 "manager process is live but daemon identity is unavailable".into(),
             ));
         }
+        // Drained retries can reach this point with the candidate already
+        // enabled after a failed start. A live, ready daemon returned above.
+        if keep_enabled {
+            self.require_settled(layout, manifest).await?;
+            ownership::check_registration(layout, manifest)?;
+        }
         let before = manifest
             .operation_before
             .clone()
@@ -141,7 +159,9 @@ impl ServiceManager {
         manifest.pending = Some("starting".into());
         ownership::save(layout, manifest)?;
         let result = async {
-            self.enable_manager(layout, manifest).await?;
+            if !keep_enabled {
+                self.enable_manager(layout, manifest).await?;
+            }
             self.activate_manager(layout, manifest).await?;
             let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
             loop {
@@ -153,7 +173,16 @@ impl ServiceManager {
                     }
                     match self.inspect_manager(layout, Some(manifest)).await {
                         Ok(view) if view.state == ManagerState::Running => {
+                            if keep_enabled {
+                                check_enabled(&view, manifest)?;
+                            }
                             require_manager_pid(&view, &status.identity)?;
+                            #[cfg(test)]
+                            if keep_enabled && update::handover::ACTIVATE_AT.get() == 3 {
+                                return Err(ServiceError::Degraded(
+                                    "interrupted before recording activation".into(),
+                                ));
+                            }
                             manifest.pending = None;
                             manifest.operation_before = None;
                             ownership::save(layout, manifest)?;
@@ -174,6 +203,10 @@ impl ServiceManager {
         .await;
         match result {
             Ok(status) => Ok(status),
+            // Once the published generation may have migrated its journal,
+            // leave the exact starting operation retryable. Systemd can also
+            // restart this generation after a failed exec or readiness check.
+            Err(error) if keep_enabled => Err(error),
             Err(error) => {
                 // Persist the failed activation before disabling restart. If a
                 // daemon did start, ordinary lifecycle shutdown must drain it.
@@ -214,6 +247,30 @@ impl ServiceManager {
         manifest: &mut Manifest,
         force: bool,
     ) -> ServiceResult<ServiceStatus> {
+        self.drain_inner(layout, manifest, force, None).await
+    }
+
+    pub(super) async fn drain_inner(
+        &self,
+        layout: &Layout,
+        manifest: &mut Manifest,
+        force: bool,
+        instance: Option<CommandId>,
+    ) -> ServiceResult<ServiceStatus> {
+        let keep_enabled = instance.is_some();
+        if let Some(instance) = instance
+            && (self.spec.platform != ServicePlatform::Systemd
+                || force
+                || !manifest.current.enabled
+                || manifest
+                    .shutdown_ticket
+                    .as_ref()
+                    .is_some_and(|t| t.force || t.instance_id != instance))
+        {
+            return Err(ServiceError::Ownership(
+                "drain identity or policy changed".into(),
+            ));
+        }
         ownership::check_registration(layout, manifest)?;
         if manifest.pending.as_deref().is_some_and(|pending| {
             !matches!(
@@ -234,12 +291,14 @@ impl ServiceManager {
                 receipt.ticket == ticket && receipt.phase == ShutdownPhase::Stopped
             })
         {
-            if !manifest.current.inhibited || manifest.current.enabled {
+            if !manifest.current.inhibited || manifest.current.enabled != keep_enabled {
                 return Err(ServiceError::Degraded(
                     "stopped receipt has no durable inhibition".into(),
                 ));
             }
-            return self.finish_stop(layout, manifest, &ticket).await;
+            return self
+                .finish_stop(layout, manifest, &ticket, keep_enabled)
+                .await;
         }
         // launchd may still report a failed candidate's PID while its backend
         // exits, before the daemon has ever opened its socket. Recheck both
@@ -260,8 +319,16 @@ impl ServiceManager {
             tokio::time::sleep(POLL_INTERVAL).await;
         };
         let Some(live) = live else {
+            if keep_enabled && manifest.shutdown_ticket.is_some() {
+                return Err(drain_receipt_error());
+            }
             if manifest.shutdown_ticket.is_some() {
                 return Err(ServiceError::Degraded("shutdown outcome lacks its durable stopped receipt; inspect the installation, then roll back offline to recover".into()));
+            }
+            if keep_enabled {
+                return Err(ServiceError::Degraded(
+                    "drain requires the original live daemon or its stopped receipt".into(),
+                ));
             }
             if view.state == ManagerState::Running {
                 return Err(ServiceError::Degraded(
@@ -285,6 +352,16 @@ impl ServiceManager {
             return self.status_from(layout, manifest).await;
         };
         require_manager_pid(&view, &live.identity)?;
+        if let Some(instance) = instance {
+            check_enabled(&view, manifest)?;
+            if live.identity.instance_id != instance
+                || (manifest.shutdown_ticket.is_none() && !live.admission_open)
+            {
+                return Err(ServiceError::Ownership(
+                    "the original daemon is no longer available for drain".into(),
+                ));
+            }
+        }
         let ticket = match &manifest.shutdown_ticket {
             Some(ticket) if ticket.instance_id == live.identity.instance_id => ticket.clone(),
             Some(_) => {
@@ -315,6 +392,12 @@ impl ServiceManager {
                         return Ok(phase);
                     }
                     ShutdownPhase::Draining => {}
+                    ShutdownPhase::Refused if keep_enabled => {
+                        return Err(ServiceError::Busy(
+                            "active work prevents the drain. Wait and retry the same approval."
+                                .into(),
+                        ));
+                    }
                     ShutdownPhase::Refused => return Err(ServiceError::Busy(refusal(&status))),
                     _ => {
                         return Err(ServiceError::Lifecycle(
@@ -340,11 +423,11 @@ impl ServiceManager {
         };
         if phase == ShutdownPhase::Prepared {
             manifest.current.inhibited = true;
-            manifest.current.enabled = false;
+            manifest.current.enabled = keep_enabled;
             if let Err(error) = ownership::save(layout, manifest) {
                 return self.abort_stop(layout, manifest, &ticket, error).await;
             }
-            if let Err(error) = self.disable_manager(layout).await {
+            if !keep_enabled && let Err(error) = self.disable_manager(layout).await {
                 return self.abort_stop(layout, manifest, &ticket, error).await;
             }
             manifest.pending = Some("committing_stop".into());
@@ -352,7 +435,7 @@ impl ServiceManager {
                 return self.abort_stop(layout, manifest, &ticket, error).await;
             }
         } else if !manifest.current.inhibited
-            || manifest.current.enabled
+            || manifest.current.enabled != keep_enabled
             || manifest.pending.as_deref() != Some("committing_stop")
         {
             return Err(ServiceError::Degraded(
@@ -368,6 +451,9 @@ impl ServiceManager {
                 ShutdownPhase::Committed | ShutdownPhase::Stopped
             )
         {
+            if keep_enabled {
+                return Err(drain_receipt_error());
+            }
             return Err(ServiceError::Degraded(
                 "shutdown commit was not acknowledged; retry stop with the same stored ticket"
                     .into(),
@@ -378,9 +464,14 @@ impl ServiceManager {
             if control.receipt(&ticket).await?.is_some_and(|receipt| {
                 receipt.ticket == ticket && receipt.phase == ShutdownPhase::Stopped
             }) {
-                return self.finish_stop(layout, manifest, &ticket).await;
+                return self
+                    .finish_stop(layout, manifest, &ticket, keep_enabled)
+                    .await;
             }
             if tokio::time::Instant::now() >= deadline {
+                if keep_enabled {
+                    return Err(drain_receipt_error());
+                }
                 return Err(ServiceError::Degraded(format!(
                     "shutdown stopped receipt not observed; retry stop to recover{}",
                     if commit.is_err() {
@@ -446,6 +537,7 @@ impl ServiceManager {
         layout: &Layout,
         manifest: &mut Manifest,
         ticket: &ShutdownTicket,
+        keep_enabled: bool,
     ) -> ServiceResult<ServiceStatus> {
         let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
         let _offline = loop {
@@ -467,13 +559,20 @@ impl ServiceManager {
             }
         };
         manifest.current.inhibited = true;
-        manifest.current.enabled = false;
+        manifest.current.enabled = keep_enabled;
         ownership::save(layout, manifest)?;
-        self.disable_manager(layout).await?;
+        if !keep_enabled {
+            self.disable_manager(layout).await?;
+        }
         // launchd/systemd can retain the exited PID briefly after state release.
         loop {
             match self.inspect_manager(layout, Some(manifest)).await {
-                Ok(view) if view.state != ManagerState::Running => break,
+                Ok(view) if view.state != ManagerState::Running => {
+                    if keep_enabled {
+                        check_enabled(&view, manifest)?;
+                    }
+                    break;
+                }
                 Ok(_) | Err(ServiceError::ManagerTransition(_)) => {}
                 Err(error) => return Err(error),
             }
@@ -484,13 +583,30 @@ impl ServiceManager {
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-        self.unload_manager(layout, manifest).await?;
+        if !keep_enabled {
+            self.unload_manager(layout, manifest).await?;
+        }
         manifest.shutdown_ticket = None;
         manifest.pending = None;
         manifest.operation_before = None;
         ownership::save(layout, manifest)?;
         self.status_from(layout, manifest).await
     }
+}
+
+fn drain_receipt_error() -> ServiceError {
+    ServiceError::Degraded(
+        "drain lacks a verified stopped receipt. Preserve the ticket and checkpoint. Retry --install-drained only with the same approval and proof after checking the original service. If the receipt stays missing, stop for incident review.".into(),
+    )
+}
+
+pub(super) fn check_enabled(view: &manager::ManagerView, manifest: &Manifest) -> ServiceResult<()> {
+    if manifest.identity.platform != ServicePlatform::Systemd || view.enabled != Some(true) {
+        return Err(ServiceError::Ownership(
+            "the owned systemd unit must remain enabled".into(),
+        ));
+    }
+    view.check_activation(ServicePlatform::Systemd, &manifest.current)
 }
 
 /// The message for a refused ordinary stop, naming a turn that waits for the

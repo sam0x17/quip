@@ -21,6 +21,8 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("drain_action").args(["review_drained", "install_drained", "activate_drained", "cancel_drained"])))]
+#[command(group(clap::ArgGroup::new("recovery_action").args(["review_recovery", "recover_drained"])))]
 pub(crate) struct UpdateArgs {
     /// Stage this locally built, verified executable.
     #[arg(long, requires = "sha256")]
@@ -31,6 +33,76 @@ pub(crate) struct UpdateArgs {
     /// Override the installed quip command found on PATH.
     #[arg(long)]
     install_path: Option<PathBuf>,
+    /// Inspect the running predecessor and print its drained update proof.
+    #[arg(long, value_name="APPROVAL_ID", requires_all=["install_path","from_binary"], conflicts_with_all=["wait","automatic","drain_proof","drain_change"])]
+    review_drained: Option<quip_types::CommandId>,
+    /// Remove this exact managed llama.cpp context pin during the approved drain.
+    #[arg(long, requires_all=["drain_action","expected_revision","expected_digest"], value_parser=clap::value_parser!(u32).range(1..))]
+    unpin_context: Option<u32>,
+    /// Original settings revision, also on retries after the unpin.
+    #[arg(long, requires = "unpin_context")]
+    expected_revision: Option<u64>,
+    /// Original settings SHA-256 including comments and formatting.
+    #[arg(long, requires = "unpin_context")]
+    expected_digest: Option<String>,
+    /// Drain the reviewed instance and publish the candidate while inhibited.
+    #[arg(
+        long,
+        value_name = "APPROVAL_ID",
+        group = "drain_change",
+        requires = "drain_proof"
+    )]
+    install_drained: Option<quip_types::CommandId>,
+    /// Permit the approved generation to start and migrate the journal.
+    #[arg(
+        long,
+        value_name = "APPROVAL_ID",
+        group = "drain_change",
+        requires = "drain_proof"
+    )]
+    activate_drained: Option<quip_types::CommandId>,
+    /// Retire an untouched drain of a healthy original generation.
+    #[arg(
+        long,
+        value_name = "APPROVAL_ID",
+        group = "drain_change",
+        requires = "drain_proof"
+    )]
+    cancel_drained: Option<quip_types::CommandId>,
+    /// Review a failed drain or ordinary rollback offline with a fresh approval ID.
+    #[arg(long, value_name="NEW_ID", group="drain_change", requires="recovery_kind", conflicts_with_all=["unpin_context","recovery_proof"])]
+    review_recovery: Option<quip_types::CommandId>,
+    /// Retire a lost ticket or publish an inhibited forward repair offline.
+    #[arg(long, visible_alias="publish-recovery", value_name="NEW_ID", group="drain_change", requires_all=["recovery_kind","recovery_proof"], conflicts_with="unpin_context")]
+    recover_drained: Option<quip_types::CommandId>,
+    /// Abandon an unresolved stop before publication. Leave the original inhibited.
+    #[arg(
+        long,
+        value_name = "PRIOR_ID",
+        group = "recovery_kind",
+        requires_all = ["recovery_action", "drain_proof"]
+    )]
+    abandon_drain: Option<quip_types::CommandId>,
+    /// Replace a failed starting generation with the verified new executable.
+    #[arg(
+        long,
+        value_name = "PRIOR_ID",
+        group = "recovery_kind",
+        requires_all = ["recovery_action", "drain_proof"]
+    )]
+    repair_drain: Option<quip_types::CommandId>,
+    /// Repair a stopped ordinary rollback with this queued approval ID.
+    #[arg(long, value_name="PRIOR_ID", group="recovery_kind", requires_all=["recovery_action","failed_sha256","install_path","from_binary"], conflicts_with_all=["drain_proof","wait","automatic"])]
+    repair_rollback: Option<quip_types::CommandId>,
+    /// SHA-256 of the failed ordinary candidate, retained in the service store.
+    #[arg(long, requires = "repair_rollback")]
+    failed_sha256: Option<String>,
+    /// New proof from --review-recovery. Reuse as --drain-proof for activation.
+    #[arg(long, requires = "recover_drained")]
+    recovery_proof: Option<String>,
+    /// Approval proof for the drain being continued or recovered.
+    #[arg(long,requires_all=["install_path","from_binary","drain_change"],conflicts_with_all=["wait","automatic"])]
+    drain_proof: Option<String>,
     /// Wait for an active turn to finish before applying the update.
     #[arg(long)]
     wait: bool,
@@ -110,6 +182,112 @@ fn may_install_release(paths: &RuntimePaths, options: &UpdateArgs) -> bool {
 }
 
 pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> {
+    use quip_runtime::service::{
+        DrainAction, DrainRecovery, DrainRequest, DrainUnpin, RecoveryKind,
+    };
+    let drain = [
+        (options.review_drained, DrainAction::Review),
+        (options.install_drained, DrainAction::Install),
+        (options.activate_drained, DrainAction::Activate),
+        (options.cancel_drained, DrainAction::Cancel),
+        (options.review_recovery, DrainAction::Review),
+        (options.recover_drained, DrainAction::Install),
+    ]
+    .into_iter()
+    .find_map(|(id, action)| id.map(|id| (id, action)));
+    if let Some((id, action)) = drain {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or("HOME is unset")?;
+        let path = install_entry(
+            options
+                .install_path
+                .as_deref()
+                .ok_or("missing install path")?,
+            &paths.config,
+        )?;
+        let digest = options
+            .sha256
+            .as_deref()
+            .ok_or("missing candidate digest")?;
+        let service = manager(
+            &paths,
+            &home,
+            options.from_binary.ok_or("missing candidate executable")?,
+        )?;
+        let recovery = match (
+            options.abandon_drain,
+            options.repair_drain,
+            options.repair_rollback,
+        ) {
+            (None, None, None) => None,
+            (None, None, Some(prior)) => Some(DrainRecovery {
+                kind: RecoveryKind::Rollback,
+                prior,
+                proof: options
+                    .failed_sha256
+                    .as_deref()
+                    .ok_or("missing failed candidate digest")?,
+            }),
+            (Some(prior), None, None) | (None, Some(prior), None) => Some(DrainRecovery {
+                kind: if options.abandon_drain.is_some() {
+                    RecoveryKind::Abandon
+                } else {
+                    RecoveryKind::Repair
+                },
+                prior,
+                proof: options
+                    .drain_proof
+                    .as_deref()
+                    .ok_or("missing prior proof")?,
+            }),
+            _ => return Err("choose one recovery action".into()),
+        };
+        let unpin = match (
+            options.unpin_context,
+            options.expected_revision,
+            options.expected_digest,
+        ) {
+            (None, None, None) => None,
+            (Some(context), Some(revision), Some(digest)) => Some((
+                context,
+                quip_runtime::settings::SettingsStamp { revision, digest },
+            )),
+            _ => return Err("an unpin needs the original context, revision and digest".into()),
+        };
+        let status = service
+            .update_drained(
+                DrainRequest {
+                    approval: id,
+                    digest,
+                    launcher: &path,
+                    action,
+                    expected: if recovery.is_some() {
+                        options.recovery_proof.as_deref()
+                    } else {
+                        options.drain_proof.as_deref()
+                    },
+                    recovery,
+                    unpin: unpin.as_ref().map(|(context_tokens, expected)| DrainUnpin {
+                        context_tokens: *context_tokens,
+                        expected,
+                    }),
+                },
+                |settings| {
+                    crate::daemon_cli::prepare_execution(
+                        &paths,
+                        settings,
+                        std::env::current_exe()?,
+                        quip_runtime::settings::CredentialMode::Service,
+                    )?;
+                    Ok(())
+                },
+                |candidate, metadata| publish(&path, candidate, Some(metadata)),
+            )
+            .await?;
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
     if may_install_release(&paths, &options)
         && let Some(result) = release_update::update_command(&paths).await
     {
@@ -453,10 +631,10 @@ fn files_match(left: &Path, right: &Path, length: u64) -> io::Result<bool> {
     Ok(left.read(&mut a[..1])? == 0 && right.read(&mut b[..1])? == 0)
 }
 
-fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> Result<()> {
+fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> io::Result<()> {
     let directory = path
         .parent()
-        .ok_or("Quip PATH entry has no parent directory")?;
+        .ok_or_else(|| io::Error::other("Quip PATH entry has no parent directory"))?;
     let Some(before) = before else {
         symlink(candidate, path)?;
         File::open(directory)?.sync_all()?;
@@ -470,7 +648,7 @@ fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> Result<(
     let current = match fs::symlink_metadata(path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     };
     let identity = |metadata: &Metadata| {
         (
@@ -481,7 +659,9 @@ fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> Result<(
         )
     };
     if Some(identity(before)) != current.as_ref().map(identity) {
-        return Err("the Quip PATH entry changed while the daemon was updating".into());
+        return Err(io::Error::other(
+            "the Quip PATH entry changed while the daemon was updating",
+        ));
     }
     fs::rename(staged, path)?;
     File::open(directory)?.sync_all()?;
@@ -492,11 +672,301 @@ fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> Result<(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn the_drain_decision_precedes_execution_checks() {
+        use clap::Parser;
+        use quip_runtime::settings::{
+            AuthReference, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        #[derive(Parser)]
+        struct Test {
+            #[command(flatten)]
+            options: UpdateArgs,
+        }
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        SettingsStore::open(&paths.config)
+            .unwrap()
+            .initialize(Settings {
+                execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                    auth: Some(AuthReference::Environment {
+                        name: "TEST_AUTH".into(),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            crate::daemon_cli::preflight_start(&paths)
+                .unwrap_err()
+                .to_string()
+                .contains("foreground-only")
+        );
+        // The wrong candidate must fail the ownership check before attempting
+        // to use any saved credentials. No manager command can run.
+        let other = root.path().join("other");
+        fs::write(&other, b"other").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+        for action in ["--activate-drained", "--cancel-drained"] {
+            let args = Test::parse_from([
+                "test",
+                action,
+                &quip_types::CommandId::new().to_string(),
+                "--drain-proof",
+                "proof",
+                "--from-binary",
+                other.to_str().unwrap(),
+                "--sha256",
+                "hash",
+                "--install-path",
+                other.to_str().unwrap(),
+            ]);
+            let error = run(paths.clone(), args.options).await.unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<ServiceError>(),
+                    Some(ServiceError::Ownership(_))
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn drained_updates_require_private_candidate_path_digest_and_explicit_action() {
+        #[derive(clap::Parser)]
+        struct Test {
+            #[command(flatten)]
+            options: UpdateArgs,
+        }
+        use clap::Parser as _;
+        let id = quip_types::CommandId::new().to_string();
+        for flag in [
+            "--install-drained",
+            "--activate-drained",
+            "--cancel-drained",
+        ] {
+            let mut args = vec!["test", flag, id.as_str()];
+            for pair in [
+                ["--install-path", "/bin/quip"],
+                ["--from-binary", "/tmp/private"],
+                ["--sha256", "abc"],
+                ["--drain-proof", "proof"],
+            ] {
+                assert!(Test::try_parse_from(&args).is_err());
+                args.extend(pair);
+            }
+            assert!(Test::try_parse_from(&args).is_ok());
+            for other in ["--automatic", "--wait"] {
+                assert!(Test::try_parse_from(args.iter().copied().chain([other])).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn drain_review_and_changes_are_disjoint() {
+        #[derive(clap::Parser)]
+        struct Test {
+            #[command(flatten)]
+            options: UpdateArgs,
+        }
+        use clap::Parser as _;
+        let id = quip_types::CommandId::new().to_string();
+        let mut args = vec![
+            "test",
+            "--install-path",
+            "/bin/quip",
+            "--from-binary",
+            "/tmp/new",
+            "--sha256",
+            "abc",
+        ];
+        assert!(
+            Test::try_parse_from(
+                args.iter()
+                    .copied()
+                    .chain(["--review-drained", id.as_str()])
+            )
+            .is_ok()
+        );
+        args.extend(["--drain-proof", "proof"]);
+        assert!(Test::try_parse_from(&args).is_err());
+        assert!(
+            Test::try_parse_from(
+                args.iter()
+                    .copied()
+                    .chain(["--review-drained", id.as_str()])
+            )
+            .is_err()
+        );
+        args.extend(["--install-drained", id.as_str()]);
+        assert!(
+            Test::try_parse_from(
+                args.iter()
+                    .copied()
+                    .chain(["--activate-drained", id.as_str()])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unpin_requires_a_drain_and_the_complete_original_stamp() {
+        #[derive(clap::Parser)]
+        struct Test {
+            #[command(flatten)]
+            options: UpdateArgs,
+        }
+        use clap::Parser as _;
+        let id = quip_types::CommandId::new().to_string();
+        let digest = "0".repeat(64);
+        let base = [
+            "test",
+            "--install-path",
+            "/bin/quip",
+            "--from-binary",
+            "/private/new",
+            "--sha256",
+            &digest,
+        ];
+        let edit = [
+            "--unpin-context",
+            "184320",
+            "--expected-revision",
+            "1",
+            "--expected-digest",
+            &digest,
+        ];
+        assert!(Test::try_parse_from(base.into_iter().chain(edit)).is_err());
+        for flag in [
+            "--review-drained",
+            "--install-drained",
+            "--activate-drained",
+            "--cancel-drained",
+        ] {
+            let mut args = base.to_vec();
+            args.extend([flag, id.as_str()]);
+            if flag != "--review-drained" {
+                args.extend(["--drain-proof", &digest]);
+            }
+            for index in [0, 2, 4] {
+                let partial = edit[..index].iter().chain(&edit[index + 2..]).copied();
+                assert!(Test::try_parse_from(args.iter().copied().chain(partial)).is_err());
+            }
+            let options = Test::try_parse_from(args.iter().copied().chain(edit))
+                .unwrap()
+                .options;
+            assert_eq!(options.unpin_context, Some(184320));
+            assert_eq!(options.expected_revision, Some(1));
+            assert_eq!(options.expected_digest.as_ref(), Some(&digest));
+        }
+    }
+
+    #[test]
+    fn recovery_needs_a_separate_review_and_one_failed_drain() {
+        #[derive(clap::Parser)]
+        struct Test {
+            #[command(flatten)]
+            options: UpdateArgs,
+        }
+        use clap::Parser as _;
+        let old = quip_types::CommandId::new().to_string();
+        let fresh = quip_types::CommandId::new().to_string();
+        let base = [
+            "test",
+            "--install-path",
+            "/bin/quip",
+            "--from-binary",
+            "/private/fix",
+            "--sha256",
+            "hash",
+            "--drain-proof",
+            "old",
+        ];
+        assert!(
+            Test::try_parse_from(base.into_iter().chain(["--review-recovery", &fresh])).is_err()
+        );
+        for kind in ["--abandon-drain", "--repair-drain"] {
+            let args = base.into_iter().chain([kind, old.as_str()]);
+            assert!(Test::try_parse_from(args.clone()).is_err());
+            let review = args.clone().chain(["--review-recovery", &fresh]);
+            assert!(Test::try_parse_from(review.clone()).is_ok());
+            assert!(
+                Test::try_parse_from(review.clone().chain(["--recovery-proof", "proof"])).is_err()
+            );
+            assert!(Test::try_parse_from(review.chain(["--install-drained", &old])).is_err());
+            let apply = args.chain(["--recover-drained", &fresh]);
+            assert!(Test::try_parse_from(apply.clone()).is_err());
+            let complete = apply.chain(["--recovery-proof", "proof"]);
+            assert!(Test::try_parse_from(complete.clone()).is_ok());
+            assert!(Test::try_parse_from(complete.chain(["--wait"])).is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_repair_requires_an_explicit_candidate_and_separate_approval() {
+        #[derive(clap::Parser)]
+        struct Test {
+            #[command(flatten)]
+            _options: UpdateArgs,
+        }
+        use clap::Parser as _;
+        let prior = quip_types::CommandId::new().to_string();
+        let fresh = quip_types::CommandId::new().to_string();
+        let base = [
+            "test",
+            "--install-path",
+            "/bin/quip",
+            "--from-binary",
+            "/private/fix",
+            "--sha256",
+            "new",
+            "--repair-rollback",
+            prior.as_str(),
+        ];
+        let review = ["--review-recovery", fresh.as_str()];
+        assert!(Test::try_parse_from(base.into_iter().chain(review)).is_err());
+        let full = base.into_iter().chain(["--failed-sha256", "failed"]);
+        assert!(Test::try_parse_from(full.clone()).is_err());
+        assert!(Test::try_parse_from(full.clone().chain(review)).is_ok());
+        let apply = full.chain(["--publish-recovery", fresh.as_str()]);
+        assert!(Test::try_parse_from(apply.clone()).is_err());
+        let approved = apply.chain(["--recovery-proof", "proof"]);
+        assert!(Test::try_parse_from(approved.clone()).is_ok());
+        for extra in [
+            &["--wait"][..],
+            &["--automatic"],
+            &["--drain-proof", "other"],
+            &["--repair-drain", prior.as_str()],
+            &["--activate-drained", fresh.as_str()],
+        ] {
+            assert!(Test::try_parse_from(approved.clone().chain(extra.iter().copied())).is_err());
+        }
+    }
+
     fn options(automatic: bool, from_binary: Option<&str>) -> UpdateArgs {
         UpdateArgs {
             from_binary: from_binary.map(PathBuf::from),
             sha256: from_binary.map(|_| "0".repeat(64)),
             install_path: None,
+            review_drained: None,
+            review_recovery: None,
+            recover_drained: None,
+            abandon_drain: None,
+            repair_drain: None,
+            repair_rollback: None,
+            failed_sha256: None,
+            recovery_proof: None,
+            unpin_context: None,
+            expected_revision: None,
+            expected_digest: None,
+            cancel_drained: None,
+            drain_proof: None,
+            install_drained: None,
+            activate_drained: None,
             wait: true,
             automatic,
         }

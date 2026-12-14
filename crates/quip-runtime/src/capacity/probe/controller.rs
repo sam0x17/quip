@@ -340,7 +340,13 @@ impl<H: ProbeHost> ProbeController<H> {
         let now = crate::now_ms();
         let reusable = existing
             .and_then(|run| run.measurements)
-            .filter(|measurements| measurements.reusable_for(profile, now));
+            .filter(|measurements| {
+                let mut calibration = profile.clone();
+                if request.mode != ProbeMode::FullContext {
+                    calibration.instances = measurement.calibration_instances(profile.instances);
+                }
+                measurements.reusable_for(&calibration, now)
+            });
         let mut run = ProbeRun {
             schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
             run_id: request.run_id.clone(),
