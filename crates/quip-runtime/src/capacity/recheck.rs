@@ -1,0 +1,137 @@
+//! Evidence for scheduling a repeat Mac validation. Never grants capacity.
+
+use super::{CapacityReceipt, RECEIPT_DIRECTORY, RESUME_LIFETIME_MS, profile_file_stem, records};
+use crate::settings::filesystem::Directory;
+use quip_types::TimestampMs;
+use serde::{Deserialize, Serialize};
+use std::{io, path::Path};
+
+const MAX_BYTES: usize = 2048;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReserveMiss {
+    schema_version: u32,
+    probe_version: u32,
+    model: String,
+    original_run: String,
+    measured_at_ms: TimestampMs,
+    failed: u64,
+    pub(super) passed: u64,
+    profile: String,
+    receipt: String,
+}
+
+fn name(model: &str) -> String {
+    format!("recheck-{}.json", profile_file_stem("omlx", model))
+}
+
+fn read(state: &Path, model: &str) -> io::Result<Option<ReserveMiss>> {
+    records::read_record(
+        &state.join(RECEIPT_DIRECTORY),
+        &name(model),
+        MAX_BYTES,
+        |r: &ReserveMiss| {
+            r.validate()?;
+            if r.model != model {
+                return Err("Mac validation record belongs to another model");
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Only retire recognized records belonging to the removed model.
+pub(crate) fn removal_file(directory: &Directory, model: &str) -> Option<String> {
+    let name = name(model);
+    let bytes = directory.read(&name, MAX_BYTES).ok()??;
+    let saved = records::decode_record(&bytes, ReserveMiss::validate).ok()?;
+    (saved.model == model).then_some(name)
+}
+
+/// A disconnected or evicted worker also reports ReserveShort. Only a
+/// recorded limit breach is a reason to repeat a smaller validation.
+pub(super) fn breached_limit(report: &super::CapacityProbeReport, step: &super::ProbeStep) -> bool {
+    if let (Some(estimated), Some(limit)) = (step.estimated_bytes, step.limit_bytes)
+        && limit > 0
+        && estimated > limit
+    {
+        return true;
+    }
+    let total = report
+        .host_facts
+        .iter()
+        .find(|f| f.name == "hw.memsize")
+        .and_then(|f| f.value.parse::<u64>().ok());
+    let (Some(total), Some(others), Some(peak)) =
+        (total, report.conditions.others_bytes, step.peak_bytes)
+    else {
+        return false;
+    };
+    let budget = super::probe::contract::budget_from_others(total, others);
+    budget > 0 && peak > budget
+}
+
+impl ReserveMiss {
+    fn validate(&self) -> Result<(), &'static str> {
+        records::check_run_id(&self.original_run)?;
+        if self.schema_version != 1
+            || self.probe_version != super::probe::search::PROBE_VERSION
+            || !records::valid_receipt_digest(Some(&self.profile))
+            || !records::valid_receipt_digest(Some(&self.receipt))
+            || self.passed == 0
+            || self.failed <= self.passed
+            || !self.passed.is_multiple_of(super::plan::GRANULARITY)
+            || !self.failed.is_multiple_of(super::plan::GRANULARITY)
+        {
+            return Err("unexpected Mac validation record");
+        }
+        Ok(())
+    }
+
+    pub(super) fn new(receipt: &CapacityReceipt, run_id: &str, failed: u64) -> Self {
+        Self {
+            schema_version: 1,
+            probe_version: super::probe::search::PROBE_VERSION,
+            model: receipt.profile.model.clone(),
+            original_run: run_id.to_owned(),
+            measured_at_ms: receipt.measured_at_ms,
+            failed,
+            passed: receipt.context_tokens,
+            profile: receipt.profile.digest(),
+            receipt: receipt.digest(),
+        }
+    }
+
+    pub(super) fn load(state: &Path, receipt: &CapacityReceipt) -> Option<Self> {
+        let saved = read(state, &receipt.profile.model).ok()??;
+        (saved.receipt == receipt.digest()).then_some(saved)
+    }
+
+    pub(super) fn matches(&self, receipt: &CapacityReceipt, limit: u64, now: TimestampMs) -> bool {
+        self.validate().is_ok()
+            && self.passed == receipt.context_tokens
+            && self.failed <= limit
+            && self.profile == receipt.profile.digest()
+            && self.measured_at_ms <= receipt.measured_at_ms
+            && now
+                .checked_sub(self.measured_at_ms)
+                .is_some_and(|age| age < RESUME_LIFETIME_MS)
+    }
+
+    /// Carry the original deadline through a successful recheck. An unreadable
+    /// file might have been written by a newer version. Leave it in place.
+    pub(super) fn remember(mut self, state: &Path, current: &CapacityReceipt) {
+        if read(state, &self.model).is_err() {
+            return;
+        }
+        self.receipt = current.digest();
+        let _ = records::write_record(
+            &state.join(RECEIPT_DIRECTORY),
+            &name(&self.model),
+            &self,
+            MAX_BYTES,
+            Self::validate,
+        );
+    }
+}

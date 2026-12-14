@@ -577,16 +577,23 @@ pub fn mac_probe_budget(
     free_percent_at_start: u8,
     engine_unloaded_bytes: u64,
 ) -> MacBudget {
-    let percent = |share: u64| {
-        u64::try_from(u128::from(total_bytes) * u128::from(share) / 100).unwrap_or(u64::MAX)
-    };
-    let used = percent(100 - u64::from(free_percent_at_start.min(100)));
+    let used = share_of_memory(total_bytes, 100 - free_percent_at_start.min(100));
     let others_bytes = used.saturating_sub(engine_unloaded_bytes);
-    let keep_free = percent(100 - u64::from(MAC_ABORT_FREE_PERCENT)).saturating_sub(others_bytes);
     MacBudget {
-        bytes: mac_budget(total_bytes).min(keep_free),
+        bytes: budget_from_others(total_bytes, others_bytes),
         others_bytes,
     }
+}
+
+fn share_of_memory(total: u64, share: u8) -> u64 {
+    u64::try_from(u128::from(total) * u128::from(share) / 100).unwrap_or(u64::MAX)
+}
+
+/// Use the same reserve when checking a previous validation against its
+/// recorded starting conditions.
+pub(in crate::capacity) fn budget_from_others(total: u64, others: u64) -> u64 {
+    let keep_free = share_of_memory(total, 100 - MAC_ABORT_FREE_PERCENT).saturating_sub(others);
+    mac_budget(total).min(keep_free)
 }
 
 /// The Mac contract during a step.

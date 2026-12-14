@@ -451,6 +451,11 @@ fn capacity_files(state: &Path, model: &str) -> io::Result<Vec<(Directory, Vec<S
 
     let mut profiles = full_profile_files(&directory, backend, model)?;
     let stem = profile_file_stem(backend, model);
+    if backend == "omlx"
+        && let Some(name) = crate::capacity::recheck::removal_file(&directory, model)
+    {
+        profiles.push(name);
+    }
     // Leave files a later build may own in place, even when they are
     // larger than this build's report limit. Recovery uses the same check.
     match read_validations(state, backend, model) {

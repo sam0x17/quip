@@ -685,6 +685,43 @@ fn removal_and_recovery_preserve_newer_and_unidentifiable_large_validations() {
 }
 
 #[test]
+fn mac_recheck_cleanup_preserves_unknown_records_and_other_platforms() {
+    let name = format!("recheck-{}.json", profile_file_stem("omlx", ID));
+    for interrupted in [false, true] {
+        for version in [1, 2] {
+            let f = Fixture::new(Settings::default(), false);
+            recover(&f.paths);
+            let capacity = Directory::create(&f.paths.state.join("capacity")).unwrap();
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "schema_version": version,
+                "probe_version": crate::capacity::probe::search::PROBE_VERSION,
+                "model": ID,
+                "original_run": "earlier",
+                "measured_at_ms": 100,
+                "failed": 524_288,
+                "passed": 458_752,
+                "profile": format!("sha256:{}", "a".repeat(64)),
+                "receipt": format!("sha256:{}", "b".repeat(64)),
+            }))
+            .unwrap();
+            capacity.write(&name, &bytes, || Ok(())).unwrap();
+            if interrupted {
+                begin_removal(&f.paths, &f.records(), ID, &f.owned().weights).unwrap();
+                recover(&f.paths);
+            } else {
+                remove(&f.paths, entry(), true, None).unwrap();
+            }
+            assert!(!f.verified());
+            let keep = cfg!(target_os = "linux") || version != 1;
+            assert_eq!(
+                capacity.read(&name, bytes.len()).unwrap(),
+                keep.then_some(bytes)
+            );
+        }
+    }
+}
+
+#[test]
 fn removal_forgets_only_this_models_capacity_and_keeps_history() {
     let f = Fixture::new(Settings::default(), false);
     recover(&f.paths);

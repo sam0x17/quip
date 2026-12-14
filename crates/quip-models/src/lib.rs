@@ -13,6 +13,7 @@ pub mod external;
 #[cfg(feature = "mirror")]
 pub mod mirror;
 mod model_provider;
+mod prompt_time;
 mod provider;
 mod request;
 mod sse;
@@ -26,6 +27,7 @@ pub mod wire;
 
 pub use classify::MAX_RETRY_AFTER_MS;
 pub use model_provider::ModelProvider;
+pub use prompt_time::PromptTimer;
 pub use provider::{
     Answered, CompletionStream, EndpointConfig, OpenAiProvider, PromptProgress, ProxyPolicy,
 };

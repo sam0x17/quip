@@ -997,10 +997,17 @@ impl ProbeHost for Production {
 }
 
 fn facts(platform: &str) -> Vec<HostFact> {
-    vec![
+    let mut facts = vec![
         HostFact::new("os", platform),
         HostFact::new("arch", "aarch64"),
-    ]
+    ];
+    if platform == "macos" {
+        facts.push(HostFact::new(
+            "hw.memsize",
+            MacScript::default().memory_bytes.to_string(),
+        ));
+    }
+    facts
 }
 
 fn mac_target(instances: InstancePolicy, context: Option<u64>) -> CapacityTarget {
@@ -1415,6 +1422,83 @@ async fn an_ordinary_mac_repeat_rechecks_the_last_pass_without_a_speculative_inc
     assert!(report.decision.limited_by.contains("last verified context"));
 }
 
+fn repeat_record(state: &Path, model: &str) -> Option<String> {
+    let directory =
+        crate::settings::filesystem::Directory::open(&state.join("capacity")).unwrap()?;
+    crate::capacity::recheck::removal_file(&directory, model)
+}
+
+/// A successful recheck replaces the report. It must not erase the miss
+/// that justified skipping the two larger trials or refresh its age.
+#[tokio::test]
+async fn repeated_mac_validation_tracks_the_original_miss_only_until_it_expires() {
+    use crate::capacity::{RESUME_LIFETIME_MS, probe::controller::mac_recheck};
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let first = measured_after_reserve_failures(&state, &target).await;
+    for id in ["second", "third", "fourth"] {
+        let mut probe = mac_probe(MacScript::default(), target.instances, false);
+        let repeat = probe_run(
+            &state,
+            Production::default(),
+            request(id, target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(repeat.outcome.phase, ProbePhase::Applied);
+        assert_eq!(validations(&probe.world), [first.context_tokens]);
+        let latest = applied_receipt(&state, &target, 1);
+        let report = read_report(&state, "omlx", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.run_id, id);
+        assert_eq!(
+            report
+                .steps
+                .iter()
+                .filter(|s| s.kind == ProbeStepKind::Validate)
+                .count(),
+            1
+        );
+        let expiry = first.measured_at_ms + RESUME_LIFETIME_MS;
+        assert!(mac_recheck(&state, &target, 1, &latest, &report, expiry - 1).is_some());
+        assert!(mac_recheck(&state, &target, 1, &latest, &report, expiry).is_none());
+        let mut changed = latest.clone();
+        changed.method.insert_str(0, "changed ");
+        assert!(mac_recheck(&state, &target, 1, &changed, &report, expiry - 1).is_none());
+    }
+    let name = repeat_record(&state, "qwen4-abliterated").unwrap();
+    assert!(repeat_record(&state, "qwen4-standard").is_none());
+    let path = state.join("capacity").join(name);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (field, invalid) in [
+        ("original_run", "not a run"),
+        ("receipt", "wrong"),
+        ("profile", ""),
+    ] {
+        let mut malformed = saved.clone();
+        malformed[field] = serde_json::json!(invalid);
+        std::fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        assert!(repeat_record(&state, "qwen4-abliterated").is_none());
+    }
+    let newer = br#"{"schema_version":2,"new_data":true}"#;
+    std::fs::write(&path, newer).unwrap();
+    let mut probe = mac_probe(MacScript::default(), target.instances, false);
+    let next = probe_run(
+        &state,
+        Production::default(),
+        request("fifth", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(next.outcome.phase, ProbePhase::Applied);
+    assert_eq!(validations(&probe.world)[0], 581_632);
+    assert!(repeat_record(&state, "qwen4-abliterated").is_none());
+    assert_eq!(std::fs::read(path).unwrap(), newer);
+}
+
 #[tokio::test]
 async fn a_mac_recheck_still_has_to_pass_the_current_guard() {
     let (_root, state) = state();
@@ -1446,6 +1530,7 @@ async fn a_mac_recheck_still_has_to_pass_the_current_guard() {
         ]
     );
     assert_eq!(applied_receipt(&state, &target, 1).context_tokens, guarded);
+    assert!(repeat_record(&state, "qwen4-abliterated").is_none());
 }
 
 #[tokio::test]
@@ -1486,7 +1571,7 @@ async fn dedicated_mac_trials_and_offload_comparisons_skip_the_ordinary_recheck(
 #[tokio::test]
 async fn a_mac_recheck_needs_recent_matching_evidence_of_both_the_failure_and_the_pass() {
     use crate::capacity::{
-        CapacityProbeReport, RESUME_LIFETIME_MS, probe::controller::mac_recheck as check,
+        CapacityProbeReport, RESUME_LIFETIME_MS, probe::controller::mac_recheck,
     };
 
     let (_root, state) = state();
@@ -1496,6 +1581,13 @@ async fn a_mac_recheck_needs_recent_matching_evidence_of_both_the_failure_and_th
         .unwrap()
         .unwrap();
     let at = receipt.measured_at_ms;
+    let check = |target: &CapacityTarget,
+                 k,
+                 receipt: &CapacityReceipt,
+                 report: &CapacityProbeReport,
+                 now| {
+        mac_recheck(&state, target, k, receipt, report, now).map(|hint| hint.passed)
+    };
     assert_eq!(check(&target, 1, &receipt, &report, at), Some(442_368));
     assert_eq!(check(&target, 1, &receipt, &report, at - 1), None);
     assert_eq!(
@@ -1519,6 +1611,27 @@ async fn a_mac_recheck_needs_recent_matching_evidence_of_both_the_failure_and_th
         edit(&mut changed);
         assert_eq!(check(&target, 1, &receipt, &changed, at), None);
     };
+    // A transport failure can have the same outcome as a guard stop.
+    // It says nothing about how much memory a larger prompt needs.
+    let mut disconnected = report.clone();
+    for step in &mut disconnected.steps {
+        if step.outcome == ProbeStepOutcome::ReserveShort {
+            step.peak_bytes = Some(64 * GIB);
+            step.detail = Some("worker disconnected".into());
+        }
+    }
+    assert_eq!(check(&target, 1, &receipt, &disconnected, at), None);
+    let missed = disconnected
+        .steps
+        .iter_mut()
+        .find(|s| s.outcome == ProbeStepOutcome::ReserveShort)
+        .unwrap();
+    missed.estimated_bytes = Some(105 * GIB);
+    missed.limit_bytes = Some(104 * GIB);
+    assert_eq!(
+        check(&target, 1, &receipt, &disconnected, at),
+        Some(442_368)
+    );
     invalid(|r| r.probe_version += 1);
     invalid(|r| r.host_facts.clear());
     invalid(|r| r.measured_at_ms -= 1);

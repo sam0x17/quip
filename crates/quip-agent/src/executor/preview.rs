@@ -31,6 +31,7 @@ struct Live {
     preview: TurnPreview,
     published: Option<Instant>,
     dirty: bool,
+    prompt_timer: quip_models::PromptTimer,
     /// What in `settings.toml` the last read could not, which the preview
     /// names whenever the turn is not held.
     unread: Option<String>,
@@ -60,6 +61,7 @@ impl Progress {
                 },
                 published: None,
                 dirty: false,
+                prompt_timer: Default::default(),
                 unread: None,
             }),
         }
@@ -84,6 +86,7 @@ impl Progress {
         state.preview.usage = TokenUsage::default();
         state.preview.truncated = false;
         state.preview.prefill = None;
+        state.prompt_timer = Default::default();
         // Offsets count from the start of each stream.
         state.preview.text_offset = 0;
         state.preview.thinking_offset = 0;
@@ -125,6 +128,7 @@ impl Progress {
         // A wait is named only while the turn waits for its model request.
         state.preview.wait = None;
         state.preview.prefill = None;
+        state.prompt_timer = Default::default();
         state.preview.phase = phase;
         self.publish(true);
     }
@@ -185,7 +189,7 @@ impl Progress {
             processed: counts.processed,
             total: counts.total,
             updated_at: now.as_millis().try_into().unwrap_or(u64::MAX),
-            eta_seconds: counts.remaining_seconds(),
+            eta_seconds: state.prompt_timer.observe(counts),
         });
         self.publish(false);
     }
@@ -195,8 +199,8 @@ impl Progress {
             return;
         };
         let preview = &mut state.preview;
-        if !matches!(event, ModelEvent::Usage(_)) {
-            preview.prefill = None;
+        if !matches!(event, ModelEvent::Usage(_)) && preview.prefill.take().is_some() {
+            state.prompt_timer = Default::default();
         }
         match event {
             ModelEvent::Text(text) => {
@@ -497,6 +501,51 @@ mod tests {
         progress.reading(counts);
         progress.phase(TurnPhase::Paused);
         assert!(snapshots.last().prefill.is_none());
+    }
+
+    #[test]
+    fn the_chat_estimate_tracks_slowdown_until_a_retry_pause_or_reply() {
+        let snapshots = Arc::new(Snapshots::default());
+        let mut progress = Progress::new(
+            RunLease {
+                run_id: RunId::new(),
+                epoch: 1,
+            },
+            Some(snapshots.clone()),
+        );
+        let counts = |x: u64| quip_models::PromptProgress {
+            total: 800_000,
+            cache: 0,
+            processed: x * 100_000,
+            time_ms: (30 * x + x * x) * 1000,
+        };
+        for reset in 0..3 {
+            progress.generation();
+            for x in 1..=4 {
+                progress.reading(counts(x));
+            }
+            progress.flush();
+            assert!(
+                snapshots
+                    .last()
+                    .prefill
+                    .unwrap()
+                    .eta_seconds
+                    .unwrap()
+                    .abs_diff(168)
+                    <= 1
+            );
+            match reset {
+                0 => progress.generation(),
+                1 => progress.phase(TurnPhase::Paused),
+                _ => progress.event(&ModelEvent::Text("reply".into())),
+            }
+            progress.flush();
+            assert!(snapshots.last().prefill.is_none());
+            progress.reading(counts(5));
+            progress.flush();
+            assert_eq!(snapshots.last().prefill.unwrap().eta_seconds, Some(105));
+        }
     }
 
     #[test]

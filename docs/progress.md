@@ -2135,6 +2135,26 @@ request crosses the memory reserve. A matching repeat now starts by testing
 the latest size that passed after a larger request crossed that reserve.
 Quip still checks the new memory budget, validates a fresh prompt and
 steps down after a refusal. The latest report must match the applied
-measurement. Once a successful recheck replaces the report, a later run
-can search larger sizes again. Explicit SSD comparisons and the separate
-1M trial keep their own measurements.
+measurement. When Quip can confirm the memory overrun, a successful
+recheck keeps that evidence for up to seven days from the original
+measurement. A lost connection alone cannot establish a memory limit.
+Explicit SSD comparisons and the separate 1M trial keep their own
+measurements.
+
+On December 14, 2026, a private installation of `e56f0e18` on the M3
+Ultra completed a fresh SSD-backed 1M probe with 1,015,757 input tokens
+and a 32,768-token output allowance. The first reply took 485.9 seconds.
+A separate cold chat processed 1,015,358 uncached tokens and returned all
+four markers in order. First output took 500.0 seconds. The probe and
+chat each reported 248 advances. The longest gap between counts in chat
+was 2.82 seconds. A queued turn cancelled in 0.26 seconds and the next
+one completed after the ordinary 262,144-token engine returned. The
+private engine peaked at 88.1 GB and swap use did not increase.
+
+In a 96,986-token chat on the same source tree, the halfway estimate was
+20 seconds and the first answer came 20.3 seconds later. At 1M, the
+halfway estimate was 215 seconds and the wait was 269.7 seconds. The
+longer input slowed as the model read it. Quip now compares the time per
+token across two parts of a long prompt. It limits the adjustment to
+50% above the estimate from the average rate. Those hardware timings
+precede the adjustment.

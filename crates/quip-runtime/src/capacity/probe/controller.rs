@@ -15,6 +15,7 @@ use super::{
         StepProgress,
     },
 };
+use crate::capacity::recheck::ReserveMiss;
 use crate::capacity::{
     CAPACITY_RECORD_SCHEMA_VERSION, CapacityCandidate, CapacityReceipt, CapacityTarget, HostFact,
     ProbeEngine, ProbeMeasurements, ProbePhase, ProbeRun, alternative_candidate_id,
@@ -110,13 +111,19 @@ pub struct ProbeProgress {
 }
 
 impl ProbeProgress {
-    pub(super) fn observe_prompt(&mut self, update: super::PromptUpdate) {
+    pub(super) fn observe_prompt(
+        &mut self,
+        update: super::PromptUpdate,
+        timer: &mut quip_models::PromptTimer,
+    ) {
         match update {
             super::PromptUpdate::Reading(counts) => {
+                self.step.eta = timer.observe(counts).map(Duration::from_secs);
                 self.prefill = Some((counts, Instant::now()));
             }
             super::PromptUpdate::Reply => {
                 self.prefill = None;
+                *timer = Default::default();
                 self.step.eta = None;
                 self.step.detail = "Checking reply".into();
             }
@@ -141,9 +148,11 @@ impl ProbeProgress {
             if counts.processed >= counts.total || age >= 15 {
                 return None;
             }
-            return counts
-                .remaining_seconds()
-                .and_then(|seconds| seconds.checked_sub(age))
+            return self
+                .step
+                .eta?
+                .as_secs()
+                .checked_sub(age)
                 .filter(|seconds| *seconds > 0);
         }
         let elapsed = self
@@ -193,6 +202,7 @@ struct Recorder<'a> {
     state_dir: &'a Path,
     run: &'a mut ProbeRun,
     target: &'a CapacityTarget,
+    recheck: std::cell::Cell<Option<ReserveMiss>>,
     progress: &'a watch::Sender<ProbeProgress>,
 }
 
@@ -219,7 +229,17 @@ impl MeasureRecorder for Recorder<'_> {
         let profile = &self.target.profile;
         let report = crate::capacity::read_report(self.state_dir, &profile.backend, &profile.model)
             .ok()??;
-        mac_recheck(self.target, instances, receipt, &report, crate::now_ms())
+        let miss = mac_recheck(
+            self.state_dir,
+            self.target,
+            instances,
+            receipt,
+            &report,
+            crate::now_ms(),
+        );
+        let context = miss.as_ref().map(|m| m.passed);
+        self.recheck.set(miss);
+        context
     }
 
     fn progress(&mut self, step: StepProgress) {
@@ -232,8 +252,12 @@ impl MeasureRecorder for Recorder<'_> {
 
     fn prompt_observer(&self) -> Option<super::PromptObserver> {
         let sender = self.progress.clone();
+        // A new observer belongs to one attempt. Keep its timing samples
+        // out of the public snapshot cloned by each status follower.
+        let timer = std::sync::Mutex::new(quip_models::PromptTimer::default());
         Some(std::sync::Arc::new(move |update| {
-            sender.send_modify(|current| current.observe_prompt(update));
+            let mut timer = timer.lock().unwrap_or_else(|e| e.into_inner());
+            sender.send_modify(|current| current.observe_prompt(update, &mut timer));
         }))
     }
 }
@@ -424,11 +448,12 @@ impl<H: ProbeHost> ProbeController<H> {
                 .await;
         }
         let started = Instant::now();
-        let measured = {
+        let (measured, recheck) = {
             let mut recorder = Recorder {
                 state_dir: &self.state_dir,
                 run: &mut *run,
                 target: &request.target,
+                recheck: Default::default(),
                 progress: &self.progress,
             };
             let mut context = MeasureContext {
@@ -445,7 +470,8 @@ impl<H: ProbeHost> ProbeController<H> {
                 reusable,
                 recorder: &mut recorder,
             };
-            measurement.measure(&mut context).await
+            let measured = measurement.measure(&mut context).await;
+            (measured, recorder.recheck.into_inner())
         };
         run.engine = None;
         let result = match measured {
@@ -583,8 +609,26 @@ impl<H: ProbeHost> ProbeController<H> {
                 .await;
         }
 
-        self.apply(run, request, receipt, replaced_facts, outcome)
-            .await
+        let applied = self
+            .apply(run, request, receipt, replaced_facts, outcome)
+            .await;
+        if applied.phase == ProbePhase::Applied
+            && let (Some(miss), Some(current)) = (recheck, applied.receipt.as_ref())
+            && miss.matches(current, target.model_limit.unwrap_or(0), crate::now_ms())
+            && let Some(earlier) = verified_pass(
+                &target,
+                current.profile.instances,
+                current,
+                &decision.report,
+                crate::now_ms(),
+            )
+            && !earlier
+                .iter()
+                .any(|s| s.kind == crate::capacity::ProbeStepKind::Validate)
+        {
+            miss.remember(&self.state_dir, current);
+        }
+        applied
     }
 
     /// Apply `receipt` with production stopped: the previous receipt is in
@@ -833,12 +877,41 @@ fn receipt_summary(run: &ProbeRun) -> String {
 /// ceiling passed. The receipt alone may be stale or a calibration fallback,
 /// and the ordinary report can be replaced by a later dry run.
 pub(super) fn mac_recheck(
+    state: &Path,
     target: &CapacityTarget,
     instances: u32,
     receipt: &CapacityReceipt,
     report: &crate::capacity::CapacityProbeReport,
     now: quip_types::TimestampMs,
-) -> Option<u64> {
+) -> Option<ReserveMiss> {
+    use crate::capacity::{ProbeStepKind, ProbeStepOutcome};
+    let earlier = verified_pass(target, instances, receipt, report, now)?;
+    let mut validations = earlier
+        .iter()
+        .filter(|s| s.kind == ProbeStepKind::Validate)
+        .peekable();
+    let miss = if validations.peek().is_some() {
+        let failed = validations
+            .filter(|s| s.outcome == ProbeStepOutcome::ReserveShort)
+            .filter(|s| crate::capacity::recheck::breached_limit(report, s))
+            .filter_map(|s| s.context_tokens)
+            .filter(|n| *n > receipt.context_tokens)
+            .min()?;
+        ReserveMiss::new(receipt, &report.run_id, failed)
+    } else {
+        ReserveMiss::load(state, receipt)?
+    };
+    miss.matches(receipt, target.model_limit?, now)
+        .then_some(miss)
+}
+
+fn verified_pass<'a>(
+    target: &CapacityTarget,
+    instances: u32,
+    receipt: &CapacityReceipt,
+    report: &'a crate::capacity::CapacityProbeReport,
+    now: quip_types::TimestampMs,
+) -> Option<&'a [crate::capacity::ProbeStep]> {
     use super::{
         SIZING_WINDOW_TOKENS,
         search::{PROBE_VERSION, VALIDATION_MARGIN_TOKENS},
@@ -886,12 +959,5 @@ pub(super) fn mac_recheck(
     {
         return None;
     }
-    earlier
-        .iter()
-        .any(|step| {
-            step.kind == ProbeStepKind::Validate
-                && step.outcome == ProbeStepOutcome::ReserveShort
-                && step.context_tokens.is_some_and(|failed| failed > context)
-        })
-        .then_some(context)
+    Some(earlier)
 }

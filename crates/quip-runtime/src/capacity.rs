@@ -28,6 +28,7 @@ pub mod health;
 pub mod host;
 pub mod plan;
 pub mod probe;
+pub(crate) mod recheck;
 mod records;
 pub(crate) use records::full_profile_files;
 #[cfg(all(test, target_os = "linux"))]

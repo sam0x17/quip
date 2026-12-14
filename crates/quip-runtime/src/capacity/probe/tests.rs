@@ -262,8 +262,8 @@ fn a_spec_s_debug_output_keeps_its_text_out() {
 #[test]
 fn prefill_estimates_count_only_new_work_and_expire_when_updates_stop() {
     use quip_models::PromptProgress;
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
+    use std::time::Duration;
+    let mut timer = quip_models::PromptTimer::default();
     let counts = PromptProgress {
         total: 100_000,
         cache: 80_000,
@@ -275,10 +275,10 @@ fn prefill_estimates_count_only_new_work_and_expire_when_updates_stop() {
             eta: Some(Duration::from_secs(120)),
             ..Default::default()
         },
-        step_started: Some(start),
-        prefill: Some((counts, start)),
         ..Default::default()
     };
+    progress.observe_prompt(PromptUpdate::Reading(counts), &mut timer);
+    let start = progress.prefill.unwrap().1;
     let after = |seconds| start + Duration::from_secs(seconds);
     assert_eq!(progress.remaining_seconds(start), Some(30));
     assert_eq!(progress.remaining_seconds(after(3)), Some(27));
@@ -290,21 +290,21 @@ fn prefill_estimates_count_only_new_work_and_expire_when_updates_stop() {
             .last_update_seconds,
         18
     );
-    progress.prefill = Some((
-        PromptProgress {
+    progress.observe_prompt(
+        PromptUpdate::Reading(PromptProgress {
             processed: 100_000,
             ..counts
-        },
-        start,
-    ));
+        }),
+        &mut timer,
+    );
     assert_eq!(progress.remaining_seconds(start), None);
-    progress.prefill = Some((
-        PromptProgress {
+    progress.observe_prompt(
+        PromptUpdate::Reading(PromptProgress {
             processed: 80_000,
             ..counts
-        },
-        start,
-    ));
+        }),
+        &mut timer,
+    );
     // A cache hit alone cannot measure prompt speed. The step estimate
     // includes an allowance for reply generation.
     assert_eq!(progress.remaining_seconds(after(2)), None);
@@ -325,6 +325,43 @@ fn prefill_estimates_count_only_new_work_and_expire_when_updates_stop() {
         }
         .remaining_seconds(),
         None
+    );
+}
+
+#[test]
+fn a_probe_estimates_slowdown_only_within_one_prompt() {
+    let mut progress = ProbeProgress::default();
+    let mut timer = quip_models::PromptTimer::default();
+    let reading = |x: u64| {
+        PromptUpdate::Reading(quip_models::PromptProgress {
+            total: 800_000,
+            processed: x * 100_000,
+            cache: 0,
+            time_ms: (30 * x + x * x) * 1000,
+        })
+    };
+    for x in 1..=4 {
+        progress.observe_prompt(reading(x), &mut timer);
+    }
+    let at = progress.prefill.unwrap().1;
+    assert!(progress.remaining_seconds(at).unwrap().abs_diff(168) <= 1);
+    assert!(
+        progress
+            .remaining_seconds(at + Duration::from_secs(4))
+            .unwrap()
+            .abs_diff(164)
+            <= 1
+    );
+    assert_eq!(
+        progress.remaining_seconds(at + Duration::from_secs(15)),
+        None
+    );
+    progress.observe_prompt(PromptUpdate::Reply, &mut timer);
+    assert_eq!(progress.remaining_seconds(at), None);
+    progress.observe_prompt(reading(5), &mut timer);
+    assert_eq!(
+        progress.remaining_seconds(progress.prefill.unwrap().1),
+        Some(105)
     );
 }
 
@@ -362,16 +399,20 @@ fn a_reply_ends_the_prompt_estimate_even_without_a_final_counter() {
             },
             ..Default::default()
         };
+        let mut timer = quip_models::PromptTimer::default();
         if counters {
-            progress.observe_prompt(PromptUpdate::Reading(quip_models::PromptProgress {
-                total: 100_000,
-                cache: 0,
-                processed: 99_000,
-                time_ms: 99_000,
-            }));
+            progress.observe_prompt(
+                PromptUpdate::Reading(quip_models::PromptProgress {
+                    total: 100_000,
+                    cache: 0,
+                    processed: 99_000,
+                    time_ms: 99_000,
+                }),
+                &mut timer,
+            );
             assert!(progress.prompt_status(Instant::now()).is_some());
         }
-        progress.observe_prompt(PromptUpdate::Reply);
+        progress.observe_prompt(PromptUpdate::Reply, &mut timer);
         assert!(progress.prompt_status(Instant::now()).is_none());
         assert!(progress.remaining_seconds(Instant::now()).is_none());
         assert_eq!(progress.step.detail, "Checking reply");

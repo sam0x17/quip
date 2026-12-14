@@ -975,7 +975,7 @@ fn applied_receipt(lookup: &ReceiptLookup, capacity: &ContextCapacity) -> Option
     }
 }
 
-fn valid_receipt_digest(digest: Option<&str>) -> bool {
+pub(super) fn valid_receipt_digest(digest: Option<&str>) -> bool {
     digest.is_none_or(|digest| {
         digest
             .strip_prefix("sha256:")
@@ -1438,7 +1438,7 @@ pub fn read_applied(state_dir: &Path) -> io::Result<Option<AppliedCapacity>> {
 }
 
 /// Run IDs name candidate files, so they are short and filename-safe.
-fn check_run_id(run_id: &str) -> Result<(), &'static str> {
+pub(super) fn check_run_id(run_id: &str) -> Result<(), &'static str> {
     if run_id.is_empty()
         || run_id.len() > 64
         || !run_id

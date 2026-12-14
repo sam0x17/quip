@@ -1129,8 +1129,13 @@ run until it ends and prints the context and instances before and after:
   match this profile and are less than seven days old, Quip starts at the
   last size that passed after a larger size hit the reserve, or lower if
   available memory requires it. It tests that size again and can step down
-  on failure. A larger explicit pin, an SSD comparison or a dedicated
-  full-context trial still uses the regular search for that request.
+  on failure. Quip checks the recorded peak against that run’s memory
+  budget or the guard’s estimate against its limit. A successful repeat
+  saves a small `capacity/recheck-*.json` record tied to the exact
+  measurement. Repeating the test does not extend the original seven-day
+  deadline. Missing or unreadable evidence lets the regular search run.
+  A larger explicit pin, an SSD comparison or a dedicated full-context
+  trial still uses the regular search for that request.
 - `--status` prints the capacity in use and the latest run. `--cancel`
   cancels the running probe, follows it to its end and exits 0; with no run
   it says so. A second `quip probe` while one runs follows that run instead
@@ -1162,7 +1167,11 @@ run until it ends and prints the context and instances before and after:
 - Output. A terminal shows the current operation and elapsed time. Prompt
   counters, when available, give the percentage and ETA for that input.
   The estimate excludes cached tokens from the measured rate and expires
-  after 15 seconds without progress. The terminal keeps each step
+  after 15 seconds without progress. For prompts with at least 131,072
+  uncached tokens, Quip can adjust for slowing reads after observing at
+  least 30 seconds and a fifth of the input. It compares two intervals
+  and limits the increase to half the original estimate. Each retry
+  starts its own clock. The terminal keeps each step
   the run moved on from as a line. The progress does not say how a step
   ended, so the line has no outcome: a size the backend rejected is followed
   by a smaller one, and a failed load by the failure. Elsewhere each step
@@ -7808,8 +7817,8 @@ replay and print output.
 
 While a managed local model reads a prompt, the progress row can show
 `Reading prompt 25% · ETA 2:20 · 60,000 / 240,000 tokens`. The percentage
-includes the cached prefix. The ETA uses only newly processed input and
-ends at the first output. After 15 seconds without a new count the row
+includes the cached prefix. The ETA uses the same timing as a probe,
+counts only newly processed input and ends at the first output. After 15 seconds without a new count the row
 shows the time since the last advance. An external endpoint gets the
 ordinary request without a progress option.
 

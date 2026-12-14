@@ -437,6 +437,8 @@ pub struct StepProgress {
     pub step: u32,
     pub steps: u32,
     pub detail: String,
+    /// Initial step estimate, replaced during prefill by the estimated
+    /// time left on the prompt at the latest counter update.
     pub eta: Option<Duration>,
     /// A line the client shows once, such as what a cold load costs.
     pub notice: Option<String>,
